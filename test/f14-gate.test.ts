@@ -145,7 +145,7 @@ test("the default runner reports all four baselines without retroactively runnin
   expect(rows.filter(row => row.adopt)).toEqual([]);
   expect(rows[0]!.sets["built-in"]).toMatchObject({ mrr: 0.9063, hit1: 0.875, hit10: 0.9375 });
   expect(rows[0]!.sets["held-out"]).toMatchObject({ mrr: 0.8739, hit1: 0.8378, hit10: 0.9459 });
-  expect(rows[0]!.sets.ko).toMatchObject({ mrr: 0.8934, hit1: 0.8684 });
+  expect(rows[0]!.sets.ko).toMatchObject({ mrr: 0.9592, hit1: 0.9474, hit10: 1, recall10: 1 });
   expect(rows[0]!.sets.temporal).toMatchObject({ mrr: 0.6782, hit1: 0.4444 });
   expect(Object.values(rows[0]!.sets).map(set => set.changed)).toEqual([0, 0, 0, 0]);
   expect(() => runGate(CANDIDATES)).toThrow("pre-register");
