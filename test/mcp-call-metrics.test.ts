@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, st
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryMcp, type MemoryMcp } from "../src/mcp-memory.ts";
-import { appendMetrics, createPeakTracker, observeMcpPhase, metricsPath, processPeakRssKB, readCaptureDrops, readMetrics, type MetricSample } from "../src/memory/metrics.ts";
+import { appendMetrics, createPeakTracker, observeMcpPhase, metricsPath, readCaptureDrops, readMetrics, type MetricSample } from "../src/memory/metrics.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 
@@ -66,29 +66,33 @@ test("#485 AC1: a search served over a fake stdio client fills amem capacity's s
 }, 30_000);
 
 test("#485 AC2: each read-tool call appends one named sample, and the call that set a peak is identifiable", async () => {
-  const f = seeded(), mcp = session(f);
+  const f = seeded();
+  let peakKB = 32 * 1024, raiseDuringTimeline = false;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memory, project: f.project, peaks: createPeakTracker(() => peakKB),
+    policy: { host: { screen: async () => {
+      if (raiseDuringTimeline) peakKB = 64 * 1024;
+      return true;
+    } } },
+  });
+  sessions.push(mcp);
   await mcp.tools.amem_search({ query: "telemetry" });
+  raiseDuringTimeline = true;
   await mcp.tools.amem_timeline({ limit: 5 });
-  // The peak is a process-lifetime high-water mark, so a fixed allocation raises it only while this test process has
-  // not peaked higher already, and the current resident size is not a reliable floor: macOS reports the peak from
-  // rusage while `memoryUsage().rss` is the live footprint. Fill a buffer larger than the recorded peak itself, which
-  // makes the filled pages alone exceed every earlier peak on any host.
-  const peakKB = processPeakRssKB() ?? Math.ceil(process.memoryUsage().rss / 1024);
-  const held = Buffer.alloc((peakKB + 16 * 1024) * 1024, 1);
+  raiseDuringTimeline = false;
+  expect(peakKB).toBe(64 * 1024);
+
+  // Advance the high-water mark between calls. The next read observes it without claiming the increase.
+  peakKB = 96 * 1024;
   await mcp.tools.amem_show({ id: f.id });
-  expect(held.byteLength).toBeGreaterThan(peakKB * 1024);
 
   const rows = await settled(f.memory, 3);
-  expect(rows.map(row => row.tool)).toEqual(["amem_search", "amem_timeline", "amem_show"]);
-  for (const row of rows) { expect(row.kind).toBe("search"); expect(row.wallMs).toBeGreaterThan(0); expect(row.rssMB).toBeGreaterThan(0); }
-  // The fill happened between calls, so the subsequent read must not claim it.
-  expect(rows.at(-1)!.peakRaised).toBe(false);
-  const peaks = rows.map(row => row.rssMB!);
-  // From the second sample on a flag means this peak is above every earlier sample's, so the call that set a peak can
-  // be named. The first sample is compared with the session baseline the wrapper reads before any call, which the
-  // samples do not carry, so its flag is only a boolean here.
-  expect(peaks.at(-1)).toBeGreaterThanOrEqual(peaks[0]!);
-  expect(samples(f.memory).some(row => row.kind === "mcp-phase" && row.tool === "idle-gap")).toBe(true);
+  expect(rows.map(({ kind, tool, rssMB, peakRaised }) => ({ kind, tool, rssMB, peakRaised }))).toEqual([
+    { kind: "search", tool: "amem_search", rssMB: 32, peakRaised: false },
+    { kind: "search", tool: "amem_timeline", rssMB: 64, peakRaised: true },
+    { kind: "search", tool: "amem_show", rssMB: 96, peakRaised: false },
+  ]);
+  for (const row of rows) expect(row.wallMs).toBeGreaterThan(0);
+  expect(samples(f.memory)).toContainEqual(expect.objectContaining({ kind: "mcp-phase", tool: "idle-gap", rssMB: 96, peakRaised: false }));
 }, 30_000);
 
 test("mixed metrics retain independent bounded windows and hook drop visibility", () => {
