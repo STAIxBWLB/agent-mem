@@ -514,7 +514,23 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const parsed = parseCommand(argv);
     if (parsed.options["--help"] === true) return commandHelp(argv);
     const kind = parsed.positionals[0];
-    if (parsed.positionals.length !== 1 || !["codex", "kimi", "pi", "qwen"].includes(kind ?? "")) throw new Error("usage: amem ingest codex|kimi|pi|qwen [--since ISO] [--json]");
+    if (parsed.positionals.length !== 1 || !["codex", "kimi", "pi", "qwen", "opencode", "gemini", "agy"].includes(kind ?? "")) throw new Error("usage: amem ingest codex|kimi|pi|qwen|opencode|gemini|agy [--since ISO] [--json]");
+    if (kind === "opencode" || kind === "gemini" || kind === "agy") {
+      const { ingestHost } = await import("./ingest-hosts.ts");
+      // #647: the Gemini SessionEnd hook passes its JSON on stdin; only transcript_path is read from it, and a bad input ingests nothing.
+      let transcript: string | undefined;
+      if (parsed.options["--hook-input"] === true) {
+        if (kind !== "gemini") throw new Error("--hook-input applies only to amem ingest gemini");
+        try {
+          const input = JSON.parse((context.stdin ?? (() => readFileSync(0, "utf8")))().slice(0, 64 * 1024)) as { transcript_path?: unknown };
+          if (typeof input.transcript_path === "string" && input.transcript_path.startsWith("/")) transcript = input.transcript_path;
+        } catch { /* fail open: no transcript, nothing ingested */ }
+        if (transcript === undefined) return parsed.options["--json"] === true ? JSON.stringify({ files: 0, read: 0, imported: 0, skipped: 0, spooled: 0, remaining: false, errors: 0 }, null, 2) : "";
+      }
+      const result = await ingestHost(kind, { cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env), env: context.env ?? process.env,
+        ...(transcript ? { transcript } : {}), ...(typeof parsed.options["--since"] === "string" ? { since: parsed.options["--since"] as string } : {}) });
+      return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind, result as IngestReceipt, outputStyle(context, parsed.options), reportWidth(context));
+    }
     const { ingestTranscript } = await import("./ingest.ts");
     const result = await ingestTranscript(kind as IngestKind, {
       cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env),
@@ -1827,7 +1843,7 @@ function reportWidth(context: CliContext): number | undefined {
 }
 
 /** Native ingest remains capture-only and agent-reachable; this formats only its returned receipt. */
-export function ingestText(kind: IngestKind, result: IngestReceipt, s: Style = PLAIN, columns?: number): string {
+export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", result: IngestReceipt, s: Style = PLAIN, columns?: number): string {
   const state = result.errors || result.remaining || result.spooled ? "attention" : result.files || result.read ? "complete" : "skipped";
   const reason: string | undefined = result.reason;
   const actions: Record<string, string> = {

@@ -205,7 +205,7 @@ test("capture freshness is reported per CLI, from the hook receipts and the capt
   expect(clis.codex.hint).toContain("amem ingest codex");
   expect(report.sections.capture.status).toBe("attention");                                    // a registered hook whose capture went stale
   expect(report.sections.cadence.ingest).toMatchObject({ codex: "session end", claude: "manual", kimi: "manual", pi: "manual", qwen: "manual" });
-  expect(report.sections.cadence.manual).toEqual(["claude", "kimi", "pi", "qwen"]);
+  expect(report.sections.cadence.manual).toEqual(["claude", "kimi", "pi", "qwen", "gemini", "opencode", "agy"]);
   expect(clis.qwen).toMatchObject({ hook: "manual", capture: "never" });
   expect(calls.length).toBeGreaterThan(0);
 });

@@ -96,7 +96,8 @@ function launch(record: unknown): string | undefined {
 }
 
 function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): { event: string; command: string }[] {
-  if (["jcode", "opencode", "gemini", "agy"].includes(target)) return [];
+  if (["jcode", "opencode", "agy"].includes(target)) return [];
+  if (target === "gemini") { const base = launch(mcpRecord(target, after)); return base && amemCaptureHooks("gemini", after).length ? [{ event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` }] : []; }
   const base = launch(mcpRecord(target, after));
   if (!base) return [];
   if (target === "claude") return HOOK_EVENTS.map(event => ({ event, command: `${base} hook ${event}` }));
@@ -289,7 +290,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
         } catch { entries.push(entry(target, change.path, name, "managed MCP registration could not be checked", "unavailable")); unavailable = true; }
       }
-      const hasHookSurface = target === "qwen" && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
+      const hasHookSurface = (target === "qwen" || target === "gemini") && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
@@ -299,7 +300,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
       }
       // #512: an amem capture hook whose launch path is gone fails on every session end. Named by target, file and event, never its command.
-      const captureSurface = { codex: "codex:1", kimi: "kimi:1", qwen: "qwen:0", pi: "pi:1" }[target as string];
+      const captureSurface = { codex: "codex:1", kimi: "kimi:1", qwen: "qwen:0", pi: "pi:1", gemini: "gemini:0" }[target as string];
       if (captureSurface === change.key) {
         try {
           for (const row of amemCaptureHooks(target, current)) {

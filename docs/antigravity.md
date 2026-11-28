@@ -12,7 +12,12 @@ When an install that a receipt names is removed, sync and doctor point to `amem 
 
 Restart Antigravity after setup. Use one workspace per session and ensure no other global, plugin or running server is named `amem`; setup can detect collisions only in the workspace file it reads. Native TUI/IDE launch and interactive completion remain unverified; the installed-package smoke initializes the registered MCP command directly.
 
-No ingest kind or capture hook is installed. A supported offline transcript contract with row time, historical workspace origin and stable replay behavior would unlock ingestion. Current mounted workspace paths and completion readback do not prove historical origin.
+No capture hook is installed. `amem ingest agy [--since <iso>] [--json]` (#647) reads `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl` by hand:
+
+- A conversation is attributed only when `conversation_summaries.db` lists exactly one workspace URI for it and that directory is this project (D3); every other conversation is skipped as `unattributed` before its transcript is read. The database is read from an in-memory copy, so no sidecar file is created.
+- Only steps with `status: "DONE"` are captured, keyed by conversation and step index (D4); tool calls by step and call index.
+- An `amem:` Record line is staged only from a DONE planner response without tool calls in a conversation whose status is idle.
+- Policy screening and the warm-pass stamp work as for Gemini CLI; measured 2026-11-28 on a live store, p95 48 ms.
 
 # Evidence and version boundary
 

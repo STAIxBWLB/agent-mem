@@ -90,3 +90,23 @@ test("GEMINI_CLI_HOME moves the settings file and must be absolute; $ placeholde
   expect(() => placeholder.plan("apply")).toThrow("$VAR");
   expect(placeholder.calls).toEqual([]);
 });
+
+// #647 D2: from Gemini CLI 0.67.0 setup adds one SessionEnd capture hook to the same settings.json; older versions stay MCP only.
+test("#647: gemini 0.67.0 gets one SessionEnd ingest hook (3000 ms) beside MCP; undo removes only it; 0.66 stays MCP only", () => {
+  const f = fixture(), options = { ...f.options, entry: join(f.home, "node_modules", "@staix", "agent-mem", "bin", "amem.js"), geminiVersion: "0.67.0" };
+  const original = '{\n  "hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "user-end"}]}]}\n}\n'; put(f.settings, original);
+  const action = planSetup("gemini", "preview", options).actions[0]!;
+  const command = `'${options.bun}' --smol '${options.entry}' ingest gemini --hook-input --json`;
+  expect(action.hooks).toEqual([{ event: "SessionEnd", command, timeout: 3000 }]);
+  expect(action.lifecycle).toBe("SessionEnd ingest of the session transcript");
+  expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: ["gemini"], unchanged: [] });
+  const installed = JSON.parse(text(f.settings));
+  expect(installed.hooks.SessionEnd.flatMap((group: { hooks: { command: string; timeout?: number }[] }) => group.hooks)).toEqual([{ type: "command", command: "user-end" }, { type: "command", command, timeout: 3000 }]);
+  expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: [], unchanged: ["gemini"] });
+  expect(undoSetup(planSetup("gemini", "undo", options), options)).toEqual({ restored: ["gemini"] });
+  expect(text(f.settings)).toBe(original);
+  const old = fixture(), oldOptions = { ...old.options, geminiVersion: "0.66.9" };
+  expect(planSetup("gemini", "preview", oldOptions).actions[0]!.hooks).toEqual([]);
+  applySetup(planSetup("gemini", "apply", oldOptions), oldOptions);
+  expect(JSON.parse(text(old.settings)).hooks).toBeUndefined();
+});

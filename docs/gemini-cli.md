@@ -30,15 +30,17 @@ Live check on this Mac (2026-10-31): with the real `gemini` 0.61.0 and a scratch
 
 ## Hooks
 
-Settings-file hooks exist for `BeforeTool`, `AfterTool`, `BeforeAgent`, `Notification`, `AfterAgent`, `SessionStart`, `SessionEnd`, `PreCompress`, `BeforeModel`, `AfterModel` and `BeforeToolSelection`; input on stdin carries `session_id`, `transcript_path` and `cwd` ([`packages/core/src/hooks/types.ts`](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/hooks/types.ts)). A `SessionEnd` hook would be the natural trigger for an ingest, but setup installs none because the transcripts are not eligible (below).
+Settings-file hooks exist for `BeforeTool`, `AfterTool`, `BeforeAgent`, `Notification`, `AfterAgent`, `SessionStart`, `SessionEnd`, `PreCompress`, `BeforeModel`, `AfterModel` and `BeforeToolSelection`; input on stdin carries `session_id`, `transcript_path` and `cwd` ([`packages/core/src/hooks/types.ts`](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/hooks/types.ts)). From Gemini CLI 0.67.0, `amem setup gemini` adds one `SessionEnd` command hook to the same user `settings.json`: `<bun> --smol <entry> ingest gemini --hook-input --json` with `timeout: 3000` (Gemini hook timeouts are milliseconds). The hook reads exactly the `transcript_path` on its stdin, appends capture rows only and never denies or blocks session exit. Older versions get MCP only. Undo removes only that hook and the MCP entry.
 
-## Transcripts: not ingested
+## Transcripts: `amem ingest gemini` (#647)
 
-Sessions are JSONL at `<home>/.gemini/tmp/<project-id>/chats/session-<time>-<id8>.jsonl` (subagents nested under the parent session id), written by [`packages/core/src/services/chatRecordingService.ts`](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/services/chatRecordingService.ts). The first record is session metadata (`sessionId`, `projectHash`, `startTime`, `kind`); message records are `{ id, timestamp, content, type, ... }` ([`chatRecordingTypes.ts`](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/services/chatRecordingTypes.ts)).
+Sessions are JSONL at `<home>/.gemini/tmp/<project-id>/chats/session-<time>-<id8>.jsonl`, written by [`chatRecordingService.ts`](https://github.com/google-gemini/gemini-cli/blob/v0.61.0/packages/core/src/services/chatRecordingService.ts). The first record is session metadata (`sessionId`, `projectHash`, `startTime`, `kind`); message records are `{ id, timestamp, content, type, ... }`.
 
-`amem ingest gemini` is not provided:
+`amem ingest gemini [--since <iso>] [--json]` reads every session file, or with `--hook-input` only the `transcript_path` from stdin:
 
-- **No per-message origin.** Message records carry no `cwd`; origin exists only at file level (`projectHash` and the project directory key), and `/dir add` can widen a session to several directories (`directories`). Native ingest elsewhere in amem requires a per-message origin, the same reason Jcode and OpenCode are setup-only.
-- **No stable cursor.** The file is not append-only history: `rewindTo` appends a `{"$rewindTo": <messageId>}` record that deletes every later message on load, and resuming a session whose file cannot be reloaded rewrites the whole file through a temporary file and rename. A byte or line cursor would replay or keep rewound content.
-
-Upgrade path: a reader that replays `$rewindTo`/`$set` records like the native loader and treats a whole session as one origin, once amem accepts session-level origin for a session bound to one project directory.
+- **Replay, not a byte cursor.** Each file is replayed like the native loader: `$set.messages` replaces, `$patch` edits or removes (`removeIds`), `$rewindTo` drops the target and every later message. Only messages still present after replay are captured.
+- **Session-level origin (D3).** A session belongs to a project only when its project directory's `.project_root` names that project and the session is bound to exactly one directory; a session widened by `/dir add` or without a root is skipped and counted as `unattributed`.
+- **Keyed by session and message id (D4).** A rewrite of the same message adds no row; there is no retraction of a row captured before a later rewind.
+- **Records.** Gemini message records carry no completion marker, so an `amem:` Record line in an answer is refused as `finality-unavailable` and never staged.
+- **Privacy.** Every message and tool call passes the configured standalone policy (secrets, PII, private spans, deny paths) before the shard write; thoughts are not captured and tool arguments are withheld like other hosts.
+- **Cost.** A warm pass compares a per-file stat stamp with a private cursor under the capture shard and reads nothing; measured 2026-11-28 on a live home, p95 39 ms in process over 20 passes.

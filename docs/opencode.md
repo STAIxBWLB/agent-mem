@@ -27,16 +27,14 @@ Investigation and setup contract for #176 (OpenCode target), recorded 2026-10-31
 
 OpenCode has no settings-file command hooks. Lifecycle integration is a JavaScript/TypeScript plugin loaded from `~/.config/opencode/plugins/`, `.opencode/plugins/` or npm packages listed in `plugin`; plugins subscribe to events such as `session.created`, `session.idle`, `session.compacted`, `session.deleted`, `message.updated` and `tool.execute.after` ([Plugins](https://opencode.ai/docs/plugins/)). There is no session-end event; `session.idle` fires after each turn. A plugin runs inside the OpenCode process with its full permissions.
 
-Setup installs no plugin: a capture plugin would run in-process code on every session, and it would only be useful together with an ingest reader, which is not eligible (below).
+Setup installs no plugin: capture runs by hand or from the person's own shell with `amem ingest opencode`, so no code runs inside OpenCode.
 
-## Transcripts: not ingested
+## Transcripts: `amem ingest opencode` (#647)
 
-OpenCode 1.18.35 stores sessions in SQLite at `<xdgData>/opencode/opencode.db` (tables `project`, `session`, `message`, `part`, among others). Each `message.data` is JSON with `role`, `time`, `agent`, `model`, `parentID` and, on assistant messages, `path: { cwd, root }`; user messages carry no path. In the local database all 101 assistant messages had `path.cwd` equal to their session's `directory`.
+OpenCode stores sessions in SQLite at `<xdgData>/opencode/opencode.db` (tables `session`, `message`, `part`). `amem ingest opencode [--since <iso>] [--json]` reads it without touching OpenCode's data directory:
 
-`amem ingest opencode` is not provided:
-
-- **No per-message origin for user messages.** Only assistant messages record `path.cwd`; a user prompt inherits it from the session. Native ingest elsewhere in amem requires an origin on every captured message.
-- **No stable cursor.** Rows are mutable: `/undo` and revert delete messages and parts ([`session/revert.ts` L108-L120](https://github.com/anomalyco/opencode/blob/v1.18.35/packages/opencode/src/session/revert.ts#L108-L120)), parts are rewritten in place while streaming (`Session.updatePart` / `updatePartDelta`, [`session/session.ts` L459-L460](https://github.com/anomalyco/opencode/blob/v1.18.35/packages/opencode/src/session/session.ts#L459-L460)). An append-only byte or row-id cursor would replay or miss content.
-- **Live database.** The file is a WAL-mode database owned by a running process; amem's other native readers consume append-only JSONL. A read-only SQLite reader with snapshot isolation and a schema-version contract (`migration` table, 38 rows locally) would be needed first.
-
-Upgrade path: an export-based reader (`opencode export <sessionID>` emits session JSON) bound to a finished session and keyed by message id, once OpenCode records an origin on every message or amem accepts session-level origin for a whole session.
+- **Read-only snapshot.** The main file is read into memory and opened from that copy (rollback-mode header), so no `-wal`, `-shm` or journal file is created beside it and no lock is taken. When `opencode.db-wal` holds frames that are not checkpointed, the pass reads nothing, reports `source_unavailable` with `remaining: true`, and `amem doctor` shows `wal pending` on the opencode row.
+- **Session-level origin (D3).** A top-level session's `directory` is its one origin; a session of another project is skipped as `unattributed`. User messages inherit it.
+- **Final messages only (D4).** A session updated within the last 30 s is left for a later pass; an assistant message is taken only once it has a `finish` reason. Rows are keyed by session and message id (tool parts by part id), so streaming rewrites add no second row; `/undo` does not retract rows already captured.
+- **Records.** An `amem:` Record line is staged only from an assistant message that finished with `stop`.
+- **Privacy and cost.** As for Gemini CLI: standalone policy before the shard write, tool arguments withheld; warm pass measured 2026-11-28 on a live store, p95 53 ms.
