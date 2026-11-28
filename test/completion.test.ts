@@ -38,7 +38,10 @@ for (const shell of shells) {
     expect(candidateRun(shell, script, ["setup", "j"], dir)).toContain("jcode");
     expect(candidateRun(shell, script, ["setup", "a"], dir)).toContain("agy");
     expect(candidateRun(shell, script, ["setup", "agy", "--li"], dir)).toContain("--list");
-    expect(candidateRun(shell, script, ["ingest", "a"], dir)).not.toContain("agy");
+    // #647: agy, gemini and opencode are ingest kinds; --hook-input is an ingest flag.
+    expect(candidateRun(shell, script, ["ingest", "a"], dir)).toContain("agy");
+    expect(candidateRun(shell, script, ["ingest", "o"], dir)).toContain("opencode");
+    expect(candidateRun(shell, script, ["ingest", "gemini", "--hook"], dir)).toContain("--hook-input");
     expect(candidateRun(shell, script, ["ingest", "j"], dir)).not.toContain("jcode");
     expect(candidateRun(shell, script, ["ingest", "q"], dir)).toContain("qwen");
     const goals = candidateRun(shell, script, ["goal", ""], dir);
