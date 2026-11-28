@@ -29,7 +29,7 @@ for (const c of read("text.json")) test(`installed terminal-text fixture: ${c.id
   if (c.options === undefined) expect(formatCliError(new Error(c.input))).toBe(`amem: ${c.expected}`);
 });
 for (const c of read("wrap.json")) test(`installed wrap fixture: ${c.id}`, () => {
-  expect(wrap(c.input, c.columns, c.hang)).toEqual(c.expected);
+  expect(wrap(c.input, c.columns, c.hang, undefined, false, c.split ?? "grapheme")).toEqual(c.expected);
 });
 for (const c of read("span-wrap.json")) test(`installed span-wrap fixture: ${c.id}`, () => {
   const lines = wrapSpans(c.input, c.columns, c.hang);
