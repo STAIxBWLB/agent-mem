@@ -172,17 +172,20 @@ export function replayGemini(text: string): { header?: Record<string, any>; mess
   }
   return { header, messages, invalid };
 }
+function geminiOrigin(file: string): string | undefined {
+  try {
+    const rootFile = join(file, "..", "..", ".project_root"), stat = lstatSync(rootFile);
+    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4096) return readFileSync(rootFile, "utf8").trim();
+  } catch { /* no origin */ }
+  return undefined;
+}
 function geminiSession(file: string, bytes: Buffer, stamp: string): Session | undefined {
   let text: string;
   try { text = utf8.decode(bytes); } catch { return undefined; }
   const { header, messages } = replayGemini(text);
   if (!header || typeof header.sessionId !== "string") return undefined;
   // D3: the session's origin is its project's .project_root; any extra directory makes it ambiguous.
-  let origin: string | undefined, ambiguous = Array.isArray(header.directories) && header.directories.length > 1;
-  try {
-    const rootFile = join(file, "..", "..", ".project_root"), stat = lstatSync(rootFile);
-    if (stat.isFile() && !stat.isSymbolicLink() && stat.size <= 4096) origin = readFileSync(rootFile, "utf8").trim();
-  } catch { /* no origin */ }
+  let origin = geminiOrigin(file), ambiguous = Array.isArray(header.directories) && header.directories.length > 1;
   if (Array.isArray(header.directories) && header.directories.length === 1 && typeof header.directories[0] === "string" && origin && resolve(header.directories[0]) !== resolve(origin)) ambiguous = true;
   const out: FinalMessage[] = [];
   for (const message of messages.values()) {
@@ -216,12 +219,16 @@ function opencodeSessions(db: Database, now: number): Session[] {
     // D4: rows are rewritten while a reply streams; a session that changed within the quiet delay is left for a later pass.
     if (now - session.time_updated < OPENCODE_QUIET_MS) continue;
     const list: FinalMessage[] = [];
+    // A user message is final only once a later assistant message of the session has finished.
+    const pending: FinalMessage[] = [];
     for (const row of messages.all(session.id, MAX_MESSAGES) as { id: string; time_created: number; data: string }[]) {
       let data: unknown; try { data = JSON.parse(row.data); } catch { continue; }
       if (!object(data) || !["user", "assistant"].includes(data.role)) continue;
       const at = iso(object(data.time) ? data.time.created : row.time_created); if (!at) continue;
-      // Only a finished assistant message is final; a user message is final once the assistant after it is.
+      // Only a finished assistant message is final; it also releases the user messages before it.
       if (data.role === "assistant" && (typeof data.finish !== "string" || data.finish === "")) continue;
+      if (data.role === "assistant") list.push(...pending.splice(0));
+      const target = data.role === "user" ? pending : list;
       const texts: string[] = [];
       for (const part of parts.all(row.id) as { id: string; data: string }[]) {
         let value: unknown; try { value = JSON.parse(part.data); } catch { continue; }
@@ -233,7 +240,7 @@ function opencodeSessions(db: Database, now: number): Session[] {
         }
       }
       const excerpt = texts.join("\n");
-      if (excerpt) list.push({ key: row.id, at, input: { agent: "opencode", event: "message", excerpt: excerpt.slice(0, 2000), status: data.role },
+      if (excerpt) target.push({ key: row.id, at, input: { agent: "opencode", event: "message", excerpt: excerpt.slice(0, 2000), status: data.role },
         ...(data.role === "assistant" ? { recordText: excerpt, recordFinal: data.finish === "stop" } : {}), sources: [data] });
     }
     out.push({ source: `opencode:${session.id}`, stamp: String(session.time_updated), id: session.id, origin: typeof session.directory === "string" ? session.directory : undefined, ambiguous: false, messages: list });
@@ -342,6 +349,8 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
       for (const file of found.files.slice(0, MAX_SESSIONS)) {
         const stat = lstatSync(file, { throwIfNoEntry: false });
+        // D3 before any read: a session whose project root is another project's (or missing) is never parsed.
+        if (!ownProject(geminiOrigin(file))) { result.files++; result.unattributed!++; continue; }
         if (stat && unchanged(`${stat.ino}:${stat.size}:${stat.mtimeMs}`, file)) { result.files++; continue; }
         try {
           const { bytes, stat } = readPublic(file, MAX_SOURCE_BYTES);

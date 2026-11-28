@@ -205,3 +205,22 @@ test("#647: a warm no-op pass stays within the 150 ms p95 for every host", async
     expect(times[Math.ceil(times.length * 0.95) - 1]!, kind).toBeLessThanOrEqual(150);
   }
 });
+
+test("#647 review: an opencode user message waits until a later assistant message has finished", async () => {
+  const f = fixture(), now = day + 3600000, quiet = now - OPENCODE_QUIET_MS - 1;
+  opencode(f, [{ id: "ses2", directory: f.cwd, updated: quiet, messages: [
+    { id: "u1", role: "user", created: quiet - 4000, parts: [{ type: "text", text: "answered ask" }] },
+    { id: "a1", role: "assistant", finish: "stop", created: quiet - 3000, parts: [{ type: "text", text: "done reply" }] },
+    { id: "u2", role: "user", created: quiet - 2000, parts: [{ type: "text", text: "unanswered ask" }] },
+    { id: "a2", role: "assistant", created: quiet - 1000, parts: [{ type: "text", text: "unfinished" }] },
+  ] }]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).map(row => row.excerpt)).toEqual(["answered ask", "done reply"]);
+});
+
+test("#647 review: a foreign gemini session is unattributed without opening a capture shard", async () => {
+  const f = fixture();
+  geminiSession(f, "other", f.other, [header("s9"), gem("m1", "user", "elsewhere", 1)]);
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, unattributed: 1, errors: 0 });
+  expect(readdirSync(f.root)).not.toContain("memory");
+});
