@@ -16,6 +16,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Codex can list amem tools when its MCP request includes progress metadata. The exact `@staix/mcp-stdio` pin is now 0.4.0, which also lets a client retry initialization after a rejected stateless probe. Publishing remains gated on the agent-hub release that accepts the declared pin (agent-hub#1737).
 - A preference write that needs a format floor now points to `amem formats raise` for preview and confirmation. CI checks named refusal commands and flags and prevents the unnamed-refusal baseline from growing. Refs #584.
 - `amem formats raise` lists a setup or placement inventory root removed from disk, with no live process running from it, as `absent` instead of refusing it at an unknown version; a present root with a missing or corrupt `package.json` still refuses. When `amem setup <target> --apply` repairs a receipt whose install was removed, its placement warning says to renew the writer inventory after setup. Refs #660.
 - Placement admission lock refusals point to the admission dry-run and `amem sync --status`. Live-reader fence text changes from "is readers" to "blocked by live readers". Mixed-case GitHub keys and filesystem paths passed to `--admit` now refuse before creating a realm. Refs #658.
@@ -24,7 +25,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
-- MCP stdio uses the exact first-party `@staix/mcp-stdio@0.2.0` pin. Invalid arguments name the field (for example, `query: expected string`) and malformed UTF-8 receives `-32700 Invalid UTF-8 input`. Initialize now prefers `2025-11-25` for unsupported versions, and the server also supports stateless `2026-07-28` discovery and per-request metadata. Both newer revisions return schema failures as tool errors, while earlier revisions retain JSON-RPC `-32602`. The core validates advertised schemas at startup and rejects NUL in argument property names. Tool handlers, #646 limits, and the confirmed-write observation retain their behavior. Refs #587.
+- MCP stdio uses the first-party `@staix/mcp-stdio` package. Invalid arguments name the field (for example, `query: expected string`) and malformed UTF-8 receives `-32700 Invalid UTF-8 input`. Initialize now prefers `2025-11-25` for unsupported versions, and the server also supports stateless `2026-07-28` discovery and per-request metadata. Both newer revisions return schema failures as tool errors, while earlier revisions retain JSON-RPC `-32602`. The core validates advertised schemas at startup and rejects NUL in argument property names. Tool handlers, #646 limits, and the confirmed-write observation retain their behavior. Refs #587.
 
 ## 0.41.0
 
