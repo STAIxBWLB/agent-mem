@@ -12,6 +12,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
+- Pin `@staix/cli-output` to 0.1.4 for compatibility with the coordinated agent-hub recovery update (agent-hub#1768). Default CLI output stays the same.
 - Local and remote realm admission and same-epoch placement writer renewal now run with existing amem reader sessions open. Initial placement activation still requires readers to close. Same-epoch renewal keeps the current checkpoint window. Use `--admit .` to select the current Git project. Refs #658.
 
 ### Fixed
