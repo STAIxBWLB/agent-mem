@@ -153,20 +153,14 @@ test("a corrupt hashed log row fails closed rather than becoming visible work st
 });
 
 test("same-epoch imported updates preserve numeric source-row order rather than random content hashes", async () => {
-  const f = await fixture();
-  await f.store.write("seed", { value: "unrelated" });
-  const [name, text] = logs(f.store.dir)[0]!, seed = JSON.parse(text.trim());
-  const oldBody = { schema: seed.schema, project: f.project, machine: seed.machine, at: 500, nonce: "0".repeat(32), list: "imported", fields: { value: "older" }, source: { source: "claude-mem:fixture", id: "9", machine: "source-device", at: 500 } };
-  const oldRow = { ...oldBody, id: hashJSON(oldBody) };
-  let latest: Record<string, unknown> | undefined;
-  for (let attempt = 1; attempt <= 1024; attempt++) {
-    const body = { ...oldBody, nonce: attempt.toString(16).padStart(32, "0"), fields: { value: "newer" }, source: { ...oldBody.source, id: "10" } };
-    const row = { ...body, id: hashJSON(body) };
-    if (row.id < oldRow.id) { latest = row; break; }
-  }
-  expect(latest).toBeDefined();
-  // Valid source rows deliberately have adverse hash order. Numeric source sequence, not hashes, decides latest.
-  appendFileSync(join(f.store.dir, "log", name), canonicalJSON(oldRow) + "\n" + canonicalJSON(latest) + "\n");
+  const f = await fixture(), machine = "a".repeat(16);
+  const oldBody = { schema: "agent-mem.work-list/v1", project: f.project, machine, at: 500, nonce: "0".repeat(32),
+    list: "imported", fields: { value: "older" }, source: { source: "claude-mem:fixture", id: "9", machine: "source-device", at: 500 } };
+  const latestBody = { ...oldBody, nonce: "0".repeat(31) + "1", fields: { value: "newer" }, source: { ...oldBody.source, id: "10" } };
+  const older = { ...oldBody, id: hashJSON(oldBody) }, latest = { ...latestBody, id: hashJSON(latestBody) };
+  // Both SHA order and physical append order favor source row 9. Numeric source order must pick row 10.
+  expect(latest.id < older.id).toBe(true);
+  appendFileSync(join(f.store.dir, "log", `${machine}.jsonl`), canonicalJSON(latest) + "\n" + canonicalJSON(older) + "\n", { mode: 0o600 });
   expect((await f.store.read("imported"))[0]!.fields.value).toBe("newer");
   f.store.rebuild();
   expect((await f.store.read("imported"))[0]!.fields.value).toBe("newer");
