@@ -82,6 +82,32 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     expect(child.exitCode, child.stderr.toString()).toBe(0);
     return child.stdout.toString().trim();
   };
+
+  test("a purge prerequisite floor stops N-1 before reader or writer admission", async () => {
+    const runner = fixture(), active = await createPlacementInspectionFixture();
+    clean.push(active.close);
+    writeFileSync(join(active.home, "formats.json"), canonicalJSON([{ surface: "home", minReader: currentVersion, since: "2026-11-29" }]) + "\n", { mode: 0o600 });
+    // N-1 does not know this intent. The existing floor must refuse before opening anything.
+    writeFileSync(join(active.home, "purge-intent.json"), "{}", { mode: 0o600 });
+    const before = active.snapshot();
+    const result = JSON.parse(run(runner, `
+const { openShardStore } = await import(${JSON.stringify(prev("src/memory/store.ts"))});
+const outcomes = [];
+for (const operation of ["read", "write"]) {
+  let store;
+  try {
+    store = openShardStore({ memoryDir: ${JSON.stringify(active.home)}, project: ${JSON.stringify(active.project)} });
+    if (operation === "read") store.list({ project: ${JSON.stringify(active.project)} });
+    else store.note(${JSON.stringify(inspectionNote("N-1 purge gate fixture", active.project))});
+    outcomes.push("admitted");
+  } catch (error) { outcomes.push(store ? "late refusal" : error.code); }
+  finally { store?.close(); }
+}
+console.log(JSON.stringify(outcomes));`));
+    expect(result).toEqual(["format_floor", "format_floor"]);
+    expect(active.snapshot()).toEqual(before);
+  }, 30_000);
+
   /** The previous release runs one ordinary hook: home-wide maintenance through stageHookCapture, then its drain for the same cwd. */
   const prevHook = (f: ReturnType<typeof fixture>, excerpt: string) => JSON.parse(run(f, `const { drainHookCaptures, stageHookCapture } = await import(${JSON.stringify(prev("src/hook-spool.ts"))});
 const options = { cwd: ${JSON.stringify(f.cwd)}, base: ${JSON.stringify(f.base)} };

@@ -1,3 +1,4 @@
+import { purgePublicationRefusal } from "./purge-intent.ts";
 /** Activated placement transport. The public sync entrypoint owns dispatch; this module never activates a profile. */
 import { createHash, randomBytes } from "node:crypto";
 import { constants, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync, type BigIntStats } from "node:fs";
@@ -91,6 +92,8 @@ function directory(file: string): void { const s = lstatSync(file); if (!s.isDir
 function emptyHistory(): ShardHistory { return { rows: new Map(), files: new Map(), origins: new Map(), manifests: new Map(), version: "v3" }; }
 /** Internal phase observer is a fault seam, not part of SyncOptions or the package barrel. */
 export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[]): Promise<SyncResult> {
+  const refusal = purgePublicationRefusal(store.profile.home);
+  if (refusal) return { ok: false, pushed: false, entries: 0, error: refusal };
   return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets).run();
 }
 
@@ -838,6 +841,8 @@ class PlacementTransport {
       installedGuard();
       this.lastPolicyCheckUnixMs=Date.now(); this.lastPolicyHash=material.bundle.root.policyHash;this.policyCheckSource="live";
       const participating=material.bundle.root.targets.map((target,index)=>({target,index})).filter(item=>item.target.publish);
+      const refusal = purgePublicationRefusal(this.home);
+      if (refusal) return this.result(false, this.attemptHash ? "unknown" : "not-needed", refusal);
       this.attempted=participating.length>0;
       // #626: a push moves advertised refs, so no later publication of this run may reuse the advertisement read before it.
       if(this.attempted)placementAdvertisement(this.opts)?.delete(this.url);

@@ -1,8 +1,9 @@
+import { PURGE_PUBLICATION_BLOCK_FILE, purgePending } from "./purge-intent.ts";
 /** Shared person-migration fences. No serialized value grants ownership. */
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { withProfileLock } from "./generation.ts";
-import { acquireMutation, type MutationHandle } from "./mutation.ts";
+import { withProfileLock, writeProfileJSON } from "./generation.ts";
+import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { generationSyncLock } from "./generation-sync.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";
 import { createPlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -51,4 +52,12 @@ export function withPlacementMutationFences<T>(home: string, directories: readon
 
 export function withPlacementCheckpointFences<T>(home: string, directories: readonly string[], work: FenceWork<T>): Promise<T> {
   return withPlacementMutationFences(home, directories, work, { surface: "checkpoint" });
+}
+
+
+/** Install before admitting the successor. The home-wide block survives intent cleanup. */
+export function writePurgePublicationBlock(home: string, mutation: MutationHandle): void {
+  assertMutationHandle(mutation, home);
+  if (!purgePending(home)) throw new Error("Purge publication block requires a pending local cut; use amem doctor to check the home before retrying.");
+  writeProfileJSON(join(home, PURGE_PUBLICATION_BLOCK_FILE), { schema: "agent-mem.purge-publication-block/v1" });
 }

@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -333,6 +334,7 @@ export class CandidateStore {
     return decodeCandidate(row, () => { this.skippedUnknownKinds++; });
   }
   put(rawInput: CandidateInput, verdict: CandidateVerdict, rawOrigin?: CandidateOrigin, screen?: (origin: CandidateOrigin) => boolean): string {
+    assertNoPendingPurge(this.dir);
     // `<private>` spans are never stored: dropped before the input is validated, hashed (so the id) or written.
     const input = stripPrivateDeep(rawInput);
     publicOnly(verdict); validate(input);
@@ -362,17 +364,20 @@ export class CandidateStore {
     }).immediate();
   }
   get(id: string, project: string): Candidate | undefined {
+    assertNoPendingPurge(this.dir);
     if (!candidateId(id) || !text(project, 400)) throw new Error("invalid candidate identity");
     this.prune();
     const row = this.db.query("SELECT * FROM candidates WHERE id = ? AND project IN (SELECT value FROM json_each(?))").get(id, this.scope(project)) as Parameters<CandidateStore["decode"]>[0] | null;
     return row ? this.decode(row) : undefined;
   }
   reviewedConsolidation(id: string, project: string): ConsolidationReview | undefined {
+    assertNoPendingPurge(this.dir);
     if (!candidateId(id) || !text(project, 400)) throw new Error("invalid candidate identity");
     const row = this.db.query("SELECT status, note_id FROM consolidation_reviews WHERE id = ? AND project IN (SELECT value FROM json_each(?))").get(id, this.scope(project)) as { status: ConsolidationReview["status"]; note_id: string | null } | null;
     return row ? { status: row.status, acceptedNoteId: row.note_id } : undefined;
   }
   list(filter: CandidateFilter): Candidate[] {
+    assertNoPendingPurge(this.dir);
     if (!text(filter.project, 400) || filter.status !== undefined && !["pending", "accepting", "accepted", "rejected", "all"].includes(filter.status) || filter.kind !== undefined && !KINDS.includes(filter.kind)) throw new Error("invalid candidate filter");
     const limit = filter.limit ?? CANDIDATE_RETENTION.count;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > CANDIDATE_RETENTION.count) throw new Error("candidate limit must be 1..500");
@@ -385,6 +390,7 @@ export class CandidateStore {
     return (this.db.query(`SELECT * FROM candidates WHERE ${where.join(" AND ")} AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, rowid DESC LIMIT ?`).all(...bind, JSON.stringify(KINDS), limit) as Parameters<CandidateStore["decode"]>[0][]).flatMap(row => this.decode(row) ?? []);
   }
   recordCounter(key: CounterKey, values: CounterValues, verdict: CandidateVerdict): string {
+    assertNoPendingPurge(this.dir);
     publicOnly(verdict); const normalized = counterKey(key);
     for (const value of [values.rendered, values.delivered, values.cited]) if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new Error("counter values must be nonnegative integers or unknown");
     this.prune(); const id = hash({ schema: "agent-mem.counter/v1", key: normalized });
@@ -394,12 +400,14 @@ export class CandidateStore {
     this.prune(); return id;
   }
   counters(project: string, entry?: string): Counter[] {
+    assertNoPendingPurge(this.dir);
     if (!text(project, 400) || entry !== undefined && !entryId(entry)) throw new Error("invalid counter filter");
     this.prune();
     const rows = this.db.query("SELECT * FROM counters WHERE project IN (SELECT value FROM json_each(?)) ORDER BY at DESC, rowid DESC").all(this.scope(project)) as { id: string; payload: string; at: number; rendered: number | null; delivered: number | null; cited: number | null }[];
     return rows.map(row => ({ id: row.id, key: JSON.parse(row.payload) as CounterKey, createdAt: new Date(row.at).toISOString(), rendered: row.rendered, delivered: row.delivered, cited: row.cited })).filter(row => !entry || row.key.entryId === entry);
   }
   reject(id: string, context: { project: string; actor: "person" | "agent"; verdict: CandidateVerdict }): void {
+    assertNoPendingPurge(this.dir);
     validActor(context.actor); publicOnly(context.verdict);
     this.db.transaction(() => {
       const candidate = this.get(id, context.project);
@@ -415,6 +423,7 @@ export class CandidateStore {
    * `restore`: when the row is already gone it is written back as pending with its original time, after the same identity and hash checks as a read.
    */
   reopen(id: string, context: { project: string; actor: "person" | "agent"; restore?: Candidate }): void {
+    assertNoPendingPurge(this.dir);
     validActor(context.actor);
     if (!candidateId(id) || !text(context.project, 400)) throw new Error("invalid candidate identity");
     this.db.transaction(() => {
@@ -439,9 +448,11 @@ export class CandidateStore {
   }
   /** Projects with candidates waiting for review, as stored (an alias key is not resolved here). */
   projects(): string[] {
+    assertNoPendingPurge(this.dir);
     return (this.db.query("SELECT DISTINCT project FROM candidates WHERE status IN ('pending', 'accepting') ORDER BY project").all() as { project: string }[]).map(row => row.project);
   }
   accept(id: string, context: CandidateAcceptance): CandidateAcceptanceResult {
+    assertNoPendingPurge(this.dir);
     validActor(context.actor); publicOnly(context.verdict);
     if (realPath(context.store.profile.home) !== realPath(this.dir) || typeof context.policy !== "function") throw new Error("candidate acceptance requires its memory store and a current host policy");
     return context.store.withDeferredPromotions(() => this.acceptDeferred(id, context));
@@ -608,6 +619,7 @@ export class CandidateStore {
   }
   /** Reserve before the optional callback, including failed attempts. No table is created on capture/MCP reads. */
   reserveConsolidationModel(inputBytes: number): boolean {
+    assertNoPendingPurge(this.dir);
     if (!Number.isSafeInteger(inputBytes) || inputBytes < 1 || inputBytes > 8192) throw Error("invalid model input budget");
     const at = this.now(); if (!Number.isFinite(at)) throw Error("model budget clock unavailable");
     const day = new Date(at).toISOString().slice(0, 10);

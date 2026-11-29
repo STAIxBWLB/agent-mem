@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { invalidateBriefCache } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -330,9 +331,11 @@ export class CaptureStore {
     return value.id;
   }
   private writable(): void {
+    assertNoPendingPurge(this.base);
     if (this.readOnly) throw new Error("capture store is read-only");
   }
   private checkReadBinding(): void {
+    assertNoPendingPurge(this.base);
     if (this.readOnly && resolveAlias(this.base, this.requestedKey) !== this.key) throw new Error("capture alias binding changed");
   }
 

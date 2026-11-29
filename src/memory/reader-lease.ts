@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readProfileJSON, writeProfileJSON } from "./generation.ts";
@@ -83,6 +84,7 @@ function removeGoneLeases(memoryDir: string, scope: LeaseScope, own: string): vo
 }
 
 function admitReader(memoryDir: string): void {
+  assertNoPendingPurge(memoryDir);
   // The profile lock is created under the same reader admission fence, then held across migration awaits.
   // Even a malformed or stale marker refuses admission; only the profile-lock owner may reclaim it.
   try {
@@ -108,6 +110,7 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
   // Host-only: the supplied hash must already describe this process's pinned native ps identity.
   const signature = inherited ?? options.signature ?? processSignature(pid);
   if (!signature) throw new Error("cannot establish reader lease identity");
+  assertNoPendingPurge(memoryDir);
   mkdirSync(memoryDir, { recursive: true, mode: 0o700 });
   // Pin the map key and renewal/verify/close closures to one physical home, not its caller spelling.
   memoryDir = realPath(memoryDir);

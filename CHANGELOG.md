@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- Added local purge admission and publication barriers for a future confirmed cut. Refs #189.
+
 ## 0.42.0
 
 ### Added
