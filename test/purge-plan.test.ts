@@ -9,7 +9,9 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hashJSON } from "../src/memory/generation.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
-import { planPurge } from "../src/memory/purge-plan.ts";
+import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
+import { openShardStore } from "../src/memory/store.ts";
 import { createPlacementInspectionFixture, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
 test("purge preview seals the exact target and promotion closure without modifying the home", async () => {
@@ -26,6 +28,10 @@ test("purge preview seals the exact target and promotion closure without modifyi
     expect(plan.source.generation).toBe(f.generation);
     const { seal, ...body } = plan;
     expect(seal).toBe(hashJSON(body));
+    expect(decodePurgePlan(JSON.stringify(plan))).toEqual(plan);
+    const changed = { ...body, source: { ...body.source, marker: "untrusted" } };
+    expect(() => decodePurgePlan(JSON.stringify({ ...changed, seal: hashJSON(changed) }))).toThrow("saved purge plan is invalid");
+    expect(() => decodePurgePlan(JSON.stringify({ ...body, seal: "0".repeat(64) }))).toThrow("saved purge plan is invalid");
     expect(JSON.stringify(plan)).not.toContain("synthetic purge target");
     expect(plan.next).toContain("Rotate or revoke");
     expect(f.snapshot()).toEqual(before);
@@ -109,3 +115,19 @@ test("matcher streams a capture database above 64 MiB and finds path-only and to
     expect(() => previewPurgeMatches(home, machine, "needle")).toThrow("Purge matcher input is unavailable");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("a saved purge plan revalidates under placement fences and refuses a new authored row", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const directories = f.capture().directories;
+    f.store.close();
+    const plan = decodePurgePlan(JSON.stringify(planPurge(f.home, { entryId: f.ids.project! })));
+    const check = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      revalidatePurgePlan(f.home, plan, owner).plan.remove);
+    expect(await check()).toEqual(plan.remove);
+    const opened = openShardStore({ memoryDir: f.home, project: f.project, deferPromotions: true });
+    try { opened.note(inspectionNote("new authored source", f.project)); }
+    finally { opened.close(); }
+    await expect(check()).rejects.toThrow("changed after preview");
+  } finally { f.close(); }
+}, 30_000);
