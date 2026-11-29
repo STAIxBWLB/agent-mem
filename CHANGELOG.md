@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- Every amem SQLite writer (curated index, search FTS, capture, candidates, work lists) now sets `journal_size_limit` to 4 MiB on open. A full index rebuild, a search resync and `close()` run a best-effort, non-blocking `wal_checkpoint(TRUNCATE)` that skips when a reader holds the WAL. Capture hooks only set the limit and never checkpoint. No file format or `INDEX_VERSION` change. Refs #687.
+
 ## 0.43.0
 
 ### Added

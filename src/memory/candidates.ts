@@ -1,6 +1,7 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
+import { boundWal, truncateWal } from "./sqlite-wal.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -292,6 +293,7 @@ export class CandidateStore {
     // `journal_mode = WAL` takes a lock that busy_timeout does not always wait for, so several processes opening a brand-new home at once (every `amem mcp` builds this store at
     // startup) can see "database is locked". It is retried for a bounded time: the first caller switches the mode, the others then find it already WAL.
     retryLocked(() => this.db.run("PRAGMA journal_mode = WAL"));
+    boundWal(this.db);
     this.db.run("CREATE TABLE IF NOT EXISTS candidates (id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note_id TEXT)");
     // F7 / AC4: when a candidate was first shown to the person. In place and nullable: an older database gains it here, and a reader without it treats every row as unshown.
     // Several processes open this store at once (every `amem mcp` builds it at startup), so the check and the ALTER are one immediate transaction: the loser waits, then sees the column.
@@ -302,7 +304,7 @@ export class CandidateStore {
     this.db.run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
     this.prune();
   }
-  close(): void { this.db.close(); }
+  close(): void { truncateWal(this.db, false); this.db.close(); }
   /** Keep only identity and disposition after payload retention, never source text or target lists. */
   private retainConsolidationReviews(): void {
     const overflow = this.db.query(`SELECT project, count(*) AS n FROM consolidation_reviews GROUP BY project HAVING count(*) > ?
