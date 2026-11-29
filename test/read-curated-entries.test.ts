@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { READ_CURATED_COPY_MAX_BYTES, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook } from "../src/memory/read-curated-entries.ts";
+import { READ_CURATED_COPY_MAX_BYTES, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFreshnessHook } from "../src/memory/read-curated-entries.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
@@ -225,6 +225,32 @@ test("#684: a throw while the copy is read still removes the private directory",
     expect(dir).not.toBe("");
     expect(existsSync(dir)).toBe(false);
   } finally { setReadCuratedAfterCopyHook(undefined); setReadCuratedAfterReadHook(undefined); writer.close(); }
+});
+
+test("#692: a segment tail with no newline beyond the budget is incomplete, and the scan reads at most the per-call cap", async () => {
+  const f = await fixture(false);
+  const logDir = join(f.base, "log"), segment = join(logDir, readdirSync(logDir).find(name => name.endsWith(".jsonl"))!);
+  appendFileSync(segment, "x".repeat(17 * 1024 * 1024)); // a partial line longer than the 16 MiB freshness budget
+  let left = -1; setReadCuratedFreshnessHook(bytes => { left = bytes; });
+  try {
+    const before = tree(f.base);
+    expect(await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).toEqual({ entries: new Map(), incomplete: true });
+    expect(tree(f.base)).toEqual(before);
+    expect(left).toBeGreaterThanOrEqual(0); // never more than the cap was read
+  } finally { setReadCuratedFreshnessHook(undefined); }
+}, 60_000);
+
+test("#692: a normal store stays fresh with one backward step per segment", async () => {
+  const f = await fixture(false);
+  const segments = ["log", "local"].flatMap(folder => { try { return readdirSync(join(f.base, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(f.base, folder, name)); } catch { return []; } });
+  const hashed = segments.reduce((sum, file) => sum + lstatSync(file).size, 0);
+  let left = -1; setReadCuratedFreshnessHook(bytes => { left = bytes; });
+  try {
+    expect((await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).incomplete).toBe(false);
+    const used = 16 * 1024 * 1024 - left;
+    expect(used).toBeGreaterThan(hashed);
+    expect(used).toBeLessThanOrEqual(hashed + segments.length * 65536);
+  } finally { setReadCuratedFreshnessHook(undefined); }
 });
 
 test("#680: bounds, gates and refusals", async () => {
