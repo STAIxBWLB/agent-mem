@@ -100,3 +100,5 @@ export { readRecordInstruction, RECORD_INSTRUCTION_FILE } from "./memory/record-
 export { groupByTask, taskGroupKey } from "./memory/task-group.ts";
 
 export { SKILL_NAMES, installSkills, exportSkills, skillRoot, type SkillAction, type SkillInstallReport } from "./skills-install.ts";
+// #680: read-only curated lookup by id for read-only hosts; its presence is the capability signal.
+export { readCuratedEntries, READ_CURATED_MAX_IDS, type ReadCuratedEntriesOptions, type ReadCuratedEntriesResult } from "./memory/read-curated-entries.ts";
