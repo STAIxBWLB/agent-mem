@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- `readCuratedEntries` now reads an index with pending WAL frames through a bounded private copy (main file plus `-wal`, at most 128 MiB per index and 256 MiB per call) in a fresh 0700 temporary directory outside the memory home, instead of answering `incomplete`. The sources must be private single-link regular files, a source stamp is checked before and after the copy and after the read, and the copy is removed on every path. The memory home stays byte- and mtime-identical. Refs #684.
+
 ## 0.43.0
 
 ### Added
