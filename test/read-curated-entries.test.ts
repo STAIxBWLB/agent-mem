@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
@@ -203,9 +203,9 @@ test("#684: an index over the per-index copy bound is incomplete without a copy"
     // A sparse main file larger than the bound: nothing is read from it.
     const big = join(f.root, "big.db"); writeFileSync(big, "", { mode: 0o600 }); truncateSync(big, READ_CURATED_COPY_MAX_BYTES + 1);
     writer.close();
-    const wal = readFileSync(`${index}-wal`);
+    // Closing the last connection may checkpoint and delete the WAL (Linux does): write a fixed non-empty private one instead.
     rmSync(index); renameSync(big, index);
-    writeFileSync(`${index}-wal`, wal.length ? wal : Buffer.from("x"), { mode: 0o600 });
+    writeFileSync(`${index}-wal`, Buffer.alloc(32, 1), { mode: 0o600 });
     let copied = false; setReadCuratedAfterCopyHook(() => { copied = true; });
     const dirsBefore = amemReadDirs();
     expect((await readCuratedEntries(f.base, [id], { policy: allow })).incomplete).toBe(true);
