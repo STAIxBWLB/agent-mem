@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.44.0
+
 ### Changed
 
 - Every amem SQLite writer (curated index, search FTS, capture, candidates, work lists) now sets `journal_size_limit` to 4 MiB on open. A full index rebuild, a search resync and `close()` run a best-effort, non-blocking `wal_checkpoint(TRUNCATE)` that skips when a reader holds the WAL. Capture hooks only set the limit and never checkpoint. No file format or `INDEX_VERSION` change. Refs #687.
@@ -12,6 +14,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - `readCuratedEntries` charges its backward newline scan to the same 16 MiB per-call freshness budget as prefix hashing, so a segment with a very long unterminated tail answers `incomplete: true` after reading at most that budget instead of scanning the whole file. No result-shape, write or rebuild change. Refs #692.
+
+### Compatibility with N-1 (0.43.0)
+
+- **Read-only host API.** `readCuratedEntries` keeps the same signature and result shape. Pending WAL frames are readable through the bounded private copy when it can be verified. A lookup that exceeds the freshness budget reports `incomplete: true` without refreshing the index.
+- **SQLite storage.** WAL limits and best-effort checkpoints use the existing database format and index version. Both releases can read the same databases.
 
 ## 0.43.0
 
