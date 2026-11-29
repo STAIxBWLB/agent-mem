@@ -12,6 +12,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
+- The `@staix/mcp-stdio` runtime dependency is pinned at exactly 0.5.0 (was 0.4.0). MCP refusals for an unknown argument now list the accepted field names or say no arguments are accepted. Hosts that pin mcp-stdio exactly should raise to 0.5.0 with the release that ships this. Task 493.
 - Added local purge admission and publication barriers for a future confirmed cut. Refs #189.
 
 ## 0.42.0
