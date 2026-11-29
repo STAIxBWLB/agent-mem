@@ -83,11 +83,12 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     return child.stdout.toString().trim();
   };
 
-  test("a purge prerequisite floor stops N-1 before reader or writer admission", async () => {
+  test("purge prerequisites stop N-1 before reader or writer admission", async () => {
     const runner = fixture(), active = await createPlacementInspectionFixture();
     clean.push(active.close);
     writeFileSync(join(active.home, "formats.json"), canonicalJSON([{ surface: "home", minReader: currentVersion, since: "2026-11-29" }]) + "\n", { mode: 0o600 });
-    // N-1 does not know this intent. The existing floor must refuse before opening anything.
+    // Releases with the intent barrier refuse on its presence before checking the format floor.
+    const hasPurgeBarrier = existsSync(resolve(root!, "src/memory/purge-intent.ts"));
     writeFileSync(join(active.home, "purge-intent.json"), "{}", { mode: 0o600 });
     const before = active.snapshot();
     const result = JSON.parse(run(runner, `
@@ -100,11 +101,15 @@ for (const operation of ["read", "write"]) {
     if (operation === "read") store.list({ project: ${JSON.stringify(active.project)} });
     else store.note(${JSON.stringify(inspectionNote("N-1 purge gate fixture", active.project))});
     outcomes.push("admitted");
-  } catch (error) { outcomes.push(store ? "late refusal" : error.code); }
+  } catch (error) { outcomes.push(store ? "late refusal" : error.code ?? error.message); }
   finally { store?.close(); }
 }
 console.log(JSON.stringify(outcomes));`));
-    expect(result).toEqual(["format_floor", "format_floor"]);
+    if (hasPurgeBarrier) {
+      expect(result).toEqual([expect.stringContaining("A local purge is pending"), expect.stringContaining("A local purge is pending")]);
+    } else {
+      expect(result).toEqual(["format_floor", "format_floor"]);
+    }
     expect(active.snapshot()).toEqual(before);
   }, 30_000);
 
