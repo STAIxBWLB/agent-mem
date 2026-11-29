@@ -1,4 +1,5 @@
-import { Database } from "bun:sqlite";
+// SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI would read the URI as a file name.
+import { constants as sqlite, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
@@ -109,7 +110,7 @@ function openIndex(file: string): Database | undefined {
   if (wal && !(wal.isFile() && wal.size === 0)) return undefined;
   let db: Database | undefined;
   try {
-    db = new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, { readonly: true } as ConstructorParameters<typeof Database>[1]);
+    db = new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
     db.query("SELECT 1 FROM sqlite_master LIMIT 1").get();
     return db;
   } catch { try { db?.close(); } catch { /* nothing to close */ } return undefined; }
