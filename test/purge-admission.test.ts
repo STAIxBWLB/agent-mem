@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { amemReaderVersion, assertPurgeFormatFloors } from "../src/memory/formats.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
-import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCKED, purgePublicationRefusal } from "../src/memory/purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePublicationRefusal } from "../src/memory/purge-intent.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { withPlacementActivationFences, writePurgePublicationBlock } from "../src/memory/sync-placement-activation-locks.ts";
@@ -82,6 +82,23 @@ test("doctor reports a pending purge and its recovery step without opening a sto
       purge: { status: "pending", file: PURGE_INTENT_FILE, next: expect.stringContaining("retain the barrier for recovery") },
     });
     expect(readdirSync(home)).toEqual([PURGE_INTENT_FILE]);
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    rmSync(home, { force: true, recursive: true });
+  }
+});
+
+test("doctor reports the manual remote move after the local publication block survives", async () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-purge-doctor-remote-"));
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = home;
+  try {
+    writeFileSync(join(home, PURGE_PUBLICATION_BLOCK_FILE), JSON.stringify({ schema: "agent-mem.purge-publication-block/v1" }));
+    const context = { cwd: home, env: {}, stdinTTY: false };
+    expect(await runCli(["doctor"], context)).toContain("Freeze writes to the old remote");
+    expect(JSON.parse(await runCli(["doctor", "--json"], context))).toMatchObject({
+      purge: { status: "remote-move-required", remote: "unreached", next: expect.stringContaining("Rotate or revoke") },
+    });
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     rmSync(home, { force: true, recursive: true });

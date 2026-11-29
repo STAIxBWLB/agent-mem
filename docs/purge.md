@@ -83,6 +83,14 @@ Once a person has established that a top-level staging entry is orphaned and not
 
 ## 5. The sync remote
 
+### After a local purge with a publication block
+
+When `amem doctor` reports `remote-move-required`, keep the old remote frozen. Verify that the sanitized successor covers every published realm, including unscoped and remote-only data, and seed a new private remote from the verified successor alone. Keep predecessor refs and old transport objects out of the seed. Rebind each participating home explicitly after preview and confirmation, then retire access to the old remote.
+
+The publication block is home-wide and persists across restarts. The regular `amem sync --remote` option cannot perform this move. The old remote, its refs and provider-retained copies remain unreached. Rotate or revoke the credential.
+
+### After masking or a manual home rebuild
+
 The remote keeps every published row in its history, and amem refuses a rewritten history by design: shard sync reports "remote history is not fast-forward" and generation sync reports "legacy main history is not fast-forward". Two ways out:
 
 - **New remote (recommended):** create a new private repository, point a cleaned home at it with `amem sync --remote <new-private-url>`, then delete the old repository at the host. Every other machine must also move to the new remote.

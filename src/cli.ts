@@ -81,7 +81,7 @@ import { markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
 import { listAgyReceiptLocations } from "./setup-drift.ts";
-import { PURGE_INTENT_FILE, purgePending } from "./memory/purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_REMOTE_MOVE, purgePending, purgePublicationRefusal } from "./memory/purge-intent.ts";
 import { doctorReport } from "./memory/doctor.ts";
 import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
@@ -965,10 +965,15 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
       return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
     }
+    const remoteMove = purgePublicationRefusal(where.home)
+      ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
+      : undefined;
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
       openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
-    return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));
+    if (options["--json"]) return JSON.stringify(remoteMove ? { ...report, purge: remoteMove } : report, null, 2);
+    const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
+    return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (sub === "purge") {
     const { planPurge } = await import("./memory/purge-plan.ts");
