@@ -32,7 +32,7 @@ test("help command and short flag show bounded command details", async () => {
 
 test("existing help contracts hold", async () => {
   expect(await runCli(["import", "claude-mem", "--help"], person)).toContain("--capture-days");
-  expect((await runCli(["ingest", "codex", "--help"], agent)).startsWith("▸ Usage\n  amem ingest codex|kimi|pi|qwen")).toBe(true);
+  expect((await runCli(["ingest", "codex", "--help"], agent)).startsWith("▸ Usage\n  amem ingest <kind>")).toBe(true);
   expect((await runCli(["list", "--help"], agent)).startsWith("▸ Usage\n  amem list")).toBe(true);
   // Positionals stop path resolution; an unknown command keeps the full list.
   expect((await runCli(["search", "capacity", "--help"], person)).startsWith("▸ Usage\n  amem search <words>")).toBe(true);

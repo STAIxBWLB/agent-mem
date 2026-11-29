@@ -26,6 +26,7 @@ import { nextSyncAt, readSyncState, remoteConfigured, syncDue, usableState } fro
 import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
+import { hostIngestSource } from "../ingest-hosts.ts";
 
 /**
  * F15, `amem doctor`: one report over the memory home. It writes nothing into the home. Every check that needs a store (the notes, the brief, the index proof) runs on a
@@ -38,7 +39,7 @@ import { readHookSpoolStatus } from "../hook-spool.ts";
 export type SectionStatus = "ok" | "attention" | "skipped" | "unavailable";
 export type Section<T extends object = Record<string, unknown>> = { status: SectionStatus } & T;
 export const DOCTOR_SCHEMA = "amem.doctor/v1";
-export const CLIS = ["claude", "codex", "kimi", "pi", "qwen"] as const;
+export const CLIS = ["claude", "codex", "kimi", "pi", "qwen", "gemini", "opencode", "agy"] as const;
 export type Cli = typeof CLIS[number];
 /** A CLI whose last capture is older than this is called stale. */
 export const CAPTURE_STALE_MS = 7 * 86400_000;
@@ -391,7 +392,7 @@ function captureSection(options: DoctorOptions): Section {
   const clis: Record<string, unknown> = {};
   const attention: string[] = [];
   for (const cli of CLIS) {
-    const phase = receiptPhase(options.home, cli), registered = phase === "applied", entry = here.get(cli), wide = machine.get(cli);
+    const phase = receiptPhase(options.home, cli), registered = phase === "applied" && cli !== "opencode" && cli !== "agy", entry = here.get(cli), wide = machine.get(cli);
     const last = entry?.last ?? null, state = stateOf(last, options.now);
     const wideLast = wide?.last ?? null, wideKnown = stateOf(wideLast, options.now);
     // A fresh row anywhere is definitive; stale or never is only known when every other shard was read.
@@ -405,9 +406,11 @@ function captureSection(options: DoctorOptions): Section {
     const needs = unsafeRoots.length > 0 || (registered ? decided !== "fresh" : decided === "stale");
     if (needs) attention.push(cli);
     const unusedHere = state !== "fresh" && machineState === "fresh";
-    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && decided === "never" ? captureHint(cli, registered, decided, "setup") : undefined;
+    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
+    // #647 condition 2: an OpenCode store with uncheckpointed WAL frames is skipped by ingest; doctor names that state, never content.
+    const source = cli === "opencode" ? hostIngestSource("opencode", env as NodeJS.ProcessEnv).state : undefined;
     clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
-      machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(hint ? { hint } : {}) };
+      machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(source === "wal_pending" ? { source: "wal pending: ingest waits until OpenCode checkpoints its database" } : {}), ...(hint ? { hint } : {}) };
   }
   return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis };
 }
@@ -505,7 +508,7 @@ function spoolSection(options: DoctorOptions): Section {
 /** F16: which CLIs ingest at SessionEnd (setup receipts), and the person-owned sync cadence. amem registers no sync hook (a hook may not do network work). */
 function cadenceSection(options: DoctorOptions): Section {
   const ingest: Record<string, string> = {};
-  for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" ? (cli === "claude" ? "hooks" : "session end") : "manual";
+  for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" && cli !== "opencode" && cli !== "agy" ? (cli === "claude" ? "hooks" : "session end") : "manual";
   const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home), options.now), next = nextSyncAt(state);
   const latest = readSyncStatus(options.home, options.now).operations
     .filter(op => op.state !== "running" && op.state !== "interrupted" && op.lastAliveUnixMs <= options.now)

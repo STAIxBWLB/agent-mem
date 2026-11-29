@@ -74,6 +74,34 @@
           "machineLastCaptureAt": null,
           "machineRows": 0,
           "hint": "run amem setup qwen --apply, or amem ingest qwen by hand"
+        },
+        "gemini": {
+          "hook": "manual",
+          "capture": "never",
+          "lastCaptureAt": null,
+          "rows": 0,
+          "machineCapture": "unknown",
+          "machineLastCaptureAt": null,
+          "machineRows": 0,
+          "hint": "run amem setup gemini --apply, or amem ingest gemini by hand"
+        },
+        "opencode": {
+          "hook": "manual",
+          "capture": "never",
+          "lastCaptureAt": null,
+          "rows": 0,
+          "machineCapture": "unknown",
+          "machineLastCaptureAt": null,
+          "machineRows": 0
+        },
+        "agy": {
+          "hook": "manual",
+          "capture": "never",
+          "lastCaptureAt": null,
+          "rows": 0,
+          "machineCapture": "unknown",
+          "machineLastCaptureAt": null,
+          "machineRows": 0
         }
       }
     },
@@ -111,14 +139,20 @@
         "codex": "manual",
         "kimi": "manual",
         "pi": "manual",
-        "qwen": "manual"
+        "qwen": "manual",
+        "gemini": "manual",
+        "opencode": "manual",
+        "agy": "manual"
       },
       "manual": [
         "claude",
         "codex",
         "kimi",
         "pi",
-        "qwen"
+        "qwen",
+        "gemini",
+        "opencode",
+        "agy"
       ],
       "sync": {
         "remote": "none",

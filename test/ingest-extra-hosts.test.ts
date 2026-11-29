@@ -1,0 +1,226 @@
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { ingestHost, OPENCODE_QUIET_MS, replayGemini } from "../src/ingest-hosts.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { realPath } from "../src/memory/platform.ts";
+
+// #647: synthetic host stores in a temp HOME only; no real user home is read.
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+const day = Math.floor(Date.now() / 86400000) * 86400000 - 86400000;
+const at = (minute: number) => new Date(day + minute * 60000).toISOString();
+const line = (value: unknown) => JSON.stringify(value) + "\n";
+const SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+function fixture() {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-host-ingest-"))); roots.push(root);
+  const home = join(root, "home"), cwd = join(root, "project"), other = join(root, "other"), base = join(root, "memory");
+  mkdirSync(home); mkdirSync(cwd); mkdirSync(other);
+  return { root, home, cwd, other, base, env: { HOME: home } as NodeJS.ProcessEnv };
+}
+function rows(f: ReturnType<typeof fixture>) {
+  const capture = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) });
+  try { return capture.rows({ limit: 100 }); } finally { capture.close(); }
+}
+const listing = (dir: string) => readdirSync(dir).sort();
+
+// --- Gemini -----------------------------------------------------------------------------------------------------
+function geminiSession(f: ReturnType<typeof fixture>, slug: string, origin: string, records: unknown[], name = "session-2026-11-27T10-00-aaaa1111.jsonl") {
+  const dir = join(f.home, ".gemini", "tmp", slug); mkdirSync(join(dir, "chats"), { recursive: true });
+  writeFileSync(join(dir, ".project_root"), origin);
+  const file = join(dir, "chats", name);
+  writeFileSync(file, records.map(line).join(""));
+  return file;
+}
+const header = (sessionId: string, extra: Record<string, unknown> = {}) => ({ sessionId, projectHash: "h".repeat(64), startTime: at(0), lastUpdated: at(1), kind: "main", ...extra });
+const gem = (id: string, type: "user" | "gemini", text: string, minute: number, extra: Record<string, unknown> = {}) => ({ id, timestamp: at(minute), type, content: [{ text }], ...extra });
+
+test("#647 AC1: gemini captures final messages once per session and message id; a second pass is a no-op", async () => {
+  const f = fixture();
+  const file = geminiSession(f, "proj", f.cwd, [header("s1"), gem("m1", "user", "public question", 1), gem("m2", "gemini", "public answer", 2,
+    { toolCalls: [{ id: "t1", name: "read_file", args: { path: "src/a.ts" }, status: "success" }] })]);
+  const first = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(first).toMatchObject({ imported: 3, errors: 0, unattributed: 0 });
+  expect(rows(f).map(row => [row.agent, row.event, row.excerpt])).toEqual([["gemini", "message", "public question"], ["gemini", "message", "public answer"], ["gemini", "function_call", JSON.stringify({ path: "src/a.ts" })]]);
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, read: 0, errors: 0 });
+  // Condition 1: a $set rewrite of the same messages adds no row; a new message adds exactly one.
+  writeFileSync(file, [header("s1"), { $set: { messages: [gem("m1", "user", "public question", 1), gem("m2", "gemini", "public answer", 2), gem("m3", "user", "public follow up", 3)] } }].map(line).join(""));
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 1 });
+  expect(rows(f)).toHaveLength(4);
+});
+
+test("#647 D4: gemini replays $rewindTo and $patch like the native loader", () => {
+  const replay = replayGemini([header("s"), gem("a", "user", "one", 1), gem("b", "gemini", "two", 2), gem("c", "user", "three", 3), { $rewindTo: "b" },
+    { $patch: { id: "a", content: [{ text: "one edited" }] } }, gem("d", "gemini", "four", 4), { $patch: { removeIds: ["d"] } }].map(line).join(""));
+  expect([...replay.messages.values()].map(message => [message.id, message.content[0].text])).toEqual([["a", "one edited"]]);
+});
+
+test("#647 D3: a gemini session in another project, with extra directories or no project root is skipped before any capture write", async () => {
+  const f = fixture();
+  geminiSession(f, "other", f.other, [header("s2"), gem("m1", "user", "elsewhere", 1)]);
+  geminiSession(f, "wide", f.cwd, [header("s3", { directories: [f.cwd, f.other] }), gem("m1", "user", "two dirs", 1)]);
+  const result = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(result).toMatchObject({ imported: 0, unattributed: 2 });
+  expect(rows(f)).toEqual([]);
+});
+
+test("#647 AC2: secrets, private spans and denied paths are dropped before the shard write; a corrupt line is skipped", async () => {
+  const f = fixture();
+  const file = geminiSession(f, "proj", f.cwd, [header("s4"), gem("m1", "user", `token ${SECRET}`, 1), gem("m2", "gemini", "keep <private>hidden detail</private> rest", 2), gem("m3", "user", "deny /secret/area/x.txt", 3)]);
+  writeFileSync(file, `${line(header("s4"))}{not json\n${[gem("m1", "user", `token ${SECRET}`, 1), gem("m2", "gemini", "keep <private>hidden detail</private> rest", 2), gem("m3", "user", "touch .env", 3)].map(line).join("")}`);
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env, policy: { denyPaths: [".env"] } });
+  const text = JSON.stringify(rows(f));
+  expect(text).not.toContain(SECRET); expect(text).not.toContain("hidden detail"); expect(text).not.toContain(".env");
+});
+
+test("#647: gemini Records are finality-unavailable, never staged", async () => {
+  const f = fixture();
+  geminiSession(f, "proj", f.cwd, [header("s5"), gem("m1", "gemini", "done\namem: decision | - | gemini answers carry no completion marker", 1)]);
+  const result = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(result.records).toMatchObject({ staged: 0, refused: { "finality-unavailable": 1 } });
+  expect(rows(f).some(row => row.event === "Record")).toBe(false);
+});
+
+test("#647: the gemini hook form ingests exactly its transcript_path", async () => {
+  const f = fixture();
+  const mine = geminiSession(f, "proj", f.cwd, [header("s6"), gem("m1", "user", "this session", 1)]);
+  geminiSession(f, "proj2", f.cwd, [header("s7"), gem("m1", "user", "another session", 1)], "session-other.jsonl");
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env, transcript: mine });
+  expect(rows(f).map(row => row.excerpt)).toEqual(["this session"]);
+});
+
+// --- OpenCode ---------------------------------------------------------------------------------------------------
+function opencode(f: ReturnType<typeof fixture>, sessions: { id: string; directory: string; updated: number; messages: { id: string; role: string; finish?: string; created: number; parts: Record<string, unknown>[] }[] }[]) {
+  const dir = join(f.home, ".local", "share", "opencode"); mkdirSync(dir, { recursive: true });
+  const db = new Database(join(dir, "opencode.db"));
+  db.run("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, time_updated INTEGER NOT NULL)");
+  db.run("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)");
+  db.run("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL)");
+  for (const session of sessions) {
+    db.query("INSERT INTO session VALUES (?, NULL, ?, ?)").run(session.id, session.directory, session.updated);
+    for (const message of session.messages) {
+      db.query("INSERT INTO message VALUES (?, ?, ?, ?)").run(message.id, session.id, message.created, JSON.stringify({ role: message.role, time: { created: message.created }, ...(message.finish ? { finish: message.finish } : {}) }));
+      message.parts.forEach((part, index) => db.query("INSERT INTO part VALUES (?, ?, ?, ?)").run(`${message.id}-p${index}`, message.id, session.id, JSON.stringify(part)));
+    }
+  }
+  db.close();
+  return dir;
+}
+
+test("#647 AC1 and condition 2: opencode reads a finished, quiet session without creating any file in its data directory", async () => {
+  const f = fixture(), now = day + 3600000, quiet = now - OPENCODE_QUIET_MS - 1;
+  const dir = opencode(f, [{ id: "ses1", directory: f.cwd, updated: quiet, messages: [
+    { id: "msg1", role: "user", created: quiet - 3000, parts: [{ type: "text", text: "public request" }] },
+    { id: "msg2", role: "assistant", finish: "stop", created: quiet - 2000, parts: [{ type: "text", text: "public reply\namem: decision | - | opencode records follow a finished stop message" }, { type: "tool", tool: "bash", state: { status: "completed", input: { command: "ls" } } }] },
+    { id: "msg3", role: "assistant", created: quiet - 1000, parts: [{ type: "text", text: "still streaming" }] },
+  ] }]);
+  const before = listing(dir);
+  const result = await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(listing(dir)).toEqual(before);
+  expect(result).toMatchObject({ imported: 3, errors: 0, records: { staged: 1 } });
+  expect(rows(f).map(row => row.excerpt)).not.toContain("still streaming");
+  expect(rows(f).filter(row => row.event === "Record").map(row => row.excerpt)).toEqual(["amem: decision | - | opencode records follow a finished stop message"]);
+  expect(await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now })).toMatchObject({ imported: 0, read: 0 });
+});
+
+test("#647 D4: an opencode session updated within the quiet delay waits; another project's session is unattributed", async () => {
+  const f = fixture(), now = day + 3600000;
+  opencode(f, [
+    { id: "busy", directory: f.cwd, updated: now - 1000, messages: [{ id: "b1", role: "assistant", finish: "stop", created: now - 2000, parts: [{ type: "text", text: "too fresh" }] }] },
+    { id: "away", directory: f.other, updated: now - OPENCODE_QUIET_MS * 2, messages: [{ id: "a1", role: "user", created: now - OPENCODE_QUIET_MS * 3, parts: [{ type: "text", text: "elsewhere" }] }] },
+  ]);
+  expect(await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now })).toMatchObject({ imported: 0, unattributed: 1 });
+  expect(rows(f)).toEqual([]);
+});
+
+test("#647 condition 2: an opencode store with pending WAL frames is reported, never read stale", async () => {
+  const f = fixture();
+  const dir = opencode(f, [{ id: "s", directory: f.cwd, updated: 1, messages: [] }]);
+  writeFileSync(join(dir, "opencode.db-wal"), "frames");
+  const result = await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(result).toMatchObject({ reason: "source_unavailable", remaining: true, imported: 0 });
+});
+
+// --- Antigravity ------------------------------------------------------------------------------------------------
+function agy(f: ReturnType<typeof fixture>, conversations: { id: string; uris: string[]; idle: boolean; steps: Record<string, unknown>[] }[]) {
+  const root = join(f.home, ".gemini", "antigravity-cli"); mkdirSync(join(root, "brain"), { recursive: true });
+  const db = new Database(join(root, "conversation_summaries.db"));
+  db.run("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, status TEXT)");
+  for (const conversation of conversations) {
+    db.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(conversation.id, JSON.stringify(conversation.uris), conversation.idle ? "CASCADE_RUN_STATUS_IDLE" : "CASCADE_RUN_STATUS_RUNNING");
+    const logs = join(root, "brain", conversation.id, ".system_generated", "logs"); mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "transcript.jsonl"), conversation.steps.map(line).join(""));
+  }
+  db.close();
+  return root;
+}
+const step = (index: number, type: string, status: string, content: string, extra: Record<string, unknown> = {}) => ({ step_index: index, source: "s", type, status, created_at: at(index), content, ...extra });
+
+test("#647 AC1: agy captures DONE steps of a one-workspace conversation and stages a Record only from an idle final response", async () => {
+  const f = fixture();
+  const root = agy(f, [{ id: "11111111-aaaa", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [
+    step(0, "USER_INPUT", "DONE", "public ask"),
+    step(1, "PLANNER_RESPONSE", "DONE", "calling a tool", { tool_calls: [{ name: "view_file", args: { Path: "src/a.ts" } }] }),
+    step(2, "PLANNER_RESPONSE", "RUNNING", "partial"),
+    step(3, "PLANNER_RESPONSE", "DONE", "final\namem: contract | - | agy records need a DONE step of an idle conversation"),
+  ] }]);
+  const before = listing(root);
+  const result = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(listing(root)).toEqual(before);
+  expect(result).toMatchObject({ errors: 0, records: { staged: 1 } });
+  expect(rows(f).map(row => row.excerpt)).not.toContain("partial");
+  expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, read: 0 });
+});
+
+test("#647 D3: an agy conversation with two workspaces, or another project's, is unattributed", async () => {
+  const f = fixture();
+  agy(f, [
+    { id: "22222222-bbbb", uris: [pathToFileURL(f.cwd).href, pathToFileURL(f.other).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "two roots")] },
+    { id: "33333333-cccc", uris: [pathToFileURL(f.other).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "other root")] },
+  ]);
+  expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, unattributed: 2 });
+  expect(rows(f)).toEqual([]);
+});
+
+test("#647: a missing host store is source_unavailable and opens no capture shard", async () => {
+  const f = fixture();
+  for (const kind of ["gemini", "opencode", "agy"] as const) expect(await ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ reason: "source_unavailable", imported: 0 });
+  expect(readdirSync(f.root)).not.toContain("memory");
+});
+
+test("#647: a warm no-op pass stays within the 150 ms p95 for every host", async () => {
+  const f = fixture(), now = day + 3600000;
+  geminiSession(f, "proj", f.cwd, [header("w"), ...Array.from({ length: 200 }, (_, i) => gem(`m${i}`, i % 2 ? "gemini" : "user", `message ${i}`, i))]);
+  opencode(f, [{ id: "w", directory: f.cwd, updated: now - OPENCODE_QUIET_MS * 2, messages: Array.from({ length: 200 }, (_, i) => ({ id: `m${i}`, role: i % 2 ? "assistant" : "user", ...(i % 2 ? { finish: "stop" } : {}), created: now - 600000 + i, parts: [{ type: "text", text: `message ${i}` }] })) }]);
+  agy(f, [{ id: "44444444-dddd", uris: [pathToFileURL(f.cwd).href], idle: true, steps: Array.from({ length: 200 }, (_, i) => step(i, i % 2 ? "PLANNER_RESPONSE" : "USER_INPUT", "DONE", `message ${i}`)) }]);
+  for (const kind of ["gemini", "opencode", "agy"] as const) {
+    await ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+    const times: number[] = [];
+    for (let i = 0; i < 20; i++) { const start = performance.now(); await ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env, now: () => now }); times.push(performance.now() - start); }
+    times.sort((a, b) => a - b);
+    expect(times[Math.ceil(times.length * 0.95) - 1]!, kind).toBeLessThanOrEqual(150);
+  }
+});
+
+test("#647 review: an opencode user message waits until a later assistant message has finished", async () => {
+  const f = fixture(), now = day + 3600000, quiet = now - OPENCODE_QUIET_MS - 1;
+  opencode(f, [{ id: "ses2", directory: f.cwd, updated: quiet, messages: [
+    { id: "u1", role: "user", created: quiet - 4000, parts: [{ type: "text", text: "answered ask" }] },
+    { id: "a1", role: "assistant", finish: "stop", created: quiet - 3000, parts: [{ type: "text", text: "done reply" }] },
+    { id: "u2", role: "user", created: quiet - 2000, parts: [{ type: "text", text: "unanswered ask" }] },
+    { id: "a2", role: "assistant", created: quiet - 1000, parts: [{ type: "text", text: "unfinished" }] },
+  ] }]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).map(row => row.excerpt)).toEqual(["answered ask", "done reply"]);
+});
+
+test("#647 review: a foreign gemini session is unattributed without opening a capture shard", async () => {
+  const f = fixture();
+  geminiSession(f, "other", f.other, [header("s9"), gem("m1", "user", "elsewhere", 1)]);
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, unattributed: 1, errors: 0 });
+  expect(readdirSync(f.root)).not.toContain("memory");
+});

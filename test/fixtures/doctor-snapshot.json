@@ -21,9 +21,12 @@
       "cadence": {
         "hint": "string",
         "ingest": {
+          "agy": "manual",
           "claude": "manual",
           "codex": "session end",
+          "gemini": "manual",
           "kimi": "manual",
+          "opencode": "manual",
           "pi": "manual",
           "qwen": "manual"
         },
@@ -50,6 +53,15 @@
       },
       "capture": {
         "clis": {
+          "agy": {
+            "capture": "never",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "never",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
           "claude": {
             "capture": "never",
             "hint": "string",
@@ -71,9 +83,28 @@
             "machineRows": "number",
             "rows": "number"
           },
+          "gemini": {
+            "capture": "never",
+            "hint": "string",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "never",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
           "kimi": {
             "capture": "never",
             "hint": "string",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "never",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
+          "opencode": {
+            "capture": "never",
             "hook": "manual",
             "lastCaptureAt": "null",
             "machineCapture": "never",
@@ -211,9 +242,12 @@
       },
       "cadence": {
         "ingest": {
+          "agy": "manual",
           "claude": "manual",
           "codex": "manual",
+          "gemini": "manual",
           "kimi": "manual",
+          "opencode": "manual",
           "pi": "manual",
           "qwen": "manual"
         },
@@ -239,6 +273,15 @@
       },
       "capture": {
         "clis": {
+          "agy": {
+            "capture": "never",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "string",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
           "claude": {
             "capture": "never",
             "hint": "string",
@@ -259,9 +302,28 @@
             "machineRows": "number",
             "rows": "number"
           },
+          "gemini": {
+            "capture": "never",
+            "hint": "string",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "string",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
           "kimi": {
             "capture": "never",
             "hint": "string",
+            "hook": "manual",
+            "lastCaptureAt": "null",
+            "machineCapture": "string",
+            "machineLastCaptureAt": "null",
+            "machineRows": "number",
+            "rows": "number"
+          },
+          "opencode": {
+            "capture": "never",
             "hook": "manual",
             "lastCaptureAt": "null",
             "machineCapture": "string",

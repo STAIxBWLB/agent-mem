@@ -162,6 +162,8 @@ export function restoreOwned(target: string, index: number, before: ConfigImage,
   if (sameImage(current, before)) return current;
   // Qwen keeps both managed surfaces in one settings file and one receipt image.
   if (target === "qwen" && index === 0) return restoreJsonHooks(before, after, restoreMcpOwned(target, before, after, current), true);
+  // #647: Gemini's settings.json holds the MCP entry and the SessionEnd capture hook.
+  if (target === "gemini" && index === 0) return restoreJsonHooks(before, after, restoreMcpOwned(target, before, after, current));
   if (index === 0) return restoreMcpOwned(target, before, after, current);
   if (target === "claude" || target === "codex") return restoreJsonHooks(before, after, current);
   if (target === "kimi") return restoreKimi(before, after, current);
@@ -171,7 +173,7 @@ export function restoreOwned(target: string, index: number, before: ConfigImage,
 }
 /** Only removal of an original/adopted hook needs receipt v2; added-only receipts remain v1-readable. */
 export function retiresOriginalHook(target: string, index: number, before: ConfigImage, after: ConfigImage): boolean {
-  if (target === "qwen" && index === 0 || ["claude", "codex"].includes(target) && index === 1) {
+  if ((target === "qwen" || target === "gemini") && index === 0 || ["claude", "codex"].includes(target) && index === 1) {
     const strict = target === "qwen";
     return added(hooks(json(after), strict), hooks(json(before), strict), row => row.id).length > 0;
   }
@@ -186,6 +188,10 @@ export function managedAfter(target: string, index: number, before: ConfigImage,
     const retired = added(hooks(json(after), true), hooks(json(before), true), row => row.id), installed = hooks(json(after), true);
     return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current)) && needed.every(row => live.some(value => value.id === row.id))
       && retired.every(row => live.filter(value => value.id === row.id).length <= installed.filter(value => value.id === row.id).length);
+  }
+  if (target === "gemini" && index === 0) {
+    const needed = added(hooks(json(before)), hooks(json(after)), row => row.id), live = hooks(json(current));
+    return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current)) && needed.every(row => live.some(value => value.id === row.id));
   }
   if (index === 0) return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current));
   if (target === "jcode") return jcodeHooksManaged(before, after, current);
@@ -238,6 +244,8 @@ export function amemCaptureCommand(command: string): { target: string; bun: stri
     }
     tokens.push(token);
   }
+  // #647: Gemini's form reads its SessionEnd stdin: `ingest gemini --hook-input --json`.
+  if (tokens[4] === "gemini" && tokens[5] === "--hook-input") tokens.splice(5, 1);
   const [bun, smol, entry, verb, target, json, ...rest] = tokens;
   if (!bun || !entry || !target || smol !== "--smol" || verb !== "ingest" || rest.length || (json !== undefined && json !== "--json")) return undefined;
   if (!bun.startsWith("/") || !entry.startsWith("/") || !entry.endsWith("/@staix/agent-mem/bin/amem.js") || !/^[a-z]+$/.test(target)) return undefined;
