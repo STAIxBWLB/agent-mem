@@ -263,6 +263,8 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   doctor: { group: "read", description: "Check this project's memory health, read-only",
     details: "Duplicates and stale notes, pending candidates, capture freshness per CLI, the brief's token cost, index equals rebuild, reader leases, the policy in effect, and ingest and sync cadence.",
     examples: ["amem doctor", "amem doctor --json"], options: { ...json("the doctor report"), "--verbose": flag("Show static notes and history lines (human output only)") } },
+  purge: { group: "maintenance", description: "Preview a local purge of an exact curated entry", args: [{ name: "id" }],
+    options: { ...json("the sealed purge preview"), "--match-file": path("Private file containing an exact capture and candidate text match") } },
   prune: { group: "maintenance", description: "Plan or apply exact-entry expiry in a generation", examples: ["amem prune --dry-run --cutoff 2026-01-01", "amem prune --apply --plan plan.json"], mutates: true,
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),

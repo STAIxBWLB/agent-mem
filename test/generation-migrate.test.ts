@@ -225,7 +225,7 @@ appendFileSync(${JSON.stringify(events)}, JSON.stringify({event:"exit",who:${JSO
 test("deactivation cannot switch the selector while its generation mutation fence is held", async () => {
   const { memoryDir } = fixture();
   const active = await migrate(options(memoryDir)), revision = selectorRevision(memoryDir);
-  const release = acquireMutation(active.profile.dir);
+  const release = acquireMutation(active.profile.dir, active.profile.dir);
   expect(release).toBeDefined();
   try {
     await expect(migrate(options(memoryDir, { mode: "deactivate" }))).rejects.toThrow("generation mutation lock is busy");

@@ -74,7 +74,7 @@ test("#658: local admission resolves cwd and commits while existing readers stay
 test("#658: both placement lock conflicts report the admission retry", async () => {
   const f = await inventoryFixture(1, undefined, true);
   for (const lock of [generationSyncLock, acquireMutation]) {
-    const release = lock(f.home);
+    const release = lock(f.home, f.home);
     expect(release).toBeFunction();
     try {
       await expect(applyRealmAdmission(f.home, "example.test/admission/busy", { mode: "apply" })).rejects.toMatchObject({

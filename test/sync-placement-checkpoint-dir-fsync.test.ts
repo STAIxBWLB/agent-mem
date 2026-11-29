@@ -65,12 +65,12 @@ async function fixture() {
   };
   const input = () => ({ binding, roots: measureSyncPlacementWriters([activationOwnRoot]).roots, requestId: sha("checkpoint request") });
   const checkpoint = (phase?: (phase: PlacementCheckpointPhase) => void) => {
-    const mutation = acquireMutation(f.base); if (!mutation) throw Error("isolated checkpoint mutation unavailable");
+    const mutation = acquireMutation(f.base, f.base); if (!mutation) throw Error("isolated checkpoint mutation unavailable");
     try { const plan = planPlacementCheckpoint(f.base, epochHash, input()); return applyPlacementCheckpoint(f.base, plan, input(), { mutation, assertCurrent() {}, ...(phase ? { phase } : {}) }); }
     finally { mutation(); }
   };
   const withMutation = <T>(work: (opts: { mutation: ReturnType<typeof acquireMutation> & {}; assertCurrent(): void }) => T): T => {
-    const mutation = acquireMutation(f.base); if (!mutation) throw Error("isolated checkpoint mutation unavailable");
+    const mutation = acquireMutation(f.base, f.base); if (!mutation) throw Error("isolated checkpoint mutation unavailable");
     try { return work({ mutation, assertCurrent() {} }); } finally { mutation(); }
   };
   return { ...f, epochHash, binding, remote, sync, inspect, note, input, checkpoint, withMutation, epochDir: join(f.base, "sync-placement", "epochs", epochHash) };

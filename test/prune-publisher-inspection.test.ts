@@ -25,7 +25,7 @@ function fixture() {
   for (const base of [home, dir]) write(join(base, "machine.json"), { id: machine, label: "inspection fixture" });
   write(join(dir, "generation.json"), generationDescriptor(generation)); write(join(dir, "migration-sources.json"), { schema: "agent-mem.migration-sources/v1", sources: [] });
   write(join(dir, "generation-seal.json"), { schema: "agent-mem.generation-seal/v1", generation, descriptorHash: hashJSON(generationDescriptor(generation)), sourceDigest: hashJSON({ sources: [] }) });
-  const profile = resolveShardProfile(home, { user: true }), handle = mutation.acquireMutation(dir); if (!handle) throw Error("fixture publisher lock unavailable"); cleanup.push(handle);
+  const profile = resolveShardProfile(home, { user: true }), handle = mutation.acquireMutation(dir, dir); if (!handle) throw Error("fixture publisher lock unavailable"); cleanup.push(handle);
   const log = join(dir, "log", machine + ".jsonl"), boundary = join(dir, "local", `publisher-boundary-${machine}.json`);
   const row = (at = "2026-10-31T00:00:00.000Z"): PruneRow => { const { id: _id, ...body } = { ...publicPruneGraph().manifest.prune, generation, machine, at }; return { ...body, id: pruneId(body) }; };
   const append = (value: unknown) => appendFileSync(log, canonicalJSON(value) + "\n", { mode: 0o600 });

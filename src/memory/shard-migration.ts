@@ -442,7 +442,7 @@ function lockDestinations(memoryDir: string, destinations: Iterable<Destination>
   try {
     for (const dir of [...destinations].map(destination => destinationDir(memoryDir, destination)).sort()) {
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const release = acquireMutation(dir);
+      const release = acquireMutation(dir, memoryDir);
       if (!release) throw new Error("curated shard writer lock is busy; retry the shard migration once that writer finishes");
       releases.push(release);
     }
@@ -524,13 +524,13 @@ export async function migrateShards(options: ShardMigrationOptions): Promise<Sha
   const initial = preflight(memoryDir, options, undefined, options.mode === "dry-run");
   if (options.mode === "dry-run") return { mode: options.mode, generation: initial.generation, active: initial.previous?.phase === "active", counts: counts(initial.plan), ...refusalSummary(initial.plan), consequence: CONSEQUENCE, ...removalEvidence(initial.previous) };
   const result = await withProfileLock(memoryDir, async () => {
-    const release = acquireMutation(memoryDir);
+    const release = acquireMutation(memoryDir, memoryDir);
     if (!release) throw new Error("legacy mutation lock is busy");
     let releaseOwn: (() => void) | undefined;
     let checked: ReturnType<typeof preflight>;
     try {
       if (initial.sourceGeneration) {
-        releaseOwn = acquireMutation(generationDir(memoryDir, initial.sourceGeneration));
+        releaseOwn = acquireMutation(generationDir(memoryDir, initial.sourceGeneration), memoryDir);
         if (!releaseOwn) throw new Error("selected generation mutation lock is busy");
       }
       checked = preflight(memoryDir, options, initial.generation);

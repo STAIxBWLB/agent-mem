@@ -29,7 +29,7 @@ function fixture() {
   const stamp = (name: string): PlacementActivationMarkerStamp => { const s = lstatSync(join(home, name), { bigint: true }); return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].map(String) as PlacementActivationMarkerStamp; };
   const body: PlacementActivationIntentBody = { schema: PLACEMENT_ACTIVATION_INTENT_SCHEMA, home, epoch, plan, roots: [join(home, "install")], previousProfile, previousShards,
     profileStamp: stamp("profile.json"), shardsStamp: stamp("shards.json"), floorHash: "4".repeat(64),inputHashes:{sourceHash:context.sourceHash,aliasesHash:context.aliasesHash,policyHash:context.policyHash} };
-  const intent = sealPlacementActivationIntent(body), mutation = acquireMutation(home); if (!mutation) throw Error("fixture home mutation unavailable"); cleanup.push(mutation);
+  const intent = sealPlacementActivationIntent(body), mutation = acquireMutation(home, home); if (!mutation) throw Error("fixture home mutation unavailable"); cleanup.push(mutation);
   return { home, body, intent, file: join(home, PLACEMENT_ACTIVATION_INTENT_FILE), proof: { mutation, assertCurrent() {} } };
 }
 function snapshot(home: string): Record<string, unknown> {
@@ -66,7 +66,7 @@ test("read is no-effect and initial write is immutable/idempotent without marker
   expect(readPlacementActivationIntent(f.home)).toBeUndefined(); writePlacementActivationIntent(f.home, f.intent, f.proof); f.proof.mutation();
   const before = snapshot(f.home); expect(readPlacementActivationIntent(f.home)).toEqual(f.intent); expect(snapshot(f.home)).toEqual(before);
   expect(readFileSync(join(f.home, "profile.json"))).toEqual(profile); expect(readFileSync(join(f.home, "shards.json"))).toEqual(shards); expect(existsSync(join(f.home, "formats.json"))).toBe(false);
-  const next = acquireMutation(f.home); if (!next) throw Error("replacement home fence unavailable"); cleanup.push(next);
+  const next = acquireMutation(f.home, f.home); if (!next) throw Error("replacement home fence unavailable"); cleanup.push(next);
   writePlacementActivationIntent(f.home, f.intent, { ...f.proof, mutation: next }); expect(readPlacementActivationIntent(f.home)).toEqual(f.intent);
   const changed = sealPlacementActivationIntent({ ...f.body, floorHash: "5".repeat(64) }), stable = snapshot(f.home);
   expect(code(() => writePlacementActivationIntent(f.home, changed, { ...f.proof, mutation: next }))).toBe("conflict"); expect(snapshot(f.home)).toEqual(stable);

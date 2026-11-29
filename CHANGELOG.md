@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- `amem purge <id>` previews a sealed local removal plan for split placement homes, with optional private-file matching in capture and candidates. Refs #189.
 - `CaptureStore.rowsFiltered` lets read-only hosts apply exact event, tool and time filters inside the existing capture window, before reading the matching row bodies. Existing `rows()`, capture storage and indexes stay unchanged. Refs #676.
 
 ### Changed

@@ -70,7 +70,7 @@ test("remote realm preview audits the frozen ref in the configured cache without
   expect(prepared.plan.keyHash.startsWith(shardKeyHash(remoteOnly))).toBe(true); expect(prepared.plan.remoteHead).toMatch(/^[a-f0-9]{40}$/);
   expect(prepared.plan.omitted).toBe(0); expect(prepared.packs.length).toBeGreaterThan(0);
   expect(existsSync(target)).toBe(false);
-  const held = acquireMutation(join(b.home, "shard-sync-placement")); expect(held).toBeTruthy();
+  const held = acquireMutation(join(b.home, "shard-sync-placement"), b.home); expect(held).toBeTruthy();
   try { await expect(prepareRemotePlacementRealm(b.home, remoteOnly, { visibility: async () => "private" })).rejects.toThrow("wait for it to finish"); }
   finally { held!(); }
   const receipt = JSON.stringify({ realm: prepared.plan.keyHash, head: prepared.plan.remoteHead, omitted: prepared.plan.omitted });

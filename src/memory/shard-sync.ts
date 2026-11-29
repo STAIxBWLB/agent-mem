@@ -566,7 +566,7 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
     if (await (opts.visibility ?? remoteVisibility)(url) !== "private") return fail("shard sync requires positively verified private remote visibility");
     check();
     if (!existsSync(root)) mkdirSync(root, { recursive: true, mode: 0o700 }); directory(root);
-    releaseTransport = acquireMutation(root); if (!releaseTransport) return fail("another shard sync mutation is running");
+    releaseTransport = acquireMutation(root, store.profile.home); if (!releaseTransport) return fail("another shard sync mutation is running");
     releaseSync = generationSyncLock(root); if (!releaseSync) return fail("another shard sync is running or its owner is unknown");
     if (!existing) {
       // No worktree or index from the legacy home is ever inherited by this private cache.
@@ -578,12 +578,12 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
     const fetchURLs = (await required(["remote", "get-url", "--all", "origin"], "shard sync fetch destination unavailable")).split("\n");
     const pushURLs = (await required(["remote", "get-url", "--push", "--all", "origin"], "shard sync push destination unavailable")).split("\n");
     if (fetchURLs.length !== 1 || fetchURLs[0] !== url || pushURLs.length !== 1 || pushURLs[0] !== url) refuse("shard sync refuses differing or multiple remote destinations");
-    homeMutation = v2 ? acquireMutation(store.profile.home) : undefined;
+    homeMutation = v2 ? acquireMutation(store.profile.home, store.profile.home) : undefined;
     if (v2 && !homeMutation) refuse("another home selection mutation is running");
     if (homeMutation) releases.push(homeMutation);
     // Cooperating source writers stay excluded across remote reads and final imports. No nested withMutation calls.
     for (const target of [...targets].sort((a, b) => a.store.dir < b.store.dir ? -1 : 1)) {
-      const release = acquireMutation(target.store.dir); if (!release) refuse(`${shardSyncLabel(target.realm)}: another source mutation is running`); releases.push(release); target.mutation=release;
+      const release = acquireMutation(target.store.dir, store.profile.home); if (!release) refuse(`${shardSyncLabel(target.realm)}: another source mutation is running`); releases.push(release); target.mutation=release;
       if (v2) ensurePublisherBoundary(target.store.profile,release);
     }
     releaseCurated = store.beginCuratedCacheUpdate();

@@ -188,7 +188,7 @@ for(const pending of ["publication","append","source"] as const)test("renewal re
     }finally{store.close();}
   }else if(pending==="append"){
     const capture=captureSyncPlacementContext(f.base,{attest:()=>activePlacementWriterContext(f.base,activationOwnRoot).attest()}),row=[...capture.rows.values()].find(r=>r.key.id===f.declined)!;
-    const mutation=acquireMutation(f.base);if(!mutation)throw Error("fixture mutation unavailable");
+    const mutation=acquireMutation(f.base, f.base);if(!mutation)throw Error("fixture mutation unavailable");
     try{expect(()=>appendPlacementEvent(f.base,f.epoch,{kind:"hold",requestId:"a".repeat(64),effectHash:"b".repeat(64),key:row.key,sourcePlacement:"synced",reason:"personal-data"},f.epoch,{mutation,assertCurrent(){},phase(stage){if(stage==="intent-fsync")throw Error("isolated retained append");}})).toThrow();}finally{mutation();}
     expect(readPlacementJournal(f.base,f.epoch).pending).toBe(true);
   }else{

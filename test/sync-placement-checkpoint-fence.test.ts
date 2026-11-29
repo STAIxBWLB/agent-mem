@@ -93,7 +93,7 @@ test("#578: a reader that starts while the checkpoint holds the profile lock is 
 test("#578: the checkpoint busy refusal names its own next step, and a marked CLI prints it instead of the masked line", async () => {
   const f = await fixture(); expect((await f.sync()).ok).toBe(true);
   const preview = await previewPlacementCheckpoint(f.base, f.opts);
-  const held = acquireMutation(f.base); expect(held).toBeTruthy();
+  const held = acquireMutation(f.base, f.base); expect(held).toBeTruthy();
   try {
     const error = await confirmPlacementCheckpoint(f.base, preview, f.opts).catch(caught => caught);
     expect(error).toBeInstanceOf(PlacementInventoryFenceError);

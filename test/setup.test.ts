@@ -1160,7 +1160,7 @@ test("#659 AC2: setup all --apply refreshes an existing console manifest from th
 test("#659 AC2: console refresh and explicit undo share the manifest mutation lock", () => {
   const f = fixture(), env = { ...f.env, AGENTHUB_HOME: join(f.home, "hub") };
   const { file } = consoleSetup("apply", env);
-  const release = acquireMutation(dirname(file));
+  const release = acquireMutation(dirname(file), dirname(file));
   expect(release).toBeFunction();
   try {
     expect(() => consoleSetup("apply", env, undefined, { existingOnly: true })).toThrow("console setup is busy");

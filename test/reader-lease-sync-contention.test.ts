@@ -11,7 +11,7 @@ test("F1 opening and closing a reader stays below 100ms while sync owns the data
   const home = mkdtempSync(join(tmpdir(), "amem-lease-sync-"));
   try {
     const seed = new MemoryStore({ home }); seed.close();
-    const release = acquireMutation(join(home, "memory")); expect(release).toBeDefined();
+    const release = acquireMutation(join(home, "memory"), join(home, "memory")); expect(release).toBeDefined();
     try {
       const start = performance.now();
       const reader = new MemoryStore({ home }); reader.close();
@@ -34,7 +34,7 @@ test("F1 renewal and close do not wait on a network-held sync mutation lock", ()
     const readers = join(memory, "readers"), path = join(readers, readdirSync(readers)[0]!);
     const prior = JSON.parse(readFileSync(path, "utf8"));
     writeProfileJSON(path, { ...prior, renewedAt: "2000-01-01T00:00:00.000Z" });
-    const release = acquireMutation(memory); expect(release).toBeDefined();
+    const release = acquireMutation(memory, memory); expect(release).toBeDefined();
     try {
       const start = performance.now(); renew!();
       expect(JSON.parse(readFileSync(path, "utf8")).renewedAt).not.toBe("2000-01-01T00:00:00.000Z");

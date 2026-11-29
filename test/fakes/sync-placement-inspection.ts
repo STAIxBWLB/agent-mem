@@ -110,7 +110,7 @@ export async function createPlacementInspectionFixture(options: InspectionFixtur
     // Fixture-only stand-in for the separately person-authorized activation writer.
     writeFileSync(join(home, "profile.json"), json(profile), { mode: 0o600 });
     writeFileSync(join(home, "shards.json"), json({ ...oldShards, schema: PLACEMENT_SHARDS_SCHEMA, selectorRevision: hashJSON(profile), publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }), { mode: 0o600 });
-    const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home);
+    const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home, home);
     if (!mutation) throw Error("isolated fixture mutation unavailable");
     try { ensurePlacementFence(home, epochHash, { mutation, assertCurrent: proof.assertCurrent }); } finally { mutation(); }
     store = openShardStore({ memoryDir: home, project, deferPromotions: true, now: () => clock.now, ttlMs: 1000 });

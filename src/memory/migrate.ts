@@ -132,7 +132,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrationResult>
           const safeDirectory = (path: string) => existsSync(path) && lstatSync(path).isDirectory() && !lstatSync(path).isSymbolicLink();
           if (safeDirectory(parent) && safeDirectory(initial.dir) && existsSync(file) && lstatSync(file).isFile() && !lstatSync(file).isSymbolicLink()) {
             let unavailable = false;
-            try { releaseGeneration = acquireMutation(initial.dir); } catch { unavailable = true; }
+            try { releaseGeneration = acquireMutation(initial.dir, memoryDir); } catch { unavailable = true; }
             if (!unavailable && !releaseGeneration) throw new Error("generation mutation lock is busy");
           }
           if (readSelector(memoryDir).revision !== initial.selectorRevision) return changed();
@@ -167,7 +167,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrationResult>
         if (!existing || existing.id !== machine.id || typeof existing.label !== "string") return changed();
         generationMachine = { id: machine.id, label: existing.label };
       }
-      const releaseLegacy = acquireMutation(memoryDir);
+      const releaseLegacy = acquireMutation(memoryDir, memoryDir);
       if (!releaseLegacy) throw new Error("legacy mutation lock is busy");
       let sources: SourcePrefix[], legacyCommit: string | undefined;
       try {
@@ -200,7 +200,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrationResult>
       || canonicalJSON(readProfileJSON(join(dir, "machine.json"))) !== canonicalJSON(journal.machine) || journal.machine.id !== machine.id) return changed();
     verifySources(memoryDir, journal.generation, journal.sources, journal.legacyCommit);
     const profile: BoundProfile = { kind: "generation", home: memoryDir, dir, generation: journal.generation, selectorRevision: journal.selectorRevision };
-    const releaseGeneration = acquireMutation(dir);
+    const releaseGeneration = acquireMutation(dir, memoryDir);
     if (!releaseGeneration) throw new Error("generation mutation lock is busy");
     try {
       if (journal.phase !== "sealed" && journal.phase !== "active") writeSources(memoryDir, journal);

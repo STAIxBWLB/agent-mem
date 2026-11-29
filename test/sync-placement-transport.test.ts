@@ -114,7 +114,7 @@ async function fixture(options: FixtureOptions = {}) {
   // A fixture of the separately authorized future marker writer. No production activation API is implied.
   writeFileSync(join(home, "profile.json"), json(profile), { mode: 0o600 });
   writeFileSync(join(home, "shards.json"), json({ ...oldShards, schema: PLACEMENT_SHARDS_SCHEMA, selectorRevision: hashJSON(profile), publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }), { mode: 0o600 });
-  const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home); if (!mutation) throw Error("synthetic home mutation unavailable");
+  const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home, home); if (!mutation) throw Error("synthetic home mutation unavailable");
   try { ensurePlacementFence(home, epochHash, { mutation, assertCurrent: proof.assertCurrent }); } finally { mutation(); }
   const store = openShardStore({ memoryDir: home, project, deferPromotions: true, now: () => clock.now, ttlMs: 1000 }); cleanup.push(() => store.close());
   const opts = (remote: string): SyncOptions => ({ remote, visibility: async () => "private", placementAttestation: port.attest, policyVersion: port.policyVersion });
@@ -1019,7 +1019,7 @@ test("#426: a writer-install change refuses as category writer-pin", async () =>
   expect(result.placementPublication?.refusal?.category).toBe("writer-pin"); expect(result.error).toContain("upgrade it to the pinned version"); expect(final.category).toBe("writer-pin");
 }, 120_000);
 test("#426: a held home mutation refuses as category lock", async () => {
-  const { result, final } = await refusal((f, remote) => f.opts(remote), f => { const held = acquireMutation(f.home); if (!held) throw Error("synthetic lock unavailable"); return held; });
+  const { result, final } = await refusal((f, remote) => f.opts(remote), f => { const held = acquireMutation(f.home, f.home); if (!held) throw Error("synthetic lock unavailable"); return held; });
   expect(result.placementPublication?.refusal?.category).toBe("lock"); expect(final.category).toBe("lock");
 }, 120_000);
 test("#426: an unknown error keeps the generic message with category other and its phase", async () => {

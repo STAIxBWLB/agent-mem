@@ -26,7 +26,7 @@ function fixture(){
   cleanup.push(()=>fs.rmSync(home,{recursive:true,force:true}));
   const stat=fs.statSync(home,{bigint:true}),binding:WriterHistoryBinding={epochHash:"a".repeat(64),activationHash:"b".repeat(64),homeHash:hashJSON([home,String(stat.dev),String(stat.ino),String(stat.uid)]),generation:"c".repeat(32),initialLocatorHash:"d".repeat(64)};
   let epoch=home;for(const part of ["sync-placement","epochs",binding.epochHash]){epoch=join(epoch,part);fs.mkdirSync(epoch,{mode:0o700});}
-  const mutation=acquireMutation(home);if(!mutation)throw Error("isolated home lock unavailable");cleanup.push(mutation);
+  const mutation=acquireMutation(home, home);if(!mutation)throw Error("isolated home lock unavailable");cleanup.push(mutation);
   const opts:WriterHistoryOptions={mutation,assertCurrent(){}};
   const intent=(sequence=1):WriterRenewalIntent=>{
     const old=readWriterHistory(home,binding),root="/fixture/writer";
@@ -124,7 +124,7 @@ for(const phase of ["intent-published","revision-written","revision-fsync","comm
   const run=()=>{writeWriterRenewalIntent(f.home,intent,opts);writeWriterRevision(f.home,intent,opts);appendWriterCommit(f.home,intent,opts);};
   expect(run).toThrow(SharedWriterRevisionError);expect(failed).toBe(true);
   // A fresh LIVE handle must fsync complete-looking bytes, not merely compare their content.
-  f.mutation();const next=acquireMutation(f.home);if(!next)throw Error("isolated replacement owner unavailable");cleanup.push(next);
+  f.mutation();const next=acquireMutation(f.home, f.home);if(!next)throw Error("isolated replacement owner unavailable");cleanup.push(next);
   const original=fs.fsyncSync;let syncs=0;const spy=spyOn(fs,"fsyncSync").mockImplementation(fd=>{syncs++;return original(fd);});
   try{const recovery={mutation:next,assertCurrent(){}};writeWriterRenewalIntent(f.home,intent,recovery);writeWriterRevision(f.home,intent,recovery);appendWriterCommit(f.home,intent,recovery);clearWriterRenewalIntent(f.home,intent,recovery);expect(syncs).toBeGreaterThan(0);}finally{spy.mockRestore();}
   expect(readWriterHistory(f.home,f.binding).sequence).toBe(1);expect(fs.readFileSync(f.log)).toEqual(encode(intent.commit));
