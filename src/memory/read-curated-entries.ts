@@ -27,8 +27,11 @@ export interface ReadCuratedEntriesResult { entries: Map<string, View>; incomple
 export const READ_CURATED_MAX_IDS = 256;
 const MAX_SHARDS = 64;
 
-/** Bytes hashed to prove an index current; beyond it the index counts as stale (the bound the plan review set). */
+/** Bytes one call may read to prove its indexes current: newline scans and prefix hashes share it (#692); beyond it a store counts as stale. */
 const FRESHNESS_HASH_BYTES = 16 * 1024 * 1024;
+/** Test seam (#692): the freshness bytes a call has left when it returns. */
+let freshnessLeft: ((bytes: number) => void) | undefined;
+export function setReadCuratedFreshnessHook(hook: ((bytes: number) => void) | undefined): void { freshnessLeft = hook; }
 /** #684: bytes (main file plus `-wal`) one index may copy to read pending WAL frames, and the total one call may copy. */
 export const READ_CURATED_COPY_MAX_BYTES = 128 * 1024 * 1024;
 export const READ_CURATED_COPY_CALL_MAX_BYTES = 256 * 1024 * 1024;
@@ -58,6 +61,7 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
     if (read === undefined) { incomplete = true; continue; }
     for (const view of read) if (!found.has(view.id)) found.set(view.id, view);
   }
+  freshnessLeft?.(budget.bytes);
   for (const id of wanted) {
     const view = found.get(id);
     // Screened exactly as returned; a declined view is absent, indistinguishable from a missing one.
@@ -139,8 +143,12 @@ function prefixHash(file: string, length: number, budget: { bytes: number }): st
     return createHash("sha256").update(bytes).digest("hex");
   } finally { closeSync(fd); }
 }
-/** The complete-line length of a segment now; a trailing partial line is not yet indexable, so it does not make the index stale. */
-function completeLength(file: string): number | undefined {
+/**
+ * The complete-line length of a segment now; a trailing partial line is not yet indexable, so it does not make the index stale.
+ * #692: every backward step is charged (bytes actually read) to the per-call budget that prefix hashing also draws from; when the next step
+ * would exceed what is left, nothing more is read and the length is unknown, so the caller reports the store stale.
+ */
+function completeLength(file: string, budget: { bytes: number }): number | undefined {
   try {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink()) return undefined;
@@ -150,7 +158,11 @@ function completeLength(file: string): number | undefined {
       // Scan back for the last newline in bounded steps.
       const chunk = Buffer.alloc(65536);
       for (let end = stat.size; end > 0;) {
-        const start = Math.max(0, end - chunk.length), n = readSync(fd, chunk, 0, end - start, start);
+        const start = Math.max(0, end - chunk.length);
+        if (end - start > budget.bytes) return undefined;
+        const n = readSync(fd, chunk, 0, end - start, start);
+        budget.bytes -= n;
+        if (n <= 0) return undefined;
         const at = chunk.subarray(0, n).lastIndexOf(10);
         if (at >= 0) return start + at + 1;
         end = start;
@@ -174,7 +186,7 @@ function indexFresh(db: Database, source: Source, budget: { bytes: number }): bo
     const byFile = new Map(recorded.map(row => [row.file, row]));
     if (recorded.some(row => !files.includes(row.file))) return false;
     for (const file of files) {
-      const length = completeLength(join(source.dir, file));
+      const length = completeLength(join(source.dir, file), budget);
       if (length === undefined) return false;
       const row = byFile.get(file);
       if (!row) { if (length > 0) return false; continue; }
