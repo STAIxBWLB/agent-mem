@@ -1,8 +1,9 @@
+import { purgeSurvivorSegments } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { openPurgeMatcher, previewPurgeMatches, type PurgeSidecarMatch, type PurgeSidecarSource } from "./purge-matcher.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources, type PlacementSourcePreview } from "./sync-placement-capture.ts";
+import { previewOwnedSyncPlacementSources, previewSyncPlacementSources, type PlacementReplaySegment, type PlacementSourcePreview } from "./sync-placement-capture.ts";
 import { placementCheckpointPending } from "./sync-placement-checkpoint-storage.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { readPlacementJournal, placementWriterJournalToken } from "./sync-placement-journal-storage.ts";
@@ -108,12 +109,13 @@ export function planPurge(home: string, input: { entryId: string; matchFile?: st
 }
 
 /** Re-read the approved curated closure while holding the placement activation owner capability. */
-export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner): ReturnType<typeof collectPurgeSources> {
-  const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner), approved.entryId);
+export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner) {
+  const segments: PlacementReplaySegment[] = [];
+  const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge with the full entry ID to review the current plan.");
   }
-  return current;
+  return { ...current, survivors: purgeSurvivorSegments(segments, current.plan.remove) };
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */

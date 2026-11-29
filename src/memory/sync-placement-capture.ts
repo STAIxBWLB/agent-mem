@@ -66,6 +66,15 @@ export function placementCaptureContextHash(capture:Pick<PlacementCapture,"conte
 export interface PlacementActivationMarkerSnapshot {
   profileText: string; shardsText: string; profileStamp: [string,string,string,string,string]; shardsStamp: [string,string,string,string,string];
 }
+/** Verified segments are exposed only to the local purge owner while its placement fences are held. */
+export interface PlacementReplaySegment {
+  realm: PlacementRealm;
+  source: PlacementPublicationSource["source"];
+  path: string;
+  bytes: Buffer;
+}
+type RetainReplaySegment = (segment: PlacementReplaySegment) => void;
+
 /** Source facts only: no writer attestation, quiescence claim or effect authority. */
 export interface PlacementSourcePreview {
   home: string; base: Omit<SyncPlacementActivationContext, "writers" | "legacySyncQuiesced">;
@@ -93,7 +102,7 @@ export const PLACEMENT_METADATA_OBJECTS_TOTAL = 4096;
  * realms) and 64 MiB/20000 source rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
  * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
-function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner): Generator<void, PlacementSourcePreview, void> {
+function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment): Generator<void, PlacementSourcePreview, void> {
   let selection: PlacementRealm[] | undefined;
   if (selected !== undefined) {
     if (!Array.isArray(selected) || types.isProxy(selected)) fail();
@@ -277,6 +286,12 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
         presence.set(entry.id, coalesceGenerationSource(presence.get(entry.id), entry, segment));
       }
     }
+    if (retainReplaySegment) {
+      for (const segment of segments) {
+        if (segment.tailBytes || (segment.source !== "generation" && segment.source !== "legacy-local" && segment.source !== "legacy-main")) fail();
+        retainReplaySegment({ realm: identity, source: segment.source, path: segment.path, bytes: segment.bytes });
+      }
+    }
     for (const source of special.values()) {
       yield;
       if (presence.has(source.key.id)) fail();
@@ -328,8 +343,8 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     directories: directories.sort(), prefixes, rows, specialRows, sourceRowsByRealm };
 }
 /** The synchronous activation and preview APIs drain the identical source steps without scheduling changes. */
-function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner): PlacementSourcePreview {
-  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner);
+function sourcePreview(home: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?: PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment): PlacementSourcePreview {
+  const steps = sourcePreviewSteps(home, selected, pending, policyVersion, ownerProof, sourceOwner, retainReplaySegment);
   let next = steps.next(); while (!next.done) next = steps.next(); return next.value;
 }
 /** The transport releases its caller's event loop between bounded source collection steps. */
@@ -362,11 +377,11 @@ export function previewSelectedSyncPlacementSources(home: string, selected: read
   }
 }
 /** Internal renewal inventory under the exact live home/profile/mutation owner; no marker virtualization. */
-export function previewOwnedSyncPlacementSources(home:string,owner:PlacementActivationOwner):PlacementSourcePreview {
-  assertPlacementActivationOwner(owner,home);return previewSources(home,owner);
+export function previewOwnedSyncPlacementSources(home:string,owner:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment):PlacementSourcePreview {
+  assertPlacementActivationOwner(owner,home);return previewSources(home,owner,retainReplaySegment);
 }
-function previewSources(home:string,owner?:PlacementActivationOwner):PlacementSourcePreview {
-  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner); preview.assertSourcesUnchanged(); return preview; }
+function previewSources(home:string,owner?:PlacementActivationOwner,retainReplaySegment?: RetainReplaySegment):PlacementSourcePreview {
+  try { assertPlacementRuntime(home); const preview = sourcePreview(home,undefined,[],undefined,undefined,owner,retainReplaySegment); preview.assertSourcesUnchanged(); return preview; }
   catch (error) {
     if (error && typeof error === "object" && !types.isProxy(error)) {
       if (error instanceof SyncPlacementJournalError) throw error;

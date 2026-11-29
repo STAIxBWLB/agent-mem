@@ -8,6 +8,7 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hashJSON } from "../src/memory/generation.ts";
+import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
@@ -116,6 +117,25 @@ test("matcher streams a capture database above 64 MiB and finds path-only and to
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test("purge replay removes every verified occurrence and preserves survivor bytes", () => {
+  const target = { id: "target", text: "redact this" };
+  const remove = [{ id: target.id, rowHash: hashJSON(target) }];
+  const first = ' { "id": "a", "text": "한글" }\n';
+  const second = '{"text":"keep","id":"b"}\r\n';
+  const segment = { realm: { scope: "user" as const }, source: "generation" as const, path: "log/peer.jsonl" };
+  const input = [
+    { ...segment, bytes: Buffer.from(first + JSON.stringify(target) + "\n" + second) },
+    { ...segment, source: "legacy-main" as const, bytes: Buffer.from(JSON.stringify(target) + "\n" + second) },
+  ];
+  const result = purgeSurvivorSegments(input, remove);
+  expect(result).toEqual([
+    { ...input[0]!, bytes: Buffer.from(first + second) },
+    { ...input[1]!, bytes: Buffer.from(second) },
+  ]);
+  expect(() => purgeSurvivorSegments(input, [{ ...remove[0]!, rowHash: "0".repeat(64) }])).toThrow("could not verify");
+  expect(() => purgeSurvivorSegments([], remove)).toThrow("could not verify");
+});
+
 test("a saved purge plan revalidates under placement fences and refuses a new authored row", async () => {
   const f = await createPlacementInspectionFixture();
   try {
@@ -123,8 +143,12 @@ test("a saved purge plan revalidates under placement fences and refuses a new au
     f.store.close();
     const plan = decodePurgePlan(JSON.stringify(planPurge(f.home, { entryId: f.ids.project! })));
     const check = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
-      revalidatePurgePlan(f.home, plan, owner).plan.remove);
-    expect(await check()).toEqual(plan.remove);
+      revalidatePurgePlan(f.home, plan, owner));
+    const verified = await check();
+    expect(verified.plan.remove).toEqual(plan.remove);
+    const survivorBytes = Buffer.concat(verified.survivors.map(segment => segment.bytes));
+    expect(survivorBytes.includes(f.ids.project!)).toBe(false);
+    expect(survivorBytes.includes(f.ids.declined!)).toBe(true);
     const opened = openShardStore({ memoryDir: f.home, project: f.project, deferPromotions: true });
     try { opened.note(inspectionNote("new authored source", f.project)); }
     finally { opened.close(); }
