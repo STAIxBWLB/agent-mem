@@ -239,6 +239,7 @@ test("the 0.35.0 reader refuses a home opted into the v2 floor before reading it
   const home = mkdtempSync(join(tmpdir(), "amem-v2-old-home-")); cleanup.push(() => rmSync(home, { recursive: true, force: true }));
   const old = join(home, "old"); mkdirSync(join(old, "src/memory"), { recursive: true });
   copyFileSync(join(import.meta.dir, "../src/memory/formats.ts"), join(old, "src/memory/formats.ts"));
+  copyFileSync(join(import.meta.dir, "../src/memory/purge-intent.ts"), join(old, "src/memory/purge-intent.ts"));
   writeFileSync(join(old, "package.json"), json({ name: "amem-old-reader", version: "0.35.0", type: "module" }));
   writeFileSync(join(home, "formats.json"), json([{ surface: "home", minReader: "0.36.0", since: "2026-11-22" }]), { mode: 0o600 });
   const code = `import { assertFormatFloor } from "./src/memory/formats.ts"; try { assertFormatFloor(process.argv[1], "sync"); process.exit(1); } catch (e) { if (e.code !== "format_floor" || e.floor.reader !== "0.35.0") process.exit(2); }`;

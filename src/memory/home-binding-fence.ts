@@ -11,6 +11,7 @@
  * whole set: each path is opened, fstat-ed, read and re-checked against its path, and a mismatch sends the caller back
  * to the full read for that call. Nothing here claims more than that every comparable input was compared.
  */
+import { PURGE_INTENT_FILE } from "./purge-intent.ts";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
@@ -85,7 +86,7 @@ export interface FenceSelector { readonly pruneInputSetHash?: string; readonly p
  */
 export function homeBindingPaths(home: string, selector: FenceSelector | undefined, reported: readonly string[] = []): string[] {
   const paths = [home, join(home, "profile.json"), join(home, "shards.json"), join(home, "aliases.jsonl"),
-    join(home, "lifecycle.jsonl"), join(home, "profile.lock"), join(home, PUBLIC_PRUNE_INTENT), join(home, "public-prune-input-sets")];
+    join(home, "lifecycle.jsonl"), join(home, "profile.lock"), join(home, PURGE_INTENT_FILE), join(home, PUBLIC_PRUNE_INTENT), join(home, "public-prune-input-sets")];
   if (selector?.pruneInputSetHash) paths.push(join(home, "public-prune-input-sets", `${selector.pruneInputSetHash}.json`));
   paths.push(join(home, PLACEMENT_ACTIVATION_INTENT), join(home, "sync-placement"), join(home, "sync-placement", "epochs"), join(home, "sync-placement", "active.json"));
   if (selector?.placementHead) {
