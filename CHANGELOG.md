@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- `CaptureStore.rowsFiltered` lets read-only hosts apply exact event, tool and time filters inside the existing capture window, before reading the matching row bodies. Existing `rows()`, capture storage and indexes stay unchanged. Refs #676.
+
 ## 0.42.0
 
 ### Added
