@@ -49,7 +49,7 @@ async function fixture(active = true) {
     write(join(home, "profile.json"), profile);
     write(join(home, "shards.json"), { ...JSON.parse(oldShards), schema: PLACEMENT_SHARDS_SCHEMA, selectorRevision: hashJSON(profile), publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash });
     // Explicit test-only activation. The production prepare API never installs these markers or a fence.
-    const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home);
+    const proof = captureSyncPlacementContext(home, port), mutation = acquireMutation(home, home);
     if (!mutation) throw Error("synthetic mutation unavailable");
     try { ensurePlacementFence(home, epochHash, { mutation, assertCurrent: proof.assertCurrent }); } finally { mutation(); }
   }

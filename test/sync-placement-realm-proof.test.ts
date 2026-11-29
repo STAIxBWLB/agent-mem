@@ -26,7 +26,7 @@ function fixture() {
     sourceHash: hex("9"), aliasesHash: intent.aliasesHash, policyHash: intent.policyHash, writerHash: intent.writerHash, journal: intent.journal });
   const body = { schema: "agent-mem.sync-placement-realm-proof/v1", intent: intent.seal, record };
   const text = canonicalJSON({ ...body, seal: hashJSON(body) }) + "\n", file = join(home, `placement-realm-proof-${intent.seal}.json`);
-  const mutation = acquireMutation(home); if (!mutation) throw Error("fixture mutation unavailable");
+  const mutation = acquireMutation(home, home); if (!mutation) throw Error("fixture mutation unavailable");
   return { home, intent, record, text, file, mutation, proof: { mutation, assertCurrent: () => {} } };
 }
 

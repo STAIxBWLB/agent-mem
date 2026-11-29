@@ -97,7 +97,7 @@ export async function syncGenerationMemory(store: MemoryStore, opts: SyncOptions
     if (typeof url !== "string" || !url || url.length > 4096 || url.startsWith("-") || /[\r\n\0]/.test(url)) return result("generation sync remote is invalid");
     if (await (opts.visibility ?? remoteVisibility)(url) !== "private") return result("generation sync requires positively verified private remote visibility");
     if (opts.signal?.aborted) return result("stopped");
-    releaseMutation = acquireMutation(dir);
+    releaseMutation = acquireMutation(dir, store.profile.home);
     if (!releaseMutation) return result("another generation mutation is running");
     releaseCurated = store.beginCuratedCacheUpdate();
     releaseSync = lockSync(dir);

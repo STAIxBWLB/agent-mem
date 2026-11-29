@@ -24,7 +24,7 @@ function fixture() {
   write(join(dir, "generation.json"), generationDescriptor(generation));
   write(join(dir, "migration-sources.json"), { schema: "agent-mem.migration-sources/v1", sources: [] });
   const seal = join(dir, "generation-seal.json"); write(seal, { schema: "agent-mem.generation-seal/v1", generation, descriptorHash: hashJSON(generationDescriptor(generation)), sourceDigest: hashJSON({ sources: [] }) });
-  const profile = resolveShardProfile(home, { user: true }), mutation = acquireMutation(dir)!; cleanup.push(mutation);
+  const profile = resolveShardProfile(home, { user: true }), mutation = acquireMutation(dir, dir)!; cleanup.push(mutation);
   const row = (at = "2026-10-31T00:00:00.000Z"): PruneRow => {
     const { id: _id, ...body } = { ...publicPruneGraph().manifest.prune, generation, machine, at };
     return { ...body, id: pruneId(body) };

@@ -41,7 +41,7 @@ test("F10 a project write stays independent while another project's actual mutat
     await migrateShards({ memoryDir: memory, mode: "apply", authorizedPerson: true, tty: true });
     const a = openShardStore({ home, project: A }), b = openShardStore({ home, project: B });
     try {
-      const release = acquireMutation(a.dir); expect(release).toBeDefined();
+      const release = acquireMutation(a.dir, a.dir); expect(release).toBeDefined();
       try { const id = b.note(note(B, "b writes under a writer lock")); expect(b.get(id, B)?.text).toBe("b writes under a writer lock"); }
       finally { release?.(); }
       expect(a.note(note(A, "a writes after release"))).toBeTypeOf("string");

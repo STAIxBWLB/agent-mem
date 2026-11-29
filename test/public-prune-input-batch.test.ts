@@ -12,7 +12,7 @@ afterEach(() => { for (const done of cleanup.splice(0).reverse()) done(); });
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "amem-prune-input-batch-")); chmodSync(dir, 0o700);
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
-  const mutation = acquireMutation(dir)!; cleanup.push(mutation);
+  const mutation = acquireMutation(dir, dir)!; cleanup.push(mutation);
   const first = publicPruneGraph(), second = publicPruneGraph({ note: { at: "2026-10-01T01:00:00.000Z" } });
   const state: { binding: PublicPruneBinding } = { binding: { realm: first.manifest.realm, receivingGeneration: "a".repeat(32), selectorRevision: "b".repeat(64), inputSetHash: null } };
   const prepare = (inputs: NonNullable<PublicPruneInputOptions["input"]>[] = [first.input, second.input]) => preparePublicPruneInputBatch({ dir, binding: state.binding, current: () => state.binding, inputs }, mutation);

@@ -25,7 +25,7 @@ function fixture(prepared = true) {
   const context: SyncPlacementActivationContext = { profile, shards, homeHash: hash(home), sourceHash: hash("source"), aliasesHash: hash("aliases"), policyHash: hash("policy"), realms: [],
     writers: [{ writerId: hash("writer"), version: "1.0.0", pin: hash("pin"), publicationFormat: PLACEMENT_FORMAT, compatible: true }], legacySyncQuiesced: true };
   const epoch: PlacementEpoch = { schema: PLACEMENT_EPOCH_SCHEMA, publicationFormat: PLACEMENT_FORMAT, generation: profile.generation, homeHash: context.homeHash, contextHash: hashJSON(context), nonce: "f".repeat(32) };
-  const epochHash = placementEpochHash(epoch), activation = planSyncPlacementActivation(context, epochHash), mutation = acquireMutation(home);
+  const epochHash = placementEpochHash(epoch), activation = planSyncPlacementActivation(context, epochHash), mutation = acquireMutation(home, home);
   if (!mutation) throw Error("fixture lock unavailable"); cleanup.push(mutation);
   const opts: PlacementStorageOptions = { mutation, assertCurrent() {} }, dir = join(home, "sync-placement", "epochs", epochHash);
   writeFileSync(join(home, "profile.json"), json(profile), { mode: 0o600 }); writeFileSync(join(home, "shards.json"), json(shards), { mode: 0o600 });

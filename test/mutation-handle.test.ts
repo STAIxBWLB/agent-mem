@@ -12,7 +12,7 @@ function fixture() {
   return dir;
 }
 test("only a live module-issued handle authorizes its original directory", () => {
-  const dir = fixture(), other = fixture(), handle = acquireMutation(dir)!; cleanup.push(handle);
+  const dir = fixture(), other = fixture(), handle = acquireMutation(dir, dir)!; cleanup.push(handle);
   expect(() => assertMutationHandle(handle, dir)).not.toThrow();
   for (const fake of [(() => {}) as unknown as MutationHandle, Object.assign(() => {}, { active: true, dir }) as unknown as MutationHandle]) {
     expect(() => assertMutationHandle(fake, dir)).toThrow();
@@ -22,11 +22,11 @@ test("only a live module-issued handle authorizes its original directory", () =>
 });
 test("renamed or replaced directory cannot inherit an active handle", () => {
   const root = fixture(), dir = join(root, "data"), moved = join(root, "moved"); mkdirSync(dir, { mode: 0o700 });
-  const handle = acquireMutation(dir)!; cleanup.push(handle); renameSync(dir, moved); mkdirSync(dir, { mode: 0o700 });
+  const handle = acquireMutation(dir, dir)!; cleanup.push(handle); renameSync(dir, moved); mkdirSync(dir, { mode: 0o700 });
   expect(() => assertMutationHandle(handle, dir)).toThrow(); expect(() => assertMutationHandle(handle, moved)).toThrow();
 });
 test("Layer 2 borrows its genuine fence and leaves release ownership with the caller", () => {
-  const dir = fixture(), handle = acquireMutation(dir)!; cleanup.push(handle);
+  const dir = fixture(), handle = acquireMutation(dir, dir)!; cleanup.push(handle);
   const binding: PublicPruneBinding = { realm: { scope: "user" }, receivingGeneration: "a".repeat(32), selectorRevision: "b".repeat(64), inputSetHash: null };
   const plan = () => preparePublicPruneInput({ dir, binding, current: () => binding, input: null });
   expect(() => persistPublicPruneInput(plan(), { mutation: (() => {}) as unknown as MutationHandle })).toThrow();

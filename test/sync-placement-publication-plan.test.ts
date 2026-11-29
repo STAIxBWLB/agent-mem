@@ -26,7 +26,7 @@ function fixture(reserved = 1) {
   const context: SyncPlacementActivationContext = { profile, shards, homeHash: h(home), sourceHash: h("source"), aliasesHash: h("aliases"), policyHash: h("policy"), realms: [],
     writers: [{ writerId: h("writer"), pin: h("pin"), version: "1.0.0", publicationFormat: PLACEMENT_FORMAT, compatible: true }], legacySyncQuiesced: true };
   const epoch: PlacementEpoch = { schema: PLACEMENT_EPOCH_SCHEMA, publicationFormat: PLACEMENT_FORMAT, generation, homeHash: context.homeHash, contextHash: hashJSON(context), nonce: "e".repeat(32) };
-  const epochHash = placementEpochHash(epoch), activation = planSyncPlacementActivation(context, epochHash), mutation = acquireMutation(home);
+  const epochHash = placementEpochHash(epoch), activation = planSyncPlacementActivation(context, epochHash), mutation = acquireMutation(home, home);
   if (!mutation) throw Error("fixture lock unavailable"); cleanup.push(mutation);
   const opts: PlacementStorageOptions = { mutation, assertCurrent() {} };
   writeFileSync(join(home, "profile.json"), json(profile), { mode: 0o600 }); writeFileSync(join(home, "shards.json"), json(shards), { mode: 0o600 });
@@ -391,7 +391,7 @@ test("object metadata keeps exact pack/tree and wire/commit bounds before any pa
 
 
 function freshOwner(f: ReturnType<typeof fixture>, phase?: PlacementStorageOptions["phase"]): PlacementStorageOptions {
-  f.opts.mutation(); const mutation = acquireMutation(f.home); if (!mutation) throw Error("replacement fixture owner unavailable"); cleanup.push(mutation);
+  f.opts.mutation(); const mutation = acquireMutation(f.home, f.home); if (!mutation) throw Error("replacement fixture owner unavailable"); cleanup.push(mutation);
   return { mutation, assertCurrent: f.opts.assertCurrent, ...(phase ? { phase } : {}) };
 }
 
@@ -434,7 +434,7 @@ test("fresh owner re-fsyncs complete plan bytes left before root fsync and cache
   expect(phases.filter(phase => phase === "publication-durability-file-fsync")).toHaveLength(publicationFileNames(f.bundle.root).length);
   expect(phases.filter(phase => phase === "publication-durability-dir-fsync")).toHaveLength(1); expect(state(f.dir)).toEqual(before);
   phases.length = 0; ensurePlacementPublicationDurability(f.home, f.epochHash, opts); expect(phases).toEqual([]);
-  opts.mutation(); const newer = acquireMutation(f.home); if (!newer) throw Error("new fixture owner unavailable"); cleanup.push(newer);
+  opts.mutation(); const newer = acquireMutation(f.home, f.home); if (!newer) throw Error("new fixture owner unavailable"); cleanup.push(newer);
   ensurePlacementPublicationDurability(f.home, f.epochHash, { ...opts, mutation: newer }); expect(phases).toContain("publication-durability-file-fsync");
 });
 

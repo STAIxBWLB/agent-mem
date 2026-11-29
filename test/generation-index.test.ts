@@ -46,7 +46,7 @@ async function home(v2: boolean, rows = 2) {
   const advance = async (value: PublicPruneViewV1) => {
     const handles: MutationHandle[] = [];
     try {
-      for (const dir of [...new Set([memoryDir, profile.dir])].sort()) { const handle = acquireMutation(dir); if (handle) handles.push(handle); }
+      for (const dir of [...new Set([memoryDir, profile.dir])].sort()) { const handle = acquireMutation(dir, dir); if (handle) handles.push(handle); }
       return await advancePublicPruneView({ memoryDir, view: value, expectedRevision: readSelector(memoryDir).revision, mutations: handles });
     } finally { for (const handle of handles.reverse()) handle(); }
   };

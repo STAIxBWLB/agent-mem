@@ -21,7 +21,7 @@ function fixture() {
   const plan = createRemoteAdoption({ schema: REMOTE_ADOPTION_SCHEMA, homeHash: "1".repeat(64), epochHash: "2".repeat(64), generation: "3".repeat(32), keyHash: sha(project),
     remoteHash: "4".repeat(64), remoteHead: "5".repeat(40), sourceHash: "8".repeat(64), policyHash: "6".repeat(64), aliasesHash: "7".repeat(64),
     writerHash: "9".repeat(64), inventoryHead: "a".repeat(64), journalSequence: 0, journalHead: "2".repeat(64), omitted: 1, packs: [{ name, bytes: bytes.length }] });
-  const mutation = acquireMutation(home); if (!mutation) throw Error("fixture lock unavailable");
+  const mutation = acquireMutation(home, home); if (!mutation) throw Error("fixture lock unavailable");
   const proof = { mutation, assertCurrent() {} }, packs = [{ name, bytes }];
   const root = join(home, `.placement-remote-adoption-${plan.keyHash}-${plan.seal}.stage`);
   return { home, project, plan, proof, packs, root, close: mutation };
