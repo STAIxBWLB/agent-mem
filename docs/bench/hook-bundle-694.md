@@ -11,9 +11,9 @@ The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 c
 - Real `bin/amem.js` launcher comparison: inconclusive under the Mac native budget (neither root drained its spool in 5 of 5 runs). Conclusive launcher-path equivalence is needed only for shipping, which T1 does not do.
 - Stuck-spool cause in the earlier 34 ms experiment: the worker path at `src/hooks.ts:198` resolved into `dist/`, where no worker existed.
 - Four load-time substitution tests fail only in the stage and stay untouched (see AC2).
-- Where the time goes: the double Bun start from the `--smol` re-exec in `bin/amem.js` (the re-exec alone about 39-43 ms here), then git subprocesses and the worker.
+- Where the time goes, corrected 2026-11-29: the installed hook command (`bun --smol <entry> hook <Event>`) and the `env -S bun --smol` shebang both already carry `--smol`, so `bin/amem.js` does not re-exec on those paths and the installed hook pays one Bun start, not two. The two-start figure below is a modelled fallback (a launch without `--smol`), not installed-hook cost. The attribution of the installed path to runtime start, module load and handler stages is #698 T1.
 
-| Root | Outer wall | One runtime start | Two starts (re-exec) | Re-exec overhead | Module load | Residual |
+| Root | Outer wall | One runtime start | Two starts (modelled fallback) | Fallback re-exec overhead | Module load | Residual (fallback model) |
 |---|---:|---:|---:|---:|---:|---:|
 | source (pass 1) | 117.06 | 38.39 | 76.98 | 38.59 | 12.52 | 27.56 |
 | bundle stage (pass 1) | 118.48 | 39.64 | 78.98 | 39.34 | 13.35 | 26.15 |
@@ -21,13 +21,15 @@ The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 c
 | bundle stage (pass 2) | 114.00 | 38.33 | 77.80 | 39.47 | 14.06 | 22.14 |
 
 p50 in milliseconds, 30 PostToolUse runs per row through each root's real `bin/amem.js` (`bun scripts/hook-side-effects.ts --wall 30 <source> <stage> <source> <stage>`).
-One runtime start is `bun --smol -e 0`. Two starts is a `bun -e` process that `execve`s `bun --smol -e 0`, the launcher's re-exec pattern; re-exec overhead is two starts minus one. Module load is importing `src/hooks.ts` minus one start. Residual is outer wall minus two starts minus module load: handler work plus stdin, output and exit. It is not a handler-only figure, and it carries the noise of four separately measured p50s.
+One runtime start is `bun --smol -e 0`. Two starts is a `bun -e` process that `execve`s `bun --smol -e 0`. It models the launcher's re-exec, which runs only for a launch without `--smol`; the outer wall here ran `bin/amem.js` through its `--smol` shebang and did not re-exec. Module load is importing `src/hooks.ts` minus one start. The residual column subtracts two starts and so understates the installed-path remainder by one start; it is kept only as the fallback model. For the installed path, outer wall minus one start minus module load is about 63-67 ms (handler work plus stdin, output and exit).
 
-Reading: both runtime starts together are about 77-85 ms of the 114-119 ms wall, and the re-exec alone costs about 39-43 ms. Module load is about 12-14 ms and the bundle does not shrink it, because Bun's transpile cache already makes the 103 source modules cheap. The residual is about 20-28 ms. A bundle touches neither start.
+Reading: the installed path pays one start (about 38-42 ms as measured here) and module load about 12-14 ms; the rest is handler work. Module load is about 12-14 ms and the bundle does not shrink it, because Bun's transpile cache already makes the 103 source modules cheap. A bundle does not touch the start.
+
+Open discrepancy for #698 T1: #694 measured one `bun --smol -e ''` start at about 4 ms, while this harness measured `bun --smol -e 0` at about 38-42 ms (each started through `Bun.spawnSync` from a Bun parent, with the fixture's private HOME and env). The gap is not explained here and must be resolved before any stage ranking.
 
 ### Source stage trace (existing `scripts/measure-hook-stages.ts`, cold SessionStart)
 
-Warm attempt: `loaded` 44.1 ms (runtime start plus re-exec plus preload), `parent-entry` 59.4 ms (module load about 15 ms), native git spawns 63.8-75.1 ms (about 11 ms), brief 76.1-81.6 ms, `output-ready` 82.3 ms. The cold first attempt adds about 30 ms before `parent-entry` and three native spawns on a project-cache miss.
+Warm attempt: `loaded` 44.1 ms (runtime start plus preload; the shebang carries `--smol`, so no re-exec), `parent-entry` 59.4 ms (module load about 15 ms), native git spawns 63.8-75.1 ms (about 11 ms), brief 76.1-81.6 ms, `output-ready` 82.3 ms. The cold first attempt adds about 30 ms before `parent-entry` and three native spawns on a project-cache miss.
 The stages script validates its literal anchors against `src/` and inserts markers at load time, which a pre-bundled file cannot satisfy without changing `test/fakes/hook-stage-preload.ts`. T1 changes no test, so the bundle side is attributed only by the wall split above.
 
 ## AC2: equivalence
