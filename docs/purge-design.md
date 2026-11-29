@@ -2,6 +2,13 @@
 
 Design for #175 (part of #178). **Design only: no implementation.** The original options are retained below. [The #189 owner decisions](https://github.com/STAIxBWLB/agent-mem/issues/189) select option a, with split-shard v3 placement in the first implementation.
 
+## Owner decisions
+
+- **Invariant exception.** Approve the exact replacement wording below for retiring verified predecessor segments and deleting predecessor refs through a confirmed purge cut.
+- **Operational preconditions.** Require all readers to close, the purge-capable formats floor to be raised explicitly, and every declared install to attest before confirmation.
+- **Remote scope.** Include GitHub remotes with a preconfigured, verified predecessor fence and dedicated deletion credential. Report an unfenced remote as unreached and give the manual procedure below.
+- **Capture and candidates.** Include optional preview-and-confirm matcher cleanup in the first implementation, as authorized in #189. Keep work-list text outside that scope.
+
 ## Problem
 
 When the screen misses a secret or personal data (for example, a PII pattern added after the text was stored), amem can hide the entry but cannot remove it. `forget` and generation `prune` (`exact-entry-v1`) mask exact entry IDs in every derived view, but the authored row stays in the append-only log, in raw dumps and, once synced, in the private remote's Git history (`docs/contracts.md` §Generation-only prune, §Per-shard private sync). `AGENTS.md` §Storage invariants says "Never rewrite a log line", so any real removal needs an owner decision.
@@ -107,16 +114,22 @@ How the person is told:
 
 ### AGENTS.md §Storage invariants wording option a would need
 
-Proposed replacement for two bullets (to be adopted only with the owner decision):
+Replace the bullets beginning “Preserve segment” and “Never rewrite” with this exact text:
 
-- Preserve segment, `machine.json` and `sync.lock` paths **of the active generation**. A person-confirmed purge may delete an inactive generation's segments, indexes and Git refs after the replacement generation is active and verified; nothing else deletes a segment.
-- Never rewrite a log line. Express every change as a new entry. **A purge expresses removal as a new generation that omits the target; it never edits, truncates or reorders a committed line.**
+- Preserve segment, `machine.json` and `sync.lock` paths. Only a person-confirmed purge cut may retire the replaced generation's segments, and only after the successor is active and verified. Preserve the machine identity and sync lock across the cut.
+- Never edit, truncate or reorder a committed log line. Express changes as new entries. A person-confirmed purge expresses removal by copying surviving lines byte-for-byte and in order into a replacement generation that omits the verified removal set.
 
-And one new bullet:
+Add this bullet:
 
-- A purge requires person approval, takes full entry IDs, writes only IDs and row hashes (never text) to its record and receipt, rebuilds every derived DB from the new generation instead of vacuuming in place, and reports every location it did not reach.
+- A purge requires person approval, takes full entry IDs, writes only IDs and row hashes for selected rows, rebuilds derived databases from the replacement data, reports each unreached location, and tells the person to rotate or revoke the leaked credential.
 
-Option c needs no invariant change.
+### Proposed docs/contracts.md vanished-ref wording
+
+Replace the paragraph beginning “A replacement remote missing a previously synced selected ref” with this exact text:
+
+> A missing previously synced selected ref is refused as `previously synced remote ref disappeared`. Restore the original remote with `amem sync --policy-free --remote <original-private-url>`, or seed the positively private replacement with the selected refs and their complete histories from the original before retrying. Do not delete the local transport cache or substitute empty history.
+>
+> Only a person-confirmed purge cut may delete predecessor refs, after successor coverage and the predecessor write fence have been verified and only against the recorded predecessor object IDs. Sync recognizes a missing predecessor only when a validated purge announcement binds that exact ref and its previously observed object ID to the verified successor. It reports a pending purge until the person confirms the local cut. An unbound disappearance still gets the original refusal.
 
 ## Split-shard v3 purge for #189
 
@@ -143,6 +156,17 @@ This section governs the first implementation. A purge replaces the placement bi
 - Use a separate bounded purge announcement ref on the existing private remote. Its canonical v1 payload contains only a sorted, duplicate-free list of full entry IDs and corresponding SHA-256 row hashes. Use structural ref and manifest metadata to bind the predecessor/successor epoch and expected realm heads. No payload contains text, a matcher, a digest of a matcher, or local paths. Validate the announcement and successor hashes before discovery can use them.
 - Publish successor snapshots first, unreachable by ordinary realm discovery until the durable announcement switches the binding with compare-and-swap. Require write fencing for the predecessor namespace through the switch and after deletion, including stale or newly configured clients, so an older writer cannot recreate a deleted ref. If the private remote cannot enforce that fence, report the remote as unreached and leave its old refs in place. Delete the exact predecessor heads only after verifying the announced binding and successor coverage, using compare-and-swap against each recorded OID. Do not force-update history. An uncertain push is recovered by reading back the exact refs. A changed predecessor stops deletion and requires reconciliation. Hosting-provider garbage collection and retention remain outside the receipt's verified cleanup.
 - Keep the existing missing-previous-ref refusal for every unverified disappearance. For a validated pending purge successor, report the pending purge and refuse ordinary sync instead of recreating the old ref or importing the successor automatically. Doctor reports pending local recovery or unapplied peer announcements with IDs or counts and the preview/confirmation step. A peer confirms its own compatible cut against its current rows. Sync alone never deletes local data.
+
+### GitHub predecessor fencing
+
+A private GitHub repository on Pro, Team or Enterprise Cloud can enforce the fence with two active **branch** rulesets. Scope both to the old branch names `amem/u` and `amem/p/**/*` (Git refs `refs/heads/amem/u` and descendants of `refs/heads/amem/p/`). Keep successor and announcement branches outside that scope. Verify that the selectors cover the unscoped ref and every project ref in the predecessor namespace. [GitHub ruleset availability](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) · [Branch selector syntax](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+
+- The first ruleset restricts creation and updates and has an empty bypass list. Keep it active after deletion so even stale clients with write access cannot recreate retired refs.
+- The second restricts deletions. Give an isolated GitHub App with repository Contents write access an always-allow bypass for this ruleset only. Keep its credentials out of ordinary sync. A repository administrator or a custom role with **edit repository rules** provisions the rulesets. The purge command does not provision rulesets or require administrative access. [GitHub ruleset permissions and bypass](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+
+Before enabling remote deletion, prove enforcement in a disposable private GitHub repository: an ordinary sync credential cannot update or recreate either predecessor branch shape, and the isolated credential can delete the expected heads but cannot recreate them. Revalidate the active rules and predecessor heads after the fence is installed. This design relies on supported GitHub controls. Enforcement has yet to be demonstrated on the actual data remote.
+
+If the remote lacks the required plan, permissions, or verified enforcement, the first implementation leaves it unreached and blocks ordinary publication of the replaced binding there. The manual recovery is for the owner to provision the fence and resume the confirmed cut, or freeze writes to the old remote, verify a clean successor on a new private remote, and retire access to the old repository. Report any retained history and provider copies. Rotate or revoke the leaked credential in either case.
 
 ### Cleanup and verification
 
