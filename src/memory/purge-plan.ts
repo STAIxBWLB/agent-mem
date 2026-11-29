@@ -60,6 +60,14 @@ function closure(source: PlacementSourcePreview, entryId: string): PurgeRow[] {
   }
   // Without a replacement proof, dropping a multi-target witness could reveal an unrelated entry.
   if (prunes.some(prune => removed.has(prune.id) && prune.targets.some(target => !removed.has(target)))) return ambiguous();
+  // ponytail: survivor prune and vault_link IDs bind the predecessor generation. #189 can add a sealed
+  // predecessor witness once replay and placement source capture have a reviewed way to verify it.
+  for (const { row } of source.specialRows.values()) {
+    if (!removed.has(row.id)) throw new Error(
+      /* refusal-by-design: operator-knowledge a surviving generation-bound row needs a reviewed predecessor witness. */
+      `Purge would retain a generation-bound ${row.op} row; leave its generation in place and see docs/purge-design.md.`,
+    );
+  }
   return [...removed].sort().map(id => ({ id, rowHash: rows.get(id)!.rowHash }));
 }
 

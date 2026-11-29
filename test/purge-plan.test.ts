@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -129,5 +129,38 @@ test("a saved purge plan revalidates under placement fences and refuses a new au
     try { opened.note(inspectionNote("new authored source", f.project)); }
     finally { opened.close(); }
     await expect(check()).rejects.toThrow("changed after preview");
+  } finally { f.close(); }
+}, 30_000);
+
+test("a surviving vault_link refuses preview and locked revalidation without changing the home", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const entryId = f.ids.project!, survivorId = f.ids.declined!;
+    const approved = planPurge(f.home, { entryId });
+    const survivor = f.store.vaultEntries(f.project).find(entry => entry.view.id === survivorId)!;
+    f.store.recordVaultLink(survivorId, "notes/survivor.md", f.project, survivor.rowHash);
+    const directories = f.capture().directories;
+    f.store.close();
+    const before = f.snapshot();
+    expect(() => planPurge(f.home, { entryId })).toThrow("generation-bound vault_link row");
+    expect(f.snapshot()).toEqual(before);
+    await expect(withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      revalidatePurgePlan(f.home, approved, owner))).rejects.toThrow("generation-bound vault_link row");
+    // Existing fences chmod their SQLite lock files and create temporary lock names.
+    // Compare all bytes, modes, inode identities and path sets, ignoring only those fence timestamps.
+    const fencedDirs = new Set(directories.map(dir => relative(f.root, dir)));
+    const withoutFenceTimes = (snapshot: Record<string, unknown>) => Object.fromEntries(Object.entries(snapshot).map(([path, value]) => {
+      const metadata = value as { mtimeNs?: string; ctimeNs?: string };
+      if (fencedDirs.has(path)) {
+        const { mtimeNs: _mtime, ctimeNs: _ctime, ...rest } = metadata;
+        return [path, rest];
+      }
+      if (fencedDirs.has(dirname(path)) && /(?:mutation-lock|reader-admission)\.db$/.test(path)) {
+        const { ctimeNs: _ctime, ...rest } = metadata;
+        return [path, rest];
+      }
+      return [path, metadata];
+    }));
+    expect(withoutFenceTimes(f.snapshot())).toEqual(withoutFenceTimes(before));
   } finally { f.close(); }
 }, 30_000);
