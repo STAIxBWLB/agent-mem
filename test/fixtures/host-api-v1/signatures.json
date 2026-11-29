@@ -988,6 +988,13 @@
           "constructors": [],
           "type": "(f?: { project?: string | undefined; sinceId?: number | undefined; limit?: number | undefined; }) => CaptureRow[]"
         },
+        "rowsFiltered": {
+          "type": "(f?: { project?: string | undefined; sinceId?: number | undefined; limit?: number | undefined; kinds?: readonly string[] | undefined; toolNames?: readonly string[] | undefined; since?: string | undefined; }) => CaptureRow[]",
+          "calls": [
+            "(f?: { project?: string | undefined; sinceId?: number | undefined; limit?: number | undefined; kinds?: readonly string[] | undefined; toolNames?: readonly string[] | undefined; since?: string | undefined; }): CaptureRow[]"
+          ],
+          "constructors": []
+        },
         "sessionState": {
           "calls": [
             "(session: string, visible: (row: CaptureRow) => boolean): \"present\" | \"absent\" | \"unavailable\" | \"unsupported\""
