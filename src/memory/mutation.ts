@@ -1,4 +1,4 @@
-import { assertPurgeMutationAllowed } from "./purge-intent.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -26,11 +26,11 @@ export function assertMutationHandle(handle: MutationHandle, dir: string): void 
     || realPath(dir) !== state.dir || stat.dev !== state.dev || stat.ino !== state.ino) throw new Error("mutation handle unavailable or directory changed");
 }
 /** Sync holds a separate connection across awaits; an unrelated call cannot bypass it. */
-export function acquireMutation(dir: string): MutationHandle | undefined {
+export function acquireMutation(dir: string, memoryHome = dir): MutationHandle | undefined {
   const stat = lstatSync(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("mutation directory unavailable");
   const canonical = realPath(dir);
-  assertPurgeMutationAllowed(canonical);
+  assertNoPendingPurge(memoryHome);
   const db = mutationDatabase(canonical);
   try { db.run("BEGIN IMMEDIATE"); }
   catch { db.close(); return undefined; }
@@ -41,7 +41,7 @@ export function acquireMutation(dir: string): MutationHandle | undefined {
     try { db.run("ROLLBACK"); } finally { db.close(); }
   }) as MutationHandle;
   mutations.set(release, { dir: canonical, dev: stat.dev, ino: stat.ino, db, active: true });
-  try { assertMutationHandle(release, dir); assertPurgeMutationAllowed(canonical); } catch (error) { release(); throw error; }
+  try { assertMutationHandle(release, dir); assertNoPendingPurge(memoryHome); } catch (error) { release(); throw error; }
   return release;
 }
 

@@ -348,7 +348,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
   if (!release) return fail("another sync is running on this machine");
   let releaseMutation: (() => void) | undefined, releaseCurated: (() => void) | undefined;
   try {
-    releaseMutation = acquireMutation(dir);
+    releaseMutation = acquireMutation(dir, store.profile.home);
     if (!releaseMutation) return fail("another memory mutation is running on this machine");
     releaseCurated = store.beginCuratedCacheUpdate();
     // Holding sync.lock, no other git runs in this repository: what a killed one left behind is stale.

@@ -32,7 +32,7 @@ async function withFences<T>(home: string, directories: readonly string[], work:
       const dirs=[...new Set([home,...directories,...transports])].sort();let mutation:MutationHandle|undefined;
       for(const dir of dirs){
         if(surface === undefined){try{assertNoLiveReaders(dir,{includeShards:true});}catch{fail("readers");}}
-        const handle=acquireMutation(dir);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
+        const handle=acquireMutation(dir, home);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
       }
       if(!mutation)fail("busy");
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}

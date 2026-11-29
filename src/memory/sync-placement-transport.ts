@@ -209,7 +209,7 @@ export async function prepareRemotePlacementRealm(homeInput: string, project: st
       catch { return refuse("source-selection"); }
       ctx.check();
     };
-    check(); releaseRoot = acquireMutation(ctx.root); if (!releaseRoot) return refuse("lock");
+    check(); releaseRoot = acquireMutation(ctx.root, ctx.home); if (!releaseRoot) return refuse("lock");
     releaseSync = generationSyncLock(ctx.root); if (!releaseSync) return refuse("lock");
     const gitBytes = async (args: string[], max: number) => { check(); const result = await generationSyncGitBytes(ctx.root, ctx.args(args), opts.signal, undefined, max); check(); if (result.code !== 0) return refuse("remote"); return Buffer.from(result.out); };
     const advertised = await gitBytes(["ls-remote", "--refs", ctx.url, ref], 256);
@@ -367,10 +367,10 @@ class PlacementTransport {
     if (await this.call(() => placementVisibility(this.opts, this.url, this.opts.visibility ?? remoteVisibility)) !== "private") refuse("remote");
     await yieldTurn(); this.prove(); // a host callout ends any reusable proof
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
-    const transport = acquireMutation(this.root); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
+    const transport = acquireMutation(this.root, this.home); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
     const sync = generationSyncLock(this.root); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
     for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
-      const handle = acquireMutation(dir); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
+      const handle = acquireMutation(dir, this.home); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
     // #450: each explicitly selected realm tracks and republishes its own curated cache.

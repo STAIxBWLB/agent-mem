@@ -1,3 +1,4 @@
+import { runCli } from "../src/cli.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -17,7 +18,7 @@ test("pending purge fails closed before reader, shard writer or store admission"
     // A dangling link is unsafe evidence, not an absent marker.
     symlinkSync(join(home, "missing"), join(home, PURGE_INTENT_FILE));
     expect(() => registerReaderLease(home, { scope: "shard" })).toThrow(PURGE_PENDING);
-    expect(() => acquireMutation(shard)).toThrow(PURGE_PENDING);
+    expect(() => acquireMutation(shard, home)).toThrow(PURGE_PENDING);
     expect(() => new MemoryStore({ memoryDir: home })).toThrow(PURGE_PENDING);
     expect(readdirSync(shard)).toEqual([]);
     expect(readdirSync(home).sort()).toEqual([PURGE_INTENT_FILE, "shard"].sort());
@@ -56,4 +57,33 @@ test("purge preparation requires an explicit floor for every selected surface", 
     expect(() => assertPurgeFormatFloors(home, version)).not.toThrow();
     expect(() => assertPurgeFormatFloors(home, version, ["capture"])).toThrow("amem formats raise capture");
   } finally { rmSync(home, { force: true, recursive: true }); }
+});
+
+test("the mutation barrier only uses the designated memory home", () => {
+  const parent = mkdtempSync(join(tmpdir(), "amem-purge-outer-"));
+  try {
+    const home = join(parent, "memory"), shard = join(home, "shard");
+    mkdirSync(shard, { recursive: true });
+    writeFileSync(join(parent, PURGE_INTENT_FILE), "{}");
+    const release = acquireMutation(shard, home);
+    try { expect(release).toBeDefined(); } finally { release?.(); }
+  } finally { rmSync(parent, { force: true, recursive: true }); }
+});
+
+test("doctor reports a pending purge and its recovery step without opening a store", async () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-purge-doctor-"));
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = home;
+  try {
+    writeFileSync(join(home, PURGE_INTENT_FILE), "invalid");
+    const context = { cwd: home, env: {}, stdinTTY: false };
+    expect(await runCli(["doctor"], context)).toContain("Local purge pending (purge-intent.json). Keep this home closed");
+    expect(JSON.parse(await runCli(["doctor", "--json"], context))).toMatchObject({
+      purge: { status: "pending", file: PURGE_INTENT_FILE, next: expect.stringContaining("retain the barrier for recovery") },
+    });
+    expect(readdirSync(home)).toEqual([PURGE_INTENT_FILE]);
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    rmSync(home, { force: true, recursive: true });
+  }
 });
