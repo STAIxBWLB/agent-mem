@@ -6,7 +6,8 @@
  * and the build fails on any reachable site that is not on this list or whose source text no longer matches.
  * ponytail: stage-only build for measurement and AC2; shipping dist/ with a launcher fallback is #694 T2.
  */
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, mkdtempSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -31,7 +32,7 @@ export const bundleSites: Record<string, { text: string; resolution: string; rew
 
 export interface HookBuild { stage: string; inputs: string[]; sites: { file: string; line: number; text: string }[] }
 
-export async function buildHookStage(stage: string): Promise<HookBuild> {
+export async function buildHookStage(stage?: string): Promise<HookBuild> {
   const sites: HookBuild["sites"] = [], unknown: string[] = [];
   const result = await Bun.build({
     entrypoints: entries.map(entry => join(root, entry)), target: "bun", root: join(root, "src"), metafile: true, splitting: false,
@@ -50,9 +51,12 @@ export async function buildHookStage(stage: string): Promise<HookBuild> {
     } }],
   });
   if (!result.success) throw new Error("hook bundle build failed: " + result.logs.map(String).join("\n"));
-  if (unknown.length) throw new Error("unrewritten path-relative sites in the hook bundle closure:\n" + unknown.join("\n"));
-  rmSync(stage, { recursive: true, force: true });
-  mkdirSync(stage, { recursive: true });
+  if (unknown.length) throw new Error("unrewritten path-relative sites in the hook bundle closure:\n" + unknown.join("\n")
+    + "\nAdd or correct the reviewed entry for each site in bundleSites (scripts/build-hook.ts) and record it in docs/bench/hook-bundle-694.md, then retry.");
+  // Never erase a caller path: a stage is either a fresh temp directory or a new directory that must not exist yet.
+  if (stage === undefined) stage = mkdtempSync(join(tmpdir(), "amem-hook-stage-"));
+  else if (existsSync(stage)) throw new Error(`build-hook: ${stage} already exists; choose a new path or omit --out for a fresh temp stage`);
+  else { mkdirSync(dirname(stage), { recursive: true }); mkdirSync(stage); }
   for (const item of ["bin", "src", "test", "scripts", "docs", "package.json", "tsconfig.json", "bun.lock"])
     if (existsSync(join(root, item))) cpSync(join(root, item), join(stage, item), { recursive: true });
   symlinkSync(join(root, "node_modules"), join(stage, "node_modules"));
@@ -67,8 +71,8 @@ export async function buildHookStage(stage: string): Promise<HookBuild> {
 }
 
 if (import.meta.main) {
-  const out = process.argv[process.argv.indexOf("--out") + 1];
-  if (!process.argv.includes("--out") || !out) throw new Error("build-hook --out <stage> is required");
-  const built = await buildHookStage(resolve(out));
+  const at = process.argv.indexOf("--out"), out = at >= 0 ? process.argv[at + 1] : undefined;
+  if (at >= 0 && !out) throw new Error("build-hook --out needs a new, not yet existing path");
+  const built = await buildHookStage(out === undefined ? undefined : resolve(out));
   console.log(JSON.stringify({ stage: built.stage, inputs: built.inputs.length, sites: built.sites }));
 }

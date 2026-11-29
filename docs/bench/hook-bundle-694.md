@@ -5,19 +5,19 @@ Machine: one Mac run (Apple silicon, Bun 1.4.4), 2026-11-29. dgx02 was unreachab
 
 ## Result
 
-The bundle gives no measurable gain on this run. The continue threshold (p50 outer-wall drop of at least a quarter with identical side effects) is not met. Side effects are identical (AC2 passes).
+The bundle gives no measurable gain on this run. The continue threshold (p50 outer-wall drop of at least a quarter with identical side effects) is not met. Module-level equivalence holds through the direct entry. Through the real launcher neither root persisted the fixture events on this Mac, so launcher-path equivalence is not established (see AC2).
 
-| Root | Outer wall p50 | Runtime start p50 | Module load p50 | Handler p50 |
-|---|---:|---:|---:|---:|
-| source (pass 1) | 116.89 | 36.29 | 11.40 | 69.20 |
-| bundle stage (pass 1) | 117.07 | 37.17 | 11.86 | 68.04 |
-| source (pass 2) | 118.22 | 37.37 | 11.62 | 69.23 |
-| bundle stage (pass 2) | 116.70 | 36.67 | 12.75 | 67.28 |
+| Root | Outer wall | One runtime start | Two starts (re-exec) | Re-exec overhead | Module load | Residual |
+|---|---:|---:|---:|---:|---:|---:|
+| source (pass 1) | 117.06 | 38.39 | 76.98 | 38.59 | 12.52 | 27.56 |
+| bundle stage (pass 1) | 118.48 | 39.64 | 78.98 | 39.34 | 13.35 | 26.15 |
+| source (pass 2) | 118.64 | 41.74 | 84.80 | 43.06 | 14.25 | 19.59 |
+| bundle stage (pass 2) | 114.00 | 38.33 | 77.80 | 39.47 | 14.06 | 22.14 |
 
-Milliseconds, 30 PostToolUse runs per row through each root's real `bin/amem.js` (`bun scripts/hook-side-effects.ts --wall 30 <source> <stage> <source> <stage>`).
-Runtime start is `bun --smol -e 0`; module load is importing `src/hooks.ts` minus runtime start; handler is outer wall minus both. The outer wall includes the `--smol` re-exec in `bin/amem.js`, so runtime start is paid twice inside it.
+p50 in milliseconds, 30 PostToolUse runs per row through each root's real `bin/amem.js` (`bun scripts/hook-side-effects.ts --wall 30 <source> <stage> <source> <stage>`).
+One runtime start is `bun --smol -e 0`. Two starts is a `bun -e` process that `execve`s `bun --smol -e 0`, the launcher's re-exec pattern; re-exec overhead is two starts minus one. Module load is importing `src/hooks.ts` minus one start. Residual is outer wall minus two starts minus module load: handler work plus stdin, output and exit. It is not a handler-only figure, and it carries the noise of four separately measured p50s.
 
-Reading: module loading is about 11-13 ms of the wall and the bundle does not shrink it, because Bun's transpile cache already makes the 103 source modules cheap. Runtime start (about 36 ms, twice through the re-exec) and the handler (about 68 ms, mostly native git spawns and the worker) dominate, and a bundle touches neither.
+Reading: both runtime starts together are about 77-85 ms of the 114-119 ms wall, and the re-exec alone costs about 39-43 ms. Module load is about 12-14 ms and the bundle does not shrink it, because Bun's transpile cache already makes the 103 source modules cheap. The residual is about 20-28 ms. A bundle touches neither start.
 
 ### Source stage trace (existing `scripts/measure-hook-stages.ts`, cold SessionStart)
 
@@ -26,10 +26,12 @@ The stages script validates its literal anchors against `src/` and inserts marke
 
 ## AC2: equivalence
 
-`bun scripts/hook-side-effects.ts --compare <source> <stage> --functional` runs all seven hook events as subprocesses in a private home per root and compares the memory-home file tree, every capture.db table row and stdout. Volatile ids, timestamps and the fixture-derived project and machine keys are masked.
+`bun scripts/hook-side-effects.ts --compare <source> <stage> [--direct]` runs all seven hook events as subprocesses in a private home per root. It first requires each root to show that it ran: every event exits 0 and capture.db holds exactly one row per hook event plus the transcript title (8 rows). Only when both roots pass is the memory-home file tree, every capture.db table row and stdout compared, with volatile ids, timestamps and the fixture-derived project and machine keys masked. Otherwise it prints `equivalent: null` with each root's persisted events and exits 2.
 
-- source vs stage: equivalent in 5 of 5 runs (13 files, 10 capture rows, 7 outputs, capture.db present, 2 spool control files).
-- source vs source: equivalent in 2 of 2 runs (the noise control).
+The two entry modes are separate evidence:
+
+- Direct entry (`--direct`): a subprocess imports the root's `src/hooks.ts` and calls `hookMain` with the fixture's 2000 ms host deadline. It bypasses `bin/amem.js` and its re-exec, so it shows module equivalence, not launcher behaviour. Source vs stage: both persisted, equivalent in 5 of 5 runs (13 files, 10 capture-db rows, 7 outputs). Source vs source: equivalent in 1 of 1.
+- Real launcher (default): `<root>/bin/amem.js hook <event>` with the native deadline. Every event exits 0 with the same stdout bytes for both roots, but neither root persisted all 8 rows in any run: 5 of 5 compare runs printed `equivalent: null`. Per-root single runs: source persisted 0 rows in 5 of 5; stage persisted 0, 1, 0, 1 and 3 rows. The rest stayed in `hook-spool/` (4-6 records), as the native budget allows. Launcher-path equivalence is therefore not established on this Mac. It needs the dgx02 runs, or a fixture that drains the spool before the comparison.
 
 Subprocess runs are the AC2 evidence. No test was edited.
 
@@ -40,17 +42,16 @@ The existing hook test files were also run unchanged inside the stage (one Mac r
 
 These tests replace a module by path at load time (`Bun.plugin` `onLoad` on `session-brief.ts`, `hook-project.ts` or `memory/capture.ts`). The bundle inlines those modules, so the substitution never applies and the test sees the real module. That is a test-harness dependency on the module layout, not a hook behaviour difference, so the tests stay unedited. Fifteen hook test files use `onLoad` this way (hook-host-boundary, hook-native-work-screen, hook-pending-lossless, hook-project-async, hook-project, hook-session-metadata, hook-session-priority, hook-session-reserve, hook-spool-identity, hook-spool-summary-pressure, hook-spool-writing, hook-spool, hook-timeout-phases, hook-transcript-interleave, hook-transcript-worker). Only those run above were checked in the stage; T2 has to decide how they cover a shipped bundle.
 
-The real `bin/amem.js` path (no `--functional`) is not a stable AC2 basis on a loaded Mac: under the native 140 ms budget the worker drain sometimes does not start, so even source vs source differs (2 of 3 equivalent, 1 of 3 with capture.db). `--functional` uses the fixture's 2000 ms host deadline on the same subprocess path.
 
 ## Why the earlier 34 ms experiment left captures in the spool
 
 Reproduced in a scratch stage with `src/hooks.ts` re-exporting `dist/hooks.js` (a plain `bun build --outfile dist/hooks.js`): 14 files, 0 capture rows, no capture.db, the captures left in `hook-spool/` and one in `.capacity/`. The cause is the worker spawn at `src/hooks.ts:198`. `new URL("./session-brief-worker.ts", import.meta.url)` resolves against `dist/`, where no worker exists. The spawn's child exits at once, the parent takes the fail-open path, the receipt never drains and no capture store opens. The fast wall came from never running the worker.
 
-Isolation: with a shim at `dist/session-brief-worker.ts` that imports the source worker, the worker started and exited 0 but still drained nothing. `import.meta.main` is false in an imported module, so the worker body never ran. With the real bundled worker at `dist/` (its `../../package.json` left unrewritten), the stage matched the source. So the cause is the worker file, not the package.json floor read: an unreadable `READER_VERSION` did not change this workload's side effects.
+Isolation: with a shim at `dist/session-brief-worker.ts` that imports the source worker, the worker started and exited 0 but still drained nothing. `import.meta.main` is false in an imported module, so the worker body never ran. With the real bundled worker at `dist/` (its `../../package.json` left unrewritten), the stage drained to capture.db like the source (10 capture-db rows, measured with the earlier comparator before the persistence check existed). So the cause is the worker file, not the package.json floor read: an unreadable `READER_VERSION` did not change this workload's side effects.
 
 ## Path-relative sites
 
-The build (`bun scripts/build-hook.ts --out <stage>`) scans every module in the closure of `src/hooks.ts` and `src/session-brief-worker.ts` (103 inputs) and fails on any reachable site that is not listed below, or whose text no longer matches. The stage copies the whole package tree and replaces only those two files, at the same `src/` depth.
+The build (`bun scripts/build-hook.ts`, into a fresh temp directory, or `--out` naming a path that must not exist yet; it never erases a directory) scans every module in the closure of `src/hooks.ts` and `src/session-brief-worker.ts` (103 inputs) and fails on any reachable site that is not listed below, or whose text no longer matches, and tells the operator to add or correct the reviewed `bundleSites` entry and this table before retrying. The stage copies the whole package tree and replaces only those two files, at the same `src/` depth.
 
 | Site | Reachable from hook | Bundle resolution |
 |---|---|---|
@@ -75,8 +76,9 @@ The hook closure reaches writer attestation: `sync-placement-checkpoint-person.t
 ## Commands
 
 ```
-bun scripts/build-hook.ts --out <stage>
-bun scripts/hook-side-effects.ts --compare <source> <stage> --functional
+bun scripts/build-hook.ts            # fresh temp stage; --out <new path> refuses an existing path
+bun scripts/hook-side-effects.ts --compare <source> <stage> --direct
+bun scripts/hook-side-effects.ts --compare <source> <stage>
 bun scripts/hook-side-effects.ts --wall 30 <source> <stage>
 bun scripts/measure-hook-stages.ts
 ```
