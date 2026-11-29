@@ -687,6 +687,26 @@ export class CaptureStore {
     return rows.map(toRow);
   }
 
+  /** Read a subset of the same bounded ID-ordered window as rows(), without loading excluded bodies. */
+  rowsFiltered(f: { project?: string; sinceId?: number; limit?: number; kinds?: readonly string[]; toolNames?: readonly string[]; since?: string } = {}): CaptureRow[] {
+    this.checkReadBinding();
+    const window: string[] = [], filters: string[] = [], bind: (string | number)[] = [];
+    const add = (clauses: string[], expression: string, value: string | number) => { clauses.push(expression); bind.push(value); };
+    if (this.recentReadIds) add(window, "id IN (SELECT value FROM json_each(?))", JSON.stringify(this.recentReadIds));
+    if (f.project) add(window, "project = ?", f.project);
+    if (f.sinceId !== undefined) add(window, "id > ?", f.sinceId);
+    bind.push(f.limit ?? 1000);
+    if (f.kinds !== undefined) add(filters, "event IN (SELECT value FROM json_each(?))", JSON.stringify(f.kinds));
+    if (f.toolNames !== undefined) add(filters, "tool IN (SELECT value FROM json_each(?))", JSON.stringify(f.toolNames));
+    if (f.since !== undefined) add(filters, "at >= ?", f.since);
+    const where = (clauses: readonly string[]) => clauses.length ? ` WHERE ${clauses.join(" AND ")}` : "";
+    // The two materialized sets contain metadata only. LIMIT comes before filters, and only matched IDs load rows.*.
+    const sql = `WITH raw_window AS MATERIALIZED (SELECT id, event, tool, at FROM rows${where(window)} ORDER BY id LIMIT ?),
+      matched AS MATERIALIZED (SELECT id FROM raw_window${where(filters)})
+      SELECT rows.* FROM matched CROSS JOIN rows ON rows.id = matched.id ORDER BY matched.id`;
+    return (this.db.query(sql).all(...bind) as RawRow[]).map(toRow);
+  }
+
   /** Generic SQLite index maintenance also covers older writers sharing this file. */
   private ensureBriefSummaryIndex(bounded: boolean): void {
     if (this.db.query("SELECT 1 FROM sqlite_master WHERE name='rows_brief_summaries_v1' AND type='index'").get()) return;
