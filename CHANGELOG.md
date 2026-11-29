@@ -4,8 +4,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.43.0
+
 ### Added
 
+- `amem ingest opencode`, `amem ingest gemini` and `amem ingest agy` capture OpenCode, Gemini CLI and Antigravity sessions. A session counts for a project only when it is bound to exactly that one project directory; others are skipped and counted as `unattributed`. Only messages final at read time are taken (Gemini after replaying rewinds and patches, finished OpenCode messages after 30 s quiet, Antigravity DONE steps), keyed by session and message id. SQLite stores are read from an in-memory copy, never in place, and an OpenCode store with pending WAL frames is reported by `amem doctor`. `amem setup gemini` adds a SessionEnd hook (`timeout: 3000`) from Gemini CLI 0.67.0. Gemini Records are refused as finality-unavailable. Refs #647.
 - `readCuratedEntries(base, ids, { policy, includeArchived?, maxRows? })` looks up curated entries by id for read-only hosts (vault-mem `evidence --cross-store`). It writes nothing to the home: each index is opened `immutable=1`, with no mkdir, chmod, schema write, lease or index refresh. An absent, stale or WAL-pending index makes the answer `incomplete: true` instead of being rebuilt. Returned views match `MemoryStore.get`, and a policy-declined id is absent like a missing one. The export is additive on host API v1. Refs #680.
 - `amem purge <id>` previews a sealed local removal plan for split placement homes, with optional private-file matching in capture and candidates. Refs #189.
 - `CaptureStore.rowsFiltered` lets read-only hosts apply exact event, tool and time filters inside the existing capture window, before reading the matching row bodies. Existing `rows()`, capture storage and indexes stay unchanged. Refs #676.
@@ -13,13 +16,27 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - The `@staix/mcp-stdio` runtime dependency is pinned at exactly 0.5.0 (was 0.4.0). MCP refusals for an unknown argument now list the accepted field names or say no arguments are accepted. Hosts that pin mcp-stdio exactly should raise to 0.5.0 with the release that ships this. Task 493.
-- Added local purge admission and publication barriers for a future confirmed cut. Refs #189.
+- Added local purge admission and publication barriers for a future confirmed cut. Doctor reports a pending purge without opening the store. Refs #189.
+
+### Tests
+
+- Make work-list ordering and MCP peak attribution fixtures deterministic. Refs #675.
+
+### Compatibility with N-1 (0.42.0)
+
+- **Doctor JSON.** The normal report adds capture rows for OpenCode, Gemini CLI and Antigravity. With a pending purge marker, the CLI emits a status-only report with a `purge` object. Consumers can check for that object before reading the normal report sections.
+- **Ingest and setup.** The three new ingest kinds append existing capture rows readable by 0.42.0. The Gemini SessionEnd hook requires Gemini CLI 0.67.0 or later and a current amem install.
+- **Local purge barriers.** `purge-intent.json` blocks reader and writer admission, and `purge-publication-block.json` blocks ordinary publication after the intent clears. Version 0.42.0 does not understand these files. This release includes the barriers only. A future confirmed cut requires an explicitly raised formats floor and a complete attested writer inventory.
+- **Host API.** `CaptureStore.rowsFiltered` is additive. Existing capture schemas, indexes and `rows()` behavior are unchanged. Hosts supporting 0.42.0 can check for the method and use their existing bounded read path when it is absent.
+- **Read-only host API.** `readCuratedEntries` is additive. Hosts can check for the export before calling it. It opens nothing writable. A shard whose index has pending WAL frames reports `incomplete: true` (follow-up #684).
+- **Purge preview.** `amem purge <id>` is a new read-only command. Version 0.42.0 does not have it. Preview makes no storage changes.
+- **MCP refusal text.** Unknown-argument refusals append the accepted fields, or say that no arguments are accepted. Only the refusal text changes.
+- **Agent-hub.** Runtime pins are `@staix/cli-output` 0.1.4 and `@staix/mcp-stdio` 0.5.0 (raised from 0.4.0). Agent-hub 0.49.0 refuses this agent-mem because its recovery check requires matching cli-output pins. Use an agent-hub release that includes agent-hub#1772.
 
 ## 0.42.0
 
 ### Added
 
-- `amem ingest opencode`, `amem ingest gemini` and `amem ingest agy` capture OpenCode, Gemini CLI and Antigravity sessions. A session counts for a project only when it is bound to exactly that one project directory; others are skipped and counted as `unattributed`. Only messages final at read time are taken (Gemini after replaying rewinds and patches, finished OpenCode messages after 30 s quiet, Antigravity DONE steps), keyed by session and message id. SQLite stores are read from an in-memory copy, never in place, and an OpenCode store with pending WAL frames is reported by `amem doctor`. `amem setup gemini` adds a SessionEnd hook (`timeout: 3000`) from Gemini CLI 0.67.0. Gemini Records are refused as finality-unavailable. Refs #647.
 - Curated FTS finds unspaced Korean compounds, and candidate overlap hints keep two-syllable Hangul terms after particle and stopword filtering. A separate search cache lets older versions keep their own index. Refs #583.
 - `amem_remember` takes an optional `topic` (`[a-z0-9][a-z0-9/-]{0,63}`). When exactly one live note of the project carries that topic, the candidate becomes a correction of it, bound to its current revision like `amem_correct`, and `amem review` shows the old and new text; with two to eight matches, the candidate lists all of them and accepting supersedes none. More than eight matches refuses without queuing a candidate. The topic is stored as an `about` node `topic:<key>`, so older readers keep these notes and no format floor is needed. Search, show and `list --json` print it. A person still accepts every candidate. Refs #580.
 - `amem setup agy --refresh [--apply]` previews, then refreshes, every receipted Antigravity workspace in one run; a deleted repository is reported with its restore-then-undo step and one workspace's refusal never stops the others. `amem doctor` reports an existing acon console plugin manifest that names a missing module, a changed hash or an older amem install and names `amem setup console --apply`; `amem setup all` refreshes such a manifest when it already exists and never creates one. Refs #659.
