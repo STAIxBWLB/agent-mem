@@ -189,11 +189,34 @@ function indexFresh(db: Database, source: Source, budget: { bytes: number }): bo
   } catch { return false; }
 }
 
+/** The identity of the index and its WAL: `immutable=1` takes no lock, so a read is trusted only when this is the same before and after it. */
+function indexStamp(file: string): string {
+  const stamp = (path: string) => { const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false }); return stat ? [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String).join(":") : "absent"; };
+  return `${stamp(file)}|${stamp(`${file}-wal`)}`;
+}
+/** Test seam (#680 review): runs between the read and its recheck, so a test can write in the gap. */
+let afterRead: ((file: string) => void) | undefined;
+export function setReadCuratedAfterReadHook(hook: ((file: string) => void) | undefined): void { afterRead = hook; }
+
 function readSource(source: Source, ids: readonly string[], budget: { bytes: number }): View[] | undefined {
-  const db = openIndex(join(source.dir, indexFileName(source.foreign)));
+  const file = join(source.dir, indexFileName(source.foreign));
+  const before = indexStamp(file);
+  const db = openIndex(file);
   if (!db) return undefined;
+  let views: View[] | undefined;
   try {
     if (!indexFresh(db, source, budget)) return undefined;
+    views = readViews(db, source, ids);
+  } catch { return undefined; }
+  finally { db.close(); }
+  afterRead?.(file);
+  // Without locking, a writer that started meanwhile may have checkpointed into the main file: any change to it or its WAL drops this read.
+  const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+  if (wal && wal.size > 0 || indexStamp(file) !== before) return undefined;
+  return views;
+}
+
+function readViews(db: Database, source: Source, ids: readonly string[]): View[] {
     // One read transaction: metadata, ops and bodies describe one snapshot.
     return db.transaction(() => {
       const rows = db.query("SELECT id, at, tier, kind, task, expires, supersedes, promoted_from FROM entries").all() as Record<string, string | null>[];
@@ -217,6 +240,4 @@ function readSource(source: Source, ids: readonly string[], budget: { bytes: num
       }
       return out;
     }).deferred();
-  } catch { return undefined; }
-  finally { db.close(); }
 }

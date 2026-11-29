@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { readCuratedEntries } from "../src/memory/read-curated-entries.ts";
+import { readCuratedEntries, setReadCuratedAfterReadHook } from "../src/memory/read-curated-entries.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
@@ -141,4 +141,22 @@ test("#680: bounds, gates and refusals", async () => {
   rmSync(join(f.base, "purge-intent.json"));
   writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "999.0.0", since: "2026-11-29" }]));
   await expect(readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).rejects.toThrow("format floor");
+});
+
+test("#680 review: a write that lands between the immutable read and its recheck drops that read as incomplete", async () => {
+  const f = await fixture(false);
+  const writer = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  let wrote = false;
+  setReadCuratedAfterReadHook(() => {
+    if (wrote) return; wrote = true;
+    // A writer starts during the read and indexes (and may checkpoint) into the main file.
+    writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract", text: "written during the read", peer: "person", source: "person", about: [] });
+    writer.list({ limit: 5 });
+  });
+  try {
+    expect(await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).toEqual({ entries: new Map(), incomplete: true });
+    expect(wrote).toBe(true);
+  } finally { setReadCuratedAfterReadHook(undefined); writer.close(); }
+  // Undisturbed, the same lookup is complete.
+  expect((await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).incomplete).toBe(false);
 });
