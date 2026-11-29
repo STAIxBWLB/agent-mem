@@ -955,6 +955,12 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }) });
     return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));
   }
+  if (sub === "purge") {
+    const { planPurge } = await import("./memory/purge-plan.ts");
+    const matchFile = options["--match-file"];
+    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
+    return JSON.stringify(plan, null, 2);
+  }
   if (sub === "prune") {
     const applying = options["--apply"] === true;
     if (applying ? options["--dry-run"] || options["--cutoff"] || !options["--plan"] : !options["--dry-run"] || !options["--cutoff"] || options["--plan"]) throw new Error("usage: amem prune [--user] --cutoff <UTC> --dry-run | [--user] --apply --plan <file>");

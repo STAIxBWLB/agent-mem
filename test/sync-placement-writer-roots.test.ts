@@ -36,14 +36,14 @@ async function fixture(){
   const preview=planPlacementJournal(home,port),prepared=preparePlacementJournal(home,preview,port);
   const input={epochHash:prepared.epochHash,homeHash:preview.epoch.homeHash,activationHash:preview.plan.seal,roots:measured.roots};
   const write=(change:Partial<typeof input>={},writers=measured.writers)=>{
-    const proof=captureSyncPlacementContext(home,port),mutation=acquireMutation(home);if(!mutation)throw Error("isolated writer-root mutation unavailable");
+    const proof=captureSyncPlacementContext(home,port),mutation=acquireMutation(home, home);if(!mutation)throw Error("isolated writer-root mutation unavailable");
     try{writeSyncPlacementWriterRoots(home,{...input,...change},writers,{mutation,assertCurrent:proof.assertCurrent});}finally{mutation();}
   };
   const activate=()=>{
     const shards=JSON.parse(readFileSync(join(home,"shards.json"),"utf8")),profile=preview.plan.targetProfile;
     writeFileSync(join(home,"profile.json"),json(profile),{mode:0o600});
     writeFileSync(join(home,"shards.json"),json({...shards,schema:PLACEMENT_SHARDS_SCHEMA,selectorRevision:hashJSON(profile),publicationFormat:PLACEMENT_FORMAT,placementHead:input.epochHash}),{mode:0o600});
-    const proof=captureSyncPlacementContext(home,port),mutation=acquireMutation(home);if(!mutation)throw Error("isolated fence unavailable");
+    const proof=captureSyncPlacementContext(home,port),mutation=acquireMutation(home, home);if(!mutation)throw Error("isolated fence unavailable");
     try{ensurePlacementFence(home,input.epochHash,{mutation,assertCurrent:proof.assertCurrent});}finally{mutation();}
   };
   return{root,home,install,input,measured,write,activate,file:join(home,SYNC_PLACEMENT_WRITER_ROOTS_FILE),snapshot:()=>inspectionFilesystemSnapshot(root)};

@@ -293,9 +293,9 @@ test("R16 forged and released mutation handles cannot reclaim even a valid crash
   const f = fixture(), plan = f.prepare(), folder = join(f.dir, "public-prune-objects"); mkdirSync(folder, { mode: 0o700 });
   const temp = join(folder, ".pending-" + "a".repeat(32)); writeFileSync(temp, "STAGING-NOT-AUTHORITY", { mode: 0o600 });
   expect(() => persistPublicPruneInput(plan, { mutation: (() => {}) as MutationHandle })).toThrow(); expect(existsSync(temp)).toBe(true);
-  const released = acquireMutation(f.dir)!; released();
+  const released = acquireMutation(f.dir, f.dir)!; released();
   expect(() => persistPublicPruneInput(plan, { mutation: released })).toThrow(); expect(readFileSync(temp, "utf8")).toBe("STAGING-NOT-AUTHORITY");
-  const genuine = acquireMutation(f.dir)!;
+  const genuine = acquireMutation(f.dir, f.dir)!;
   try { persistPublicPruneInput(plan, { mutation: genuine }); expect(existsSync(temp)).toBe(false); }
   finally { genuine(); }
 });

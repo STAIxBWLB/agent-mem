@@ -311,7 +311,7 @@ export function persistPublicPruneInput(plan: PublicPruneInputPlan, options: { o
     }; current();
     // The shared SQLite lock is an ownership fence, never an archive or membership source.
     for (const suffix of ["", "-wal", "-shm", "-journal"]) { const stat = lstatSync(join(dir, "mutation-lock.db" + suffix), { throwIfNoEntry: false }); if (stat) privateStat(stat); }
-    const release = options.mutation ?? acquireMutation(dir); guard(release); assertMutationHandle(release, dir); try {
+    const release = options.mutation ?? acquireMutation(dir, dir); guard(release); assertMutationHandle(release, dir); try {
       current(); assertMutationHandle(release, dir); recoverLinkedTemps(dir, release); current(); const previous = expected.inputSetHash;
       const members = previous ? replay({ realm: expected.realm, receivingGeneration: expected.receivingGeneration, ...(expected.publicationFormat ? {publicationFormat:expected.publicationFormat} : {}), inputSetHash: previous }, (kind, id) => read(dir, kind, id)).inputs : [];
       const inputHash = prepared.input && hashJSON(prepared.input), includes = inputHash !== undefined && members.includes(inputHash);

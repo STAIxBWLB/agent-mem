@@ -115,7 +115,7 @@ export function formatRaiseRefusal(plan: FormatRaisePlan): string | undefined {
 /** Appends the planned record under the home's mutation fence after rechecking the floors and the inventory are unchanged. */
 export function applyFormatRaise(plan: FormatRaisePlan, recheck: () => FormatRaisePlan): FormatFloor {
   const refusal = formatRaiseRefusal(plan); if (refusal) throw new Error(refusal);
-  const release = acquireMutation(plan.home); if (!release) throw new Error("another memory writer holds this home; rerun when it finishes");
+  const release = acquireMutation(plan.home, plan.home); if (!release) throw new Error("another memory writer holds this home; rerun when it finishes");
   try {
     const fresh = recheck();
     if (JSON.stringify(fresh.existing) !== JSON.stringify(plan.existing) || JSON.stringify(fresh.writers) !== JSON.stringify(plan.writers)) throw new Error("formats.json or the writer inventory changed since the preview; rerun the preview");

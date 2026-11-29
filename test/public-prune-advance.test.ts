@@ -100,8 +100,8 @@ test("stale selector and forged, missing or released mutation authority refuse b
   for (const handles of [[], [(() => {}) as MutationHandle]]) {
     await expect(f.advance(view, undefined, handles)).rejects.toThrow(); expect(f.markers()).toEqual(old); expect(existsSync(join(f.memoryDir, PUBLIC_PRUNE_INTENT))).toBe(false);
   }
-  const released = acquireMutation(f.profile.dir); expect(released).toBeDefined(); released!();
-  const root = acquireMutation(f.memoryDir); expect(root).toBeDefined();
+  const released = acquireMutation(f.profile.dir, f.profile.dir); expect(released).toBeDefined(); released!();
+  const root = acquireMutation(f.memoryDir, f.memoryDir); expect(root).toBeDefined();
   try { await expect(f.advance(view, undefined, [root!, released!])).rejects.toThrow(); } finally { root!(); }
   expect(f.markers()).toEqual(old); expect(existsSync(join(f.memoryDir, PUBLIC_PRUNE_INTENT))).toBe(false);
 });

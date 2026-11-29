@@ -22,11 +22,11 @@ async function pending() {
 }
 type Fixture = Awaited<ReturnType<typeof pending>>;
 function abandon(f: Fixture, assertCurrent = () => {}) {
-  const mutation = acquireMutation(f.base); if (!mutation) throw Error("isolated fixture mutation unavailable");
+  const mutation = acquireMutation(f.base, f.base); if (!mutation) throw Error("isolated fixture mutation unavailable");
   try { abandonPlacementActivation(f.base, f.intent, { mutation, assertCurrent }); } finally { mutation(); }
 }
 function refusesWithoutEffects(f: Fixture, message?: string) {
-  const mutation = acquireMutation(f.base); if (!mutation) throw Error("isolated fixture mutation unavailable");
+  const mutation = acquireMutation(f.base, f.base); if (!mutation) throw Error("isolated fixture mutation unavailable");
   try {
     const before = inspectionFilesystemSnapshot(f.base);
     const operation = () => abandonPlacementActivation(f.base, f.intent, { mutation, assertCurrent() {} });

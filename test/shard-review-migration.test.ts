@@ -156,7 +156,7 @@ test("#176 R1 a shard writer holding its lock makes the migration refuse without
   const dir = home(), source = seed(dir); await migrateShards(opts(dir, "apply"));
   const journal = join(source.memory, "shards.json"), before = readFileSync(journal);
   appendNote(source, "late legacy row while a shard writer is mid-append");
-  const release = acquireMutation(shardDir(source.memory, A));
+  const release = acquireMutation(shardDir(source.memory, A), source.memory);
   expect(release).toBeDefined();
   try { await expect(migrateShards(opts(dir, "resume"))).rejects.toThrow(/writer lock is busy/); }
   finally { release!(); }

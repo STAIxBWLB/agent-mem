@@ -53,7 +53,7 @@ test("the genuine same-epoch coordinator reports one remaining renewal, commits 
   expect(journal.sequence).toBe(0);expect(journal.records).toEqual([]);
   const binding={epochHash,activationHash:journal.activation.seal,homeHash:journal.epoch.homeHash,generation:journal.epoch.generation,initialLocatorHash:locator.seal};
   const before=retainedInitial(f.base,epochHash),own=measureSyncPlacementWriters([activationOwnRoot]).roots[0]!,epochDir=join(f.base,"sync-placement","epochs",epochHash);
-  const mutation=acquireMutation(f.base);if(!mutation)throw Error("isolated capacity mutation unavailable");
+  const mutation=acquireMutation(f.base, f.base);if(!mutation)throw Error("isolated capacity mutation unavailable");
   try{
     // Test-only raw storage seeding, not person-authority proof. Each retained revision is closed, sealed,
     // same-epoch, uses the actual initial locator and records an actually measured dummy install pin.

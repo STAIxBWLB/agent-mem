@@ -27,7 +27,7 @@ function fixture(prior: Record<string, unknown>) {
   const store = { dir, profile: { kind: "generation", home: dir, dir, generation: G, selectorRevision: "a".repeat(64),
     foreignPruneFormat: "agent-mem.public-prune-witness/v1", pruneInputSetHash: "b".repeat(64), publicationFormat: PLACEMENT_FORMAT, placementHead: "c".repeat(64) },
     prunePort: () => { throw Error("selector copy must not open an index"); } } as unknown as MemoryStore;
-  const mutation = acquireMutation(dir); if (!mutation) throw Error("synthetic mutation unavailable"); cleanup.push(mutation);
+  const mutation = acquireMutation(dir, dir); if (!mutation) throw Error("synthetic mutation unavailable"); cleanup.push(mutation);
   const target: ShardSyncApplicationTarget = { store, realm, generation: G, mutation, rows: new Map([[row.id, row]]), fetched: new Set(), sources: [],
     pending: [{ plan, row, line: canonicalJSON(row) + "\n", offset: 0, prefixHash: "d".repeat(64) }], origins: new Map(), holds: [], manifests: new Map(), eligible: new Set(), registered: [] };
   return { target, bytes, file };

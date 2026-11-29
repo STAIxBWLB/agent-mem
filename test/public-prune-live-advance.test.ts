@@ -36,7 +36,7 @@ async function fixture() {
   const advance = async (view: PublicPruneViewV1, dirs = [profile.dir]) => {
     const handles: MutationHandle[] = [];
     try {
-      for (const dir of [...new Set([memoryDir, ...dirs])].sort()) { const handle = acquireMutation(dir); expect(handle).toBeDefined(); handles.push(handle!); }
+      for (const dir of [...new Set([memoryDir, ...dirs])].sort()) { const handle = acquireMutation(dir, dir); expect(handle).toBeDefined(); handles.push(handle!); }
       return await advancePublicPruneView({ memoryDir, view, expectedRevision: readSelector(memoryDir).revision, mutations: handles });
     } finally { for (const handle of handles.reverse()) handle(); }
   };

@@ -41,7 +41,7 @@ export function consoleSetup(mode: "preview" | "apply" | "undo", env: Readonly<R
     if (lock && (!lock.isFile() || lock.nlink !== 1 || lock.uid !== directory.uid || (lock.mode & 0o022) !== 0))
       throw Error("console setup lock is unsafe; inspect the plugin directory before retrying");
   }
-  const release = acquireMutation(dir);
+  const release = acquireMutation(dir, dir);
   if (!release) throw Error("console setup is busy; retry after the active console setup exits");
   try { return inspectAndUpdate(); }
   finally { release(); }
