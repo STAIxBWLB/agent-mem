@@ -2,6 +2,7 @@ import { assertNoPendingPurge } from "./purge-intent.ts";
 import { invalidateBriefCache } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
+import { boundWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -306,6 +307,8 @@ export class CaptureStore {
     try {
       db.run(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? CAPTURE_BUSY_TIMEOUT_MS}`);
       db.run("PRAGMA journal_mode = WAL");
+      // #687: bounded on every open, hooks included (a memory-only pragma). Capture never runs an explicit checkpoint: hooks must not wait.
+      boundWal(db);
       db.run(`CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, project TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL,
         tool TEXT, paths TEXT NOT NULL, status TEXT, excerpt TEXT NOT NULL, bytes INTEGER NOT NULL, spool_id TEXT)`);
       db.run("CREATE UNIQUE INDEX IF NOT EXISTS rows_spool ON rows (spool_id) WHERE spool_id IS NOT NULL");

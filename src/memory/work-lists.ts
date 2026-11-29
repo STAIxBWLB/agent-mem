@@ -1,5 +1,6 @@
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
+import { boundWal, truncateWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -182,7 +183,7 @@ export class WorkListStore {
       this.mutation = openedMutation = mutationDatabase(this.dir, this.busyTimeoutMs);
       this.checkBudget();
       this.db = openedDb = new Database(join(this.dir, "index.db"), { create: true }); chmodSync(join(this.dir, "index.db"), 0o600);
-      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); this.db.run("PRAGMA journal_mode = WAL");
+      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); this.db.run("PRAGMA journal_mode = WAL"); boundWal(this.db);
       // The index is disposable. An older derived schema is replayed without changing a log row.
       this.checkBudget();
       const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
@@ -228,7 +229,7 @@ export class WorkListStore {
     if (this.closed) return;
     this.closed = true;
     let failure: unknown;
-    for (const close of [...this.readers, () => this.db.close(), () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
+    for (const close of [...this.readers, () => { truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
       try { close(); } catch (error) { failure ??= error; }
     }
     if (failure !== undefined) throw failure;

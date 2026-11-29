@@ -37,6 +37,7 @@ import { registerReaderLease, type ReaderLease } from "./reader-lease.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
 import { groupByTask, taskGroupKey } from "./task-group.ts";
 import { foldLiveState } from "./live-state.ts";
+import { boundWal, truncateWal } from "./sqlite-wal.ts";
 
 /**
  * #258: the hub's own memory. Append-only JSONL logs are the truth: `log/<machine>.jsonl` holds long-term entries and
@@ -307,6 +308,7 @@ export class MemoryStore {
       if (this.profile.foreignPruneFormat) chmodSync(indexFile, 0o600);
       db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
       db.run("PRAGMA journal_mode = WAL");
+      boundWal(db);
       if ((db.query("PRAGMA user_version").get() as { user_version: number }).user_version !== INDEX_VERSION) {
         for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) db.run(`DROP TABLE IF EXISTS ${t}`);
         db.run(`PRAGMA user_version = ${INDEX_VERSION}`);
@@ -423,7 +425,7 @@ export class MemoryStore {
   close(): void {
     const release = this.releaseReaderLease;
     this.releaseReaderLease = undefined;
-    try { this.db.close(); this.mutationDb.close(); this.searchIndex.close(); }
+    try { truncateWal(this.db, false); this.db.close(); this.mutationDb.close(); this.searchIndex.close(); }
     finally { try { this.userOverlay?.close(); } finally { try { for (const store of this.aliasStores) store.close(); } finally { release?.(); } } }
   }
 
@@ -1108,6 +1110,7 @@ export class MemoryStore {
     try {
       this.db.transaction(() => { for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) this.db.run(`DELETE FROM ${t}`); this.refresh(); }).immediate();
     } finally { this.rebuildingSearch = false; }
+    truncateWal(this.db); // #687: the rebuild wrote the whole index into the WAL; shrink it when no reader holds it back
     this.syncSearchIndex(); // one batched derived write, not one search.db transaction per rebuilt entry
   }
 

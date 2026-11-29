@@ -1,3 +1,4 @@
+import { boundWal, truncateWal } from "./sqlite-wal.ts";
 import { captureEventWeightSql, rankedScoreSql, rankedScoreSqlDetails, type ScoreFactors } from "./search-score.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync } from "node:fs";
@@ -103,6 +104,7 @@ export class SearchIndex {
       const db = new Database(file, { create: true });
       db.run("PRAGMA busy_timeout = 0"); // derived: fail fast and mark stale; a curated write never waits on this file
       db.run("PRAGMA journal_mode = WAL");
+      boundWal(db);
       db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       if ((db.query("SELECT value FROM meta WHERE key = 'schema'").get() as { value: string } | null)?.value !== SEARCH_SCHEMA) {
         db.run("DROP TABLE IF EXISTS docs");
@@ -171,6 +173,7 @@ export class SearchIndex {
         db.query("DELETE FROM meta WHERE key = 'dirty'").run();
       }).immediate();
       this.stale = false;
+      truncateWal(db); // #687: a full resync rewrote every row; the connection stays open, so its busy_timeout is restored
     } catch { this.stale = true; }
   }
 
@@ -211,7 +214,7 @@ export class SearchIndex {
       .all(...bind, window.limit) as { candidate_id: string; at: string; candidate_position: number }[]).map(readRef);
   }
 
-  close(): void { this.db?.close(); }
+  close(): void { if (this.db) truncateWal(this.db, false); this.db?.close(); }
 }
 
 const SCREENED_SUBSTRING_SCORE = rankedScoreSql("-1.0");
