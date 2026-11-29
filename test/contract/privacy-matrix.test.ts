@@ -51,6 +51,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
 
   { path: "setup", mode: "preview; --apply/--undo", outcome: "admin-screened", detail: "screen complete setup receipt; flags retain explicit behavior" },
   { path: "migrate", mode: "default/--dry-run preview; --apply/--resume/--deactivate", outcome: "admin-screened", detail: "screen receipt; apply remains explicit" },
+  { path: "purge", mode: "sealed local preview", outcome: "admin-screened", detail: "screen exact IDs, hashes and location categories; never print matcher bytes or open writable stores" },
   { path: "prune", mode: "--dry-run preview; --apply --plan", outcome: "admin-screened", detail: "screen exact plan and result" },
   { path: "decay", mode: "default/--apply preview; --apply --confirm", outcome: "admin-screened", detail: "screen complete target views and write receipt" },
   { path: "capacity apply", mode: "preview; --confirm; --split preview/confirm", outcome: "admin-screened", detail: "screen complete configuration receipt" },

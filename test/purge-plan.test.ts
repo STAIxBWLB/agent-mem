@@ -93,6 +93,9 @@ test("matcher streams a capture database above 64 MiB and finds path-only and to
       db.query("INSERT INTO padding VALUES (zeroblob(?))").run(65 * 1024 * 1024);
     } finally { db.close(); }
     chmodSync(file, 0o600);
+    const metadata = lstatSync(file);
+    expect({ mode: metadata.mode & 0o777, links: metadata.nlink, uid: metadata.uid })
+      .toEqual({ mode: 0o600, links: 1, uid: process.getuid!() });
     const stamp = () => {
       const stat = lstatSync(file, { bigint: true });
       return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs];

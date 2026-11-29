@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { Database, constants as sqlite } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -75,7 +75,8 @@ export function previewPurgeMatches(home: string, machine: string, needle: strin
       observed.push({ file, stamp: before });
       if (before === "absent") continue;
       if (performance.now() >= deadline) return unavailable();
-      const db = new Database(`${pathToFileURL(file).href}?immutable=1`, { readonly: true });
+      // Bun's boolean readonly option omits SQLITE_OPEN_URI. SQLite builds without USE_URI need the flag explicitly.
+      const db = new Database(`${pathToFileURL(file).href}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
       try {
         const table = store === "capture" ? "rows" : "candidates";
         if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return unavailable();
