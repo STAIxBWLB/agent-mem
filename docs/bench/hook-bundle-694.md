@@ -5,7 +5,13 @@ Machine: one Mac run (Apple silicon, Bun 1.4.4), 2026-11-29. dgx02 was unreachab
 
 ## Result
 
-The bundle gives no measurable gain on this run. The continue threshold (p50 outer-wall drop of at least a quarter with identical side effects) is not met. Module-level equivalence holds through the direct entry. Through the real launcher neither root persisted the fixture events on this Mac, so launcher-path equivalence is not established (see AC2).
+The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 closes as a negative experiment, measured as no gain. Module load is about 12-14 ms of a 114-119 ms wall, so removing all of it would cut p50 by about 10%, under the quarter continue gate; no launcher run can change that verdict.
+
+- T1 equivalence evidence: the direct `hookMain` subprocess entry, source vs bundle equivalent in 5 of 5 runs with every fixture event persisted.
+- Real `bin/amem.js` launcher comparison: inconclusive under the Mac native budget (neither root drained its spool in 5 of 5 runs). Conclusive launcher-path equivalence is needed only for shipping, which T1 does not do.
+- Stuck-spool cause in the earlier 34 ms experiment: the worker path at `src/hooks.ts:198` resolved into `dist/`, where no worker existed.
+- Four load-time substitution tests fail only in the stage and stay untouched (see AC2).
+- Where the time goes: the double Bun start from the `--smol` re-exec in `bin/amem.js` (the re-exec alone about 39-43 ms here), then git subprocesses and the worker.
 
 | Root | Outer wall | One runtime start | Two starts (re-exec) | Re-exec overhead | Module load | Residual |
 |---|---:|---:|---:|---:|---:|---:|
