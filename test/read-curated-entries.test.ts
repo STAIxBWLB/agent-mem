@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { readCuratedEntries, setReadCuratedAfterReadHook } from "../src/memory/read-curated-entries.ts";
+import { READ_CURATED_COPY_MAX_BYTES, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook } from "../src/memory/read-curated-entries.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
@@ -114,20 +114,117 @@ test("#680: an absent index or one of another version is incomplete, never rebui
   expect(tree(f.base)).toEqual(before);
 });
 
-test("#680: pending WAL frames make the answer incomplete: even a readonly open would write -shm, and an immutable one would miss them", async () => {
-  const f = await fixture(false);
+const amemReadDirs = () => readdirSync(tmpdir()).filter(name => name.startsWith("amem-read-") && !name.startsWith("amem-read-curated-")).sort();
+/** Starts a writer that keeps its connection open, so its frames stay in the -wal file. */
+function heldWriter(f: Fixture, text = "decision held in the wal"): { writer: MemoryStore; id: string; index: string } {
   const index = join(f.base, indexFileName(false));
-  // A writer that never checkpoints: its frames live only in the -wal file.
   const writer = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
-  const fresh = writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", text: "decision held in the wal", peer: "person", source: "person", about: [] });
+  const id = writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", text, peer: "person", source: "person", about: [] });
   writer.list({ limit: 5 });
+  return { writer, id, index };
+}
+
+test("#684: pending WAL frames are read through a private copy: the home stays byte- and mtime-identical, and no copy or -shm is left behind", async () => {
+  const f = await fixture(false);
+  const { writer, id, index } = heldWriter(f);
   try {
     expect(lstatSync(`${index}-wal`, { throwIfNoEntry: false })?.size ?? 0).toBeGreaterThan(0);
-    const before = tree(f.base);
-    const result = await readCuratedEntries(f.base, [fresh], { policy: allow });
-    expect(result).toEqual({ entries: new Map(), incomplete: true });
-    expect(tree(f.base)).toEqual(before);
+    const expected = writer.get(id, f.project);
+    const dirsBefore = amemReadDirs(), before = tree(f.base);
+    const shmBefore = before.filter(line => /(^|\/)index[^/ ]*\.db-shm /.test(line));
+    let copied: string[] = [];
+    setReadCuratedAfterCopyHook((_file, dir) => { copied = readdirSync(dir).sort(); });
+    const result = await readCuratedEntries(f.base, [id, f.ids.live!], { policy: allow });
+    expect(copied).toEqual(["index.db", "index.db-wal"]);
+    expect(result.incomplete).toBe(false);
+    expect(result.entries.get(id)).toEqual(expected!);
+    expect(result.entries.has(f.ids.live!)).toBe(true);
+    const after = tree(f.base);
+    expect(after).toEqual(before);
+    expect(after.filter(line => /(^|\/)index[^/ ]*\.db-shm /.test(line))).toEqual(shmBefore);
+    expect(amemReadDirs()).toEqual(dirsBefore);
+  } finally { setReadCuratedAfterCopyHook(undefined); writer.close(); }
+});
+
+test("#684: a source that changes during the copy drops the copy as incomplete and removes it", async () => {
+  const f = await fixture(false);
+  const { writer, id } = heldWriter(f);
+  let dir = "";
+  setReadCuratedAfterCopyHook((_file, copyDir) => {
+    dir = copyDir;
+    writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract", text: "written during the copy", peer: "person", source: "person", about: [] });
+    writer.list({ limit: 5 });
+  });
+  try {
+    expect(await readCuratedEntries(f.base, [id], { policy: allow })).toEqual({ entries: new Map(), incomplete: true });
+    expect(dir).not.toBe("");
+    expect(existsSync(dir)).toBe(false);
+  } finally { setReadCuratedAfterCopyHook(undefined); writer.close(); }
+});
+
+test("#684: a WAL that is not a private single-link regular file, or sits beside a -journal, is incomplete without a copy", async () => {
+  const f = await fixture(false);
+  const { writer, id, index } = heldWriter(f);
+  const attempt = async (expectCopy = false) => {
+    let copied = false; setReadCuratedAfterCopyHook(() => { copied = true; });
+    try { const before = tree(f.base); const result = await readCuratedEntries(f.base, [id], { policy: allow }); expect(tree(f.base)).toEqual(before); expect(copied).toBe(expectCopy); return result; }
+    finally { setReadCuratedAfterCopyHook(undefined); }
+  };
+  try {
+    chmodSync(`${index}-wal`, 0o644);
+    expect(await attempt()).toEqual({ entries: new Map(), incomplete: true });
+    chmodSync(`${index}-wal`, 0o600);
+    const link = join(f.root, "wal-link"); linkSync(`${index}-wal`, link);
+    expect(await attempt()).toEqual({ entries: new Map(), incomplete: true });
+    rmSync(link);
+    writeFileSync(`${index}-journal`, "");
+    expect(await attempt()).toEqual({ entries: new Map(), incomplete: true });
+    rmSync(`${index}-journal`);
+    expect((await attempt(true)).incomplete).toBe(false);
   } finally { writer.close(); }
+});
+
+test("#684: a symlinked WAL is never followed", async () => {
+  const f = await fixture(false);
+  const { writer, id, index } = heldWriter(f);
+  writer.close();
+  const outside = join(f.root, "outside-wal");
+  writeFileSync(outside, "x".repeat(64), { mode: 0o600 });
+  rmSync(`${index}-wal`, { force: true }); symlinkSync(outside, `${index}-wal`);
+  const before = tree(f.base);
+  expect((await readCuratedEntries(f.base, [id], { policy: allow })).incomplete).toBe(true);
+  expect(tree(f.base)).toEqual(before);
+});
+
+test("#684: an index over the per-index copy bound is incomplete without a copy", async () => {
+  const f = await fixture(false);
+  const { writer, id, index } = heldWriter(f);
+  try {
+    // A sparse main file larger than the bound: nothing is read from it.
+    const big = join(f.root, "big.db"); writeFileSync(big, "", { mode: 0o600 }); truncateSync(big, READ_CURATED_COPY_MAX_BYTES + 1);
+    writer.close();
+    // Closing the last connection may checkpoint and delete the WAL (Linux does): write a fixed non-empty private one instead.
+    rmSync(index); renameSync(big, index);
+    writeFileSync(`${index}-wal`, Buffer.alloc(32, 1), { mode: 0o600 });
+    let copied = false; setReadCuratedAfterCopyHook(() => { copied = true; });
+    const dirsBefore = amemReadDirs();
+    expect((await readCuratedEntries(f.base, [id], { policy: allow })).incomplete).toBe(true);
+    expect(copied).toBe(false);
+    expect(amemReadDirs()).toEqual(dirsBefore);
+  } finally { setReadCuratedAfterCopyHook(undefined); }
+});
+
+test("#684: a throw while the copy is read still removes the private directory", async () => {
+  const f = await fixture(false);
+  const { writer, id } = heldWriter(f);
+  let dir = "";
+  setReadCuratedAfterCopyHook((_file, copyDir) => { dir = copyDir; });
+  setReadCuratedAfterReadHook(() => { throw new Error("fixture failure after the read"); });
+  try {
+    expect((await readCuratedEntries(f.base, [id], { policy: allow })).incomplete).toBe(true);
+    expect(dir).not.toBe("");
+    expect(existsSync(dir)).toBe(false);
+  } finally { setReadCuratedAfterCopyHook(undefined); setReadCuratedAfterReadHook(undefined); writer.close(); }
 });
 
 test("#680: bounds, gates and refusals", async () => {

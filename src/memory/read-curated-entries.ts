@@ -1,8 +1,10 @@
 // SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI would read the URI as a file name.
 import { constants as sqlite, Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative, isAbsolute } from "node:path";
+import { realPath } from "./platform.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
@@ -27,6 +29,9 @@ const MAX_SHARDS = 64;
 
 /** Bytes hashed to prove an index current; beyond it the index counts as stale (the bound the plan review set). */
 const FRESHNESS_HASH_BYTES = 16 * 1024 * 1024;
+/** #684: bytes (main file plus `-wal`) one index may copy to read pending WAL frames, and the total one call may copy. */
+export const READ_CURATED_COPY_MAX_BYTES = 128 * 1024 * 1024;
+export const READ_CURATED_COPY_CALL_MAX_BYTES = 256 * 1024 * 1024;
 
 interface Source { dir: string; key?: string; generation: boolean; foreign: boolean; /** Shared-v1 holds every project in one store: rows are filtered by their project's lifecycle. */ admits?: (project: string) => boolean }
 
@@ -44,7 +49,7 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   if (!wanted.length) return { entries, incomplete };
   const sources = curatedSources(base, options.includeArchived === true);
   if (sources.incomplete) incomplete = true;
-  const budget = { bytes: FRESHNESS_HASH_BYTES };
+  const budget = { bytes: FRESHNESS_HASH_BYTES, copyBytes: READ_CURATED_COPY_CALL_MAX_BYTES, home: realHome(base) };
   const found = new Map<string, View>();
   for (const source of sources.list) {
     const missing = wanted.filter(id => !found.has(id));
@@ -199,8 +204,13 @@ function indexStamp(file: string): string {
 let afterRead: ((file: string) => void) | undefined;
 export function setReadCuratedAfterReadHook(hook: ((file: string) => void) | undefined): void { afterRead = hook; }
 
-function readSource(source: Source, ids: readonly string[], budget: { bytes: number }): View[] | undefined {
+interface Budget { bytes: number; copyBytes: number; home: string | undefined }
+const realHome = (base: string): string | undefined => { try { return realPath(base); } catch { return undefined; } };
+
+function readSource(source: Source, ids: readonly string[], budget: Budget): View[] | undefined {
   const file = join(source.dir, indexFileName(source.foreign));
+  const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+  if (pending && pending.size > 0) return readViaPrivateCopy(file, source, ids, budget);
   const before = indexStamp(file);
   const db = openIndex(file);
   if (!db) return undefined;
@@ -214,6 +224,80 @@ function readSource(source: Source, ids: readonly string[], budget: { bytes: num
   // Without locking, a writer that started meanwhile may have checkpointed into the main file: any change to it or its WAL drops this read.
   const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
   if (wal && wal.size > 0 || indexStamp(file) !== before) return undefined;
+  return views;
+}
+
+/** A source file fit to copy: a regular, single-link, private file of this process's user. */
+function privateSource(path: string): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return !!stat && stat.isFile() && stat.nlink === 1 && (stat.mode & 0o077) === 0 && (process.getuid === undefined || stat.uid === process.getuid());
+}
+
+/** Copies `size` bytes of `from` (opened O_NOFOLLOW, the inode that was checked) into a new private file `to`; false on any doubt. */
+function copyBounded(from: string, to: string, size: number): boolean {
+  let source: number | undefined, target: number | undefined;
+  try {
+    const checked = lstatSync(from);
+    source = openSync(from, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const opened = fstatSync(source);
+    if (!opened.isFile() || opened.dev !== checked.dev || opened.ino !== checked.ino || opened.size !== size) return false;
+    target = openSync(to, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const chunk = Buffer.alloc(1024 * 1024);
+    for (let at = 0; at < size;) {
+      const n = readSync(source, chunk, 0, Math.min(chunk.length, size - at), at);
+      if (n <= 0) return false;
+      for (let done = 0; done < n;) done += writeSync(target, chunk, done, n - done, at + done);
+      at += n;
+    }
+    return true;
+  } catch { return false; }
+  finally { for (const fd of [source, target]) if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
+}
+
+/** Test seam (#684): runs after both source files are copied and before the post-copy stamp, so a test can change a source in the gap. */
+let afterCopy: ((file: string, copyDir: string) => void) | undefined;
+export function setReadCuratedAfterCopyHook(hook: ((file: string, copyDir: string) => void) | undefined): void { afterCopy = hook; }
+
+/**
+ * #684: pending WAL frames cannot be read in place without writing `-shm`, so the index and its WAL are copied into a fresh private directory
+ * outside the memory home and read there, read-only. The copy is bounded, its sources must be private single-link regular files, and the source
+ * stamp is taken once before both copies (WAL first, then main, so a checkpoint during the copy always changes a stamp) and compared after both
+ * copies and again after the read. The directory is removed on every path; a failed removal makes this store incomplete.
+ */
+function readViaPrivateCopy(file: string, source: Source, ids: readonly string[], budget: Budget): View[] | undefined {
+  if (budget.home === undefined || existsSync(`${file}-journal`) || !privateSource(file) || !privateSource(`${file}-wal`)) return undefined;
+  const mainSize = lstatSync(file).size, walSize = lstatSync(`${file}-wal`).size, total = mainSize + walSize;
+  if (total > READ_CURATED_COPY_MAX_BYTES || total > budget.copyBytes) return undefined;
+  budget.copyBytes -= total;
+  let dir: string | undefined, db: Database | undefined, views: View[] | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "amem-read-"));
+    chmodSync(dir, 0o700);
+    const rel = relative(budget.home, realPath(dir));
+    if (rel === "" || !rel.startsWith("..") && !isAbsolute(rel)) return undefined; // never inside the memory home
+    const before = indexStamp(file);
+    const copy = join(dir, "index.db");
+    if (!copyBounded(`${file}-wal`, `${copy}-wal`, walSize) || !copyBounded(file, copy, mainSize)) return undefined;
+    afterCopy?.(file, dir);
+    if (indexStamp(file) !== before) return undefined;
+    // Read-only on the private copy: SQLite replays its WAL and keeps its -shm there, never in the home.
+    db = new Database(copy, sqlite.SQLITE_OPEN_READONLY);
+    let read: View[] | undefined;
+    if (indexFresh(db, source, budget)) read = readViews(db, source, ids);
+    db.close(); db = undefined;
+    if (read === undefined) return undefined;
+    afterRead?.(file);
+    if (indexStamp(file) !== before) return undefined;
+    views = read;
+  } catch { return undefined; }
+  finally {
+    try { db?.close(); } catch { /* preserve the read result */ }
+    if (dir !== undefined) {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* checked below */ }
+      // ponytail: a SIGKILL between mkdtemp and here leaves a private 0700 amem-read-* directory in tmpdir; upgrade: sweep stale ones per call.
+      if (existsSync(dir)) views = undefined;
+    }
+  }
   return views;
 }
 

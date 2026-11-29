@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - Every amem SQLite writer (curated index, search FTS, capture, candidates, work lists) now sets `journal_size_limit` to 4 MiB on open. A full index rebuild, a search resync and `close()` run a best-effort, non-blocking `wal_checkpoint(TRUNCATE)` that skips when a reader holds the WAL. Capture hooks only set the limit and never checkpoint. No file format or `INDEX_VERSION` change. Refs #687.
+- `readCuratedEntries` now reads an index with pending WAL frames through a bounded private copy (main file plus `-wal`, at most 128 MiB per index and 256 MiB per call) in a fresh 0700 temporary directory outside the memory home, instead of answering `incomplete`. The sources must be private single-link regular files, a source stamp is checked before and after the copy and after the read, and the copy is removed on every path. The memory home stays byte- and mtime-identical. Refs #684.
 
 ## 0.43.0
 
