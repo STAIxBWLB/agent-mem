@@ -1,3 +1,4 @@
+import { PURGE_PENDING, purgePending } from "./purge-intent.ts";
 import { metadataReader, sameMetadataStamp } from "./profile-marker-cache.ts";
 import { provePlacementShards, readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { readEffectiveRealmInventory, type EffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
@@ -176,6 +177,7 @@ function placementFencePresent(home: string): boolean {
  * The v3 publication coordinator separately proves the complete journal, selected sources and policy. */
 export function placementRuntimeRefusal(home: string, bound?: Pick<BoundProfile,"kind"|"sharded"|"generation"|"publicationFormat"|"placementHead">): string | undefined {
   if (doctorScratchBinding(home)) return undefined;
+  if (purgePending(home)) return PURGE_PENDING;
   try { const fenced = placementFencePresent(home), pending = placementActivationPending(home), markers = runtimeMarkers(home);
     const refusal = placementMarkerRefusal(markers.profile, markers.shards);
     if (refusal === PLACEMENT_STAGE1_REFUSAL) {

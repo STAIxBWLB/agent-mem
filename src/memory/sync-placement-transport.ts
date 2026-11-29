@@ -1,3 +1,4 @@
+import { purgePublicationRefusal } from "./purge-intent.ts";
 /** Activated placement transport. The public sync entrypoint owns dispatch; this module never activates a profile. */
 import { createHash, randomBytes } from "node:crypto";
 import { constants, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync, type BigIntStats } from "node:fs";
@@ -91,6 +92,8 @@ function directory(file: string): void { const s = lstatSync(file); if (!s.isDir
 function emptyHistory(): ShardHistory { return { rows: new Map(), files: new Map(), origins: new Map(), manifests: new Map(), version: "v3" }; }
 /** Internal phase observer is a fault seam, not part of SyncOptions or the package barrel. */
 export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[]): Promise<SyncResult> {
+  const refusal = purgePublicationRefusal(store.profile.home);
+  if (refusal) return { ok: false, pushed: false, entries: 0, error: refusal };
   return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets).run();
 }
 
@@ -206,7 +209,7 @@ export async function prepareRemotePlacementRealm(homeInput: string, project: st
       catch { return refuse("source-selection"); }
       ctx.check();
     };
-    check(); releaseRoot = acquireMutation(ctx.root); if (!releaseRoot) return refuse("lock");
+    check(); releaseRoot = acquireMutation(ctx.root, ctx.home); if (!releaseRoot) return refuse("lock");
     releaseSync = generationSyncLock(ctx.root); if (!releaseSync) return refuse("lock");
     const gitBytes = async (args: string[], max: number) => { check(); const result = await generationSyncGitBytes(ctx.root, ctx.args(args), opts.signal, undefined, max); check(); if (result.code !== 0) return refuse("remote"); return Buffer.from(result.out); };
     const advertised = await gitBytes(["ls-remote", "--refs", ctx.url, ref], 256);
@@ -364,10 +367,10 @@ class PlacementTransport {
     if (await this.call(() => placementVisibility(this.opts, this.url, this.opts.visibility ?? remoteVisibility)) !== "private") refuse("remote");
     await yieldTurn(); this.prove(); // a host callout ends any reusable proof
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
-    const transport = acquireMutation(this.root); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
+    const transport = acquireMutation(this.root, this.home); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
     const sync = generationSyncLock(this.root); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
     for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
-      const handle = acquireMutation(dir); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
+      const handle = acquireMutation(dir, this.home); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
     // #450: each explicitly selected realm tracks and republishes its own curated cache.
@@ -838,6 +841,8 @@ class PlacementTransport {
       installedGuard();
       this.lastPolicyCheckUnixMs=Date.now(); this.lastPolicyHash=material.bundle.root.policyHash;this.policyCheckSource="live";
       const participating=material.bundle.root.targets.map((target,index)=>({target,index})).filter(item=>item.target.publish);
+      const refusal = purgePublicationRefusal(this.home);
+      if (refusal) return this.result(false, this.attemptHash ? "unknown" : "not-needed", refusal);
       this.attempted=participating.length>0;
       // #626: a push moves advertised refs, so no later publication of this run may reuse the advertisement read before it.
       if(this.attempted)placementAdvertisement(this.opts)?.delete(this.url);

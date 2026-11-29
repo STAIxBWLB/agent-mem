@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { freezeMetadata, isMetadataSnapshot, sameMetadataStamp } from "./profile-marker-cache.ts";
 /** Metadata-only v3 admission. Publication still requires the complete journal/source/policy proof. */
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
@@ -84,6 +85,7 @@ const snapshotBindings = new WeakMap<object, { key: string; profileInput: object
 let valueBinding: { key: string; value: BindingProof } | undefined;
 /** No mutation/reader registration/index open. Missing preparation is distinct from malformed retained evidence. */
 export function readActivePlacementBinding(homeInput: string, profileInput: unknown, shardsInput: unknown): ActivePlacementBinding | undefined {
+  assertNoPendingPurge(homeInput);
   const { profile, shards } = provePlacementShards(shardsInput, profileInput);
   const home = realPath(homeInput), root = lstatSync(home, { bigint: true }); owned(root, true);
   const stampKey = () => {

@@ -1,3 +1,4 @@
+import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
 import { placementRuntimeRefusal } from "./sync-placement-guard.ts";
 import { assertFormatFloor } from "./formats.ts";
@@ -287,7 +288,7 @@ function missingSyncRemote(store: MemoryStore): string | undefined {
 
 export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Promise<SyncResult> {
   assertFormatFloor(store.profile.home, "sync");
-  const placementRefusal = placementRuntimeRefusal(store.profile.home, store.profile);
+  const placementRefusal = purgePublicationRefusal(store.profile.home) ?? placementRuntimeRefusal(store.profile.home, store.profile);
   if (placementRefusal) return { ok: false, pushed: false, entries: 0, error: placementRefusal };
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
@@ -347,7 +348,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
   if (!release) return fail("another sync is running on this machine");
   let releaseMutation: (() => void) | undefined, releaseCurated: (() => void) | undefined;
   try {
-    releaseMutation = acquireMutation(dir);
+    releaseMutation = acquireMutation(dir, store.profile.home);
     if (!releaseMutation) return fail("another memory mutation is running on this machine");
     releaseCurated = store.beginCuratedCacheUpdate();
     // Holding sync.lock, no other git runs in this repository: what a killed one left behind is stale.

@@ -81,6 +81,7 @@ import { markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
 import { listAgyReceiptLocations } from "./setup-drift.ts";
+import { PURGE_INTENT_FILE, purgePending } from "./memory/purge-intent.ts";
 import { doctorReport } from "./memory/doctor.ts";
 import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
@@ -943,7 +944,13 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   }
   if (sub === "doctor") {
     // F15: one read-only report; see src/memory/doctor.ts for exactly what "read-only" covers.
-    const where = resolveMemoryHome(), project = boundProject();
+    const where = resolveMemoryHome();
+    if (purgePending(where.home)) {
+      const purge = { status: "pending", file: PURGE_INTENT_FILE,
+        next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
+      return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
+    }
+    const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
       openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }) });
     return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));

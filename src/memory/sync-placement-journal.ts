@@ -48,7 +48,7 @@ function fenced<T>(capture: PlacementCapture, work: (homeMutation: MutationHandl
   try {
     let homeMutation: MutationHandle | undefined;
     for (const dir of capture.directories) {
-      const handle = acquireMutation(dir); if (!handle) fail("busy");
+      const handle = acquireMutation(dir, capture.home); if (!handle) fail("busy");
       handles.push(handle); if (dir === capture.home) homeMutation = handle;
     }
     capture.assertCurrent(); if (!homeMutation) fail();

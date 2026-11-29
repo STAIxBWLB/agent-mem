@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 
@@ -84,6 +85,7 @@ function readFormatFloorsUncached(file: string): { floors: FormatFloor[]; stamp:
 
 /** Refuse before touching `surface` when the home records a floor above this release. */
 export function assertFormatFloor(home: string, surface: FormatSurface): void {
+  assertNoPendingPurge(home);
   const floors = readFormatFloors(home);
   if (!floors) return;
   const reader = READER_VERSION ?? "unknown";
@@ -101,4 +103,13 @@ export function formatFloorAtLeast(home: string, surface: FormatSurface, minimum
 /** The preview and explicit confirmation a person uses to append a format floor. */
 export function floorRaiseHint(home: string, surface: FormatSurface, minReader: string): string {
   return `preview amem formats raise ${surface} ${minReader}, then run amem formats raise ${surface} ${minReader} --confirm to append the floor to ${join(home, FORMATS_FILE)}`;
+}
+
+
+/** Validate the existing explicit floor before a confirmed local purge installs its intent. */
+export function assertPurgeFormatFloors(home: string, minimum: string, sidecars: readonly ("capture" | "candidates")[] = []): void {
+  for (const surface of ["curated", "sync", ...sidecars] as const) {
+    assertFormatFloor(home, surface);
+    if (!formatFloorAtLeast(home, surface, minimum)) throw new Error(`Local purge requires a ${surface} floor of ${minimum}; ${floorRaiseHint(home, surface, minimum)}.`);
+  }
 }

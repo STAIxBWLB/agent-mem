@@ -1,3 +1,4 @@
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { buildCuratedBriefCache, buildPreferenceBriefCache } from "../brief-curated.ts";
 import { PREFERENCE_SLOT } from "./preference-brief.ts";
@@ -434,7 +435,7 @@ export class MemoryStore {
 
   private withMutation<T>(work: () => T): T {
     const release = this.deferCuratedPublication();
-    try { return this.mutationDb.transaction(work).immediate(); }
+    try { return this.mutationDb.transaction(() => { assertNoPendingPurge(this.profile.home); return work(); }).immediate(); }
     finally { release(); }
   }
 

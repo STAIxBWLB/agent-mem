@@ -122,6 +122,7 @@ test("doctor refuses as a whole when any surface it reads has a floor above this
 test("a running release compares its own version even after its package.json is replaced in place", () => {
   const f = fixture(), root = join(f.root, "release"); mkdirSync(join(root, "src", "memory"), { recursive: true });
   copyFileSync(resolve(import.meta.dir, "../src/memory/formats.ts"), join(root, "src", "memory", "formats.ts"));
+  copyFileSync(resolve(import.meta.dir, "../src/memory/purge-intent.ts"), join(root, "src", "memory", "purge-intent.ts"));
   writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.17.0" }));
   const code = `const m = await import(${JSON.stringify(join(root, "src", "memory", "formats.ts"))});
     require("node:fs").writeFileSync(${JSON.stringify(join(root, "package.json"))}, JSON.stringify({ name: "@staix/agent-mem", version: "99.0.0" }));

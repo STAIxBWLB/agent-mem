@@ -108,7 +108,7 @@ function run(intent: AdvanceIntent, provided: readonly MutationHandle[]|undefine
   const checks=proofs(intent), releases:MutationHandle[]=[];
   const work=()=>{
     const dirs=[intent.home,...intent.bindings.map(item=>item.dir)].sort();
-    const handles=provided??dirs.map(dir=>{const lease=acquireMutation(dir);guard(lease);releases.push(lease);return lease;});
+    const handles=provided??dirs.map(dir=>{const lease=acquireMutation(dir, intent.home);guard(lease);releases.push(lease);return lease;});
     const verify=()=>{
       const root=owned(intent.home,true);guard(root.dev===intent.root.dev&&root.ino===intent.root.ino&&hashJSON(optional(aliasLogPath(intent.home)))===intent.root.aliasesHash&&hashJSON(raw(join(intent.home,"machine.json")))===intent.root.machineHash);
       for(const dir of dirs){let found=false;for(const handle of handles){try{assertMutationHandle(handle,dir);found=true;break;}catch{}}guard(found);}
