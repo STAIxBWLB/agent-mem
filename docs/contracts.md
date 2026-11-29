@@ -101,6 +101,16 @@ Discovery throws if a readable store's index is still stale after refresh, inclu
 
 Pages are live. A write behind the cursor appears on a later sweep starting from the beginning. Restart from the beginning with a newly bound store if the profile, project or aliases change. Before acting, the host rechecks board identity, approval, privacy, entry presence and settlement. The host decides whether to settle each key.
 
+### Read-only curated lookup (#680)
+
+On host API v1, check `typeof readCuratedEntries === "function"` on the package root; its presence is the capability signal. `readCuratedEntries(base, ids, { policy, includeArchived?, maxRows? })` resolves `{ entries: Map<id, View>, incomplete: boolean }` for at most 256 ids (`READ_CURATED_MAX_IDS`; `maxRows` 1..256, default 256). A `mem:` prefix is accepted.
+
+- **Writes nothing.** No mkdir, chmod, schema write, reader lease, machine id, index refresh or rebuild, and no `-wal`, `-shm` or journal change: each derived index is opened only as SQLite `immutable=1`. A `readonly` open is not used because it still writes the WAL index (`-shm`). The home tree, sizes, modes and mtimes are identical across a call (test/read-curated-entries.test.ts).
+- **Incomplete, never rebuilt.** An index that is absent, of another `INDEX_VERSION`, holds uncheckpointed WAL frames, or does not match its own `log`/`local` segments (recorded offset equal to the complete-line length, recorded prefix hash equal to the bytes, within a 16 MiB hashing bound) makes the answer `incomplete: true`, and that store contributes nothing. So does a shard whose binding cannot be resolved read-only, or more than 64 curated shards. A person's next ordinary read brings the index current.
+- **Gates.** A pending purge and the `curated` format floor refuse before any store file is opened, as for a writable open. A split home resolves its active selection, shard descriptors, aliases and lifecycle through the read-only helpers; a never-opened home returns an empty map.
+- **Scope.** Ids carry no project, so a split home searches the user shard and every active project shard (archived ones with `includeArchived`; forgotten never). A shared-v1 home filters rows by their project's lifecycle the same way. `View.project` is the row's own key.
+- **Liveness and screening.** Liveness is the store's own fold (`foldLiveState` in `src/memory/live-state.ts`, which `MemoryStore` uses too): forgotten, superseded, pruned, expired and promoted-away rows are absent, and a returned view equals `MemoryStore.get` for the same id. Every returned view passes `policy.screen`; a declined id is absent exactly like a missing one, so the host learns nothing about withheld entries.
+
 ## Generation-only vault links
 
 `vault_link` uses `agent-mem.vault-link/v1`. Its complete canonical payload carries a full exact note ID, SHA-256 of the complete authored note including ID, project, relative Markdown path, generation, authoring time, machine, person actor and local placement. Its own ID is the first 32 hex characters of the complete canonical payload hash excluding ID. The validator refuses extra or missing fields, changed hashes, noncanonical times, unsafe paths, foreign generations and public placement. The maximum payload is 4096 UTF-8 bytes; the path is bounded to 512 UTF-8 bytes.

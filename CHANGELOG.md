@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- `readCuratedEntries(base, ids, { policy, includeArchived?, maxRows? })` looks up curated entries by id for read-only hosts (vault-mem `evidence --cross-store`). It writes nothing to the home: each index is opened `immutable=1`, with no mkdir, chmod, schema write, lease or index refresh. An absent, stale or WAL-pending index makes the answer `incomplete: true` instead of being rebuilt. Returned views match `MemoryStore.get`, and a policy-declined id is absent like a missing one. The export is additive on host API v1. Refs #680.
+
 - `CaptureStore.rowsFiltered` lets read-only hosts apply exact event, tool and time filters inside the existing capture window, before reading the matching row bodies. Existing `rows()`, capture storage and indexes stay unchanged. Refs #676.
 
 ### Changed
