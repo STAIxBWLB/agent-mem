@@ -1,6 +1,13 @@
 # Purging an entry that leaked a secret or personal data (design)
 
-Design for #175 (part of #178). **Design only: no implementation.** It touches the storage invariants in `AGENTS.md`, so the owner decides; the decision is recorded on #175 and implementation gets its own issue.
+Design for #175 (part of #178). **Design only: no implementation.** The original options are retained below. [The #189 owner decisions](https://github.com/STAIxBWLB/agent-mem/issues/189) select option a, with split-shard v3 placement in the first implementation.
+
+## Owner decisions
+
+- **Invariant exception.** Approved the exact replacement wording below for retiring verified predecessor segments and deleting predecessor refs through a confirmed purge cut.
+- **Operational preconditions.** Accepted: close all readers, including MCP servers, explicitly raise the purge-capable formats floor, and attest every declared install before confirmation.
+- **Remote scope.** Local first. Report the old remote as unreached, block publication to it, and document the manual move to a new private remote. Fenced GitHub ref deletion is later work, gated on a disposable-repository proof.
+- **Capture and candidates.** Keep optional preview-and-confirm matcher cleanup in the first implementation. Keep work-list text outside that scope.
 
 ## Problem
 
@@ -18,7 +25,7 @@ Paths are relative to the memory home `M` (`memoryHome()`: `AMEM_HOME`, else the
 | 2 | Generation logs `M/generations/G/log/`, `.../local/` (legacy unsplit generation) | same row, possibly bridged from legacy | yes | row kept; masked |
 | 3 | Curated shards `M/projects/K/...` (split homes, #15) and their generation segments | same row | yes | row kept; masked |
 | 4 | `index.db` / `index-v2.db` (home, generation, shard and `work/` variants) | derived copy of text and FTS | no (derived) | row hidden; text may persist in SQLite free pages and WAL until vacuum |
-| 5 | `search.db` / `search-<G>.db` | derived FTS index | no | same as 4 |
+| 5 | `search-s3.db` / `search-<gen>-s3.db` | derived FTS index | no | same as 4 |
 | 6 | `catalog.db`, `reader-admission.db`, `mutation-lock.db` | metadata only (no entry text) | no | n/a |
 | 7 | Capture shards `M/projects/K/machine/<m>/capture.db` (+ `-wal`), capture spool `spool-*.jsonl` | screened excerpt of a hook event or import (text near the leak, often the leak itself) | capture tier, machine-local | not masked by `forget`; aged out by retention/cap only |
 | 8 | `M/hook-spool/` (and `.capacity/`, `.quarantine/`) | normalized pending hook capture | transient | drained or retired; quarantine keeps a metadata receipt, not text |
@@ -41,7 +48,7 @@ Items 1-3 and 15 are the ones the invariant protects; 4-5, 19 and 20 are fully d
 
 ### a. Purge through a new generation migration that leaves the target out
 
-A person-only `amem purge <full-entry-id> [--confirm]` writes a new generation G' by replaying every authored row of the active generation except the purged targets (and rows whose only content is a target, such as its settlement or promotion copy), then activates G' through the existing migration path (`profile.lock`, staged rebuild validation, selector replacement as the last commit point). After verification, the outgoing generation's segments, indexes and Git repo are deleted. A purge record (ID and row hash only, no text) is appended to G' so other machines can apply the same cut.
+A person-approved `amem purge <full-entry-id> [--confirm]` writes a new generation G' by replaying every authored row of the active generation except the purged targets (and rows whose only content is a target, such as its settlement or promotion copy), then activates G' through the existing migration path (`profile.lock`, staged rebuild validation, selector replacement as the last commit point). After verification, the outgoing generation's segments, indexes and Git repo are deleted. A purge record (ID and row hash only, no text) is appended to G' so other machines can apply the same cut.
 
 - No existing log line is rewritten: G' is new append-only data; the old generation is deleted, not edited.
 - Deleting the outgoing generation is not enough: the text also sits in amem-owned historical copies (items 13-14), namely the legacy shared-v1 root (`M/log/`, `M/local/`) and its `M/.git` store, earlier inactive generations under `M/generations/`, migration sources, and the shard-sync object cache `M/shard-sync/objects.git` (with its `prune-holds/`). Option a must purge every one of these copies that contains the target (by replaying or deleting it under the same verification, and expiring and repacking the object cache) before its receipt may say local bytes are gone. Which of them a purge may delete, versus only report, is a decision point for the option a issue; until it is decided, the receipt lists each copy it left in place.
@@ -82,7 +89,7 @@ Limits: relies on manual steps that are easy to get wrong; a rebuild loses lifec
 
 | | Local logs (1-3) | Derived (4-5) | Capture/candidates/work (7, 9, 10) | Remote (15) | Other machines (16) | Code cost | Invariant change |
 |---|---|---|---|---|---|---|---|
-| a | purged (outgoing generation and the historical copies 13-14 that hold it) | rebuilt | needs targeted deletes | new ref; old ref deleted; host GC needed | apply purge record on next sync | large | segment paths and vanished-ref refusal |
+| a | purged (outgoing generation and the historical copies 13-14 that hold it) | rebuilt | needs targeted deletes | new ref; old ref deleted; host GC needed | report pending on sync; apply after local confirmation | large | segment paths and vanished-ref refusal |
 | b | redacted in place | rebuilt and vacuumed | needs targeted deletes | manual history rewrite | re-clone | medium | "never rewrite a log line" |
 | c | masked only (or manual rebuild) | masked | manual delete | manual new remote | manual | small | none |
 
@@ -107,20 +114,79 @@ How the person is told:
 
 ### AGENTS.md §Storage invariants wording option a would need
 
-Proposed replacement for two bullets (to be adopted only with the owner decision):
+Replace the bullets beginning “Preserve segment” and “Never rewrite” with this exact text:
 
-- Preserve segment, `machine.json` and `sync.lock` paths **of the active generation**. A person-confirmed purge may delete an inactive generation's segments, indexes and Git refs after the replacement generation is active and verified; nothing else deletes a segment.
-- Never rewrite a log line. Express every change as a new entry. **A purge expresses removal as a new generation that omits the target; it never edits, truncates or reorders a committed line.**
+- Preserve segment, `machine.json` and `sync.lock` paths. Only a person-confirmed purge cut may retire the replaced generation's segments, and only after the successor is active and verified. Preserve the machine identity and sync lock across the cut.
+- Never edit, truncate or reorder a committed log line. Express changes as new entries. A person-confirmed purge expresses removal by copying surviving lines byte-for-byte and in order into a replacement generation that omits the verified removal set.
 
-And one new bullet:
+Add this bullet:
 
-- A purge is person-only, takes full entry IDs, writes only IDs and row hashes (never text) to its record and receipt, rebuilds every derived DB from the new generation instead of vacuuming in place, and reports every location it did not reach.
+- A purge requires person approval, takes full entry IDs, writes only IDs and row hashes for selected rows, rebuilds derived databases from the replacement data, reports each unreached location, and tells the person to rotate or revoke the leaked credential.
 
-Option c needs no invariant change.
+### Proposed docs/contracts.md vanished-ref wording
 
-## Open questions for the owner
+Replace the paragraph beginning “A replacement remote missing a previously synced selected ref” with this exact text:
 
-1. Is the long-term goal "no amem reader shows it" (already met by forget/prune) or "the bytes are gone from this machine and the remote" (needs a)?
-2. Should a purge on one machine propagate to others automatically (purge record over sync), or stay local with a printed instruction?
-3. Is deleting an inactive generation acceptable, given that deactivation currently promises to retain both histories?
-4. For capture and candidates, is a text-match delete acceptable, or must the purge only use exact IDs (which those tiers do not share with curated rows)?
+> A missing previously synced selected ref is refused as `previously synced remote ref disappeared`. Restore the original remote with `amem sync --policy-free --remote <original-private-url>`, or seed the positively private replacement with the selected refs and their complete histories from the original before retrying. Do not delete the local transport cache or substitute empty history.
+>
+> Only a person-confirmed purge cut may delete predecessor refs, after successor coverage and the predecessor write fence have been verified and only against the recorded predecessor object IDs. Sync recognizes a missing predecessor only when a validated purge announcement binds that exact ref and its previously observed object ID to the verified successor. It reports a pending purge until the person confirms the local cut. An unbound disappearance still gets the original refusal.
+
+## Split-shard v3 purge for #189
+
+This section governs the first implementation. A purge replaces the placement binding for the whole home from generation G, epoch E to generation G', epoch E'. The physical replacement is per curated shard, including the unscoped shard. The home path, machine identity, project routing, and unrelated work and capture stores stay in place. A per-shard epoch switch would leave readers and transport with different views of the same global binding. Legacy homes keep the published manual procedure.
+
+### Preview and replay
+
+- Preview reads the active binding and its validated authored prefixes without staging writes. It seals the exact full target ID and canonical row SHA-256, the source binding and prefix hashes, the affected realms, and the removal closure. Confirmation rechecks the entire sealed preview under fences. A moved prefix, writer inventory or recorded remote binding requires a new preview.
+- Find all occurrences of the target across authored segments and published realm snapshots. Remove byte-identical duplicates, verified promotion copies, and operations that depend on a removed target, replacement, settlement or prune witness. Follow those edges to a fixed point. Rebuild prune projections from surviving valid proof rows. If dropping a proof would expose another masked row or change an unrelated lifecycle result, refuse until its existing effect can be preserved. Leave unrelated successors intact when their dependencies remain valid. Refuse ambiguous provenance or a missing required source. Copy survivors byte-for-byte in original per-segment order and validate the resulting lifecycle view.
+- Optionally accept a bounded private matcher file for capture and candidate preview. Keep the matcher out of arguments, output, plans and logs. Bind exact location, ID and row hash for each match. Confirmation rebuilds each selected sidecar into a new file from verified survivors and disposes of its old database and SQLite sidecars under the owning fences. Recheck the match identities before disposal. Changed or unavailable sidecars require another preview. Work-list text stays outside this operation.
+- A preview or receipt lists counts and location categories, with full IDs and row hashes for selected rows. Every receipt says to rotate or revoke the leaked credential. Confirmation can be run by an agent on the person's approval under the existing CLI policy boundary.
+
+### Placement cut and recovery
+
+1. Preflight requires the purge-capable reader floor already raised through the explicit formats command and every declared installation to attest as a compatible writer. Refuse pending append, checkpoint, retained publication reservation or unknown remote outcome and give its existing recovery command. Verify the complete locally admitted source. Report any remote-only data outside that source as unreached. The ordinary same-epoch writer renewal cannot perform this transition.
+2. Acquire the profile and placement mutation/sync fences and require no live reader leases, including per-shard leases. Seal a text-free local intent under the stable home with source and successor epoch/generation, expected prefixes and refs, writer inventory, and phase. Persist it before staging. Admission for readers as well as writers must check the pending intent and refuse normal access while local artifacts are mixed. Recovery acquires the same fences and validates recorded state on disk.
+3. Stage the survivor segments and fresh curated and search DBs for all shards. Prepare a successor placement journal, projection, writer inventory and fresh writer attestation for the complete declared roots bound to G'/E'. Preserve valid holds on surviving rows and their release constraints. If a hold's proof cannot be mapped exactly, refuse the cut. A predecessor receipt remains evidence of publication. It cannot authorize a replay or new release in E'. Never copy an unresolved publication reservation into E'.
+4. Install staged shard artifacts, then bind the successor selector, profile and activation fence as the verified commit point. The pending gate covers partial installs so readers cannot open a mixed state. Verify all successor markers, replay hashes, derived equality and writer inventory before releasing admission. Keep predecessor files available to recovery until that verification. Resume before the commit point by completing or discarding verified staging, and after it by completing the successor. Cleanup is idempotent and rechecks ownership and expected identity before each removal. A phase with ambiguous external results enters explicit recovery.
+5. Before opening the successor to local access, durably block ordinary sync from publishing the predecessor or successor to the previous remote. Preserve this refusal across restarts and recovery. Local recovery must be possible without network access. An N-1 test against the published preceding minor must show it refuses the raised floor before opening or writing the replaced home. An interrupted cut must also refuse normal reads and writes in the new release.
+
+### First implementation: local purge and manual remote move
+
+Confirmation performs the local cut without remote writes. The receipt always reports the old remote, its refs and its retained copies as unreached. Ordinary sync must refuse publication to the prior remote for the replaced binding before it starts a push, including after restart. The first implementation does not activate the proposed vanished-ref exception or delete a remote ref. Doctor reports the local cut, any incomplete recovery, and the outstanding remote move.
+
+The manual procedure requires the owner to freeze writes to the old remote, verify the sanitized successor and its realm coverage from authorized sources, and seed a new positively private remote using the successor only. A replacement that omits unrelated published data is incomplete. Rebind each participating home explicitly after preview and confirmation, then retire access to the old remote. Never seed the new remote with predecessor refs or reuse the old transport object cache as its source. Report retained old history and provider copies as unreached, and rotate or revoke the credential.
+
+### Later work: remote realm cut and peer notice
+
+The following protocol describes fenced ref deletion and automatic delivery of pending notices for a later change. Local deletion on another machine will still require its own preview and confirmation.
+
+- Publish verified sanitized snapshots on generation-qualified successor refs. Require exact predecessor OIDs and a complete mapping of admitted realms, including unscoped data and any affected remote-only realm. Preserve unrelated published rows and policy scope. Refuse the remote cut if some writer's history cannot be verified or carried forward under its existing authority. Leave those predecessor refs in place and report the remote as unreached.
+- Use a separate bounded purge announcement ref on the existing private remote. Its canonical v1 payload contains only a sorted, duplicate-free list of full entry IDs and corresponding SHA-256 row hashes. Use structural ref and manifest metadata to bind the predecessor/successor epoch and expected realm heads. No payload contains text, a matcher, a digest of a matcher, or local paths. Validate the announcement and successor hashes before discovery can use them.
+- Publish successor snapshots first, unreachable by ordinary realm discovery until the durable announcement switches the binding with compare-and-swap. Require write fencing for the predecessor namespace through the switch and after deletion, including stale or newly configured clients, so an older writer cannot recreate a deleted ref. If the private remote cannot enforce that fence, report the remote as unreached and leave its old refs in place. Delete the exact predecessor heads only after verifying the announced binding and successor coverage, using compare-and-swap against each recorded OID. Do not force-update history. An uncertain push is recovered by reading back the exact refs. A changed predecessor stops deletion and requires reconciliation. Hosting-provider garbage collection and retention remain outside the receipt's verified cleanup.
+- Keep the existing missing-previous-ref refusal for every unverified disappearance. For a validated pending purge successor, report the pending purge and refuse ordinary sync instead of recreating the old ref or importing the successor automatically. Doctor reports pending local recovery or unapplied peer announcements with IDs or counts and the preview/confirmation step. A peer confirms its own compatible cut against its current rows. Sync alone never deletes local data.
+
+### Later work: GitHub predecessor fencing
+
+A private GitHub repository on Pro, Team or Enterprise Cloud can enforce the fence with two active **branch** rulesets. Scope both to the old branch names `amem/u` and `amem/p/**/*` (Git refs `refs/heads/amem/u` and descendants of `refs/heads/amem/p/`). Keep successor and announcement branches outside that scope. Verify that the selectors cover the unscoped ref and every project ref in the predecessor namespace. [GitHub ruleset availability](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) · [Branch selector syntax](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
+
+- The first ruleset restricts creation and updates and has an empty bypass list. Keep it active after deletion so even stale clients with write access cannot recreate retired refs.
+- The second restricts deletions. Give an isolated GitHub App with repository Contents write access an always-allow bypass for this ruleset only. Keep its credentials out of ordinary sync. A repository administrator or a custom role with **edit repository rules** provisions the rulesets. The purge command does not provision rulesets or require administrative access. [GitHub ruleset permissions and bypass](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+
+Before enabling remote deletion, prove enforcement in a disposable private GitHub repository: an ordinary sync credential cannot update or recreate either predecessor branch shape, and the isolated credential can delete the expected heads but cannot recreate them. Revalidate the active rules and predecessor heads after the fence is installed. This design relies on supported GitHub controls. Enforcement has yet to be demonstrated on the actual data remote.
+
+Do not begin implementation of the fenced GitHub cut until the disposable-repository proof passes. The local-first implementation uses the manual procedure above regardless of available GitHub controls.
+
+### Cleanup and verification
+
+| Inventory items | Result the receipt can attest |
+|---|---|
+| 1, 2, 13 | Retained legacy roots, unsplit stores and independently retained migration sources stay unreached unless explicitly included in a later verified cleanup. Retire the replaced v3 generation only after successor verification. |
+| 3–5 | Verify survivor bytes, rebuild current derived indexes, and remove verified predecessor segments, SQLite databases and sidecars, including older cache names within the replaced scope. |
+| 6, 11 | Keep content-free metadata. Report unexpected or unverifiable copies as unreached. |
+| 7–9, 20 | Clean confirmed capture and candidate matches and invalidate affected capture briefs. Unselected rows and pending, quarantined or unverified spools stay unreached. |
+| 10, 12, 16, 17 | Report work lists, exports, other machines, transcripts and backups as unreached. Exports and vault links into the retired generation may be stale and require owner review. |
+| 14, 18 | Replace the affected placement cache with objects reachable from certified successor heads and dispose of the old cache only after verification. Report separate legacy Git stores, unverified historical packs and retained copies as unreached. |
+| 15 | Report the remote and its refs as unreached. Block publication to the old remote and print the manual move procedure. |
+| 19 | Invalidate curated and preference briefs for the replaced binding. |
+
+The first implementation adopts the approved Storage invariants wording above. Its isolated fixtures must prove byte-for-byte survivor replay, incremental/rebuild equality, no target bytes in the active scope, and text-free plans and receipts. Exercise live reader and writer blocks, dangling dependencies, drift after preview, recovery across selector installation, and persistent refusal of publication to the old remote. Defer the vanished-ref contract amendment and tests for announcement delivery, peer confirmation and ref deletion to the fenced remote change.
