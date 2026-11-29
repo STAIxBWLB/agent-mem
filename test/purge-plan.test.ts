@@ -1,12 +1,14 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { realPath } from "../src/memory/platform.ts";
 import { hashJSON } from "../src/memory/generation.ts";
-import { openPurgeMatcher } from "../src/memory/purge-matcher.ts";
+import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { planPurge } from "../src/memory/purge-plan.ts";
 import { createPlacementInspectionFixture, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
@@ -74,3 +76,33 @@ test("CLI previews exact capture and candidate matches without publishing the ma
     f.close();
   }
 }, 30_000);
+
+test("matcher streams a capture database above 64 MiB and finds path-only and tool-only matches", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-large-matcher-")));
+  const shard = "1".repeat(16), machine = "2".repeat(16);
+  const dir = join(home, "projects", shard, "machine", machine), file = join(dir, "capture.db");
+  try {
+    mkdirSync(dir, { recursive: true });
+    const db = new Database(file, { create: true });
+    try {
+      db.run("CREATE TABLE rows (id INTEGER PRIMARY KEY, excerpt TEXT, paths TEXT, tool TEXT)");
+      db.query("INSERT INTO rows VALUES (?, ?, ?, ?)").run(1, "", JSON.stringify(["/tmp/needle/file"]), "Read");
+      db.query("INSERT INTO rows VALUES (?, ?, ?, ?)").run(2, "", "[]", "tool-needle");
+      db.query("INSERT INTO rows VALUES (?, ?, ?, ?)").run(3, "other", "[]", null);
+      db.run("CREATE TABLE padding (data BLOB)");
+      db.query("INSERT INTO padding VALUES (zeroblob(?))").run(65 * 1024 * 1024);
+    } finally { db.close(); }
+    chmodSync(file, 0o600);
+    const stamp = () => {
+      const stat = lstatSync(file, { bigint: true });
+      return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs];
+    };
+    const before = stamp();
+    expect(before[1]!).toBeGreaterThan(64n * 1024n * 1024n);
+    expect(previewPurgeMatches(home, machine, "needle").matches.map(match => match.id)).toEqual(["1", "2"]);
+    expect(stamp()).toEqual(before);
+    expect(readdirSync(dir)).toEqual(["capture.db"]);
+    writeFileSync(file + "-wal", "uncheckpointed", { mode: 0o600 });
+    expect(() => previewPurgeMatches(home, machine, "needle")).toThrow("Purge matcher input is unavailable");
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

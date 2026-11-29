@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { hashJSON } from "./generation.ts";
 import { realPath } from "./platform.ts";
 
-const MATCHER_BYTES = 4096, DB_BYTES = 64 * 1024 * 1024, MAX_ROWS = 100_000, MAX_SHARDS = 4096;
+const MATCHER_BYTES = 4096, MAX_ROWS = 4_000_000, MAX_MATCHES = 1000, MAX_SHARDS = 4096, MAX_SCAN_MS = 120_000;
 const unavailable = (): never => { throw new Error(/* refusal-by-design: operator-knowledge close the sidecar readers or supply a private bounded file. */ "Purge matcher input is unavailable, unclean or over its preview bound; close capture and candidate readers and check docs/purge-design.md."); };
 const stamp = (stat: ReturnType<typeof fstatSync>) => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 
@@ -45,7 +46,7 @@ function contains(value: unknown, needle: string): boolean {
   return false;
 }
 
-/** Preview from a private in-memory image. An uncheckpointed WAL is never silently ignored. */
+/** Stream immutable, checkpointed databases without opening SQLite sidecars or copying the main files. */
 export function previewPurgeMatches(home: string, machine: string, needle: string): { matches: PurgeSidecarMatch[]; sources: PurgeSidecarSource[] } {
   try {
     const files: { store: PurgeSidecarMatch["store"]; location: string; file: string }[] = [];
@@ -56,41 +57,42 @@ export function previewPurgeMatches(home: string, machine: string, needle: strin
     for (const location of dirs) if (/^[a-f0-9]{16}$/.test(location)) files.push({ store: "capture", location, file: join(projects, location, "machine", machine, "capture.db") });
     files.push({ store: "candidate", location: "home", file: join(home, "candidates.db") });
     const matches: PurgeSidecarMatch[] = [], sources: PurgeSidecarSource[] = [];
-    let budget = DB_BYTES, rowsLeft = MAX_ROWS;
+    let rowsLeft = MAX_ROWS;
+    const deadline = performance.now() + MAX_SCAN_MS;
     const observed: { file: string; stamp: string }[] = [];
     const state = (file: string) => {
-      const db = lstatSync(file, { throwIfNoEntry: false });
+      const db = lstatSync(file, { bigint: true, throwIfNoEntry: false });
       for (const suffix of ["-wal", "-journal"]) {
         const sidecar = lstatSync(file + suffix, { throwIfNoEntry: false });
         if (sidecar && (!sidecar.isFile() || sidecar.size !== 0)) return unavailable();
       }
-      if (db && (!db.isFile() || realPath(file) !== file)) return unavailable();
-      return db ? stamp(db) : "absent";
+      if (db && (!db.isFile() || db.nlink !== 1n || db.uid !== BigInt(process.getuid?.() ?? -1)
+        || (db.mode & 0o077n) !== 0n || realPath(file) !== file)) return unavailable();
+      return db ? [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":") : "absent";
     };
     for (const { store, location, file } of files) {
       const before = state(file);
       observed.push({ file, stamp: before });
       if (before === "absent") continue;
-      const bytes = privateBytes(file, budget);
-      budget -= bytes.length;
-      const image = new Uint8Array(bytes);
-      if (image.length < 100 || Buffer.from(image.subarray(0, 15)).toString("latin1") !== "SQLite format 3" || image[15] !== 0) return unavailable();
-      // The detached main-file image has no WAL. Normalize its journal header in memory only.
-      if (image[18] === 2) image[18] = 1;
-      if (image[19] === 2) image[19] = 1;
-      const db = Database.deserialize(image, { readonly: true });
+      if (performance.now() >= deadline) return unavailable();
+      const db = new Database(`${pathToFileURL(file).href}?immutable=1`, { readonly: true });
       try {
-        const query = store === "capture" ? "SELECT * FROM rows ORDER BY id LIMIT ?" : "SELECT * FROM candidates ORDER BY id LIMIT ?";
+        const table = store === "capture" ? "rows" : "candidates";
+        if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return unavailable();
+        const query = `SELECT * FROM ${table} ORDER BY id LIMIT ?`;
         for (const row of db.query(query).iterate(rowsLeft + 1) as Iterable<Record<string, unknown>>) {
-          if (--rowsLeft < 0) return unavailable();
-          const input = store === "capture" ? row.excerpt : JSON.parse(String(row.payload));
+          if (--rowsLeft < 0 || performance.now() >= deadline) return unavailable();
+          const input = store === "capture" ? [row.excerpt, JSON.parse(String(row.paths)), row.tool] : JSON.parse(String(row.payload));
           if (!contains(input, needle)) continue;
           if (store === "capture" ? typeof row.id !== "number" || !Number.isSafeInteger(row.id) || row.id < 1
             : typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id)) return unavailable();
+          if (matches.length >= MAX_MATCHES) return unavailable();
           matches.push({ store, location, id: String(row.id), rowHash: hashJSON(row) });
         }
       } finally { db.close(); }
-      sources.push({ store, location, hash: new Bun.CryptoHasher("sha256").update(bytes).digest("hex") });
+      if (state(file) !== before) return unavailable();
+      // The source digest binds filesystem identity; every selected row also carries its own content hash.
+      sources.push({ store, location, hash: hashJSON(before) });
     }
     if (observed.some(item => state(item.file) !== item.stamp) || (root && JSON.stringify(readdirSync(projects).sort()) !== JSON.stringify(dirs))) return unavailable();
     return { matches, sources };
