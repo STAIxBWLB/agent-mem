@@ -36,6 +36,7 @@ test("actual patched screened index isolates age while tier is a uniform capture
       mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "search-score.ts"), ablateSource(source("src/memory/search-score.ts"), "src/memory/search-score.ts", mode));
       writeFileSync(join(dir, "search-fts.ts"), source("src/memory/search-fts.ts"));
+      writeFileSync(join(dir, "sqlite-wal.ts"), source("src/memory/sqlite-wal.ts")); // #687: imported by search-fts.ts
     }
     for (const mode of ABLATIONS) {
       const file = join(root, mode, "memory", "search-fts.ts");
@@ -60,6 +61,7 @@ test("tier removal changes only relative tier factors at the same age", async ()
       const dir = join(root, mode, "memory"); mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, "search-score.ts"), ablateSource(source("src/memory/search-score.ts"), "src/memory/search-score.ts", mode));
       const file = join(dir, "search-fts.ts"); writeFileSync(file, source("src/memory/search-fts.ts"));
+      writeFileSync(join(dir, "sqlite-wal.ts"), source("src/memory/sqlite-wal.ts")); // #687: imported by search-fts.ts
       const { ScreenedSearchIndex } = await import(pathToFileURL(realPath(file)).href), index = new ScreenedSearchIndex();
       try {
         index.append(["long", "short", "capture"].map(tier => ({ body: "needle", ref: tier, tier, at: "2024-01-01T00:00:00Z", value: tier })));
