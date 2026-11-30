@@ -190,14 +190,23 @@ export async function launchInventory() {
 }
 
 if (import.meta.main) {
-  const arg = (name: string) => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] : undefined; };
-  const runs = Number(arg("--runs")) || 10;
-  if (process.argv.includes("--startup-gap")) { for (const row of startupGap(runs)) console.log(JSON.stringify(row)); process.exit(0); }
-  if (process.argv.includes("--inventory")) { console.log(JSON.stringify(await launchInventory(), null, 1)); process.exit(0); }
-  const root = resolve(arg("--root") ?? resolve(import.meta.dir, ".."));
-  const events = (arg("--events")?.split(",") ?? callEvents) as CallEvent[];
+  const usage = "use --runs <positive integer>, --root <package root>, --events <comma-separated subset of " + callEvents.join(",") + "> and rerun";
+  const arg = (name: string) => {
+    const i = process.argv.indexOf(name);
+    if (i < 0) return undefined;
+    const value = process.argv[i + 1];
+    if (value === undefined || value.startsWith("--")) { console.error(`measure-hook-calls: ${name} needs a value; ${usage}`); process.exit(2); }
+    return value;
+  };
+  const runsArg = arg("--runs"), runs = runsArg === undefined ? 10 : Number(runsArg);
+  if (!Number.isSafeInteger(runs) || runs < 1) { console.error(`measure-hook-calls: --runs ${runsArg} is not a positive integer; ${usage}`); process.exit(2); }
+  const rootArg = arg("--root"), eventsArg = arg("--events");
+  const root = resolve(rootArg ?? resolve(import.meta.dir, ".."));
+  const events = (eventsArg?.split(",") ?? callEvents) as CallEvent[];
   const unknownEvents = events.filter(event => !callEvents.includes(event));
   if (unknownEvents.length) { console.error(`measure-hook-calls: unknown --events ${unknownEvents.join(",")}; use a comma-separated subset of ${callEvents.join(",")} and rerun`); process.exit(2); }
+  if (process.argv.includes("--startup-gap")) { for (const row of startupGap(runs)) console.log(JSON.stringify(row)); process.exit(0); }
+  if (process.argv.includes("--inventory")) { console.log(JSON.stringify(await launchInventory(), null, 1)); process.exit(0); }
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = (await import("node:fs")).readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
   console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, bun: Bun.version, platform: process.platform }));
