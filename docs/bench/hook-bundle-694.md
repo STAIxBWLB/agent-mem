@@ -1,13 +1,15 @@
-# #694 T1: hook stage attribution and a bundled hook entry (one Mac run)
+# #694 T1: hook stage attribution and a bundled hook entry (one Mac run, large TMPDIR)
 
 Status: T1 receipt, not shipped. `dist/` and the stage are derived and not committed; `bin/amem.js` is unchanged and a source checkout runs `src/`.
 Machine: one Mac run (Apple silicon, Bun 1.4.4), 2026-11-29. dgx02 was unreachable, so no repeated dgx02 runs back these numbers.
 
 ## Result
 
-The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 closes as a negative experiment, measured as no gain. Module load is about 12-14 ms of a 114-119 ms wall, so removing all of it would cut p50 by about 10%, under the quarter continue gate. The AC1 and AC2 claims this rests on are only partly verified; see "What this receipt does not verify" below.
+Observed on this fixture: the p50 outer wall was about 114-119 ms for both source and bundle. These are fixture observations only, not proof that a bundle gives no gain and not a ceiling on what it can save (AC1 is unverified, see below). T1 stays an unshipped experiment. The owner's decision on whether to continue #694 is pending: the earlier stop used a module-load ceiling that this receipt no longer supports.
 
-- T1 equivalence evidence: the direct `hookMain` subprocess entry, source vs bundle equivalent in 5 of 5 runs with every fixture event persisted.
+Large TMPDIR: every run here used this agent session's scratch directory (about 96,000 entries) as TMPDIR, and the fixture project sat under it. PR #699 (#698 T1) shows that a working directory under such a directory makes each `bun --smol` start cost about 44-46 ms instead of about 5 ms on the Mac. That inflated the ~117 ms wall and the ~38-42 ms runtime start, so module load's ~10% share here is too low. In PR #699, module load on tool and prompt events is 28-31% of the wall on dgx02 and 17-24% on the Mac with TMPDIR=/tmp. Those shares do not show how much a bundle would save either.
+
+- T1 equivalence evidence, partial: the direct `hookMain` subprocess entry matched source vs bundle in 5 of 5 runs on exit status, file tree, capture.db rows and stdout, with every fixture event persisted. Cursor DB state was not compared, four unchanged tests fail in the stage, and the launcher comparison was inconclusive.
 - Real `bin/amem.js` launcher comparison: inconclusive under the Mac native budget (neither root drained its spool in 5 of 5 runs). Conclusive launcher-path equivalence is needed only for shipping, which T1 does not do.
 - Stuck-spool cause in the earlier 34 ms experiment: the worker path at `src/hooks.ts:198` resolved into `dist/`, where no worker existed.
 - Four load-time substitution tests fail only in the stage and stay untouched (see AC2).
@@ -17,9 +19,9 @@ The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 c
 
 The owner's decision stands: stop after T1. These claims stay unverified and must not be read as established:
 
-- AC1, launcher improvement ceiling: the wall benchmark (`--wall`) counts every zero exit as a completed call, but the hook fails open with exit 0, so a timed call may have skipped work. It also has no bundled handler-stage trace (the stage script's anchors cannot apply to a bundle). The wall numbers bound the measured process time only; they do not establish how much work each timed call did, so they cannot set a ceiling for a launcher or bundle improvement.
-- AC2, full side-effect equivalence: the comparator checks the file tree, capture.db rows and stdout, but not the cursor database state. The four substitution tests above fail in the stage. Direct-entry equivalence (5/5) is therefore partial evidence, and launcher-path equivalence is inconclusive. Full equivalence is not established.
-- The "no gain" reading rests only on the module-load share (about 12-14 ms), which bounds what a bundle could remove whatever the AC1 and AC2 gaps.
+- AC1, launcher improvement ceiling: the wall benchmark (`--wall`) counts every zero exit as a completed call, but the hook fails open with exit 0, so a timed call may have skipped work. It also has no bundled handler-stage trace (the stage script's anchors cannot apply to a bundle). The wall numbers are observations on this fixture only; they do not establish how much work each timed call did, so they neither prove no gain nor set a ceiling for a launcher or bundle improvement.
+- AC2, partly checked: the direct-hook comparison (`--direct`, 5/5) covered every event's exit status, the memory-home file tree (13 files), every capture.db table row (10) and stdout (7 outputs), with volatile ids and times masked. Cursor database state was not compared. The four substitution tests above fail in the stage. Direct-entry equivalence (5/5) is therefore partial evidence, and launcher-path equivalence is inconclusive. Full equivalence is not established.
+- Module-load share: the ~12-14 ms (~10%) share measured here is inflated by the large TMPDIR (above) and is not a bound on what a bundle could remove.
 
 | Root | Outer wall | One runtime start | Two starts (modelled fallback) | Fallback re-exec overhead | Module load | Residual (fallback model) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -31,9 +33,9 @@ The owner's decision stands: stop after T1. These claims stay unverified and mus
 p50 in milliseconds, 30 PostToolUse runs per row through each root's real `bin/amem.js` (`bun scripts/hook-side-effects.ts --wall 30 <source> <stage> <source> <stage>`).
 One runtime start is `bun --smol -e 0`. Two starts is a `bun -e` process that `execve`s `bun --smol -e 0`. It models the launcher's re-exec, which runs only for a launch without `--smol`; the outer wall here ran `bin/amem.js` through its `--smol` shebang and did not re-exec. Module load is importing `src/hooks.ts` minus one start. The residual column subtracts two starts and so understates the installed-path remainder by one start; it is kept only as the fallback model. For the installed path, outer wall minus one start minus module load is about 63-67 ms (handler work plus stdin, output and exit).
 
-Reading: the installed path pays one start (about 38-42 ms as measured here) and module load about 12-14 ms; the rest is handler work. Module load is about 12-14 ms and the bundle does not shrink it, because Bun's transpile cache already makes the 103 source modules cheap. A bundle does not touch the start.
+Reading (fixture observation, large TMPDIR): the installed path paid one start (about 38-42 ms here, inflated by the large TMPDIR) and module load about 12-14 ms; the rest is handler work. The bundle did not shrink module load on this fixture, plausibly because Bun's transpile cache already makes the 103 source modules cheap. A bundle does not touch the start.
 
-Open discrepancy for #698 T1: #694 measured one `bun --smol -e ''` start at about 4 ms, while this harness measured `bun --smol -e 0` at about 38-42 ms (each started through `Bun.spawnSync` from a Bun parent, with the fixture's private HOME and env). The gap is not explained here and must be resolved before any stage ranking.
+Resolved by #698 T1 (PR #699): #694 measured one `bun --smol -e ''` start at about 4 ms from an ordinary cwd, while this harness measured about 38-42 ms because its starts ran with the fixture project as cwd under the large TMPDIR. Bun's start cost depends on the child's working directory; the launch parent (shell vs `Bun.spawnSync`) does not explain it.
 
 ### Source stage trace (existing `scripts/measure-hook-stages.ts`, cold SessionStart)
 
