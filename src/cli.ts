@@ -979,6 +979,12 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const { planPurge } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
     const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
+    const out = options["--out"];
+    if (typeof out === "string") {
+      const destination = resolve(context.cwd ?? process.cwd(), out);
+      administrative({ destination, plan });
+      writePrivatePlan(destination, JSON.stringify(plan, null, 2) + "\n", "purge");
+    }
     return JSON.stringify(plan, null, 2);
   }
   if (sub === "prune") {
@@ -1828,11 +1834,15 @@ export function markedDeadline(error: unknown): string | undefined {
   const note: unknown = Object.getOwnPropertyDescriptor(error, "syncDeadlineNote")?.value;
   return typeof note === "string" && /^sync --if-due stopped at its \d{1,6} s deadline; run amem sync to finish without one\.$/.test(note) ? note : undefined;
 }
-/** #660: the checkpoint preview saved for its confirm step: a new private file, never an existing path or a link, synced before return. */
-function writePrivatePlan(file: string, text: string): void {
+/** Save a preview to a new private file and sync it before returning. */
+function writePrivatePlan(file: string, text: string, kind: "checkpoint" | "purge" = "checkpoint"): void {
   let fd: number;
   try { fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch (error) { throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`); }
+  catch (error) {
+    const cause = (error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created";
+    if (kind === "purge") throw new Error(`The purge plan was not saved: ${cause}; choose a new --out file and rerun amem purge.`);
+    throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`);
+  }
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
 }
 const shellQuoteArg = (value: string) => /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;

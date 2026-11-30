@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
@@ -78,6 +78,14 @@ test("CLI previews exact capture and candidate matches without publishing the ma
     expect(JSON.stringify(plan)).not.toContain(text);
     expect(JSON.stringify(plan)).not.toContain(file);
     expect(f.snapshot()).toEqual(before);
+    const args = ["purge", f.ids.project!, "--match-file", "matcher", "--out", "purge-plan.json"];
+    await runCli(args, { cwd: f.root, env: {} });
+    const saved = join(f.root, "purge-plan.json");
+    const savedText = readFileSync(saved, "utf8");
+    expect(lstatSync(saved).mode & 0o777).toBe(0o600);
+    expect(decodePurgePlan(savedText)).toEqual(plan);
+    await expect(runCli(args, { cwd: f.root, env: {} })).rejects.toThrow("the --out path already exists");
+    expect(readFileSync(saved, "utf8")).toBe(savedText);
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     f.close();
