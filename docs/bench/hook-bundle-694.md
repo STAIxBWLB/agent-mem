@@ -17,7 +17,7 @@ Large TMPDIR: every run here used this agent session's scratch directory (about 
 
 ### What this receipt does not verify (OCR review 2026-12-01)
 
-The owner's decision stands: stop after T1. These claims stay unverified and must not be read as established:
+The owner's decision on #694 is pending. These claims stay unverified and must not be read as established:
 
 - AC1, launcher improvement ceiling: the wall benchmark (`--wall`) counts every zero exit as a completed call, but the hook fails open with exit 0, so a timed call may have skipped work. It also has no bundled handler-stage trace (the stage script's anchors cannot apply to a bundle). The wall numbers are observations on this fixture only; they do not establish how much work each timed call did, so they neither prove no gain nor set a ceiling for a launcher or bundle improvement.
 - AC2, partly checked: the direct-hook comparison (`--direct`, 5/5) covered every event's exit status, the memory-home file tree (13 files), every capture.db table row (10) and stdout (7 outputs), with volatile ids and times masked. Cursor database state was not compared. The four substitution tests above fail in the stage. Direct-entry equivalence (5/5) is therefore partial evidence, and launcher-path equivalence is inconclusive. Full equivalence is not established.
