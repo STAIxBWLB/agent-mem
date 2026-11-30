@@ -14,7 +14,7 @@
  * exclusive slices, so shares can sum above 100%. Upgrade: a per-stage exclusive-time sampler if ranking needs it.
  */
 import { deepStrictEqual } from "node:assert";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
@@ -48,7 +48,8 @@ Bun.spawn=(argv,options)=>{
  const args=Array.isArray(argv)?argv:argv.cmd;
  const kind=args.includes(${JSON.stringify(worker)})?'worker':nativeCommandKind(args),id=++nextSpawn;
  note(kind+'-start',id);
- const p=spawn(argv,options);
+ const cache=process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH;
+ const p=spawn(argv,kind==='worker'&&cache?{...options,env:{...options.env,BUN_RUNTIME_TRANSPILER_CACHE_PATH:cache}}:options);
  void p.exited.then(()=>note(kind+'-end',id,p.signalCode==='SIGKILL'?'killed':p.signalCode?'signaled':'exited'));
  return p;
 };
@@ -67,20 +68,36 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles: number; captureRowsBefore: 0; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+
+function cacheFileCount(path: string): number {
+  return readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length;
+}
+
+function assertWarmCache(actual: number, expected: number): void {
+  if (actual === 0 || actual !== expected) {
+    throw new Error(`Bun transpiler cache changed during the series (expected ${expected} files, found ${actual}); check which preload or hook path was not warmed and rerun with a fresh cache.`);
+  }
+}
 
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
-function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string, trace: string, failure: string): CallSample {
+function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string, trace: string, failure: string, transpilerCache: string, expectedCacheFiles?: number): CallSample {
   const cwdEntries = readdirSync(f.cwd).length;
   const spool = readHookSpoolStatus(f.base);
   const spoolBefore = { active: spool.active.files, reserve: spool.reserve.files };
   if (!spool.complete || spoolBefore.active !== 0 || spoolBefore.reserve !== 0) {
     throw new Error("The fresh fixture has unexpected spool occupancy; check the cache warmup and rerun the measurement.");
   }
+  // No database in a fresh home proves zero capture rows without opening a store.
+  if (existsSync(f.base) && readdirSync(f.base, { recursive: true }).some(path => /(?:^|[\\/])capture\.db(?:-|$)/.test(path))) {
+    throw new Error("The fresh fixture already has a capture database; inspect project-cache warmup and rerun with a clean fixture.");
+  }
+  const transpilerFiles = cacheFileCount(transpilerCache);
+  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles);
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
   const started = performance.timeOrigin + performance.now();
-  const result = Bun.spawnSync([process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event], { cwd: f.cwd, env: { ...f.env, BUN_OPTIONS: `--preload=${preload}` },
+  const result = Bun.spawnSync([process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event], { cwd: f.cwd, env: { ...f.env, BUN_OPTIONS: `--preload=${preload}`, BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache },
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
@@ -88,7 +105,8 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
   if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${root}/bin/amem.js hook ${event} runs from that root and rerun`);
   const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
-  return { event, cache, wallMs, spoolBefore, cwdEntries, exit: result.exitCode, marks };
+  if (expectedCacheFiles !== undefined) assertWarmCache(cacheFileCount(transpilerCache), expectedCacheFiles);
+  return { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, marks };
 }
 
 const first = (s: CallSample, stage: string, child = false) => s.marks.find(m => m.child === child && m.stage === stage)?.ms;
@@ -167,13 +185,13 @@ export function summarize(samples: CallSample[]) {
   });
   const ranked = stages.filter(s => s.share !== undefined && s.ran === `${samples.length}/${samples.length}`).sort((a, b) => b.share! - a.share!);
   ranked.forEach((s, i) => Object.assign(s, { rank: i + 1 }));
-  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, spoolBefore: samples[0]!.spoolBefore, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length, stages,
+  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, spoolBefore: samples[0]!.spoolBefore, captureRowsBefore: 0, transpilerFiles: samples[0]!.transpilerFiles, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length, stages,
     quarterStages: ranked.filter(s => s.share! >= 25 && s.stage !== "project git spawns (ms)").map(s => s.stage) };
 }
 
 function selfCheck(): void {
   const mark = (stage: string, id: number, ms: number, outcome?: string) => ({ stage, id, ms, outcome, child: false });
-  const sample: CallSample = { event: "PreToolUse", cache: "miss", wallMs: 20, spoolBefore: { active: 0, reserve: 0 }, cwdEntries: 1, exit: 0, marks: [
+  const sample: CallSample = { event: "PreToolUse", cache: "miss", wallMs: 20, spoolBefore: { active: 0, reserve: 0 }, cwdEntries: 1, transpilerFiles: 1, captureRowsBefore: 0, exit: 0, marks: [
     mark("git-start", 1, 1), mark("git-start", 2, 2), mark("native-start", 3, 3),
     mark("git-end", 1, 4), mark("git-end", 2, 5), mark("native-end", 3, 6),
     mark("worker-start", 4, 7), mark("worker-end", 4, 8, "exited"),
@@ -188,7 +206,7 @@ function selfCheck(): void {
   deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
 }
 
-function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>): void {
+function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>, transpilerCache: string): void {
   const project = JSON.stringify(join(root, "src/hook-project.ts"));
   const spool = JSON.stringify(join(root, "src/hook-spool.ts"));
   const script = `import { resolveHookProject } from ${project};
@@ -196,7 +214,7 @@ import { hookCaptureScope } from ${spool};
 const cwd = process.cwd(), base = process.env.AMEM_HOME;
 resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemaining: () => 2000 });`;
   const result = Bun.spawnSync([process.execPath, "--smol", "-e", script], {
-    cwd: fixture.cwd, env: fixture.env, stdout: "pipe", stderr: "pipe", timeout: 10000,
+    cwd: fixture.cwd, env: { ...fixture.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache }, stdout: "pipe", stderr: "pipe", timeout: 10000,
   });
   if (result.exitCode !== 0) {
     throw new Error(`Could not warm the fixture project cache: ${stderrExcerpt(result.stderr.toString())}; check the selected package root and rerun.`);
@@ -207,18 +225,36 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
+  const transpilerCache = join(dir, "transpiler-cache");
+  mkdirSync(transpilerCache);
   writeFileSync(preload, preloadSource(root, trace, failure), { mode: 0o600 });
   writeFileSync(failure, "", { mode: 0o600 });
   try {
+    const sample = (event: CallEvent, cache: "miss" | "hit", run: number, expected?: number) => {
+      const fixture = hookFixture();
+      try {
+        if (cache === "hit") warmProjectCache(root, fixture, transpilerCache);
+        return runCall(root, fixture, event, cache, run, preload, trace, failure, transpilerCache, expected);
+      } finally { fixture.close(); }
+    };
+    let expectedCacheFiles = 0;
+    for (let sweep = 0; sweep < 5; sweep++) {
+      const before = cacheFileCount(transpilerCache);
+      for (const event of events) {
+        sample(event, "miss", -1);
+        sample(event, "hit", -1);
+      }
+      expectedCacheFiles = cacheFileCount(transpilerCache);
+      if (expectedCacheFiles > 0 && expectedCacheFiles === before) break;
+      if (sweep === 4) {
+        throw new Error(`Bun transpiler cache did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check the cache path and preload, then rerun.`);
+      }
+    }
     const out = [];
     for (const event of events) for (const cache of ["miss", "hit"] as const) {
       const samples: CallSample[] = [];
       for (let run = 0; run < runs; run++) {
-        const fixture = hookFixture();
-        try {
-          if (cache === "hit") warmProjectCache(root, fixture);
-          samples.push(runCall(root, fixture, event, cache, run, preload, trace, failure));
-        } finally { fixture.close(); }
+        samples.push(sample(event, cache, run, expectedCacheFiles));
       }
       out.push({ summary: summarize(samples), samples });
     }
