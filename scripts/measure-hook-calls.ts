@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
+import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
 
@@ -101,7 +102,7 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
-  if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}; update callAnchors in scripts/hook-call-marks.ts to the current source and rerun`);
+  if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
   if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${root}/bin/amem.js hook ${event} runs from that root and rerun`);
   const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
@@ -137,34 +138,55 @@ function intervalUnion(intervals: readonly { start: number; end: number }[]): nu
   return Math.round(total * 100) / 100;
 }
 
+/** Boundaries shared by stage durations and wall coverage. */
+function stageBounds(s: CallSample): Record<string, [number | undefined, number | undefined]> {
+  const output = last(s, "output-ready"), outputDone = first(s, "output-done");
+  return {
+    "runtime start": [0, first(s, "boot")],
+    "measurement preload": [first(s, "boot"), first(s, "preload")],
+    "module load": [first(s, "module-start"), first(s, "module-done")],
+    "stdin intake": [first(s, "intake-start"), first(s, "intake-done")],
+    "project resolution": [first(s, "identity-start"), last(s, "identity-reaped")],
+    "screen": [first(s, "screen-start"), first(s, "screen-done")],
+    "spool write": [first(s, "screen-done"), first(s, "session-stage-done") ?? first(s, "stage-done")],
+    "output": [output, outputDone],
+    "exit after launcher": [outputDone, s.wallMs],
+  };
+}
+
 /** Stage intervals for one call. Missing marks yield undefined (not measured). */
 export function callStages(s: CallSample): Record<string, number | undefined> {
-  const projStart = first(s, "identity-start"), projDone = last(s, "identity-reaped");
-  const worker = spawnIntervals(s, "worker"), output = last(s, "output-ready");
+  const worker = spawnIntervals(s, "worker");
   const diff = (a?: number, b?: number) => a !== undefined && b !== undefined ? Math.round((b - a) * 100) / 100 : undefined;
   const git = spawnIntervals(s, "git"), native = spawnIntervals(s, "native");
   return {
-    "runtime start": first(s, "boot"),
-    "measurement preload": diff(first(s, "boot"), first(s, "preload")),
-    "module load": diff(first(s, "module-start"), first(s, "module-done")),
-    "stdin intake": diff(first(s, "intake-start"), first(s, "intake-done")),
-    "project resolution": diff(projStart, projDone),
+    ...Object.fromEntries(Object.entries(stageBounds(s)).map(([stage, [start, end]]) => [stage, diff(start, end)])),
     "project git spawns (count)": git.intervals.length + git.incomplete,
     "project git spawns (ms)": git.incomplete ? undefined : intervalUnion(git.intervals),
     "other native spawns (count)": native.intervals.length + native.incomplete,
     "other native spawns (ms)": native.incomplete ? undefined : intervalUnion(native.intervals),
-    "screen": diff(first(s, "screen-start"), first(s, "screen-done")),
-    "spool write": diff(first(s, "screen-done"), first(s, "session-stage-done") ?? first(s, "stage-done")),
     "worker spawn to reap": worker.intervals.length && !worker.incomplete ? intervalUnion(worker.intervals) : undefined,
-    "output": diff(output, first(s, "output-done")),
-    "exit after output": diff(first(s, "output-done"), s.wallMs),
   };
+}
+
+function unattributedWall(sample: CallSample): number {
+  const measured = Object.values(stageBounds(sample)).flatMap(([start, end]) =>
+    start === undefined || end === undefined ? [] : [{ start, end }]);
+  for (const kind of ["git", "native", "worker"] as const) {
+    measured.push(...spawnIntervals(sample, kind).intervals);
+  }
+  const clipped = measured.map(({ start, end }) => ({
+    start: Math.min(sample.wallMs, Math.max(0, start)),
+    end: Math.min(sample.wallMs, Math.max(0, end)),
+  }));
+  return Math.max(0, sample.wallMs - intervalUnion(clipped));
 }
 
 const p50 = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? Math.round(((s[(s.length - 1) >> 1]! + s[s.length >> 1]!) / 2) * 100) / 100 : undefined; };
 
 export function summarize(samples: CallSample[]) {
   const outer = p50(samples.map(s => s.wallMs))!;
+  const unattributedP50 = p50(samples.map(unattributedWall))!;
   const workerOutcomes = { exited: 0, killed: 0, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 };
   for (const sample of samples) {
     const worker = spawnIntervals(sample, "worker");
@@ -186,7 +208,8 @@ export function summarize(samples: CallSample[]) {
   const ranked = stages.filter(s => s.share !== undefined && s.ran === `${samples.length}/${samples.length}`).sort((a, b) => b.share! - a.share!);
   ranked.forEach((s, i) => Object.assign(s, { rank: i + 1 }));
   return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, spoolBefore: samples[0]!.spoolBefore, captureRowsBefore: 0, transpilerFiles: samples[0]!.transpilerFiles, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length, stages,
-    quarterStages: ranked.filter(s => s.share! >= 25 && s.stage !== "project git spawns (ms)").map(s => s.stage) };
+    unattributedP50, unattributedShare: Math.round(unattributedP50 / outer * 1000) / 10,
+    quarterStages: ranked.filter(s => s.share! >= 25).map(s => s.stage) };
 }
 
 function selfCheck(): void {
@@ -204,6 +227,7 @@ function selfCheck(): void {
   deepStrictEqual([stages["project git spawns (count)"], stages["project git spawns (ms)"],
     stages["other native spawns (count)"], stages["other native spawns (ms)"]], [2, 4, 1, 3]);
   deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
+  deepStrictEqual(summarize([sample]).unattributedP50, 13);
 }
 
 function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>, transpilerCache: string): void {
@@ -222,6 +246,7 @@ resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemainin
 }
 
 export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents) {
+  root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");

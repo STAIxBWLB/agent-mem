@@ -36,7 +36,13 @@ export const callAnchors: Record<string, [string, string, string?][]> = {
 };
 
 export function instrument(file: string, source: string): string {
-  let contents = file in hookStageAnchors ? instrumentHookStageSource(file as HookStageFile, source) : source;
+  let contents = source;
+  if (file in hookStageAnchors) {
+    try { contents = instrumentHookStageSource(file as HookStageFile, source); }
+    catch (error) {
+      throw new Error(`${String(error)}; update hookStageAnchors in test/fakes/hook-stage-preload.ts to the current source and rerun`);
+    }
+  }
   for (const [name, needle, condition] of callAnchors[file] ?? []) {
     const count = contents.split(needle).length - 1;
     if (count !== 1) throw new Error(`hook call anchor ${name} in ${file}: expected exactly once, found ${count}; update callAnchors in scripts/hook-call-marks.ts to the current source and rerun`);
