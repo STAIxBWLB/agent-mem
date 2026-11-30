@@ -7,7 +7,7 @@
  * Two entry modes, reported separately:
  * - "bin": the real launcher, `<root>/bin/amem.js hook <event>`, with the native deadline.
  * - "direct": a subprocess that imports `<root>/src/hooks.ts` and calls hookMain with the fixture's 2000 ms host
- *   deadline. It bypasses the launcher and its `--smol` re-exec, so it proves module equivalence, not launcher behaviour.
+ *   deadline. It bypasses the launcher and its `--smol` re-exec, and compares the recorded file paths, selected database rows and stdout.
  * Subprocess runs only: in-process tests import src/ directly and are not AC2 evidence.
  */
 import { readdirSync, statSync, writeFileSync } from "node:fs";
@@ -84,7 +84,7 @@ export function hookWall(root: string, runs: number) {
     const round = (n: number) => Math.round(n * 100) / 100;
     return { runs, outerWallP50: p50(wall), runtimeStartP50: p50(runtime), reexecStartP50: p50(twoStarts),
       reexecOverheadP50: round(p50(twoStarts) - p50(runtime)), moduleLoadP50: round(p50(load) - p50(runtime)),
-      // Residual after both starts and the module load: handler work plus stdin, output and exit.
+      // Arithmetic residual across separate probes, using the modeled two-start cost.
       residualP50: round(p50(wall) - p50(twoStarts) - (p50(load) - p50(runtime))) };
   } finally { f.close(); }
 }
