@@ -13,11 +13,13 @@
  * ponytail: marks are wall-clock points in one process; overlapping async stages are reported as intervals, not
  * exclusive slices, so shares can sum above 100%. Upgrade: a per-stage exclusive-time sampler if ranking needs it.
  */
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { deepStrictEqual } from "node:assert";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
-import { instrument, instrumentedFiles } from "./hook-call-marks.ts";
+import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
@@ -31,9 +33,9 @@ function preloadSource(root: string, trace: string, failure: string): string {
   const worker = join(root, "src/session-brief-worker.ts");
   return `const bootAt=performance.timeOrigin+performance.now();
 const {appendFileSync,readFileSync}=await import('node:fs');
-const {instrument}=await import(${JSON.stringify(join(import.meta.dir, "hook-call-marks.ts"))});
+const {instrument,nativeCommandKind}=await import(${JSON.stringify(join(import.meta.dir, "hook-call-marks.ts"))});
 const child=process.argv[1]===${JSON.stringify(worker)},file=${JSON.stringify(trace)};
-const samples=[];const note=(stage)=>{if(samples.length<512)samples.push({child,stage,at:performance.timeOrigin+performance.now()});};
+const samples=[];const note=(stage,id,outcome)=>{if(samples.length<512)samples.push({child,stage,id,outcome,at:performance.timeOrigin+performance.now()});};
 process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
 samples.push({child,stage:'boot',at:bootAt});globalThis.__amemHookStage=note;note('preload');
 Bun.plugin({name:'hook-call-marks',setup(b){b.onLoad({filter:/[/]src[/](hooks|hook-spool|hook-project|hook-native|session-brief|session-brief-worker)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
@@ -41,8 +43,22 @@ Bun.plugin({name:'hook-call-marks',setup(b){b.onLoad({filter:/[/]src[/](hooks|ho
  try{return {loader:path.endsWith('.js')?'js':'ts',contents:instrument(rel,readFileSync(path,'utf8'))};}
  catch(error){appendFileSync(${JSON.stringify(failure)},String(error)+'\\n');throw error;}});}});
 const spawn=Bun.spawn.bind(Bun),sync=Bun.spawnSync.bind(Bun);
-Bun.spawn=(argv,options)=>{const w=Array.isArray(argv)&&argv.includes(${JSON.stringify(worker)});note(w?'worker-spawn':'native-spawn-start');const p=spawn(argv,options);p.exited.then(()=>note(w?'worker-reaped':'native-spawn-end'));return p;};
-Bun.spawnSync=(argv,options)=>{const git=Array.isArray(argv)&&argv[0]==='git';note(git?'git-start':'sync-start');const r=sync(argv,options);note(git?'git-end':'sync-end');return r;};`;
+let nextSpawn=0;
+Bun.spawn=(argv,options)=>{
+ const args=Array.isArray(argv)?argv:argv.cmd;
+ const kind=args.includes(${JSON.stringify(worker)})?'worker':nativeCommandKind(args),id=++nextSpawn;
+ note(kind+'-start',id);
+ const p=spawn(argv,options);
+ void p.exited.then(()=>note(kind+'-end',id,p.signalCode==='SIGKILL'?'killed':p.signalCode?'signaled':'exited'));
+ return p;
+};
+Bun.spawnSync=(argv,options)=>{
+ const kind=nativeCommandKind(Array.isArray(argv)?argv:argv.cmd),id=++nextSpawn;
+ note(kind+'-start',id);
+ const result=sync(argv,options);
+ note(kind+'-end',id);
+ return result;
+};`;
 }
 
 /** Child stderr from the error line (Bun prints the code frame first), else its end; at most 400 characters. */
@@ -51,11 +67,16 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; exit: number | null; marks: { child: boolean; stage: string; ms: number }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
 function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string, trace: string, failure: string): CallSample {
-  if (cache === "miss") rmSync(join(f.base, "hook-project"), { recursive: true, force: true });
+  const cwdEntries = readdirSync(f.cwd).length;
+  const spool = readHookSpoolStatus(f.base);
+  const spoolBefore = { active: spool.active.files, reserve: spool.reserve.files };
+  if (!spool.complete || spoolBefore.active !== 0 || spoolBefore.reserve !== 0) {
+    throw new Error("The fresh fixture has unexpected spool occupancy; check the cache warmup and rerun the measurement.");
+  }
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
   const started = performance.timeOrigin + performance.now();
@@ -65,40 +86,60 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
   const anchorFailure = readFileSync(failure, "utf8").trim();
   if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}; update callAnchors in scripts/hook-call-marks.ts to the current source and rerun`);
   if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${root}/bin/amem.js hook ${event} runs from that root and rerun`);
-  const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number })
-    .map(row => ({ child: row.child, stage: row.stage, ms: Math.round((row.at - started) * 100) / 100 }));
-  return { event, cache, wallMs, exit: result.exitCode, marks };
+  const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
+    .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
+  return { event, cache, wallMs, spoolBefore, cwdEntries, exit: result.exitCode, marks };
 }
 
 const first = (s: CallSample, stage: string, child = false) => s.marks.find(m => m.child === child && m.stage === stage)?.ms;
 const last = (s: CallSample, stage: string, child = false) => [...s.marks].reverse().find(m => m.child === child && m.stage === stage)?.ms;
-const pairSum = (s: CallSample, start: string, end: string, from = -Infinity, to = Infinity) => {
-  let total = 0, count = 0, open: number | undefined;
-  for (const m of s.marks) if (!m.child && m.ms >= from && m.ms <= to) {
-    if (m.stage === start) open = m.ms; else if (m.stage === end && open !== undefined) { total += m.ms - open; count++; open = undefined; }
+function spawnIntervals(sample: CallSample, kind: "git" | "native" | "worker") {
+  const starts = new Map<number, number>();
+  const intervals: { start: number; end: number; outcome?: string }[] = [];
+  for (const mark of sample.marks) {
+    if (mark.child || mark.id === undefined) continue;
+    if (mark.stage === `${kind}-start`) starts.set(mark.id, mark.ms);
+    if (mark.stage === `${kind}-end`) {
+      const start = starts.get(mark.id);
+      if (start !== undefined) {
+        intervals.push({ start, end: mark.ms, outcome: mark.outcome });
+        starts.delete(mark.id);
+      }
+    }
   }
-  return { total, count };
-};
+  return { intervals, incomplete: starts.size };
+}
 
-/** Stage intervals for one call. Missing marks yield undefined (the stage did not run). */
+function intervalUnion(intervals: readonly { start: number; end: number }[]): number {
+  let total = 0, end = -Infinity;
+  for (const next of [...intervals].sort((a, b) => a.start - b.start)) {
+    total += Math.max(0, next.end - Math.max(end, next.start));
+    end = Math.max(end, next.end);
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/** Stage intervals for one call. Missing marks yield undefined (not measured). */
 export function callStages(s: CallSample): Record<string, number | undefined> {
-  const entry = first(s, "parent-entry"), projStart = first(s, "parent-project-start") ?? first(s, "git-path-start"), projDone = last(s, "parent-project-done") ?? last(s, "project-cache-hit") ?? last(s, "cache-publication-start");
-  const spawned = first(s, "worker-spawn"), reaped = last(s, "worker-reaped"), output = last(s, "output-ready");
+  const projStart = first(s, "identity-start"), projDone = last(s, "identity-reaped");
+  const worker = spawnIntervals(s, "worker"), output = last(s, "output-ready");
   const diff = (a?: number, b?: number) => a !== undefined && b !== undefined ? Math.round((b - a) * 100) / 100 : undefined;
-  const git = pairSum(s, "git-start", "git-end", projStart, projDone), native = pairSum(s, "native-spawn-start", "native-spawn-end");
+  const git = spawnIntervals(s, "git"), native = spawnIntervals(s, "native");
   return {
     "runtime start": first(s, "boot"),
     "measurement preload": diff(first(s, "boot"), first(s, "preload")),
-    "module load": diff(first(s, "preload"), entry ?? first(s, "intake-start")),
-    "stdin intake": diff(first(s, "intake-start"), first(s, "parent-entry") ?? first(s, "stage-start")),
+    "module load": diff(first(s, "module-start"), first(s, "module-done")),
+    "stdin intake": diff(first(s, "intake-start"), first(s, "intake-done")),
     "project resolution": diff(projStart, projDone),
-    "project git spawns (count)": git.count + native.count,
-    "project git spawns (ms)": Math.round((git.total + native.total) * 100) / 100,
+    "project git spawns (count)": git.intervals.length + git.incomplete,
+    "project git spawns (ms)": git.incomplete ? undefined : intervalUnion(git.intervals),
+    "other native spawns (count)": native.intervals.length + native.incomplete,
+    "other native spawns (ms)": native.incomplete ? undefined : intervalUnion(native.intervals),
     "screen": diff(first(s, "screen-start"), first(s, "screen-done")),
-    "spool write": diff(first(s, "screen-done"), first(s, "stage-done")),
-    "worker spawn to reap": diff(spawned, reaped),
-    "output": diff(reaped ?? first(s, "stage-done"), output),
-    "exit after output": diff(output, s.wallMs),
+    "spool write": diff(first(s, "screen-done"), first(s, "session-stage-done") ?? first(s, "stage-done")),
+    "worker spawn to reap": worker.intervals.length && !worker.incomplete ? intervalUnion(worker.intervals) : undefined,
+    "output": diff(output, first(s, "output-done")),
+    "exit after output": diff(first(s, "output-done"), s.wallMs),
   };
 }
 
@@ -106,21 +147,65 @@ const p50 = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return 
 
 export function summarize(samples: CallSample[]) {
   const outer = p50(samples.map(s => s.wallMs))!;
+  const workerOutcomes = { exited: 0, killed: 0, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 };
+  for (const sample of samples) {
+    const worker = spawnIntervals(sample, "worker");
+    workerOutcomes.unreaped += worker.incomplete;
+    for (const interval of worker.intervals) {
+      if (interval.outcome === "killed") workerOutcomes.killed++;
+      else if (interval.outcome === "signaled") workerOutcomes.signaled++;
+      else workerOutcomes.exited++;
+    }
+    if (first(sample, "worker-deadline") !== undefined) workerOutcomes.deadline++;
+    if (first(sample, "worker-capture-confirmed") !== undefined) workerOutcomes.captureConfirmed++;
+  }
   const per = samples.map(callStages), names = Object.keys(per[0] ?? {});
   const stages = names.map(stage => {
     const values = per.map(row => row[stage]).filter((v): v is number => v !== undefined);
-    const value = p50(values), counting = stage.endsWith("(count)");
+    const value = p50(values), counting = stage.endsWith("(count)") || stage.endsWith("(ms)");
     return { stage, p50: value, ran: `${values.length}/${samples.length}`, share: value === undefined || counting ? undefined : Math.round(value / outer * 1000) / 10 };
   });
-  const ranked = stages.filter(s => s.share !== undefined).sort((a, b) => b.share! - a.share!);
+  const ranked = stages.filter(s => s.share !== undefined && s.ran === `${samples.length}/${samples.length}`).sort((a, b) => b.share! - a.share!);
   ranked.forEach((s, i) => Object.assign(s, { rank: i + 1 }));
-  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, stages,
+  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, spoolBefore: samples[0]!.spoolBefore, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length, stages,
     quarterStages: ranked.filter(s => s.share! >= 25 && s.stage !== "project git spawns (ms)").map(s => s.stage) };
+}
+
+function selfCheck(): void {
+  const mark = (stage: string, id: number, ms: number, outcome?: string) => ({ stage, id, ms, outcome, child: false });
+  const sample: CallSample = { event: "PreToolUse", cache: "miss", wallMs: 20, spoolBefore: { active: 0, reserve: 0 }, cwdEntries: 1, exit: 0, marks: [
+    mark("git-start", 1, 1), mark("git-start", 2, 2), mark("native-start", 3, 3),
+    mark("git-end", 1, 4), mark("git-end", 2, 5), mark("native-end", 3, 6),
+    mark("worker-start", 4, 7), mark("worker-end", 4, 8, "exited"),
+    mark("worker-start", 5, 9), mark("worker-end", 5, 10, "killed"),
+  ] };
+  const supervisor = ["/bin/sh", "-c", "supervisor", "amem-hook-native", "marker", "1"];
+  deepStrictEqual([nativeCommandKind(["git"]), nativeCommandKind([...supervisor, "/usr/bin/git"]),
+    nativeCommandKind([...supervisor, "/bin/ps"])], ["git", "git", "native"]);
+  const stages = callStages(sample);
+  deepStrictEqual([stages["project git spawns (count)"], stages["project git spawns (ms)"],
+    stages["other native spawns (count)"], stages["other native spawns (ms)"]], [2, 4, 1, 3]);
+  deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
+}
+
+function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>): void {
+  const project = JSON.stringify(join(root, "src/hook-project.ts"));
+  const spool = JSON.stringify(join(root, "src/hook-spool.ts"));
+  const script = `import { resolveHookProject } from ${project};
+import { hookCaptureScope } from ${spool};
+const cwd = process.cwd(), base = process.env.AMEM_HOME;
+resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemaining: () => 2000 });`;
+  const result = Bun.spawnSync([process.execPath, "--smol", "-e", script], {
+    cwd: fixture.cwd, env: fixture.env, stdout: "pipe", stderr: "pipe", timeout: 10000,
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`Could not warm the fixture project cache: ${stderrExcerpt(result.stderr.toString())}; check the selected package root and rerun.`);
+  }
 }
 
 export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents) {
   validateCallAnchors(root);
-  const f = hookFixture(), dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
+  const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
   writeFileSync(preload, preloadSource(root, trace, failure), { mode: 0o600 });
   writeFileSync(failure, "", { mode: 0o600 });
@@ -128,15 +213,17 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
     const out = [];
     for (const event of events) for (const cache of ["miss", "hit"] as const) {
       const samples: CallSample[] = [];
-      runCall(root, f, event, "hit", -1, preload, trace, failure); // warm the OS file cache and the project cache once
       for (let run = 0; run < runs; run++) {
-        if (cache === "hit") runCall(root, f, event, "hit", run, preload, trace, failure); // keeps the cache warm right before the measured call
-        samples.push(runCall(root, f, event, cache, run, preload, trace, failure));
+        const fixture = hookFixture();
+        try {
+          if (cache === "hit") warmProjectCache(root, fixture);
+          samples.push(runCall(root, fixture, event, cache, run, preload, trace, failure));
+        } finally { fixture.close(); }
       }
-      out.push({ summary: summarize(samples), sample: samples[0] });
+      out.push({ summary: summarize(samples), samples });
     }
     return out;
-  } finally { f.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 /** #694 measured 4 ms, #694 T1 about 36-42 ms for "one bun --smol start". This separates the candidate causes. */
@@ -205,10 +292,15 @@ if (import.meta.main) {
   const events = (eventsArg?.split(",") ?? callEvents) as CallEvent[];
   const unknownEvents = events.filter(event => !callEvents.includes(event));
   if (unknownEvents.length) { console.error(`measure-hook-calls: unknown --events ${unknownEvents.join(",")}; use a comma-separated subset of ${callEvents.join(",")} and rerun`); process.exit(2); }
+  if (process.argv.includes("--self-check")) { selfCheck(); console.log("hook call marks: OK"); process.exit(0); }
   if (process.argv.includes("--startup-gap")) { for (const row of startupGap(runs)) console.log(JSON.stringify(row)); process.exit(0); }
   if (process.argv.includes("--inventory")) { console.log(JSON.stringify(await launchInventory(), null, 1)); process.exit(0); }
+  selfCheck();
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
-  let tmpEntries: number | undefined; try { tmpEntries = (await import("node:fs")).readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
-  console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, bun: Bun.version, platform: process.platform }));
-  for (const row of measureCalls(root, runs, events)) console.log(JSON.stringify(row.summary));
+  let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
+  console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform }));
+  for (const row of measureCalls(root, runs, events)) {
+    for (const sample of row.samples) console.log(JSON.stringify({ kind: "sample", ...sample }));
+    console.log(JSON.stringify({ kind: "summary", ...row.summary }));
+  }
 }
