@@ -1,10 +1,39 @@
 # #698 T1: per-call hook cost attribution with the installed command line (one Mac run)
 
-Status: measurement only, no product change. Machine: one Mac run (Apple silicon, macOS, Bun 1.4.4), 2026-11-29, 15 runs per row. The main series runs on dgx02 through `dot remote` once it is reachable (2026-11-30); until then these numbers are labelled one Mac run.
+Status: measurement only, no product change. Two hosts, 15 runs per row each: the main series on dgx02 (`dot remote run`, Linux 6.8 container, 224 CPUs, Bun 1.4.4, 2026-11-30, head e2500132) and one labelled Mac run (Apple silicon, macOS, Bun 1.4.4, 2026-11-29). The dgx02 section comes first; the Mac sections below are kept unchanged.
 
 Harness: `bun scripts/measure-hook-calls.ts` (marks in `scripts/hook-call-marks.ts`). Each call runs the exact command `amem setup` installs, `bun --smol <entry> hook <Event>` (src/setup.ts:268), in a private fixture home, with a BUN_OPTIONS preload that records numeric marks only. Every literal anchor is validated to occur exactly once before any run.
 
-## The runtime start gap (4 ms vs about 36-42 ms), explained first
+## Main series: dgx02 (2026-11-30)
+
+`TMPDIR=$(mktemp -d /tmp/hc.XXXX) bun scripts/measure-hook-calls.ts --startup-gap --runs 15`, then the same with `--runs 15`, inside `dot remote run`. Entry counts at start: TMPDIR 0 entries, `/tmp` 2, cwd (the worktree mirror) 21. The fixture project therefore sat under a small TMPDIR.
+
+Startup gap, p50 ms: `bun --smol -e ''` 1.08; `-e 0` 2.55; fixture env 2.48; piped stdin 2.46; cwd = fixture project 2.52; cwd = `os.tmpdir()` 2.43; small new dir under it 2.41; cwd = `/tmp` 2.46. With a small TMPDIR no cwd pays a start penalty, consistent with the Mac `/tmp` column.
+
+| Event | Cache | Outer wall p50 | Stages at or above a quarter | Ranking (stage p50 ms, share) |
+|---|---|---:|---|---|
+| PreToolUse | miss | 96.21 | worker spawn to reap, module load | worker 42.57 (44.2%), module load 27.54 (28.6%), project 9.11 (9.5%; git 3.59, 1 spawn), runtime start 3.43, preload 3.24, screen 2.31, spool write 2.17, stdin 0.68 |
+| PreToolUse | hit | 85.76 | worker spawn to reap, module load | worker 41.86 (48.8%), module load 26.79 (31.2%), runtime start 3.35, preload 3.05, screen 2.30, spool write 2.14, project 0.94 (0 spawns), stdin 0.68 |
+| PostToolUse | miss | 95.17 | worker spawn to reap, module load | worker 42.12 (44.3%), module load 27.01 (28.4%), project 9.57 (10.1%; git 3.70, 1 spawn), runtime start 3.23, preload 3.10, screen 2.31, spool write 2.12, stdin 0.64 |
+| PostToolUse | hit | 85.40 | worker spawn to reap, module load | worker 42.12 (49.3%), module load 26.62 (31.2%), runtime start 3.27, preload 3.05, screen 2.28, spool write 2.11, project 0.94 (0 spawns), stdin 0.62 |
+| UserPromptSubmit | miss | 93.59 | worker spawn to reap, module load | worker 42.12 (45.0%), module load 26.47 (28.3%), project 9.04 (9.7%; git 3.59, 1 spawn), runtime start 3.24, preload 3.04, spool write 2.12, screen 1.77, stdin 0.63 |
+| UserPromptSubmit | hit | 84.53 | worker spawn to reap, module load | worker 41.57 (49.2%), module load 26.51 (31.4%), runtime start 3.22, preload 2.99, spool write 2.11, screen 1.80, project 0.92 (0 spawns), stdin 0.62 |
+| SessionStart | miss | 63.94 | module load | module load 27.81 (43.5%), project 12.22 (19.1%; git 6.06, 1 spawn), runtime start 3.25, preload 2.99, screen 2.04, exit after output 1.64, stdin 0.91 |
+| SessionStart | hit | 61.23 | module load | module load 27.68 (45.2%), project 10.05 (16.4%; git 8.11, 1 spawn), runtime start 3.21, preload 2.97, screen 2.03, exit after output 1.25, stdin 0.90 |
+
+### The two hosts rank stages differently
+
+- Worker spawn to reap is first on both hosts for tool and prompt events (dgx02 about 42 ms, Mac about 29-30 ms).
+- Module load is second and at or above a quarter on every dgx02 row (about 27 ms, 28-45%); on the Mac it is about 14 ms and reaches a quarter only on SessionStart and some hits.
+- Project resolution on a cache miss is a quarter-stage on the Mac (about 25-26 ms, 31%) but only about 9-12 ms (10-19%) on dgx02, where its git spawn costs about 3.6-8 ms instead of 11-17 ms.
+- SessionStart: dgx02 names only module load; the Mac names project resolution and module load.
+- Runtime start is about 3.2-3.4 ms on dgx02 against 6.5-7 ms on the Mac.
+
+So the worker is the stable top stage; the second stage is host-dependent (module load on Linux, git-backed project resolution on a Mac cache miss).
+
+## Mac run (one run, 2026-11-29)
+
+### The runtime start gap (4 ms vs about 36-42 ms), explained first
 
 `bun scripts/measure-hook-calls.ts --startup-gap --runs 15`, p50 ms:
 
@@ -21,7 +50,7 @@ Harness: `bun scripts/measure-hook-calls.ts` (marks in `scripts/hook-call-marks.
 
 Cause: Bun's start cost depends on the child's working directory. With a cwd at or under a directory of about 96,000 entries (this agent session's `TMPDIR`, where `hookFixture` creates its project), one `bun --smol` start costs about 44-46 ms. With a cwd under an ordinary `/tmp` it costs about 5 ms. The environment, the private HOME and piped stdin change nothing measurable. The #694 T1 receipt's "one start about 36-42 ms" measured that fixture artifact, not a hook cost: its starts ran with the fixture project as cwd under the large scratch directory. The #694 4 ms figure ran from an ordinary cwd and is the representative one. A real hook's cwd is the user's repository, so the `/tmp` column below is the representative Mac series. Whether a parent directory's size (not only the cwd's own) drives this was not separated; the small new directory under the large one also paid about 44 ms.
 
-## Stage ranking per event, TMPDIR=/tmp (representative)
+### Stage ranking per event, TMPDIR=/tmp (representative)
 
 `TMPDIR=/tmp bun scripts/measure-hook-calls.ts --runs 15`. Share is the stage p50 divided by the p50 outer wall. Stages are wall-clock intervals inside one process; worker spawn-to-reap overlaps nothing else in the parent, but shares need not sum to 100%. "Project git spawns (ms)" is the part of project resolution spent in git subprocesses, not an extra stage.
 
@@ -45,7 +74,7 @@ Reading:
 - Screen, spool write and stdin intake are each under 1.5 ms.
 - Output: tool and prompt events print nothing, so there is no output stage for them. SessionStart's output is inside "exit after output" (about 1 ms).
 
-## The same series with the large TMPDIR (artifact control)
+### The same series with the large TMPDIR (artifact control)
 
 `bun scripts/measure-hook-calls.ts --runs 15` with `TMPDIR` at the 96,087-entry scratch directory: the outer wall rises to about 119 ms for the tool and prompt events (both cache states) and to 83-97 ms for SessionStart. Runtime start alone becomes 42.6-44.9 ms (36-52% of the wall). On a cache hit the worker also rises to about 51 ms, because it is another Bun start in the same cwd. The other stages are unchanged within about 1 ms. This reproduces the #694 T1 figures and shows they came from the fixture location.
 
