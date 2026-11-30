@@ -139,7 +139,7 @@ function intervalUnion(intervals: readonly { start: number; end: number }[]): nu
 }
 
 /** Boundaries shared by stage durations and wall coverage. */
-function stageBounds(s: CallSample): Record<string, [number | undefined, number | undefined]> {
+function stageBounds(s: CallSample): Record<string, readonly [number | undefined, number | undefined]> {
   const output = last(s, "output-ready"), outputDone = first(s, "output-done");
   return {
     "runtime start": [0, first(s, "boot")],
@@ -147,6 +147,11 @@ function stageBounds(s: CallSample): Record<string, [number | undefined, number 
     "module load": [first(s, "module-start"), first(s, "module-done")],
     "stdin intake": [first(s, "intake-start"), first(s, "intake-done")],
     "project resolution": [first(s, "identity-start"), last(s, "identity-reaped")],
+    ...(s.event === "SessionStart" ? {
+      "metadata wait (containing)": [first(s, "parent-project-start"), first(s, "parent-project-done")] as const,
+      "brief build": [first(s, "parent-brief-start"), first(s, "parent-brief-done")] as const,
+      "context screen": [first(s, "parent-brief-done"), first(s, "parent-context-ready")] as const,
+    } : {}),
     "screen": [first(s, "screen-start"), first(s, "screen-done")],
     "spool write": [first(s, "screen-done"), first(s, "session-stage-done") ?? first(s, "stage-done")],
     "output": [output, outputDone],
@@ -228,6 +233,16 @@ function selfCheck(): void {
     stages["other native spawns (count)"], stages["other native spawns (ms)"]], [2, 4, 1, 3]);
   deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
   deepStrictEqual(summarize([sample]).unattributedP50, 13);
+  const session: CallSample = { ...sample, event: "SessionStart", marks: [
+    mark("parent-project-start", 1, 2), mark("identity-start", 1, 3),
+    mark("identity-reaped", 1, 6), mark("parent-project-done", 1, 8),
+    mark("parent-brief-start", 1, 10), mark("parent-brief-done", 1, 13),
+    mark("parent-context-ready", 1, 14),
+  ] };
+  const sessionStages = callStages(session);
+  deepStrictEqual([sessionStages["metadata wait (containing)"], sessionStages["project resolution"],
+    sessionStages["brief build"], sessionStages["context screen"]], [6, 3, 3, 1]);
+  deepStrictEqual(summarize([session]).unattributedP50, 10);
 }
 
 function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>, transpilerCache: string): void {
