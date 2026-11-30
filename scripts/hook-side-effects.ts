@@ -32,7 +32,9 @@ function runHookChild(root: string, context: string, argv: string[], fixture: Re
     throw failure(`could not start the child: ${String(error).slice(0, 200)}`);
   }
   if (child.exitCode !== 0) {
-    const stderr = child.stderr.toString().trim().slice(0, 200);
+    const diagnostic = child.stderr.toString();
+    const errorAt = diagnostic.search(/^(?:\w*Error|error):/m);
+    const stderr = (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim();
     throw failure(`exit ${child.exitCode}, signal ${child.signalCode ?? "none"}, stderr: ${stderr || "(empty)"}`);
   }
   return child;
@@ -42,9 +44,9 @@ export function hookSideEffects(root: string, mode: HookEntryMode, options: { dr
   const f = hookFixture(), bin = resolve(root, "bin/amem.js");
   const scrub = (value: string) => value.split(f.root).join("<root>").replace(volatile, "<v>");
   const entry = join(f.root, "direct-hook.ts");
-  if (mode === "direct") writeFileSync(entry, `import { hookMain } from ${JSON.stringify(resolve(root, "src/hooks.ts"))};const startedAt=performance.now();const output=await hookMain(process.argv.slice(2),startedAt,{deadlineMs:2000});if(output)console.log(output);`, { mode: 0o600 });
   const argv = (event: string) => mode === "direct" ? [process.execPath, "--smol", entry, event] : [bin, "hook", event];
   try {
+    if (mode === "direct") writeFileSync(entry, `import { hookMain } from ${JSON.stringify(resolve(root, "src/hooks.ts"))};const startedAt=performance.now();const output=await hookMain(process.argv.slice(2),startedAt,{deadlineMs:2000});if(output)console.log(output);`, { mode: 0o600 });
     const transcript = join(f.root, "transcript.jsonl");
     writeFileSync(transcript, JSON.stringify({ type: "ai-title", aiTitle: "ac2 title" }) + "\n");
     const outputs: { event: string; exit: number | null; stdout: string }[] = [];
@@ -127,7 +129,7 @@ if (import.meta.main) {
   const at = process.argv.indexOf("--compare");
   const mode: HookEntryMode = process.argv.includes("--direct") ? "direct" : "bin";
   if (at < 0) {
-    const root = resolve(process.argv[2] ?? resolve(import.meta.dir, ".."));
+    const root = resolve(process.argv.slice(2).find(arg => !arg.startsWith("--")) ?? resolve(import.meta.dir, ".."));
     console.log(JSON.stringify(runFixture(root, () => hookSideEffects(root, mode)), null, 1));
     process.exit(0);
   }
