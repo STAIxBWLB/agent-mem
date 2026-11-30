@@ -44,7 +44,8 @@ export async function buildHookStage(stage?: string): Promise<HookBuild> {
         const known = bundleSites[file];
         const found = contents.split("\n").filter(line => pathSite.test(line) && !/^\s*(\/\/|\*|import )/.test(line));
         for (const line of found) if (!known || !line.includes(known.text)) unknown.push(`${file}: ${line.trim()}`);
-        if (known && !contents.includes(known.text)) unknown.push(`${file}: expected site ${known.text} not found`);
+        if (known && contents.split(known.text).length !== 2) unknown.push(`${file}: expected site ${known.text} exactly once, found ${contents.split(known.text).length - 1}`);
+        if (known && found.length > 1) unknown.push(`${file}: ${found.length} path sites where the reviewed entry covers one`);
         if (known?.rewrite) contents = contents.replace(known.rewrite[0], known.rewrite[1]);
         return { contents, loader: "ts" };
       });

@@ -5,13 +5,21 @@ Machine: one Mac run (Apple silicon, Bun 1.4.4), 2026-11-29. dgx02 was unreachab
 
 ## Result
 
-The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 closes as a negative experiment, measured as no gain. Module load is about 12-14 ms of a 114-119 ms wall, so removing all of it would cut p50 by about 10%, under the quarter continue gate; no launcher run can change that verdict.
+The bundle gives no measurable gain on this run. Planner ruling 2026-11-29: T1 closes as a negative experiment, measured as no gain. Module load is about 12-14 ms of a 114-119 ms wall, so removing all of it would cut p50 by about 10%, under the quarter continue gate. The AC1 and AC2 claims this rests on are only partly verified; see "What this receipt does not verify" below.
 
 - T1 equivalence evidence: the direct `hookMain` subprocess entry, source vs bundle equivalent in 5 of 5 runs with every fixture event persisted.
 - Real `bin/amem.js` launcher comparison: inconclusive under the Mac native budget (neither root drained its spool in 5 of 5 runs). Conclusive launcher-path equivalence is needed only for shipping, which T1 does not do.
 - Stuck-spool cause in the earlier 34 ms experiment: the worker path at `src/hooks.ts:198` resolved into `dist/`, where no worker existed.
 - Four load-time substitution tests fail only in the stage and stay untouched (see AC2).
 - Where the time goes, corrected 2026-11-29: the installed hook command (`bun --smol <entry> hook <Event>`) and the `env -S bun --smol` shebang both already carry `--smol`, so `bin/amem.js` does not re-exec on those paths and the installed hook pays one Bun start, not two. The two-start figure below is a modelled fallback (a launch without `--smol`), not installed-hook cost. The attribution of the installed path to runtime start, module load and handler stages is #698 T1.
+
+### What this receipt does not verify (OCR review 2026-12-01)
+
+The owner's decision stands: stop after T1. These claims stay unverified and must not be read as established:
+
+- AC1, launcher improvement ceiling: the wall benchmark (`--wall`) counts every zero exit as a completed call, but the hook fails open with exit 0, so a timed call may have skipped work. It also has no bundled handler-stage trace (the stage script's anchors cannot apply to a bundle). The wall numbers bound the measured process time only; they do not establish how much work each timed call did, so they cannot set a ceiling for a launcher or bundle improvement.
+- AC2, full side-effect equivalence: the comparator checks the file tree, capture.db rows and stdout, but not the cursor database state. The four substitution tests above fail in the stage. Direct-entry equivalence (5/5) is therefore partial evidence, and launcher-path equivalence is inconclusive. Full equivalence is not established.
+- The "no gain" reading rests only on the module-load share (about 12-14 ms), which bounds what a bundle could remove whatever the AC1 and AC2 gaps.
 
 | Root | Outer wall | One runtime start | Two starts (modelled fallback) | Fallback re-exec overhead | Module load | Residual (fallback model) |
 |---|---:|---:|---:|---:|---:|---:|
