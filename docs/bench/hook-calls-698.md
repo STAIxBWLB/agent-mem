@@ -33,6 +33,22 @@ So the worker is the stable top stage; the second stage is host-dependent (modul
 
 ## Mac run (one run, 2026-11-29)
 
+### Launch-parent control: shell-launched vs Bun.spawnSync (added 2026-11-30)
+
+The same `--startup-gap --runs 15`, which now also times the start through `/bin/sh -c '<bun> --smol -e 0'` (how a host runs the installed hook string), with `/bin/sh -c ':'` as the shell's own baseline. p50 ms:
+
+| Case | Mac, TMPDIR = scratch (103,597 entries) | Mac, TMPDIR = /tmp (3,103 entries) | dgx02, fresh TMPDIR (0 entries) |
+|---|---:|---:|---:|
+| Bun.spawnSync `bun --smol -e 0` | 5.55 | 5.51 | 2.64 |
+| Bun.spawnSync, cwd = fixture project | 55.71 | 6.16 | 2.28 |
+| Bun.spawnSync, cwd = /tmp | 6.48 | 8.13 | 2.29 |
+| `/bin/sh -c ':'` (shell baseline) | 2.88 | 3.62 | 0.42 |
+| `/bin/sh -c 'bun --smol -e 0'` | 8.48 | 10.17 | 3.20 |
+| same, cwd = fixture project | 57.70 | 11.29 | 3.07 |
+| same, cwd = /tmp | 9.49 | 10.14 | 3.14 |
+
+The shell parent adds about its own baseline (about 3-5 ms on the Mac, under 1 ms on dgx02) and nothing else. The large-directory cwd penalty (about 50 ms on the Mac) appears the same under both parents. So the launch parent does not explain the #694 gap; the cwd does.
+
 ### The runtime start gap (4 ms vs about 36-42 ms), explained first
 
 `bun scripts/measure-hook-calls.ts --startup-gap --runs 15`, p50 ms:

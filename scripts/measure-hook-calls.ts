@@ -138,6 +138,7 @@ export function startupGap(runs: number) {
   const f = hookFixture(), scratch = mkdtempSync(join(tmpdir(), "amem-start-")), small = join(scratch, "small"); mkdirSync(small);
   const time = (argv: string[], cwd?: string, env?: NodeJS.ProcessEnv, stdin?: Buffer) => { const at = performance.now(); Bun.spawnSync(argv, { cwd, env, stdin, stdout: "pipe", stderr: "pipe" }); return performance.now() - at; };
   const smol = [process.execPath, "--smol", "-e", "0"], empty = [process.execPath, "--smol", "-e", ""];
+  const shellLine = `'${process.execPath.replaceAll("'", "'\\''")}' --smol -e 0`;
   const cases: [string, () => number][] = [
     ["bun --smol -e '' (the #694 form)", () => time(empty)],
     ["bun --smol -e 0", () => time(smol)],
@@ -147,6 +148,11 @@ export function startupGap(runs: number) {
     [`bun --smol -e 0, cwd = os.tmpdir() (${tmpdir()})`, () => time(smol, tmpdir())],
     ["bun --smol -e 0, cwd = a small new dir under os.tmpdir()", () => time(smol, small)],
     ["bun --smol -e 0, cwd = /tmp", () => time(smol, "/tmp")],
+    // Launch-parent control: the same start via /bin/sh -c (how a host runs the installed hook string), with sh alone as its baseline.
+    ["shell-launched: /bin/sh -c ':' (shell baseline)", () => time(["/bin/sh", "-c", ":"])],
+    ["shell-launched: /bin/sh -c 'bun --smol -e 0'", () => time(["/bin/sh", "-c", shellLine])],
+    ["shell-launched: /bin/sh -c 'bun --smol -e 0', cwd = fixture project", () => time(["/bin/sh", "-c", shellLine], f.cwd)],
+    ["shell-launched: /bin/sh -c 'bun --smol -e 0', cwd = /tmp", () => time(["/bin/sh", "-c", shellLine], "/tmp")],
   ];
   try {
     return cases.map(([name, fn]) => { fn(); return { case: name, p50: p50(Array.from({ length: runs }, fn)) }; });
