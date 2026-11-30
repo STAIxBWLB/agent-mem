@@ -405,3 +405,61 @@ test("#466 AC2b: two store handles race note(), settle() and refresh() on v2 and
   }
 }, 60000);
 
+
+/** #470: a v2 shard whose active view holds no realm for it (activated, never advanced). */
+async function noRealmHome() {
+  const f = await home(false);
+  await activatePublicPruneView({ memoryDir: f.memoryDir, mode: "apply", authorizedPerson: true, tty: true });
+  expect(resolveShardProfile(f.memoryDir, { project: PROJECT }).foreignPruneFormat).toBeString();
+  return f;
+}
+function countRebuilds<T>(work: () => T): { result: T; rebuilds: (string | undefined)[] } {
+  const rebuilds: (string | undefined)[] = [], rebuild = GenerationIndex.prototype.rebuild;
+  GenerationIndex.prototype.rebuild = function (this: GenerationIndex, ...args: Parameters<typeof rebuild>) { rebuilds.push(this.profile.shardKey); return rebuild.apply(this, args); };
+  try { return { result: work(), rebuilds }; } finally { GenerationIndex.prototype.rebuild = rebuild; }
+}
+
+test("#470: a no-realm v2 shard with empty foreign tables reopens incrementally and still equals rebuild()", async () => {
+  const f = await noRealmHome();
+  const first = open(f.memoryDir);
+  try { first.note(note("written before reopen")); } finally { first.close(); }
+  const probe = new Database(join(f.profile.dir, indexFileName(true)));
+  try { expect(probe.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get()).toBeNull(); } finally { probe.close(); }
+  const { result: reopened, rebuilds } = countRebuilds(() => open(f.memoryDir));
+  try {
+    expect(rebuilds.filter(key => key === PROJECT)).toEqual([]);
+    reopened.note(note("written after reopen"));
+    const incremental = reopened.derivedTables();
+    reopened.rebuild();
+    expect(reopened.derivedTables()).toEqual(incremental);
+  } finally { reopened.close(); }
+});
+
+test("#470: a no-realm v2 shard holding foreign rows still replays on open", async () => {
+  const f = await noRealmHome();
+  open(f.memoryDir).close();
+  const db = new Database(join(f.profile.dir, indexFileName(true)));
+  try { db.query("INSERT INTO generation_foreign_inputs VALUES (?)").run("stale-foreign-input"); } finally { db.close(); }
+  const { result: reopened, rebuilds } = countRebuilds(() => open(f.memoryDir));
+  try {
+    expect(rebuilds.filter(key => key === PROJECT).length).toBe(1);
+    const after = new Database(join(f.profile.dir, indexFileName(true)));
+    try { expect((after.query("SELECT COUNT(*) AS n FROM generation_foreign_inputs").get() as { n: number }).n).toBe(0); } finally { after.close(); }
+  } finally { reopened.close(); }
+});
+
+test("#470: an unstamped v2 shard whose view holds a realm still rebuilds once and then holds the stamp", async () => {
+  const f = await home(true);
+  open(f.memoryDir).close();
+  const file = join(f.profile.dir, indexFileName(true));
+  const db = new Database(file);
+  try { db.run("DELETE FROM generation_state WHERE key='foreignStamp'"); } finally { db.close(); }
+  const { result: reopened, rebuilds } = countRebuilds(() => open(f.memoryDir));
+  reopened.close();
+  expect(rebuilds.filter(key => key === PROJECT).length).toBe(1);
+  const stamped = new Database(file);
+  try { expect((stamped.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get() as { value: string } | null)?.value).toBe(f.initial!); } finally { stamped.close(); }
+  const { result: again, rebuilds: second } = countRebuilds(() => open(f.memoryDir));
+  again.close();
+  expect(second.filter(key => key === PROJECT)).toEqual([]);
+});
