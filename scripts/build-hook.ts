@@ -35,7 +35,7 @@ export interface HookBuild { stage: string; inputs: string[]; sites: { file: str
 export async function buildHookStage(stage?: string): Promise<HookBuild> {
   const sites: HookBuild["sites"] = [], unknown: string[] = [];
   const result = await Bun.build({
-    entrypoints: entries.map(entry => join(root, entry)), target: "bun", root: join(root, "src"), metafile: true, splitting: false,
+    entrypoints: entries.map(entry => join(root, entry)), target: "bun", root: join(root, "src"), metafile: true, splitting: false, throw: false,
     plugins: [{ name: "package-root-sites", setup(b) {
       b.onLoad({ filter: /[/]src[/].*\.ts$/ }, ({ path }) => {
         const file = relative(root, path);
@@ -51,7 +51,9 @@ export async function buildHookStage(stage?: string): Promise<HookBuild> {
       });
     } }],
   });
-  if (!result.success) throw new Error("hook bundle build failed: " + result.logs.map(String).join("\n"));
+  if (!result.success) {
+    throw new Error("hook bundle build failed: fix the reported build errors and rerun bun scripts/build-hook.ts.\n" + result.logs.map(String).join("\n"));
+  }
   if (unknown.length) throw new Error("unrewritten path-relative sites in the hook bundle closure:\n" + unknown.join("\n")
     + "\nAdd or correct the reviewed entry for each site in bundleSites (scripts/build-hook.ts) and record it in docs/bench/hook-bundle-694.md, then retry.");
   // Never erase a caller path: a stage is either a fresh temp directory or a new directory that must not exist yet.

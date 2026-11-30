@@ -103,10 +103,17 @@ if (import.meta.main) {
   const summary = { mode, persistedA: a!.persisted, persistedB: b!.persisted, files: a!.files.length, rows: a!.rows.length, outputs: a!.outputs.length };
   // Equivalence is meaningful only when both roots demonstrably ran and persisted the fixture's events.
   if (!a!.persisted || !b!.persisted) {
-    console.log(JSON.stringify({ ...summary, equivalent: null, reason: "a root did not persist every expected fixture event", eventsA: a!.events, eventsB: b!.events }));
+    const next = mode === "bin"
+      ? "Check the reported persisted events and hook-spool/. Rerun with --direct for partial evidence only. It does not replace the launcher result."
+      : "Check the reported persisted events, hook-spool/ and both roots, then rerun with --direct.";
+    console.log(JSON.stringify({ ...summary, equivalent: null, reason: "a root did not persist every expected fixture event", eventsA: a!.events, eventsB: b!.events, next }));
     process.exit(2);
   }
   const same = JSON.stringify(a) === JSON.stringify(b);
   console.log(JSON.stringify({ ...summary, equivalent: same }));
-  if (!same) { console.log(JSON.stringify({ a, b }, null, 1)); process.exit(1); }
+  if (!same) {
+    console.log(JSON.stringify({ a, b, reason: "the roots produced different comparison records",
+      next: "Compare the printed a/b records, fix the differing root or rebuild the stage, then rerun the comparison." }, null, 1));
+    process.exit(1);
+  }
 }

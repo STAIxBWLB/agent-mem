@@ -87,7 +87,7 @@ The build (`bun scripts/build-hook.ts`, into a fresh temp directory, or `--out` 
 | src/setup-console.ts:23, src/setup-drift.ts:229, src/setup.ts:158, 340, 800 | no | not bundled |
 | src/skills-install.ts:19, src/ui/inbox-cache.ts:41, src/ui/inbox-worker-version.ts:11, src/ui/plugin.ts:56 | no | not bundled |
 
-The path-site guard counts the reviewed expression in the full source text. If a future edit moves its sole occurrence into a comment, the guard can accept it and rewrite the comment.
+The path-site guard counts the reviewed expression in the full source text. If a future edit moves its sole occurrence into a comment, the guard can accept it and rewrite the comment. A second, different path expression on the same line as a reviewed expression can also pass because the guard checks matching lines.
 
 ### Writer attestation
 
