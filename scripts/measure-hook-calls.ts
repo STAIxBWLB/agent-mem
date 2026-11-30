@@ -45,6 +45,12 @@ Bun.spawn=(argv,options)=>{const w=Array.isArray(argv)&&argv.includes(${JSON.str
 Bun.spawnSync=(argv,options)=>{const git=Array.isArray(argv)&&argv[0]==='git';note(git?'git-start':'sync-start');const r=sync(argv,options);note(git?'git-end':'sync-end');return r;};`;
 }
 
+/** Child stderr from the error line (Bun prints the code frame first), else its end; at most 400 characters. */
+function stderrExcerpt(diagnostic: string): string {
+  const errorAt = diagnostic.search(/^(?:\w*Error|error):/m);
+  return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
+}
+
 export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; exit: number | null; marks: { child: boolean; stage: string; ms: number }[] }
 
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
@@ -57,8 +63,8 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
-  if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
-  if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}; check that ${root}/bin/amem.js runs and rerun`);
+  if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}; update callAnchors in scripts/hook-call-marks.ts to the current source and rerun`);
+  if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${root}/bin/amem.js hook ${event} runs from that root and rerun`);
   const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number })
     .map(row => ({ child: row.child, stage: row.stage, ms: Math.round((row.at - started) * 100) / 100 }));
   return { event, cache, wallMs, exit: result.exitCode, marks };
@@ -136,7 +142,11 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
 /** #694 measured 4 ms, #694 T1 about 36-42 ms for "one bun --smol start". This separates the candidate causes. */
 export function startupGap(runs: number) {
   const f = hookFixture(), scratch = mkdtempSync(join(tmpdir(), "amem-start-")), small = join(scratch, "small"); mkdirSync(small);
-  const time = (argv: string[], cwd?: string, env?: NodeJS.ProcessEnv, stdin?: Buffer) => { const at = performance.now(); Bun.spawnSync(argv, { cwd, env, stdin, stdout: "pipe", stderr: "pipe" }); return performance.now() - at; };
+  const time = (argv: string[], cwd?: string, env?: NodeJS.ProcessEnv, stdin?: Buffer) => {
+    const at = performance.now(), child = Bun.spawnSync(argv, { cwd, env, stdin, stdout: "pipe", stderr: "pipe" }), ms = performance.now() - at;
+    if (child.exitCode !== 0) throw new Error(`measure-hook-calls --startup-gap: ${argv.join(" ")} in ${cwd ?? process.cwd()} exited ${child.exitCode} signal ${child.signalCode ?? "none"}, stderr: ${stderrExcerpt(child.stderr.toString())}; check that ${process.execPath} starts from that directory and rerun`);
+    return ms;
+  };
   const smol = [process.execPath, "--smol", "-e", "0"], empty = [process.execPath, "--smol", "-e", ""];
   const shellLine = `'${process.execPath.replaceAll("'", "'\\''")}' --smol -e 0`;
   const cases: [string, () => number][] = [
@@ -186,6 +196,8 @@ if (import.meta.main) {
   if (process.argv.includes("--inventory")) { console.log(JSON.stringify(await launchInventory(), null, 1)); process.exit(0); }
   const root = resolve(arg("--root") ?? resolve(import.meta.dir, ".."));
   const events = (arg("--events")?.split(",") ?? callEvents) as CallEvent[];
+  const unknownEvents = events.filter(event => !callEvents.includes(event));
+  if (unknownEvents.length) { console.error(`measure-hook-calls: unknown --events ${unknownEvents.join(",")}; use a comma-separated subset of ${callEvents.join(",")} and rerun`); process.exit(2); }
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = (await import("node:fs")).readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
   console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, bun: Bun.version, platform: process.platform }));
