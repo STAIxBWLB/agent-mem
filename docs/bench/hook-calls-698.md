@@ -4,6 +4,15 @@ Status: measurement only, no product change. Two hosts, 15 runs per row each: th
 
 Harness: `bun scripts/measure-hook-calls.ts` (marks in `scripts/hook-call-marks.ts`). Each call runs the exact command `amem setup` installs, `bun --smol <entry> hook <Event>` (src/setup.ts:268), in a private fixture home, with a BUN_OPTIONS preload that records numeric marks only. Every literal anchor is validated to occur exactly once before any run.
 
+## Evidence limits (OCR review 2026-12-01)
+
+These limits apply to both hosts' tables. No new measurement was run; T2 stays pending on the owner's choice. AC1 is not claimed as established.
+
+- Cache state is confounded for SessionStart: miss and hit batches share one fixture whose per-cwd spool reserve accumulates across runs, so the two batches ran at different spool occupancy. The SessionStart miss vs hit difference is not a clean cache effect.
+- Git attribution is approximate: the "git" figures count every native `spawnSync` the preload sees whose argv starts with `git`, and the async native-spawn marks can lose overlapping spawns. Read the git counts and times as upper-level indications, not exact git cost.
+- "Worker spawn to reap" is only that interval. It includes deadline termination and does not observe whether the worker drained or with what outcome. It is not worker work time.
+- SessionStart module load includes its stdin intake, and the stage anchors do not cover SessionStart's actual spool and output paths. A missing spool-write timing on SessionStart does not show that no write occurred.
+
 ## Main series: dgx02 (2026-11-30)
 
 `TMPDIR=$(mktemp -d /tmp/hc.XXXX) bun scripts/measure-hook-calls.ts --startup-gap --runs 15`, then the same with `--runs 15`, inside `dot remote run`. Entry counts at start: TMPDIR 0 entries, `/tmp` 2, cwd (the worktree mirror) 21. The fixture project therefore sat under a small TMPDIR.
@@ -25,11 +34,11 @@ Startup gap, p50 ms: `bun --smol -e ''` 1.08; `-e 0` 2.55; fixture env 2.48; pip
 
 - Worker spawn to reap is first on both hosts for tool and prompt events (dgx02 about 42 ms, Mac about 29-30 ms).
 - Module load is second and at or above a quarter on every dgx02 row (about 27 ms, 28-45%); on the Mac it is about 14 ms and reaches a quarter only on SessionStart and some hits.
-- Project resolution on a cache miss is a quarter-stage on the Mac (about 25-26 ms, 31%) but only about 9-12 ms (10-19%) on dgx02, where its git spawn costs about 3.6-8 ms instead of 11-17 ms.
+- Project resolution on a cache miss is a quarter-stage on the Mac (about 25-26 ms, 31%) but only about 9-12 ms (10-19%) on dgx02, where its attributed git spawn time is about 3.6-8 ms instead of 11-17 ms (approximate).
 - SessionStart: dgx02 names only module load; the Mac names project resolution and module load.
 - Runtime start is about 3.2-3.4 ms on dgx02 against 6.5-7 ms on the Mac.
 
-So the worker is the stable top stage; the second stage is host-dependent (module load on Linux, git-backed project resolution on a Mac cache miss).
+So worker spawn-to-reap (not worker work time) is the stable top interval; the second stage is host-dependent (module load on Linux, git-backed project resolution on a Mac cache miss).
 
 ## Mac run (one run, 2026-11-29)
 
@@ -83,8 +92,8 @@ Cause: Bun's start cost depends on the child's working directory. With a cwd at 
 
 Reading:
 - Tool and prompt events (PreToolUse, PostToolUse, UserPromptSubmit): the session-brief worker, spawned at src/hooks.ts:198 and reaped before exit, is the largest stage at about 29-30 ms. That is about a third of the wall on a cache miss and half on a hit. Its cost is mostly a second Bun process start plus its imports and drain.
-- A project-cache miss adds about 25-26 ms of project resolution, about 16-17 ms of it in one git subprocess (the `remote get-url` plus prefetched `rev-parse` path at src/hook-project.ts:211). A hit costs under 1 ms and spawns nothing.
-- SessionStart has no spool write or worker on this path. Project resolution still spawns one git process on a cache hit (about 11 ms), and module load is the largest stage on a hit.
+- A project-cache miss adds about 25-26 ms of project resolution, about 16-17 ms of it attributed to git subprocesses (approximate; see Evidence limits) (the `remote get-url` plus prefetched `rev-parse` path at src/hook-project.ts:211). A hit costs under 1 ms and spawns nothing.
+- SessionStart shows no worker and no timed spool write on this path (the anchors miss its spool and output paths; see Evidence limits). Project resolution still spawns one git process on a cache hit (about 11 ms), and module load is the largest stage on a hit.
 - Module load is about 14 ms on every event, about 17-32% of the wall.
 - Runtime start, from exec to the first preload line, is about 6.5-7 ms. The measurement preload itself adds about 2 ms and is listed separately.
 - Screen, spool write and stdin intake are each under 1.5 ms.
