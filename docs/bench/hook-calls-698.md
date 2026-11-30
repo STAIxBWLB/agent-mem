@@ -1,6 +1,6 @@
 # #698 T1 hook call cost attribution
 
-This experiment measures the installed form, `bun --smol <entry> hook <Event>`, in private fixtures. It changes no product code. The earlier stage tables are superseded because they mixed spool occupancy, overlapped marks, and counted non-Git native subprocesses as Git. The startup controls and launch inventory below remain applicable.
+This experiment measures the installed form, `bun --smol <entry> hook <Event>`, in private fixtures. It changes no product code. The initial stage tables mixed spool occupancy and overlapped marks. The replacement tables at `74d4ba91` are also superseded because project-cache warmup warmed Bun’s transpiler cache only for hit samples. The startup controls and launch inventory below remain applicable.
 
 ## Startup controls
 
@@ -35,14 +35,14 @@ The shell parent adds about its own baseline (about 3-5 ms on the Mac, under 1 m
 | cwd = a small new dir under `os.tmpdir()` | **44.04** | 5.39 |
 | cwd = `/tmp` | 5.32 | 5.39 |
 
-Cause: Bun's start cost depends on the child's working directory. With a cwd at or under a directory of about 96,000 entries (this agent session's `TMPDIR`, where `hookFixture` creates its project), one `bun --smol` start costs about 44-46 ms. With a cwd under an ordinary `/tmp` it costs about 5 ms. The environment, the private HOME and piped stdin change nothing measurable. The #694 T1 receipt's "one start about 36-42 ms" measured that fixture artifact, not a hook cost: its starts ran with the fixture project as cwd under the large scratch directory. The #694 4 ms figure ran from an ordinary cwd and is the representative one. A real hook's cwd is the user's repository, so the `/tmp` column below is the representative Mac series. Whether a parent directory's size (not only the cwd's own) drives this was not separated; the small new directory under the large one also paid about 44 ms.
+Cause: Bun's start cost depends on the child's working directory. With a cwd at or under a directory of about 96,000 entries (this agent session's `TMPDIR`, where `hookFixture` creates its project), one `bun --smol` start costs about 44-46 ms. With a cwd under an ordinary `/tmp` it costs about 5 ms. The environment, the private HOME and piped stdin change nothing measurable. The #694 T1 receipt's "one start about 36-42 ms" measured that fixture artifact, not a hook cost: its starts ran with the fixture project as cwd under the large scratch directory. The #694 4 ms figure ran from an ordinary cwd and is the representative one. These startup controls are separate from the corrected stage series, which used a fresh, initially empty TMPDIR on each host. Whether a parent directory's size (not only the cwd's own) drives this was not separated; the small new directory under the large one also paid about 44 ms.
 
 
 ## Corrected series
 
-Measured harness commit `dfa2b0cec578594a9a153dbb54a40d6d0dbfd1a1`. Each host ran 15 samples per event and cache state on 2026-12-01, using Bun 1.4.4 and a fresh TMPDIR with zero initial entries. The launch cwd had 21 entries on dgx02 (Linux container) and 22 on the Mac (one series). Each timed child's cwd had one entry, `.git`. The dgx02 series ran through `dot remote run`.
+Measured harness commit `b276b548a3388d47b8ffbe1218c8b67e0791dcf2`. Each host ran 15 samples per event and cache state on 2026-12-01, using Bun 1.4.4 and a fresh TMPDIR with zero initial entries. The launch cwd had 21 entries on dgx02 (Linux container) and 22 on the Mac (one series). Each timed child's cwd had one entry, `.git`. The dgx02 series ran through `dot remote run`.
 
-Every sample started with a fresh fixture and zero active plus zero reserve spool files. Hit fixtures warmed only project identity through the resolver before timing. All hit samples recorded a project cache hit, and no miss sample recorded a hit. The marks self-check verified two overlapping Git subprocesses, a separate native subprocess, and distinct exited and killed worker outcomes before the series.
+Every sample started with a fresh fixture, zero active and reserve spool files, and no capture database. Before timing, the harness populates one private Bun transpiler cache for both cache states using untimed installed calls with the same preload in throwaway fixtures. The parent, worker and project-cache warmup all use that directory. The harness requires a nonzero file count and checks that it stays fixed before and after every sample. Hit fixtures also warm their project cache through the resolver. Every timed hit recorded a project-cache hit, and no miss recorded a hit. The self-check uses synthetic interval marks and argv arrays to check overlapping Git intervals, Git versus other native classification, and worker outcome counts. It launches no subprocesses.
 
 The tables show p50 milliseconds. Rankings use stage p50 divided by p50 outer wall. Only stages with both marks in every sample enter the ranking. Git and other native durations are unions of their respective subprocess intervals, reported alongside the project resolver interval. Native calls and work in the same period can overlap.
 
@@ -52,51 +52,66 @@ Worker timing spans spawn to reap in the parent. A SIGKILL may occur during clea
 
 ### dgx02 main series
 
+The shared transpiler cache held 63 files for all 120 samples.
+
 | Event | Cache | Wall | Ranked stages (ms, share) | At least 25% | Unmeasured |
 |---|---|---:|---|---|---|
-| PreToolUse | miss | 110.70 | module load 48.39 (43.7%), worker spawn to reap 32.15 (29.0%), project resolution 10.68 (9.6%), runtime start 3.66 (3.3%), measurement preload 3.58 (3.2%), spool write 2.28 (2.1%), screen 2.24 (2.0%), exit after output 1.60 (1.4%), stdin intake 0.26 (0.2%) | module load, worker spawn to reap | output (0/15) |
-| PreToolUse | hit | 108.91 | worker spawn to reap 56.22 (51.6%), module load 32.29 (29.6%), runtime start 3.51 (3.2%), measurement preload 3.52 (3.2%), screen 2.36 (2.2%), spool write 2.23 (2.0%), project resolution 1.82 (1.7%), exit after output 1.54 (1.4%), stdin intake 0.26 (0.2%) | worker spawn to reap, module load | output (0/15) |
-| PostToolUse | miss | 111.71 | module load 48.24 (43.2%), worker spawn to reap 33.60 (30.1%), project resolution 10.68 (9.6%), runtime start 3.62 (3.2%), measurement preload 3.62 (3.2%), screen 2.27 (2.0%), spool write 2.23 (2.0%), exit after output 1.62 (1.5%), stdin intake 0.26 (0.2%) | module load, worker spawn to reap | output (0/15) |
-| PostToolUse | hit | 107.00 | worker spawn to reap 53.90 (50.4%), module load 32.04 (29.9%), runtime start 3.57 (3.3%), measurement preload 3.55 (3.3%), screen 2.34 (2.2%), spool write 2.26 (2.1%), project resolution 1.81 (1.7%), exit after output 1.61 (1.5%), stdin intake 0.26 (0.2%) | worker spawn to reap, module load | output (0/15) |
-| UserPromptSubmit | miss | 110.80 | module load 47.58 (42.9%), worker spawn to reap 33.91 (30.6%), project resolution 10.67 (9.6%), measurement preload 3.56 (3.2%), runtime start 3.49 (3.1%), spool write 2.25 (2.0%), screen 1.98 (1.8%), exit after output 1.61 (1.5%), stdin intake 0.25 (0.2%) | module load, worker spawn to reap | output (0/15) |
-| UserPromptSubmit | hit | 107.61 | worker spawn to reap 57.58 (53.5%), module load 31.04 (28.8%), runtime start 3.51 (3.3%), measurement preload 3.43 (3.2%), spool write 2.20 (2.0%), screen 1.92 (1.8%), exit after output 1.45 (1.3%), project resolution 1.30 (1.2%), stdin intake 0.24 (0.2%) | worker spawn to reap, module load | output (0/15) |
-| SessionStart | miss | 91.68 | module load 46.70 (50.9%), project resolution 16.01 (17.5%), measurement preload 3.46 (3.8%), runtime start 3.38 (3.7%), spool write 2.14 (2.3%), screen 2.04 (2.2%), exit after output 1.59 (1.7%), stdin intake 0.25 (0.3%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
-| SessionStart | hit | 73.08 | module load 30.91 (42.3%), project resolution 5.16 (7.1%), runtime start 3.45 (4.7%), measurement preload 3.46 (4.7%), spool write 2.12 (2.9%), screen 1.99 (2.7%), exit after output 1.47 (2.0%), stdin intake 0.25 (0.3%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
+| PreToolUse | miss | 107.79 | worker spawn to reap 53.27 (49.4%), module load 26.14 (24.3%), project resolution 10.17 (9.4%), runtime start 3.44 (3.2%), measurement preload 3.17 (2.9%), spool write 2.23 (2.1%), screen 2.15 (2.0%), exit after output 1.45 (1.3%), stdin intake 0.24 (0.2%) | worker spawn to reap | output (0/15) |
+| PreToolUse | hit | 101.34 | worker spawn to reap 55.10 (54.4%), module load 25.71 (25.4%), runtime start 3.25 (3.2%), measurement preload 3.05 (3.0%), screen 2.27 (2.2%), spool write 2.25 (2.2%), project resolution 1.79 (1.8%), exit after output 1.61 (1.6%), stdin intake 0.24 (0.2%) | worker spawn to reap, module load | output (0/15) |
+| PostToolUse | miss | 107.98 | worker spawn to reap 55.51 (51.4%), module load 25.21 (23.3%), project resolution 9.86 (9.1%), runtime start 3.29 (3.0%), measurement preload 3.19 (3.0%), screen 2.12 (2.0%), spool write 2.19 (2.0%), exit after output 1.35 (1.3%), stdin intake 0.23 (0.2%) | worker spawn to reap | output (0/15) |
+| PostToolUse | hit | 99.61 | worker spawn to reap 54.34 (54.6%), module load 25.54 (25.6%), runtime start 3.29 (3.3%), measurement preload 3.10 (3.1%), screen 2.27 (2.3%), spool write 2.18 (2.2%), project resolution 1.75 (1.8%), exit after output 1.44 (1.4%), stdin intake 0.23 (0.2%) | worker spawn to reap, module load | output (0/15) |
+| UserPromptSubmit | miss | 107.19 | worker spawn to reap 53.45 (49.9%), module load 25.53 (23.8%), project resolution 10.25 (9.6%), runtime start 3.31 (3.1%), measurement preload 3.04 (2.8%), spool write 2.21 (2.1%), screen 1.95 (1.8%), exit after output 1.40 (1.3%), stdin intake 0.22 (0.2%) | worker spawn to reap | output (0/15) |
+| UserPromptSubmit | hit | 99.13 | worker spawn to reap 55.04 (55.5%), module load 25.22 (25.4%), runtime start 3.30 (3.3%), measurement preload 3.02 (3.0%), spool write 2.16 (2.2%), screen 1.79 (1.8%), exit after output 1.42 (1.4%), project resolution 1.27 (1.3%), stdin intake 0.22 (0.2%) | worker spawn to reap, module load | output (0/15) |
+| SessionStart | miss | 67.19 | module load 25.20 (37.5%), project resolution 10.78 (16.0%), runtime start 3.27 (4.9%), measurement preload 3.11 (4.6%), spool write 2.13 (3.2%), screen 1.99 (3.0%), exit after output 1.75 (2.6%), stdin intake 0.23 (0.3%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
+| SessionStart | hit | 63.12 | module load 24.94 (39.5%), project resolution 3.59 (5.7%), runtime start 3.17 (5.0%), measurement preload 3.04 (4.8%), spool write 2.08 (3.3%), screen 1.84 (2.9%), exit after output 1.27 (2.0%), stdin intake 0.22 (0.3%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
 
 | Event | Cache | Git count / union ms | Other native count / union ms | Worker exited / SIGKILL / other signal / unreaped | Deadline timer | Capture confirmed |
 |---|---|---|---|---|---:|---:|
-| PreToolUse | miss | 2 / 7.39 | 0 / 0.00 | 0 / 15 / 0 / 0 | 1 | 0 |
-| PreToolUse | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 1 | 14 |
-| PostToolUse | miss | 2 / 7.36 | 0 / 0.00 | 0 / 15 / 0 / 0 | 2 | 0 |
+| PreToolUse | miss | 2 / 7.01 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
+| PreToolUse | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
+| PostToolUse | miss | 2 / 6.86 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
 | PostToolUse | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
-| UserPromptSubmit | miss | 2 / 7.29 | 0 / 0.00 | 0 / 15 / 0 / 0 | 1 | 0 |
+| UserPromptSubmit | miss | 2 / 7.07 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
 | UserPromptSubmit | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
-| SessionStart | miss | 2 / 13.47 | 1 / 11.72 | 0 / 0 / 0 / 0 | 0 | 0 |
-| SessionStart | hit | 0 / 0.00 | 1 / 11.57 | 0 / 0 / 0 / 0 | 0 | 0 |
+| SessionStart | miss | 2 / 7.92 | 1 / 8.93 | 0 / 0 / 0 / 0 | 0 | 0 |
+| SessionStart | hit | 0 / 0.00 | 1 / 8.51 | 0 / 0 / 0 / 0 | 0 | 0 |
 
 ### Mac series
 
+The shared transpiler cache held 63 files for all 120 samples.
+
 | Event | Cache | Wall | Ranked stages (ms, share) | At least 25% | Unmeasured |
 |---|---|---:|---|---|---|
-| PreToolUse | miss | 114.56 | module load 33.36 (29.1%), worker spawn to reap 32.05 (28.0%), project resolution 27.84 (24.3%), runtime start 8.45 (7.4%), measurement preload 2.72 (2.4%), spool write 1.54 (1.3%), screen 1.10 (1.0%), exit after output 1.10 (1.0%), stdin intake 0.18 (0.2%) | module load, worker spawn to reap | output (0/15) |
-| PreToolUse | hit | 78.88 | worker spawn to reap 36.91 (46.8%), module load 18.42 (23.4%), runtime start 8.37 (10.6%), measurement preload 2.51 (3.2%), spool write 1.58 (2.0%), project resolution 1.31 (1.7%), screen 1.07 (1.4%), exit after output 0.98 (1.2%), stdin intake 0.18 (0.2%) | worker spawn to reap | output (0/15) |
-| PostToolUse | miss | 112.93 | worker spawn to reap 36.65 (32.5%), module load 29.84 (26.4%), project resolution 27.52 (24.4%), runtime start 8.10 (7.2%), measurement preload 2.62 (2.3%), spool write 1.50 (1.3%), screen 1.08 (1.0%), exit after output 1.01 (0.9%), stdin intake 0.18 (0.2%) | worker spawn to reap, module load | output (0/15) |
-| PostToolUse | hit | 73.52 | worker spawn to reap 36.77 (50.0%), module load 17.91 (24.4%), runtime start 8.08 (11.0%), measurement preload 2.36 (3.2%), spool write 1.43 (1.9%), project resolution 1.12 (1.5%), screen 1.06 (1.4%), exit after output 0.98 (1.3%), stdin intake 0.19 (0.3%) | worker spawn to reap | output (0/15) |
-| UserPromptSubmit | miss | 111.20 | worker spawn to reap 35.81 (32.2%), module load 29.86 (26.9%), project resolution 27.00 (24.3%), runtime start 8.27 (7.4%), measurement preload 2.55 (2.3%), spool write 1.51 (1.4%), exit after output 1.01 (0.9%), screen 0.90 (0.8%), stdin intake 0.19 (0.2%) | worker spawn to reap, module load | output (0/15) |
-| UserPromptSubmit | hit | 71.43 | worker spawn to reap 35.76 (50.1%), module load 17.60 (24.6%), runtime start 8.02 (11.2%), measurement preload 2.33 (3.3%), spool write 1.46 (2.0%), project resolution 1.08 (1.5%), exit after output 0.90 (1.3%), screen 0.89 (1.2%), stdin intake 0.18 (0.3%) | worker spawn to reap | output (0/15) |
-| SessionStart | miss | 80.19 | module load 29.97 (37.4%), project resolution 26.91 (33.6%), runtime start 8.18 (10.2%), measurement preload 2.62 (3.3%), spool write 1.47 (1.8%), exit after output 1.08 (1.3%), screen 0.97 (1.2%), stdin intake 0.18 (0.2%), output 0.02 (0.0%) | module load, project resolution | worker spawn to reap (0/15) |
-| SessionStart | hit | 54.48 | module load 18.01 (33.1%), runtime start 8.38 (15.4%), project resolution 3.07 (5.6%), measurement preload 2.50 (4.6%), spool write 1.45 (2.7%), exit after output 1.07 (2.0%), screen 0.93 (1.7%), stdin intake 0.18 (0.3%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
+| PreToolUse | miss | 103.55 | worker spawn to reap 37.91 (36.6%), project resolution 30.45 (29.4%), module load 15.80 (15.3%), runtime start 8.75 (8.5%), measurement preload 2.37 (2.3%), spool write 1.64 (1.6%), exit after output 1.23 (1.2%), screen 1.13 (1.1%), stdin intake 0.20 (0.2%) | worker spawn to reap, project resolution | output (0/15) |
+| PreToolUse | hit | 76.27 | worker spawn to reap 39.19 (51.4%), module load 15.45 (20.3%), runtime start 8.73 (11.4%), measurement preload 2.36 (3.1%), spool write 1.61 (2.1%), project resolution 1.25 (1.6%), screen 1.16 (1.5%), exit after output 1.16 (1.5%), stdin intake 0.19 (0.2%) | worker spawn to reap | output (0/15) |
+| PostToolUse | miss | 100.92 | worker spawn to reap 35.77 (35.4%), project resolution 28.68 (28.4%), module load 15.80 (15.7%), runtime start 8.80 (8.7%), measurement preload 2.42 (2.4%), spool write 1.61 (1.6%), screen 1.16 (1.1%), exit after output 1.13 (1.1%), stdin intake 0.20 (0.2%) | worker spawn to reap, project resolution | output (0/15) |
+| PostToolUse | hit | 70.45 | worker spawn to reap 35.52 (50.4%), module load 15.07 (21.4%), runtime start 8.49 (12.1%), measurement preload 2.25 (3.2%), spool write 1.57 (2.2%), project resolution 1.31 (1.9%), screen 1.11 (1.6%), exit after output 0.97 (1.4%), stdin intake 0.19 (0.3%) | worker spawn to reap | output (0/15) |
+| UserPromptSubmit | miss | 100.08 | worker spawn to reap 35.59 (35.6%), project resolution 29.72 (29.7%), module load 15.61 (15.6%), runtime start 9.06 (9.1%), measurement preload 2.33 (2.3%), spool write 1.68 (1.7%), exit after output 0.99 (1.0%), screen 0.95 (0.9%), stdin intake 0.18 (0.2%) | worker spawn to reap, project resolution | output (0/15) |
+| UserPromptSubmit | hit | 70.98 | worker spawn to reap 36.83 (51.9%), module load 15.12 (21.3%), runtime start 8.49 (12.0%), measurement preload 2.28 (3.2%), spool write 1.56 (2.2%), project resolution 1.14 (1.6%), exit after output 0.99 (1.4%), screen 0.92 (1.3%), stdin intake 0.19 (0.3%) | worker spawn to reap | output (0/15) |
+| SessionStart | miss | 69.67 | project resolution 29.27 (42.0%), module load 15.49 (22.2%), runtime start 8.39 (12.0%), measurement preload 2.28 (3.3%), spool write 1.58 (2.3%), exit after output 1.05 (1.5%), screen 1.01 (1.4%), stdin intake 0.19 (0.3%), output 0.02 (0.0%) | project resolution | worker spawn to reap (0/15) |
+| SessionStart | hit | 52.75 | module load 15.16 (28.7%), runtime start 8.55 (16.2%), project resolution 2.48 (4.7%), measurement preload 2.27 (4.3%), spool write 1.52 (2.9%), exit after output 1.06 (2.0%), screen 0.96 (1.8%), stdin intake 0.19 (0.4%), output 0.02 (0.0%) | module load | worker spawn to reap (0/15) |
 
 | Event | Cache | Git count / union ms | Other native count / union ms | Worker exited / SIGKILL / other signal / unreaped | Deadline timer | Capture confirmed |
 |---|---|---|---|---|---:|---:|
-| PreToolUse | miss | 2 / 25.27 | 0 / 0.00 | 0 / 15 / 0 / 0 | 6 | 2 |
+| PreToolUse | miss | 2 / 27.86 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
 | PreToolUse | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
-| PostToolUse | miss | 2 / 25.08 | 0 / 0.00 | 0 / 15 / 0 / 0 | 1 | 14 |
+| PostToolUse | miss | 2 / 26.20 | 0 / 0.00 | 0 / 15 / 0 / 0 | 3 | 11 |
 | PostToolUse | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
-| UserPromptSubmit | miss | 2 / 24.55 | 0 / 0.00 | 0 / 15 / 0 / 0 | 1 | 14 |
+| UserPromptSubmit | miss | 2 / 26.88 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
 | UserPromptSubmit | hit | 0 / 0.00 | 0 / 0.00 | 0 / 15 / 0 / 0 | 0 | 15 |
-| SessionStart | miss | 2 / 24.87 | 1 / 11.12 | 0 / 0 / 0 / 0 | 0 | 0 |
-| SessionStart | hit | 0 / 0.00 | 1 / 11.45 | 0 / 0 / 0 / 0 | 0 | 0 |
+| SessionStart | miss | 2 / 27.07 | 1 / 12.29 | 0 / 0 / 0 / 0 | 0 | 0 |
+| SessionStart | hit | 0 / 0.00 | 1 / 12.20 | 0 / 0 / 0 / 0 | 0 | 0 |
+
+### Module-load comparison
+
+| Event | dgx02 miss / hit (ms) | Mac miss / hit (ms) |
+|---|---:|---:|
+| PreToolUse | 26.14 / 25.71 | 15.80 / 15.45 |
+| PostToolUse | 25.21 / 25.54 | 15.80 / 15.07 |
+| UserPromptSubmit | 25.53 / 25.22 | 15.61 / 15.12 |
+| SessionStart | 25.20 / 24.94 | 15.49 / 15.16 |
+
+The remaining miss/hit differences are unexplained. The experiment assigns no part of those differences to the project cache and does not infer a cause for differences in capture confirmations.
 
 ## Launch inventory
 
@@ -128,7 +143,8 @@ Every launch `amem setup` writes carries `--smol`, so `bin/amem.js` never re-exe
 ```
 bun scripts/measure-hook-calls.ts --self-check
 bun scripts/measure-hook-calls.ts --startup-gap --runs 15
-TMPDIR=/tmp bun scripts/measure-hook-calls.ts --runs 15
-bun scripts/measure-hook-calls.ts --runs 15          # large-TMPDIR control
+run_tmp=$(mktemp -d /tmp/amem699.XXXXXX)
+TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --runs 15
+rmdir "$run_tmp"
 bun scripts/measure-hook-calls.ts --inventory
 ```

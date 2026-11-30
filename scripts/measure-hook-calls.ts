@@ -89,7 +89,7 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
     throw new Error("The fresh fixture has unexpected spool occupancy; check the cache warmup and rerun the measurement.");
   }
   // No database in a fresh home proves zero capture rows without opening a store.
-  if (existsSync(f.base) && readdirSync(f.base, { recursive: true }).some(path => /(?:^|[\\/])capture\.db(?:-|$)/.test(path))) {
+  if (existsSync(f.base) && readdirSync(f.base, { recursive: true, encoding: "utf8" }).some(path => /(?:^|[\\/])capture\.db(?:-|$)/.test(path))) {
     throw new Error("The fresh fixture already has a capture database; inspect project-cache warmup and rerun with a clean fixture.");
   }
   const transpilerFiles = cacheFileCount(transpilerCache);
