@@ -21,7 +21,22 @@ const volatile = /\b[0-9a-f]{32,64}\b|\b[0-9a-f]{16}\b|@[0-9a-f]{8}\b|\d{4}-\d{2
 /** Capture rows the fixture must persist: one per hook event, plus the transcript title. */
 const expectedEvents = [...hookEvents, "Title"].sort();
 
-const retry = (root: string) => `check that ${root} has bin/amem.js and src/hooks.ts (a stage from scripts/build-hook.ts, or the source checkout), then rerun`;
+function runHookChild(root: string, context: string, argv: string[], fixture: ReturnType<typeof hookFixture>, stdin?: Buffer) {
+  const failure = (cause: string) => new Error(
+    `hook-side-effects ${context} in ${root}: ${cause}. Check the root's bin/amem.js and src/hooks.ts, fix the reported error, and rerun.`,
+  );
+  let child;
+  try {
+    child = Bun.spawnSync(argv, { cwd: fixture.cwd, env: fixture.env, stdin, stdout: "pipe", stderr: "pipe", timeout: 10000 });
+  } catch (error) {
+    throw failure(`could not start the child: ${String(error).slice(0, 200)}`);
+  }
+  if (child.exitCode !== 0) {
+    const stderr = child.stderr.toString().trim().slice(0, 200);
+    throw failure(`exit ${child.exitCode}, signal ${child.signalCode ?? "none"}, stderr: ${stderr || "(empty)"}`);
+  }
+  return child;
+}
 
 export function hookSideEffects(root: string, mode: HookEntryMode, options: { drainWaitMs?: number } = {}) {
   const f = hookFixture(), bin = resolve(root, "bin/amem.js");
@@ -36,8 +51,7 @@ export function hookSideEffects(root: string, mode: HookEntryMode, options: { dr
     for (const event of hookEvents) {
       const payload = { session_id: "ac2", hook_event_name: event, cwd: f.cwd, prompt: `ac2 prompt ${event}`, tool_name: "Bash",
         tool_input: { command: "echo ac2" }, tool_response: { stdout: "ac2" }, transcript_path: transcript };
-      const result = Bun.spawnSync(argv(event), { cwd: f.cwd, env: f.env, stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
-      if (result.exitCode !== 0) throw new Error(`hook-side-effects ${mode} ${root} ${event}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}; ${retry(root)}`);
+      const result = runHookChild(root, `${mode} ${event}`, argv(event), f, Buffer.from(JSON.stringify(payload)));
       outputs.push({ event, exit: result.exitCode, stdout: scrub(result.stdout.toString()) });
     }
     Bun.sleepSync(options.drainWaitMs ?? 1500);
@@ -64,8 +78,7 @@ export function hookWall(root: string, runs: number) {
   const f = hookFixture(), bin = resolve(root, "bin/amem.js"), hooks = resolve(root, "src/hooks.ts");
   const time = (stage: string, argv: string[], stdin?: string) => {
     const at = performance.now();
-    const r = Bun.spawnSync(argv, { cwd: f.cwd, env: f.env, stdin: stdin ? Buffer.from(stdin) : undefined, stdout: "pipe", stderr: "pipe", timeout: 10000 });
-    if (r.exitCode !== 0) throw new Error(`hook-side-effects --wall ${root} stage ${stage} (PostToolUse): exit ${r.exitCode} signal ${r.signalCode ?? "none"} stderr ${r.stderr.toString().slice(0, 200)}; ${retry(root)}`);
+    runHookChild(root, `--wall stage ${stage} (PostToolUse)`, argv, f, stdin ? Buffer.from(stdin) : undefined);
     return performance.now() - at;
   };
   const p50 = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return Math.round(((s[(s.length - 1) >> 1]! + s[s.length >> 1]!) / 2) * 100) / 100; };
@@ -90,16 +103,36 @@ export function hookWall(root: string, runs: number) {
 }
 
 if (import.meta.main) {
+  function runFixture<T>(root: string, run: () => T): T {
+    try { return run(); }
+    catch (error) {
+      if (!(error instanceof Error) || !("code" in error)) throw error;
+      throw new Error(`Could not read or write the hook fixture for ${root}: ${error.message}. Fix the reported fixture or filesystem error and rerun bun scripts/hook-side-effects.ts with the same arguments.`);
+    }
+  }
+  const requireRoots = (roots: (string | undefined)[], usage: string): string[] =>
+    roots.map(root => {
+      if (!root || root.startsWith("--")) throw new Error(`Missing a root path. Rerun bun scripts/hook-side-effects.ts ${usage}.`);
+      return resolve(root);
+    });
   const wallAt = process.argv.indexOf("--wall");
   if (wallAt >= 0) {
-    const runs = Number(process.argv[wallAt + 1]) || 20, roots = process.argv.slice(wallAt + 2);
-    for (const root of roots) console.log(JSON.stringify({ root, ...hookWall(resolve(root), runs) }));
+    const runs = Number(process.argv[wallAt + 1]);
+    const usage = "--wall <positive run count> <root> [<root> ...]";
+    if (!Number.isSafeInteger(runs) || runs < 1) throw new Error(`Invalid or missing run count. Rerun bun scripts/hook-side-effects.ts ${usage}.`);
+    const roots = requireRoots([process.argv[wallAt + 2], ...process.argv.slice(wallAt + 3)], usage);
+    for (const root of roots) console.log(JSON.stringify({ root, ...runFixture(root, () => hookWall(root, runs)) }));
     process.exit(0);
   }
   const at = process.argv.indexOf("--compare");
   const mode: HookEntryMode = process.argv.includes("--direct") ? "direct" : "bin";
-  if (at < 0) { console.log(JSON.stringify(hookSideEffects(resolve(process.argv[2] ?? resolve(import.meta.dir, "..")), mode), null, 1)); process.exit(0); }
-  const [a, b] = [process.argv[at + 1], process.argv[at + 2]].map(root => hookSideEffects(resolve(root!), mode));
+  if (at < 0) {
+    const root = resolve(process.argv[2] ?? resolve(import.meta.dir, ".."));
+    console.log(JSON.stringify(runFixture(root, () => hookSideEffects(root, mode)), null, 1));
+    process.exit(0);
+  }
+  const roots = requireRoots([process.argv[at + 1], process.argv[at + 2]], "--compare <source> <stage> [--direct]");
+  const [a, b] = roots.map(root => runFixture(root, () => hookSideEffects(root, mode)));
   const summary = { mode, persistedA: a!.persisted, persistedB: b!.persisted, files: a!.files.length, rows: a!.rows.length, outputs: a!.outputs.length };
   // Equivalence is meaningful only when both roots demonstrably ran and persisted the fixture's events.
   if (!a!.persisted || !b!.persisted) {

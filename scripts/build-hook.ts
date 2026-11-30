@@ -75,7 +75,12 @@ export async function buildHookStage(stage?: string): Promise<HookBuild> {
 
 if (import.meta.main) {
   const at = process.argv.indexOf("--out"), out = at >= 0 ? process.argv[at + 1] : undefined;
-  if (at >= 0 && !out) throw new Error("build-hook --out needs a new, not yet existing path");
-  const built = await buildHookStage(out === undefined ? undefined : resolve(out));
+  if (at >= 0 && (!out || out.startsWith("--"))) {
+    throw new Error("The --out path is missing. Rerun bun scripts/build-hook.ts --out <new-path>, or omit --out for a fresh temporary stage.");
+  }
+  const built = await buildHookStage(out === undefined ? undefined : resolve(out)).catch(error => {
+    if (!(error instanceof Error) || !("code" in error)) throw error;
+    throw new Error(`Could not write the hook stage: ${error.message}. Fix the filesystem error and rerun bun scripts/build-hook.ts with a fresh destination.`);
+  });
   console.log(JSON.stringify({ stage: built.stage, inputs: built.inputs.length, sites: built.sites }));
 }
