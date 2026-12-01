@@ -663,6 +663,18 @@ The [generation-neutral prune witness design](generation-neutral-prune-witness.m
 - **Fails closed.** A malformed `.amem/config` (an unknown key, a bad value, a link) makes `loadAmemConfig` throw, so `createMemoryMcp` refuses to start and a command run in that repository refuses with the file named; amem never serves unscreened because a policy file was unreadable. The cost is that a broken repository file disables amem there until it is fixed or removed.
 - **Ceilings.** The deny and PII lists are literal substrings, so a determined spelling (extra characters, another language) passes; they are a floor under the person's own care, not a classifier. Non-placement sync is all-or-nothing per machine segment (no per-row skip); active placement v3 uses the per-row policy and dependency checks described above. The repository file is trusted as the repository's owner's choice to narrow: a malicious repository can only make amem capture less, never more.
 
+## Screening conformance fixtures
+
+Vendor `test/fixtures/screening-v1/` from an exact published Git tag. These fixtures are part of the tagged source tree and are excluded from the npm tarball. The cases use UTF-8 JSON.
+
+- `secrets.json` is an array of `{text, secret, rule}`. `text` is a synthetic input, `secret` is the expected boolean from `looksSecret`, and `rule` is the JavaScript regex literal that identifies a matching built-in rule, or `null` for a negative. Use the boolean for conformance, with the rule label as provenance.
+- `deny-paths.json` is an array of `{path, extra, denied}`. Paths use `/` separators only. `extra` is an array of additional deny substrings, and `denied` is the expected boolean from `isDenied`.
+- `pii.json` is an array of `{text, patterns, match}`. `patterns` is an array of configured literals, possibly empty, and `match` is the expected boolean for the configured PII substring matcher. The inputs isolate configured matching from built-in PII and deny rules.
+- `manifest.json` has `version: 1`, a maintainer-only `rulesSha256` fingerprint of the selected live rule and matcher declarations, and `files` entries of `{path, sha256}`. Consumers verify the SHA-256 of each listed file's exact bytes and treat `rulesSha256` as opaque metadata.
+
+Maintainers regenerate with `bun scripts/screening-fixtures.ts`. Run `bun scripts/screening-fixtures.ts --check` to verify that the files match the live rules and deterministic output.
+
+
 ## Recall evaluation (F13)
 
 `amem eval` (agent-mem#40 F13, AC7) measures the ranked `store.search` against a question set: BM25 with tier (short 0.9, long 1) and recency (a 30-day scale) weights, the ranking the MCP `amem_search` tool and hub recall use and the one #13 AC4 measured. Default current-project curated `amem search` uses the same ranked store path. `amem search --filter` retains the every-word substring filter, newest first; retained history/as-of reads keep their existing filter path. CLI, MCP and hub callers may select different corpora and policies even when they use the same ranking engine. It is read-only and uses no model, network or embedding; marked CLI reads follow the screened read boundary. `src/memory/eval.ts` is an import-free leaf (parser, metrics, text); `src/memory/eval-fixture.ts` seeds and searches a store.
