@@ -453,7 +453,22 @@ class PlacementTransport {
     for (const target of this.targets) {
       const source = await shardSourceRowsAsync(target.store, target.realm, pause); target.sources = source.sources; target.pending = source.pending;
       target.localPrunes = new Map([...source.rows.filter((row): row is PruneRow => row.op === "prune"), ...source.pending.map(item => item.row)].map(row => [row.id,row]));
-      if (mergeLocal) for (const row of source.rows) { const old = target.rows.get(row.id); if (old && hashJSON(old) !== hashJSON(row)) refuse(); target.rows.set(row.id, row); }
+      if (mergeLocal) {
+        // No await or row mutation in this loop. Reuse only the same captured object.
+        const hashes = new WeakMap<object, string>();
+        const rowHash = (row: object): string => {
+          const previous = hashes.get(row);
+          if (previous !== undefined) return previous;
+          const hash = hashJSON(row);
+          hashes.set(row, hash);
+          return hash;
+        };
+        for (const row of source.rows) {
+          const old = target.rows.get(row.id);
+          if (old && rowHash(old) !== rowHash(row)) refuse();
+          target.rows.set(row.id, row);
+        }
+      }
     }
     shardProvePrunes(this.targets);
   }
