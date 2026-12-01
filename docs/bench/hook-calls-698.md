@@ -149,6 +149,25 @@ The remaining miss/hit differences are unexplained. The experiment assigns no pa
 
 Every launch `amem setup` writes carries `--smol`, so `bin/amem.js` never re-execs on an installed path.
 
+## T2 worker stage measurement
+
+Measured harness commit `846ed11ad419d3916176d129d2514301c435050c`. The Linux series ran on 2026-12-01 with Bun 1.4.4 and a fresh empty TMPDIR. Each event and cache state had 15 instrumented calls and 15 uninstrumented controls. Controls ran the installed command with no preload. The harness alternated order within each pair, used fresh spool and capture stores, and shared a private warmed HOME for the worker and a fixed transpiler cache for the parent. All 45 instrumented hit calls had the project-cache hit mark; miss calls had none. Mac admission deferred the labelled run for memory pressure.
+
+Only the harness forwards its preload to the worker. The worker records timestamps to the fixture trace as each stage starts or ends so SIGKILL cannot erase earlier marks. The wall difference between instrumented and control medians includes both preloads and trace writes. It also includes timing changes caused by instrumentation, such as reaching a deadline sooner. The worker intervals may overlap, especially the capture-module import and stdin read.
+
+Each stage cell is p50 ms with the number of complete intervals out of 15. A missing endpoint leaves the interval unmeasured. Exit is the time from the worker requesting exit to the parent observing reap. A completed reply and a confirmed capture are distinct observations.
+
+| Event | Cache | Wall with / without preload | Wall delta | Spawn to reap | Runtime start | Worker preload | Static module load | Capture module import | Stdin read | Drain and capture write | Reply write | Reply to exit request | Exit request to reap | Deadline timer / capture confirmed |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| PreToolUse | miss | 113.78 / 103.07 | 10.71 | 58.94 (15/15) | 3.63 (15/15) | 3.32 (15/15) | 23.68 (15/15) | 1.47 (15/15) | 2.17 (15/15) | 19.20 (14/15) | 0.04 (14/15) | 0.07 (14/15) | 1.28 (14/15) | 5 / 10 |
+| PreToolUse | hit | 105.45 / 95.24 | 10.21 | 58.19 (15/15) | 3.84 (15/15) | 3.30 (15/15) | 23.96 (15/15) | 1.48 (15/15) | 1.84 (15/15) | 18.03 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.35 (15/15) | 1 / 14 |
+| PostToolUse | miss | 116.33 / 102.74 | 13.59 | 60.09 (15/15) | 3.53 (15/15) | 3.27 (15/15) | 23.52 (15/15) | 1.49 (15/15) | 2.35 (15/15) | 20.27 (11/15) | 0.04 (7/15) | 0.07 (7/15) | 1.22 (7/15) | 9 / 6 |
+| PostToolUse | hit | 107.15 / 93.05 | 14.10 | 60.84 (15/15) | 3.81 (15/15) | 3.30 (15/15) | 23.78 (15/15) | 1.49 (15/15) | 2.18 (15/15) | 20.76 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.36 (15/15) | 0 / 15 |
+| UserPromptSubmit | miss | 115.91 / 105.64 | 10.27 | 60.38 (15/15) | 3.49 (15/15) | 3.27 (15/15) | 23.92 (15/15) | 1.49 (15/15) | 2.26 (15/15) | 20.57 (9/15) | 0.04 (7/15) | 0.07 (7/15) | 1.31 (7/15) | 10 / 5 |
+| UserPromptSubmit | hit | 106.75 / 97.04 | 9.71 | 62.05 (15/15) | 3.63 (15/15) | 3.21 (15/15) | 23.32 (15/15) | 1.45 (15/15) | 2.19 (15/15) | 22.44 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.37 (15/15) | 0 / 15 |
+
+The worker static module load was 23.32-23.96 ms and drain/capture was 18.03-22.44 ms among completed intervals. The observed exit-to-reap interval was 1.22-1.37 ms. The full preload changed p50 wall by 9.71-14.41 ms. The instrumented miss rows had more deadline firings and fewer observed captures, so their completed drain intervals are a selected subset. These results do not establish savings for a smaller entry or equivalence of an in-process write.
+
 ## Commands
 
 ```
