@@ -572,7 +572,7 @@ function referencedDecision(p: Paths, root: PlacementPublicationRoot, descriptor
  * live objects and parent identities, the window resolver's token and frozen epoch metadata. Archived attempts and
  * live bundles with archived decision owners still verify sealed members on every read. Each live call runs inventory;
  * only the decode and validation are reused. Stored only when the token read before and after the decode matches, dropped
- * when the token moves, on any refused or failed read and when a sync releases its caches. formats.json is outside the
+ * when the token moves, on any refused or failed read and when a sync releases its caches. The format floor file is outside the
  * token, so a hit on a v2 root rechecks the decision-reuse floor exactly as a decode would.
  * ponytail: one token generation per process, bounded by the 256-object live window; key by content digests if a same-stamp
  * rewrite must be caught.
