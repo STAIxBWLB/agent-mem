@@ -6,7 +6,8 @@
  *
  * #656 AC1: --advanced-prune advances the home's public prune view with one neutral prune input before planning (the
  * same public API the live-advance tests use) and asserts that pruneInputSetHash moved; it implies --phase-timer, which
- * adds `phaseMs` (wall time per sync progress phase, policy-evaluation included) to the output. Without either option the
+ * adds `phaseMs` (wall time per sync progress phase, policy-evaluation included) to the output; with --progress,
+ * `progressEvents` then counts that reporter's snapshots. Without either option the
  * output is unchanged.
  *
  * Each attestation measures --roots synthetic copies of this package's runtime with the production
@@ -95,7 +96,7 @@ try {
   const cliPolicyVersion = config.policyVersionReader ? config.policyVersionReader(() => home, base) : () => JSON.stringify(configuredPolicyOptions(home, base));
   // #656: phase entry times from the package's own progress reporter; policy-evaluation spans its row loop over evaluate().
   const phaseEntered: { phase: string; at: number }[] = [];
-  const timer = phaseTimer ? new SyncProgress({ intervalMs: 0, sink: snapshot => { if (phaseEntered.at(-1)?.phase !== snapshot.phase) phaseEntered.push({ phase: snapshot.phase, at: performance.now() }); } }) : undefined;
+  const timer = phaseTimer ? new SyncProgress({ intervalMs: 0, sink: snapshot => { if (withProgress) progressEvents++; if (phaseEntered.at(-1)?.phase !== snapshot.phase) phaseEntered.push({ phase: snapshot.phase, at: performance.now() }); } }) : undefined;
   const options = { remote, visibility: async () => "private", placementAttestation: port.attest,
     policyVersion: deterministic ? cliPolicyVersion : port.policyVersion,
     screen: deterministic ? screen : () => { evaluations++; return true; }, ...(withProgress ? { progress: () => { progressEvents++; } } : {}), ...(timer ? { progress: timer } : {}) } as SyncOptions;
@@ -125,11 +126,11 @@ async function advancePrune(memoryDir: string): Promise<string> {
   const registration = persistPublicPruneInput(preparePublicPruneInput({ dir: target.dir, binding, current: () => binding, input: proof.input }));
   const handles: MutationHandle[] = [];
   try {
-    for (const dir of [...new Set([memoryDir, target.dir])].sort()) { const handle = acquireMutation(dir, dir); if (!handle) throw Error("prune advance: mutation unavailable"); handles.push(handle); }
+    for (const dir of [...new Set([memoryDir, target.dir])].sort()) { const handle = acquireMutation(dir, dir); if (!handle) throw Error(`--advanced-prune: could not take the mutation lock on ${dir} in the disposable bench home; rerun the bench, and if it repeats run without --advanced-prune and report it`); handles.push(handle); }
     await advancePublicPruneView({ memoryDir, view: { schema: "agent-mem.public-prune-view/v1", receivingGeneration: target.generation!, realms: { [`project:${PROJECT}`]: registration.inputSetHash } },
       expectedRevision: readSelector(memoryDir).revision, mutations: handles });
   } finally { for (const handle of handles.reverse()) handle(); }
   const after = resolveShardProfile(memoryDir, { project: PROJECT }).pruneInputSetHash;
-  if (!after || after === before) throw Error(`--advanced-prune: pruneInputSetHash did not advance (${before ?? "none"} -> ${after ?? "none"})`);
+  if (!after || after === before) throw Error(`--advanced-prune: pruneInputSetHash did not advance (${before ?? "none"} -> ${after ?? "none"}); run bun test test/public-prune-live-advance.test.ts on this tree to check the advance path, or run the bench without --advanced-prune`);
   return after;
 }
