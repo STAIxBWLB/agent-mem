@@ -12,7 +12,7 @@ import { syncMemory } from "../src/memory/sync.ts";
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
-import { readPlacementJournal, readPlacementPublicationMetadata, placementDecisionOwners, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
+import { readPlacementJournal, readPlacementPublicationMetadata, placementDecisionOwners, placementPublicationMemoStats, placementStorageDecodes, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
@@ -126,6 +126,34 @@ test("#288: a checkpoint freezes window 0, charges only the live window, and eve
   expect(reachableInspectionRowIds(f.remote)).toContain(fresh);
   expect((await f.inspect()).complete).toBe(true);
 }, 180_000);
+
+test("#504: archived publication receipts are checked on each read within one metadata operation", async () => {
+  const f = await fixture();
+  await f.sync();
+  expect(f.checkpoint()).toEqual({ window: 1 });
+  const window = resolvePlacementWindow(f.base, f.epochHash);
+  const [attempt, archived] = [...window.catalog][0]!;
+  const member = archived.members.find(item => item.name === `publication-${attempt}-receipt.json`)!;
+  const receipt = join(archived.dir, member.name), bytes = readFileSync(receipt);
+  releasePlacementStorageCaches();
+  const before = placementStorageDecodes.publication;
+  try {
+    expect(() => readPlacementPublicationMetadata(f.base, f.epochHash, io => {
+      const first = io.publication(attempt);
+      expect(first.phase).toBe("completed");
+      expect(io.publication(attempt)).toEqual(first);
+      expect(placementStorageDecodes.publication).toBe(before + 2);
+      expect(placementPublicationMemoStats().entries).toBe(0);
+      writeFileSync(receipt, "corrupt\n", { mode: 0o600 });
+      io.publication(attempt);
+    })).toThrow(SyncPlacementJournalError);
+    expect(placementStorageDecodes.publication).toBe(before + 3);
+    expect(placementPublicationMemoStats().entries).toBe(0);
+  } finally {
+    writeFileSync(receipt, bytes, { mode: 0o600 });
+    releasePlacementStorageCaches();
+  }
+});
 
 test("#288: a started checkpoint refuses placement effects; abandon removes only owned staging before the commit byte", async () => {
   const f = await fixture(); await f.sync();
@@ -299,6 +327,16 @@ test("v2 decision references survive a checkpoint archive", async () => {
     first: first.map(row => ({ targets: row.bundle.root.targets.map(target => target.realm), sequence: row.bundle.root.journal.sequence, decisions: row.bundle.root.chunks.filter(chunk => chunk.kind === "decisions").map(chunk => [chunk.bucket, chunk.hash]) })),
     current: current.map(row => ({ targets: row.bundle.root.targets.map(target => target.realm), sequence: row.bundle.root.journal.sequence, decisions: row.bundle.root.chunks.filter(chunk => chunk.kind === "decisions").map(chunk => [chunk.bucket, chunk.hash]) })), fieldChanges
   })).toBe(true);
+  const archivedAttempts = new Set(first.map(row => row.bundle.root.seal));
+  const liveWithArchive = current.find(row => row.bundle.root.chunks.some(chunk =>
+    typeof chunk.ownerAttemptHash === "string" && archivedAttempts.has(chunk.ownerAttemptHash)))!;
+  expect(liveWithArchive).toBeDefined();
+  const beforeArchiveReference = placementStorageDecodes.publication;
+  readPlacementPublicationMetadata(f.base, f.epochHash, io => {
+    expect(io.publication(liveWithArchive.bundle.root.seal)).toEqual(liveWithArchive);
+    expect(io.publication(liveWithArchive.bundle.root.seal)).toEqual(liveWithArchive);
+  });
+  expect(placementStorageDecodes.publication).toBe(beforeArchiveReference + 2);
   expect(() => f.checkpoint(phase => { if (phase === "staged-fsync") throw Error("v2 checkpoint staging interrupted"); })).toThrow();
   expect(f.withMutation(opts => abandonPlacementCheckpoint(f.base, f.epochHash, opts)).removed).toBeGreaterThan(0);
   expect(() => f.checkpoint(phase => { if (phase === "commit-started") throw Error("v2 checkpoint commit interrupted"); })).toThrow();

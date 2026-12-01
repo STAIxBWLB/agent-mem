@@ -40,7 +40,8 @@ const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest(
 const line = (value: unknown) => Buffer.from(canonicalJSON(value) + "\n");
 const same = (a: BigIntStats, b: BigIntStats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 const knownError = (error: unknown): error is SyncPlacementJournalError => !!error && typeof error === "object" && !types.isProxy(error) && error instanceof SyncPlacementJournalError;
-function protectedIO<T>(work: () => T): T { try { return work(); } catch (error) { if (knownError(error)) throw error; return fail(); } }
+// #504: a refused or failed read drops the token memos, so nothing decoded before an IO error is reused after it.
+function protectedIO<T>(work: () => T): T { try { return work(); } catch (error) { dropTokenMemos(); if (knownError(error)) throw error; return fail(); } }
 function owned(stat: BigIntStats, directory = false): void {
   const uid = process.getuid?.();
   if (uid === undefined || stat.uid !== BigInt(uid) || (stat.mode & 0o077n) !== 0n || stat.isSymbolicLink()
@@ -151,7 +152,7 @@ let journalSnapshot: { token: string; value: Snapshot } | undefined;
 /** #462: the validated batch intent by its exact bytes; a pure function of content, so a hit cannot change a result. */
 let batchIntentMemo: { key: string; value: PlacementBatchIntent } | undefined;
 /** Drop every decoded journal/publication memo; a sync calls this when it ends so a resident host never keeps a journal's records. */
-export function releasePlacementStorageCaches(): void { journalPrefix = undefined; journalTail = undefined; journalSnapshot = undefined; publicationBundle = undefined; reservationRoot = undefined; batchIntentMemo = undefined; reservedNamesMemo = undefined; archiveReplay = undefined; releasePlacementCheckpointCaches(); }
+export function releasePlacementStorageCaches(): void { publicationMemo = undefined; journalPrefix = undefined; journalTail = undefined; journalSnapshot = undefined; publicationBundle = undefined; reservationRoot = undefined; batchIntentMemo = undefined; reservedNamesMemo = undefined; archiveReplay = undefined; releasePlacementCheckpointCaches(); }
 // Records are frozen and shared (the bulk); every small mutable field is a fresh copy, so a caller's mutation never reaches the memo.
 const detachSnapshot = (value: Snapshot): Snapshot => ({ ...value, records: value.records.map(freeze), chunks: value.chunks.map(chunk => ({ ...chunk })), projection: value.projection.clone(),
   epoch: structuredClone(value.epoch), activation: structuredClone(value.activation),
@@ -193,6 +194,7 @@ function snapshot(p: Paths): Snapshot {
   if (p.window.pending) fail("checkpoint-pending");
   const before = inventory(p);
   if (journalSnapshot?.token === canonicalJSON([p.dir, before.token])) return detachSnapshot(journalSnapshot.value);
+  placementStorageDecodes.snapshot++;
   const epoch = decode(readOwned(join(p.epochDir, "epoch.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), validatePlacementEpoch);
   if (placementEpochHash(epoch) !== p.hash) return fail("conflict");
   const plan = decode(readOwned(join(p.epochDir, "activation.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), value => activation(epoch, p.hash, value));
@@ -438,9 +440,11 @@ export function appendPlacementEvents(home: string, epochHash: string, values: r
     if (read.intent || read.fencePending || read.headHash !== expectedHead) fail("conflict");
     checkPublicationAppend(p, read, events[0]!, opts);
     let head = expectedHead;
+    // #504: the batch loop does no I/O, so one publication read checks every record of the batch.
+    const publication = opts.publicationAttemptHash ? publicationRead(p, opts.publicationAttemptHash) : undefined;
     const records = events.map((event, index) => {
       const record = createPlacementRecord(epochHash, read.sequence + index + 1, head, event);
-      head = record.seal; checkPublicationRecord(p, record, opts); read.projection.apply(record); return record;
+      head = record.seal; checkPublicationRecord(p, record, opts, publication); read.projection.apply(record); return record;
     });
     const transaction = planPlacementBatchIntent(epochHash, opts.publicationAttemptHash!, records, read.chunks);
     if (read.batchIntent && canonicalJSON(read.batchIntent) !== canonicalJSON(transaction)) fail("pending");
@@ -563,7 +567,37 @@ function referencedDecision(p: Paths, root: PlacementPublicationRoot, descriptor
   const chunk = decodePlacementPublicationChunk(owner, match, decode(bytes, value => value));
   return { ...chunk, index: descriptor.index };
 }
+/**
+ * #504 (Refs #462): validated live-window publication reads for one exact inventory token, by attempt. The token covers
+ * live objects and parent identities, the window resolver's token and frozen epoch metadata. Archived attempts and
+ * live bundles with archived decision owners still verify sealed members on every read. Each live call runs inventory;
+ * only the decode and validation are reused. Stored only when the token read before and after the decode matches, dropped
+ * when the token moves, on any refused or failed read and when a sync releases its caches. The format floor file is outside the
+ * token, so a hit on a v2 root rechecks the decision-reuse floor exactly as a decode would.
+ * ponytail: one token generation per process, bounded by the 256-object live window; key by content digests if a same-stamp
+ * rewrite must be caught.
+ */
+let publicationMemo: { token: string; reads: Map<string, PlacementPublicationStored> } | undefined;
+const detachPublication = (read: PlacementPublicationStored): PlacementPublicationStored => ({ ...read, bundle: freeze(read.bundle), facts: structuredClone(read.facts) });
 function publicationRead(p: Paths, attemptHash: string): PlacementPublicationStored {
+  if (p.window.catalog.has(attemptHash)) return publicationReadUncached(p, attemptHash);
+  const token = canonicalJSON([p.dir, inventory(p).token]);
+  if (publicationMemo && publicationMemo.token !== token) publicationMemo = undefined;
+  const hit = publicationMemo?.reads.get(attemptHash);
+  if (hit) {
+    if (hit.bundle.root.schema === PLACEMENT_PUBLICATION_PLAN_V2_SCHEMA && !placementDecisionReuseEnabled(p.home)) fail("corrupt");
+    return detachPublication(hit);
+  }
+  const read = publicationReadUncached(p, attemptHash);
+  const usesArchive = read.bundle.root.chunks.some(chunk => chunk.ownerAttemptHash && p.window.catalog.has(chunk.ownerAttemptHash));
+  if (!usesArchive && canonicalJSON([p.dir, inventory(p).token]) === token) {
+    if (publicationMemo?.token !== token) publicationMemo = { token, reads: new Map() };
+    publicationMemo.reads.set(attemptHash, detachPublication(read));
+  }
+  return read;
+}
+function publicationReadUncached(p: Paths, attemptHash: string): PlacementPublicationStored {
+  placementStorageDecodes.publication++;
   // #288: a completed publication frozen by a checkpoint resolves through the sealed catalog, never the live window.
   // Its members were content-verified by the resolver, so their sealed hashes stand in for the live stat stamps.
   const archived = p.window.catalog.get(attemptHash);
@@ -616,6 +650,15 @@ export function placementPublicationReservedJournalNames(root: PlacementPublicat
   }
   if (consumed < root.reservedRecords) names.push("append-intent.json");
   return names;
+}
+function dropTokenMemos(): void { journalSnapshot = undefined; reservedNamesMemo = undefined; publicationMemo = undefined; }
+/** #504: decode counters for tests and the isolated measurement; never part of a result. */
+export const placementStorageDecodes = { snapshot: 0, publication: 0 };
+/** #504: the publication memo's current size, for the isolated measurement. Serializes the memo, so only tests and scripts call it. */
+export function placementPublicationMemoStats(): { entries: number; bytes: number } {
+  if (!publicationMemo) return { entries: 0, bytes: 0 };
+  let bytes = 0; for (const read of publicationMemo.reads.values()) bytes += Buffer.byteLength(canonicalJSON(read));
+  return { entries: publicationMemo.reads.size, bytes };
 }
 /** #462: reserved names for one exact inventory token. Every input (roots, receipts, chunks, intent) lives under that token, the same trust journalSnapshot uses. */
 let reservedNamesMemo: { token: string; names: string[] } | undefined;
@@ -703,9 +746,9 @@ function checkPublicationAppend(p: Paths, read: Snapshot, event: PlacementEvent,
   if (frontier !== root.journal.headHash || read.sequence < root.journal.sequence || read.sequence > root.journal.sequence + root.reservedRecords) fail("conflict");
   if (read.sequence === root.journal.sequence + root.reservedRecords && !read.projection.request(event.requestId)) fail("bound");
 }
-function checkPublicationRecord(p: Paths, record: PlacementRecord, opts: PlacementStorageOptions): void {
+function checkPublicationRecord(p: Paths, record: PlacementRecord, opts: PlacementStorageOptions, known?: PlacementPublicationStored): void {
   if (!opts.publicationAttemptHash) return;
-  const read = publicationRead(p, opts.publicationAttemptHash), root = read.bundle.root, index = record.sequence - root.journal.sequence - 1;
+  const read = known ?? publicationRead(p, opts.publicationAttemptHash), root = read.bundle.root, index = record.sequence - root.journal.sequence - 1;
   if (record.kind === "release" || index < 0 || index >= root.reservedRecordBytes.length || line(record).length > PLACEMENT_PUBLICATION_RECORD_MAX_BYTES
     || line(record).length !== root.reservedRecordBytes[index]) fail("conflict");
 }
