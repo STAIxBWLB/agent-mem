@@ -980,14 +980,14 @@ What a step cannot cut, with the duration the same fixture measured after #470 a
 
 The final cache guard and the pending-recovery batch stay atomic by contract: the guard is the last fresh policy proof before publication, and a recovery batch replays as one durable prefix. These durations and reasons are the listed offenders for a person decision on the 250 ms bound in #470; the journal-objects capacity bound is #288.
 
-**Documented bound (#462, owner decision 2026-12-01).** #462 AC1 is relaxed to the measured bound. A library caller can see a synchronous stretch of up to about 1.2 s while `syncMemory` runs a placement sync. Task 511 measured this on the Linux benchmark host at a1cce261 plus a diagnostic probe, two runs each, with the opt-in isolated fixture of synthetic high-entropy rows (`scripts/measure-sync-placement-yield.ts`):
+**Documented bound (#462, owner decision 2026-12-01).** #462 AC1 is relaxed to the measured bound. On the fixture named below, a library caller saw synchronous stretches of up to about 1.2 s while `syncMemory` ran a placement sync; this is a measured fixture bound, not a maximum proven for every host or store. Task 511 measured it on the Linux benchmark host at a1cce261 plus a diagnostic probe, two runs each, with the opt-in isolated fixture of synthetic high-entropy rows (`scripts/measure-sync-placement-yield.ts`):
 
 - 4,000 rows, two completing passes (`--pair`; realm 244,849,342 bytes): the largest gap was 1,138.32 / 1,052.00 ms in pass 1 and 1,156.68 / 1,155.56 ms in pass 2.
 - 8,000 rows, one pass refused at the journal-objects bound (`--run-large`): the largest gap was 274.09 / 239.94 ms, at publication-plan.
 
 The remaining stretches are atomic stops held inside the mutation fences, where no yield is allowed:
 
-- the pass-1 `GenerationIndex` index transaction, measured alone at 481.11 / 497.79 ms, inside the pass-1 import gap of 1,138.32 / 1,052.00 ms;
+- the pass-1 `GenerationIndex` index transaction: the row apply inside it (`index()`) took 481.11 / 497.79 ms, a lower bound that excludes begin, the frontier check and commit, inside the pass-1 import gap of 1,138.32 / 1,052.00 ms;
 - pass-2 journal replay at writer-verification, 1,156.68 / 1,155.56 ms;
 - in-fence validated bundle encoding at pass-2 publication, 1,099.12 / 1,111.02 ms;
 - pass-2 publication-plan, 1,057.77 / 1,066.75 ms, of which 564 inventory scans take 491 / 508 ms (most sit between writes and fsyncs, so they cannot share a scan);

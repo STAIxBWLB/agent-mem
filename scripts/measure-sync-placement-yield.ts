@@ -17,7 +17,10 @@ const attribute = process.argv.includes("--attribute");
 const gapsOut = process.argv.find(value => value.startsWith("--gaps-out="))?.slice("--gaps-out=".length);
 // #462: the reported floor, so a stretch that dropped under the 250 ms bound can still be named and attributed.
 const gapFloor = Number(process.argv.find(value => value.startsWith("--gap-ms="))?.slice("--gap-ms=".length) ?? 250);
-if (!runLarge && !runV1 && !runPair) throw Error("Pass --run-large or --run-v1 to run an isolated placement measurement.");
+if (!runLarge && !runV1 && !runPair) throw Error("Pass --run-large, --run-v1 or --pair to run an isolated placement measurement.");
+if (runPair && attribute) throw Error("--pair records no CPU-profile gap windows; run --run-large --attribute --gaps-out=<file> for attribution.");
+const rowsArg = process.argv.find(value => value.startsWith("--rows="))?.slice("--rows=".length);
+if (rowsArg !== undefined && !/^[1-9][0-9]{0,6}$/.test(rowsArg)) throw Error(`--rows must be a positive whole number up to 9999999, not ${JSON.stringify(rowsArg)}.`);
 if (attribute && !gapsOut) throw Error("--attribute requires --gaps-out=<file> to hold the #470 gap windows.");
 if (runV1) {
   const legacy = await createPlacementInspectionFixture({ seed(store, project) {
@@ -44,7 +47,7 @@ if (runV1) {
   } finally { legacy.close(); }
 }
 if (runLarge || runPair) {
-const ROWS = Number(process.argv.find(value => value.startsWith("--rows="))?.slice("--rows=".length) ?? (runPair ? 4000 : 8000)), TOKENS = 100, MIN_REALM_BYTES = 200 * 1024 * 1024;
+const ROWS = rowsArg !== undefined ? Number(rowsArg) : runPair ? 4000 : 8000, TOKENS = 100, MIN_REALM_BYTES = 200 * 1024 * 1024;
 const ownRoot = fileURLToPath(new URL("..", import.meta.url));
 const value = (i: number) => Array.from({ length: TOKENS }, (_, j) => createHash("sha256").update(`synthetic ${i} ${j}`).digest("hex")).join(" ");
 const f = await createPlacementInspectionFixture({
@@ -113,7 +116,7 @@ try {
 
 /**
  * #511 step 1: the completing two-pass pair on the same synthetic rows. Each wall gap over the floor is reported with
- * the inventory scans it enclosed, and every GenerationIndex transaction is timed on its own, so an atomic span can be
+ * the inventory scans it enclosed, and every GenerationIndex.index() call (the row apply inside the index transaction, excluding begin, frontier check and commit) is timed on its own, so an atomic span can be
  * named apart from the fenced work around it. Diagnostic only; it changes no decision.
  */
 async function measurePair(f: Awaited<ReturnType<typeof createPlacementInspectionFixture>>, rows: number, realmBytes: number): Promise<void> {
@@ -138,9 +141,9 @@ async function measurePair(f: Awaited<ReturnType<typeof createPlacementInspectio
       finally { clearInterval(timer); }
       const tx = transactions.slice(txStart);
       console.log(JSON.stringify({ pass, rows, realmBytes, elapsedMs: Math.round(performance.now() - started), maximumGapMs: round(maximum), gapThresholdMs: gapFloor, gaps,
-        inventoryMaxMs: round(counters.maxMs), indexTransactions: tx.length, indexTransactionMaxMs: tx.length ? round(Math.max(...tx)) : null,
+        inventoryMaxMs: round(counters.maxMs), indexApplyCalls: tx.length, indexApplyMaxMs: tx.length ? round(Math.max(...tx)) : null,
         result: { ok: result.ok, cause: result.failure?.cause ?? null } }));
-      if (!result.ok) throw Error(`${pass} did not complete: ${result.failure?.cause ?? result.error}`);
+      if (!result.ok) throw Error(`${pass} did not complete (${result.failure?.cause ?? result.error}); the pair needs both passes to commit, so rerun with fewer --rows or use --run-large for the refusal path.`);
       if (pass === "pass1") f.store.note(inspectionNote("#511 second-pass row", f.project));
     }
   } finally { proto.index = index; }
