@@ -76,9 +76,13 @@ for (const name of ["_shared/amem-adapter.md", ...SKILL_NAMES.map(name => `${nam
   try { const st = lstatSync(resolve(skillsRoot, name)); if (!st.isFile() || st.isSymbolicLink()) throw Error(); }
   catch { failures.push(`${name}: required skill file missing or unsafe`); }
 }
+// #709: each packaged skill ships a byte-identical copy of the shared adapter, so a directly linked skill is self-contained.
 for (const name of SKILL_NAMES) {
-  try { lstatSync(resolve(skillsRoot, name, "references/amem-adapter.md")); failures.push(`${name}: injected adapter must not be in source`); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(`${name}: cannot inspect injected adapter`); }
+  try {
+    const copy = resolve(skillsRoot, name, "references/amem-adapter.md"), st = lstatSync(copy);
+    if (!st.isFile() || st.isSymbolicLink()) failures.push(`${name}: packaged adapter must be a regular file`);
+    else if (!readFileSync(copy).equals(readFileSync(resolve(skillsRoot, "_shared/amem-adapter.md")))) failures.push(`${name}: references/amem-adapter.md differs from skills/_shared/amem-adapter.md; copy it again`);
+  } catch { failures.push(`${name}: references/amem-adapter.md missing; copy skills/_shared/amem-adapter.md into it`); }
 }
 const reach = dependencyReach(root);
 failures.push(...reach.failures);

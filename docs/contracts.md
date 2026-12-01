@@ -246,8 +246,13 @@ Review regression map: `generation-read-amendments.test.ts` covers malformed cou
 Run `amem mcp --skills` to serve the five bundled skills over stdio. Setup keeps
 registering `amem mcp` without the flag and installing the same skill files.
 `amem manifest --json` reports support as `mcp.skills: true`. The server reads
-from the package's skills directory and adds the shared adapter at
-`references/amem-adapter.md` in each skill. Discovery and resource reads do
+from the package's skills directory, where each skill ships its own
+`references/amem-adapter.md`, a byte copy of `skills/_shared/amem-adapter.md`
+(#709). A skill directory linked straight from the installed package is
+therefore self-contained. The boundary check and
+`test/skills-adapter-copies.test.ts` fail when a copy drifts, and the installer
+refuses a packaged copy that differs from `_shared`; its installed files and
+`.amem-skill.json` marker are unchanged. Discovery and resource reads do
 not invoke memory tools or write read-call telemetry.
 
 The pilot still needs a person-run gate in an eligible interactive Claude Code
