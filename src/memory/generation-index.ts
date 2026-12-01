@@ -115,9 +115,12 @@ export class GenerationIndex {
       db.run("CREATE TABLE IF NOT EXISTS generation_foreign_rows (id TEXT PRIMARY KEY, hash TEXT NOT NULL)");
       db.run("CREATE TABLE IF NOT EXISTS generation_foreign_targets (id TEXT PRIMARY KEY)");
       // #466: a stored stamp is the proof that the three tables below came from this view, so a reopen replays nothing.
-      // A missing stamp (an index written before it existed) still rebuilds once.
+      // A missing stamp (an index written before it existed) still rebuilds once when the view holds a realm for it.
       this.foreignStamp = this.persistedForeignStamp();
-      this.replayProvenance = this.foreignStamp === undefined; // persistent SQLite never supplies foreign membership by itself
+      // #470: with no realm in the active view and empty foreign tables, applyForeign writes nothing (and so never a stamp),
+      // so a replay equals the incremental refresh; replaying anyway rebuilt the whole index on every open. An unreadable
+      // view still falls back to rebuild().
+      this.replayProvenance = this.foreignStamp === undefined && this.foreignReplayNeeded(); // persistent SQLite never supplies foreign membership by itself
     }
     db.run("CREATE TABLE IF NOT EXISTS generation_rows (id TEXT PRIMARY KEY, line TEXT NOT NULL, local INTEGER NOT NULL, public INTEGER NOT NULL, own INTEGER NOT NULL, legacy INTEGER NOT NULL)");
     if (!(db.query("PRAGMA table_info(generation_rows)").all() as { name: string }[]).some(row => row.name === "legacy")) { db.run("ALTER TABLE generation_rows ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0"); this.replayProvenance = true; }
@@ -280,6 +283,12 @@ export class GenerationIndex {
   /** The stamp a previous index proved, so a reopen needs no replay; absent on an index written before it existed. */
   private persistedForeignStamp(): string | undefined {
     return (this.options.db.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get() as { value: string } | null)?.value;
+  }
+  /** #470: an unstamped index needs a foreign replay unless the view holds no realm for it and it holds no foreign rows. */
+  private foreignReplayNeeded(): boolean {
+    try { if (this.foreignSet() !== undefined) return true; } catch { return true; }
+    const db = this.options.db;
+    return FOREIGN_TABLES.some(table => db.query(`SELECT 1 AS n FROM ${table} LIMIT 1`).get() !== null);
   }
   private applyForeign(validateRows = false, resolved?: { set: string | undefined }): void {
     if (!this.profile.foreignPruneFormat) return;
