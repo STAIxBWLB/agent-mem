@@ -89,7 +89,7 @@ function packageTree(packageRoot: string, name: string): Tree {
   if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes || (!packaged && files.size >= maxFiles)) throw new Error("invalid adapter");
   const shared = readFileSync(adapter);
   // #709: each packaged skill ships its own copy so a directly linked skill is self-contained; it must equal _shared.
-  if (packaged && !packaged.equals(shared)) throw new Error("packaged references/amem-adapter.md differs from skills/_shared/amem-adapter.md");
+  if (packaged && !packaged.equals(shared)) throw new Error(`packaged ${name}/references/amem-adapter.md differs from skills/_shared/amem-adapter.md; reinstall the amem package to restore matching files`);
   files.set("references/amem-adapter.md", shared);
   return files;
 }

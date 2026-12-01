@@ -37,5 +37,6 @@ test("#709: a packaged adapter that differs from _shared is refused", () => {
   const { pkg, root } = packageCopy();
   writeFileSync(join(pkg, "skills", SKILL_NAMES[0], "references", "amem-adapter.md"), "drifted");
   const report = installSkills(root, "apply", pkg, "1");
-  expect(report.actions.find(action => action.name === SKILL_NAMES[0])?.change).toBe("refused");
+  const refused = report.actions.find(action => action.name === SKILL_NAMES[0]);
+  expect(refused?.change).toBe("refused"); expect(refused?.reason).toContain("reinstall the amem package");
 });

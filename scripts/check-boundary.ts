@@ -80,9 +80,13 @@ for (const name of ["_shared/amem-adapter.md", ...SKILL_NAMES.map(name => `${nam
 for (const name of SKILL_NAMES) {
   try {
     const copy = resolve(skillsRoot, name, "references/amem-adapter.md"), st = lstatSync(copy);
-    if (!st.isFile() || st.isSymbolicLink()) failures.push(`${name}: packaged adapter must be a regular file`);
-    else if (!readFileSync(copy).equals(readFileSync(resolve(skillsRoot, "_shared/amem-adapter.md")))) failures.push(`${name}: references/amem-adapter.md differs from skills/_shared/amem-adapter.md; copy it again`);
-  } catch { failures.push(`${name}: references/amem-adapter.md missing; copy skills/_shared/amem-adapter.md into it`); }
+    if (!st.isFile() || st.isSymbolicLink()) failures.push(`${name}: references/amem-adapter.md is not a regular file; replace it with a regular-file copy of skills/_shared/amem-adapter.md`);
+    else if (!readFileSync(copy).equals(readFileSync(resolve(skillsRoot, "_shared/amem-adapter.md")))) failures.push(`${name}: references/amem-adapter.md differs from skills/_shared/amem-adapter.md; copy skills/_shared/amem-adapter.md over it`);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code, path = (error as NodeJS.ErrnoException).path;
+    if (code === "ENOENT" && path === resolve(skillsRoot, name, "references/amem-adapter.md")) failures.push(`${name}: references/amem-adapter.md missing; copy skills/_shared/amem-adapter.md into it`);
+    else failures.push(`${name}: cannot inspect ${path ?? "the packaged adapter"} (${code ?? String(error)}); make that path a readable regular file, then rerun bun scripts/check-boundary.ts`);
+  }
 }
 const reach = dependencyReach(root);
 failures.push(...reach.failures);
