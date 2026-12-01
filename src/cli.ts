@@ -286,7 +286,7 @@ class CliPartialApplyError extends Error {
  */
 export function manifest() {
   return { name: "@staix/agent-mem", version: VERSION,
-    mcp: { server: "amem", tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
+    mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
     commands: Object.keys(COMMANDS) };
 }
 
@@ -489,7 +489,7 @@ export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memor
 const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts")]);
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
-    parseCommand(argv);
+    const parsed = parseCommand(argv);
     const env = context.env ?? process.env, base = memoryHome(env), peaks = createPeakTracker();
     try {
       const peak = processPeakRssKB();
@@ -503,7 +503,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     let memory: ReturnType<typeof createMemoryMcp>;
     try { memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base, peaks, boundSearchResults: true,
       ...(originSession || originPeer ? { origin: () => ({ ...(originSession ? { session: originSession } : {}), ...(originPeer ? { peer: originPeer } : {}) }) } : {}) }); } finally { constructDone(); }
-    await serveMcp({ tools: memory.tools, close: memory.close, onEmitted: memory.onEmitted, version: VERSION });
+    await serveMcp({ tools: memory.tools, close: memory.close, onEmitted: memory.onEmitted, version: VERSION, skills: parsed.options["--skills"] === true });
     return "";
   }
   if (argv[0] === "hook" && !argv.includes("--help")) {

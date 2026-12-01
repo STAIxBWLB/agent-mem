@@ -25,7 +25,7 @@ export function assertInstalledModule(modulePath: string, installedRoot: string,
 }
 export function assertNoHubBranding(output: string): void { requireSmoke(!/(?<![a-z0-9])ahub(?![a-z0-9])/i.test(output), "legacy host command appeared in installed output"); }
 export function assertSmokeCliArgs(args: readonly string[]): void {
-  requireSmoke(args.length === 1 && ["--help", "--version", "mcp"].includes(args[0]!) || args.length === 2 && args[0] === "hook" && args[1] === "PostToolUse" || args.length === 3 && args[0] === "ingest" && ["codex", "kimi", "pi", "qwen"].includes(args[1]!) && args[2] === "--json" || ["setup all --json", "setup agy --json", "setup all --apply --json", "setup agy --apply --json"].includes(args.join(" ")), "installed smoke refuses unsupported CLI arguments");
+  requireSmoke(args.length === 1 && ["--help", "--version", "mcp"].includes(args[0]!) || args.length === 2 && args[0] === "hook" && args[1] === "PostToolUse" || args.length === 3 && args[0] === "ingest" && ["codex", "kimi", "pi", "qwen"].includes(args[1]!) && args[2] === "--json" || ["mcp --skills", "setup all --json", "setup agy --json", "setup all --apply --json", "setup agy --apply --json"].includes(args.join(" ")), "installed smoke refuses unsupported CLI arguments");
 }
 export function registeredSmokeCommand(value: unknown, bun: string, entry: string): string[] {
   const raw = object(value);
@@ -247,7 +247,7 @@ export async function runInstalledPackageSmoke(options: { afterInstall?: (instal
     const packed = JSON.parse(await ownedCommand(bun, [npm!, "pack", checkout, "--offline", "--json", "--ignore-scripts", "--pack-destination", artifacts], artifacts, env));
     requireSmoke(Array.isArray(packed) && packed.length === 1 && typeof packed[0]?.filename === "string" && basename(packed[0].filename) === packed[0].filename, "npm pack did not return one local artifact");
     const tarball = realPath(join(artifacts, packed[0].filename)); requireSmoke(inside(artifacts, tarball), "packed artifact escaped its private directory");
-    const dependencies = { "@staix/cli-output": "0.1.4", "@staix/mcp-stdio": "0.5.0" };
+    const dependencies = { "@staix/cli-output": "0.1.4", "@staix/mcp-stdio": "1.1.0" };
     const dependencyTarballs: string[] = [];
     for (const [name, version] of Object.entries(dependencies)) {
       const dependencyRoot = realPath(join(checkout, "node_modules", name));
@@ -317,8 +317,17 @@ mkdirSync(dirname(file),{recursive:true});writeFileSync(file,target==='codex'?Bu
     writeFileSync(seedFile, `import {MemoryStore,memoryProjectKey,realPath} from '@staix/agent-mem';import {fileURLToPath} from 'node:url';const resolved=realPath(fileURLToPath(import.meta.resolve('@staix/agent-mem')));const project=memoryProjectKey(process.cwd());const store=new MemoryStore({memoryDir:process.env.AMEM_HOME,deferPromotions:true});try{const id=store.note({op:'note',project,scope:'project',tier:'long',kind:'contract',peer:'person',source:'person',text:${JSON.stringify(MARKER)},about:[]});console.log(JSON.stringify({id,project,resolved}));}finally{store.close();}\n`);
     const seed = object(JSON.parse(await ownedCommand(bun, [bun, "--smol", seedFile], projectDir, installedEnv))); assertInstalledModule(seed.resolved, installed, checkout); requireSmoke(/^[a-f0-9]{32}$/.test(seed.id) && typeof seed.project === "string", "installed API seed failed");
     const frame = (id: number, method: string, params: unknown) => JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-    const mcpInput = frame(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "installed-smoke", version: "1" } }) + JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n" + frame(3, "tools/list", {}) + frame(2, "tools/call", { name: "amem_search", arguments: { query: MARKER, includeCapture: false, limit: 5 } });
+    const mcpReady = frame(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "installed-smoke", version: "1" } }) + JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n";
+    const mcpInput = mcpReady + frame(3, "tools/list", {}) + frame(2, "tools/call", { name: "amem_search", arguments: { query: MARKER, includeCapture: false, limit: 5 } });
     assertMcpResult(await cli(["mcp"], mcpInput), metadata.version, seed.id, seed.project);
+    const skillUri = "skill://amem-recall/references/amem-adapter.md";
+    const skillsInput = mcpReady + frame(3, "skills/list", {}) + frame(4, "resources/read", { uri: skillUri });
+    const skillResponses = (await cli(["mcp", "--skills"], skillsInput)).trimEnd().split("\n").map(line => JSON.parse(line));
+    requireSmoke(skillResponses.find(row => row.id === 3)?.result?.skills?.length === 5, "installed MCP pilot did not list five skills");
+    const adapter = skillResponses.find(row => row.id === 4)?.result?.contents?.[0];
+    requireSmoke(adapter?.uri === skillUri && adapter.text === readFileSync(join(installed, "skills/_shared/amem-adapter.md"), "utf8"),
+      "installed MCP pilot did not serve the packaged shared adapter");
+
     const beforeAgy = snapshotPrivateHome(home), agyPlan = JSON.parse(await cli(["setup", "agy", "--json"]));
     assertHomeUnchanged(beforeAgy, snapshotPrivateHome(home));
     const agyFiles = assertAgySetupPreview(agyPlan, home, projectDir);
