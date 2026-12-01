@@ -4,7 +4,13 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Opt in to serving the five bundled skills and their supporting files with `amem mcp --skills`. Setup continues to register the server without the flag. Refs #700.
+
 ### Changed
+
+- Each packaged skill (`skills/amem-*/`) now ships `references/amem-adapter.md`, a byte copy of `skills/_shared/amem-adapter.md`, so a skill directory linked straight from the installed package reaches the adapter without a `..` path. The installer accepts only a copy equal to `_shared`, and its installed files and marker are unchanged. `amem mcp --skills` serves the same bytes without its `extra` adapter entry. The boundary check and a test fail on drift. Refs #709.
 
 - Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`). The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
 

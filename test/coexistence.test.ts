@@ -28,7 +28,7 @@ function release(root: string, version: string): string {
 test("manifest --json lists the package, the MCP tools with their read-only claims and the command table", async () => {
   const printed = JSON.parse(await runCli(["manifest", "--json"]));
   expect(printed).toEqual(manifest());
-  expect(printed).toMatchObject({ name: "@staix/agent-mem", version: VERSION, mcp: { server: "amem" } });
+  expect(printed).toMatchObject({ name: "@staix/agent-mem", version: VERSION, mcp: { server: "amem", skills: true } });
   const readOnly = ["search", "show", "timeline", "brief", "graph", "evidence", "vault_candidates", "capacity", "work_state_read"].map(name => `amem_${name}`);
   expect(printed.mcp.tools.filter((tool: unknown) => typeof tool === "object").sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name)))
     .toEqual(readOnly.sort().map(name => ({ name, readOnly: true })));

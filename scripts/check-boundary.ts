@@ -9,7 +9,7 @@ import { dependencyReach } from "./boundary-graph.ts";
 const root = realPath(resolve(import.meta.dir, "../src"));
 const failures: string[] = [];
 const manifest = JSON.parse(readFileSync(resolve(root, "../package.json"), "utf8")) as { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
-const runtimeDependencies = { "@staix/cli-output": "0.1.4", "@staix/mcp-stdio": "0.5.0" };
+const runtimeDependencies = { "@staix/cli-output": "0.1.5", "@staix/mcp-stdio": "1.1.0" };
 const declared = manifest.dependencies ?? {};
 if (Object.keys(declared).length !== Object.keys(runtimeDependencies).length
   || Object.entries(runtimeDependencies).some(([name, version]) => declared[name] !== version)
@@ -76,9 +76,17 @@ for (const name of ["_shared/amem-adapter.md", ...SKILL_NAMES.map(name => `${nam
   try { const st = lstatSync(resolve(skillsRoot, name)); if (!st.isFile() || st.isSymbolicLink()) throw Error(); }
   catch { failures.push(`${name}: required skill file missing or unsafe`); }
 }
+// #709: each packaged skill ships a byte-identical copy of the shared adapter, so a directly linked skill is self-contained.
 for (const name of SKILL_NAMES) {
-  try { lstatSync(resolve(skillsRoot, name, "references/amem-adapter.md")); failures.push(`${name}: injected adapter must not be in source`); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") failures.push(`${name}: cannot inspect injected adapter`); }
+  try {
+    const copy = resolve(skillsRoot, name, "references/amem-adapter.md"), st = lstatSync(copy);
+    if (!st.isFile() || st.isSymbolicLink()) failures.push(`${name}: references/amem-adapter.md is not a regular file; replace it with a regular-file copy of skills/_shared/amem-adapter.md`);
+    else if (!readFileSync(copy).equals(readFileSync(resolve(skillsRoot, "_shared/amem-adapter.md")))) failures.push(`${name}: references/amem-adapter.md differs from skills/_shared/amem-adapter.md; copy skills/_shared/amem-adapter.md over it`);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code, path = (error as NodeJS.ErrnoException).path;
+    if (code === "ENOENT" && path === resolve(skillsRoot, name, "references/amem-adapter.md")) failures.push(`${name}: references/amem-adapter.md missing; copy skills/_shared/amem-adapter.md into it`);
+    else failures.push(`${name}: cannot inspect ${path ?? "the packaged adapter"} (${code ?? String(error)}); make that path a readable regular file, then rerun bun scripts/check-boundary.ts`);
+  }
 }
 const reach = dependencyReach(root);
 failures.push(...reach.failures);

@@ -1,4 +1,5 @@
 import type { ServeOptions } from "@staix/mcp-stdio";
+import { fileURLToPath } from "node:url";
 import type { Readable, Writable } from "node:stream";
 import { MCP_FRAME_BYTES, MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 
@@ -35,6 +36,7 @@ export interface McpOptions {
   tools: McpHandlers;
   close?: () => void | Promise<void>;
   version?: string;
+  skills?: boolean;
   /** Host-only observation after a successful tool response reaches the write callback. Never implies delivery or citation. */
   onEmitted?: (tool: McpToolName, requestId: string | number, value: unknown) => void | Promise<void>;
 }
@@ -43,6 +45,8 @@ export function mcpServeOptions(options: McpOptions): ServeOptions {
     name: "amem", version: options.version ?? "unreleased", tools: MCP_TOOLS, handlers: options.tools,
     ...(options.input ? { input: options.input } : {}),
     ...(options.output ? { output: options.output } : {}),
+    // #709: each packaged skill carries references/amem-adapter.md itself, so no extra entry is needed (mcp-stdio refuses a colliding one).
+    ...(options.skills ? { skills: { dir: fileURLToPath(new URL("../skills/", import.meta.url)) } } : {}),
     limits: { frameBytes: MCP_FRAME_BYTES, resultBytes: MCP_RESULT_BYTES },
     failureText(error) {
       const full = typeof error === "object" && error !== null && (error as { code?: unknown }).code === "candidate_queue_full";

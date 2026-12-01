@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 /** Copy only the pinned runtime source into a fake install's nested node_modules. */
 export function installRuntimeFixtures(installRoot: string): void {
   const dependencies = [
-    ["@staix/cli-output", "0.1.4", import.meta.resolve("@staix/cli-output")],
-    ["@staix/mcp-stdio", "0.5.0", import.meta.resolve("@staix/mcp-stdio")],
+    ["@staix/cli-output", "0.1.5", import.meta.resolve("@staix/cli-output")],
+    ["@staix/mcp-stdio", "1.1.0", import.meta.resolve("@staix/mcp-stdio")],
   ] as const;
   for (const [name, version, entry] of dependencies) {
     const packageRoot = dirname(dirname(fileURLToPath(entry)));
