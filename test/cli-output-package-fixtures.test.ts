@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EXIT, Report, errorLine, errorSpans, lineSpans, markerCell, paint, resolveColor, terminalText, wrap, wrapSpans, type MarkerName } from "@staix/cli-output";
+import { EXIT, Report, cellWidth, errorLine, errorSpans, lineSpans, markerCell, paint, resolveColor, terminalText, wrap, wrapSpans, type MarkerName } from "@staix/cli-output";
 import { formatCliError } from "../src/cli.ts";
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.resolve("@staix/cli-output"))));
@@ -27,6 +27,9 @@ for (const c of read("error-line.json")) test(`installed error fixture: ${c.id}`
 for (const c of read("text.json")) test(`installed terminal-text fixture: ${c.id}`, () => {
   expect(terminalText(c.input, c.options)).toBe(c.expected);
   if (c.options === undefined) expect(formatCliError(new Error(c.input))).toBe(`amem: ${c.expected}`);
+});
+for (const c of read("width.json")) test(`installed cell width fixture: ${c.id}`, () => {
+  expect(cellWidth(c.text)).toBe(c.cells);
 });
 for (const c of read("wrap.json")) test(`installed wrap fixture: ${c.id}`, () => {
   expect(wrap(c.input, c.columns, c.hang, undefined, false, c.split ?? "grapheme")).toEqual(c.expected);
