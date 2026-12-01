@@ -8,7 +8,7 @@ const root = resolve(import.meta.dir, "..");
 const files = Object.keys(hookStageAnchors) as HookStageFile[];
 
 test("every stage anchor occurs exactly once in the current source tree", () => {
-  expect(files).toHaveLength(6);
+  expect(files).toHaveLength(7);
   expect(files.reduce((count, file) => count + hookStageAnchors[file].length, 0)).toBe(32);
   validateHookStageSources(root);
   const names = new Set<string>();
