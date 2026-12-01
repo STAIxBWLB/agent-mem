@@ -8,6 +8,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Placement sync reuses a validated publication read (v2 roots included) for one exact journal inventory token instead of decoding the plan again on every check, and a batch append reads its publication once for the whole batch. Every read still takes the inventory, and a changed stamp, a refusal or the end of the sync drops the memo. No file format, record or refusal change. Refs #462 (task 504).
 
+## 0.44.1
+
+### Added
+
+- The `v0.44.1` source tag includes language-neutral secret, deny-path and configured PII screening examples under `test/fixtures/screening-v1/`, with a SHA-256 manifest for consumer conformance checks. Refs #705.
+
+### Changed
+
+- Reopening a generation index skips the foreign replay rebuild when the active view has no realm for the shard and its foreign tables are empty. The on-disk format is unchanged. Refs #462.
+
 ## 0.44.0
 
 ### Changed
