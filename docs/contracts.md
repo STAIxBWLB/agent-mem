@@ -241,6 +241,25 @@ For incremental v2/v3 indexing, a new prune or a row named by a prune triggers t
 Review regression map: `generation-read-amendments.test.ts` covers malformed counts, zero-Git reads, measured hash/I/O bounds, index recreation and dual-source settlement; `generation-settle.test.ts` covers held legacy promotion/settlement refusal; `shared-v1-sync-git.test.ts` preserves caller Git configuration; `generation-plan-file.test.ts` covers descriptor pinning and bounded reads; `generation-status.test.ts` covers skipped-row receipts and stable JSON. Migration crash-boundary tests live in `generation-migrate.test.ts`. `generation-index.test.ts` covers the #466 settlement publication count, the stored foreign stamp, incremental-versus-rebuild equality including `generation_state`, the fail-closed revalidation of a damaged committed proof on an unchanged frontier, and the locked-read ceiling; `curated-stale-publication.test.ts` covers that a shared-v1 and a generation home never republish a brief from an index their handle could not update. C05 compares all authored segment bytes and repeats search/count masking across rollback. The [2K/20K read receipt](bench/p9-generation-read.md) retains every measured sample and its harness/source digests.
 
 
+## MCP skills pilot
+
+Run `amem mcp --skills` to serve the five bundled skills over stdio. Setup keeps
+registering `amem mcp` without the flag and installing the same skill files.
+`amem manifest --json` reports support as `mcp.skills: true`. The server reads
+from the package's skills directory and adds the shared adapter at
+`references/amem-adapter.md` in each skill. Discovery and resource reads do
+not invoke memory tools or write read-call telemetry.
+
+The pilot still needs a person-run gate in an eligible interactive Claude Code
+session. For Team and Enterprise, managed settings must set
+`disableDirectMcpSkills` to `false`. Record the host version and discovery
+requests from `claude --debug=mcp`, how `/amem:amem-recall` appears alongside
+the installed skill and whether it loads unprompted. Compare `/context` in
+fresh sessions with and without the flag. Record the prompts on first load
+and after an update, the effect of a `Skill(mcp__amem__*)` allow rule, and any
+difference in approval for the `amem` CLI steps. Post the results in #700 for
+the owner's decision. The pilot does not write permission rules or host config.
+
 ## MCP candidate reads (#13, task #209)
 
 `amem_search`, `amem_timeline` and `amem_show` do not refuse because a tier exceeds 5,000 rows. They read at most 256 candidate bodies per SQL keyset page. Exact startup-bound project identity, `since`, chronological/anchor ordering and the query predicate run inside the derived query. Curated relations still fold over complete lifecycle metadata so forgetting, supersession, promotion, expiry and generation masks retain their existing semantics; only candidate bodies are materialized. Cold curated FTS reconstruction streams bodies into the existing derived cache.

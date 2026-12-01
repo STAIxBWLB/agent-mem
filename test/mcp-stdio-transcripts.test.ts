@@ -37,8 +37,10 @@ for (const name of ["core", "agent-mem", "agent-mem-protocol"]) test(`published 
 
 test("current amem schemas and stdio settings pass the package conformance cases for both eras", async () => {
   for (const tool of MCP_TOOLS) expect(schemaError(tool.inputSchema), tool.name).toBeUndefined();
-  const results = await runConformance(amem);
-  for (const result of results) expect(result.actual, result.id).toBe(result.expected);
+  for (const options of [amem, mcpServeOptions({ tools: handlers, version: "fixture", skills: true })]) {
+    const results = await runConformance(options);
+    for (const result of results) expect(result.actual, result.id).toBe(result.expected);
+  }
 });
 
 test.each(["2025-06-18", "2025-11-25", "2026-07-28"])("amem handler failures and emission observations are stable in %s", async protocol => {

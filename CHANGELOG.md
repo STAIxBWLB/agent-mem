@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Opt in to serving the five bundled skills and their supporting files with `amem mcp --skills`. Setup continues to register the server without the flag. Refs #700.
+
 ### Changed
 
 - Placement sync reuses the current inventory scan for synchronous journal reservation checks and calculates reserved names from a read-only frontier. Write-boundary token checks remain in place. Refs #462 (task 510).

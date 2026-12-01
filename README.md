@@ -49,6 +49,8 @@ Run `amem --help` or `amem <command> --help` for every option.
 
 ## MCP tools
 
+Run `amem mcp --skills` to opt in to [serving bundled skills over MCP](docs/contracts.md#mcp-skills-pilot).
+
 <!-- facts:mcp-tools -->
 12 tools, generated from `MCP_TOOLS` in `src/mcp.ts`:
 
