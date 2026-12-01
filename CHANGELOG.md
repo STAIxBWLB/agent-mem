@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- The release tag includes language-neutral secret, deny-path and configured PII screening examples under `test/fixtures/screening-v1/`, with a SHA-256 manifest for consumer conformance checks. Refs #705.
+
 ## 0.44.0
 
 ### Changed
