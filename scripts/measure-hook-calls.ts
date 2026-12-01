@@ -271,7 +271,7 @@ function summarizeWorker(samples: CallSample[], control: CallSample[]) {
   return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, withPreload, withoutPreload,
     overhead: Math.round((withPreload - withoutPreload) * 100) / 100, timings,
     controlCaptured: control.filter(sample => sample.captureRowsAfter === 1).length,
-    controlPending: control.filter(sample => sample.spoolAfter === 1).length,
+    controlPending: control.filter(sample => sample.spoolAfter !== 0).length,
     controlStdoutNonempty: control.filter(sample => sample.stdout !== "").length };
 }
 
@@ -291,6 +291,9 @@ function selfCheck(): void {
     stages["other native spawns (count)"], stages["other native spawns (ms)"]], [2, 4, 1, 3]);
   deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
   deepStrictEqual(summarize([sample]).unattributedP50, 13);
+  deepStrictEqual(summarizeWorker([sample], [0, 1, 2, undefined].map(spoolAfter => ({
+    ...sample, spoolAfter,
+  }))).controlPending, 3);
   const session: CallSample = { ...sample, event: "SessionStart", marks: [
     mark("parent-project-start", 1, 2), mark("identity-start", 1, 3),
     mark("identity-reaped", 1, 6), mark("parent-project-done", 1, 8),
