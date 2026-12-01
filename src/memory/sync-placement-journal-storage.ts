@@ -678,6 +678,10 @@ function reservedPublicationJournalNames(p: Paths, found: ReturnType<typeof inve
   if (canonicalJSON([p.dir, inventory(p).token]) === token) reservedNamesMemo = { token, names: [...names] };
   return names;
 }
+/** #511: the reserved journal names for the current inventory, for the memo-equivalence test only. */
+export function placementReservedJournalNames(home: string, epochHash: string): string[] {
+  return protectedIO(() => { const p = paths(home, epochHash); return reservedPublicationJournalNames(p, inventory(p)); });
+}
 function reservationFrontier(p: Paths, token: string) {
   if (p.window.pending) fail("checkpoint-pending");
   // Reservation arithmetic needs no mutable projection or journal records.

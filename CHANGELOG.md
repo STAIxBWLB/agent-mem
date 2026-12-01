@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
+- Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`). The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
+
 - Placement sync reuses the current inventory scan for synchronous journal reservation checks and calculates reserved names from a read-only frontier. Write-boundary token checks remain in place. Refs #462 (task 510).
 
 - Placement sync reuses a validated live-window publication read (v2 roots included, without archived decision references) for one exact journal inventory token instead of decoding the plan again on every check, and a batch append reads its publication once for the whole batch. Every read still takes the inventory, and a changed stamp, a refusal or the end of the sync drops the memo. No file format, record or refusal change. Refs #462 (task 504).
