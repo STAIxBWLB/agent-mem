@@ -27,6 +27,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **Agent-hub.** Agent-hub 0.51.0 refuses this agent-mem because its recovery check requires matching cli-output pins, as it did when agent-mem 0.42.0 raised that pin. Use an agent-hub release that pins cli-output 0.1.5.
 - **MCP.** The same 12 tools are available. Serving bundled skills requires `amem mcp --skills`. The exact `@staix/mcp-stdio` pin is 1.1.0.
 - **CLI output.** The stray ESC fix preserves well-formed Unicode. Output defaults stay the same.
+- **Skills and setup.** Each packaged skill carries `references/amem-adapter.md`, a byte copy of the shared adapter in `_shared` (#709), so a skill directory linked from the package is self-contained. `amem setup` installs the same files and `.amem-skill.json` marker as 0.44.1.
 - **Storage and formats.** No on-disk format, index version or format-floor change.
 
 ## 0.44.1
