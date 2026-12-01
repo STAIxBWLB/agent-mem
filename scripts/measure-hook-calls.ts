@@ -42,7 +42,7 @@ const record=(row)=>{if(child)appendFileSync(file,JSON.stringify(row)+'\\n');els
 const note=(stage,id,outcome)=>record({child,stage,id,outcome,at:performance.timeOrigin+performance.now()});
 if(!child)process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
 record({child,stage:'boot',at:bootAt});globalThis.__amemHookStage=note;note('preload');
-Bun.plugin({name:'hook-call-marks',setup(b){b.onLoad({filter:/[/]src[/](hooks|hook-spool|hook-project|hook-project-receipt|hook-native|session-brief|session-brief-worker)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
+Bun.plugin({name:'hook-call-marks',setup(b){b.onLoad({filter:/[/]src[/](hooks|hook-spool|hook-project|hook-native|session-brief|session-brief-worker)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
  const rel=path.endsWith('/bin/amem.js')?'bin/amem.js':'src/'+path.slice(path.lastIndexOf('/src/')+5);
  try{return {loader:path.endsWith('.js')?'js':'ts',contents:instrument(rel,readFileSync(path,'utf8'))};}
  catch(error){appendFileSync(${JSON.stringify(failure)},String(error)+'\\n');throw error;}});}});

@@ -162,18 +162,3 @@ test("parent identity receipt is ephemeral and rejects changed bindings without 
   writeFileSync(join(f.cwd, ".git", "HEAD"), "invalid HEAD\n");
   expect(() => acceptHookProjectReceipt(receipt, options)).toThrow();
 });
-
-test("worker receipt entry preserves resolver binding refusals", async () => {
-  const { resolveHookProjectAsync } = await import("../src/hook-project.ts");
-  const { acceptHookProjectReceipt } = await import("../src/hook-project-receipt.ts");
-  const f = fixture();
-  const options = binding(f);
-  let receipt: import("../src/hook-project.ts").HookProjectReceipt | undefined;
-  await resolveHookProjectAsync({ ...options, onResolved: value => { receipt = value; } }, { rssKB: 0, rawRssKB: 0 });
-  expect(acceptHookProjectReceipt(receipt, options)).toBe(f.project);
-  expect(() => acceptHookProjectReceipt({ ...receipt, binary: "different" }, options)).toThrow("project receipt changed");
-  expect(() => acceptHookProjectReceipt(receipt, { ...options, scope: "different" })).toThrow("project scope changed");
-  expect(() => resolveHookProject({ ...options, scope: "different" })).toThrow("project scope changed");
-  expect(() => acceptHookProjectReceipt(receipt, { ...options, timeRemaining: () => 0 })).toThrow("project deadline");
-  expect(() => resolveHookProject({ ...options, timeRemaining: () => 0 })).toThrow("project deadline");
-});

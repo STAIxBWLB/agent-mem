@@ -2,9 +2,9 @@ import { combineRssSources } from "./hook-resources.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { hookGit } from "./hook-git.ts";
-import { prepareHookProjectBinding, type HookProjectBindingOptions, type HookProjectReceipt } from "./hook-project-receipt.ts";
-export { acceptHookProjectReceipt, type HookProjectReceipt } from "./hook-project-receipt.ts";
+import { hookGit, hookGitBinary } from "./hook-git.ts";
+import { hookCaptureScope } from "./hook-spool.ts";
+import { canonicalPath, realPath } from "./memory/platform.ts";
 import { memoryProjectKey, type ProjectGitRead } from "./memory/project.ts";
 import { memoryGitArgv, memoryGitEnv } from "./memory/platform.ts";
 import { hookNative, type HookNativeUsage } from "./hook-native.ts";
@@ -13,6 +13,8 @@ import { hookNative, type HookNativeUsage } from "./hook-native.ts";
 const SCHEMA = "agent-mem.hook-project/v1", CACHE_BYTES = 4096, CACHE_CWDS = 128;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 interface Binding { schema: typeof SCHEMA; cwd: string; scope: string; validity: string; binary: string; project: string }
+/** One-invocation parent/child transport, not an authentication token or a reusable cache. */
+export interface HookProjectReceipt { cwd: string; base: string; scope: string; validity?: string; binary: string; project: string }
 function read(file: string): Binding | undefined {
   let fd: number | undefined;
   try {
@@ -64,19 +66,59 @@ function publish(dir: string, file: string, value: Binding, maintain: boolean): 
   } catch { /* Derived cache I/O never changes a successfully resolved identity. */ }
   finally { if (temporary) try { rmSync(temporary, { force: true }); } catch { /* Cache cleanup stays advisory too. */ } }
 }
-interface ResolverOptions extends HookProjectBindingOptions { maintainCache?: boolean; gitRead?: ProjectGitRead; assertComplete?: () => void }
+interface ResolverOptions { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; gitRead?: ProjectGitRead; assertComplete?: () => void; env?: NodeJS.ProcessEnv }
 
 /** Prepare filesystem/cache binding once; suspended native reads replay only the shared resolver. */
 function prepareHookProject(options: ResolverOptions) {
-  const { cwd, base, binary, scope, validity, checkDeadline, verifyBinary, verify } = prepareHookProjectBinding(options);
+  const checkDeadline = () => {
+    const remaining = options.timeRemaining();
+    if (!Number.isFinite(remaining) || remaining <= 0) throw new Error("project deadline");
+  };
+  checkDeadline();
+  const cwd = realPath(options.cwd), base = canonicalPath(options.base), binary = hookGitBinary(options.env);
+  const scope = options.scope;
+  if (scope !== undefined && (!scope || hookCaptureScope(cwd, base) !== scope)) throw new Error("project scope changed");
+  const cwdStat = lstatSync(cwd);
+  const prefixConfig = join(dirname(dirname(binary.file)), "etc", "gitconfig");
+  // Unknown semantic scope cannot certify a reusable identity, but native Git can still
+  // resolve the current project for a read-only brief. Never read or publish cache in this case.
+  const validity = scope === undefined ? undefined : hookCaptureScope(cwd, base, true, prefixConfig);
   const dir = join(base, "hook-project"), named = lstatSync(dir, { throwIfNoEntry: false });
   const file = join(dir, `${hash(cwd)}.json`);
   const cached = scope !== undefined && (!named || named.isDirectory() && !named.isSymbolicLink() && !(named.mode & 0o077)) ? read(file) : undefined;
   const hit = cached?.cwd === cwd && cached.scope === scope && validity && cached.validity === validity && cached.binary === binary.revision && cacheableLocal(cwd, cached.project);
+  const verifyBinary = () => {
+    checkDeadline();
+    const currentBinary = hookGitBinary(options.env);
+    if (currentBinary.file !== binary.file || currentBinary.revision !== binary.revision) throw new Error("project binary changed");
+    checkDeadline();
+  };
+  const verify = () => {
+    verifyBinary();
+    // A known strong binding includes every semantic field. Only the uncached,
+    // unknown-validity case also needs its independent semantic scope check.
+    if (scope === undefined) {
+      const currentCwd = lstatSync(cwd);
+      if (realPath(options.cwd) !== cwd || currentCwd.dev !== cwdStat.dev || currentCwd.ino !== cwdStat.ino) throw new Error("project cwd changed");
+    } else {
+      const currentValidity = hookCaptureScope(cwd, base, true, prefixConfig);
+      if (currentValidity !== validity || !validity && hookCaptureScope(cwd, base) !== scope) throw new Error("project scope changed");
+    }
+    checkDeadline();
+  };
   return { binary, verifyBinary,
     receipt(project: string): HookProjectReceipt | undefined {
       verify();
       return scope === undefined ? undefined : { cwd, base, scope, validity, binary: binary.revision, project };
+    },
+    accept(value: unknown): string {
+      if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("project receipt unavailable");
+      const receipt = value as HookProjectReceipt;
+      if (Object.keys(receipt).some(key => !["cwd", "base", "scope", "validity", "binary", "project"].includes(key))
+        || receipt.cwd !== cwd || receipt.base !== base || receipt.scope !== scope || scope === undefined
+        || receipt.validity !== validity || receipt.binary !== binary.revision || typeof receipt.project !== "string"
+        || !receipt.project || Buffer.byteLength(receipt.project) > 64 * 1024) throw new Error("project receipt changed");
+      verify(); return receipt.project;
     },
     resolve(gitRead: ProjectGitRead, assertComplete?: () => void): string {
     checkDeadline();
@@ -101,6 +143,11 @@ function prepareHookProject(options: ResolverOptions) {
 export function resolveHookProject(options: ResolverOptions): string {
   const prepared = prepareHookProject(options);
   return prepared.resolve(options.gitRead ?? hookGit(options.timeRemaining, prepared.binary.file), options.assertComplete);
+}
+
+/** Revalidate a fresh result delivered by our parent, without launching a native child. */
+export function acceptHookProjectReceipt(value: unknown, options: ResolverOptions): string {
+  return prepareHookProject(options).accept(value);
 }
 
 /** A local key's superproject chain depends on outer Git indexes. Cache only ordinary

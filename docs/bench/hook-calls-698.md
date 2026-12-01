@@ -126,11 +126,7 @@ The remaining miss/hit differences are unexplained. The experiment assigns no pa
 
 ## Launch inventory
 
-`bun scripts/measure-hook-calls.ts --inventory
-# T2 worker stages and no-preload controls, with a fresh TMPDIR
-run_tmp=$(mktemp -d /tmp/amem505.XXXXXX)
-TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --worker-stages --runs 15
-rmdir "$run_tmp"` calls `planSetup(target, "preview")` for every `SETUP_TARGETS` entry in a private home (nothing applied). File-written MCP entries come from the apply paths in src/setup.ts:603-615 and src/setup-opencode.ts:14.
+`bun scripts/measure-hook-calls.ts --inventory` calls `planSetup(target, "preview")` for every `SETUP_TARGETS` entry in a private home (nothing applied). File-written MCP entries come from the apply paths in src/setup.ts:603-615 and src/setup-opencode.ts:14.
 
 | Host | Launch | Carries --smol |
 |---|---|---|
@@ -174,7 +170,7 @@ The worker static module load was 23.32-23.96 ms and drain/capture was 18.03-22.
 
 ## T2 receipt validation prototype
 
-The worker imports receipt validation through a narrower entry. The resolver and worker share the same binding checks. The source graph trace found two removable modules, the full resolver and native supervisor, before adding the smaller shared receipt module. Most static dependencies remain reachable through the spool and capture paths. The import graph therefore offered little headroom against the roughly 25 ms needed for AC2.
+The prototype moved worker receipt validation to a narrower entry shared with the resolver. The mixed A/B timing results did not justify a product change, so the split was reverted and is not being merged. The source graph trace found two removable modules, the full resolver and native supervisor, before adding the smaller shared receipt module. Most static dependencies remain reachable through the spool and capture paths. The import graph therefore offered little headroom against the roughly 25 ms needed for AC2.
 
 The Linux benchmark host ran a same-checkout comparison with Bun 1.4.4 and fresh small TMPDIRs. Candidate `3120c268` ran first, then the baseline snapshot `846ed11` ran with the same harness and its matching anchors. Wall time is p50 of 15 installed calls with no preload per row. Timing controls ran 15 instrumented calls per row in alternating order with the uninstrumented calls. Deadline timer and accepted capture reply counts come from those instrumented calls. The no-preload calls report durable capture DB rows and pending spool counts. They do not expose the deadline timer.
 
@@ -187,7 +183,7 @@ The Linux benchmark host ran a same-checkout comparison with Bun 1.4.4 and fresh
 | UserPromptSubmit | miss | 100.26 / 100.82 | 23.86 / 23.53 | 4 / 6 | 11 / 9 | 15/15 / 15/15 |
 | UserPromptSubmit | hit | 93.63 / 94.72 | 23.59 / 23.13 | 0 / 0 | 15 / 15 | 15/15 / 15/15 |
 
-All 90 uninstrumented calls in each variant persisted one capture row, left no pending spool publications, and emitted no stdout. Wall medians improved in three rows and increased in three. No row reached a 25% reduction. AC2 stays open. Reap is too short to close the gap. Further work would need a separately reviewed plan for the drain path and its process isolation and RSS implications.
+All 90 uninstrumented calls in each variant persisted one capture row, left no pending spool publications, and emitted no stdout. Wall medians improved in three rows and increased in three. No row reached a 25% reduction. AC2 stays open. Reap is too short to close the gap. Moving the drain into the hook process requires its own owner decision and reviewed plan for process isolation, deadline kills and R2 RSS.
 
 On the same Linux checkout, the existing seven-event fixture comparator matched the baseline and candidate in both installed launcher and direct modes. Each comparison included 11 file paths, 10 selected capture DB rows and seven stdout results. This compares normalized observations from the fixture. The no-preload per-call sets above had empty active and reserve spools after every call.
 
@@ -195,15 +191,12 @@ Both variants passed the Linux `measure-hooks-budget.ts` R1 and R2 gates. The pl
 
 ## Commands
 
-```
+```sh
 bun scripts/measure-hook-calls.ts --self-check
 bun scripts/measure-hook-calls.ts --startup-gap --runs 15
-run_tmp=$(mktemp -d /tmp/amem699.XXXXXX)
-TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --runs 15
-rmdir "$run_tmp"
 bun scripts/measure-hook-calls.ts --inventory
-# T2 worker stages and no-preload controls, with a fresh TMPDIR
-run_tmp=$(mktemp -d /tmp/amem505.XXXXXX)
+run_tmp=$(mktemp -d /tmp/amem-hooks.XXXXXX)
+TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --runs 15
 TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --worker-stages --runs 15
 rmdir "$run_tmp"
 ```
