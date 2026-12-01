@@ -80,6 +80,7 @@ function renewalIntentObjects(home:string):{count:number;token:unknown[]} {
   return{count:token.length,token};
 }
 function inventory(p: Paths): { files: Map<string, BigIntStats>; token: string; renewalObjects:number } {
+  if (!placementInventoryProbe.enabled) return inventoryScan(p);
   const started = performance.now();
   try { return inventoryScan(p); } finally { const ms = performance.now() - started; placementInventoryProbe.scans++; placementInventoryProbe.totalMs += ms; if (ms > placementInventoryProbe.maxMs) placementInventoryProbe.maxMs = ms; }
 }
@@ -661,8 +662,8 @@ function reserveJournalNames(root: PlacementPublicationRoot, read: Readonly<Pick
 function dropTokenMemos(): void { journalSnapshot = undefined; reservedNamesMemo = undefined; publicationMemo = undefined; }
 /** #504: decode counters for tests and the isolated measurement; never part of a result. */
 export const placementStorageDecodes = { snapshot: 0, publication: 0 };
-/** Diagnostic inventory scan timing only (#511 measurement); no decision reads it. */
-export const placementInventoryProbe = { scans: 0, totalMs: 0, maxMs: 0 };
+/** Diagnostic inventory scan timing (#511 measurement), off unless the bench script enables it; no decision reads it. */
+export const placementInventoryProbe = { enabled: false, scans: 0, totalMs: 0, maxMs: 0 };
 /** #504: the publication memo's current size, for the isolated measurement. Serializes the memo, so only tests and scripts call it. */
 export function placementPublicationMemoStats(): { entries: number; bytes: number } {
   if (!publicationMemo) return { entries: 0, bytes: 0 };

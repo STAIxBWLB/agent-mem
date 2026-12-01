@@ -119,6 +119,7 @@ try {
 async function measurePair(f: Awaited<ReturnType<typeof createPlacementInspectionFixture>>, rows: number, realmBytes: number): Promise<void> {
   const { placementInventoryProbe: counters } = await import("../src/memory/sync-placement-journal-storage.ts");
   const { GenerationIndex } = await import("../src/memory/generation-index.ts");
+  counters.enabled = true;
   const proto = GenerationIndex.prototype as unknown as { index: (...args: unknown[]) => unknown };
   const index = proto.index, transactions: number[] = [];
   proto.index = function (this: unknown, ...args: unknown[]) { const start = performance.now(); try { return index.apply(this, args); } finally { transactions.push(performance.now() - start); } };
