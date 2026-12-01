@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.45.0
+
 ### Added
 
 - Opt in to serving the five bundled skills and their supporting files with `amem mcp --skills`. Setup continues to register the server without the flag. Refs #700.
@@ -15,6 +17,17 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Placement sync reuses the current inventory scan for synchronous journal reservation checks and calculates reserved names from a read-only frontier. Write-boundary token checks remain in place. Refs #462 (task 510).
 
 - Placement sync reuses a validated live-window publication read (v2 roots included, without archived decision references) for one exact journal inventory token instead of decoding the plan again on every check, and a batch append reads its publication once for the whole batch. Every read still takes the inventory, and a changed stamp, a refusal or the end of the sync drops the memo. No file format, record or refusal change. Refs #462 (task 504).
+
+### Fixed
+
+- Pin `@staix/cli-output` to 0.1.5 so terminal output removes a stray ESC and the complete following character, including characters outside the Basic Multilingual Plane. Refs STAIxBWLB/cli-output#44.
+
+### Compatibility with N-1 (0.44.1)
+
+- **Agent-hub.** Agent-hub 0.51.0 refuses this agent-mem because its recovery check requires matching cli-output pins, as it did when agent-mem 0.42.0 raised that pin. Use an agent-hub release that pins cli-output 0.1.5.
+- **MCP.** The same 12 tools are available. Serving bundled skills requires `amem mcp --skills`. The exact `@staix/mcp-stdio` pin is 1.1.0.
+- **CLI output.** The stray ESC fix preserves well-formed Unicode. Output defaults stay the same.
+- **Storage and formats.** No on-disk format, index version or format-floor change.
 
 ## 0.44.1
 
