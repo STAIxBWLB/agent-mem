@@ -12,12 +12,12 @@ import { measureSyncPlacementWriters } from "../src/memory/sync-placement-writer
 import { SegmentReader } from "../src/memory/bridge.ts";
 import { createPlacementInspectionFixture, inspectionNote } from "../test/fakes/sync-placement-inspection.ts";
 
-const runLarge = process.argv.includes("--run-large"), runV1 = process.argv.includes("--run-v1");
+const runLarge = process.argv.includes("--run-large"), runV1 = process.argv.includes("--run-v1"), runPair = process.argv.includes("--pair");
 const attribute = process.argv.includes("--attribute");
 const gapsOut = process.argv.find(value => value.startsWith("--gaps-out="))?.slice("--gaps-out=".length);
 // #462: the reported floor, so a stretch that dropped under the 250 ms bound can still be named and attributed.
 const gapFloor = Number(process.argv.find(value => value.startsWith("--gap-ms="))?.slice("--gap-ms=".length) ?? 250);
-if (!runLarge && !runV1) throw Error("Pass --run-large or --run-v1 to run an isolated placement measurement.");
+if (!runLarge && !runV1 && !runPair) throw Error("Pass --run-large or --run-v1 to run an isolated placement measurement.");
 if (attribute && !gapsOut) throw Error("--attribute requires --gaps-out=<file> to hold the #470 gap windows.");
 if (runV1) {
   const legacy = await createPlacementInspectionFixture({ seed(store, project) {
@@ -43,8 +43,8 @@ if (runV1) {
     if (!result.ok || callbacks < 100 || maximum >= 250) throw Error("The v1 journal loop did not meet the fixture's 250ms bound.");
   } finally { legacy.close(); }
 }
-if (runLarge) {
-const ROWS = 8000, TOKENS = 100, MIN_REALM_BYTES = 200 * 1024 * 1024;
+if (runLarge || runPair) {
+const ROWS = Number(process.argv.find(value => value.startsWith("--rows="))?.slice("--rows=".length) ?? (runPair ? 4000 : 8000)), TOKENS = 100, MIN_REALM_BYTES = 200 * 1024 * 1024;
 const ownRoot = fileURLToPath(new URL("..", import.meta.url));
 const value = (i: number) => Array.from({ length: TOKENS }, (_, j) => createHash("sha256").update(`synthetic ${i} ${j}`).digest("hex")).join(" ");
 const f = await createPlacementInspectionFixture({
@@ -72,6 +72,7 @@ try {
     return readdirSync(dir).reduce((sum, name) => sum + size(join(dir, name)), 0);
   };
   const realmBytes = size(shardDir(f.home, f.project));
+  if (runPair) { try { await measurePair(f, ROWS, realmBytes); } finally { f.close(); } process.exit(0); }
   if (realmBytes < MIN_REALM_BYTES) throw Error(`Generated realm is ${realmBytes} bytes, below the ${MIN_REALM_BYTES}-byte measurement requirement.`);
   let phase = "startup", last = performance.now(), maximum = 0;
   const started = last;
@@ -108,4 +109,38 @@ try {
     console.log(`attribution: ${gaps.length} gap window(s) written to ${gapsOut}`);
   }
 } finally { f.close(); }
+}
+
+/**
+ * #511 step 1: the completing two-pass pair on the same synthetic rows. Each wall gap over the floor is reported with
+ * the inventory scans it enclosed, and every GenerationIndex transaction is timed on its own, so an atomic span can be
+ * named apart from the fenced work around it. Diagnostic only; it changes no decision.
+ */
+async function measurePair(f: Awaited<ReturnType<typeof createPlacementInspectionFixture>>, rows: number, realmBytes: number): Promise<void> {
+  const { placementInventoryProbe: counters } = await import("../src/memory/sync-placement-journal-storage.ts");
+  const { GenerationIndex } = await import("../src/memory/generation-index.ts");
+  const proto = GenerationIndex.prototype as unknown as { index: (...args: unknown[]) => unknown };
+  const index = proto.index, transactions: number[] = [];
+  proto.index = function (this: unknown, ...args: unknown[]) { const start = performance.now(); try { return index.apply(this, args); } finally { transactions.push(performance.now() - start); } };
+  const round = (value: number) => Math.round(value * 100) / 100;
+  try {
+    for (const pass of ["pass1", "pass2"]) {
+      let phase = `${pass}:startup`, last = performance.now(), scans = counters.scans, scanMs = counters.totalMs, maximum = 0;
+      const gaps: { phase: string; ms: number; scans: number; scanMs: number }[] = [], started = last, txStart = transactions.length;
+      const sample = () => { const now = performance.now(), gap = now - last; last = now; maximum = Math.max(maximum, gap);
+        if (gap > gapFloor) gaps.push({ phase, ms: round(gap), scans: counters.scans - scans, scanMs: round(counters.totalMs - scanMs) });
+        scans = counters.scans; scanMs = counters.totalMs; };
+      const timer = setInterval(sample, 10), progress = new SyncProgress({ intervalMs: 0, sink: value => { phase = `${pass}:${value.phase}`; } });
+      counters.maxMs = 0;
+      let result;
+      try { result = await syncMemory(f.store, { ...f.opts(), progress }); await new Promise<void>(resolve => setImmediate(resolve)); sample(); }
+      finally { clearInterval(timer); }
+      const tx = transactions.slice(txStart);
+      console.log(JSON.stringify({ pass, rows, realmBytes, elapsedMs: Math.round(performance.now() - started), maximumGapMs: round(maximum), gapThresholdMs: gapFloor, gaps,
+        inventoryMaxMs: round(counters.maxMs), indexTransactions: tx.length, indexTransactionMaxMs: tx.length ? round(Math.max(...tx)) : null,
+        result: { ok: result.ok, cause: result.failure?.cause ?? null } }));
+      if (!result.ok) throw Error(`${pass} did not complete: ${result.failure?.cause ?? result.error}`);
+      if (pass === "pass1") f.store.note(inspectionNote("#511 second-pass row", f.project));
+    }
+  } finally { proto.index = index; }
 }
