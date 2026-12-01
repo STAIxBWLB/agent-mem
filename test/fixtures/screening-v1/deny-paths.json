@@ -155,5 +155,20 @@
     "path": "repo/.env.template/ordinary.txt",
     "extra": [],
     "denied": false
+  },
+  {
+    "path": "repo/nested/EXAMPLE.PEM",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.ENV",
+    "extra": [],
+    "denied": false
+  },
+  {
+    "path": "repo/nested/.MARU/secrets/fixture.txt",
+    "extra": [],
+    "denied": false
   }
 ]

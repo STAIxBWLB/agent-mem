@@ -43,6 +43,8 @@ const piiInputs = [
   { text: "restricted standalone", patterns: [] },
   { text: "", patterns: ["restricted"] },
   { text: "A ＲＥＳＴＲＩＣＴＥＤ marker", patterns: ["restricted"] },
+  { text: "A restri‍cted marker", patterns: ["restricted"] },
+  { text: "Sample region\\zone", patterns: ["region/zone"] },
   { text: "sample: intraPhrase", patterns: ["unused", "TRAPHR"] },
   { text: "sample: intra phrase", patterns: ["intraphrase"] },
 ];
@@ -100,6 +102,9 @@ function denyFixtures() {
     { path: "repo/nested/fixture.txt", extra: ["STED/FI"] },
     { path: "repo/nested/fixture.txt", extra: ["", "restricted"] },
     { path: "repo/.env.template/ordinary.txt", extra: [] },
+    { path: "repo/nested/EXAMPLE.PEM", extra: [] },
+    { path: "repo/nested/.ENV", extra: [] },
+    { path: "repo/nested/.MARU/secrets/fixture.txt", extra: [] },
   ].map(row => ({ ...row, denied: isDenied(row.path, row.extra) }))];
 }
 
@@ -118,7 +123,7 @@ export function renderScreeningFixtures(): Record<string, string> {
   // on the current examples cannot hide a rule edit.
   const rules = [
     [screen, ["SECRETS", "looksSecret"]],
-    [platform, ["DENY_NAMES", "DENY_SEGMENTS", "hasSegment", "isDenied"]],
+    [platform, ["DENY_NAMES", "DENY_SEGMENTS", "denyNamePatterns", "hasSegment", "isDenied"]],
     [policy, ["fold", "literals", "personal"]],
   ] as const;
   const rulesSha256 = sha256(json(rules.flatMap(([file, names]) => names.map(name => declaration(file, name).getText(file)))));
