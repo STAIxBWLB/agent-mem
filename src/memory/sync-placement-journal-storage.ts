@@ -568,18 +568,19 @@ function referencedDecision(p: Paths, root: PlacementPublicationRoot, descriptor
   return { ...chunk, index: descriptor.index };
 }
 /**
- * #504 (Refs #462): validated publication reads for one exact inventory token, by attempt. The token covers every journal
- * object and parent (dev, ino, size, mtimeNs, ctimeNs), the window resolver's token and the frozen epoch metadata, so it
- * covers every file a read decodes, archived and referenced decision chunks included. Every call still runs inventory;
+ * #504 (Refs #462): validated live-window publication reads for one exact inventory token, by attempt. The token covers
+ * live objects and parent identities, the window resolver's token and frozen epoch metadata. Archived attempts and
+ * live bundles with archived decision owners still verify sealed members on every read. Each live call runs inventory;
  * only the decode and validation are reused. Stored only when the token read before and after the decode matches, dropped
  * when the token moves, on any refused or failed read and when a sync releases its caches. formats.json is outside the
  * token, so a hit on a v2 root rechecks the decision-reuse floor exactly as a decode would.
- * ponytail: one token generation per process, bounded by the 256-object journal; key by content digests if a same-stamp
+ * ponytail: one token generation per process, bounded by the 256-object live window; key by content digests if a same-stamp
  * rewrite must be caught.
  */
 let publicationMemo: { token: string; reads: Map<string, PlacementPublicationStored> } | undefined;
 const detachPublication = (read: PlacementPublicationStored): PlacementPublicationStored => ({ ...read, bundle: freeze(read.bundle), facts: structuredClone(read.facts) });
 function publicationRead(p: Paths, attemptHash: string): PlacementPublicationStored {
+  if (p.window.catalog.has(attemptHash)) return publicationReadUncached(p, attemptHash);
   const token = canonicalJSON([p.dir, inventory(p).token]);
   if (publicationMemo && publicationMemo.token !== token) publicationMemo = undefined;
   const hit = publicationMemo?.reads.get(attemptHash);
@@ -588,7 +589,8 @@ function publicationRead(p: Paths, attemptHash: string): PlacementPublicationSto
     return detachPublication(hit);
   }
   const read = publicationReadUncached(p, attemptHash);
-  if (canonicalJSON([p.dir, inventory(p).token]) === token) {
+  const usesArchive = read.bundle.root.chunks.some(chunk => chunk.ownerAttemptHash && p.window.catalog.has(chunk.ownerAttemptHash));
+  if (!usesArchive && canonicalJSON([p.dir, inventory(p).token]) === token) {
     if (publicationMemo?.token !== token) publicationMemo = { token, reads: new Map() };
     publicationMemo.reads.set(attemptHash, detachPublication(read));
   }
