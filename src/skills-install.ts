@@ -83,10 +83,16 @@ function packageTree(packageRoot: string, name: string): Tree {
   safeInput(join(packageRoot, "skills", name));
   safeInput(join(packageRoot, "skills", "_shared", "amem-adapter.md"));
   const files = tree(join(packageRoot, "skills", name));
-  if (files.has(markerName) || files.has("references/amem-adapter.md")) throw new Error("reserved packaged file");
+  if (files.has(markerName)) throw new Error("reserved packaged file");
   const adapter = join(packageRoot, "skills", "_shared", "amem-adapter.md"), st = lstatSync(adapter);
-  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes || files.size >= maxFiles) throw new Error("invalid adapter");
-  files.set("references/amem-adapter.md", readFileSync(adapter));
+  const packaged = files.get("references/amem-adapter.md");
+  if (!st.isFile() || st.isSymbolicLink() || st.size > maxBytes || (!packaged && files.size >= maxFiles)) throw new Error("invalid adapter");
+  const shared = readFileSync(adapter);
+  // #709: each packaged skill ships its own copy so a directly linked skill is self-contained; it must equal _shared.
+  if (packaged && !packaged.equals(shared))
+    // refusal-by-design: world-action reinstalling the npm package restores the packaged skill files
+    throw new Error(`packaged ${name}/references/amem-adapter.md differs from skills/_shared/amem-adapter.md; reinstall the amem package to restore matching files`);
+  files.set("references/amem-adapter.md", shared);
   return files;
 }
 function writeTree(dir: string, files: Tree, version: string): void {

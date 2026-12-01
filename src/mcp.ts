@@ -45,10 +45,8 @@ export function mcpServeOptions(options: McpOptions): ServeOptions {
     name: "amem", version: options.version ?? "unreleased", tools: MCP_TOOLS, handlers: options.tools,
     ...(options.input ? { input: options.input } : {}),
     ...(options.output ? { output: options.output } : {}),
-    ...(options.skills ? { skills: {
-      dir: fileURLToPath(new URL("../skills/", import.meta.url)),
-      extra: { "references/amem-adapter.md": fileURLToPath(new URL("../skills/_shared/amem-adapter.md", import.meta.url)) },
-    } } : {}),
+    // #709: each packaged skill carries references/amem-adapter.md itself, so no extra entry is needed (mcp-stdio refuses a colliding one).
+    ...(options.skills ? { skills: { dir: fileURLToPath(new URL("../skills/", import.meta.url)) } } : {}),
     limits: { frameBytes: MCP_FRAME_BYTES, resultBytes: MCP_RESULT_BYTES },
     failureText(error) {
       const full = typeof error === "object" && error !== null && (error as { code?: unknown }).code === "candidate_queue_full";
