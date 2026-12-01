@@ -961,7 +961,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F15: one read-only report; see src/memory/doctor.ts for exactly what "read-only" covers.
     const where = resolveMemoryHome();
     if (purgePending(where.home)) {
-      const purge = { status: "pending", file: PURGE_INTENT_FILE,
+      const { readPurgeState } = await import("./memory/purge-generation.ts");
+      let phase: "prepared" | undefined;
+      try { phase = readPurgeState(where.home)?.phase; } catch { /* Unreadable evidence still blocks admission. */ }
+      const purge = { status: "pending", file: PURGE_INTENT_FILE, ...(phase ? { phase } : {}),
         next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
       return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
     }

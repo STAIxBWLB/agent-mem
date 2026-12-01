@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { amemReaderVersion, assertPurgeFormatFloors } from "../src/memory/formats.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePublicationRefusal } from "../src/memory/purge-intent.ts";
+import { readPurgeState, writePurgeState } from "../src/memory/purge-generation.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { withPlacementActivationFences, writePurgePublicationBlock } from "../src/memory/sync-placement-activation-locks.ts";
@@ -32,8 +33,16 @@ test("the publication block outlives the pending intent and cannot be bypassed b
     try {
       await expect(withPlacementActivationFences(home, [], async () => { throw new Error("unexpected admission"); })).rejects.toThrow("live readers");
     } finally { lease(); }
-    await withPlacementActivationFences(home, [], async mutation => {
-      writeFileSync(intent, "{}", { mode: 0o600 });
+    await withPlacementActivationFences(home, [], async (mutation, owner) => {
+      const input = {
+        source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64),
+          writerRevision: "d".repeat(64), journal: "e".repeat(64) },
+        successor: { generation: "f".repeat(32), epoch: "0".repeat(64) }, planSeal: "1".repeat(64),
+      };
+      const prepared = writePurgeState(home, input, owner);
+      expect(readPurgeState(home)).toEqual(prepared);
+      expect(() => writePurgeState(home, input, owner)).toThrow("Local purge intent");
+      expect(() => registerReaderLease(home)).toThrow(PURGE_PENDING);
       writePurgePublicationBlock(home, mutation);
     });
     expect(purgePublicationRefusal(home)).toBe(PURGE_PENDING);

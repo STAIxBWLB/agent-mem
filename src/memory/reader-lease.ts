@@ -175,7 +175,14 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
 
 /** Default migration checks legacy readers only; v2 activation opts into both
  * namespaces under the same root admission fence. Scope is cooperation, not authentication. */
-export function assertNoLiveReaders(memoryDir: string, options: { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void } = {}): { removed: number } {
+type ReaderCheck = { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void };
+type ReaderCheckResult = { removed: number };
+export function assertNoLiveReaders(memoryDir: string, options: ReaderCheck = {}): ReaderCheckResult {
+  return withNoLiveReaderAdmission(memoryDir, counts => counts, options);
+}
+
+/** Publish a synchronous admission barrier before reopening reader registration. */
+export function withNoLiveReaderAdmission<T>(memoryDir: string, work: (counts: ReaderCheckResult) => T, options: ReaderCheck = {}): T {
   return withFence(memoryDir, () => {
     let removed = 0;
     const scopes: LeaseScope[] = options.includeShards === true ? ["legacy", "shard"] : ["legacy"];
@@ -197,6 +204,6 @@ export function assertNoLiveReaders(memoryDir: string, options: { includeShards?
         options.onDeadLeaseRemoved?.({ pid: lease.pid, lease: name });
       }
     }
-    return { removed };
+    return work({ removed });
   });
 }
