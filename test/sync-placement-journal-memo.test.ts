@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, copyFileSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { syncMemory } from "../src/memory/sync.ts";
 import { placementPublicationMemoStats, placementStorageDecodes, readPlacementPublicationMetadata, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { createPlacementInspectionFixture, inspectionNote, type PlacementInspectionFixture } from "./fakes/sync-placement-inspection.ts";
@@ -76,4 +76,41 @@ test("#504: after an append and a completed second sync, a memo hit still equals
   const fresh = uncached(f.home, epochHash, attempts), before = decodes();
   expect(read(f.home, epochHash, attempts)).toEqual(fresh);
   expect(decodes()).toBe(before);
+});
+
+test("#504: a second writer's append invalidates the live inventory memo", async () => {
+  const { f, epochHash, attempts } = await synced();
+  const readBoth = () => readPlacementPublicationMetadata(f.home, epochHash, io => ({
+    journal: io.journal(), publications: attempts.map(attempt => io.publication(attempt)),
+  }));
+  const initial = readBoth();
+  const prior = { ...placementStorageDecodes };
+  expect(readBoth()).toEqual(initial);
+  expect(placementStorageDecodes).toEqual(prior);
+
+  // The writer has its own module cache and lock. Releasing its lock does not
+  // clear this process's memo, as during an inventory run's unlocked window.
+  const storage = resolve(import.meta.dir, "../src/memory/sync-placement-journal-storage.ts");
+  const mutationModule = resolve(import.meta.dir, "../src/memory/mutation.ts");
+  const script = `
+    import { appendPlacementEvent } from ${JSON.stringify(storage)};
+    import { acquireMutation } from ${JSON.stringify(mutationModule)};
+    const [home, epoch, head] = process.argv.slice(1);
+    const mutation = acquireMutation(home, home);
+    if (!mutation) throw new Error("Fixture writer could not acquire the home mutation lock");
+    try {
+      appendPlacementEvent(home, epoch, {
+        kind: "hold", reason: "person-local", sourcePlacement: "synced",
+        requestId: "a".repeat(64), effectHash: "b".repeat(64),
+        key: { realm: { scope: "user" }, id: "c".repeat(32), rowHash: "d".repeat(64) },
+      }, head, { mutation, assertCurrent() {} });
+    } finally { mutation(); }
+  `;
+  const writer = Bun.spawnSync([process.execPath, "-e", script, f.home, epochHash, initial.journal.headHash], { stderr: "pipe" });
+  expect(writer.exitCode, writer.stderr.toString()).toBe(0);
+  const changed = readBoth();
+  expect(changed.journal.sequence).toBe(initial.journal.sequence + 1);
+  expect(placementStorageDecodes).toEqual({ snapshot: prior.snapshot + 1, publication: prior.publication + attempts.length });
+  releasePlacementStorageCaches();
+  expect(readBoth()).toEqual(changed);
 });
