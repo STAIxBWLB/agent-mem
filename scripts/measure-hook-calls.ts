@@ -30,15 +30,17 @@ export function validateCallAnchors(root: string): void {
   for (const file of instrumentedFiles()) instrument(file, readFileSync(join(root, file), "utf8"));
 }
 
-function preloadSource(root: string, trace: string, failure: string): string {
+function preloadSource(root: string, trace: string, failure: string, workerStages: boolean): string {
   const worker = join(root, "src/session-brief-worker.ts");
   return `const bootAt=performance.timeOrigin+performance.now();
 const {appendFileSync,readFileSync}=await import('node:fs');
 const {instrument,nativeCommandKind}=await import(${JSON.stringify(join(import.meta.dir, "hook-call-marks.ts"))});
 const child=process.argv[1]===${JSON.stringify(worker)},file=${JSON.stringify(trace)};
-const samples=[];const note=(stage,id,outcome)=>{if(samples.length<512)samples.push({child,stage,id,outcome,at:performance.timeOrigin+performance.now()});};
-process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
-samples.push({child,stage:'boot',at:bootAt});globalThis.__amemHookStage=note;note('preload');
+const samples=[];
+const record=(row)=>{if(child)appendFileSync(file,JSON.stringify(row)+'\\n');else if(samples.length<512)samples.push(row);};
+const note=(stage,id,outcome)=>record({child,stage,id,outcome,at:performance.timeOrigin+performance.now()});
+if(!child)process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
+record({child,stage:'boot',at:bootAt});globalThis.__amemHookStage=note;note('preload');
 Bun.plugin({name:'hook-call-marks',setup(b){b.onLoad({filter:/[/]src[/](hooks|hook-spool|hook-project|hook-native|session-brief|session-brief-worker)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
  const rel=path.endsWith('/bin/amem.js')?'bin/amem.js':'src/'+path.slice(path.lastIndexOf('/src/')+5);
  try{return {loader:path.endsWith('.js')?'js':'ts',contents:instrument(rel,readFileSync(path,'utf8'))};}
@@ -50,7 +52,10 @@ Bun.spawn=(argv,options)=>{
  const kind=args.includes(${JSON.stringify(worker)})?'worker':nativeCommandKind(args),id=++nextSpawn;
  note(kind+'-start',id);
  const cache=process.env.BUN_RUNTIME_TRANSPILER_CACHE_PATH;
- const p=spawn(argv,kind==='worker'&&cache?{...options,env:{...options.env,BUN_RUNTIME_TRANSPILER_CACHE_PATH:cache}}:options);
+ const workerEnv=${workerStages}
+  ? {...options?.env,BUN_OPTIONS:process.env.BUN_OPTIONS}
+  : {...options?.env,BUN_RUNTIME_TRANSPILER_CACHE_PATH:cache};
+ const p=spawn(argv,kind==='worker'?{...options,env:workerEnv}:options);
  void p.exited.then(()=>note(kind+'-end',id,p.signalCode==='SIGKILL'?'killed':p.signalCode?'signaled':'exited'));
  return p;
 };
@@ -60,7 +65,8 @@ Bun.spawnSync=(argv,options)=>{
  const result=sync(argv,options);
  note(kind+'-end',id);
  return result;
-};`;
+};
+note("preload-ready");`;
 }
 
 /** Child stderr from the error line (Bun prints the code frame first), else its end; at most 400 characters. */
@@ -82,7 +88,7 @@ function assertWarmCache(actual: number, expected: number): void {
 }
 
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
-function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string, trace: string, failure: string, transpilerCache: string, expectedCacheFiles?: number): CallSample {
+function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string | undefined, trace: string, failure: string, transpilerCache: string, expectedCacheFiles?: number): CallSample {
   const cwdEntries = readdirSync(f.cwd).length;
   const spool = readHookSpoolStatus(f.base);
   const spoolBefore = { active: spool.active.files, reserve: spool.reserve.files };
@@ -98,7 +104,7 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
   const started = performance.timeOrigin + performance.now();
-  const result = Bun.spawnSync([process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event], { cwd: f.cwd, env: { ...f.env, BUN_OPTIONS: `--preload=${preload}`, BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache },
+  const result = Bun.spawnSync([process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event], { cwd: f.cwd, env: { ...f.env, ...(preload ? { BUN_OPTIONS: `--preload=${preload}` } : {}), BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache },
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
@@ -217,6 +223,34 @@ export function summarize(samples: CallSample[]) {
     quarterStages: ranked.filter(s => s.share! >= 25).map(s => s.stage) };
 }
 
+function summarizeWorker(samples: CallSample[], control: CallSample[]) {
+  const stages = samples.map(sample => {
+    const spawn = spawnIntervals(sample, "worker").intervals[0];
+    const stamp = (name: string) => first(sample, name, true);
+    const span = (start?: number, end?: number) => start !== undefined && end !== undefined && end >= start ? end - start : undefined;
+    return {
+      "runtime start": span(spawn?.start, stamp("boot")),
+      "measurement preload": span(stamp("boot"), stamp("preload-ready")),
+      "static module load": span(stamp("preload-ready"), stamp("entry")),
+      "capture module import": span(stamp("worker-store-import-start"), stamp("worker-store-import-done")),
+      "stdin read": span(stamp("worker-stdin-start"), stamp("worker-stdin-done")),
+      "drain and capture write": span(stamp("worker-drain-start"), stamp("worker-drain-done")),
+      "reply write": span(stamp("worker-reply-start"), stamp("worker-reply-done")),
+      "reply to exit request": span(stamp("worker-reply-done"), stamp("worker-exit")),
+      "exit request to parent reap": span(stamp("worker-exit"), spawn?.end),
+      "spawn to parent reap": span(spawn?.start, spawn?.end),
+    };
+  });
+  const timings = Object.keys(stages[0]!).map(stage => {
+    const values = stages.map(row => row[stage as keyof typeof row]).filter(value => value !== undefined);
+    return { stage, p50: p50(values), observed: values.length };
+  });
+  const withPreload = p50(samples.map(sample => sample.wallMs))!;
+  const withoutPreload = p50(control.map(sample => sample.wallMs))!;
+  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, withPreload, withoutPreload,
+    overhead: Math.round((withPreload - withoutPreload) * 100) / 100, timings };
+}
+
 function selfCheck(): void {
   const mark = (stage: string, id: number, ms: number, outcome?: string) => ({ stage, id, ms, outcome, child: false });
   const sample: CallSample = { event: "PreToolUse", cache: "miss", wallMs: 20, spoolBefore: { active: 0, reserve: 0 }, cwdEntries: 1, transpilerFiles: 1, captureRowsBefore: 0, exit: 0, marks: [
@@ -260,21 +294,23 @@ resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemainin
   }
 }
 
-export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents) {
+export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
-  const transpilerCache = join(dir, "transpiler-cache");
+  const transpilerCache = join(dir, "transpiler-cache"), workerHome = join(dir, "worker-home");
+  if (workerStages) mkdirSync(workerHome);
   mkdirSync(transpilerCache);
-  writeFileSync(preload, preloadSource(root, trace, failure), { mode: 0o600 });
+  writeFileSync(preload, preloadSource(root, trace, failure, workerStages), { mode: 0o600 });
   writeFileSync(failure, "", { mode: 0o600 });
   try {
-    const sample = (event: CallEvent, cache: "miss" | "hit", run: number, expected?: number) => {
+    const sample = (event: CallEvent, cache: "miss" | "hit", run: number, expected?: number, instrumented = true) => {
       const fixture = hookFixture();
       try {
+        if (workerStages) fixture.env.HOME = workerHome;
         if (cache === "hit") warmProjectCache(root, fixture, transpilerCache);
-        return runCall(root, fixture, event, cache, run, preload, trace, failure, transpilerCache, expected);
+        return runCall(root, fixture, event, cache, run, instrumented ? preload : undefined, trace, failure, transpilerCache, expected);
       } finally { fixture.close(); }
     };
     let expectedCacheFiles = 0;
@@ -283,6 +319,7 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
       for (const event of events) {
         sample(event, "miss", -1);
         sample(event, "hit", -1);
+        if (workerStages) { sample(event, "miss", -1, undefined, false); sample(event, "hit", -1, undefined, false); }
       }
       expectedCacheFiles = cacheFileCount(transpilerCache);
       if (expectedCacheFiles > 0 && expectedCacheFiles === before) break;
@@ -292,11 +329,13 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
     }
     const out = [];
     for (const event of events) for (const cache of ["miss", "hit"] as const) {
-      const samples: CallSample[] = [];
+      const samples: CallSample[] = [], control: CallSample[] = [];
       for (let run = 0; run < runs; run++) {
+        if (workerStages && run % 2 === 1) control.push(sample(event, cache, run, expectedCacheFiles, false));
         samples.push(sample(event, cache, run, expectedCacheFiles));
+        if (workerStages && run % 2 === 0) control.push(sample(event, cache, run, expectedCacheFiles, false));
       }
-      out.push({ summary: summarize(samples), samples });
+      out.push({ summary: summarize(samples), samples, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
     }
     return out;
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -365,7 +404,8 @@ if (import.meta.main) {
   if (!Number.isSafeInteger(runs) || runs < 1) { console.error(`measure-hook-calls: --runs ${runsArg} is not a positive integer; ${usage}`); process.exit(2); }
   const rootArg = arg("--root"), eventsArg = arg("--events");
   const root = resolve(rootArg ?? resolve(import.meta.dir, ".."));
-  const events = (eventsArg?.split(",") ?? callEvents) as CallEvent[];
+  const workerStages = process.argv.includes("--worker-stages");
+  const events = (eventsArg?.split(",") ?? (workerStages ? callEvents.slice(0, 3) : callEvents)) as CallEvent[];
   const unknownEvents = events.filter(event => !callEvents.includes(event));
   if (unknownEvents.length) { console.error(`measure-hook-calls: unknown --events ${unknownEvents.join(",")}; use a comma-separated subset of ${callEvents.join(",")} and rerun`); process.exit(2); }
   if (process.argv.includes("--self-check")) { selfCheck(); console.log("hook call marks: OK"); process.exit(0); }
@@ -375,8 +415,12 @@ if (import.meta.main) {
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
   console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform }));
-  for (const row of measureCalls(root, runs, events)) {
+  for (const row of measureCalls(root, runs, events, workerStages)) {
     for (const sample of row.samples) console.log(JSON.stringify({ kind: "sample", ...sample }));
     console.log(JSON.stringify({ kind: "summary", ...row.summary }));
+    if (row.worker && row.control) {
+      for (const sample of row.control) console.log(JSON.stringify({ kind: "control", ...sample }));
+      console.log(JSON.stringify({ kind: "worker-summary", ...row.worker }));
+    }
   }
 }
