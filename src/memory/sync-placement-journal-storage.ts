@@ -581,7 +581,8 @@ let publicationMemo: { token: string; reads: Map<string, PlacementPublicationSto
 const detachPublication = (read: PlacementPublicationStored): PlacementPublicationStored => ({ ...read, bundle: freeze(read.bundle), facts: structuredClone(read.facts) });
 function publicationRead(p: Paths, attemptHash: string): PlacementPublicationStored {
   const token = canonicalJSON([p.dir, inventory(p).token]);
-  const hit = publicationMemo?.token === token ? publicationMemo.reads.get(attemptHash) : undefined;
+  if (publicationMemo && publicationMemo.token !== token) publicationMemo = undefined;
+  const hit = publicationMemo?.reads.get(attemptHash);
   if (hit) {
     if (hit.bundle.root.schema === PLACEMENT_PUBLICATION_PLAN_V2_SCHEMA && !placementDecisionReuseEnabled(p.home)) fail("corrupt");
     return detachPublication(hit);
@@ -654,7 +655,7 @@ export const placementStorageDecodes = { snapshot: 0, publication: 0 };
 /** #504: the publication memo's current size, for the isolated measurement. Serializes the memo, so only tests and scripts call it. */
 export function placementPublicationMemoStats(): { entries: number; bytes: number } {
   if (!publicationMemo) return { entries: 0, bytes: 0 };
-  let bytes = 0; for (const read of publicationMemo.reads.values()) bytes += canonicalJSON(read).length;
+  let bytes = 0; for (const read of publicationMemo.reads.values()) bytes += Buffer.byteLength(canonicalJSON(read));
   return { entries: publicationMemo.reads.size, bytes };
 }
 /** #462: reserved names for one exact inventory token. Every input (roots, receipts, chunks, intent) lives under that token, the same trust journalSnapshot uses. */

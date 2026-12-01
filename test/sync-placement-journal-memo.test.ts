@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, copyFileSync, readdirSync, readFileSync, renameSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, readdirSync, readFileSync, renameSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { syncMemory } from "../src/memory/sync.ts";
 import { placementPublicationMemoStats, placementStorageDecodes, readPlacementPublicationMetadata, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
@@ -46,7 +46,17 @@ test("#504: mtime, ctime-only, inode and size changes each miss the memo", async
   const fresh = uncached(f.home, epochHash, attempts), root = join(dir, `publication-${attempts[0]}-root.json`);
   const miss = (change: () => void) => { read(f.home, epochHash, attempts); const before = decodes(); change(); const value = read(f.home, epochHash, attempts); expect(decodes()).toBeGreaterThan(before); return value; };
   expect(miss(() => utimesSync(root, new Date(1_800_000_000_000), new Date(1_800_000_000_000)))).toEqual(fresh);
-  expect(miss(() => { Bun.sleepSync(5); chmodSync(root, 0o600); })).toEqual(fresh); // ctime only: same mode, same bytes
+  expect(miss(() => {
+    const bytes = readFileSync(root);
+    const before = statSync(root, { bigint: true });
+    const fixedTime = new Date(1_800_000_000_000);
+    Bun.sleepSync(5);
+    writeFileSync(root, bytes);
+    utimesSync(root, fixedTime, fixedTime);
+    const after = statSync(root, { bigint: true });
+    expect([after.dev, after.ino, after.size, after.mtimeNs]).toEqual([before.dev, before.ino, before.size, before.mtimeNs]);
+    expect(after.ctimeNs).not.toBe(before.ctimeNs);
+  })).toEqual(fresh);
   expect(miss(() => { const copy = join(dir, "copy.tmp"); copyFileSync(root, copy); chmodSync(copy, 0o600); renameSync(copy, root); })).toEqual(fresh); // new inode
   // A size change is a refusal, decoded again and never served from the memo; restoring the bytes reads equal again.
   const bytes = readFileSync(root); read(f.home, epochHash, attempts); const before = decodes();
