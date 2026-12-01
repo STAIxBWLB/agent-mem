@@ -25,13 +25,15 @@ export const hookStageAnchors = {
     ["capture-import", "const { CaptureStore } = await captureModule;"],
     ["capture-done", 'await emit({ context: "", captured'],
   ],
-  "src/hook-project.ts": [
+  "src/hook-project-receipt.ts": [
     ["git-path-start", "const cwd = realPath"],
     ["git-path-done", "if (scope !== undefined && (!scope"],
     ["project-validity-start", "const validity = scope === undefined ? undefined : hookCaptureScope"],
-    ["project-validity-done", "const dir = join(base"],
     ["project-completion-start", "const currentValidity = hookCaptureScope"],
     ["project-completion-read-done", "if (currentValidity !== validity"],
+  ],
+  "src/hook-project.ts": [
+    ["project-validity-done", "const dir = join(base"],
     ["cache-maintenance-start", "const scan = opendirSync(dir);"],
     ["cache-publication-start", "const text = JSON.stringify(value);"],
     ["project-cache-hit", "return cached.project;"],
@@ -83,7 +85,7 @@ const child=process.argv[1]===${JSON.stringify(worker)},file=${JSON.stringify(tr
 const samples=[];const note=(stage)=>{if(samples.length>=256)throw new Error('diagnostic sample bound');samples.push({child,stage,at:performance.timeOrigin+performance.now()});};
 process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
 globalThis.__amemHookStage=note;
-Bun.plugin({name:'hook-stage-markers',setup(b){b.onLoad({filter:/(session-brief-worker|hook-project|session-brief|hooks|hook-native)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
+Bun.plugin({name:'hook-stage-markers',setup(b){b.onLoad({filter:/(session-brief-worker|hook-project|hook-project-receipt|session-brief|hooks|hook-native)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
  const file=path.endsWith('/bin/amem.js')?'bin/amem.js':'src/'+path.slice(path.lastIndexOf('/')+1);
  let contents;
  try { contents=instrumentHookStageSource(file,readFileSync(path,'utf8')); }
