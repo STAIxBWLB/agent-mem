@@ -4,9 +4,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.44.1
+
 ### Added
 
-- The release tag includes language-neutral secret, deny-path and configured PII screening examples under `test/fixtures/screening-v1/`, with a SHA-256 manifest for consumer conformance checks. Refs #705.
+- The `v0.44.1` source tag includes language-neutral secret, deny-path and configured PII screening examples under `test/fixtures/screening-v1/`, with a SHA-256 manifest for consumer conformance checks. Refs #705.
+
+### Changed
+
+- Reopening a generation index skips the foreign replay rebuild when the active view has no realm for the shard and its foreign tables are empty. The on-disk format is unchanged. Refs #462.
 
 ## 0.44.0
 
