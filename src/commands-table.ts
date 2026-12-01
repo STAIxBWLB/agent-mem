@@ -57,7 +57,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     args: [{ name: "target", values: setupTargets }] },
   skills: { group: "setup", description: "Export packaged skills to a directory", commands: {
     export: { description: "Export self-contained skills", examples: ["amem skills export ./skills"], options: json("the export receipt"), args: [{ name: "dir", path: true }], mutates: true } } },
-  mcp: { group: "setup", description: "Run the project-bound MCP stdio server", options: { "--skills": flag("Serve the bundled skills over MCP") } },
+  mcp: { group: "setup", description: "Run the project-bound MCP stdio server", options: { "--skills": flag("Serve the bundled skills over MCP") }, examples: ["amem mcp --skills"] },
   manifest: { group: "setup", description: "Describe this install, its MCP tools and commands", details: "Package name, version, MCP server and tools (read-only ones marked), and the command list.",
     examples: ["amem manifest --json"], options: json("the manifest") },
   hook: { group: "setup", description: "Run a fail-open, context-only capture hook", examples: ["amem hook SessionStart"], args: [{ name: "event", values: [...HOOK_EVENTS, "jcode"] }] },
