@@ -14,6 +14,7 @@
  * exclusive slices, so shares can sum above 100%. Upgrade: a per-stage exclusive-time sampler if ranking needs it.
  */
 import { deepStrictEqual } from "node:assert";
+import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -75,7 +76,19 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles: number; captureRowsBefore: 0; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles: number; captureRowsBefore: 0; captureRowsAfter?: number; stdout?: string; spoolAfter?: number; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+
+function captureRowsInFixture(base: string): number {
+  if (!existsSync(base)) return 0;
+  let count = 0;
+  for (const path of readdirSync(base, { recursive: true, encoding: "utf8" })) {
+    if (!/(?:^|[\\/])capture\.db$/.test(path)) continue;
+    const db = new Database(join(base, path), { readonly: true });
+    try { count += (db.query("SELECT count(*) AS count FROM rows").get() as { count: number }).count; }
+    finally { db.close(); }
+  }
+  return count;
+}
 
 function cacheFileCount(path: string): number {
   return readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length;
@@ -113,7 +126,15 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
   const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
   if (expectedCacheFiles !== undefined) assertWarmCache(cacheFileCount(transpilerCache), expectedCacheFiles);
-  return { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, marks };
+  const sample: CallSample = { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, marks };
+  if (!preload && run >= 0) {
+    const after = readHookSpoolStatus(f.base);
+    if (!after.complete) throw new Error("The post-call spool inventory is incomplete; inspect the benchmark fixture and rerun.");
+    sample.spoolAfter = after.active.files + after.reserve.files;
+    sample.captureRowsAfter = captureRowsInFixture(f.base);
+    sample.stdout = result.stdout.toString();
+  }
+  return sample;
 }
 
 const first = (s: CallSample, stage: string, child = false) => s.marks.find(m => m.child === child && m.stage === stage)?.ms;
@@ -248,7 +269,10 @@ function summarizeWorker(samples: CallSample[], control: CallSample[]) {
   const withPreload = p50(samples.map(sample => sample.wallMs))!;
   const withoutPreload = p50(control.map(sample => sample.wallMs))!;
   return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, withPreload, withoutPreload,
-    overhead: Math.round((withPreload - withoutPreload) * 100) / 100, timings };
+    overhead: Math.round((withPreload - withoutPreload) * 100) / 100, timings,
+    controlCaptured: control.filter(sample => sample.captureRowsAfter === 1).length,
+    controlPending: control.filter(sample => sample.spoolAfter === 1).length,
+    controlStdoutNonempty: control.filter(sample => sample.stdout !== "").length };
 }
 
 function selfCheck(): void {

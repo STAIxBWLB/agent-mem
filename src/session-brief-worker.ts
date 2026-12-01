@@ -1,6 +1,6 @@
 import type { BriefOptions } from "./session-brief.ts";
 import type { CaptureStore } from "./memory/capture.ts";
-import { acceptHookProjectReceipt } from "./hook-project.ts";
+import { acceptHookProjectReceipt } from "./hook-project-receipt.ts";
 import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
 import { rssSourceCode } from "./hook-rss-wire.ts";
