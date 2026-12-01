@@ -8,8 +8,8 @@ import { createPlacementInspectionFixture, inspectionNote, type PlacementInspect
 const homes: PlacementInspectionFixture[] = [];
 afterEach(() => { releasePlacementStorageCaches(); for (const home of homes.splice(0).reverse()) home.close(); });
 
-async function synced(): Promise<{ f: PlacementInspectionFixture; epochHash: string; dir: string; attempts: string[] }> {
-  const f = await createPlacementInspectionFixture(); homes.push(f);
+async function synced(options?: Parameters<typeof createPlacementInspectionFixture>[0]): Promise<{ f: PlacementInspectionFixture; epochHash: string; dir: string; attempts: string[] }> {
+  const f = await createPlacementInspectionFixture(options); homes.push(f);
   const result = await syncMemory(f.store, f.opts()); expect(result.ok).toBe(true);
   const epochHash = JSON.parse(readFileSync(join(f.home, "profile.json"), "utf8")).placementHead as string;
   const dir = join(f.home, "sync-placement", "epochs", epochHash);
@@ -20,6 +20,22 @@ async function synced(): Promise<{ f: PlacementInspectionFixture; epochHash: str
 const read = (home: string, epochHash: string, attempts: readonly string[]) => readPlacementPublicationMetadata(home, epochHash, io => attempts.map(hash => io.publication(hash)));
 const uncached = (home: string, epochHash: string, attempts: readonly string[]) => { releasePlacementStorageCaches(); return read(home, epochHash, attempts); };
 const decodes = () => placementStorageDecodes.publication;
+
+test("#504: an all-live v2 publication rechecks its decision reuse floor on a hit", async () => {
+  const { f, epochHash, attempts } = await synced({
+    beforeMigrate: async home => writeFileSync(join(home, "formats.json"), JSON.stringify([
+      { surface: "home", minReader: "0.36.0", since: "2026-12-01" },
+    ]), { mode: 0o600 }),
+  });
+  const fresh = uncached(f.home, epochHash, attempts), before = decodes();
+  expect(fresh.every(item => item.bundle.root.schema.endsWith("/v2"))).toBe(true);
+  expect(read(f.home, epochHash, attempts)).toEqual(fresh);
+  expect(decodes()).toBe(before);
+  writeFileSync(join(f.home, "formats.json"), "[]\n", { mode: 0o600 });
+  expect(() => read(f.home, epochHash, attempts)).toThrow();
+  expect(decodes()).toBe(before);
+  expect(placementPublicationMemoStats().entries).toBe(0);
+});
 
 test("#504: a publication memo hit equals an uncached read and decodes nothing", async () => {
   const { f, epochHash, attempts } = await synced();

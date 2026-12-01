@@ -343,14 +343,14 @@ function current(p: Paths, opts: PlacementStorageOptions, required: readonly str
   // #288: a started checkpoint refuses every placement effect until it is resumed or abandoned; a committed one moved the window.
   if (p.window.pending) fail("checkpoint-pending");
   if (placementWindowToken(p.home, p.hash) !== p.window.token) fail("changed");
-  const found = inventory(p), names = new Set([...found.files.keys(), ...required, ...reservedPublicationJournalNames(p)]);
+  const found = inventory(p), names = new Set([...found.files.keys(), ...required, ...reservedPublicationJournalNames(p, found)]);
   if(found.renewalObjects)fail("pending");
   if (names.size + 1 + found.renewalObjects > PLACEMENT_JOURNAL_MAX_OBJECTS) fail("bound");
 }
 /** One shared budget includes the outside intent and its transient immutable-publication companion. */
 export function writerRenewalCapacity(home:string,epochHash:string,sequence:number):{objects:number;remainingObjects:number} {
   return protectedIO(()=>{
-    const p=paths(home,epochHash),found=inventory(p),next=new Set([...found.files.keys(),...reservedPublicationJournalNames(p),WRITER_COMMIT_LOG,writerRevisionFile(sequence)]);
+    const p=paths(home,epochHash),found=inventory(p),next=new Set([...found.files.keys(),...reservedPublicationJournalNames(p,found),WRITER_COMMIT_LOG,writerRevisionFile(sequence)]);
     const objects=next.size+1+Math.max(2,found.renewalObjects);
     if(objects>PLACEMENT_JOURNAL_MAX_OBJECTS)fail("bound");
     return{objects,remainingObjects:PLACEMENT_JOURNAL_MAX_OBJECTS-objects};
@@ -641,6 +641,9 @@ function pendingPublication(p: Paths): PlacementPublicationStored | undefined {
 }
 /** Simulate whole-record appends exactly; no 2048*N approximation lowers the existing record ceiling. */
 export function placementPublicationReservedJournalNames(root: PlacementPublicationRoot, read: PlacementJournalRead, chunkSizes: readonly number[]): string[] {
+  return reserveJournalNames(root, read, chunkSizes);
+}
+function reserveJournalNames(root: PlacementPublicationRoot, read: Readonly<Pick<PlacementJournalRead, "sequence" | "headHash">>, chunkSizes: readonly number[]): string[] {
   const consumed = read.sequence - root.journal.sequence;
   if (consumed < 0 || consumed > root.reservedRecords || root.journal.sequence === read.sequence && root.journal.headHash !== read.headHash) fail("conflict");
   let count = chunkSizes.length, size = chunkSizes.at(-1) ?? 0; const names: string[] = [];
@@ -662,20 +665,30 @@ export function placementPublicationMemoStats(): { entries: number; bytes: numbe
 }
 /** #462: reserved names for one exact inventory token. Every input (roots, receipts, chunks, intent) lives under that token, the same trust journalSnapshot uses. */
 let reservedNamesMemo: { token: string; names: string[] } | undefined;
-function reservedPublicationJournalNames(p: Paths): string[] {
-  const token = canonicalJSON([p.dir, inventory(p).token]);
+function reservedPublicationJournalNames(p: Paths, found: ReturnType<typeof inventory>): string[] {
+  const token = canonicalJSON([p.dir, found.token]);
   if (reservedNamesMemo?.token === token) return [...reservedNamesMemo.names];
-  const names = reservedPublicationJournalNamesUncached(p);
+  const names = reservedPublicationJournalNamesUncached(p, found.files, token);
   if (canonicalJSON([p.dir, inventory(p).token]) === token) reservedNamesMemo = { token, names: [...names] };
   return names;
 }
-function reservedPublicationJournalNamesUncached(p: Paths): string[] {
+function reservationFrontier(p: Paths, token: string) {
+  if (p.window.pending) fail("checkpoint-pending");
+  // Reservation arithmetic needs no mutable projection or journal records.
+  const read = journalSnapshot?.token === token ? journalSnapshot.value : snapshot(p);
+  const sizes = read.chunks.map(chunk => chunk.size);
+  if (read.intent && read.projection.headHash !== read.intent.record.seal && read.chunks.at(-1)?.name === read.intent.chunk) {
+    sizes[sizes.length - 1] = read.intent.prefixBytes;
+  }
+  return Object.freeze({ sequence: read.sequence, headHash: read.headHash, sizes: Object.freeze(sizes) });
+}
+
+function reservedPublicationJournalNamesUncached(p: Paths, files: ReadonlyMap<string, BigIntStats>, token: string): string[] {
   // A partial root has no acknowledgement and blocks append through checkPublicationAppend. Its exact preparer
   // passes its entire required-name reservation on every write. Complete roots enforce reservations globally.
-  const complete = publicationRootsForReservation(p); if (!complete.length) return [];
-  const read = snapshot(p), names: string[] = [], sizes = read.chunks.map(c => c.size);
-  if (read.intent && read.projection.headHash !== read.intent.record.seal && read.chunks.at(-1)?.name === read.intent.chunk) sizes[sizes.length - 1] = read.intent.prefixBytes;
-  for (const root of complete) names.push(...placementPublicationReservedJournalNames(root, read, sizes));
+  const complete = publicationRootsForReservation(p, files); if (!complete.length) return [];
+  const frontier = reservationFrontier(p, token), names: string[] = [];
+  for (const root of complete) names.push(...reserveJournalNames(root, frontier, frontier.sizes));
   return names;
 }
 /** #288 step 1: which holders fill the journal-objects bound. Counts only, never a name, path or row. */
@@ -718,8 +731,8 @@ export function placementJournalObjectCompositionText(composition:PlacementJourn
 }
 /** A complete (newline-terminated) root is immutable: keep the last decoded one by its stat stamp (#420), same ceiling as journalPrefix. */
 let reservationRoot: { key: string; root: PlacementPublicationRoot } | undefined;
-function publicationRootsForReservation(p: Paths): PlacementPublicationRoot[] {
-  const roots: PlacementPublicationRoot[] = [], files = inventory(p).files;
+function publicationRootsForReservation(p: Paths, files: ReadonlyMap<string, BigIntStats>): PlacementPublicationRoot[] {
+  const roots: PlacementPublicationRoot[] = [];
   for (const [name, stat] of files) if (/^publication-[a-f0-9]{64}-root\.json$/.test(name)) {
     const key = canonicalJSON([p.dir, name, stamp(stat)]);
     let root = reservationRoot?.key === key ? reservationRoot.root : undefined;
