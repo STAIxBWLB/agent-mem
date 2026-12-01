@@ -44,7 +44,7 @@ Measured harness commit `b276b548a3388d47b8ffbe1218c8b67e0791dcf2`. Both hosts' 
 
 Every sample started with a fresh fixture, zero active and reserve spool files, and no capture database. Before timing, the harness populates one private Bun transpiler cache for both cache states using untimed installed calls with the same preload in throwaway fixtures. The parent, worker and project-cache warmup all use that directory. The harness requires a nonzero file count and checks that it stays fixed before and after every sample. Hit fixtures also warm their project cache through the resolver. Every timed hit recorded a project-cache hit, and no miss recorded a hit. The self-check uses synthetic interval marks and argv arrays to check overlapping Git intervals, Git versus other native classification, and worker outcome counts. It launches no subprocesses.
 
-The tables show p50 milliseconds. Rankings use stage p50 divided by p50 outer wall. Only stages with both marks in every sample enter the ranking. The Git and other-native columns report counts and elapsed interval unions for supervised calls, including the shell supervisor and its ps ownership check. They are reported alongside the project resolver interval. Native calls and work in the same period can overlap. Unattributed wall is the per-sample wall duration outside the union of recorded intervals, including recorded subprocess intervals. The table gives the median of those per-sample remainders and its share of median outer wall. This leaves unknown work visible without double-counting overlap or subtracting separately calculated stage medians. The 25% column applies to ranked, measured stages. An unattributed share at or above 25% leaves open the possibility of another stage of that size.
+The T1 tables show p50 milliseconds. The T2 preload control later in this receipt measures 9.71-14.10 ms of additional wall time in its instrumented runs. T1 module-load shares include measurement overhead and cannot be read as uninstrumented shares. Rankings use stage p50 divided by p50 outer wall. Only stages with both marks in every sample enter the ranking. The Git and other-native columns report counts and elapsed interval unions for supervised calls, including the shell supervisor and its ps ownership check. They are reported alongside the project resolver interval. Native calls and work in the same period can overlap. Unattributed wall is the per-sample wall duration outside the union of recorded intervals, including recorded subprocess intervals. The table gives the median of those per-sample remainders and its share of median outer wall. This leaves unknown work visible without double-counting overlap or subtracting separately calculated stage medians. The 25% column applies to ranked, measured stages. An unattributed share at or above 25% leaves open the possibility of another stage of that size.
 
 SessionStart metadata wait is a containing interval. It includes concurrent project resolution, the ps check, the session-brief import and result checks. It is compared with the 25% threshold without adding its nested stages to it or treating it as a single cause. Brief build runs from the start of brief construction to its completion. Context screen runs from brief completion to context ready. The three intervals enter the per-sample union once, including when they overlap other recorded intervals.
 
@@ -149,13 +149,54 @@ The remaining miss/hit differences are unexplained. The experiment assigns no pa
 
 Every launch `amem setup` writes carries `--smol`, so `bin/amem.js` never re-execs on an installed path.
 
+## T2 worker stage measurement
+
+Measured harness commit `846ed11ad419d3916176d129d2514301c435050c`. The Linux series ran on 2026-12-01 with Bun 1.4.4 and a fresh empty TMPDIR. Each event and cache state had 15 instrumented calls and 15 uninstrumented controls. Controls ran the installed command with no preload. The harness alternated order within each pair, used fresh spool and capture stores, and shared a private warmed HOME for the worker and a fixed transpiler cache for the parent. All 45 instrumented hit calls had the project-cache hit mark; miss calls had none. Mac admission deferred the labelled run for memory pressure.
+
+Only the harness forwards its preload to the worker. The worker records timestamps to the fixture trace as each stage starts or ends so SIGKILL cannot erase earlier marks. The wall difference between instrumented and control medians includes both preloads and trace writes. It also includes timing changes caused by instrumentation, such as reaching a deadline sooner. The worker intervals may overlap, especially the capture-module import and stdin read.
+
+Each stage cell is p50 ms with the number of complete intervals out of 15. A missing endpoint leaves the interval unmeasured. Exit is the time from the worker requesting exit to the parent observing reap. A completed reply and a confirmed capture are distinct observations.
+
+| Event | Cache | Wall with / without preload | Wall delta | Spawn to reap | Runtime start | Worker preload | Static module load | Capture module import | Stdin read | Drain and capture write | Reply write | Reply to exit request | Exit request to reap | Deadline timer / capture confirmed |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| PreToolUse | miss | 113.78 / 103.07 | 10.71 | 58.94 (15/15) | 3.63 (15/15) | 3.32 (15/15) | 23.68 (15/15) | 1.47 (15/15) | 2.17 (15/15) | 19.20 (14/15) | 0.04 (14/15) | 0.07 (14/15) | 1.28 (14/15) | 5 / 10 |
+| PreToolUse | hit | 105.45 / 95.24 | 10.21 | 58.19 (15/15) | 3.84 (15/15) | 3.30 (15/15) | 23.96 (15/15) | 1.48 (15/15) | 1.84 (15/15) | 18.03 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.35 (15/15) | 1 / 14 |
+| PostToolUse | miss | 116.33 / 102.74 | 13.59 | 60.09 (15/15) | 3.53 (15/15) | 3.27 (15/15) | 23.52 (15/15) | 1.49 (15/15) | 2.35 (15/15) | 20.27 (11/15) | 0.04 (7/15) | 0.07 (7/15) | 1.22 (7/15) | 9 / 6 |
+| PostToolUse | hit | 107.15 / 93.05 | 14.10 | 60.84 (15/15) | 3.81 (15/15) | 3.30 (15/15) | 23.78 (15/15) | 1.49 (15/15) | 2.18 (15/15) | 20.76 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.36 (15/15) | 0 / 15 |
+| UserPromptSubmit | miss | 115.91 / 105.64 | 10.27 | 60.38 (15/15) | 3.49 (15/15) | 3.27 (15/15) | 23.92 (15/15) | 1.49 (15/15) | 2.26 (15/15) | 20.57 (9/15) | 0.04 (7/15) | 0.07 (7/15) | 1.31 (7/15) | 10 / 5 |
+| UserPromptSubmit | hit | 106.75 / 97.04 | 9.71 | 62.05 (15/15) | 3.63 (15/15) | 3.21 (15/15) | 23.32 (15/15) | 1.45 (15/15) | 2.19 (15/15) | 22.44 (15/15) | 0.04 (15/15) | 0.07 (15/15) | 1.37 (15/15) | 0 / 15 |
+
+The worker static module load was 23.32-23.96 ms and drain/capture was 18.03-22.44 ms among completed intervals. The observed exit-to-reap interval was 1.22-1.37 ms. The full preload changed p50 wall by 9.71-14.10 ms. The instrumented miss rows had more deadline firings and fewer observed captures, so their completed drain intervals are a selected subset. These results do not establish savings for a smaller entry or equivalence of an in-process write.
+
+## T2 receipt validation prototype
+
+The prototype moved worker receipt validation to a narrower entry shared with the resolver. The mixed A/B timing results did not justify a product change, so the split was reverted and is not being merged. The source graph trace found two removable modules, the full resolver and native supervisor, before adding the smaller shared receipt module. Most static dependencies remain reachable through the spool and capture paths. The import graph therefore offered little headroom against the roughly 25 ms needed for AC2.
+
+The Linux benchmark host ran a same-checkout comparison with Bun 1.4.4 and fresh small TMPDIRs. Candidate `3120c268` ran first, then the baseline snapshot `846ed11` ran with the same harness and its matching anchors. Wall time is p50 of 15 installed calls with no preload per row. Timing controls ran 15 instrumented calls per row in alternating order with the uninstrumented calls. Deadline timer and accepted capture reply counts come from those instrumented calls. The no-preload calls report durable capture DB rows and pending spool counts. They do not expose the deadline timer.
+
+| Event | Cache | Wall before / after (ms) | Static worker load before / after (ms, instrumented) | Deadline timer before / after | Capture reply before / after | Durable capture before / after (no preload) |
+|---|---|---:|---:|---:|---:|---:|
+| PreToolUse | miss | 106.76 / 100.37 | 23.75 / 23.71 | 11 / 6 | 4 / 9 | 15/15 / 15/15 |
+| PreToolUse | hit | 96.44 / 94.16 | 24.16 / 23.33 | 1 / 0 | 14 / 15 | 15/15 / 15/15 |
+| PostToolUse | miss | 107.03 / 101.05 | 23.93 / 23.30 | 8 / 7 | 7 / 8 | 15/15 / 15/15 |
+| PostToolUse | hit | 89.78 / 92.73 | 23.60 / 23.00 | 0 / 0 | 15 / 15 | 15/15 / 15/15 |
+| UserPromptSubmit | miss | 100.26 / 100.82 | 23.86 / 23.53 | 4 / 6 | 11 / 9 | 15/15 / 15/15 |
+| UserPromptSubmit | hit | 93.63 / 94.72 | 23.59 / 23.13 | 0 / 0 | 15 / 15 | 15/15 / 15/15 |
+
+All 90 uninstrumented calls in each variant persisted one capture row, left no pending spool publications, and emitted no stdout. Wall medians improved in three rows and increased in three. No row reached a 25% reduction. AC2 stays open. Reap is too short to close the gap. Moving the drain into the hook process requires its own owner decision and reviewed plan for process isolation, deadline kills and R2 RSS.
+
+On the same Linux checkout, the existing seven-event fixture comparator matched the baseline and candidate in both installed launcher and direct modes. Each comparison included 11 file paths, 10 selected capture DB rows and seven stdout results. This compares normalized observations from the fixture. The no-preload per-call sets above had empty active and reserve spools after every call.
+
+Both variants passed the Linux `measure-hooks-budget.ts` R1 and R2 gates. The plain cohort peak was 84.96 MB before and 85.02 MB after, within the unchanged ceiling. This is the owned-process cohort metric, which does not isolate worker RSS. The Mac series was deferred by the resource gate.
+
 ## Commands
 
-```
+```sh
 bun scripts/measure-hook-calls.ts --self-check
 bun scripts/measure-hook-calls.ts --startup-gap --runs 15
-run_tmp=$(mktemp -d /tmp/amem699.XXXXXX)
-TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --runs 15
-rmdir "$run_tmp"
 bun scripts/measure-hook-calls.ts --inventory
+run_tmp=$(mktemp -d /tmp/amem-hooks.XXXXXX)
+TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --runs 15
+TMPDIR="$run_tmp" bun scripts/measure-hook-calls.ts --worker-stages --runs 15
+rmdir "$run_tmp"
 ```

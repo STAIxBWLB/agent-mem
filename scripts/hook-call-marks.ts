@@ -11,6 +11,17 @@ export function nativeCommandKind(argv: readonly string[]): "git" | "native" {
 
 /** Extra literal anchors for stages the shared table does not mark. Each must occur exactly once. */
 export const callAnchors: Record<string, [string, string, string?][]> = {
+  "src/session-brief-worker.ts": [
+    ["worker-stdin-start", "    const line = await next();"],
+    ["worker-stdin-done", "    if (line === undefined) stop();"],
+    ["worker-store-import-start", '  const captureModule = import("./memory/capture.ts");'],
+    ["worker-store-import-done", "captureReady = true;"],
+    ["worker-drain-start", "      const drained = await drainHookCaptures("],
+    ["worker-drain-done", "      if (summaryThrough > preparedThrough && store) {"],
+    ["worker-reply-start", '    await Bun.stdout.write(body.slice(0, -1)'],
+    ["worker-reply-done", "    stop();\n  };"],
+    ["worker-exit", '    if (owned) try { process.kill(-process.pid, "SIGKILL"); }'],
+  ],
   "bin/amem.js": [
     ["module-start", '    const { hookMain } = await import("../src/hooks.ts");'],
     ["module-done", "    const output = await hookMain(args.slice(1), started);"],
