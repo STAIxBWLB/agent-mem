@@ -1,6 +1,6 @@
 {
   "name": "@staix/agent-mem",
-  "version": "0.44.1",
+  "version": "0.44.2",
   "description": "Curated, shared memory for coding agents: append-only logs, a derived index, tiers and a typed graph.",
   "license": "MIT",
   "type": "module",
@@ -12,7 +12,7 @@
     "bun": ">=1.4.2"
   },
   "dependencies": {
-    "@staix/cli-output": "0.1.4",
+    "@staix/cli-output": "0.1.5",
     "@staix/mcp-stdio": "1.1.0"
   },
   "devDependencies": {

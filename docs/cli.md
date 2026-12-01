@@ -26,7 +26,7 @@ Use `--color=auto|always|never` to select color and `--ascii` to use ASCII marke
 
 Report commands (`status`, `doctor`, `setup`, the memory reads, `migrate`, `prune`, `decay`, `spool replay`, `sync`, `projects`, `usage`, `repo status`, `vault-candidates`) share one human layout: a header line with the state, `▸` sections, aligned rows, `⚠` findings and `→` lines that are complete amem commands. The library's exported text renderers keep their earlier output; only the CLI uses this layout.
 
-Human output uses `@staix/cli-output` 0.1.4 for the shared color, marker and error primitives. Its terminal-text handling removes terminal escape sequences and control characters from painted spans and ordinary error messages, and normalizes CRLF and CR to LF. JSON documents keep their existing encoding.
+Human output uses `@staix/cli-output` 0.1.5 for the shared color, marker and error primitives. Its terminal-text handling removes terminal escape sequences and control characters from painted spans and ordinary error messages, and normalizes CRLF and CR to LF. JSON documents keep their existing encoding.
 
 `amem import codex` reads Codex's Markdown memory as review candidates. It supports both on-disk layouts: memories v1 under `$CODEX_HOME/memories` (else `~/.codex/memories`) and memories v2, the default for fresh profiles since Codex 0.165.0, under the sibling `memories_v2/` (`memory_summary.md`, `rollout_summaries/`, `extensions/`; v2 titles start with `memories_v2/`). The v2 SQLite state is never read. With `--from` only the given directory is read. When neither layout exists, the receipt names the locations it checked.
 
