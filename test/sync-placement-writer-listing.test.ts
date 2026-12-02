@@ -5,6 +5,7 @@ import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-plac
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
+import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure } from "../src/memory/sync-placement-writers.ts";
 import { confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
 import { listPlacementWriters, placementWriterCommand, placementWritersText, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
 import { runCli } from "../src/cli.ts";
@@ -226,4 +227,25 @@ test("#702 AC3: roots are classified by evidence, a superseded unused root is le
   const text = placementWritersText(listing), renew = text.indexOf("renew: amem migrate --sync-placement --dry-run"), checkpoint = text.indexOf("--checkpoint");
   expect(renew).toBeGreaterThan(0); expect(checkpoint).toBeGreaterThan(renew);
   expect(text).toContain("[--] present-only 0.39.0"); expect(text).toContain("[0] ");
+});
+
+test("#702: a refusal's measured position need not match the listing order, so the listing marks the over-bound root by path", async () => {
+  const { f, own, kept, running, hosted } = await scene();
+  const big = writer(join(f.root, "aaa oversized"), "0.40.0");
+  for (let i = 0; i < 4100; i++) writeFileSync(join(big, "src", `file-${i}.ts`), "", { mode: 0o644 });
+  const pathDir = join(f.root, "path-bin"); mkdirSync(pathDir); symlinkSync(join(big, "bin", "amem.js"), join(pathDir, "amem"));
+  // A sync measures the stored order; here the oversized root is third.
+  let refusal: unknown; try { measureSyncPlacementWriters([kept, own, big]); } catch (error) { refusal = error; }
+  const failure = extractSyncPlacementWriterFailure(refusal)!;
+  expect(failure).toMatchObject({ code: "bound", rootIndex: 2, bound: { kind: "files", limit: 4096 } });
+  expect((refusal as Error).message).toContain("measured position 2"); expect((refusal as Error).message).not.toContain("its position in amem migrate");
+  expect((refusal as Error).message).not.toContain(big);
+  const listing = listPlacementWriters(f.base, running, { path: pathDir });
+  const index = listing.roots!.findIndex(row => row.root === big);
+  expect(index).not.toBe(2); // the orders diverge
+  expect(listing.roots![index]).toMatchObject({ class: "live", bound: { kind: "files", limit: 4096, observed: 4097 } });
+  expect(listing.roots!.filter(row => row.bound).map(row => row.root)).toEqual([big]);
+  expect(placementWritersText(listing)).toContain(`${big} (PATH`);
+  expect(placementWritersText(listing)).toContain("exceeds its files bound (observed 4097, limit 4096)");
+  void hosted;
 });

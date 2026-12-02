@@ -35,11 +35,11 @@ export class SyncPlacementWriterError extends Error {
 }
 /** #702: the bound, its counts and the root's position; never a path. The next step drops that root or renews without it. */
 export function syncPlacementWriterBoundMessage(bound: SyncPlacementWriterBound, rootIndex?: number): string {
-  const where = bound.kind === "roots" ? "the writer-root inventory" : `writer root ${rootIndex ?? "?"} (its position in amem migrate --sync-placement --writers)`;
+  const where = bound.kind === "roots" ? "the writer-root inventory" : `the writer root at measured position ${rootIndex ?? "?"} (counting from 0 in the measured --writer-root list or stored inventory; amem migrate --sync-placement --writers marks the over-bound root by path)`;
   return `Sync placement writer measurement refused: ${where} exceeds its ${bound.kind} bound (observed ${bound.observed}, limit ${bound.limit}). `
     + (bound.kind === "roots"
       ? "Run amem migrate --sync-placement --writers, keep its required and live roots, drop present-only roots, then rerun amem migrate --sync-placement --dry-run with the remaining --writer-root list."
-      : "Drop that root if no process uses it (amem migrate --sync-placement --writers shows its class), or repair or reinstall it, then rerun amem migrate --sync-placement --dry-run with the remaining --writer-root list.");
+      : "Find the row amem migrate --sync-placement --writers marks as over its bound; drop it only if its class is present-only or unproven and no process uses it, otherwise repair or reinstall it, then rerun amem migrate --sync-placement --dry-run with the remaining --writer-root list.");
 }
 /** Closed own data only: external error messages, accessors and proxies are never diagnostic authority. */
 export function extractSyncPlacementWriterFailure(error:unknown):{code:SyncPlacementWriterErrorCode;detail:SyncPlacementWriterFailureDetail;rootIndex?:number;bound?:SyncPlacementWriterBound}|undefined {

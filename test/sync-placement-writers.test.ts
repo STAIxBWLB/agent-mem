@@ -109,7 +109,7 @@ test("#702 AC4: runtime file count is bounded per root and names the refusing ro
   const parent=temp(),small=install(parent,"a"),root=install(parent,"b");for(let i=0;i<4096;i++)writeFileSync(join(root,"src",`file-${i}`),"",{mode:0o644});
   const error=refused(()=>measureSyncPlacementWriters([small,root]),"bound");
   expect(error.rootIndex).toBe(1);expect(error.bound).toEqual({kind:"files",limit:4096,observed:4097});
-  expect(error.message).toContain("writer root 1");expect(error.message).not.toContain(root);
+  expect(error.message).toContain("measured position 1");expect(error.message).not.toContain(root);
   expect(extractSyncPlacementWriterFailure(error)).toEqual({code:"bound",detail:"bound",rootIndex:1,bound:{kind:"files",limit:4096,observed:4097}});
 });
 

@@ -24,8 +24,8 @@ export interface PlacementWriterListing {
   runningHosts?: { pid?: number; root: string; version: string | null; host?: string }[];
   suggestedRoots: string[];
   /**
-   * #702, additive: every candidate root with its class and evidence, suggested roots first in `--writer-root` order (so a
-   * refusal's `rootIndex` is the position here). required: the running CLI or a setup receipt; live: a process or a PATH entry
+   * #702, additive: every candidate root with its class and evidence, suggested roots first in `--writer-root` order. An over-bound
+   * root carries `bound` here, so a refusal's measured position never has to be matched against this order. required: the running CLI or a setup receipt; live: a process or a PATH entry
    * uses it; present-only: nothing uses it and a newer install of the same host supersedes it; unproven: nothing proved in use,
    * nothing supersedes it, so it stays suggested for the person to review. Measured per-root totals sit against the per-root bounds.
    */
@@ -141,7 +141,8 @@ export function placementWritersText(listing: PlacementWriterListing): string {
   if (!listing.runningHosts?.length) lines.push("  (none found)");
   lines.push("roots to declare:");
   if (listing.roots && listing.limits) {
-    // #702: [rootIndex] is the position in the --writer-root list below, the index a bound refusal names.
+    // #702: [n] is the position in the printed --writer-root list; an over-bound root is marked here by path, since a sync's
+    // refusal counts positions in the stored inventory, which can differ.
     const limits = listing.limits;
     listing.roots.forEach((row, index) => {
       const size = row.bound ? `exceeds its ${row.bound.kind} bound (observed ${row.bound.observed}, limit ${row.bound.limit})`

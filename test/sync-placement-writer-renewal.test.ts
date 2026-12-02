@@ -239,7 +239,7 @@ test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of 
   const before=inspectionFilesystemSnapshot(f.base);
   const preview=await activateSyncPlacement({...f.options("dry-run"),writerRoots:[activationOwnRoot,f.extra,big]}) as {writers:Record<string,unknown>};
   expect(preview.writers).toMatchObject({complete:false,refusal:{category:"declared writer",cause:"bound",kind:"files",limit:4096,observed:4097,rootIndex:2},differences:[]});
-  expect(String(preview.writers.message)).toContain("writer root 2");expect(String(preview.writers.message)).toContain("files bound (observed 4097, limit 4096)");
+  expect(String(preview.writers.message)).toContain("measured position 2");expect(String(preview.writers.message)).toContain("files bound (observed 4097, limit 4096)");
   expect(String(preview.writers.message)).toContain("amem migrate --sync-placement --dry-run");expect(String(preview.writers.message)).not.toContain(big);
   expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
   // Human output names the bound on the line after the headline, before the full result.
@@ -247,6 +247,6 @@ test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of 
   process.env.AMEM_HOME = f.base;
   try {
     const text = await runCli(["migrate","--sync-placement","--dry-run","--writer-root",activationOwnRoot,"--writer-root",f.extra,"--writer-root",big], { cwd: f.root, env: {} });
-    expect(text.split("\n")[1]).toContain("writer root 2 (its position in amem migrate --sync-placement --writers) exceeds its files bound (observed 4097, limit 4096)");
+    expect(text.split("\n")[1]).toContain("the writer root at measured position 2 (counting from 0 in the measured --writer-root list or stored inventory; amem migrate --sync-placement --writers marks the over-bound root by path) exceeds its files bound (observed 4097, limit 4096)");
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 });
