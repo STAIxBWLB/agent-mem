@@ -284,9 +284,13 @@ class CliPartialApplyError extends Error {
  * `amem manifest`: what this install serves, read by installers (dotfiles#320) without a compiled list. A tool is a plain name, or
  * `{ name, readOnly: true }` when its MCP annotation says it changes nothing. No memory data, so it needs no home.
  */
+/** #719: package-relative path of the agents instruction block, UTF-8, at most 1 MiB, without installer markers. */
+export const INSTRUCTION_BLOCK = "instructions/amem-agents.md";
 export function manifest() {
   return { name: "@staix/agent-mem", version: VERSION,
     mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
+    // #719: the package owns the agents instruction block; installers (asuite blocks) read this package-relative file and add their own markers.
+    instructionBlock: INSTRUCTION_BLOCK,
     commands: Object.keys(COMMANDS) };
 }
 
