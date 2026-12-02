@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- Pin `@staix/mcp-stdio` to 1.2.1. It adds a Unix-socket transport and per-session handler context that `amem mcp` does not use, and fixes a case-insensitive socket alias; the stdio transport and its recorded transcripts are unchanged.
+
 ## 0.45.0
 
 ### Added
