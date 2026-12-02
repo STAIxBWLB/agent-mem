@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- Writer measurement bounds files, bytes and namespace entries per root instead of across the whole inventory, so many ordinary installs fit; pins and writer IDs are unchanged. A writer bound refusal names its kind, observed count, limit and the root's position (never a path) with a next step, in human and `--json` output, and the renewal dry-run returns that cause instead of an empty, all-unverified preview. `amem migrate --sync-placement --writers` classifies roots as required, live, unproven or present-only, leaves superseded unused roots out, prints per-root totals and the plain renewal commands before the checkpoint command. Refs #702.
+
 ## 0.45.0
 
 ### Added

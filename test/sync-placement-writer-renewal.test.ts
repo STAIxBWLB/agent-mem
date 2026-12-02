@@ -232,3 +232,21 @@ test("unpublished staging preserves ordinary reads but names the explicit cleanu
   expect(await activateSyncPlacement(f.options("abandon"))).toMatchObject({abandoned:true});
   expect(readPlacementJournal(f.base,f.epoch).records).toHaveLength(0);
 },60_000);
+
+test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of an empty, all-unverified preview", async () => {
+  const f=await fixture();floor(f.base);
+  const big=install(f.root,"oversized writer");for(let i=0;i<4100;i++)writeFileSync(join(big,"src",`file-${i}.ts`),"",{mode:0o644});
+  const before=inspectionFilesystemSnapshot(f.base);
+  const preview=await activateSyncPlacement({...f.options("dry-run"),writerRoots:[activationOwnRoot,f.extra,big]}) as {writers:Record<string,unknown>};
+  expect(preview.writers).toMatchObject({complete:false,refusal:{category:"declared writer",cause:"bound",kind:"files",limit:4096,observed:4097,rootIndex:2},differences:[]});
+  expect(String(preview.writers.message)).toContain("writer root 2");expect(String(preview.writers.message)).toContain("files bound (observed 4097, limit 4096)");
+  expect(String(preview.writers.message)).toContain("amem migrate --sync-placement --dry-run");expect(String(preview.writers.message)).not.toContain(big);
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+  // Human output names the bound on the line after the headline, before the full result.
+  const prior = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  try {
+    const text = await runCli(["migrate","--sync-placement","--dry-run","--writer-root",activationOwnRoot,"--writer-root",f.extra,"--writer-root",big], { cwd: f.root, env: {} });
+    expect(text.split("\n")[1]).toContain("writer root 2 (its position in amem migrate --sync-placement --writers) exceeds its files bound (observed 4097, limit 4096)");
+  } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+});

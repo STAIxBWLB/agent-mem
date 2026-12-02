@@ -6,7 +6,7 @@ import { activateSyncPlacement } from "../src/memory/sync-placement-activation.t
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
-import { listPlacementWriters, placementWriterCommand, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
+import { listPlacementWriters, placementWriterCommand, placementWritersText, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
 import { runCli } from "../src/cli.ts";
 import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
@@ -76,11 +76,11 @@ test("#639 AC3/AC4: CLI JSON is versioned, marked sessions pass the policy scree
   try {
     const plain = JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" }));
     expect(plain.schema).toBe("amem.placement-writers/v1");
-    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "command", "note"]);
+    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "roots", "limits", "renewal", "command", "note"]);
     const marked = await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
     expect(JSON.parse(marked)).toEqual(plain);
     const text = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
-    expect(text).toContain("roots to declare:"); expect(text).toContain(`next: ${plain.command}`);
+    expect(text).toContain("roots to declare:"); expect(text).toContain(`if the live window is full: ${plain.command}`); expect(text).toContain(`renew: ${plain.renewal.dryRun}`);
     for (const argv of [["migrate", "--writers"], ["migrate", "--sync-placement", "--writers", "--checkpoint"], ["migrate", "--sync-placement", "--writers", "--apply"]])
       await expect(runCli(argv, { cwd: f.root, env: {}, stdinTTY: false })).rejects.toThrow("usage: amem migrate --sync-placement --writers [--json]");
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
@@ -203,3 +203,27 @@ test("#660 AC1: formats raise counts no removed install, and still refuses a pre
     expect(freed.absent.map((w: { root: string }) => w.root)).toEqual([bundle]); expect(freed.below).toEqual([]); expect(freed.ready).toBe(true);
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 }, 300_000);
+
+test("#702 AC3: roots are classified by evidence, a superseded unused root is left out, and renewal precedes the checkpoint", async () => {
+  const { f, own, kept, running, hosted } = await scene();
+  // A superseded copy of the hosted bundle: same host layout, older version, nothing uses it.
+  const hostParent = join(f.root, "host-releases"), oldHost = writer(join(hostParent, "0.39.0", "pkg"), "0.39.0"), newHost = writer(join(hostParent, "0.40.0", "pkg"), "0.40.0");
+  const pathDir = join(f.root, "path-bin"); mkdirSync(pathDir); symlinkSync(join(newHost, "bin", "amem.js"), join(pathDir, "amem"));
+  const three = { writerRoots: [own, kept, oldHost, hosted], ownRoot: activationOwnRoot };
+  expect(await confirmPlacementCheckpoint(f.base, await previewPlacementCheckpoint(f.base, three), three)).toMatchObject({ renewed: true });
+  const listing = listPlacementWriters(f.base, running, { path: pathDir });
+  const row = (root: string) => listing.roots!.find(value => value.root === root)!;
+  expect(row(running)).toMatchObject({ class: "required", evidence: ["running CLI"], suggested: true });
+  expect(row(hosted)).toMatchObject({ class: "required", evidence: ["setup receipt qwen"], suggested: true });
+  expect(row(newHost)).toMatchObject({ class: "live", suggested: true }); expect(row(newHost).evidence[0]).toStartWith("PATH ");
+  expect(row(oldHost)).toMatchObject({ class: "present-only", suggested: false });
+  expect(row(kept)).toMatchObject({ class: "unproven", suggested: true });
+  expect(listing.suggestedRoots).not.toContain(oldHost);
+  // Suggested roots come first in --writer-root order, so a refusal's rootIndex is the row's position.
+  expect(listing.roots!.slice(0, listing.suggestedRoots.length).map(value => value.root)).toEqual(listing.suggestedRoots);
+  for (const value of listing.roots!) { expect(value.files).toBeGreaterThan(0); expect(value.files!).toBeLessThanOrEqual(listing.limits!.files); }
+  expect(listing.renewal!.dryRun).toStartWith("amem migrate --sync-placement --dry-run --writer-root ");
+  const text = placementWritersText(listing), renew = text.indexOf("renew: amem migrate --sync-placement --dry-run"), checkpoint = text.indexOf("--checkpoint");
+  expect(renew).toBeGreaterThan(0); expect(checkpoint).toBeGreaterThan(renew);
+  expect(text).toContain("[--] present-only 0.39.0"); expect(text).toContain("[0] ");
+});
