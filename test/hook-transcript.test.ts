@@ -381,3 +381,48 @@ test("#399: native transcript scanning does not introduce capture of tool-input 
   await f.scan();
   expect(await f.drain()).toEqual([]);
 });
+
+test("#526: a final hook finishes buffered summary lines past the work budget; a non-final hook still stops", async () => {
+  for (const finishSummaries of [false, true]) {
+    const f = fixture();
+    f.add({ type: "system", subtype: "away_summary", timestamp: at, content: "final recap" }, { type: "user", isCompactSummary: true, timestamp: at, message: { content: "final compact" } });
+    const recapEnd = Buffer.byteLength(readFileSync(f.transcript).toString().split("\n")[0]! + "\n"), size = Buffer.byteLength(readFileSync(f.transcript));
+    const progress = await scanHookTranscriptTail(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, workBudgetMs: 60, finishSummaries,
+      onPublication: async () => { await Bun.sleep(65); } });
+    if (finishSummaries) { expect(progress).toMatchObject({ offset: size }); expect(progress?.stopReason).toBeUndefined(); }
+    else expect(progress).toMatchObject({ offset: recapEnd, stopReason: "deadline" });
+    expect((await f.drain()).map(row => row.event).sort()).toEqual(finishSummaries ? ["Compact", "Recap"] : ["Recap"]);
+  }
+});
+
+test("#526: past the work budget a Record-bearing line stops the final hook before the cursor passes it", async () => {
+  const f = fixture(), line = "amem: decision | - | after budget";
+  f.add({ type: "system", subtype: "away_summary", timestamp: at, content: "budget recap" }, recordAssistant("after-budget", line),
+    { type: "user", isCompactSummary: true, timestamp: at, message: { content: "budget compact" } });
+  const recapEnd = Buffer.byteLength(readFileSync(f.transcript).toString().split("\n")[0]! + "\n");
+  const first = await scanHookTranscriptTail(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, workBudgetMs: 60, finishSummaries: true,
+    onPublication: async () => { await Bun.sleep(65); } });
+  expect(first).toMatchObject({ offset: recapEnd, stopReason: "deadline" });
+  expect((await f.drain()).map(row => row.event)).toEqual(["Recap"]);
+  expect(await f.scan()).toMatchObject({ offset: Buffer.byteLength(readFileSync(f.transcript)) });
+  const rows = await f.drain();
+  expect(rows.filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([line]);
+  expect(rows.filter(row => row.event === "Compact").map(row => row.excerpt)).toEqual(["budget compact"]);
+});
+
+test("#526: the final-hook continuation does no work after the hard deadline", async () => {
+  const f = fixture();
+  f.add({ type: "system", subtype: "away_summary", timestamp: at, content: "deadline recap" }, { type: "user", isCompactSummary: true, timestamp: at, message: { content: "deadline compact" } });
+  const recapEnd = Buffer.byteLength(readFileSync(f.transcript).toString().split("\n")[0]! + "\n");
+  const options = { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, workBudgetMs: 0, finishSummaries: true };
+  const real = spool.stageTranscriptCapture;
+  // The first staging spends the rest of the hard deadline; the continuation must not stage the next summary.
+  const stage = spyOn(spool, "stageTranscriptCapture").mockImplementation(async (...args: Parameters<typeof real>) => {
+    const result = await real(...args); options.deadline = performance.now() - 1; return result;
+  });
+  try {
+    expect(await scanHookTranscriptTail(f.input, options)).toMatchObject({ offset: recapEnd, stopReason: "deadline" });
+    expect(stage.mock.calls.map(args => args[0].event)).toEqual(["Recap"]);
+  } finally { stage.mockRestore(); }
+  expect((await f.drain()).map(row => row.event)).toEqual(["Recap"]);
+});

@@ -20,6 +20,9 @@ interface Cursor { offset: number; dev: string; ino: string; size: number; title
 /** `deadline` is the hard end of the scan. With `workBudgetMs`, the line loop gets that budget measured from the end of setup
  * (policy, cursor database, read), never past `deadline` (#226 task 110: on a slow runner setup ate a fixed window). */
 interface Options { cwd: string; base: string; deadline: number; workBudgetMs?: number; policy?: StandalonePolicyOptions;
+  /** #526: a final hook (Stop, SessionEnd) keeps going past `workBudgetMs` up to `deadline`, but only through summary and
+   * non-capturing lines of the tail it already read; a Record-bearing line stops it before the cursor passes that line. */
+  finishSummaries?: boolean;
   /** Worker-local replay opportunities; no text crosses these callbacks. */
   onPublication?: (pending: PendingHookCapture) => Promise<void>;
   onBackpressure?: () => Promise<boolean>;
@@ -165,8 +168,12 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
     const dropRecord = (reason: RecordDropReason, count = 1) => { recordDrops[reason] = (recordDrops[reason] ?? 0) + count; };
     const workStart = performance.now();
     // The caller's deadline is read live (a caller may move it); the work budget only adds an earlier end after setup.
-    const due = () => performance.now() >= options.deadline || options.workBudgetMs !== undefined && performance.now() - workStart >= options.workBudgetMs;
-    while (start < length && !due()) {
+    const hardDue = () => performance.now() >= options.deadline;
+    const budgetDue = () => options.workBudgetMs !== undefined && performance.now() - workStart >= options.workBudgetMs;
+    let finishing = false; // #526: past the work budget, only the hard deadline ends the loop.
+    const due = () => hardDue() || !finishing && budgetDue();
+    while (start < length && !hardDue()) {
+      if (!finishing && budgetDue()) { if (!options.finishSummaries) break; finishing = true; }
       const newline = bytes.indexOf(10, start);
       if (cursor.skipping) {
         start = newline < 0 ? length : newline + 1;
@@ -185,6 +192,8 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       let line: string;
       try { line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline)); }
       catch { start = newline + 1; continue; }
+      // #526: Record staging keeps the work budget; the cursor stays before this line for the next hook.
+      if (finishing && captureRecords && line.includes("amem:")) { stopReason = "deadline"; break; }
       let records: ReturnType<typeof transcriptRecords>;
       if (captureRecords) try { records = transcriptRecords(line, due); } catch { /* Malformed native JSON is not a record source. */ }
       // Privacy flags and policy metadata belong to the source row, not just its extracted text.
@@ -246,7 +255,8 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
               staged = await publish(); // Same line/receipt, no second read or cursor advance on backpressure.
             }
             if (staged && title) cursor.title = title;
-            if (staged) await options.onPublication?.(staged);
+            // #526: past the work budget a final hook only stages; its final replay commits, as SessionEnd stage-first does.
+            if (staged && !finishing) await options.onPublication?.(staged);
           } catch (error) {
             // Advance only through durable/refused rows; a full spool retries this line
             // after the ordinary hook worker drains earlier publications.
