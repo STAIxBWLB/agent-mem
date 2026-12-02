@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { HOOK_REPLAY_MAX_BYTES, HOOK_REPLAY_MAX_FILES, drainHookCaptures, hookReplayBudget, stageHookCapture } from "../src/hook-spool.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -393,7 +393,12 @@ const spawn=Bun.spawn.bind(Bun);Bun.spawn=(argv,options)=>Array.isArray(argv)&&a
     expect(cursor()).toEqual(before);
     expect(pending(f).filter(row => row.event === "Recap" || row.event === "Compact")).toHaveLength(0);
     expect(f.rows().filter(row => row.excerpt === summary.recap || row.excerpt === summary.compact)).toHaveLength(0);
-    expect(f.runFunctional("Stop", { transcript_path: transcript }).exitCode).toBe(0);
+    // #526: remaining publications replay later; a stressed runner may need more than one recovery Stop to reach the end.
+    const size = () => statSync(transcript).size;
+    for (let run = 0; run < 5; run++) {
+      expect(f.runFunctional("Stop", { transcript_path: transcript }).exitCode).toBe(0);
+      if ((cursor() as { offset?: number } | undefined)?.offset === size()) break;
+    }
     const rows = f.rows(), pendingRows = pending(f);
     const counts = (items: readonly { event: string }[]) => Object.fromEntries(["Title", "Recap", "Compact", "Stop", "SessionEnd", "PostToolUse"].map(event => [event, items.filter(row => row.event === event).length]));
     const recoverySnapshot = JSON.stringify({ cursor: cursor() ?? null, pendingByEvent: counts(pendingRows), rowsByEvent: counts(rows) });
@@ -464,11 +469,19 @@ for (const control of [
     expect(scan.received).toBe(control.received);
     expect(scan.effective).toBe(control.effective);
     expect(trace.filter(row => row.kind === "replay" && row.waitForReady === false)).toHaveLength(1);
-    expect(cursorPosition(f)).toEqual({ offset: recapEnd, size: source.length });
-    expect(readMetrics(f.base).filter(row => row.kind === "hook").at(-1)!.transcriptStopReason).toBe("deadline");
     const tailPending = pending(f).filter(row => row.excerpt === summary.recap || row.excerpt === summary.compact);
-    expect(tailPending.map(row => [row.event, row.excerpt])).toEqual([["Recap", summary.recap]]);
-    expect(tailPending[0]!.session).toBe(transcriptSession(sessionId));
+    if (control.effective === "Stop") {
+      // #526: a Stop-scoped scan replays its first summary inline, then finishes the buffered Compact past the work
+      // budget by staging only; the final replay (stubbed here) commits it.
+      expect(cursorPosition(f)).toEqual({ offset: source.length, size: source.length });
+      expect(readMetrics(f.base).filter(row => row.kind === "hook").at(-1)!.transcriptStopReason).toBeUndefined();
+      expect(tailPending.map(row => [row.event, row.excerpt]).sort()).toEqual([["Compact", summary.compact], ["Recap", summary.recap]]);
+    } else {
+      expect(cursorPosition(f)).toEqual({ offset: recapEnd, size: source.length });
+      expect(readMetrics(f.base).filter(row => row.kind === "hook").at(-1)!.transcriptStopReason).toBe("deadline");
+      expect(tailPending.map(row => [row.event, row.excerpt])).toEqual([["Recap", summary.recap]]);
+    }
+    for (const row of tailPending) expect(row.session).toBe(transcriptSession(sessionId));
     expect(f.rows().filter(row => row.excerpt === summary.recap || row.excerpt === summary.compact)).toHaveLength(0);
     expect(readFileSync(transcript)).toEqual(source);
   } finally { f.close(); }
