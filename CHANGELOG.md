@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.46.0
+
 ### Added
 
 - Curated notes can carry a pseudonymous writer-session key through sync and portable JSONL. Existing notes stay unchanged. Agent-mem 0.45.0 reads these notes in storage but its project importer skips rows with the new key. Refs #722.
@@ -13,6 +15,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Writer measurement bounds files, bytes and namespace entries per root instead of across the whole inventory, so many ordinary installs fit; pins and writer IDs are unchanged. A writer bound refusal names its kind, observed count, limit and the root's position (never a path) with a next step, in human and `--json` output, and the renewal dry-run returns that cause instead of an empty, all-unverified preview. `amem migrate --sync-placement --writers` classifies roots as required, live, unproven or present-only, leaves superseded unused roots out, prints per-root totals and the plain renewal commands before the checkpoint command. Refs #702.
 
 - Pin `@staix/mcp-stdio` to 1.2.1. It adds a Unix-socket transport and per-session handler context that `amem mcp` does not use, and fixes a case-insensitive socket alias; the stdio transport and its recorded transcripts are unchanged.
+
+### Compatibility with N-1 (0.45.0)
+
+- **Storage and formats.** Notes can carry the optional `session` key. It is part of the authored entry ID, and existing rows are never rewritten. There is no on-disk format, index version or format-floor change. 0.45.0 reads and indexes rows that carry `session` and ignores the key. Its `amem project import` skips JSONL notes that carry the key, so import those exports with 0.46.0.
+- **Host API.** The changes are additive and the host API version is unchanged. `MemoryStore.note` keeps the boolean second argument and also accepts `{ ownClock, session }`. `NoteInput` gains an optional `session`. `PlacementWriterContextError` and `SyncPlacementWriterError` gain an optional `bound`.
+- **Sync placement writers.** Bounds are now per root, and pins, writer IDs and the attestation are unchanged. An inventory that 0.45.0 accepts is still accepted. An inventory that 0.45.0 refused only because of the summed total can now pass, but a 0.45.0 CLI that measures the same home still applies the aggregate bound. `--writers --json` keeps `amem.placement-writers/v1` and adds `roots`, `limits` and `renewal`. A bound refusal adds `kind`, `limit`, `observed` and, for a per-root bound, `rootIndex`.
+- **MCP.** The same 12 tools are available. The exact `@staix/mcp-stdio` pin moves from 1.1.0 to 1.2.1. The stdio transport and its recorded transcripts are unchanged.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so the 0.45.0 restriction still applies: agent-hub 0.51.0 refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5. Agent-hub recovery accepts any exact mcp-stdio pin.
+- **CLI output.** Defaults are unchanged. `amem migrate --sync-placement --writers` adds class, evidence and per-root size to each root row, and prints the renewal commands before the checkpoint command.
 
 ## 0.45.0
 
