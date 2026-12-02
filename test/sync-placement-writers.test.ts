@@ -27,6 +27,7 @@ function refused(work:()=>unknown,code?:SyncPlacementWriterErrorCode){
   expect(failure).toBeInstanceOf(SyncPlacementWriterError);
   const error=failure as SyncPlacementWriterError;
   if(code)expect(error.code).toBe(code);
+  if(error.bound){expect(error.message).toContain(`${error.bound.kind} bound (observed ${error.bound.observed}, limit ${error.bound.limit})`);expect(error.message).toContain("amem migrate --sync-placement --dry-run");return error;}
   expect(error.message).toContain("writer-root");expect(error.message).toContain("upgrade or repair the amem install");
   expect(error.message).toContain("host exact pin");return error;
 }
@@ -94,22 +95,34 @@ test("malformed JSON, required entry removal and unreadable roots fail closed wi
 });
 
 test("root cardinality, bounded package reads and sparse oversized runtime files refuse before large allocation",()=>{
-  const root=install();refused(()=>measureSyncPlacementWriters(Array(257).fill(root)),"bound");
-  writeFileSync(join(root,"package.json")," ".repeat(65537));refused(()=>measureSyncPlacementWriters([root]),"bound");
+  const root=install();
+  // #702 AC1: each bound names its kind, the observed count and the limit; only `roots` is inventory-wide and has no root index.
+  expect(refused(()=>measureSyncPlacementWriters(Array(257).fill(root)),"bound")).toMatchObject({rootIndex:undefined,bound:{kind:"roots",limit:256,observed:257}});
+  writeFileSync(join(root,"package.json")," ".repeat(65537));
+  expect(refused(()=>measureSyncPlacementWriters([root]),"bound")).toMatchObject({rootIndex:0,bound:{kind:"bytes",limit:65536,observed:65537}});
   writeFileSync(join(root,"package.json"),JSON.stringify({name:"@staix/agent-mem",version:"0.21.0"}));
   const fd=openSync(join(root,"src","huge.ts"),"w",0o644);try{ftruncateSync(fd,64*1024*1024+1);}finally{closeSync(fd);}
-  refused(()=>measureSyncPlacementWriters([root]),"bound");
+  expect(refused(()=>measureSyncPlacementWriters([root]),"bound").bound).toMatchObject({kind:"bytes",limit:64*1024*1024});
 });
 
-test("runtime file count is bounded across the whole inventory",()=>{
-  const root=install();for(let i=0;i<4096;i++)writeFileSync(join(root,"src",`file-${i}`),"",{mode:0o644});
-  refused(()=>measureSyncPlacementWriters([root]),"bound");
+test("#702 AC4: runtime file count is bounded per root and names the refusing root's index",()=>{
+  const parent=temp(),small=install(parent,"a"),root=install(parent,"b");for(let i=0;i<4096;i++)writeFileSync(join(root,"src",`file-${i}`),"",{mode:0o644});
+  const error=refused(()=>measureSyncPlacementWriters([small,root]),"bound");
+  expect(error.rootIndex).toBe(1);expect(error.bound).toEqual({kind:"files",limit:4096,observed:4097});
+  expect(error.message).toContain("measured position 1");expect(error.message).not.toContain(root);
+  expect(extractSyncPlacementWriterFailure(error)).toEqual({code:"bound",detail:"bound",rootIndex:1,bound:{kind:"files",limit:4096,observed:4097}});
 });
 
-test("the runtime byte ceiling is shared across roots rather than reset per install",()=>{
+test("#702 AC4: the runtime byte and file ceilings reset per root, so many ordinary installs fit",()=>{
   const parent=temp(),roots=[install(parent,"a"),install(parent,"b")];
   for(const root of roots){const fd=openSync(join(root,"src","large.ts"),"w",0o644);try{ftruncateSync(fd,33*1024*1024);}finally{closeSync(fd);}}
-  refused(()=>measureSyncPlacementWriters(roots),"bound");
+  const measured=measureSyncPlacementWriters(roots);
+  expect(measured.roots).toHaveLength(2);expect(measured.sizes?.every(size=>size.bytes>33*1024*1024&&size.files>=3)).toBe(true);
+  // Pins are per-root facts and do not depend on which other roots share the inventory.
+  expect(measureSyncPlacementWriters([roots[0]!]).roots[0]).toEqual(measured.roots.find(row=>row.root===realPath(roots[0]!)));
+  const fileRoots=[install(parent,"c"),install(parent,"d")];
+  for(const root of fileRoots)for(let i=0;i<2100;i++)writeFileSync(join(root,"src",`file-${i}`),"",{mode:0o644});
+  expect(measureSyncPlacementWriters(fileRoots).roots).toHaveLength(2);
 });
 
 test("accessor inventories and external error messages are never invoked",()=>{
