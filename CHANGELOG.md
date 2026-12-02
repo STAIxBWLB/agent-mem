@@ -8,6 +8,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- `amem manifest --json` names `instructionBlock`, the package-relative path of the agents instruction block (`instructions/amem-agents.md`) that installers such as `asuite blocks` read. The text is the memory block `dot` wrote before, without markers; the package now owns its wording. Refs #719.
+
 - Opt in to serving the five bundled skills and their supporting files with `amem mcp --skills`. Setup continues to register the server without the flag. Refs #700.
 
 ### Changed

@@ -48,6 +48,7 @@
     ".claude-plugin/",
     "hooks/",
     "skills/",
+    "instructions/",
     "README.md",
     "LICENSE"
   ],
