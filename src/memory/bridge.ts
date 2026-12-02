@@ -1,3 +1,4 @@
+import { SESSION_KEY } from "./capture-input.ts";
 import { createHash, randomBytes, type Hash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, opendirSync, unlinkSync, writeSync } from "node:fs";
@@ -166,6 +167,7 @@ export function checkedEntry(value: unknown): Entry {
   if (!value || typeof value !== "object" || Array.isArray(value)) malformed();
   const row = value as Record<string, unknown>;
   const operation = row.op;
+  if (operation === "note" && row.session !== undefined && (typeof row.session !== "string" || !SESSION_KEY.test(row.session))) malformed();
   if (typeof operation !== "string") return malformed();
   if (!Object.hasOwn(OP_CONTRACTS, operation)) return malformed();
   const contract = OP_CONTRACTS[operation]!;

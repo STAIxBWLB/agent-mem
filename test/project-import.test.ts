@@ -2,6 +2,9 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { checkedEntry } from "../src/memory/bridge.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { syncOutboundContent } from "../src/memory/sync-screen.ts";
 import { exportProject } from "../src/memory/project-export.ts";
 import { importProject } from "../src/memory/project-import.ts";
 import { appendAlias, ensureShardDescriptor, shardDir } from "../src/memory/shard.ts";
@@ -42,6 +45,33 @@ test("JSONL export re-imports curated notes with the same entry ids and is idemp
   expect(restored.list().map(view => view.id)).toEqual(expected);
   expect(restored.list()[0]).toMatchObject({ title: "Portable decision", machine: original.list()[0]!.machine, at: original.list()[0]!.at });
   expect((await importProject(restored, { from: file, project, policy: () => true, confirm: true })).added).toBe(0);
+});
+
+test("portable notes preserve writer session attribution and legacy absence", async () => {
+  const source = home("session-source"), target = home("session-target");
+  const original = populate(source.dir, source.base);
+  const session = captureSessionKey("fixture writer session")!;
+  const note = { op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "hub-agent", source: "hub",
+    text: "Session provenance fixture.", about: [] } as const;
+  const input = { ...note, about: [] };
+  expect(() => original.note(input, { session: "" })).toThrow("Invalid note session key");
+  const id = original.note(input, { session });
+  original.rebuild();
+  expect(original.search("provenance", { project }).hits.some(row => row.view?.id === id)).toBe(true);
+  const authored = original.portableNotes(project);
+  const attributed = authored.find(row => row.id === id)!;
+  expect(attributed.session).toBe(session);
+  expect(authored.find(row => row.id !== id)).not.toHaveProperty("session");
+  expect(authored.map(checkedEntry)).toEqual(authored);
+  expect(() => checkedEntry({ ...attributed, session: "0123456789abcdef" })).toThrow();
+  expect(syncOutboundContent(attributed)).not.toHaveProperty("session");
+  expect(syncOutboundContent({ op: "note", session: "untrusted session" }).session).toBe("untrusted session");
+  const file = join(source.dir, "session.jsonl");
+  await exportProject(source.base, project, { to: file, format: "jsonl" });
+  const restored = new MemoryStore({ home: target.dir, deferPromotions: true });
+  cleanup.push(() => restored.close());
+  expect(await importProject(restored, { from: file, project, policy: () => true, confirm: true })).toMatchObject({ added: 2 });
+  expect(restored.portableNotes(project)).toEqual(authored);
 });
 
 test("JSONL uses authored rows so task, demotion, supersession and alias state cannot change entry ids", async () => {

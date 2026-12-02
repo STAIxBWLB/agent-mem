@@ -25,6 +25,7 @@ import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScore
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, searchFileName } from "./search-fts.ts";
 import { assertCuratedShardPaths, ensureShardDescriptor, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
+import { SESSION_KEY } from "./capture-input.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { assertSharedV1Op } from "./ops-contract.ts";
 import { generationDescriptor, generationDir, fsyncDirectory, canonicalJSON, hashJSON, readProfileJSON, resolveProfile, writeProfileJSON, readSelector, type BoundProfile, type ProfileInput, validateVaultLinkRow, vaultLinkId, type VaultLink, type VaultLinkRow, rebindPublicPruneProfile } from "./generation.ts";
@@ -71,6 +72,8 @@ export interface NoteEntry {
   project: string; scope: Scope; tier: Tier; kind: Kind; peer: string; title?: string; text: string;
   /** The board task it was saved against: `<project>#<id>@<created ms>`, unique across `ahub reset --all`. */
   task?: string;
+  /** Pseudonymous writer-session key, when the writer context supplies one. */
+  session?: string;
   about: Node[];
   supersedes?: string; promotedFrom?: string;
   source: "hub" | "person" | "claude-mem";
@@ -98,6 +101,12 @@ export const SUGGESTED = ["contradicts", "same_topic"] as const;
 export type Suggested = (typeof SUGGESTED)[number];
 export interface Suggestion { id: string; at: string; from: string; to: string; rel: Suggested; status: "suggested" | "confirmed" | "rejected" }
 export type NoteInput = Omit<NoteEntry, "schema" | "id" | "at" | "machine">;
+
+function assertNoteSession(session: unknown): void {
+  if (session === undefined || typeof session === "string" && SESSION_KEY.test(session)) return;
+  // refusal-by-design: world-action the library caller must supply a session key or omit it.
+  throw new Error("Invalid note session key. Pass captureSessionKey(writerSessionId) or omit the session if it is unknown.");
+}
 export type OpInput = Omit<OpEntry, "schema" | "id" | "at" | "machine">;
 export type GoalInput = Omit<GoalEntry, "schema" | "id" | "at" | "machine">;
 
@@ -703,6 +712,7 @@ export class MemoryStore {
 
   /** Serialize current-store writers, screen one normalized body, and expose a one-shot append of that body. */
   withAcceptedNote<T>(note: NoteInput, work: (append: () => string) => T): T {
+    assertNoteSession(note.session);
     if (this.userOverlay && note.scope === "shared") return this.userOverlay.withAcceptedNote(note, work);
     try { return this.withMutation(() => {
       // Ordinary writes may defer indexing, but accepting an exact target revision must have a current index.
@@ -794,7 +804,14 @@ export class MemoryStore {
   /** A note: short-term ones stay on this machine, long-term ones go to the synced log. The caller has screened it. */
   // A short-term note on a task that was settled already gets its own deadline: the task's has passed or is close.
   // `ownClock`: a note asked for short-term on purpose expires on its own clock, open task or not, and is never promoted.
-  note(n: NoteInput, ownClock = false): string { return this.append(n.tier === "short" && !n.expires && (ownClock || !n.task || this.settled(n.task)) ? { ...n, expires: this.until() } : n, n.tier === "short"); }
+  note(n: Omit<NoteInput, "session">, options: boolean | { ownClock?: boolean; session?: string } = false): string {
+    const ownClock = typeof options === "boolean" ? options : options.ownClock;
+    const session = typeof options === "boolean" ? undefined : options.session;
+    assertNoteSession(session);
+    const { session: _ignored, ...input } = n as NoteInput;
+    const note: NoteInput = { ...input, ...(session === undefined ? {} : { session }) };
+    return this.append(note.tier === "short" && !note.expires && (ownClock || !note.task || this.settled(note.task)) ? { ...note, expires: this.until() } : note, note.tier === "short");
+  }
 
   /** The already-opened owner of an imported row, shared by preflight and append. */
   private importOwner(n: NoteInput): MemoryStore {
@@ -818,6 +835,7 @@ export class MemoryStore {
    * the same id, so a second import writes nothing. Returns the id and whether it was new.
    */
   importNote(n: NoteInput, at: string, identity: { machine?: string; expectedId?: string } = {}): { id: string; added: boolean } {
+    assertNoteSession(n.session);
     const owner = this.importOwner(n);
     if (owner !== this) return owner.importNote(n, at, identity);
     assertSharedV1Op(n.op);
@@ -1134,6 +1152,7 @@ export class MemoryStore {
     if (entryId(rest) !== id) { this.log(`memory segment ${segment}: an entry whose id does not match its content was skipped`); return; }
     if (e.op === "note") {
       if (!KINDS.includes(e.kind) || typeof e.text !== "string" || !Array.isArray(e.about) || !str(e.project, 400) || !str(e.peer, 64)
+        || e.session !== undefined && (typeof e.session !== "string" || !SESSION_KEY.test(e.session))
         || !opt(e.title) || !opt(e.task) || !opt(e.supersedes) || !opt(e.promotedFrom) || !opt(e.expires) || (typeof e.expires === "string" && Number.isNaN(Date.parse(e.expires))) || !opt(e.source) || !["project", "shared"].includes(e.scope as string) || !["short", "long"].includes(e.tier as string)) { this.log(`memory segment ${segment}: a malformed entry was skipped`); return; }
       const inserted = this.db.query(`INSERT OR IGNORE INTO entries (id, at, machine, project, scope, tier, kind, peer, title, text, task, about, supersedes, promoted_from, source, expires)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, e.at, e.machine, e.project, e.scope === "shared" ? "shared" : "project", e.tier === "long" ? "long" : "short",

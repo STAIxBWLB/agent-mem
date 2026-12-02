@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Curated notes can carry a pseudonymous writer-session key through sync and portable JSONL. Existing notes stay unchanged. Agent-mem 0.45.0 reads these notes in storage but its project importer skips rows with the new key. Refs #722.
+
 ## 0.45.0
 
 ### Added
