@@ -963,8 +963,13 @@ export class MemoryStore {
     // ponytail: the check and the append are not one step across processes: a person forgetting or replacing this entry
     // at the very moment another process promotes it can leave the copy current on other machines. A per-machine lock
     // around local mutations (like sync's) would close it.
+    const authored = this.generationIndex
+      ? this.generationIndex.authoredNote(v.id)
+      : legacyEntries(readLegacySnapshot(this.dir)).find(row => row.op === "note" && row.id === v.id);
+    if (!authored || authored.op !== "note") throw new Error("Promotion source note is unavailable in the authored log. Run amem rebuild and retry promotion.");
+    const session = authored.session;
     return this.append({ op: "note", project: this.rawProject(v), scope: v.scope, tier: "long", kind: v.kind, peer: v.peer, ...(v.title ? { title: v.title } : {}), text: v.text,
-      ...(v.task ? { task: v.task } : {}), about: v.about, promotedFrom: v.id, source: v.source as NoteEntry["source"] }, false,
+      ...(v.task ? { task: v.task } : {}), ...(session === undefined ? {} : { session }), about: v.about, promotedFrom: v.id, source: v.source as NoteEntry["source"] }, false,
       // Dated as its source, from its source's machine and with its fields, whoever promotes and wherever: two processes or
       // two machines promoting the same entry write one id, which the index keeps once.
       v.at, v.machine);

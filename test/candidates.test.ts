@@ -46,6 +46,17 @@ test("accepting a candidate preserves its writer-session key", () => {
   expect(f.memory.portableNotes(PROJECT).find(note => note.id === noteId)?.session).toBe(session);
 });
 
+test("settling a task keeps the original writer session on the long-term copy", () => {
+  const f = fixture(), session = captureSessionKey("fixture short-term writer")!;
+  const task = `${PROJECT}#2@${START}`;
+  const id = f.memory.note({ op: "note", project: PROJECT, scope: "project", tier: "short", kind: "decision",
+    peer: "hub-agent", source: "hub", text: "Writer session survives settlement", about: [], task }, { session });
+  expect(f.memory.settle(task, "person")).toBe(1);
+  expect(authored(f.memory).filter(row => row.op === "note" && row.promotedFrom === id)).toEqual([
+    expect.objectContaining({ session, tier: "long", promotedFrom: id }),
+  ]);
+});
+
 // These prove the library boundary. Hub recall/brief/ask and capture integration live in agent-hub.
 test("candidates and counters never enter ordinary list/search/graph/dump/rebuild or claude-mem import", () => {
   const f = fixture(), before = bytes(f.memory), dump = f.memory.dump();
