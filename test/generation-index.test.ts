@@ -70,7 +70,8 @@ test("#466 AC1: settle() publishes curated briefs once and promotes through the 
   try {
     expect(store.profile.shardKey).toBe(PROJECT);
     expect(store.openedSyncTargets()).toHaveLength(2); // this shard plus its user overlay
-    store.note(note("project held decision"));
+    const session = "0123456789abcdef";
+    const sourceId = store.note(note("project held decision"), { session });
     store.note(note("shared held decision", "shared"));
     store.list({ project: PROJECT }); // registers the handles that already exist
     const existing = new Set(opened);
@@ -80,6 +81,7 @@ test("#466 AC1: settle() publishes curated briefs once and promotes through the 
     // The publication reused this handle, so it indexed no second copy of this shard.
     expect([...opened].filter((handle) => !existing.has(handle) && kinds.get(handle)?.shardKey === PROJECT && !kinds.get(handle)?.shardUser)).toEqual([]);
     expect(store.list({ project: PROJECT }).filter((row) => row.task === TASK).every((row) => row.tier === "long")).toBe(true);
+    expect(store.portableNotes(PROJECT).find(row => row.promotedFrom === sourceId)?.session).toBe(session);
   } finally {
     GenerationIndex.prototype.refresh = refresh; GenerationIndex.prototype.rebuild = rebuild;
     published.mockRestore(); store.close();

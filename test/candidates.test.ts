@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CandidateStore, candidateTargetRevision, CANDIDATE_RETENTION, COUNTER_RETENTION, type CandidateInput, type CandidateVerdict, type CounterKey } from "../src/memory/candidates.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { MemoryStore, type Entry, type NoteInput, type PromotionScreen, type View } from "../src/memory/store.ts";
 import { importClaudeMem } from "../src/memory/import.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
@@ -38,6 +39,24 @@ function sidecarCounts(path: string) {
 const key = (entryId: string, deliveryId = "delivery-1", project = PROJECT): CounterKey => ({ entryId, project, task: "task-1", turn: "turn-1", session: "session-1", deliveryId });
 const acceptance = (f: ReturnType<typeof fixture>) => ({ project: PROJECT, actor: "person" as const, verdict: "public" as const, store: f.memory, policy: () => true });
 
+test("accepting a candidate preserves its writer-session key", () => {
+  const f = fixture(), session = captureSessionKey("fixture proposal session")!;
+  const id = f.candidates.put({ kind: "memory", project: PROJECT, text: "Session attribution" }, "public", { session });
+  const { noteId } = f.candidates.accept(id, acceptance(f));
+  expect(f.memory.portableNotes(PROJECT).find(note => note.id === noteId)?.session).toBe(session);
+});
+
+test("settling a task keeps the original writer session on the long-term copy", () => {
+  const f = fixture(), session = captureSessionKey("fixture short-term writer")!;
+  const task = `${PROJECT}#2@${START}`;
+  const id = f.memory.note({ op: "note", project: PROJECT, scope: "project", tier: "short", kind: "decision",
+    peer: "hub-agent", source: "hub", text: "Writer session survives settlement", about: [], task }, { session });
+  expect(f.memory.settle(task, "person")).toBe(1);
+  expect(authored(f.memory).filter(row => row.op === "note" && row.promotedFrom === id)).toEqual([
+    expect.objectContaining({ session, tier: "long", promotedFrom: id }),
+  ]);
+});
+
 // These prove the library boundary. Hub recall/brief/ask and capture integration live in agent-hub.
 test("candidates and counters never enter ordinary list/search/graph/dump/rebuild or claude-mem import", () => {
   const f = fixture(), before = bytes(f.memory), dump = f.memory.dump();
@@ -64,11 +83,15 @@ test("sync of a fresh private bare remote carries v1 log rows, never the candida
   const f = fixture(), remote = join(f.base, "remote"); mkdirSync(remote);
   expect(memoryGitSync(["init", "--bare", "-q", remote], { encoding: "utf8" }).status).toBe(0);
   const candidate = f.candidates.put(correction(f.view), "public"); f.candidates.recordCounter(key(f.target), { rendered: 1 }, "public");
+  const session = captureSessionKey("fixture sync session")!;
+  const attributed = f.memory.note({ op: "note", project: PROJECT, scope: "project", tier: "long", kind: "decision",
+    peer: "codex", source: "hub", text: "Sync session fixture", about: [] }, { session });
   const before = bytes(f.memory), privateRemote = { remote, visibility: async () => "private" as const };
   expect((await syncMemory(f.memory, privateRemote)).ok).toBe(true);
   const other = new MemoryStore({ home: join(f.base, "other"), now: () => f.clock.now }); cleanup.push(() => other.close());
   expect((await syncMemory(other, privateRemote)).ok).toBe(true);
-  expect(other.list({ project: PROJECT }).map(row => row.id)).toEqual([f.target]);
+  expect(new Set(other.list({ project: PROJECT }).map(row => row.id))).toEqual(new Set([f.target, attributed]));
+  expect(other.portableNotes(PROJECT).find(note => note.id === attributed)?.session).toBe(session);
   expect(other.list({ q: "candidate-only" })).toEqual([]); expect(other.dump()).not.toContain(candidate);
   expect(existsSync(join(other.dir, "candidates.db"))).toBe(false);
   const tree = memoryGitSync(["-C", remote, "ls-tree", "-r", "--name-only", "main"], { encoding: "utf8" });
