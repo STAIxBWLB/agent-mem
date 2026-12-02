@@ -47,6 +47,8 @@ Bundled amem skills are previewed and installed alongside supported client setup
 
 Run `amem --help` or `amem <command> --help` for every option.
 
+Curated notes can carry an optional [writer-session key](docs/contracts.md#note-session-attribution-722).
+
 ## MCP tools
 
 Run `amem mcp --skills` to opt in to [serving bundled skills over MCP](docs/contracts.md#mcp-skills-pilot).

@@ -478,6 +478,10 @@ export class GenerationIndex {
       .filter(row => { const note = JSON.parse(row.line) as Entry; return note.op === "note" && note.project === row.project && hashJSON(note) === row.rowHash; })
       .map(({ line: _line, ...row }) => row);
   }
+  authoredNote(id: string): Entry | undefined {
+    const found = this.options.db.query("SELECT line FROM generation_rows WHERE id=? AND own=1").get(id) as { line: string } | null;
+    return found ? JSON.parse(found.line) as Entry : undefined;
+  }
   own(id: string): boolean { return !!(this.options.db.query("SELECT own FROM generation_rows WHERE id=?").get(id) as { own: number } | null)?.own; }
   snapshot(refresh = true): PruneSnapshot {
     if (refresh) this.refresh();
