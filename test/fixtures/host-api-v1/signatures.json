@@ -437,7 +437,7 @@
         "importNote": {
           "type": "(n: NoteInput, at: string, identity?: { machine?: string | undefined; expectedId?: string | undefined; }) => { id: string; added: boolean; }",
           "calls": [
-            "(n: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, at: string, identity?: { machine?: string | undefined; expectedId?: string | undefined; }): { id: string; added: boolean; }"
+            "(n: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; session?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, at: string, identity?: { machine?: string | undefined; expectedId?: string | undefined; }): { id: string; added: boolean; }"
           ],
           "constructors": []
         },
@@ -489,9 +489,9 @@
           "constructors": []
         },
         "note": {
-          "type": "(n: NoteInput, ownClock?: boolean) => string",
+          "type": "(n: Omit<NoteInput, \"session\">, options?: boolean | { ownClock?: boolean | undefined; session?: string | undefined; }) => string",
           "calls": [
-            "(n: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, ownClock?: boolean): string"
+            "(n: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, options?: boolean | { ownClock?: boolean | undefined; session?: string | undefined; }): string"
           ],
           "constructors": []
         },
@@ -685,7 +685,7 @@
         "withAcceptedNote": {
           "type": "<T>(note: NoteInput, work: (append: () => string) => T) => T",
           "calls": [
-            "<T>(note: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, work: (append: () => string) => T): T"
+            "<T>(note: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; session?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, work: (append: () => string) => T): T"
           ],
           "constructors": []
         },
@@ -714,9 +714,14 @@
       "type": "typeof PlacementWriterContextError",
       "calls": [],
       "constructors": [
-        "(category: \"running CLI\" | \"host package\" | \"setup receipt\" | \"declared writer\" | \"active locator\" | \"home floor\" | \"writer renewal\", causeClass: \"changed\" | \"missing\" | \"unavailable\", phase?: \"active\" | \"initial\", detail?: SyncPlacementWriterFailureDetail | undefined, renewalState?: \"pending\" | \"staging\" | \"checkpoint-pending\" | undefined, setupTarget?: \"claude\" | \"codex\" | \"kimi\" | \"pi\" | \"qwen\" | \"jcode\" | \"opencode\" | \"gemini\" | \"agy\" | undefined): PlacementWriterContextError"
+        "(category: \"running CLI\" | \"host package\" | \"setup receipt\" | \"declared writer\" | \"active locator\" | \"home floor\" | \"writer renewal\", causeClass: \"changed\" | \"missing\" | \"unavailable\", phase?: \"active\" | \"initial\", detail?: SyncPlacementWriterFailureDetail | undefined, renewalState?: \"pending\" | \"staging\" | \"checkpoint-pending\" | undefined, setupTarget?: \"claude\" | \"codex\" | \"kimi\" | \"pi\" | \"qwen\" | \"jcode\" | \"opencode\" | \"gemini\" | \"agy\" | undefined, bound?: PlacementWriterBound | undefined): PlacementWriterContextError"
       ],
       "members": {
+        "bound": {
+          "type": "PlacementWriterBound | undefined",
+          "calls": [],
+          "constructors": []
+        },
         "category": {
           "type": "\"running CLI\" | \"host package\" | \"setup receipt\" | \"declared writer\" | \"active locator\" | \"home floor\" | \"writer renewal\"",
           "calls": [],
@@ -1978,7 +1983,7 @@
       "constructors": []
     },
     "NoteInput": {
-      "type": "{ kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }",
+      "type": "{ kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; session?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }",
       "calls": [],
       "constructors": [],
       "members": {
@@ -2019,6 +2024,11 @@
         },
         "scope": {
           "type": "\"project\" | \"shared\"",
+          "calls": [],
+          "constructors": []
+        },
+        "session": {
+          "type": "string | undefined",
           "calls": [],
           "constructors": []
         },
@@ -3457,7 +3467,7 @@
           "policy": {
             "type": "(candidate: Candidate, target: View | undefined, note: NoteInput, goal?: GoalView | undefined) => boolean",
             "calls": [
-              "(candidate: Candidate, target: View | undefined, note: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, goal?: GoalView | undefined): boolean"
+              "(candidate: Candidate, target: View | undefined, note: { kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; session?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }, goal?: GoalView | undefined): boolean"
             ],
             "constructors": []
           },
@@ -3763,6 +3773,11 @@
             "constructors": []
           },
           "task": {
+            "type": "string | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "session": {
             "type": "string | undefined",
             "calls": [],
             "constructors": []
@@ -5370,7 +5385,7 @@
         }
       },
       "memory/store.ts:NoteInput": {
-        "type": "{ kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }",
+        "type": "{ kind: \"decision\" | \"contract\" | \"fail\" | \"finding\" | \"preference\"; op: \"note\"; project: string; scope: Scope; tier: Tier; peer: string; title?: string | undefined; text: string; task?: string | undefined; session?: string | undefined; about: string[]; supersedes?: string | undefined; promotedFrom?: string | undefined; source: \"person\" | \"hub\" | \"claude-mem\"; expires?: string | undefined; }",
         "calls": [],
         "constructors": [],
         "members": {
@@ -5415,6 +5430,11 @@
             "constructors": []
           },
           "task": {
+            "type": "string | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "session": {
             "type": "string | undefined",
             "calls": [],
             "constructors": []
@@ -7135,6 +7155,430 @@
             "calls": [
               "(): string"
             ],
+            "constructors": []
+          }
+        }
+      },
+      "memory/sync-placement-writers.ts:SyncPlacementWriterBound": {
+        "type": "SyncPlacementWriterBound",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "kind": {
+            "type": "\"roots\" | \"files\" | \"bytes\" | \"namespace-entries\" | \"depth\" | \"path\"",
+            "calls": [],
+            "constructors": []
+          },
+          "limit": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "observed": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "memory/sync-placement-writers.ts:SyncPlacementWriterBoundKind": {
+        "type": "\"roots\" | \"files\" | \"bytes\" | \"namespace-entries\" | \"depth\" | \"path\"",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "toString": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "charAt": {
+            "type": "(pos: number) => string",
+            "calls": [
+              "(pos: number): string"
+            ],
+            "constructors": []
+          },
+          "charCodeAt": {
+            "type": "(index: number) => number",
+            "calls": [
+              "(index: number): number"
+            ],
+            "constructors": []
+          },
+          "concat": {
+            "type": "(...strings: string[]) => string",
+            "calls": [
+              "(...strings: string[]): string"
+            ],
+            "constructors": []
+          },
+          "indexOf": {
+            "type": "(searchString: string, position?: number | undefined) => number",
+            "calls": [
+              "(searchString: string, position?: number | undefined): number"
+            ],
+            "constructors": []
+          },
+          "lastIndexOf": {
+            "type": "(searchString: string, position?: number | undefined) => number",
+            "calls": [
+              "(searchString: string, position?: number | undefined): number"
+            ],
+            "constructors": []
+          },
+          "localeCompare": {
+            "type": "{ (that: string): number; (that: string, locales?: string | string[] | undefined, options?: CollatorOptions | undefined): number; (that: string, locales?: LocalesArgument, options?: CollatorOptions | undefined): number; }",
+            "calls": [
+              "(that: string): number",
+              "(that: string, locales?: string | string[] | undefined, options?: CollatorOptions | undefined): number",
+              "(that: string, locales?: string | Locale | readonly (string | Locale)[] | undefined, options?: CollatorOptions | undefined): number"
+            ],
+            "constructors": []
+          },
+          "match": {
+            "type": "{ (regexp: string | RegExp): RegExpMatchArray | null; (matcher: { [Symbol.match](string: string): RegExpMatchArray | null; }): RegExpMatchArray | null; }",
+            "calls": [
+              "(regexp: string | RegExp): RegExpMatchArray | null",
+              "(matcher: { [Symbol.match](string: string): RegExpMatchArray | null; }): RegExpMatchArray | null"
+            ],
+            "constructors": []
+          },
+          "replace": {
+            "type": "{ (searchValue: string | RegExp, replaceValue: string): string; (searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string; (searchValue: { [Symbol.replace](string: string, replaceValue: string): string; }, replaceValue: string): string; (searchValue: { [Symbol.replace](string: string, replacer: (substring: string, ...args: any[]) => string): string; }, replacer: (substring: string, ...args: any[]) => string): string; }",
+            "calls": [
+              "(searchValue: string | RegExp, replaceValue: string): string",
+              "(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string",
+              "(searchValue: { [Symbol.replace](string: string, replaceValue: string): string; }, replaceValue: string): string",
+              "(searchValue: { [Symbol.replace](string: string, replacer: (substring: string, ...args: any[]) => string): string; }, replacer: (substring: string, ...args: any[]) => string): string"
+            ],
+            "constructors": []
+          },
+          "search": {
+            "type": "{ (regexp: string | RegExp): number; (searcher: { [Symbol.search](string: string): number; }): number; }",
+            "calls": [
+              "(regexp: string | RegExp): number",
+              "(searcher: { [Symbol.search](string: string): number; }): number"
+            ],
+            "constructors": []
+          },
+          "slice": {
+            "type": "(start?: number | undefined, end?: number | undefined) => string",
+            "calls": [
+              "(start?: number | undefined, end?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "split": {
+            "type": "{ (separator: string | RegExp, limit?: number | undefined): string[]; (splitter: { [Symbol.split](string: string, limit?: number | undefined): string[]; }, limit?: number | undefined): string[]; }",
+            "calls": [
+              "(separator: string | RegExp, limit?: number | undefined): string[]",
+              "(splitter: { [Symbol.split](string: string, limit?: number | undefined): string[]; }, limit?: number | undefined): string[]"
+            ],
+            "constructors": []
+          },
+          "substring": {
+            "type": "(start: number, end?: number | undefined) => string",
+            "calls": [
+              "(start: number, end?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "toLowerCase": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "toLocaleLowerCase": {
+            "type": "{ (locales?: string | string[] | undefined): string; (locales?: LocalesArgument): string; }",
+            "calls": [
+              "(locales?: string | string[] | undefined): string",
+              "(locales?: string | Locale | readonly (string | Locale)[] | undefined): string"
+            ],
+            "constructors": []
+          },
+          "toUpperCase": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "toLocaleUpperCase": {
+            "type": "{ (locales?: string | string[] | undefined): string; (locales?: LocalesArgument): string; }",
+            "calls": [
+              "(locales?: string | string[] | undefined): string",
+              "(locales?: string | Locale | readonly (string | Locale)[] | undefined): string"
+            ],
+            "constructors": []
+          },
+          "trim": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "length": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "substr": {
+            "type": "(from: number, length?: number | undefined) => string",
+            "calls": [
+              "(from: number, length?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "valueOf": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "codePointAt": {
+            "type": "(pos: number) => number | undefined",
+            "calls": [
+              "(pos: number): number | undefined"
+            ],
+            "constructors": []
+          },
+          "includes": {
+            "type": "(searchString: string, position?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, position?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "endsWith": {
+            "type": "(searchString: string, endPosition?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, endPosition?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "normalize": {
+            "type": "{ (form: \"NFC\" | \"NFD\" | \"NFKC\" | \"NFKD\"): string; (form?: string | undefined): string; }",
+            "calls": [
+              "(form: \"NFC\" | \"NFD\" | \"NFKC\" | \"NFKD\"): string",
+              "(form?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "repeat": {
+            "type": "(count: number) => string",
+            "calls": [
+              "(count: number): string"
+            ],
+            "constructors": []
+          },
+          "startsWith": {
+            "type": "(searchString: string, position?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, position?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "anchor": {
+            "type": "(name: string) => string",
+            "calls": [
+              "(name: string): string"
+            ],
+            "constructors": []
+          },
+          "big": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "blink": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "bold": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "fixed": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "fontcolor": {
+            "type": "(color: string) => string",
+            "calls": [
+              "(color: string): string"
+            ],
+            "constructors": []
+          },
+          "fontsize": {
+            "type": "{ (size: number): string; (size: string): string; }",
+            "calls": [
+              "(size: number): string",
+              "(size: string): string"
+            ],
+            "constructors": []
+          },
+          "italics": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "link": {
+            "type": "(url: string) => string",
+            "calls": [
+              "(url: string): string"
+            ],
+            "constructors": []
+          },
+          "small": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "strike": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "sub": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "sup": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "padStart": {
+            "type": "(maxLength: number, fillString?: string | undefined) => string",
+            "calls": [
+              "(maxLength: number, fillString?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "padEnd": {
+            "type": "(maxLength: number, fillString?: string | undefined) => string",
+            "calls": [
+              "(maxLength: number, fillString?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "trimEnd": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimStart": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimLeft": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimRight": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "matchAll": {
+            "type": "(regexp: RegExp) => RegExpStringIterator<RegExpExecArray>",
+            "calls": [
+              "(regexp: RegExp): RegExpStringIterator<RegExpExecArray>"
+            ],
+            "constructors": []
+          },
+          "replaceAll": {
+            "type": "{ (searchValue: string | RegExp, replaceValue: string): string; (searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string; }",
+            "calls": [
+              "(searchValue: string | RegExp, replaceValue: string): string",
+              "(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string"
+            ],
+            "constructors": []
+          },
+          "at": {
+            "type": "(index: number) => string | undefined",
+            "calls": [
+              "(index: number): string | undefined"
+            ],
+            "constructors": []
+          },
+          "isWellFormed": {
+            "type": "() => boolean",
+            "calls": [
+              "(): boolean"
+            ],
+            "constructors": []
+          },
+          "toWellFormed": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          }
+        }
+      },
+      "sync-placement-writer-context.ts:PlacementWriterBound": {
+        "type": "SyncPlacementWriterBound & { rootIndex?: number | undefined; }",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "kind": {
+            "type": "\"roots\" | \"files\" | \"bytes\" | \"namespace-entries\" | \"depth\" | \"path\"",
+            "calls": [],
+            "constructors": []
+          },
+          "limit": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "observed": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "rootIndex": {
+            "type": "number | undefined",
+            "calls": [],
             "constructors": []
           }
         }

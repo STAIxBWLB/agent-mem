@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 export function installRuntimeFixtures(installRoot: string): void {
   const dependencies = [
     ["@staix/cli-output", "0.1.5", import.meta.resolve("@staix/cli-output")],
-    ["@staix/mcp-stdio", "1.1.0", import.meta.resolve("@staix/mcp-stdio")],
+    ["@staix/mcp-stdio", "1.2.1", import.meta.resolve("@staix/mcp-stdio")],
   ] as const;
   for (const [name, version, entry] of dependencies) {
     const packageRoot = dirname(dirname(fileURLToPath(entry)));

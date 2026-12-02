@@ -790,12 +790,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             return JSON.stringify({ ok: false, refusal: { cause: error.causeClass }, message: error.message }, null, 2);
           }
           if (options["--json"] === true) {
-            const { placementWriterRefusalDetail, placementWriterRefusalText } = await import("./sync-placement-writer-context.ts");
+            const { placementWriterRefusalDetail, placementWriterRefusalText, placementWriterBound } = await import("./sync-placement-writer-context.ts");
             const refusal = placementWriterRefusalDetail(error);
             const message = refusal && placementWriterRefusalText(error);
             if (refusal && message) {
               context.onExitCode?.(1);
-              return JSON.stringify({ ok: false, refusal: { category: refusal.rootCategory, cause: refusal.causeClass }, message }, null, 2);
+              // #702: a writer measurement bound keeps its kind, limit, observed count and root position, like the shard-history bound.
+              const bound = placementWriterBound(error);
+              return JSON.stringify({ ok: false, refusal: bound ? { category: refusal.rootCategory, cause: "bound", ...bound } : { category: refusal.rootCategory, cause: refusal.causeClass }, message }, null, 2);
             }
           }
           throw error;
@@ -857,7 +859,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         authorize:()=>true });
       if (options["--json"] === true) return JSON.stringify(result,null,2);
       // Metadata only: the source reader and locator are never serialized into this receipt.
-      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${JSON.stringify(result,null,2)}`;
+      // #702 AC2: a writer measurement bound is named in the human headline before the full result.
+      const writerBound = (result as { writers?: { refusal?: { cause?: unknown }; message?: unknown } }).writers;
+      const boundLine = writerBound?.refusal?.cause === "bound" && typeof writerBound.message === "string" ? `${writerBound.message}\n` : "";
+      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${JSON.stringify(result,null,2)}`;
     }
     const common = { memoryDir: memoryHome(), ...(options["--generation"] ? { generation: String(options["--generation"]) } : {}), authorizedPerson: true, tty: true };
     if (options["--public-prune-view"] === true) {

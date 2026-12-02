@@ -6,7 +6,7 @@
       "name": "@staix/agent-mem",
       "dependencies": {
         "@staix/cli-output": "0.1.5",
-        "@staix/mcp-stdio": "1.1.0",
+        "@staix/mcp-stdio": "1.2.1",
       },
       "devDependencies": {
         "@staix/agent-console": "0.1.3",
@@ -58,7 +58,7 @@
 
     "@staix/cli-output": ["@staix/cli-output@0.1.5", "", {}, "sha512-RaOZI1X3YAa1tQ8MBO5MANJ58vSqQhtoHlExSm9eyW+2IZuNFEPekaynwsr2l6nOq9MzqDwA7EtCiYbF9p8wYg=="],
 
-    "@staix/mcp-stdio": ["@staix/mcp-stdio@1.1.0", "", {}, "sha512-SILncrAfMU2Yh7MikZM/0XRk9shToI6NP092EFPOQECcQxve6cdryh/XvwtiYqCp1deTMxTWjAsVCdWuEjRFdQ=="],
+    "@staix/mcp-stdio": ["@staix/mcp-stdio@1.2.1", "", {}, "sha512-KVoo8CGsrH8jd+izTw3Kg5hp0Q+toOo1kRNymx+/yz4OYsYE36GDKiD0t5UGaDjybzBQJoAc/vN46grFzF000Q=="],
 
     "@types/bun": ["@types/bun@1.4.3", "", { "dependencies": { "bun-types": "1.4.3" } }, "sha512-N67Pqy8JXbAY/j0tNraS3V5mubGvc6rrrNDmDCtZLlFzccbUJPDb0tvgUBC5q4m8ybkP93Jcn1QB+RYQ6PvBhw=="],
 
