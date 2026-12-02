@@ -192,8 +192,13 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       let line: string;
       try { line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline)); }
       catch { start = newline + 1; continue; }
-      // #526: Record staging keeps the work budget; the cursor stays before this line for the next hook.
-      if (finishing && captureRecords && line.includes("amem:")) { stopReason = "deadline"; break; }
+      // #526: Record staging keeps the work budget; the cursor stays before a genuine Record row for the next hook.
+      // A summary that merely mentions "amem:" is not a Record source (transcriptRecords parses assistant rows only).
+      if (finishing && captureRecords && line.includes("amem:")) {
+        let bearing = false;
+        try { bearing = (transcriptRecords(line, hardDue)?.parsed.records.length ?? 0) > 0; } catch { /* Malformed native JSON is not a record source. */ }
+        if (bearing) { stopReason = "deadline"; break; }
+      }
       let records: ReturnType<typeof transcriptRecords>;
       if (captureRecords) try { records = transcriptRecords(line, due); } catch { /* Malformed native JSON is not a record source. */ }
       // Privacy flags and policy metadata belong to the source row, not just its extracted text.

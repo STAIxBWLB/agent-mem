@@ -426,3 +426,13 @@ test("#526: the final-hook continuation does no work after the hard deadline", a
   } finally { stage.mockRestore(); }
   expect((await f.drain()).map(row => row.event)).toEqual(["Recap"]);
 });
+
+test("#526: a summary that mentions amem: does not stop the continuation; a genuine Record still does", async () => {
+  const f = fixture();
+  f.add({ type: "system", subtype: "away_summary", timestamp: at, content: "recap quoting amem: decision | - | not a record" },
+    { type: "user", isCompactSummary: true, timestamp: at, message: { content: "compact mentions amem: too" } },
+    { type: "ai-title", timestamp: at, aiTitle: "title after mentions" });
+  const progress = await scanHookTranscriptTail(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, workBudgetMs: 0, finishSummaries: true });
+  expect(progress).toMatchObject({ offset: Buffer.byteLength(readFileSync(f.transcript)) }); expect(progress?.stopReason).toBeUndefined();
+  expect((await f.drain()).map(row => row.event).sort()).toEqual(["Compact", "Recap", "Title"]);
+});
