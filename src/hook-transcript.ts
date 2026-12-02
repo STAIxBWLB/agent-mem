@@ -194,13 +194,10 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       catch { start = newline + 1; continue; }
       // #526: Record staging keeps the work budget; the cursor stays before a genuine Record row for the next hook.
       // A summary that merely mentions "amem:" is not a Record source (transcriptRecords parses assistant rows only).
-      if (finishing && captureRecords && line.includes("amem:")) {
-        let bearing = false;
-        try { bearing = (transcriptRecords(line, hardDue)?.parsed.records.length ?? 0) > 0; } catch { /* Malformed native JSON is not a record source. */ }
-        if (bearing) { stopReason = "deadline"; break; }
-      }
+      // The one parse below feeds both this classification and the ordinary Record path, so they cannot disagree.
       let records: ReturnType<typeof transcriptRecords>;
       if (captureRecords) try { records = transcriptRecords(line, due); } catch { /* Malformed native JSON is not a record source. */ }
+      if (finishing && (records?.parsed.records.length ?? 0) > 0 || finishing && hardDue()) { stopReason = "deadline"; break; }
       // Privacy flags and policy metadata belong to the source row, not just its extracted text.
       if (records && !await policy.screen(JSON.parse(line))) { dropRecord("record_policy", Math.max(1, records.parsed.records.length)); records = undefined; }
       let recordPublication: PendingHookCapture | undefined;
