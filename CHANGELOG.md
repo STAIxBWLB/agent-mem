@@ -14,6 +14,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Pin `@staix/mcp-stdio` to 1.2.1. It adds a Unix-socket transport and per-session handler context that `amem mcp` does not use, and fixes a case-insensitive socket alias; the stdio transport and its recorded transcripts are unchanged.
 
+### Fixed
+
+- A final Stop or SessionEnd hook whose 60 ms scan window expires now stages the remaining Recap/Compact lines of its bounded tail up to the unchanged hard deadline, so both summaries are durable after the hook (#215). A Record line still stops the scan for the next hook (task 526).
+
 ## 0.45.0
 
 ### Added
