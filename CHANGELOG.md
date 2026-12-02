@@ -30,6 +30,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **MCP.** The same 12 tools are available. Serving bundled skills requires `amem mcp --skills`. The exact `@staix/mcp-stdio` pin is 1.1.0.
 - **CLI output.** The stray ESC fix preserves well-formed Unicode. Output defaults stay the same.
 - **Skills and setup.** Each packaged skill carries `references/amem-adapter.md`, a byte copy of the shared adapter in `_shared` (#709), so a skill directory linked from the package is self-contained. `amem setup` installs the same files and `.amem-skill.json` marker as 0.44.1.
+- **Manifest.** The manifest adds `instructionBlock`. The 0.44.1 manifest has no such field, so `asuite blocks` returns no amem block for that release.
 - **Storage and formats.** No on-disk format, index version or format-floor change.
 
 ## 0.44.1
