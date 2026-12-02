@@ -4,6 +4,12 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
+
+## 0.46.0
+
 ### Added
 
 - Curated notes can carry a pseudonymous writer-session key through sync and portable JSONL. Existing notes stay unchanged. Agent-mem 0.45.0 reads these notes in storage but its project importer skips rows with the new key. Refs #722.
@@ -14,9 +20,14 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Pin `@staix/mcp-stdio` to 1.2.1. It adds a Unix-socket transport and per-session handler context that `amem mcp` does not use, and fixes a case-insensitive socket alias; the stdio transport and its recorded transcripts are unchanged.
 
-### Fixed
+### Compatibility with N-1 (0.45.0)
 
-- A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
+- **Storage and formats.** Notes can carry the optional `session` key. It is part of the authored entry ID, and existing rows are never rewritten. There is no on-disk format, index version or format-floor change. 0.45.0 reads and indexes rows that carry `session` and ignores the key. Its `amem project import` skips JSONL notes that carry the key, so import those exports with 0.46.0. Promoting a session-bearing short note with 0.45.0 drops `session` from the long-term copy, which can then get a different authored ID; promote those notes with 0.46.0.
+- **Host API.** The changes are additive and the host API version is unchanged. `MemoryStore.note` keeps the boolean second argument and also accepts `{ ownClock, session }`. `NoteInput` gains an optional `session`. `PlacementWriterContextError` and `SyncPlacementWriterError` gain an optional `bound`.
+- **Sync placement writers.** Bounds are now per root. The pin and writer-ID algorithm and the attestation format are unchanged, but upgrading changes the hashed package and plugin bytes and the attested version, so an active home must follow [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home) to renew its writer inventory. An inventory that 0.45.0 accepts is still accepted. An inventory that 0.45.0 refused only because of the summed total can now pass, but a 0.45.0 CLI that measures the same home still applies the aggregate bound. `--writers --json` keeps `amem.placement-writers/v1` and adds `roots`, `limits` and `renewal`. A bound refusal adds `kind`, `limit`, `observed` and, for a per-root bound, `rootIndex`.
+- **MCP.** The same 12 tools are available. The exact `@staix/mcp-stdio` pin moves from 1.1.0 to 1.2.1. The stdio transport and its recorded transcripts are unchanged.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so the 0.45.0 restriction still applies: agent-hub 0.51.0 refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5. Agent-hub recovery accepts any exact mcp-stdio pin.
+- **CLI output.** Defaults are unchanged. `amem migrate --sync-placement --writers` adds class, evidence and per-root size to each root row, and prints the renewal commands before the checkpoint command.
 
 ## 0.45.0
 
