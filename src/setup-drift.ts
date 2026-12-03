@@ -1,14 +1,15 @@
 import { closeSync, constants, type Dir, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync } from "node:fs";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-writer-roots.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, managedAfter, managedHookEntries, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
+import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
+import { jcodeHooksManaged } from "./setup-jcode.ts";
 import { HOOK_EVENTS } from "./hook-contract.ts";
-import { realPath } from "./memory/platform.ts";
+import { realPath, realPathNative } from "./memory/platform.ts";
 import { consoleManifestFile } from "./setup-console.ts";
 import { installVersion, versionBelow } from "./memory/formats-raise.ts";
 
@@ -29,6 +30,7 @@ export interface SetupDriftReport {
   checked: number;
   entries: SetupDriftEntry[];
   reason?: string;
+  suiteManagedTargets?: SetupTarget[];
 }
 
 interface ReceiptChange { key: string; path: string; before: ConfigImage; after: ConfigImage }
@@ -88,6 +90,60 @@ function workspaceRoot(cwd: string): string | undefined {
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+function suiteAmemShim(record: unknown, target: SetupTarget): string | undefined {
+  if (!plain(record)) return undefined;
+  const argv = target === "opencode" ? record.command
+    : Array.isArray(record.args) ? [record.command, ...record.args] : undefined;
+  if (!Array.isArray(argv) || argv.length !== 3) return undefined;
+  const [command, verb, tool] = argv;
+  return typeof command === "string" && (command === "asuite" || isAbsolute(command) && basename(command) === "asuite")
+    && verb === "mcp-shim" && tool === "amem" ? command : undefined;
+}
+
+const nativePath = (path: string): string | undefined => {
+  try { return realPathNative(path); } catch { return undefined; }
+};
+
+function suiteAmemRoot(shim: string, env: SetupEnvironment): string | undefined {
+  const executable = isAbsolute(shim) ? nativePath(shim)
+    : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => nativePath(join(folder, shim))).find(Boolean);
+  if (!executable || basename(dirname(executable)) !== "bin") return undefined;
+  // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
+  // Use a suite-published layout version or resolver file when that layout changes.
+  const current = nativePath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
+  if (!current) return undefined;
+  if (installVersion(current) !== null) return current;
+  const npmRoot = nativePath(join(current, "node_modules", "@staix", "agent-mem"));
+  return npmRoot && installVersion(npmRoot) !== null ? npmRoot : undefined;
+}
+
+function suiteHookEntry(actual: string, expected: string): boolean {
+  if (!isAbsolute(actual) || !actual.includes("/pkgs/amem/current/")) return false;
+  const entry = nativePath(actual);
+  return entry !== undefined && entry === nativePath(expected);
+}
+
+function suiteHookNormalizer(receiptEntry: string): (command: string) => string {
+  return command => {
+    const [bun, flag, entry] = setupCommandTokens(command) ?? [];
+    if (!bun || flag !== "--smol" || !entry) return command;
+    const prefix = shellQuote(bun) + " --smol ";
+    const launch = prefix + shellQuote(entry) + " ";
+    if (!command.startsWith(launch) || !suiteHookEntry(entry, receiptEntry)) return command;
+    return prefix + shellQuote(receiptEntry) + " " + command.slice(launch.length);
+  };
+}
+
+function suitePiHookMatches(after: ConfigImage, current: ConfigImage, receiptEntry: string): boolean {
+  if (current.bytes === after.bytes) return true;
+  const command = piExtensionCommand(current);
+  const live = command && amemCaptureCommand(command);
+  if (!live || !current.bytes || !after.bytes || !suiteHookEntry(live.entry, receiptEntry)) return false;
+  const source = Buffer.from(current.bytes, "base64").toString("utf8");
+  const expected = Buffer.from(after.bytes, "base64").toString("utf8");
+  return source.replace(JSON.stringify(live.entry), JSON.stringify(receiptEntry)) === expected;
+}
+
 function launch(record: unknown): string | undefined {
   if (!plain(record) || typeof record.command !== "string" || !Array.isArray(record.args) || !record.args.every(arg => typeof arg === "string")) return undefined;
   const args = [...record.args as string[]];
@@ -106,7 +162,7 @@ function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): {
 }
 
 /** Codex stores trust in config.toml under hooks.state, keyed by hooks.json path and handler position. */
-function codexMissingTrust(hooksPath: string, hooksImage: ConfigImage, configImage: ConfigImage, expected: { event: string; command: string }[]): string[] {
+function codexMissingTrust(hooksPath: string, hooksImage: ConfigImage, configImage: ConfigImage, expected: { event: string; command: string }[], normalizeCommand?: (command: string) => string): string[] {
   if (hooksImage.bytes === null || configImage.bytes === null) return [];
   const hooksDocument: unknown = JSON.parse(Buffer.from(hooksImage.bytes, "base64").toString("utf8"));
   const configDocument: unknown = Bun.TOML.parse(Buffer.from(configImage.bytes, "base64").toString("utf8"));
@@ -119,7 +175,7 @@ function codexMissingTrust(hooksPath: string, hooksImage: ConfigImage, configIma
     const group = groups[groupIndex]; if (!plain(group) || !Array.isArray(group.hooks)) continue;
     for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex++) {
       const handler = group.hooks[handlerIndex];
-      if (!plain(handler) || typeof handler.command !== "string" || !wanted.has(handler.command)) continue;
+      if (!plain(handler) || typeof handler.command !== "string" || !wanted.has(normalizeCommand?.(handler.command) ?? handler.command)) continue;
       const key = `${hooksPath}:session_end:${groupIndex}:${handlerIndex}`;
       const state = stateRoot[key];
       // Presence is not proof that the stored digest still matches; amem only detects a missing record.
@@ -232,13 +288,14 @@ function consoleDrift(env: SetupEnvironment, budget: { remaining: number }): Set
 }
 
 /** Read setup receipts and only the resolver-selected native config files. This function never writes. */
-export function readSetupDrift(options: { home: string; env?: SetupEnvironment; cwd?: string }): SetupDriftReport {
+export function readSetupDrift(options: { home: string; env?: SetupEnvironment; cwd?: string; inspectUnreceipted?: boolean }): SetupDriftReport {
   const env = options.env ?? process.env;
   const root = workspaceRoot(options.cwd ?? process.cwd());
   let resolved: ReturnType<typeof resolveSetupPaths>;
   try { resolved = resolveSetupPaths(env, undefined, root); }
   catch { return { status: "unavailable", checked: 0, entries: [], reason: "setup paths could not be resolved" }; }
   const entries: SetupDriftEntry[] = [], budget = { remaining: READ_BYTES };
+  const suiteManagedTargets: SetupTarget[] = [];
   let checked = 0, unavailable = false, anyReceipt = false;
   for (const target of Object.keys(resolved.paths) as SetupTarget[]) {
     const expectedPaths = resolved.paths[target];
@@ -250,6 +307,16 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       entries.push(entry(target, receiptPath, "receipt", "receipt cannot be read safely or exceeds the read bound", "unavailable")); unavailable = true;
       continue;
     }
+    let liveMcp: ConfigImage | undefined;
+    let shim: string | undefined;
+    const inspectMcp = () => {
+      try {
+        liveMcp = safeImage(expectedPaths[0]!, SETUP_CONFIG_BYTES, budget);
+        shim = suiteAmemShim(mcpRecord(target, liveMcp), target);
+        if (shim) suiteManagedTargets.push(target);
+      } catch { /* MCP read errors are reported below for applied receipts. */ }
+    };
+    if (options.inspectUnreceipted) inspectMcp();
     if (raw.bytes === null) continue;
     let receipt: Receipt;
     try {
@@ -268,14 +335,23 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         expectedFile: expectedPaths[receipt.changes.indexOf(change)] });
       continue;
     }
+    if (!options.inspectUnreceipted) inspectMcp();
     // #520: an applied receipt whose recorded amem install root is gone blocks every placement sync, whatever its native files still say.
     // The entry names the target and receipt phase only: the recorded path, version and command text are never diagnostics.
     const install = installMissing(target, receipt.changes[0]!.after);
-    if (install) { entries.push(installEntry(target, "setup receipt", install)); if (install === "unavailable") unavailable = true; }
+    if (install) {
+      const finding = installEntry(target, "setup receipt", install);
+      if (shim) finding.reason = "agent-suite manages MCP; the applied setup receipt install could not be verified; review the receipt and agent-suite installation";
+      entries.push(finding);
+      if (install === "unavailable") unavailable = true;
+    }
+    let receiptEntry: string | undefined;
+    try { receiptEntry = mcpLauncher(mcpRecord(target, receipt.changes[0]!.after), target)?.entry; } catch { /* Diagnosed at the MCP comparison. */ }
+    const normalizeCommand = receiptEntry ? suiteHookNormalizer(receiptEntry) : undefined;
     const liveImages: (ConfigImage | undefined)[] = [];
     for (const change of receipt.changes) {
       let current: ConfigImage;
-      try { current = safeImage(change.path, SETUP_CONFIG_BYTES, budget); }
+      try { current = change === receipt.changes[0] && liveMcp ? liveMcp : safeImage(change.path, SETUP_CONFIG_BYTES, budget); }
       catch {
         liveImages.push(undefined);
         entries.push(entry(target, change.path, change.key, "resolved configuration cannot be read safely", "unavailable")); unavailable = true; continue;
@@ -287,14 +363,23 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         try {
           const expected = mcpRecord(target, change.after);
           if (expected === undefined) throw Error("receipt has no MCP registration");
-          if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
+          if (shim) {
+            const active = suiteAmemRoot(shim, env);
+            const recorded = receiptEntry && nativePath(dirname(dirname(receiptEntry)));
+            if (!active) {
+              entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install could not be verified", "unavailable"));
+              unavailable = true;
+            } else if (active !== recorded) {
+              entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install differs from the setup receipt; review the active install with agent-suite", "drift"));
+            }
+          } else if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
         } catch { entries.push(entry(target, change.path, name, "managed MCP registration could not be checked", "unavailable")); unavailable = true; }
       }
       const hasHookSurface = (target === "qwen" || target === "gemini") && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
-          for (const row of managedHookEntries(target, change.before, change.after, current, expected)) {
+          for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
             if (!row.present) entries.push(entry(target, change.path, row.entry, "managed hook is missing or changed", "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
@@ -305,13 +390,13 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         try {
           for (const row of amemCaptureHooks(target, current)) {
             const launch = amemCaptureCommand(row.command);
-            if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, `hooks.${row.event}`, "managed capture hook launches an amem install that no longer exists; rerun amem setup " + target + " --apply to replace it", "drift"));
+            if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, `hooks.${row.event}`, shim ? "managed capture hook launches an amem install that no longer exists; review the hook and agent-suite installation" : "managed capture hook launches an amem install that no longer exists; rerun amem setup " + target + " --apply to replace it", "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed capture hooks could not be checked", "unavailable")); unavailable = true; }
       }
-      if (target === "pi" && change.key === "pi:1" && !managedAfter(target, 1, change.before, change.after, current)) entries.push(entry(target, change.path, "session_shutdown extension", "managed hook extension is missing or changed", "drift"));
+      if (target === "pi" && change.key === "pi:1" && !(receiptEntry ? suitePiHookMatches(change.after, current, receiptEntry) : current.bytes === change.after.bytes)) entries.push(entry(target, change.path, "session_shutdown extension", "managed hook extension is missing or changed", "drift"));
       // #203: jcode's capture hooks are command elements in config.toml [hooks]; a pre-#203 receipt has no such change.
-      if (target === "jcode" && change.key === "jcode:1" && !managedAfter(target, 1, change.before, change.after, current)) entries.push(entry(target, change.path, "hooks", "managed hook is missing or changed", "drift"));
+      if (target === "jcode" && change.key === "jcode:1" && !jcodeHooksManaged(change.before, change.after, current, normalizeCommand)) entries.push(entry(target, change.path, "hooks", "managed hook is missing or changed", "drift"));
       if (target === "codex" && change.key === "codex:1") {
         // Codex owns trust state. Doctor checks only whether an entry exists; it never writes or verifies trusted_hash.
         const runtimePaths = resolved.redirects.some(row => row.target === "codex") ? resolved.legacyPaths.codex : expectedPaths;
@@ -321,10 +406,10 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           if (!configImage) throw Error("Codex config is unavailable");
           const hookImage = hooksPath === change.path ? current : safeImage(hooksPath, SETUP_CONFIG_BYTES, budget);
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
-          if (hooksPath !== change.path && (hookImage.bytes === null || configImage.bytes === null || managedHookEntries(target, change.before, change.after, hookImage, expected).some(row => !row.present))) {
+          if (hooksPath !== change.path && (hookImage.bytes === null || configImage.bytes === null || managedHookEntries(target, change.before, change.after, hookImage, expected, normalizeCommand).some(row => !row.present))) {
             entries.push(entry(target, hooksPath, "hooks.SessionEnd", "personal hook source is waiting for the managed runtime copy; start a new Orca session, then review the hook", "review-needed"));
           } else {
-            for (const key of codexMissingTrust(hooksPath, hookImage, configImage, expected)) entries.push(entry(target, configPath, `hooks.state.${key}`, "Codex hook has no enabled trust record; treat it as untrusted and review it in Codex", "review-needed"));
+            for (const key of codexMissingTrust(hooksPath, hookImage, configImage, expected, normalizeCommand)) entries.push(entry(target, configPath, `hooks.state.${key}`, "Codex hook has no enabled trust record; treat it as untrusted and review it in Codex", "review-needed"));
           }
         } catch { entries.push(entry(target, configPath, "hooks.state", "Codex hook trust could not be checked safely", "unavailable")); unavailable = true; }
       }
@@ -360,5 +445,5 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
   if (typeof plugin === "object") { if (plugin.kind === "unavailable") unavailable = true; entries.push(plugin); }
   const status: SetupDriftStatus = entries.some(value => value.kind === "drift" || value.kind === "review-needed") ? "attention"
     : unavailable ? "unavailable" : anyReceipt ? "ok" : "skipped";
-  return { status, checked, entries, ...(!anyReceipt && !entries.length ? { reason: "no applied setup receipts found" } : {}) };
+  return { status, checked, entries, ...(suiteManagedTargets.length ? { suiteManagedTargets } : {}), ...(!anyReceipt && !entries.length ? { reason: "no applied setup receipts found" } : {}) };
 }

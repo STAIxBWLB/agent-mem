@@ -365,7 +365,7 @@ export function captureHint(cli: Cli, registered: boolean, state: CaptureState, 
  * Both come from the same read-only aggregate in one walkShards pass; the machine-wide values are counts and times only, never another project's key, path or rows.
  * An other-shard database that is busy, missing rows table or unreadable makes the machine-wide state `unknown` (not `never`) and is not an error.
  */
-function captureSection(options: DoctorOptions): Section {
+function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
   const keys = [options.project, ...options.aliases];
   const here: Tally = new Map(), machine: Tally = new Map();
   // Machine-wide means this machine: only capture directories named by this home's machine.json count, read without creating it.
@@ -406,7 +406,7 @@ function captureSection(options: DoctorOptions): Section {
     const needs = unsafeRoots.length > 0 || (registered ? decided !== "fresh" : decided === "stale");
     if (needs) attention.push(cli);
     const unusedHere = state !== "fresh" && machineState === "fresh";
-    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
+    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && !suiteManagedTargets.has(cli) && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
     // #647 condition 2: an OpenCode store with uncheckpointed WAL frames is skipped by ingest; doctor names that state, never content.
     const source = cli === "opencode" ? hostIngestSource("opencode", env as NodeJS.ProcessEnv).state : undefined;
     clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
@@ -640,13 +640,18 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
       : { status: summary.dueWithin7Days ? "attention" : "ok", ...summary, ...(summary.dueWithin7Days ? { hint: "run amem review walk" } : {}) };
   } catch (error) { candidates = unavailable(message(error)); }
   let setup: Section;
-  try { setup = { ...readSetupDrift({ home: options.home, ...(options.env ? { env: options.env } : {}), cwd: options.cwd }) }; }
+  let suiteManagedTargets: ReadonlySet<string> = new Set();
+  try {
+    const { suiteManagedTargets: managed, ...report } = readSetupDrift({ home: options.home, ...(options.env ? { env: options.env } : {}), cwd: options.cwd, inspectUnreceipted: true });
+    suiteManagedTargets = new Set(managed);
+    setup = report;
+  }
   catch { setup = unavailable("setup registrations could not be checked"); }
   let sections: DoctorReport["sections"];
   try {
     await tick();
     const writers = await writersSection(options);
-    sections = { duplicates, stale, candidates, capture: captureSection(options), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)), home: { path: options.home, source: options.homeSource }, project: options.project, sections };

@@ -48,9 +48,9 @@ function ownedCommands(before: ConfigImage, after: ConfigImage): Map<string, str
 export function jcodeRetiresOriginalHook(before: ConfigImage, after: ConfigImage): boolean {
   return [...ownedCommands(after, before).values()].some(commands => commands.length > 0);
 }
-export function jcodeHooksManaged(before: ConfigImage, after: ConfigImage, current: ConfigImage): boolean {
+export function jcodeHooksManaged(before: ConfigImage, after: ConfigImage, current: ConfigImage, normalizeCommand?: (command: string) => string): boolean {
   try { const hooks = hooksTable(tomlText(current)) ?? {}; const original = hooksTable(tomlText(before)) ?? {}, installed = hooksTable(tomlText(after)) ?? {};
-    return [...ownedCommands(before, after)].every(([event, owned]) => owned.every(item => commands(hooks[event]).includes(item))
+    return [...ownedCommands(before, after)].every(([event, owned]) => owned.every(item => commands(hooks[event]).some(command => (normalizeCommand?.(command) ?? command) === item))
       && commands(original[event]).filter(item => !commands(installed[event]).includes(item)).every(item => !commands(hooks[event]).includes(item))); }
   catch { return false; }
 }
