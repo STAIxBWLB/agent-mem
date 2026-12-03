@@ -37,10 +37,11 @@ test("the publication block outlives the pending intent and cannot be bypassed b
       const input = {
         source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64),
           writerRevision: "d".repeat(64), journal: "e".repeat(64) },
-        successor: { generation: "f".repeat(32), epoch: "0".repeat(64) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
+        successor: { generation: "f".repeat(32) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
       };
       const prepared = writePurgeState(home, input, owner);
       expect(readPurgeState(home)).toEqual(prepared);
+      expect(prepared.successor.nonce).toMatch(/^[a-f0-9]{64}$/);
       expect(() => writePurgeState(home, input, owner)).toThrow("Local purge intent");
       expect(() => registerReaderLease(home)).toThrow(PURGE_PENDING);
       writePurgePublicationBlock(home, mutation);

@@ -9,18 +9,21 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { hashJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
-import { readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
+import { readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
 import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { openShardStore } from "../src/memory/store.ts";
-import { createPlacementInspectionFixture, inspectionNote } from "./fakes/sync-placement-inspection.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
+import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { createPlacementInspectionFixture, inspectionFilesystemSnapshot, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
 test("purge preview seals the exact target and promotion closure without modifying the home", async () => {
   const f = await createPlacementInspectionFixture({ seed(store, project) {
@@ -205,20 +208,28 @@ test("a surviving vault_link refuses preview and locked revalidation without cha
 }, 30_000);
 
 test("purge replay stages verified survivors under the pending barrier and preserves the source", async () => {
-  const f = await createPlacementInspectionFixture();
+  const fixture = await placementActivationFixture();
+  const f = { ...fixture, home: fixture.base, ids: { project: fixture.allowed, declined: fixture.declined },
+    snapshot: () => inspectionFilesystemSnapshot(fixture.root) };
   try {
-    const directories = f.capture().directories;
-    f.store.close();
+    const activated = await activateSyncPlacement(f.options("apply"));
+    expect(activated.active).toBe(true);
+    const directories = previewSyncPlacementSources(f.home).directories;
     const plan = planPurge(f.home, { entryId: f.ids.project! });
-    const successor = { generation: "e".repeat(32), epoch: "f".repeat(64) };
+    const successor = { generation: "e".repeat(32) };
+    let stages = 0;
     const stage = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
-      stagePurgeReplay(f.home, plan, successor, owner));
+      stagePurgeReplay(f.home, plan, successor, owner, root => {
+        const marker = join(root, "replay.json");
+        if (++stages === 1) writeFileSync(marker, readFileSync(marker));
+      }));
     await expect(stage()).rejects.toThrow("amem formats raise curated");
     expect(readPurgeState(f.home)).toBeUndefined();
     const floor = ["curated", "sync"].map(surface => ({ surface, minReader: amemReaderVersion(), since: "2026-12-03" }));
     writeFileSync(join(f.home, "formats.json"), JSON.stringify(floor), { mode: 0o600 });
     const before = f.snapshot();
     const staged = await stage();
+    expect(stages).toBe(2);
     expect(readPurgeState(f.home)).toEqual(staged.state);
     expect(staged.state.planSeal).toBe(plan.seal);
     expect(() => openShardStore({ memoryDir: f.home, project: f.project })).toThrow("local purge is pending");
@@ -235,7 +246,7 @@ test("purge replay stages verified survivors under the pending barrier and prese
     expect(escaped).toThrow("local purge is pending");
     expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
     const root = join(f.home, `purge-stage-${successor.generation}`);
-    const projectShard = join(root, "projects", createHash("sha256").update(f.project).digest("hex"));
+    const projectShard = join(root, "projects", createHash("sha256").update(f.project).digest("hex").slice(0, 16));
     const db = new Database(join(projectShard, indexFileName(true)), { readonly: true });
     try {
       const has = db.query("SELECT id FROM generation_rows WHERE id = ?");
@@ -257,6 +268,24 @@ test("purge replay stages verified survivors under the pending barrier and prese
     const manifest = readFileSync(join(root, "replay.json"), "utf8");
     expect(manifest).not.toContain("synthetic allowed project original");
     expect(hashJSON(JSON.parse(manifest))).toBe(staged.state.replaySeal);
+    expect(staged.replacement).toMatchObject({ intentSeal: staged.state.seal, nonce: staged.state.successor.nonce,
+      remove: plan.remove, next: "Rotate or revoke the leaked credential." });
+    expect(staged.replacement.epochHash).not.toBe(plan.source.epoch);
+    const receipt = join(root, "replacement.json");
+    expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
+    const sealed = readFileSync(receipt, "utf8");
+    expect(sealed).not.toContain("initial activation permitted original");
+    expect(readPurgeReplacement(f.home)).toEqual(staged.replacement);
+    const { seal: _seal, ...contents } = staged.replacement;
+    for (const change of [{ intentSeal: "1".repeat(64) }, { nonce: "2".repeat(64) }, { epochHash: plan.source.epoch }]) {
+      const invalid = { ...contents, ...change };
+      writeFileSync(receipt, canonicalJSON({ ...invalid, seal: hashJSON(invalid) }) + "\n");
+      expect(() => readPurgeReplacement(f.home)).toThrow("Local purge intent");
+      await expect(withPurgeRecovery(f.home, directories, async () => {
+        throw new Error("mismatched receipt unexpectedly admitted");
+      })).rejects.toThrow("Local purge intent");
+    }
+    writeFileSync(receipt, sealed);
     const after = f.snapshot();
     for (const [path, old] of Object.entries(before)) {
       if (!/\.jsonl$|\/(profile|shards)\.json$/.test(path)) continue;
