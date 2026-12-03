@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Docs
+
+- `docs/contracts.md` states the decided placement-sync event-loop bound (about 1.1 to 1.3 s on the 4,000-row fixture) and the atomic units that set it. Refs #462.
+
 ### Fixed
 
 - Placement writer listing, renewal and checkpoints use the active agent-suite install for a setup target once its MCP shim and all amem hooks can be verified at that root. Mixed or unresolved wiring keeps the recorded root required. Refs #743.
