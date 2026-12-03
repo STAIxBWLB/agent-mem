@@ -7,10 +7,10 @@ import type { SetupTarget } from "./setup-writer-roots.ts";
 
 const plain = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-export function readSuiteConfigImage(path: string, max: number, budget?: { remaining: number }): ConfigImage | undefined {
+export function readSuiteConfigImage(path: string, max: number, budget?: { remaining: number }): ConfigImage | "unsafe" | "changed" {
   let cursor = resolve(path);
   while (true) {
-    try { if (lstatSync(cursor).isSymbolicLink()) return undefined; }
+    try { if (lstatSync(cursor).isSymbolicLink()) return "unsafe"; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const parent = dirname(cursor); if (parent === cursor) break; cursor = parent;
   }
@@ -19,10 +19,10 @@ export function readSuiteConfigImage(path: string, max: number, budget?: { remai
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { bytes: null, mode: 0o600 }; throw error; }
   try {
     const before = fstatSync(fd);
-    if (!before.isFile() || before.nlink !== 1 || before.size > max || budget && before.size > budget.remaining) return undefined;
+    if (!before.isFile() || before.nlink !== 1 || before.size > max || budget && before.size > budget.remaining) return "unsafe";
     if (budget) budget.remaining -= before.size;
     const data = Buffer.alloc(before.size + 1), size = readSync(fd, data, 0, data.length, 0), after = fstatSync(fd);
-    if (size !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino || after.dev !== before.dev) return undefined;
+    if (size !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino || after.dev !== before.dev) return "changed";
     return { bytes: data.subarray(0, size).toString("base64"), mode: before.mode & 0o777 };
   } finally { closeSync(fd); }
 }

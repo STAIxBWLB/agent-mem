@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { installVersion } from "./memory/formats-raise.ts";
 import { realPath } from "./memory/platform.ts";
 import { jcodeHookCommands } from "./setup-jcode.ts";
-import { mcpRecord, piExtensionCommand, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { codexInlineHookCommands, mcpRecord, piExtensionCommand, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
 import { readSuiteConfigImage, suiteAmemRoot, suiteAmemShim, suiteHookEntry } from "./setup-suite-wiring.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
@@ -33,11 +33,6 @@ function hooksFollowSuite(receipt: Receipt, images: ConfigImage[], root: string,
       && imageText(image).replace(JSON.stringify(bun), JSON.stringify(priorBun))
         .replace(JSON.stringify(entry), JSON.stringify(recordedEntry)) === imageText(after);
   }
-  if (target === "codex") {
-    const config = Bun.TOML.parse(imageText(images[0]!)) as { hooks?: Record<string, unknown> };
-    // Other hook tables are outside the setup-managed hooks.json surface.
-    if (config.hooks && Object.keys(config.hooks).some(key => key !== "state")) return false;
-  }
   const read = target === "jcode" ? jcodeHookCommands : (value: ConfigImage) => setupHookCommands(target, value);
   const expected = new Set<string>();
   for (const { event, command } of after ? read(after) : []) {
@@ -46,7 +41,9 @@ function hooksFollowSuite(receipt: Receipt, images: ConfigImage[], root: string,
     if (!args || args[2] !== recordedEntry) return false;
     expected.add(hookSignature(event, args));
   }
-  for (const { event, command } of read(image)) {
+  const liveHooks = read(image);
+  if (target === "codex") liveHooks.push(...codexInlineHookCommands(images[0]!));
+  for (const { event, command } of liveHooks) {
     if (!looksLikeAmem(command)) continue;
     const args = setupCommandTokens(command);
     if (!args || !args[0] || !isAbsolute(args[0]) || args[1] !== "--smol" || !args[2]
@@ -84,14 +81,14 @@ export function resolveSuiteWriterRoot(receipt: Receipt, receiptName: string, re
     const read = (path: string) => readSuiteConfigImage(path, SETUP_CONFIG_BYTES, budget);
     const verify = (files: string[]) => {
       const mcp = read(files[0]!);
-      if (!mcp) return;
+      if (typeof mcp === "string") return;
       const record = mcpRecord(target, mcp);
       const shim = suiteAmemShim(record, target);
       if (!shim || (record as { enabled?: unknown }).enabled === false) return;
       const root = suiteAmemRoot(shim, env, installVersion, true);
       if (!root || !lstatSync(join(root, "bin/amem.js"), { throwIfNoEntry: false })?.isFile()) return;
       const images = [mcp, ...files.slice(1).map(read)];
-      return images.every(image => image !== undefined) && hooksFollowSuite(receipt, images, root, recordedEntry) ? root : undefined;
+      return images.every(image => typeof image !== "string") && hooksFollowSuite(receipt, images, root, recordedEntry) ? root : undefined;
     };
     const root = verify(paths);
     if (root && (!resolved.redirects.some(row => row.target === target) || verify(resolved.legacyPaths[target]) === root)) return root;

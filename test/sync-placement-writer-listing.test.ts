@@ -306,12 +306,12 @@ test("#732 AC3: --writers prints the renewal only when the inventory differs fro
   expect(JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" })).inventoryMatches).toBe(true);
 }, 300_000);
 
-async function suiteWiring(target: "qwen" | "pi" | "jcode" = "qwen") {
+async function suiteWiring(target: "qwen" | "pi" | "jcode" | "codex" = "qwen") {
   const f = await placementActivationFixture();
   cleanup.push(f.close);
   const userHome = join(realPath(f.root), "native-home");
   mkdirSync(userHome);
-  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", JCODE_HOME: join(userHome, ".jcode") })) {
+  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", CODEX_HOME: join(userHome, ".codex"), JCODE_HOME: join(userHome, ".jcode") })) {
     const old = process.env[key];
     cleanup.push(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
     process.env[key] = value;
@@ -334,9 +334,18 @@ async function suiteWiring(target: "qwen" | "pi" | "jcode" = "qwen") {
       JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) } }),
       `// amem setup managed session-end ingest; fixture\nspawnSync(${JSON.stringify(bun)}, ['--smol', ${JSON.stringify(entry)}, 'ingest', 'pi']);\n`,
     ];
+    if (target === "codex") return [
+      Bun.TOML.stringify({ mcp_servers: { amem: mcp(suiteManaged) }, hooks: {
+        Interrupt: [{ hooks: [{ type: "mcp_tool", server: "fixture", tool: "interrupt" }] }],
+        SessionStart: [{ hooks: [{ type: "command", command: "/fixture/bin/session-start" },
+          ...(extra ? [{ type: "command", command: extra }] : [])] }],
+      } }),
+      JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command: hook(entry) }] }] } }),
+    ];
     if (target === "jcode") return [
       JSON.stringify({ servers: { amem: mcp(suiteManaged) } }),
-      Bun.TOML.stringify({ hooks: { post_tool: extra ? [hook(entry), extra] : hook(entry), turn_end: hook(entry) } }),
+      Bun.TOML.stringify({ hooks: { pre_tool_transform_timeout_ms: 500, pre_tool_timeout_ms: 5000, post_tool_feedback_timeout_ms: 10000,
+        post_tool: ["/fixture/bin/observer", hook(entry), ...(extra ? [extra] : [])], turn_end: hook(entry) } }),
     ];
     const commands = [hook(entry), ...(extra ? [extra] : [])];
     return [JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) }, hooks: { SessionEnd: [{ hooks: commands.map(command => ({ type: "command", command })) }] } })];
@@ -424,4 +433,14 @@ test("#743: wiring changed during measurement refuses in the changed category", 
   } finally {
     spy.mockRestore();
   }
+});
+
+
+test("#743: Codex ignores unrelated inline hooks and verifies inline amem commands", async () => {
+  const { rootA, rootB, own, entryA, suiteEntry, live, hook, list } = await suiteWiring("codex");
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(suiteEntry));
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(entryA));
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
 });

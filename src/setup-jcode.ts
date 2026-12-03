@@ -28,7 +28,8 @@ function commands(value: unknown): string[] {
 }
 export function jcodeHookCommands(image: ConfigImage): { event: string; command: string }[] {
   const hooks = hooksTable(tomlText(image)) ?? {};
-  return Object.entries(hooks).flatMap(([event, value]) => commands(value).map(command => ({ event, command })));
+  return Object.entries(hooks).flatMap(([event, value]) =>
+    typeof value === "string" || Array.isArray(value) ? commands(value).map(command => ({ event, command })) : []);
 }
 /** Adds `command` to each capture event, keeping any existing user command ahead of it (array form). */
 export function putJcodeHooks(before: ConfigImage, command: string, previous: readonly string[] = []): ConfigImage {

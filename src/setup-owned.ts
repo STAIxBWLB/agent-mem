@@ -294,3 +294,10 @@ export function setupHookCommands(target: string, image: ConfigImage): { event: 
   return target === "kimi" ? kimiHooks(image).map(row => ({ event: String(row.event), command: typeof row.command === "string" ? row.command : "" }))
     : hooks(json(image), target === "qwen").map(row => ({ event: row.event, command: row.command }));
 }
+
+
+/** Codex also supports native hooks in config.toml alongside hooks.json. */
+export function codexInlineHookCommands(image: ConfigImage): { event: string; command: string }[] {
+  const { state: _trust, ...events } = object(toml(image).hooks ?? {});
+  return hooks({ hooks: events }).map(row => ({ event: row.event, command: row.command }));
+}

@@ -44,7 +44,8 @@ const plain = (value: unknown): value is Record<string, unknown> => !!value && t
 
 function safeImage(path: string, max: number, budget: { remaining: number }): ConfigImage {
   const image = readSuiteConfigImage(path, max, budget);
-  if (!image) throw Error("unsafe");
+  if (image === "unsafe") throw Error("unsafe");
+  if (image === "changed") throw Error("changed");
   return image;
 }
 
