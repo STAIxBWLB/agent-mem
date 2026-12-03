@@ -52,6 +52,8 @@ export const LIST_ALL = 100_000;
 const MAX_IDS = 10;
 
 export interface DoctorOptions {
+  /** #732: process-table and PATH discovery for live library-host writers; without it doctor reports no live roots. */
+  writerDiscovery?: import("./sync-placement-writer-listing.ts").PlacementWriterDiscovery;
   home: string; homeSource: string; cwd: string; project: string; aliases: readonly string[]; now: number;
   /** Test seam for setup path resolution; the CLI uses the process environment. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -466,6 +468,15 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   const result = placementWriterVerification(options.home, fileURLToPath(new URL("../../", import.meta.url)));
   if (result.refusal) return { status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
   if (result.unverified) return { status: "unavailable", reason: result.unverified };
+  if (options.writerDiscovery) {
+    // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
+    const { listPlacementWriters, omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
+    let liveOutside: string[] = [];
+    try { const listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
+      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root)); } catch { /* discovery proves nothing */ }
+    if (liveOutside.length) return { status: "attention", writers: result.writers, liveOutside,
+      reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
+  }
   return { status: "ok", writers: result.writers };
 }
 

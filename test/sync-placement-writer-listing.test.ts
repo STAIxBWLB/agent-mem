@@ -77,7 +77,7 @@ test("#639 AC3/AC4: CLI JSON is versioned, marked sessions pass the policy scree
   try {
     const plain = JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" }));
     expect(plain.schema).toBe("amem.placement-writers/v1");
-    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "roots", "limits", "renewal", "command", "note"]);
+    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "inventoryMatches", "roots", "limits", "renewal", "command", "note"]);
     const marked = await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
     expect(JSON.parse(marked)).toEqual(plain);
     const text = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
@@ -249,3 +249,55 @@ test("#702: a refusal's measured position need not match the listing order, so t
   expect(placementWritersText(listing)).toContain("exceeds its files bound (observed 4097, limit 4096)");
   void hosted;
 });
+
+/** #732: a placement home whose inventory holds only the activating install, plus a live host bundle and a PATH-only bundle. */
+async function liveScene() {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  await activateSyncPlacement(f.options("apply"));
+  const live = join(f.root, "live-host"), onPath = join(f.root, "path host"), bin = join(f.root, "bin");
+  const liveRoot = writer(join(live, "node_modules", "@staix", "agent-mem"), "0.41.0"), pathRoot = writer(join(onPath, "node_modules", "@staix", "agent-mem"), "0.41.0");
+  mkdirSync(join(live, "dist"), { recursive: true }); writeFileSync(join(live, "dist", "ahub.js"), "// host\n");
+  mkdirSync(join(onPath, "dist"), { recursive: true }); writeFileSync(join(onPath, "dist", "vmem.js"), "// host\n");
+  mkdirSync(bin); symlinkSync(join(onPath, "dist", "vmem.js"), join(bin, "vmem"));
+  const table = `4242 /usr/local/bin/bun ${join(live, "dist", "ahub.js")} daemon\n`;
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; });
+  return { f, liveRoot, pathRoot, bin, table };
+}
+
+test("#732 AC1: doctor names a live library-host root outside the active inventory; a PATH-only host stays ok", async () => {
+  const { f, liveRoot, bin, table } = await liveScene();
+  const doctor = (processTable: string, PATH = "") => runCli(["doctor", "--json"], { cwd: f.root, env: { PATH }, stdinTTY: false, processTable: () => processTable }).then(JSON.parse);
+  const live = (await doctor(table)).sections.writers;
+  expect(live).toMatchObject({ status: "attention", liveOutside: [liveRoot] });
+  expect(String(live.reason)).toContain(liveRoot);
+  const { writerFinding } = await import("../src/memory/doctor-text.ts");
+  expect(writerFinding(live)).toEqual({ text: `a running process loads writer roots outside the active inventory: ${liveRoot}`, next: ["amem migrate --sync-placement --writers"] });
+  const human = await runCli(["doctor"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  expect(human).toContain(liveRoot);
+  expect((await doctor("", bin)).sections.writers).toMatchObject({ status: "ok" });
+  expect((await doctor("", bin)).sections.writers.liveOutside).toBeUndefined();
+}, 300_000);
+
+test("#732 AC2: a renewal whose --writer-root omits a live root warns in the receipt and JSON, and still runs", async () => {
+  const { f, liveRoot, table } = await liveScene();
+  const own = realPath(activationOwnRoot);
+  const run = (...argv: string[]) => runCli(["migrate", "--sync-placement", "--dry-run", "--writer-root", own, ...argv], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  const text = await run();
+  expect(text).toContain(`warning: a running process loads writer root ${liveRoot}, which --writer-root omits`);
+  const json = JSON.parse(await run("--json"));
+  expect(json.warnings).toEqual([{ kind: "live-writer-root-omitted", root: liveRoot }]);
+  expect(json.mode).toBe("dry-run");
+  const named = JSON.parse(await run("--writer-root", liveRoot, "--json"));
+  expect(named.warnings).toBeUndefined();
+}, 300_000);
+
+test("#732 AC3: --writers prints the renewal only when the inventory differs from the suggested roots", async () => {
+  const { f, liveRoot, table } = await liveScene();
+  const differs = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  expect(differs).toContain("renew:"); expect(differs).toContain(liveRoot);
+  const matches = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" });
+  expect(matches).toContain("the inventory already matches these roots; no renewal is needed");
+  expect(matches).not.toContain("renew:"); expect(matches).not.toContain("next:");
+  expect(JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" })).inventoryMatches).toBe(true);
+}, 300_000);

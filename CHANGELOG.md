@@ -6,6 +6,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- `amem doctor` flags a writer root that a running library host (agent-hub, vault-mem) loads but the active placement inventory leaves out, a `migrate --sync-placement` renewal warns when `--writer-root` omits such a live root, and `--writers` prints the renewal commands only when the inventory differs from the suggested roots (#732).
+
 - Doctor recognizes agent-suite MCP shims and `current`-linked hooks that resolve to the receipted install. Drift after a suite upgrade directs the operator to agent-suite. Refs #731.
 
 - A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).

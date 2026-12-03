@@ -858,12 +858,17 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const result = await activateSyncPlacement({ memoryDir:memoryHome(),mode:options["--abandon"]?"abandon":mode as "dry-run"|"apply"|"resume",
         writerRoots:repeated(argv,"--writer-root"),ownRoot:fileURLToPath(new URL("..",import.meta.url)),
         authorize:()=>true });
-      if (options["--json"] === true) return JSON.stringify(result,null,2);
+      // #732: warn (never refuse) when --writer-root omits a root a running process loads.
+      const writerRoots = repeated(argv,"--writer-root"), listingModule = writerRoots.length && (mode === "dry-run" || mode === "apply") && !options["--abandon"] ? await import("./memory/sync-placement-writer-listing.ts") : undefined;
+      let omittedLive: string[] = [];
+      if (listingModule) try { omittedLive = listingModule.omittedLiveRoots(listingModule.listPlacementWriters(memoryHome(), fileURLToPath(new URL("..",import.meta.url)), placementDiscovery(context), { measure: false }), writerRoots); } catch { /* discovery proves nothing */ }
+      if (options["--json"] === true) return JSON.stringify(omittedLive.length ? { ...result, warnings: omittedLive.map(root => ({ kind: "live-writer-root-omitted", root })) } : result,null,2);
       // Metadata only: the source reader and locator are never serialized into this receipt.
       // #702 AC2: a writer measurement bound is named in the human headline before the full result.
       const writerBound = (result as { writers?: { refusal?: { cause?: unknown }; message?: unknown } }).writers;
       const boundLine = writerBound?.refusal?.cause === "bound" && typeof writerBound.message === "string" ? `${writerBound.message}\n` : "";
-      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${JSON.stringify(result,null,2)}`;
+      const liveLine = listingModule && omittedLive.length ? `${listingModule.omittedLiveRootsText(omittedLive)}\n` : "";
+      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(result,null,2)}`;
     }
     const common = { memoryDir: memoryHome(), ...(options["--generation"] ? { generation: String(options["--generation"]) } : {}), authorizedPerson: true, tty: true };
     if (options["--public-prune-view"] === true) {
@@ -962,7 +967,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     }
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
-      openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }) });
+      openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
     return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));
   }
   if (sub === "purge") {
