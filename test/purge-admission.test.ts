@@ -37,7 +37,7 @@ test("the publication block outlives the pending intent and cannot be bypassed b
       const input = {
         source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64),
           writerRevision: "d".repeat(64), journal: "e".repeat(64) },
-        successor: { generation: "f".repeat(32), epoch: "0".repeat(64) }, planSeal: "1".repeat(64),
+        successor: { generation: "f".repeat(32), epoch: "0".repeat(64) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
       };
       const prepared = writePurgeState(home, input, owner);
       expect(readPurgeState(home)).toEqual(prepared);

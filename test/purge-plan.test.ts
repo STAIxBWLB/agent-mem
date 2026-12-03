@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -7,7 +8,9 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
+import { amemReaderVersion } from "../src/memory/formats.ts";
 import { hashJSON } from "../src/memory/generation.ts";
+import { readPurgeState, stagePurgeReplay } from "../src/memory/purge-generation.ts";
 import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
@@ -194,5 +197,47 @@ test("a surviving vault_link refuses preview and locked revalidation without cha
       return [path, metadata];
     }));
     expect(withoutFenceTimes(f.snapshot())).toEqual(withoutFenceTimes(before));
+  } finally { f.close(); }
+}, 30_000);
+
+test("purge replay stages verified survivors under the pending barrier and preserves the source", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const directories = f.capture().directories;
+    f.store.close();
+    const plan = planPurge(f.home, { entryId: f.ids.project! });
+    const successor = { generation: "e".repeat(32), epoch: "f".repeat(64) };
+    const stage = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      stagePurgeReplay(f.home, plan, successor, owner));
+    await expect(stage()).rejects.toThrow("amem formats raise curated");
+    expect(readPurgeState(f.home)).toBeUndefined();
+    const floor = ["curated", "sync"].map(surface => ({ surface, minReader: amemReaderVersion(), since: "2026-12-03" }));
+    writeFileSync(join(f.home, "formats.json"), JSON.stringify(floor), { mode: 0o600 });
+    const before = f.snapshot();
+    const staged = await stage();
+    expect(readPurgeState(f.home)).toEqual(staged.state);
+    expect(staged.state.planSeal).toBe(plan.seal);
+    expect(() => openShardStore({ memoryDir: f.home, project: f.project })).toThrow("local purge is pending");
+    const root = join(f.home, `purge-stage-${successor.generation}`);
+    expect(lstatSync(root).mode & 0o777).toBe(0o700);
+    const stagedBytes = [];
+    for (const file of staged.files) {
+      const path = join(root, file.path), bytes = readFileSync(path);
+      expect(lstatSync(path).mode & 0o777).toBe(0o600);
+      expect(bytes.length).toBe(file.bytes);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(file.hash);
+      stagedBytes.push(bytes);
+    }
+    const content = Buffer.concat(stagedBytes);
+    expect(content.includes(f.ids.project!)).toBe(false);
+    expect(content.includes(f.ids.declined!)).toBe(true);
+    const manifest = readFileSync(join(root, "replay.json"), "utf8");
+    expect(manifest).not.toContain("synthetic allowed project original");
+    expect(hashJSON(JSON.parse(manifest))).toBe(staged.state.replaySeal);
+    const after = f.snapshot();
+    for (const [path, old] of Object.entries(before)) {
+      if (!/\.jsonl$|\/(profile|shards)\.json$/.test(path)) continue;
+      expect(after[path]).toEqual(old);
+    }
   } finally { f.close(); }
 }, 30_000);
