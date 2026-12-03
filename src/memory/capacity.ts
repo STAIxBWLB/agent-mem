@@ -60,7 +60,14 @@ export interface CapacityReport {
   projected: { days: number; bytes: number };
   current: CaptureConfig;
   diskShare: number;
-  proposal: { capMb: number; retentionDays: number; reason: string };
+  proposal: {
+    capMb: number; retentionDays: number; reason: string;
+    reasons: {
+      disk: ("disk-share-retention" | "retention-ceiling" | "disk-share-cap")[];
+      performance: ("r3-search-rss" | "r2-hook-cost")[];
+      performanceOnlyCuts: ("retention" | "cap")[];
+    };
+  };
   /** #15 D7: the per-shard split of the global capture budget (the disk share, less what forgotten shards still hold), one row per non-forgotten shard. A proposal; applying it requires a matching preview and `--confirm`. */
   split: ShardSplit[];
   /** Why `split` is empty although shards exist: the budget cannot give each shard its 1 MB minimum. Absent when the split was made. */
@@ -237,20 +244,30 @@ export function capacityReport(opts: {
   let capMb = Math.max(1, Math.floor(budgetBytes / MB));
   let retentionDays = retentionCeiling;
   const binding: string[] = [];
+  const reasons: CapacityReport["proposal"]["reasons"] = { disk: [], performance: [], performanceOnlyCuts: [] };
   const fitDays = bytesPerDay > 0 ? Math.floor(budgetBytes / bytesPerDay) : Infinity;
   if (fitDays < retentionCeiling) {
     retentionDays = Math.max(1, fitDays);
+    reasons.disk.push("disk-share-retention");
     binding.push("disk-share retention: steady-state capture at the current growth fills the disk-share bound");
   } else {
+    reasons.disk.push("retention-ceiling");
     binding.push(`retention ceiling: ${retentionCeiling} days fit the disk share, so the ceiling stops growth`);
   }
+  reasons.disk.push("disk-share-cap");
   binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
   if (metrics.searchRssMB !== null && metrics.searchRssMB > 200) {
-    retentionDays = Math.max(1, Math.floor(retentionDays / 2));
+    const reducedDays = Math.max(1, Math.floor(retentionDays / 2));
+    if (retentionDays >= current.retentionDays && reducedDays < current.retentionDays) reasons.performanceOnlyCuts.push("retention");
+    retentionDays = reducedDays;
+    reasons.performance.push("r3-search-rss");
     binding.push("R3 search RSS: measured peak search memory exceeds 200 MB");
   }
   if ((metrics.hookRssMB !== null && metrics.hookRssMB > 100) || (metrics.hookP95Ms !== null && metrics.hookP95Ms > 150)) {
-    capMb = Math.max(1, Math.floor(capMb / 2));
+    const reducedCap = Math.max(1, Math.floor(capMb / 2));
+    if (capMb >= current.capMb && reducedCap < current.capMb) reasons.performanceOnlyCuts.push("cap");
+    capMb = reducedCap;
+    reasons.performance.push("r2-hook-cost");
     binding.push("R2 hook cost: measured hook latency or RSS exceeds the budget");
   }
   const reason = binding.join("; ");
@@ -267,7 +284,7 @@ export function capacityReport(opts: {
     projected: { days: PROJECT_DAYS, bytes: Math.round(bytes + bytesPerDay * PROJECT_DAYS) },
     current,
     diskShare,
-    proposal: { capMb, retentionDays, reason },
+    proposal: { capMb, retentionDays, reason, reasons },
     split,
     ...(splitRefused ? { splitRefused } : {}),
   };

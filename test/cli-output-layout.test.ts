@@ -114,5 +114,12 @@ console.log(JSON.stringify(results));
   const results = JSON.parse(child.stdout.toString()) as { name: string; current: string }[];
   expect(results.map(row => row.name)).toEqual(["amem_search", "amem_evidence", "amem_show", "amem_timeline", "amem_brief", "amem_graph", "amem_work_state_read", "amem_work_state_write", "amem_remember", "amem_correct", "amem_vault_candidates", "amem_capacity"]);
   const golden = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "cli-output-main-7cb641fc", "mcp.json"), "utf8")) as Record<string, string>;
-  for (const result of results) expect(result.current, result.name).toBe(golden[result.name]!);
+  for (const result of results) {
+    if (result.name === "amem_capacity") {
+      const report = JSON.parse(result.current);
+      const { reasons, ...legacyProposal } = report.proposal;
+      expect(reasons).toEqual({ disk: ["retention-ceiling", "disk-share-cap"], performance: [], performanceOnlyCuts: [] });
+      expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(golden[result.name]!);
+    } else expect(result.current, result.name).toBe(golden[result.name]!);
+  }
 }, 70_000);

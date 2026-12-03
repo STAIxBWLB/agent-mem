@@ -1,10 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { appendMetrics, capacityReport, readMetrics, metricsPath, type MetricSample } from "../src/memory/capacity.ts";
 import { readCaptureConfigFile } from "../src/memory/capture.ts";
+import { capacityText } from "../src/memory/capacity-text.ts";
 import { runCli } from "../src/cli.ts";
 
 const cleanup: (() => void)[] = [];
@@ -143,6 +144,7 @@ test("amem capacity reports, previews, and applies only with --confirm from a ma
   const report = JSON.parse(await runCli(["capacity", "--json"], context)) as { proposal: { capMb: number } };
   // Reanchored for agent-mem#152: the proposal grows with the real disk this test reads, so it is above the 512 MB default, not equal to it.
   expect(report.proposal.capMb).toBeGreaterThan(0);
+  expect(report.proposal).toMatchObject({ reasons: { disk: ["retention-ceiling", "disk-share-cap"], performance: [], performanceOnlyCuts: [] } });
   // apply previews first and writes nothing without --confirm.
   await expect(runCli(["capacity", "apply", "--cap-mb", "64", "--confirm"], agent)).rejects.toThrow("Memory operation unavailable or refused; no partial result is shown.");
   await expect(runCli(["capacity", "apply", "--cap-mb", "64", "--confirm"], context)).rejects.toThrow("preview first");
@@ -172,4 +174,36 @@ test("capacity reports only allowlisted MCP phase peak without changing search m
   expect(report.metrics.mcpPhasePeak).toEqual({ phase: "preload", wallMs: 12, rssMB: 250, peakRaised: true });
   const ambiguous = capacityReport({ home: dir, ...readings({ metrics: [{ at, kind: "mcp-phase", tool: "amem_remember", wallMs: 8, rssMB: 280, peakRaised: false, shared: true }] }) });
   expect(ambiguous.metrics.mcpPhasePeak).toEqual({ phase: "amem_remember", wallMs: 8, rssMB: 280, peakRaised: false, shared: true });
+});
+
+test("#733: capacity distinguishes disk cuts, performance-only cuts and joint constraints", () => {
+  const dir = home();
+  seed(dir, "proj", 70, iso(NOW - DAY));
+  writeFileSync(join(dir, "memory", "capture-config.json"), JSON.stringify({ cap_mb: 1_000, retention_days: 365 }));
+  const performance: MetricSample[] = [
+    { at: iso(NOW), kind: "search", rssMB: 290 },
+    { at: iso(NOW), kind: "hook", wallMs: 200 },
+  ];
+  const tightDisk = 10 * MB;
+  const disk = capacityReport({ home: dir, ...readings({ freeBytes: tightDisk }) });
+  expect(disk.proposal.capMb).toBeLessThan(disk.current.capMb);
+  expect(disk.proposal.retentionDays).toBeLessThan(disk.current.retentionDays);
+  expect(disk.proposal.reasons).toEqual({
+    disk: ["disk-share-retention", "disk-share-cap"], performance: [], performanceOnlyCuts: [],
+  });
+  const enoughDisk = 75_000 * MB;
+  const measured = capacityReport({ home: dir, ...readings({ freeBytes: enoughDisk, metrics: performance }) });
+  expect(measured.proposal).toEqual({
+    capMb: 750, retentionDays: 182,
+    reason: "retention ceiling: 365 days fit the disk share, so the ceiling stops growth; disk-share cap: the cap is the largest size the disk-share bound allows; R3 search RSS: measured peak search memory exceeds 200 MB; R2 hook cost: measured hook latency or RSS exceeds the budget",
+    reasons: { disk: ["retention-ceiling", "disk-share-cap"], performance: ["r3-search-rss", "r2-hook-cost"], performanceOnlyCuts: ["retention", "cap"] },
+  });
+  for (const rendered of [capacityText(measured), capacityText(measured, { columns: 80 })])
+    expect(rendered).toContain("Performance-only cuts: retention, capture cap.");
+
+  const both = capacityReport({ home: dir, ...readings({ freeBytes: tightDisk, metrics: performance }) });
+  expect(both.proposal.reasons).toEqual({
+    disk: ["disk-share-retention", "disk-share-cap"], performance: ["r3-search-rss", "r2-hook-cost"], performanceOnlyCuts: [],
+  });
+  expect(capacityText(both, { columns: 80 })).not.toContain("Performance-only cuts");
 });
