@@ -58,6 +58,8 @@ export function hintFinding(name: string, hint: string, section: Record<string, 
 }
 /** #590 C6: a writer refusal is one finding; each command it names is one `→` line. The fixed refusal text stays in `--json`. */
 export function writerFinding(section: Record<string, unknown>): Finding {
+  if (Array.isArray(section.liveOutside) && section.cause === undefined)
+    return { text: `a running process loads writer roots outside the active inventory: ${section.liveOutside.join(", ")}`, next: ["amem migrate --sync-placement --writers"] };
   const reason = String(section.reason ?? "");
   // #624: the checkpoint renewal comes first. Its saving preview is a subshell, so the finding names the bare checkpoint command; the reason keeps the saving form.
   const commands = reason.includes("amem setup agy --list") ? ["amem setup agy --refresh", "amem setup agy --list"] : [...reason.matchAll(/amem (?:migrate --sync-placement --(?:checkpoint|dry-run|resume|abandon)|formats raise home [0-9.]+|setup [a-z]+ --(?:apply|undo))/g)].map(match => match[0]);
@@ -141,8 +143,8 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   entries.sort((a, b) => order[a[1].status] - order[b[1].status]);
   const rows = entries.flatMap(([name, section]) => {
     const { status, hint: _hint, reason, ...detail } = section;
-    const facts = name === "writers" && status === "attention" ? [] : sectionFact(name, detail, now);
-    const writerRefusal = name === "writers" && status === "attention";
+    const writerRefusal = name === "writers" && status === "attention" && section.cause !== undefined;
+    const facts = writerRefusal ? [] : sectionFact(name, detail, now);
     const fact = writerRefusal ? `${section.cause} (${section.category} category); see Attention`
       : [...facts, ...(reason ? [singleLine(reason)] : [])].join("; ") || (status === "ok" ? "nothing to report" : SECTION_TITLE[name]);
     return [{ state: status, name, fact }];
