@@ -4,7 +4,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.47.0
+
 ### Fixed
+
+- `amem mcp` starts and serves capture when the bound project's realm is outside the active placement inventory. Search and timeline return screened capture and repository hits with a `curatedUnavailable` message that names the refusal class and remedy; tools that need curated memory, including `amem_remember`, return the placement refusal as a tool error. Refs #734.
 
 - `amem doctor` flags a writer root that a running library host (agent-hub, vault-mem) loads but the active placement inventory leaves out, a `migrate --sync-placement` renewal warns when `--writer-root` omits such a live root, and `--writers` prints the renewal commands only when the inventory differs from the suggested roots (#732).
 
@@ -16,6 +20,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - Capacity proposals separate disk and performance reasons and identify cuts driven solely by performance. The retention adjustment uses the accepted 320 MB live MCP search process peak threshold. Refs #733. Refs #565.
+
+### Compatibility with N-1 (0.46.0)
+
+- **Storage and formats.** No on-disk format, index version or format-floor change.
+- **Host API.** The host API version is unchanged. `McpOptions` gains an optional `failureText` callback that turns a handler error into the tool error text; hosts that omit it keep the 0.46.0 behavior.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. Only a project outside the placement inventory sees a difference: 0.46.0 exits at startup there, while 0.47.0 serves capture, adds `curatedUnavailable` to search, and returns timeline as an object with `entries` and `curatedUnavailable` instead of an array.
+- **Capacity.** `amem capacity --json` adds `proposal.reasons` with disk, performance and performance-only-cut lists. The R3 search-memory term now halves retention only above 320 MB instead of 200 MB, so a home measured between those values gets no retention cut from it that 0.46.0 would have proposed.
+- **Doctor and sync placement.** Doctor no longer suggests standalone `amem setup` for targets that agent-suite wires and directs suite-upgrade drift to agent-suite. On a placement-activated home the `writers` section can report `attention` with `liveOutside` after a verified inventory. A renewal whose `--writer-root` list omits a live library-host root adds a warning line and a JSON `warnings` entry (`live-writer-root-omitted`). `--writers` prints no renewal when the inventory already matches. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so agent-hub 0.51.0 still refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5.
 
 ## 0.46.0
 
