@@ -13,6 +13,12 @@ import { CONFIG_FILE } from "../src/memory/config.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 
+function isolatedMcpEnv(home: string, memory: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, AMEM_HOME: memory };
+  for (const key of ["AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"]) delete env[key];
+  return env;
+}
+
 // Exercise the installed JS entry point under an agent marker; MCP surface is unchanged and ordinary CLI uses the same privacy ceiling.
 test("MCP surface stays stable while marked CLI reads are screened and writes retain peer attribution", async () => {
   const root = mkdtempSync(join(tmpdir(), "amem-mcp-cli-"));
@@ -22,7 +28,8 @@ test("MCP surface stays stable while marked CLI reads are screened and writes re
   store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", peer: "person", text: "MCP-CLI private marker", about: [], source: "person" });
   store.close();
   writeFileSync(join(memory, CONFIG_FILE), JSON.stringify({ piiPatterns: ["MCP-CLI private marker"] }));
-  const env = { ...process.env, HOME: root, AMEM_HOME: memory, CODEX_THREAD_ID: "fixture-agent" };
+  const unmarkedEnv = isolatedMcpEnv(root, memory);
+  const env = { ...unmarkedEnv, CODEX_THREAD_ID: "fixture-agent" };
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"], { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const timer = setTimeout(() => child.kill(), 5000);
   try {
@@ -50,8 +57,6 @@ test("MCP surface stays stable while marked CLI reads are screened and writes re
     const history = Bun.spawnSync([process.execPath, bin, "list", "--history"], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
     expect(history.exitCode).toBe(0); expect(history.stdout.toString()).toContain("retained memory as of"); // #431: history runs the person handler
 
-    const unmarkedEnv: NodeJS.ProcessEnv = { ...env };
-    for (const key of ["AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"]) delete unmarkedEnv[key];
     const unmarked = Bun.spawnSync([process.execPath, bin, "list", "--json"], { cwd: root, env: unmarkedEnv, stdout: "pipe", stderr: "pipe" });
     expect(unmarked.exitCode).toBe(0); expect(unmarked.stdout.toString()).toContain("MCP-CLI private marker");
 
@@ -86,7 +91,7 @@ test("#734: stdio serves screened capture outside the placement inventory and ke
     } finally { capture.close(); }
     expect(() => createMemoryMcp({ cwd, base: fixture.home })).toThrow("class=capture-only");
 
-    const env = { ...process.env, HOME: fixture.root, AMEM_HOME: fixture.home };
+    const env = isolatedMcpEnv(fixture.root, fixture.home);
     const child = Bun.spawn([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"], {
       cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
