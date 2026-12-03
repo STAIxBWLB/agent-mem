@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { packEvidence } from "./memory/evidence.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { buildIntentBrief } from "./memory/intent-brief.ts";
 import { createIntentBriefSource, recallViewIsLive } from "./memory/recall.ts";
 import { createRecallStalenessProbe } from "./memory/recall-staleness.ts";
@@ -22,7 +22,7 @@ import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
-import { aliasedKeys, readShardedSelection, resolveAlias } from "./memory/shard.ts";
+import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
 import { MemoryStore, openShardStore, type Graph, type View } from "./memory/store.ts";
@@ -41,10 +41,10 @@ const SEARCH_CANDIDATES = 5000;
 const READ_PAGE = 256;
 type SearchValue = { source: "curated"; evidence: true; view: View } | { source: "repo"; evidence: false; view: RepoView } | { source: "capture"; evidence: false; capture: CaptureRow };
 /** Account for the exact inner JSON payload; the wire encodes that payload as a text block. */
-function boundedSearchResult<Hit>(result: { engine: string; hits: Hit[] }): {
-  engine: string; hits: Hit[]; truncated?: true; hint?: string;
+function boundedSearchResult<Hit>(result: { engine: string; hits: Hit[]; curatedUnavailable?: string }): {
+  engine: string; hits: Hit[]; curatedUnavailable?: string; truncated?: true; hint?: string;
 } {
-  const empty = { engine: result.engine, hits: [] as Hit[] };
+  const empty = { ...result, hits: [] as Hit[] };
   const truncated = { ...empty, truncated: true as const, hint: "Narrow the query, add a since filter, or lower limit." };
   let bytes = Buffer.byteLength(JSON.stringify(empty));
   const markerBytes = Buffer.byteLength(JSON.stringify(truncated)) - bytes;
@@ -58,6 +58,8 @@ function boundedSearchResult<Hit>(result: { engine: string; hits: Hit[] }): {
   return count === result.hits.length ? result : { ...truncated, hits: result.hits.slice(0, prefix) };
 }
 export interface MemoryMcpOptions {
+  /** Stdio CLI only: serve capture when placement refuses this project's curated shard. */
+  allowUnadmittedProject?: boolean;
   /** #323: ids the host knows about the proposing session, read on each proposal; nothing is inferred when absent. */
   origin?: () => { session?: string; peer?: string; turn?: string } | undefined;
   cwd: string; base?: string; project?: string; policy?: StandalonePolicyOptions; allowed?: () => boolean; policyVersion?: () => string; assertCurrent?: () => void; peaks?: PeakTracker; boundSearchResults?: true }
@@ -129,8 +131,25 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
     // #27: the project filter covers the canonical key and every key aliased to it; the keys are fixed with the project, so a later alias change fails the guard below.
     const aliases = aliasedKeys(base, project), reconcile = aliases.length ? { canonical: project, aliases } : undefined;
-    const store = sharded ? openShardStore({ memoryDir: base, project, deferPromotions: true, ...(reconcile ? { reconcile } : {}) }) : new MemoryStore({ memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) });
-    closers.push(() => store.close());
+    let store: MemoryStore | undefined;
+    let placementRefusal: PlacementRealmRefusal | undefined;
+    try {
+      const storeOptions = { memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
+      store = sharded ? openShardStore({ ...storeOptions, project }) : new MemoryStore(storeOptions);
+      const opened = store;
+      closers.push(() => opened.close());
+    } catch (error) {
+      if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
+        || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
+      placementRefusal = error;
+    }
+    const requireStore = () => {
+      if (store) return store;
+      if (placementRefusal) throw placementRefusal;
+      return unavailable();
+    };
+    const readNow = () => store?.readNow() ?? Date.now();
+    const curatedNotice = placementRefusal ? { curatedUnavailable: placementRefusal.message } : {};
     const capture = new CaptureStore({ memoryDir: base, project, cwd }); closers.push(() => capture.close());
     // #15 T4: the bound repository's `.amem/log.jsonl`, only when that repository's own key IS this project (AC3). The root is fixed at start like the project; the file is read per call.
     const repoRoot = boundRepoRoot(cwd, base, project);
@@ -174,9 +193,9 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const curated = async (superseded = false) => {
       guard();
       // list() includes shared rows: remove other projects before screening or selection.
-      const rows = store.list({ project, includeSuperseded: superseded, limit: MCP_SCAN_LIMIT + 1 });
+      const rows = requireStore().list({ project, includeSuperseded: superseded, limit: MCP_SCAN_LIMIT + 1 });
       if (rows.length > MCP_SCAN_LIMIT) unavailable();
-      return screen(rows.filter(row => row.project === project && recallViewIsLive(row, store.readNow())));
+      return screen(rows.filter(row => row.project === project && recallViewIsLive(row, readNow())));
     };
     const permittedRows = async function* <T>(read: (window: ReadWindow) => { rows: T[]; next?: ReadRef; engine?: "fts5" | "substring" },
       options: Omit<ReadWindow, "project" | "limit" | "after">, matches: (row: T, engine?: "fts5" | "substring") => boolean = () => true): AsyncGenerator<T> {
@@ -203,12 +222,12 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (/^capture:[1-9][0-9]*$/.test(id)) {
         return (await readPermitted(window => capture.readPage(window), { id: id.slice(8) }, 1))[0]?.at;
       }
-      const rows = await readPermitted(window => store.readPage(window), { prefix: id.replace(/^mem:/, "") }, 2, view => recallViewIsLive(view, store.readNow()));
+      const rows = await readPermitted(window => requireStore().readPage(window), { prefix: id.replace(/^mem:/, "") }, 2, view => recallViewIsLive(view, readNow()));
       return rows.length === 1 ? rows[0]!.at : undefined;
     };
     const correctionTarget = (id: string): View => {
       guard();
-      const current = store.get(id, project);
+      const current = requireStore().get(id, project);
       // Proposal visibility matches MCP reads; shared rows from another project are not evidence here.
       if (!current || current.id !== id || current.supersededBy || current.project !== project) return unavailable();
       return current;
@@ -219,8 +238,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
      * an indexed `about` lookup is the upgrade if proposals reach the read budget.
      */
     const topicCandidates = (topic: string) => {
-      const node = topicNode(topic), now = store.readNow();
-      return store.list({ project, limit: Number.MAX_SAFE_INTEGER }).filter(view => view.project === project && !view.supersededBy && recallViewIsLive(view, now) && view.about.includes(node));
+      const node = topicNode(topic), now = readNow();
+      return requireStore().list({ project, limit: Number.MAX_SAFE_INTEGER }).filter(view => view.project === project && !view.supersededBy && recallViewIsLive(view, now) && view.about.includes(node));
     };
     const topicMatches = async (topic: string): Promise<View[]> => {
       guard(); const rows = topicCandidates(topic), allowed: View[] = [];
@@ -237,7 +256,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       try { supplied = options.origin?.(); } catch { supplied = undefined; }
       // Ids only and bounded (validOrigin, secret screen included); an invalid host value records no origin rather than refusing.
       let origin: CandidateOrigin | undefined;
-      try { origin = validOrigin(supplied ? { ...supplied, at: new Date(store.readNow()).toISOString() } : undefined); } catch { origin = undefined; }
+      try { origin = validOrigin(supplied ? { ...supplied, at: new Date(readNow()).toISOString() } : undefined); } catch { origin = undefined; }
       // AC3: the origin is screened with the proposal by the full host policy, then by the final synchronous snapshot that fences the append.
       // A declined origin is dropped and the proposal alone is screened again on both paths, so the proposal still stands.
       const completeOf = (withOrigin: boolean) => ({ ...(target ? { ...input, targetView: target } : input), ...(withOrigin && origin ? { origin } : {}) });
@@ -245,7 +264,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (origin && !await currentPolicy().screen(completeOf(true))) origin = undefined;
       if (!await currentPolicy().screen(completeOf(false))) unavailable();
       check();
-      const overlaps = includeOverlaps ? (await candidateOverlaps(candidates.get(candidateInputId(input), project) ?? { status: "pending", input }, store,
+      const overlaps = includeOverlaps ? (await candidateOverlaps(candidates.get(candidateInputId(input), project) ?? { status: "pending", input }, requireStore(),
         { project, policy: currentPolicy, policyVersion: policyRevisionForCall, assertCurrent: check })).map(row => row.id) : undefined;
       // Config can tighten while the host screen awaits. Its synchronous check fences the final append, origin included.
       if (!currentPolicy().screenStandalone(completeOf(false))) unavailable();
@@ -262,8 +281,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const index = new SearchIndex(":memory:");
         try {
           const words = question.toLowerCase().split(/\s+/).filter(Boolean);
-          const notes = await readPermitted(window => store.readPage({ ...window, ...(index.available ? { query: question } : {}) }), {}, SEARCH_CANDIDATES,
-            view => view.project === project && recallViewIsLive(view, store.readNow()) && view.peer !== "amem-model" && !view.text.startsWith("Model answer:")
+          const notes = await readPermitted(window => requireStore().readPage({ ...window, ...(index.available ? { query: question } : {}) }), {}, SEARCH_CANDIDATES,
+            view => view.project === project && recallViewIsLive(view, readNow()) && view.peer !== "amem-model" && !view.text.startsWith("Model answer:")
               && (index.available || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))));
           if (index.available) {
             index.resync(() => notes.map(view => ({ id: view.id, at: view.at, project, tier: view.tier, scope: view.scope, body: `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}` })));
@@ -272,10 +291,10 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const ranks = new Map((index.available ? index.query(question, SEARCH_CANDIDATES, project) : []).map(row => [row.ref, row.rank]));
           const ranked = notes.flatMap(view => {
             const rank = ranks.get(view.id); if (index.available && rank === undefined) return [];
-            const score = -(rank ?? -1) * (view.tier === "long" ? 1 : 0.9) / (1 + Math.max(0, store.readNow() - Date.parse(view.at)) / (30 * 86400_000));
+            const score = -(rank ?? -1) * (view.tier === "long" ? 1 : 0.9) / (1 + Math.max(0, readNow() - Date.parse(view.at)) / (30 * 86400_000));
             return [{ view, score }];
           }).sort((a, b) => b.score - a.score || a.view.id.localeCompare(b.view.id)).map(row => row.view);
-          const result = packEvidence(ranked, { project, question, limit: Number(cap), maxBytes: Number(maxBytes), now: () => store.readNow() });
+          const result = packEvidence(ranked, { project, question, limit: Number(cap), maxBytes: Number(maxBytes), now: readNow });
           if (notes.length === SEARCH_CANDIDATES) result.bundle.truncated = true;
           guard(); return observed(result.bundle, result.ids);
         } finally { index.close(); }
@@ -311,12 +330,12 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
             }
           }
           const useFts = index.available && captureState.engine !== "substring";
-          for await (const view of permittedRows(window => store.readPage({ ...window, ...(useFts ? { query } : {}) }), { since, order: "id" },
-            view => recallViewIsLive(view, store.readNow()) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))))) append({ source: "curated", evidence: true, view });
+          if (store) for await (const view of permittedRows(window => requireStore().readPage({ ...window, ...(useFts ? { query } : {}) }), { since, order: "id" },
+            view => recallViewIsLive(view, readNow()) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))))) append({ source: "curated", evidence: true, view });
           const repoNotes = (await repoRows()).filter(view => (!since || Date.parse(view.at) >= Date.parse(since)) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))));
           for (const view of repoNotes) append({ source: "repo", evidence: false, view });
           if (batch.length) index.append(batch);
-          const now = store.readNow(), ranked = index.best(query, args.ungrouped === true ? limit : limit * TASK_GROUP_WINDOW, now, useFts, args.explain === true);
+          const now = readNow(), ranked = index.best(query, args.ungrouped === true ? limit : limit * TASK_GROUP_WINDOW, now, useFts, args.explain === true);
           // #423: fold curated hits of one task into the best one. ponytail: the fold count covers the ranked window
           // (limit x TASK_GROUP_WINDOW), not the whole match set; page `best` if a task folds more than that.
           const baseline = args.ungrouped === true ? ranked : groupByTask(ranked, hit => hit.value.source === "curated" ? hit.value.view : undefined).slice(0, limit)
@@ -333,7 +352,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
             const hit = { ...value, score };
             return scoreDetails ? { ...hit, scoreDetails: { source: value.source, ...scoreDetails } } : hit;
           });
-          const probe = stale(), rankedResult = { engine: useFts ? "fts5" : "substring", hits: selected.map(hit => hit.source === "curated" && "view" in hit && hit.view ? { ...hit, view: decorate(hit.view as View, probe) } : hit) };
+          const probe = stale(), rankedResult = { ...curatedNotice, engine: useFts ? "fts5" : "substring", hits: selected.map(hit => hit.source === "curated" && "view" in hit && hit.view ? { ...hit, view: decorate(hit.view as View, probe) } : hit) };
           const result = options.boundSearchResults ? boundedSearchResult(rankedResult) : rankedResult;
           guard(); return observed(result, result.hits.flatMap(hit => hit.source === "curated" && "view" in hit && hit.view ? [hit.view.id] : []), result.hits.map(hit => "view" in hit ? hit.view : hit.capture));
         } finally { const position = closers.indexOf(releaseIndex); if (position >= 0) closers.splice(position, 1); releaseIndex(); }
@@ -345,8 +364,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const row = (await readPermitted(window => capture.readPage(window), { id: id.slice(8) }, 1))[0];
           guard(); return row ? { source: "capture", evidence: false, capture: row } : null;
         }
-        const rows = await readPermitted(window => store.readPage(window), { prefix: id.replace(/^mem:/, "") }, 2);
-        const view = rows.length === 1 && recallViewIsLive(rows[0]!, store.readNow()) ? rows[0]! : undefined;
+        const rows = await readPermitted(window => requireStore().readPage(window), { prefix: id.replace(/^mem:/, "") }, 2);
+        const view = rows.length === 1 && recallViewIsLive(rows[0]!, readNow()) ? rows[0]! : undefined;
         guard(); return view ? observed(decorate(view, stale()), [view.id], [view]) : null;
       },
       async amem_timeline(args) {
@@ -354,13 +373,15 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const id = textOf(args, "id", true), since = sinceOf(args), limit = limitOf(args);
         if (args.expand !== undefined && typeof args.expand !== "boolean") unavailable();
         guard();
-        const anchor = id ? await anchorAt(id) : undefined;
-        if (id && !anchor) { guard(); return []; }
-        const rows = await readPermitted(window => store.readPage(window), { since, anchor }, limit, view => recallViewIsLive(view, store.readNow()));
+        const anchor = id && (store || /^capture:[1-9][0-9]*$/.test(id)) ? await anchorAt(id) : undefined;
+        if (id && !anchor) { guard(); return placementRefusal ? { ...curatedNotice, entries: [] } : []; }
+        const rows = store ? await readPermitted(window => requireStore().readPage(window), { since, anchor }, limit, view => recallViewIsLive(view, readNow())) : [];
         const recalls = await readPermitted(window => capture.readPage(window), { since, anchor }, limit);
+        const repoNotes = placementRefusal ? (await repoRows()).filter(row => !since || Date.parse(row.at) >= Date.parse(since)) : [];
         const entries: TimelineEntry[] = [...rows.map(row => ({ at: row.at, ref: row.id, value: row as unknown, memoryId: row.id })),
-          ...recalls.map(row => ({ at: row.at, ref: `capture:${row.id}`, value: { source: "capture", evidence: false, capture: row } as unknown, capture: row }))];
-        const currentEntries = entries.filter(row => !row.memoryId || recallViewIsLive(row.value as View, store.readNow()));
+          ...recalls.map(row => ({ at: row.at, ref: `capture:${row.id}`, value: { source: "capture", evidence: false, capture: row } as unknown, capture: row })),
+          ...repoNotes.map(row => ({ at: row.at, ref: `repo:${row.id}`, value: { source: "repo", evidence: false, view: row } }))];
+        const currentEntries = entries.filter(row => !row.memoryId || recallViewIsLive(row.value as View, readNow()));
         const distance = (at: string): number => anchor ? Math.abs(Date.parse(at) - Date.parse(anchor)) : -Date.parse(at);
         const order = (a: TimelineEntry, b: TimelineEntry): number => (distance(a.key ?? a.at) - distance(b.key ?? b.at)) || (a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0);
         let selected: TimelineEntry[];
@@ -374,22 +395,22 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         }
         const probe = stale();
         const values = selected.map(row => row.memoryId ? decorate(row.value as View, probe) : row.value);
-        guard(); return observed(values, selected.flatMap(row => row.memoryId ? [row.memoryId] : []), selected.map(row => row.value));
+        guard(); return observed(placementRefusal ? { ...curatedNotice, entries: values } : values, selected.flatMap(row => row.memoryId ? [row.memoryId] : []), selected.map(row => row.value));
       },
       async amem_brief(args) {
         bound(args, ["intent", "paths", "symbols", "maxBytes"]); guard();
         const values = (key: string): string[] => { const value = args[key]; if (value === undefined) return []; if (!Array.isArray(value) || value.length > 150 || value.some(item => typeof item !== "string" || item.length > 512 || item.includes("\0"))) return unavailable(); return value as string[]; };
         const intent = textOf(args, "intent")!, paths = values("paths"), symbols = values("symbols"), maxBytes = args.maxBytes ?? 2048;
         if (intent.length > 1000 || !Number.isSafeInteger(maxBytes) || Number(maxBytes) < 1 || Number(maxBytes) > 8192) return unavailable();
-        const result = await buildIntentBrief(createIntentBriefSource(store, project),
-          { project, cwd: staleRoot, repo: project, intent, paths, symbols, maxBytes: Number(maxBytes), policy: currentPolicy, policyVersion: policyRevisionForCall, allowed: permitted, assertCurrent: guard, now: () => store.readNow(), stale: stale() });
+        const result = await buildIntentBrief(createIntentBriefSource(requireStore(), project),
+          { project, cwd: staleRoot, repo: project, intent, paths, symbols, maxBytes: Number(maxBytes), policy: currentPolicy, policyVersion: policyRevisionForCall, allowed: permitted, assertCurrent: guard, now: readNow, stale: stale() });
         guard();
         return observed({ brief: result.text, bytes: result.bytes, truncated: result.truncated, state: result.state }, result.items.map(view => view.id), result.items);
       },
       async amem_graph(args) {
         bound(args, ["start", "hops", "limit"]); const start = textOf(args, "start")!, cap = limitOf(args), hops = args.hops ?? 1;
         if (hops !== 1 && hops !== 2) unavailable();
-        const rows = (await curated()).filter(row => recallViewIsLive(row, store.readNow())); const result = screenedGraph(rows, start, Number(hops), cap); guard(); return observed(result, result.nodes.filter(node => node.id.startsWith("mem:")).map(node => node.id.slice(4)), rows.filter(row => result.nodes.some(node => node.id === `mem:${row.id}`)));
+        const rows = (await curated()).filter(row => recallViewIsLive(row, readNow())); const result = screenedGraph(rows, start, Number(hops), cap); guard(); return observed(result, result.nodes.filter(node => node.id.startsWith("mem:")).map(node => node.id.slice(4)), rows.filter(row => result.nodes.some(node => node.id === `mem:${row.id}`)));
       },
       async amem_work_state_read(args) {
         bound(args, ["list", "includeClosed"]); guard();
@@ -404,7 +425,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       async amem_work_state_write(args) { bound(args, ["list", "fields"]); guard(); const result = await work.write(textOf(args, "list")!, args.fields as WorkListFields); guard(); return result; },
       async amem_remember(args) {
         const structured = ["approach", "symptom", "cause", "evidenceRefs", "retryWhen"];
-        bound(args, ["text", "title", "kind", "topic", ...structured]); guard();
+        bound(args, ["text", "title", "kind", "topic", ...structured]); guard(); requireStore();
         const kind = args.kind ?? "finding";
         if (typeof kind !== "string" || !["decision", "finding", "contract", "fail", "preference"].includes(kind)) unavailable();
         // #580 AC4: an invalid topic names the allowed form; a topic is for plain text proposals only.
@@ -442,7 +463,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           ...(args.kind === undefined ? {} : { noteKind: args.kind as "decision" | "contract" | "fail" }) };
         return propose(input, target);
       },
-      async amem_vault_candidates(args) { bound(args, ["limit"]); guard(); const result = await vaultCandidates(store, { project, policy: currentPolicy(), limit: limitOf(args) }); guard(); return result; },
+      async amem_vault_candidates(args) { bound(args, ["limit"]); guard(); const result = await vaultCandidates(requireStore(), { project, policy: currentPolicy(), limit: limitOf(args) }); guard(); return result; },
       async amem_capacity(args) { bound(args, []); guard(); const report = capacityReport({ memoryDir: base }); if (!await policy.screen(report)) unavailable(); guard(); return report; },
     };
     const exposed = { ...tools };
@@ -470,12 +491,12 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         fullGuard();
         const configured = policyOptions(), revision = policyKey(configured), snapshot = createStandalonePolicy(configured);
         const finishPrepare = observeMcpPhase(base, peaks, "recall-prepare", window);
-        let sourceCurrent: () => void;
-        try { sourceCurrent = store.beginRecallRead(); } finally { finishPrepare(); }
+        let sourceCurrent: (() => void) | undefined;
+        try { sourceCurrent = store?.beginRecallRead(); } finally { finishPrepare(); }
         if (policyKey(policyOptions()) !== revision) return unavailable();
         const result = await calls.run({ policy: snapshot, revision, configured }, async () => {
           const value = await tools[name](args);
-          fullGuard(); sourceCurrent();
+          fullGuard(); sourceCurrent?.();
           if (policyKey(policyOptions()) !== revision) return unavailable();
           return value;
         });
