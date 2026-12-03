@@ -685,7 +685,6 @@
   {"file":"src/setup-console.ts","message":"console setup is busy; retry after the active console setup exits"},
   {"file":"src/setup-console.ts","message":"<dynamic:531f6025c8893918> points at another amem install (<dynamic:061602e919d77a4a>); left as is"},
   {"file":"src/setup-drift.ts","message":"unsafe"},
-  {"file":"src/setup-drift.ts","message":"changed"},
   {"file":"src/setup-drift.ts","message":"invalid receipt"},
   {"file":"src/setup-drift.ts","message":"invalid Codex configuration"},
   {"file":"src/setup-drift.ts","message":"pending receipt"},

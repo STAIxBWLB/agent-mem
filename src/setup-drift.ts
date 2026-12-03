@@ -1,5 +1,5 @@
-import { closeSync, constants, type Dir, existsSync, fstatSync, lstatSync, opendirSync, openSync, readSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { type Dir, existsSync, lstatSync, opendirSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -7,6 +7,7 @@ import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-wri
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
+import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
 import { HOOK_EVENTS } from "./hook-contract.ts";
 import { realPath } from "./memory/platform.ts";
@@ -41,24 +42,10 @@ const READ_BYTES = 32 * 1024 * 1024;
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const plain = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-function safeImage(path: string, max = SETUP_CONFIG_BYTES, budget?: { remaining: number }): ConfigImage {
-  let cursor = resolve(path);
-  while (true) {
-    try { if (lstatSync(cursor).isSymbolicLink()) throw Error("unsafe"); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    const parent = dirname(cursor); if (parent === cursor) break; cursor = parent;
-  }
-  let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { bytes: null, mode: 0o600 }; throw error; }
-  try {
-    const before = fstatSync(fd);
-    if (!before.isFile() || before.nlink !== 1 || before.size > max || budget && before.size > budget.remaining) throw Error("unsafe");
-    if (budget) budget.remaining -= before.size;
-    const data = Buffer.alloc(before.size + 1), size = readSync(fd, data, 0, data.length, 0), after = fstatSync(fd);
-    if (size !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs || after.ino !== before.ino || after.dev !== before.dev) throw Error("changed");
-    return { bytes: data.subarray(0, size).toString("base64"), mode: before.mode & 0o777 };
-  } finally { closeSync(fd); }
+function safeImage(path: string, max: number, budget: { remaining: number }): ConfigImage {
+  const image = readSuiteConfigImage(path, max, budget);
+  if (!image) throw Error("unsafe");
+  return image;
 }
 
 function parseImage(value: unknown): ConfigImage {
@@ -90,39 +77,6 @@ function workspaceRoot(cwd: string): string | undefined {
 }
 
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
-function suiteAmemShim(record: unknown, target: SetupTarget): string | undefined {
-  if (!plain(record)) return undefined;
-  const argv = target === "opencode" ? record.command
-    : Array.isArray(record.args) ? [record.command, ...record.args] : undefined;
-  if (!Array.isArray(argv) || argv.length !== 3) return undefined;
-  const [command, verb, tool] = argv;
-  return typeof command === "string" && (command === "asuite" || isAbsolute(command) && basename(command) === "asuite")
-    && verb === "mcp-shim" && tool === "amem" ? command : undefined;
-}
-
-const resolvedPath = (path: string): string | undefined => {
-  try { return realPath(path); } catch { return undefined; }
-};
-
-function suiteAmemRoot(shim: string, env: SetupEnvironment): string | undefined {
-  const executable = isAbsolute(shim) ? resolvedPath(shim)
-    : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
-  if (!executable || basename(dirname(executable)) !== "bin") return undefined;
-  // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
-  // Use a suite-published layout version or resolver file when that layout changes.
-  const current = resolvedPath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
-  if (!current) return undefined;
-  if (installVersion(current) !== null) return current;
-  const npmRoot = resolvedPath(join(current, "node_modules", "@staix", "agent-mem"));
-  return npmRoot && installVersion(npmRoot) !== null ? npmRoot : undefined;
-}
-
-function suiteHookEntry(actual: string, expected: string): boolean {
-  if (!isAbsolute(actual) || !actual.includes("/pkgs/amem/current/")) return false;
-  const entry = resolvedPath(actual);
-  return entry !== undefined && entry === resolvedPath(expected);
-}
-
 function suiteHookNormalizer(receiptEntry: string): (command: string) => string {
   return command => {
     const [bun, flag, entry] = setupCommandTokens(command) ?? [];
@@ -336,7 +290,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       continue;
     }
     if (!options.inspectUnreceipted) inspectMcp();
-    // #520: an applied receipt whose recorded amem install root is gone blocks every placement sync, whatever its native files still say.
+    // #520: flag a missing recorded install while keeping doctor independent of placement writer selection.
     // The entry names the target and receipt phase only: the recorded path, version and command text are never diagnostics.
     const install = installMissing(target, receipt.changes[0]!.after);
     if (install) {
@@ -364,7 +318,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           const expected = mcpRecord(target, change.after);
           if (expected === undefined) throw Error("receipt has no MCP registration");
           if (shim) {
-            const active = suiteAmemRoot(shim, env);
+            const active = suiteAmemRoot(shim, env, installVersion);
             const recorded = receiptEntry && resolvedPath(dirname(dirname(receiptEntry)));
             if (!active) {
               entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install could not be verified", "unavailable"));

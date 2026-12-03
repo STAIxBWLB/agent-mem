@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- Placement writer listing, renewal and checkpoints use the active agent-suite install for a setup target once its MCP shim and all amem hooks can be verified at that root. Mixed or unresolved wiring keeps the recorded root required. Refs #743.
+
 ## 0.47.0
 
 ### Fixed
