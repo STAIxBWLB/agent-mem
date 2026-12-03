@@ -82,7 +82,7 @@ test("R2/R3 halving applies to the grown proposal", () => {
   const r2 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "hook", wallMs: 60, rssMB: 140 }] }) });
   expect(r2.proposal.capMb).toBe(Math.floor(grownCap / 2));
   expect(r2.proposal.reason).toContain("R2 hook cost");
-  const r3 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "search", rssMB: 250 }] }) });
+  const r3 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "search", rssMB: 321 }] }) });
   expect(r3.proposal.retentionDays).toBe(Math.floor(365 / 2));
   expect(r3.proposal.reason).toContain("R3 search RSS");
 });
@@ -109,7 +109,7 @@ test("a tight disk share binds retention, and a smaller cap binds the cap", () =
 test("measured R2/R3 breaches shrink the proposal and name the constraint", () => {
   const dir = home();
   seed(dir, "proj", 7, iso(NOW - DAY));
-  const r3 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "search", rssMB: 250 }] }) });
+  const r3 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "search", rssMB: 321 }] }) });
   expect(r3.proposal.retentionDays).toBeLessThan(365);
   expect(r3.proposal.reason).toContain("R3 search RSS");
   const r2 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "hook", wallMs: 60, rssMB: 140 }] }) });
@@ -181,7 +181,7 @@ test("#733: capacity distinguishes disk cuts, performance-only cuts and joint co
   seed(dir, "proj", 70, iso(NOW - DAY));
   writeFileSync(join(dir, "memory", "capture-config.json"), JSON.stringify({ cap_mb: 1_000, retention_days: 365 }));
   const performance: MetricSample[] = [
-    { at: iso(NOW), kind: "search", rssMB: 290 },
+    { at: iso(NOW), kind: "search", rssMB: 321 },
     { at: iso(NOW), kind: "hook", wallMs: 200 },
   ];
   const tightDisk = 10 * MB;
@@ -192,10 +192,16 @@ test("#733: capacity distinguishes disk cuts, performance-only cuts and joint co
     disk: ["disk-share-retention", "disk-share-cap"], performance: [], performanceOnlyCuts: [],
   });
   const enoughDisk = 75_000 * MB;
+  for (const rssMB of [290, 320]) {
+    const withinLiveBound = capacityReport({ home: dir, ...readings({ freeBytes: enoughDisk, metrics: [{ at: iso(NOW), kind: "search", rssMB }] }) });
+    expect(withinLiveBound.proposal.retentionDays).toBe(365);
+    expect(withinLiveBound.proposal.reasons.performance).toEqual([]);
+    expect(withinLiveBound.proposal.reasons.performanceOnlyCuts).toEqual([]);
+  }
   const measured = capacityReport({ home: dir, ...readings({ freeBytes: enoughDisk, metrics: performance }) });
   expect(measured.proposal).toEqual({
     capMb: 750, retentionDays: 182,
-    reason: "retention ceiling: 365 days fit the disk share, so the ceiling stops growth; disk-share cap: the cap is the largest size the disk-share bound allows; R3 search RSS: measured peak search memory exceeds 200 MB; R2 hook cost: measured hook latency or RSS exceeds the budget",
+    reason: "retention ceiling: 365 days fit the disk share, so the ceiling stops growth; disk-share cap: the cap is the largest size the disk-share bound allows; R3 search RSS: measured MCP search process peak exceeds 320 MB; R2 hook cost: measured hook latency or RSS exceeds the budget",
     reasons: { disk: ["retention-ceiling", "disk-share-cap"], performance: ["r3-search-rss", "r2-hook-cost"], performanceOnlyCuts: ["retention", "cap"] },
   });
   for (const rendered of [capacityText(measured), capacityText(measured, { columns: 80 })])

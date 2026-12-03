@@ -1,4 +1,7 @@
 // Opt-in #733 fixture. Run only on the remote Linux development host.
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +10,7 @@ import { realPath } from "../src/memory/platform.ts";
 import { CONFIG_FILE } from "../src/memory/config.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { walkShards } from "../src/memory/catalog.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 
 const R3_PEAK_MIB = 200, DAY_MS = 86_400_000;
@@ -59,7 +63,52 @@ function seedCaptureHome(home: string, cwd: string, shards: number, rows: number
 const round = (value: number) => Math.round(value * 100) / 100;
 const p95 = (samples: number[]) => [...samples].sort((a, b) => a - b)[Math.ceil(samples.length * 0.95) - 1]!;
 
-function measureCliSearchBudget(shards: number, rows: number, runs: number) {
+async function measureMcpSearch(cwd: string, home: string, env: NodeJS.ProcessEnv, queries: readonly string[], runs: number) {
+  const since = new Date().toISOString();
+  const child = spawn(process.execPath, ["--smol", join(import.meta.dir, "../bin/amem.js"), "mcp"],
+    { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
+  const closed = once(child, "close");
+  const lines = createInterface({ input: child.stdout });
+  const replies = lines[Symbol.asyncIterator]();
+  const timer = setTimeout(() => child.kill(), 120_000);
+  let id = 0;
+  const send = (frame: object) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+  const request = async (method: string, params: object) => {
+    send({ id: ++id, method, params });
+    const next = await replies.next();
+    if (next.done) throw Error("MCP stream ended before the reply");
+    const envelope = JSON.parse(next.value) as {
+      id: number; result?: { isError?: boolean; content?: { text: string }[] };
+    };
+    if (envelope.id !== id || !envelope.result || envelope.result.isError) throw Error(`MCP request failed: ${method}`);
+    return envelope.result;
+  };
+  try {
+    await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "capacity-benchmark", version: "1" } });
+    send({ method: "notifications/initialized" });
+    for (let run = 0; run < runs; run++) for (const query of queries) {
+      const reply = await request("tools/call", { name: "amem_search", arguments: { query } });
+      const output = reply.content?.[0]?.text;
+      if (!output || !JSON.parse(output).hits?.length || [...policy.denyPaths, ...policy.piiPatterns].some(value => output.includes(value)))
+        throw Error("MCP result failed fixture or policy validation");
+    }
+    child.stdin.end();
+    const [code] = await closed;
+    if (code !== 0) throw Error("MCP child did not exit cleanly");
+  } finally {
+    clearTimeout(timer);
+    lines.close();
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await closed;
+  }
+  const samples = readMetrics(home).filter(row => row.kind === "search" && row.tool === "amem_search" && row.at >= since);
+  const wall = samples.flatMap(row => row.wallMs === undefined ? [] : [row.wallMs]);
+  const rss = samples.flatMap(row => row.rssMB === undefined ? [] : [row.rssMB]);
+  if (!wall.length || !rss.length) throw Error("MCP search telemetry was not recorded");
+  return { queries, calls: runs * queries.length, recordedSamples: samples.length, p95Ms: round(p95(wall)), recordedMaxRssMiB: round(Math.max(...rss)) };
+}
+
+async function measureCliSearchBudget(shards: number, rows: number, runs: number) {
   const tmp = realPath(mkdtempSync(join(tmpdir(), "amem-cli-search-budget-")));
   try {
     const cwd = join(tmp, "project"), home = join(tmp, "memory");
@@ -92,7 +141,8 @@ function measureCliSearchBudget(shards: number, rows: number, runs: number) {
       return { wallMs: round(wallMs), peakRssMiB: round(peakRssMiB), hits: payload.hits.length };
     }
     const allProjectWorkloads = [["all", "capture checkpoint"], ["all", "waypointfixture"]] as const;
-    const screenedMix = ["capture", "waypointfixture", "검색", "entry-17"].map(query => ["marked-project", query] as const);
+    const queries = ["capture", "waypointfixture", "검색", "entry-17"];
+    const screenedMix = queries.map(query => ["marked-project", query] as const);
     const workloads = [...allProjectWorkloads, ...screenedMix];
     const results = workloads.map(([scope, query]) => {
       const firstInvocation = runSearch(scope, query);
@@ -106,8 +156,9 @@ function measureCliSearchBudget(shards: number, rows: number, runs: number) {
       if (!child.success) throw Error(`phase probe failed: ${child.stderr.toString().slice(0, 300)}`);
       return JSON.parse(child.stdout.toString());
     });
+    const mcp = await measureMcpSearch(cwd, home, env, queries, runs);
     console.log(JSON.stringify({ platform: "remote Linux development host", bun: Bun.version, fixture: { ...fixture, meanBytesPerShard: Math.round(fixture.bytes / fixture.shards) }, policy, r3PeakBudgetMiB: R3_PEAK_MIB,
-      cache: "first invocation follows seeding; no kernel cache flush", results, diagnostics }, null, 2));
+      cache: "first invocation follows seeding; no kernel cache flush", results, diagnostics, mcp }, null, 2));
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 }
 
@@ -116,4 +167,4 @@ const values = process.argv.slice(2).map(Number);
 const [shards = 190, rows = 700_000, runs = 20] = values;
 if (values.length > 3 || ![shards, rows, runs].every(n => Number.isSafeInteger(n) && n > 0) || rows < shards)
   throw Error("Usage: bun scripts/measure-cli-search-budget.ts [shards] [rows] [runs]");
-measureCliSearchBudget(shards, rows, runs);
+await measureCliSearchBudget(shards, rows, runs);

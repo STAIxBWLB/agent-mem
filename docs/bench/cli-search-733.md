@@ -6,14 +6,18 @@ Each workload ran the real CLI entry in a fresh process. Peak RSS came from that
 
 | CLI workload | First wall time | Repeated p95 | Peak RSS |
 | --- | ---: | ---: | ---: |
-| All projects, `capture checkpoint` | 933.56 ms | 931.10 ms | 129.24 MiB |
-| All projects, `waypointfixture` | 197.61 ms | 198.60 ms | 58.63 MiB |
-| Screened current project, `capture` | 354.36 ms | 305.24 ms | 87.29 MiB |
-| Screened current project, `waypointfixture` | 120.19 ms | 119.24 ms | 54.65 MiB |
-| Screened current project, `검색` | 150.31 ms | 151.91 ms | 67.61 MiB |
-| Screened current project, `entry-17` | 299.41 ms | 304.04 ms | 88.95 MiB |
+| All projects, `capture checkpoint` | 958.20 ms | 936.51 ms | 129.98 MiB |
+| All projects, `waypointfixture` | 198.61 ms | 200.99 ms | 58.71 MiB |
+| Screened current project, `capture` | 355.32 ms | 310.27 ms | 87.28 MiB |
+| Screened current project, `waypointfixture` | 122.84 ms | 124.27 ms | 54.90 MiB |
+| Screened current project, `검색` | 151.65 ms | 155.96 ms | 67.65 MiB |
+| Screened current project, `entry-17` | 304.45 ms | 312.72 ms | 87.48 MiB |
 
 Each observed peak fit the R3 search peak limit of 200 MiB. The p95 is descriptive. R3 specifies idle and peak RSS, and these one-shot CLI runs measure peak only. The capacity advisor's named `amem_search` samples describe MCP tool calls, so this benchmark does not reproduce or explain the workstation's reported 290 MB and 5.8 s MCP readings.
+
+## MCP stdio on the same fixture
+
+A single production `amem mcp` process served 80 sequential `amem_search` calls for the same four screened queries after the CLI measurements. The search was bound to the selected project's 3,685 capture rows. All 80 production search samples appeared in the temporary home's metrics. Handler p95 was **122.58 ms** and the largest recorded lifetime maxRSS was **129.59 MiB**. Handler timing comes from the tool telemetry and excludes transport and process startup. This is a diagnostic result. The live capacity advisor uses the 320 MB threshold accepted in #565. The CI fixture gate remains 200 MB.
 
 ## Cross-project phase probe
 
@@ -22,11 +26,11 @@ A second process ran the production cross-project search core and separately rep
 | Probe | Common query | Rare query |
 | --- | ---: | ---: |
 | Capture candidates fetched | 38,000 | 1,330 |
-| FTS and row fetch | 690.05 ms | 33.42 ms |
-| Shard open, setup and close | 59.26 ms | 42.26 ms |
-| Decode captured path arrays | 4.99 ms | 0.51 ms |
-| Serialize final 50 hits | 0.20 ms | 0.22 ms |
-| Production search-core peak RSS | 122.36 MiB | 55.50 MiB |
+| FTS and row fetch | 696.62 ms | 33.13 ms |
+| Shard open, setup and close | 59.06 ms | 41.68 ms |
+| Decode captured path arrays | 4.86 ms | 0.49 ms |
+| Serialize final 50 hits | 0.18 ms | 0.20 ms |
+| Production search-core peak RSS | 121.93 MiB | 56.07 MiB |
 
 FTS and fetching candidates dominate the measured work for the common query. Production search also constructs and merges the candidates before limiting the returned hits. The larger candidate pool coincides with a higher peak, but this probe cannot divide that peak between SQLite and JavaScript or isolate merge time. Person-mode all-projects JSON does not perform per-hit policy screening. The marked current-project mix uses the screened MCP read handler over the selected project's 3,685 capture rows. Its screening cost is included in the end-to-end timing.
 

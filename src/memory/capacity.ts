@@ -181,6 +181,8 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
 }
 
 const MB = 1048576, GROWTH_DAYS = 7, PROJECT_DAYS = 30;
+// #565: accepted live amem mcp lifetime maxRSS. The CI fixture peak gate stays at 200 MB.
+const LIVE_MCP_SEARCH_RSS_MB = 320;
 // ponytail: the advisor never proposes more than a year of retention. The ceiling keeps a quiet home's proposal finite; the upgrade path is a person setting (a configured ceiling) once someone wants longer.
 const RETENTION_CEILING_DAYS = 365;
 
@@ -256,12 +258,12 @@ export function capacityReport(opts: {
   }
   reasons.disk.push("disk-share-cap");
   binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
-  if (metrics.searchRssMB !== null && metrics.searchRssMB > 200) {
+  if (metrics.searchRssMB !== null && metrics.searchRssMB > LIVE_MCP_SEARCH_RSS_MB) {
     const reducedDays = Math.max(1, Math.floor(retentionDays / 2));
     if (retentionDays >= current.retentionDays && reducedDays < current.retentionDays) reasons.performanceOnlyCuts.push("retention");
     retentionDays = reducedDays;
     reasons.performance.push("r3-search-rss");
-    binding.push("R3 search RSS: measured peak search memory exceeds 200 MB");
+    binding.push(`R3 search RSS: measured MCP search process peak exceeds ${LIVE_MCP_SEARCH_RSS_MB} MB`);
   }
   if ((metrics.hookRssMB !== null && metrics.hookRssMB > 100) || (metrics.hookP95Ms !== null && metrics.hookP95Ms > 150)) {
     const reducedCap = Math.max(1, Math.floor(capMb / 2));
