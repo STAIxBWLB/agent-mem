@@ -1,3 +1,4 @@
+import type { PurgeRecovery } from "./purge-generation.ts";
 import { PURGE_PUBLICATION_BLOCK_FILE, purgePending } from "./purge-intent.ts";
 /** Shared person-migration fences. No serialized value grants ownership. */
 import { lstatSync } from "node:fs";
@@ -23,16 +24,17 @@ export class PlacementInventoryFenceError extends Error {
   }
 }
 type FenceWork<T> = (mutation: MutationHandle, owner: ReturnType<typeof createPlacementActivationOwner>) => Promise<T>;
-async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface): Promise<T> {
+async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery): Promise<T> {
   const fail = (cause: "readers" | "busy"): never => { throw new PlacementInventoryFenceError(cause, surface); };
   return withProfileLock(home,async()=>{
     const releases:(()=>void)[]=[];
     try {
+      const recovery = recover?.();
       const transports=["shard-sync","shard-sync-placement"].map(name=>join(home,name)).filter(dir=>lstatSync(dir,{throwIfNoEntry:false})!==undefined);
       const dirs=[...new Set([home,...directories,...transports])].sort();let mutation:MutationHandle|undefined;
       for(const dir of dirs){
         if(surface === undefined){try{assertNoLiveReaders(dir,{includeShards:true});}catch{fail("readers");}}
-        const handle=acquireMutation(dir, home);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
+        const handle=acquireMutation(dir, home, recovery);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
       }
       if(!mutation)fail("busy");
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}
@@ -43,6 +45,11 @@ async function withFences<T>(home: string, directories: readonly string[], work:
 /** Initial activation changes the markers that readers bind to when opening a store. */
 export function withPlacementActivationFences<T>(home: string, directories: readonly string[], work: FenceWork<T>): Promise<T> {
   return withFences(home, directories, work);
+}
+
+/** The purge module supplies the verified recovery capability after profile lock acquisition. */
+export function withPurgePlacementFences<T>(home: string, directories: readonly string[], recover: () => PurgeRecovery, work: FenceWork<T>): Promise<T> {
+  return withFences(home, directories, work, undefined, recover);
 }
 
 /** Active placement mutations leave store bindings intact. The profile lock still blocks new readers. */

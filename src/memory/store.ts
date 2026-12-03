@@ -1124,10 +1124,14 @@ export class MemoryStore {
   private seen = "";
 
   /** Drop the index and read every segment again: the same rows as the incremental index. */
-  rebuild(): void {
+  rebuild(options: { rebuildSearch?: boolean } = {}): void {
     this.curatedRelations = undefined; this.curatedRelationsVersion = undefined;
     this.searchIndex.reset();
-    if (this.generationIndex) { this.generationIndex.rebuild(); return; }
+    if (this.generationIndex) {
+      this.generationIndex.rebuild();
+      if (options.rebuildSearch) this.syncSearchIndex();
+      return;
+    }
     // One transaction: no reader sees the index empty, and no other process commits an offset in between.
     this.rebuildingSearch = true;
     try {
@@ -1966,9 +1970,9 @@ export class MemoryStore {
 }
 
 /** Migration builds only its generation-owned index over exact captured source prefixes. */
-export function buildGenerationIndex(profile: BoundProfile, sources: readonly LegacyCheckpoint[], legacyCommit?: string): void {
+export function buildGenerationIndex(profile: BoundProfile, sources: readonly LegacyCheckpoint[], legacyCommit?: string, options?: { rebuildSearch?: boolean }): void {
   const store = new MemoryStore({ deferPromotions: true }, { token: MIGRATION_BOOTSTRAP, profile, limits: sources, ...(legacyCommit ? { commit: legacyCommit } : {}) });
-  try { const before = store.derivedTables(); store.rebuild(); if (!isDeepStrictEqual(before, store.derivedTables())) throw new Error("generation rebuild differs from incremental index"); }
+  try { const before = store.derivedTables(); store.rebuild(options); if (!isDeepStrictEqual(before, store.derivedTables())) throw new Error("generation rebuild differs from incremental index"); }
   finally { store.close(); }
 }
 

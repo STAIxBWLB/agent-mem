@@ -10,7 +10,11 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { hashJSON } from "../src/memory/generation.ts";
-import { readPurgeState, stagePurgeReplay } from "../src/memory/purge-generation.ts";
+import { searchFileName } from "../src/memory/search-fts.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
+import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
+import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
+import { readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
 import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
@@ -218,7 +222,26 @@ test("purge replay stages verified survivors under the pending barrier and prese
     expect(readPurgeState(f.home)).toEqual(staged.state);
     expect(staged.state.planSeal).toBe(plan.seal);
     expect(() => openShardStore({ memoryDir: f.home, project: f.project })).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home, {} as PurgeRecovery)).toThrow("local purge is pending");
+    expect(() => readActivePlacementBinding(f.home, {}, {})).toThrow("local purge is pending");
+    expect(() => readActivePlacementBinding(f.home, {}, {}, {} as PurgeRecovery)).toThrow("local purge is pending");
+    const escaped = await withPurgeRecovery(f.home, directories, async (state, mutation, _owner, readBinding) => {
+      expect(state).toEqual(staged.state);
+      assertMutationHandle(mutation, f.home);
+      expect(readBinding()?.epoch.generation).toBe(plan.source.generation);
+      return readBinding;
+    });
+    expect(escaped).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
     const root = join(f.home, `purge-stage-${successor.generation}`);
+    const projectShard = join(root, "projects", createHash("sha256").update(f.project).digest("hex"));
+    const db = new Database(join(projectShard, indexFileName(true)), { readonly: true });
+    try {
+      const has = db.query("SELECT id FROM generation_rows WHERE id = ?");
+      expect(has.get(f.ids.project!)).toBeNull();
+      expect(has.get(f.ids.declined!)).toEqual({ id: f.ids.declined! });
+    } finally { db.close(); }
     expect(lstatSync(root).mode & 0o777).toBe(0o700);
     const stagedBytes = [];
     for (const file of staged.files) {
