@@ -10,6 +10,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
 
+### Changed
+
+- Capacity proposals separate disk and performance reasons and identify cuts driven solely by performance. The retention adjustment uses the accepted 320 MB live MCP search process peak threshold. Refs #733. Refs #565.
+
 ## 0.46.0
 
 ### Added
