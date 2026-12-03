@@ -127,7 +127,7 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
     row.evidence.push(why); if (rank[cls] < rank[row.class]) row.class = cls;
   };
   note(own, "required", "running CLI");
-  for (const row of receipts) if (row.state === "present") note(realPath(row.root), "required", `setup receipt ${row.target}`);
+  for (const row of receipts) if (row.state === "present") note(realPath(row.root), "required", row.suiteManaged ? `agent-suite wiring ${row.target}` : `setup receipt ${row.target}`);
   for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) note(row.root, "live", row.pid !== undefined ? `process ${row.pid}` : `PATH ${row.host ?? ""}`.trim());
   const versions = new Map<string, string | null>([...present].map(root => [root, installVersion(root)]));
   for (const root of present) if (!evidence.has(root)) {
@@ -142,7 +142,7 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   const presentInventory = new Set(inventory.filter(row => row.state === "present").map(row => realPath(row.root)));
   const inventoryMatches = inventory.every(row => row.state === "present") && presentInventory.size === suggestedRoots.length && suggestedRoots.every(root => presentInventory.has(root));
   const limits = { files: SYNC_PLACEMENT_WRITER_LIMITS.files, bytes: SYNC_PLACEMENT_WRITER_LIMITS.bytes, entries: SYNC_PLACEMENT_WRITER_LIMITS["namespace-entries"] };
-  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running, receipts, runningHosts, suggestedRoots, inventoryMatches, roots, limits, renewal: placementWriterRenewalCommands(suggestedRoots),
+  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running, receipts: receipts.map(({ target, root, state }) => ({ target, root, state })), runningHosts, suggestedRoots, inventoryMatches, roots, limits, renewal: placementWriterRenewalCommands(suggestedRoots),
     command: placementWriterCommand(suggestedRoots), note: PLACEMENT_WRITERS_NOTE };
 }
 

@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -6,11 +6,15 @@ import { activateSyncPlacement } from "../src/memory/sync-placement-activation.t
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure } from "../src/memory/sync-placement-writers.ts";
-import { confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
+import { checkpointOnBound, confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
 import { listPlacementWriters, placementWriterCommand, placementWritersText, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
 import { runCli } from "../src/cli.ts";
 import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
+
+import { activePlacementWriterContext, initialPlacementWriterContext } from "../src/sync-placement-writer-context.ts";
+import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
+import { resolveSetupPaths } from "../src/setup-paths.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); });
@@ -301,3 +305,142 @@ test("#732 AC3: --writers prints the renewal only when the inventory differs fro
   expect(matches).not.toContain("renew:"); expect(matches).not.toContain("next:");
   expect(JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" })).inventoryMatches).toBe(true);
 }, 300_000);
+
+async function suiteWiring(target: "qwen" | "pi" | "jcode" | "codex" = "qwen") {
+  const f = await placementActivationFixture();
+  cleanup.push(f.close);
+  const userHome = join(realPath(f.root), "native-home");
+  mkdirSync(userHome);
+  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", CODEX_HOME: join(userHome, ".codex"), JCODE_HOME: join(userHome, ".jcode") })) {
+    const old = process.env[key];
+    cleanup.push(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  const paths = resolveSetupPaths().paths[target];
+  const suite = join(userHome, "suite"), pkgs = join(suite, "pkgs", "amem");
+  const rootA = writer(join(userHome, "retired"), "0.45.0");
+  const rootB = writer(join(pkgs, "0.47.0", "node_modules", "@staix", "agent-mem"), "0.47.0");
+  const pointer = join(pkgs, "current"), shim = join(suite, "bin", "asuite");
+  mkdirSync(join(suite, "bin"), { recursive: true });
+  writeFileSync(join(suite, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  symlinkSync(".asuite-launcher", shim);
+  symlinkSync("0.47.0", pointer);
+  const bun = "/fixture/bin/bun", entryA = join(rootA, "bin", "amem.js");
+  const suiteEntry = join(pointer, "node_modules", "@staix", "agent-mem", "bin", "amem.js");
+  const mcp = (suiteManaged: boolean) => ({ command: suiteManaged ? shim : bun, args: suiteManaged ? ["mcp-shim", "amem"] : ["--smol", entryA, "mcp"] });
+  const hook = (entry: string) => `'${bun}' --smol '${entry}' ${target === "jcode" ? "hook jcode" : `ingest ${target} --json`}`;
+  const config = (suiteManaged: boolean, entry: string, extra?: string): string[] => {
+    if (target === "pi") return [
+      JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) } }),
+      `// amem setup managed session-end ingest; fixture\nspawnSync(${JSON.stringify(bun)}, ['--smol', ${JSON.stringify(entry)}, 'ingest', 'pi']);\n`,
+    ];
+    if (target === "codex") return [
+      Bun.TOML.stringify({ mcp_servers: { amem: mcp(suiteManaged) }, hooks: {
+        Interrupt: [{ hooks: [{ type: "mcp_tool", server: "fixture", tool: "interrupt" }] }],
+        SessionStart: [{ hooks: [{ type: "command", command: "/fixture/bin/session-start" },
+          ...(extra ? [{ type: "command", command: extra }] : [])] }],
+      } }),
+      JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command: hook(entry) }] }] } }),
+    ];
+    if (target === "jcode") return [
+      JSON.stringify({ servers: { amem: mcp(suiteManaged) } }),
+      Bun.TOML.stringify({ hooks: { pre_tool_transform_timeout_ms: 500, pre_tool_timeout_ms: 5000, post_tool_feedback_timeout_ms: 10000,
+        post_tool: ["/fixture/bin/observer", hook(entry), ...(extra ? [extra] : [])], turn_end: hook(entry) } }),
+    ];
+    const commands = [hook(entry), ...(extra ? [extra] : [])];
+    return [JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) }, hooks: { SessionEnd: [{ hooks: commands.map(command => ({ type: "command", command })) }] } })];
+  };
+  const recorded = config(false, entryA), image = (bytes: string | null) => ({ mode: 0o600, bytes: bytes === null ? null : Buffer.from(bytes).toString("base64") });
+  const receiptFile = join(f.base, "setup", `${target}.json`);
+  mkdirSync(join(f.base, "setup"), { mode: 0o700 });
+  const receiptBytes = JSON.stringify({ version: 2, target, intent: "a".repeat(64), phase: "applied",
+    changes: paths.map((path, index) => ({ path, key: `${target}:${index}`, before: image(null), after: image(recorded[index]!) })) });
+  writeFileSync(receiptFile, receiptBytes, { mode: 0o600 });
+  const live = (usesShim: boolean, hookEntry = suiteEntry, extra?: string) => {
+    const configs = config(usesShim, hookEntry, extra);
+    paths.forEach((path, index) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, configs[index]!, { mode: 0o600 });
+    });
+  };
+  live(true);
+  const own = realPath(activationOwnRoot);
+  await activateSyncPlacement({ ...f.options("apply"), writerRoots: [own, rootB] });
+  const list = () => listPlacementWriters(f.base, own, { table: () => "", path: "" }, { measure: false });
+  return { f, rootA, rootB, own, entryA, suiteEntry, pointer, receiptFile, receiptBytes, live, hook, list };
+}
+
+test("#743: listing, placement verification and checkpoint use the same suite writer", async () => {
+  const { f, rootA, rootB, own, receiptFile, receiptBytes, list } = await suiteWiring();
+  const roots = [own, rootB].sort();
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.30.0", since: "2026-11-19" }]), { mode: 0o600 });
+  const listing = JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], {
+    cwd: f.root, env: { AMEM_HOME: f.base, PATH: "" }, stdinTTY: false, processTable: () => "",
+  })) as ReturnType<typeof list>;
+  expect(listing.suggestedRoots).toEqual(roots);
+  expect(listing.roots).toContainEqual(expect.objectContaining({ root: rootB, class: "required", evidence: ["agent-suite wiring qwen"] }));
+  expect(listing.roots?.find(row => row.root === rootA)?.class).not.toBe("required");
+  expect(() => initialPlacementWriterContext(f.base, [own, rootA], own)).toThrow("setup receipt category");
+  const active = activePlacementWriterContext(f.base, own);
+  expect(active.measurement.roots.map(row => row.root)).toEqual(roots);
+  expect(await checkpointOnBound(f.base, active.attest, own)).toMatchObject({ ok: true, window: 1 });
+  expect(readFileSync(receiptFile, "utf8")).toBe(receiptBytes);
+  rmSync(rootA, { recursive: true });
+  expect(list().suggestedRoots).toEqual(roots);
+  expect(initialPlacementWriterContext(f.base, roots, own).measurement.roots.map(row => row.root)).toEqual(roots);
+}, 30_000);
+
+test("#743: direct, mixed and unresolved wiring keeps the receipt root required", async () => {
+  const { f, rootA, rootB, own, entryA, suiteEntry, pointer, live, hook, list } = await suiteWiring();
+  const required = () => [own, rootA].sort();
+  live(false, entryA);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true, entryA);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true, suiteEntry, hook(entryA));
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true);
+  rmSync(pointer);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  expect(initialPlacementWriterContext(f.base, required(), own).measurement.roots.map(row => row.root)).toEqual(required());
+  expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow("setup receipt category");
+  rmSync(rootA, { recursive: true });
+  expect(list().receipts).toEqual([{ target: "qwen", root: rootA, state: "missing" }]);
+  expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow("the qwen setup receipt names an amem install that no longer exists");
+});
+
+for (const target of ["pi", "jcode"] as const) {
+  test(`#743: ${target}'s hook surface must follow the MCP shim`, async () => {
+    const { rootA, rootB, own, entryA, live, list } = await suiteWiring(target);
+    expect(list().suggestedRoots).toEqual([own, rootB].sort());
+    live(true, entryA);
+    expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
+  });
+}
+
+test("#743: wiring changed during measurement refuses in the changed category", async () => {
+  const { f, rootB, own, entryA, live } = await suiteWiring();
+  const measure = writerMeasurement.measureSyncPlacementWriters;
+  const spy = spyOn(writerMeasurement, "measureSyncPlacementWriters").mockImplementation(roots => {
+    const result = measure(roots);
+    live(true, entryA);
+    return result;
+  });
+  try {
+    expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow(expect.objectContaining({
+      category: "setup receipt", causeClass: "changed",
+    }));
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+
+test("#743: Codex ignores unrelated inline hooks and verifies inline amem commands", async () => {
+  const { rootA, rootB, own, entryA, suiteEntry, live, hook, list } = await suiteWiring("codex");
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(suiteEntry));
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(entryA));
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
+});

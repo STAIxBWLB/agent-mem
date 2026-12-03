@@ -336,7 +336,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   if (c.root) pluginNotes.push(`Registers the install root ${c.root.path} (amem ${c.root.version}) for hooks and MCP; current registrations change only on --apply.`);
   // #551: the root this plan registers may not be in the home's active placement inventory, which stops sync in writer verification.
   let repairing = false;
-  try { repairing = mode !== "undo" ? readSetupWriterLaunchers(dirname(c.state)).some(row => row.state === "missing" && targets.includes(row.target)) : false; } catch { repairing = false; }
+  try { repairing = mode !== "undo" ? readSetupWriterLaunchers(dirname(c.state), { recordedOnly: true }).some(row => row.state === "missing" && targets.includes(row.target)) : false; } catch { repairing = false; }
   const placementWriter = placementWriterInventoryNote(c.root?.path ?? fileURLToPath(new URL("..", import.meta.url)), dirname(c.state), repairing);
   if (placementWriter) pluginNotes.push(placementWriter);
   if (target === "all") pluginNotes.push("Antigravity is repository-scoped and excluded from all; run amem setup agy explicitly inside its repository.");

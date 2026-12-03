@@ -283,8 +283,21 @@ export function mcpLauncher(value: unknown, target?: string): { bun: string; ent
 /** Every amem capture hook of `target` in a hook surface image, with its event, in file order (#512). */
 export function amemCaptureHooks(target: string, image: ConfigImage): { event: string; command: string }[] {
   if (target === "pi") { const command = piExtensionCommand(image); return command ? [{ event: "session_shutdown", command }] : []; }
-  const rows = target === "kimi" ? kimiHooks(image).map(row => ({ event: String(row.event), command: typeof row.command === "string" ? row.command : "" }))
-    : hooks(json(image), target === "qwen").map(row => ({ event: row.event, command: row.command }));
+  const rows = setupHookCommands(target, image);
   // Only the event setup manages: a matching command under another event is not touched by apply, so it is neither removed nor diagnosed.
   return rows.filter(row => row.event === "SessionEnd" && amemCaptureCommand(row.command)?.target === target);
+}
+
+
+/** Command hooks across all events in a setup-managed JSON or Kimi TOML surface. */
+export function setupHookCommands(target: string, image: ConfigImage): { event: string; command: string }[] {
+  return target === "kimi" ? kimiHooks(image).map(row => ({ event: String(row.event), command: typeof row.command === "string" ? row.command : "" }))
+    : hooks(json(image), target === "qwen").map(row => ({ event: row.event, command: row.command }));
+}
+
+
+/** Codex also supports native hooks in config.toml alongside hooks.json. */
+export function codexInlineHookCommands(image: ConfigImage): { event: string; command: string }[] {
+  const { state: _trust, ...events } = object(toml(image).hooks ?? {});
+  return hooks({ hooks: events }).map(row => ({ event: row.event, command: row.command }));
 }

@@ -26,6 +26,11 @@ function commands(value: unknown): string[] {
   if (Array.isArray(value) && value.every(item => typeof item === "string")) return value as string[];
   throw Error("Jcode hook commands must be a string or an array of strings");
 }
+export function jcodeHookCommands(image: ConfigImage): { event: string; command: string }[] {
+  const hooks = hooksTable(tomlText(image)) ?? {};
+  return Object.entries(hooks).flatMap(([event, value]) =>
+    typeof value === "string" || Array.isArray(value) ? commands(value).map(command => ({ event, command })) : []);
+}
 /** Adds `command` to each capture event, keeping any existing user command ahead of it (array form). */
 export function putJcodeHooks(before: ConfigImage, command: string, previous: readonly string[] = []): ConfigImage {
   let text = tomlText(before);

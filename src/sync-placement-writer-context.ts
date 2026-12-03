@@ -192,7 +192,14 @@ function measureComplete(home: string, roots: readonly string[], ownRoot: string
   try { result = measureSyncPlacementWriters(roots); } catch(error) { throw measurementRefusal(error,roots,before,phase); }
   if (!result.roots.some(row => row.root === before.own)) fail("running CLI","missing",phase);
   if (before.receipt.some(root => !result.roots.some(row => row.root === root))) fail("setup receipt","missing",phase);
-  const after = required(home,ownRoot,phase);
+  let after: ReturnType<typeof required>;
+  try { after = required(home,ownRoot,phase); }
+  catch (error) {
+    // The pre-measurement read succeeded. A newly unavailable receipt is a change during measurement.
+    if (error instanceof PlacementWriterContextError && error.category === "setup receipt")
+      return fail("setup receipt","changed",phase,"changed");
+    throw error;
+  }
   if (after.own !== before.own) fail("running CLI","changed",phase,"changed");
   if (canonicalJSON(after.receipt) !== canonicalJSON(before.receipt)) fail("setup receipt","changed",phase,"changed");
   return result;
