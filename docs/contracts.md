@@ -285,6 +285,12 @@ and after an update, the effect of a `Skill(mcp__amem__*)` allow rule, and any
 difference in approval for the `amem` CLI steps. Post the results in #700 for
 the owner's decision. The pilot does not write permission rules or host config.
 
+## MCP in a project outside the placement inventory
+
+`amem mcp` serves the tools when placement refuses the bound project's curated store. Search returns the screened capture and repository hits with a `curatedUnavailable` message. Timeline returns an object with `entries` for screened capture and repository notes, plus the same message. The message gives the refusal class and its applicable remedy. A `capture:` ID still works with `amem_show`.
+
+Tools that need curated memory return the placement refusal as a tool error. Candidate proposals also need curated memory to check for overlaps. Work-list operations keep their existing checks. Capture reads still verify the project binding, reader lease and current policy on every call.
+
 ## MCP candidate reads (#13, task #209)
 
 `amem_search`, `amem_timeline` and `amem_show` do not refuse because a tier exceeds 5,000 rows. They read at most 256 candidate bodies per SQL keyset page. Exact startup-bound project identity, `since`, chronological/anchor ordering and the query predicate run inside the derived query. Curated relations still fold over complete lifecycle metadata so forgetting, supersession, promotion, expiry and generation masks retain their existing semantics; only candidate bodies are materialized. Cold curated FTS reconstruction streams bodies into the existing derived cache.
