@@ -1034,7 +1034,22 @@ What a step cannot cut, with the duration the same fixture measured after #470 a
 - 345.20 ms and 313.55 ms: the publication plan's teardown, one `validatePlacementPublicationBundle` integrity pass over the bundle just built (46.2% of the second gap's samples). The same function validates plans read back from disk, so a step-driven copy would carry one integrity rule in two places.
 - 265.84 ms: one 64-row chunk of the dependency compiler, at about 4 ms per row for rows of this size.
 
-The final cache guard and the pending-recovery batch stay atomic by contract: the guard is the last fresh policy proof before publication, and a recovery batch replays as one durable prefix. These durations and reasons are the listed offenders for a person decision on the 250 ms bound in #470; the journal-objects capacity bound is #288, and the broader event-loop requirement stays open in #462.
+The final cache guard and the pending-recovery batch stay atomic by contract: the guard is the last fresh policy proof before publication, and a recovery batch replays as one durable prefix. These durations and reasons are the listed offenders for a person decision on the 250 ms bound in #470; the journal-objects capacity bound is #288.
+
+**Documented bound (#462, owner decision 2026-12-01).** #462 AC1 is relaxed to the measured bound. On the fixture named below, a library caller saw synchronous stretches of up to about 1.2 s while `syncMemory` ran a placement sync; this is a measured fixture bound, not a maximum proven for every host or store. Task 511 measured it on the Linux benchmark host at a1cce261 plus a diagnostic probe, two runs each, with the opt-in isolated fixture of synthetic high-entropy rows (`scripts/measure-sync-placement-yield.ts`):
+
+- 4,000 rows, two completing passes (`--pair`; realm 244,849,342 bytes): the largest gap was 1,138.32 / 1,052.00 ms in pass 1 and 1,156.68 / 1,155.56 ms in pass 2.
+- 8,000 rows, one pass refused at the journal-objects bound (`--run-large`): the largest gap was 274.09 / 239.94 ms, at publication-plan.
+
+The remaining stretches are atomic stops held inside the mutation fences, where no yield is allowed:
+
+- the pass-1 `GenerationIndex` index transaction: the row apply inside it (`index()`) took 481.11 / 497.79 ms, a lower bound that excludes begin, the frontier check and commit, inside the pass-1 import gap of 1,138.32 / 1,052.00 ms;
+- pass-2 journal replay at writer-verification, 1,156.68 / 1,155.56 ms;
+- in-fence validated bundle encoding at pass-2 publication, 1,099.12 / 1,111.02 ms;
+- pass-2 publication-plan, 1,057.77 / 1,066.75 ms, of which 564 inventory scans take 491 / 508 ms (most sit between writes and fsyncs, so they cannot share a scan);
+- pass-2 source-capture, receipt, acknowledgment and artifact-construction, 660-760, 734-760, 375-392 and 384-388 ms.
+
+A read-only preflight before the fences would leave the maximum near 1.1 s, so none was built. A tighter bound needs a format or atomic-unit change, or sync moved off the host's event loop.
 
 A classified placement transport failure carries `failure: { cause }` with a closed cause class (`SYNC_FAILURE_CAUSES`): `bound` (numbers in `placementPublication.bound`), `refusal` (with its fixed `category`), `unknown-outcome`, `writer-renewal`, `remote`, `stopped`, `unavailable`, `checkpoint-pending` (a started placement checkpoint, #288; its next step is `amem migrate --sync-placement --checkpoint --resume`, or `--abandon` before the commit line starts) or `checkpoint-refused` (an opted-in sync-run checkpoint refused and wrote nothing, #578; its next step is the checkpoint preview). A host maps the cause to its next step without parsing `error`. Success, the legacy transports and the pre-dispatch runtime refusal leave `failure` absent. A refusal the inventory meets before publication is answered in the same shape, never thrown: an unknown epoch member, or any other retained-journal refusal while resolving the retained plan, returns `ok: false`, `pushed: false`, `failure.cause: unavailable`, `placementRealms: []` and no publication, effect or cache, because `unavailable` is this class's term for a refusal before an attempt (#492). A `checkpoint-pending` refusal keeps that cause, and `error` carries the journal's own fixed refusal text.
 

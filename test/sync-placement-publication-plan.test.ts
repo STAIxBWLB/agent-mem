@@ -9,7 +9,7 @@ import { acquireMutation } from "../src/memory/mutation.ts";
 import { PLACEMENT_FORMAT, validatePlacementProfile } from "../src/memory/sync-placement-format.ts";
 import { planSyncPlacementActivation, type SyncPlacementActivationContext } from "../src/memory/sync-placement-plan.ts";
 import { PLACEMENT_EPOCH_SCHEMA, placementEpochHash, placementKeyId, createPlacementRecord, SyncPlacementJournalError, type PlacementEpoch, type PlacementEvent } from "../src/memory/sync-placement-journal-format.ts";
-import { preparePlacementEpoch, ensurePlacementFence, ensurePlacementPublicationDurability, readPlacementJournal, appendPlacementEvent, latestDecisionOwners, placementDecisionOwners, type PlacementDecisionCandidate, type PlacementStorageOptions, type PlacementStoragePhase } from "../src/memory/sync-placement-journal-storage.ts";
+import { placementReservedJournalNames, placementStorageDecodes, releasePlacementStorageCaches, preparePlacementEpoch, ensurePlacementFence, ensurePlacementPublicationDurability, readPlacementJournal, appendPlacementEvent, latestDecisionOwners, placementDecisionOwners, type PlacementDecisionCandidate, type PlacementStorageOptions, type PlacementStoragePhase } from "../src/memory/sync-placement-journal-storage.ts";
 import { validatePlacementPublicationChunk, PLACEMENT_PUBLICATION_CHUNK_SCHEMA, planPlacementPublication, planPlacementPublicationV2, planPlacementPublicationV2Async, partitionPlacementDecisions, validatePlacementPublicationBundle, publicationBytes, publicationFileNames, type PlacementPublicationSource, type PlacementPublicationDecision } from "../src/memory/sync-placement-publication-plan.ts";
 import { preparePlacementPublication, readPlacementPublication, recordPlacementPublicationPhase, type PlacementPublicationFactInput } from "../src/memory/sync-placement-publication-storage.ts";
 import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
@@ -477,4 +477,28 @@ test("known future journal reservation refuses before durability fsync even with
   const huge = planPlacementPublication({ ...f.input, createdUnixSeconds: f.input.createdUnixSeconds + 1, reservedRecords: 20000, reservedRecordBytes: Array(20000).fill(2048) }, f.items);
   const phases: PlacementStoragePhase[] = [], opts = freshOwner(f, phase => phases.push(phase)), before = state(f.dir);
   expect(code(() => preparePlacementPublication(f.home, huge, opts))).toBe("bound"); expect(phases).toEqual([]); expect(state(f.dir)).toEqual(before);
+});
+
+// #511 (task 510 nit): reservationFrontier may take its sizes from a journalSnapshot hit. The names it reserves must
+// equal an uncached read, including when an append intent substitutes its prefixBytes for the last chunk's size.
+for (const mode of ["none", "intent-only", "partial", "full"] as const) test("reserved names from a journalSnapshot hit equal the uncached result: " + mode, () => {
+  const f = fixture(2); preparePlacementPublication(f.home, f.bundle, f.opts);
+  const opts = { ...f.opts, publicationAttemptHash: f.bundle.root.seal }, first = appendPlacementEvent(f.home, f.epochHash, event(1), f.epochHash, opts);
+  if (mode !== "none") {
+    let fired = false;
+    expect(() => appendPlacementEvent(f.home, f.epochHash, event(2), first.record.seal, { ...opts, phase(at) {
+      if (!fired && at === (mode === "intent-only" ? "intent-fsync" : "chunk-written")) { fired = true; throw Error("interrupted second admitted record"); }
+    } })).toThrow(); expect(fired).toBe(true);
+    if (mode === "partial") {
+      const intent = JSON.parse(readFileSync(join(f.dir, "append-intent.json"), "utf8")) as { chunk: string; prefixBytes: number };
+      const file = join(f.dir, intent.chunk), bytes = readFileSync(file); writeFileSync(file, bytes.subarray(0, intent.prefixBytes + 23), { mode: 0o600 });
+    }
+  }
+  releasePlacementStorageCaches(); readPlacementJournal(f.home, f.epochHash);
+  const decodes = placementStorageDecodes.snapshot, hit = placementReservedJournalNames(f.home, f.epochHash);
+  expect(placementStorageDecodes.snapshot).toBe(decodes); // served from the journalSnapshot memo
+  releasePlacementStorageCaches();
+  const miss = placementReservedJournalNames(f.home, f.epochHash);
+  expect(placementStorageDecodes.snapshot).toBe(decodes + 1);
+  if (mode !== "full") expect(hit.length).toBeGreaterThan(0); expect(hit).toEqual(miss); // full: both reserved records consumed, nothing reserved
 });

@@ -80,6 +80,11 @@ function renewalIntentObjects(home:string):{count:number;token:unknown[]} {
   return{count:token.length,token};
 }
 function inventory(p: Paths): { files: Map<string, BigIntStats>; token: string; renewalObjects:number } {
+  if (!placementInventoryProbe.enabled) return inventoryScan(p);
+  const started = performance.now();
+  try { return inventoryScan(p); } finally { const ms = performance.now() - started; placementInventoryProbe.scans++; placementInventoryProbe.totalMs += ms; if (ms > placementInventoryProbe.maxMs) placementInventoryProbe.maxMs = ms; }
+}
+function inventoryScan(p: Paths): { files: Map<string, BigIntStats>; token: string; renewalObjects:number } {
   const parents: unknown[] = [];
   for (const dir of [p.home, p.root, p.epochs, p.epochDir, ...(p.window.window ? [p.dir] : [])]) { const stat = state(dir, true); parents.push([dir, stat ? [String(stat.dev), String(stat.ino)] : null]); }
   if (state(p.root, true)) for (const name of names(p.root, 2)) {
@@ -657,6 +662,8 @@ function reserveJournalNames(root: PlacementPublicationRoot, read: Readonly<Pick
 function dropTokenMemos(): void { journalSnapshot = undefined; reservedNamesMemo = undefined; publicationMemo = undefined; }
 /** #504: decode counters for tests and the isolated measurement; never part of a result. */
 export const placementStorageDecodes = { snapshot: 0, publication: 0 };
+/** Diagnostic inventory scan timing (#511 measurement), off unless the bench script enables it; no decision reads it. */
+export const placementInventoryProbe = { enabled: false, scans: 0, totalMs: 0, maxMs: 0 };
 /** #504: the publication memo's current size, for the isolated measurement. Serializes the memo, so only tests and scripts call it. */
 export function placementPublicationMemoStats(): { entries: number; bytes: number } {
   if (!publicationMemo) return { entries: 0, bytes: 0 };
@@ -671,6 +678,10 @@ function reservedPublicationJournalNames(p: Paths, found: ReturnType<typeof inve
   const names = reservedPublicationJournalNamesUncached(p, found.files, token);
   if (canonicalJSON([p.dir, inventory(p).token]) === token) reservedNamesMemo = { token, names: [...names] };
   return names;
+}
+/** #511: the reserved journal names for the current inventory, for the memo-equivalence test only. */
+export function placementReservedJournalNames(home: string, epochHash: string): string[] {
+  return protectedIO(() => { const p = paths(home, epochHash); return reservedPublicationJournalNames(p, inventory(p)); });
 }
 function reservationFrontier(p: Paths, token: string) {
   if (p.window.pending) fail("checkpoint-pending");
