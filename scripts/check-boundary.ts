@@ -5,6 +5,7 @@ import ts from "typescript";
 import { SKILL_NAMES } from "../src/skills-install.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { dependencyReach } from "./boundary-graph.ts";
+import { hookClosureFailures, hookEagerClosure, type HookClosureAllow } from "./hook-closure.ts";
 
 const root = realPath(resolve(import.meta.dir, "../src"));
 const failures: string[] = [];
@@ -90,6 +91,8 @@ for (const name of SKILL_NAMES) {
 }
 const reach = dependencyReach(root);
 failures.push(...reach.failures);
+// #729: hook RSS tracks the eager import closure of src/hooks.ts; keep it within the recorded allowance.
+failures.push(...hookClosureFailures(hookEagerClosure(resolve(root, "..")), JSON.parse(readFileSync(resolve(root, "../scripts/hook-closure.allow.json"), "utf8")) as HookClosureAllow));
 if (failures.length) {
   console.error(failures.join("\n"));
   process.exitCode = 1;

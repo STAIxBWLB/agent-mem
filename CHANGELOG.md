@@ -11,6 +11,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Doctor recognizes agent-suite MCP shims and `current`-linked hooks that resolve to the receipted install. Drift after a suite upgrade directs the operator to agent-suite. Refs #731.
 
 - A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
+- Hook processes load less code. `src/memory/shard.ts` and `src/memory/sync-placement-guard.ts` now load the sync-placement active-binding and realm-inventory modules and the search index module only when a call needs them, so a capture hook no longer parses them. This cuts the eager import closure of `src/hooks.ts` from 67 modules (736 KB) to 41 (405 KB). On a placement-v3 home a Stop hook also skips them, and the realm chain loads only when a command runs the curated preflight. `bun scripts/check-boundary.ts` now refuses growth of that closure past `scripts/hook-closure.allow.json` and names each new static module and its importer. Refs #729 (task 531).
 
 ### Changed
 

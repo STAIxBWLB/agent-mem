@@ -488,9 +488,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
  * then hits the module cache, so an install replaced in place under a running server never mixes two versions in one process.
  * `test/coexistence.test.ts` fails when a new lazy import is neither listed here nor named there as CLI-only.
  */
-export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts"] as const;
+export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
 // The boundary check admits only literal specifiers, so the list above is spelled out again here; the test compares the two.
-const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts")]);
+const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
