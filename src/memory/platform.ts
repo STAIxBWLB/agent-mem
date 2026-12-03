@@ -26,9 +26,6 @@ export function canonicalPath(path: string): string {
   return canonical(path);
 }
 
-/** Resolve an existing path without the system-command fallback. */
-export const realPathNative = (path: string): string => realpathSync(path);
-
 /**
  * Resolve existing paths physically. Bun folds `..` after symlinks lexically (#403), so parent segments use the
  * system realpath. Bun versions that reject literal backslashes also use that fallback (#26, #121). It returns
@@ -39,7 +36,7 @@ export function realPath(path: string): string {
   let error: unknown;
   if (!hasParent) {
     try {
-      return realPathNative(path);
+      return realpathSync(path);
     } catch (caught) {
       if (!resolve(path).includes("\\")) throw caught; // a relative path can sit under a backslash directory too
       error = caught;

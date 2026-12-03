@@ -15,14 +15,18 @@ const normalize = (text: string, home: string, cwd: string) => text.replaceAll(`
 for (const command of ["status", "doctor"] as const) {
   test(`#590: ${command} --json is byte-identical to main`, async () => {
     const home = mkdtempSync(join(tmpdir(), "amem-json-golden-")), cwd = mkdtempSync(join(tmpdir(), "amem-json-cwd-"));
-    const prior = process.env.AMEM_HOME, priorHub = process.env.AGENTHUB_HOME;
-    process.env.AMEM_HOME = home;
-    process.env.AGENTHUB_HOME = join(realPath(cwd), "unused-agenthub");
+    // Doctor also reads native setup state, even when the memory home has no receipts.
+    const fixtureEnv = {
+      HOME: realPath(cwd), AMEM_HOME: home, AGENTHUB_HOME: join(realPath(cwd), "unused-agenthub"),
+      CLAUDE_CONFIG_DIR: undefined, CODEX_HOME: undefined, KIMI_CODE_HOME: undefined, PI_CODING_AGENT_DIR: undefined,
+      QWEN_HOME: undefined, JCODE_HOME: undefined, XDG_CONFIG_HOME: undefined, GEMINI_CLI_HOME: undefined,
+    };
+    const prior = Object.keys(fixtureEnv).map(key => [key, process.env[key]] as const);
+    for (const [key, value] of Object.entries(fixtureEnv)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     let text: string;
-    try { text = normalize(await runCli([command, "--json"], { cwd, env: { ...process.env, AMEM_HOME: home }, stdinTTY: false }), home, cwd); }
+    try { text = normalize(await runCli([command, "--json"], { cwd, env: { ...process.env }, stdinTTY: false }), home, cwd); }
     finally {
-      if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior;
-      if (priorHub === undefined) delete process.env.AGENTHUB_HOME; else process.env.AGENTHUB_HOME = priorHub;
+      for (const [key, value] of prior) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
     const file = join(GOLDEN, `${command}.json`);
     if (process.env.AMEM_WRITE_JSON_GOLDEN === "1" || !existsSync(file)) { if (process.env.AMEM_WRITE_JSON_GOLDEN !== "1") throw Error(`missing golden ${file}`); writeFileSync(file, text); }

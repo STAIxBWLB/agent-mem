@@ -389,13 +389,16 @@ test("doctor accepts a suite shim and current hooks that resolve to the receipte
     const cwd = join(f.root, "repo");
     mkdirSync(cwd);
     const { runCli } = await import("../src/cli.ts");
-    const prior = { AMEM_HOME: process.env.AMEM_HOME, HOME: process.env.HOME, PATH: process.env.PATH };
+    const hub = realPath(join(f.userHome, ".agenthub"));
+    const prior = { AGENTHUB_HOME: process.env.AGENTHUB_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, AMEM_HOME: process.env.AMEM_HOME, HOME: process.env.HOME, PATH: process.env.PATH };
     let output: string;
     try {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      process.env.AGENTHUB_HOME = hub;
       process.env.AMEM_HOME = f.memory;
       process.env.HOME = f.userHome;
       process.env.PATH = f.env.PATH + ":" + (prior.PATH ?? "");
-      output = await runCli(["doctor", "--json"], { cwd, env: f.env, stdinTTY: false });
+      output = await runCli(["doctor", "--json"], { cwd, env: { ...f.env, AGENTHUB_HOME: hub }, stdinTTY: false });
     } finally {
       for (const [key, value] of Object.entries(prior)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
@@ -411,7 +414,7 @@ test("a suite upgrade reports both the shim and current hook mismatches without 
   let report = await suiteDoctor(f);
   expect(report.sections.setup).toMatchObject({ status: "attention", entries: expect.arrayContaining([
     expect.objectContaining({ entry: "mcpServers.amem", kind: "drift", reason: expect.stringContaining("agent-suite manages MCP") }),
-    expect.objectContaining({ entry: "hooks.SessionStart", kind: "drift" }),
+    expect.objectContaining({ entry: "hooks.SessionStart", kind: "drift", reason: expect.stringContaining("agent-suite manages MCP") }),
   ]) });
   const { doctorText } = await import("../src/memory/doctor-text.ts");
   expect(doctorText(report)).not.toContain("amem setup claude --apply");

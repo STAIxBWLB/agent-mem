@@ -9,7 +9,7 @@ import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCo
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
 import { HOOK_EVENTS } from "./hook-contract.ts";
-import { realPath, realPathNative } from "./memory/platform.ts";
+import { realPath } from "./memory/platform.ts";
 import { consoleManifestFile } from "./setup-console.ts";
 import { installVersion, versionBelow } from "./memory/formats-raise.ts";
 
@@ -100,27 +100,27 @@ function suiteAmemShim(record: unknown, target: SetupTarget): string | undefined
     && verb === "mcp-shim" && tool === "amem" ? command : undefined;
 }
 
-const nativePath = (path: string): string | undefined => {
-  try { return realPathNative(path); } catch { return undefined; }
+const resolvedPath = (path: string): string | undefined => {
+  try { return realPath(path); } catch { return undefined; }
 };
 
 function suiteAmemRoot(shim: string, env: SetupEnvironment): string | undefined {
-  const executable = isAbsolute(shim) ? nativePath(shim)
-    : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => nativePath(join(folder, shim))).find(Boolean);
+  const executable = isAbsolute(shim) ? resolvedPath(shim)
+    : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
   if (!executable || basename(dirname(executable)) !== "bin") return undefined;
   // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
   // Use a suite-published layout version or resolver file when that layout changes.
-  const current = nativePath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
+  const current = resolvedPath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
   if (!current) return undefined;
   if (installVersion(current) !== null) return current;
-  const npmRoot = nativePath(join(current, "node_modules", "@staix", "agent-mem"));
+  const npmRoot = resolvedPath(join(current, "node_modules", "@staix", "agent-mem"));
   return npmRoot && installVersion(npmRoot) !== null ? npmRoot : undefined;
 }
 
 function suiteHookEntry(actual: string, expected: string): boolean {
   if (!isAbsolute(actual) || !actual.includes("/pkgs/amem/current/")) return false;
-  const entry = nativePath(actual);
-  return entry !== undefined && entry === nativePath(expected);
+  const entry = resolvedPath(actual);
+  return entry !== undefined && entry === resolvedPath(expected);
 }
 
 function suiteHookNormalizer(receiptEntry: string): (command: string) => string {
@@ -365,7 +365,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           if (expected === undefined) throw Error("receipt has no MCP registration");
           if (shim) {
             const active = suiteAmemRoot(shim, env);
-            const recorded = receiptEntry && nativePath(dirname(dirname(receiptEntry)));
+            const recorded = receiptEntry && resolvedPath(dirname(dirname(receiptEntry)));
             if (!active) {
               entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install could not be verified", "unavailable"));
               unavailable = true;
@@ -375,12 +375,13 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           } else if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
         } catch { entries.push(entry(target, change.path, name, "managed MCP registration could not be checked", "unavailable")); unavailable = true; }
       }
+      const hookDrift = shim ? "managed hook is missing or changed; agent-suite manages MCP, so review the hook and agent-suite installation" : "managed hook is missing or changed";
       const hasHookSurface = (target === "qwen" || target === "gemini") && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
-            if (!row.present) entries.push(entry(target, change.path, row.entry, "managed hook is missing or changed", "drift"));
+            if (!row.present) entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
       }
@@ -396,7 +397,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       }
       if (target === "pi" && change.key === "pi:1" && !(receiptEntry ? suitePiHookMatches(change.after, current, receiptEntry) : current.bytes === change.after.bytes)) entries.push(entry(target, change.path, "session_shutdown extension", "managed hook extension is missing or changed", "drift"));
       // #203: jcode's capture hooks are command elements in config.toml [hooks]; a pre-#203 receipt has no such change.
-      if (target === "jcode" && change.key === "jcode:1" && !jcodeHooksManaged(change.before, change.after, current, normalizeCommand)) entries.push(entry(target, change.path, "hooks", "managed hook is missing or changed", "drift"));
+      if (target === "jcode" && change.key === "jcode:1" && !jcodeHooksManaged(change.before, change.after, current, normalizeCommand)) entries.push(entry(target, change.path, "hooks", hookDrift, "drift"));
       if (target === "codex" && change.key === "codex:1") {
         // Codex owns trust state. Doctor checks only whether an entry exists; it never writes or verifies trusted_hash.
         const runtimePaths = resolved.redirects.some(row => row.target === "codex") ? resolved.legacyPaths.codex : expectedPaths;
