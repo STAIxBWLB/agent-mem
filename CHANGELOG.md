@@ -4,18 +4,32 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.47.0
+
 ### Fixed
+
+- `amem mcp` starts and serves capture when the bound project's realm is outside the active placement inventory. Search and timeline return screened capture and repository hits with a `curatedUnavailable` message that names the refusal class and remedy; tools that need curated memory, including `amem_remember`, return the placement refusal as a tool error. Refs #734.
 
 - `amem doctor` flags a writer root that a running library host (agent-hub, vault-mem) loads but the active placement inventory leaves out, a `migrate --sync-placement` renewal warns when `--writer-root` omits such a live root, and `--writers` prints the renewal commands only when the inventory differs from the suggested roots (#732).
 
 - Doctor recognizes agent-suite MCP shims and `current`-linked hooks that resolve to the receipted install. Drift after a suite upgrade directs the operator to agent-suite. Refs #731.
 
 - A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
-- Hook processes load less code. `src/memory/shard.ts` and `src/memory/sync-placement-guard.ts` now load the sync-placement active-binding and realm-inventory modules and the search index module only when a call needs them, so a capture hook no longer parses them. This cuts the eager import closure of `src/hooks.ts` from 67 modules (736 KB) to 41 (405 KB). On a placement-v3 home a Stop hook also skips them, and the realm chain loads only when a command runs the curated preflight. `bun scripts/check-boundary.ts` now refuses growth of that closure past `scripts/hook-closure.allow.json` and names each new static module and its importer. Refs #729 (task 531).
 
 ### Changed
 
+- Hook processes load less code. `src/memory/shard.ts` and `src/memory/sync-placement-guard.ts` now load the sync-placement active-binding and realm-inventory modules and the search index module only when a call needs them, so a capture hook no longer parses them. This cuts the eager import closure of `src/hooks.ts` from 67 modules (736 KB) to 41 (405 KB). On a placement-v3 home a Stop hook also skips them, and the realm chain loads only when a command runs the curated preflight. `bun scripts/check-boundary.ts` now refuses growth of that closure past `scripts/hook-closure.allow.json` and names each new static module and its importer. Refs #729 (task 531).
+
 - Capacity proposals separate disk and performance reasons and identify cuts driven solely by performance. The retention adjustment uses the accepted 320 MB live MCP search process peak threshold. Refs #733. Refs #565.
+
+### Compatibility with N-1 (0.46.0)
+
+- **Storage and formats.** No on-disk format, index version or format-floor change.
+- **Host API.** The host API version is unchanged. `McpOptions` gains an optional `failureText` callback that turns a handler error into the tool error text; hosts that omit it keep the 0.46.0 behavior.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. Startup, search and timeline differ only in a project outside the placement inventory: 0.46.0 exits at startup there, while 0.47.0 serves capture, adds `curatedUnavailable` to search, and returns timeline as an object with `entries` and `curatedUnavailable` instead of an array. `amem_capacity` returns the new capacity report in every project (see Capacity).
+- **Capacity.** `amem capacity --json` and the `amem_capacity` MCP tool add `proposal.reasons` with disk, performance and performance-only-cut lists. The R3 search-memory term now halves retention only above 320 MB instead of 200 MB, so a home measured between those values gets no retention cut from it that 0.46.0 would have proposed.
+- **Doctor and sync placement.** Doctor no longer suggests standalone `amem setup` for targets that agent-suite wires and directs suite-upgrade drift to agent-suite. On a placement-activated home the `writers` section can report `attention` with `liveOutside` after a verified inventory. A renewal whose `--writer-root` list omits a live library-host root adds a warning line and a JSON `warnings` entry (`live-writer-root-omitted`). `--writers` prints no renewal when the inventory already matches. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so agent-hub 0.51.0 still refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5.
 
 ## 0.46.0
 
