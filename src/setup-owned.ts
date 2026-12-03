@@ -40,20 +40,21 @@ interface Hook { event: string; matcher: string; core: Record<string, unknown>; 
 // These are user-owned controls, not event groups; setup never enables or restores them.
 const qwenHookControls = new Set(["enabled", "disabled", "notifications"]);
 const matcher = (value: unknown) => value === undefined || value === "" || value === "*" ? "*" : String(value);
-function hook(event: string, group: Record<string, unknown>, value: unknown, strict = false): Hook | undefined {
-  const h = object(value);
+function hook(event: string, group: Record<string, unknown>, value: unknown, strict = false, normalizeCommand?: (command: string) => string): Hook | undefined {
+  const raw = object(value);
+  const h = normalizeCommand && typeof raw.command === "string" ? { ...raw, command: normalizeCommand(raw.command) } : raw;
   const core = h.type === "command" && !strict ? { type: h.type, command: h.command, ...(h.timeout !== undefined ? { timeout: h.timeout } : {}) }
     : Object.fromEntries(Object.entries(h).filter(([key]) => !["trusted_hash", "trustedHash"].includes(key)).sort(([a], [b]) => a.localeCompare(b)));
   const match = matcher(group.matcher);
   const groupCore = strict ? Object.fromEntries(Object.entries(group).filter(([key]) => !["matcher", "hooks"].includes(key)).sort(([a], [b]) => a.localeCompare(b))) : undefined;
   return { event, matcher: match, core, command: typeof h.command === "string" ? h.command : "", id: JSON.stringify([event, match, core, ...(strict ? [groupCore] : [])]) };
 }
-function hooks(doc: Record<string, unknown>, strict = false): Hook[] {
+function hooks(doc: Record<string, unknown>, strict = false, normalizeCommand?: (command: string) => string): Hook[] {
   const out: Hook[] = [];
   for (const [event, raw] of Object.entries(object(doc.hooks ?? {}))) {
     if (strict && qwenHookControls.has(event)) continue;
     if (!Array.isArray(raw)) throw Error("setup hook groups must be arrays");
-    for (const value of raw) { const group = object(value); if (!Array.isArray(group.hooks)) throw Error("setup hook handlers must be arrays"); for (const h of group.hooks) { const row = hook(event, group, h, strict); if (row) out.push(row); } }
+    for (const value of raw) { const group = object(value); if (!Array.isArray(group.hooks)) throw Error("setup hook handlers must be arrays"); for (const h of group.hooks) { const row = hook(event, group, h, strict, normalizeCommand); if (row) out.push(row); } }
   }
   return out;
 }
@@ -211,14 +212,15 @@ export function managedAfter(target: string, index: number, before: ConfigImage,
 
 /** Read-only receipt diagnostics; use the same hook identity rules as semantic undo. */
 export function managedHookEntries(target: string, before: ConfigImage, after: ConfigImage, current: ConfigImage,
-  expected: readonly { event: string; command: string }[]): { entry: string; present: boolean }[] {
+  expected: readonly { event: string; command: string }[], normalizeCommand?: (command: string) => string): { entry: string; present: boolean }[] {
   if (target === "kimi") {
-    const original = kimiHooks(before), installed = kimiHooks(after), live = kimiHooks(current);
+    const original = kimiHooks(before), installed = kimiHooks(after);
+    const live = new Set(kimiHooks(current).map(row => kimiKey(normalizeCommand && typeof row.command === "string" ? { ...row, command: normalizeCommand(row.command) } : row)));
     const ours = new Set(added(original, installed, kimiKey).map(kimiKey));
     return installed.filter(row => ours.has(kimiKey(row)) || expected.some(value => value.event === row.event && value.command === row.command))
-      .map(row => ({ entry: `hooks.${String(row.event)}`, present: live.some(value => kimiKey(value) === kimiKey(row)) }));
+      .map(row => ({ entry: `hooks.${String(row.event)}`, present: live.has(kimiKey(row)) }));
   }
-  const strict = target === "qwen", original = hooks(json(before), strict), installed = hooks(json(after), strict), live = hooks(json(current), strict);
+  const strict = target === "qwen", original = hooks(json(before), strict), installed = hooks(json(after), strict), live = hooks(json(current), strict, normalizeCommand);
   const ours = new Set(added(original, installed, row => row.id).map(row => row.id));
   return installed.filter(row => ours.has(row.id) || expected.some(value => value.event === row.event && value.command === row.command))
     .map(row => ({ entry: `hooks.${row.event}`, present: live.some(value => value.id === row.id) }));
@@ -229,7 +231,7 @@ export function managedHookEntries(target: string, before: ConfigImage, after: C
  * `<bun> --smol <...>/@staix/agent-mem/bin/amem.js ingest <target>[ --json]`, each path raw or single-quoted shell style.
  * Used for Codex hooks.json, Qwen settings.json, Kimi config.toml and the Pi extension launch.
  */
-export function amemCaptureCommand(command: string): { target: string; bun: string; entry: string } | undefined {
+export function setupCommandTokens(command: string): string[] | undefined {
   const tokens: string[] = [];
   let i = 0;
   while (i < command.length) {
@@ -244,6 +246,12 @@ export function amemCaptureCommand(command: string): { target: string; bun: stri
     }
     tokens.push(token);
   }
+  return tokens;
+}
+
+export function amemCaptureCommand(command: string): { target: string; bun: string; entry: string } | undefined {
+  const tokens = setupCommandTokens(command);
+  if (!tokens) return undefined;
   // #647: Gemini's form reads its SessionEnd stdin: `ingest gemini --hook-input --json`.
   if (tokens[4] === "gemini" && tokens[5] === "--hook-input") tokens.splice(5, 1);
   const [bun, smol, entry, verb, target, json, ...rest] = tokens;
