@@ -2,7 +2,13 @@
  * #417 AC1/AC3, #418 AC6: synthetic first placement sync. Counts complete writer attestations and policy
  * evaluations and records wall/CPU time; no real memory records, no network (a local bare remote).
  *
- *   bun scripts/bench-placement-sync.ts --rows 1000 --roots 4 [--row-bytes 300] [--progress] [--batch-floor] [--deterministic]
+ *   bun scripts/bench-placement-sync.ts --rows 1000 --roots 4 [--row-bytes 300] [--progress] [--batch-floor] [--deterministic] [--advanced-prune] [--phase-timer]
+ *
+ * #656 AC1: --advanced-prune advances the home's public prune view with one neutral prune input before planning (the
+ * same public API the live-advance tests use) and asserts that pruneInputSetHash moved; it implies --phase-timer, which
+ * adds `phaseMs` (wall time per sync progress phase, policy-evaluation included) to the output; with --progress,
+ * `progressEvents` then counts that reporter's snapshots. Without either option the
+ * output is unchanged.
  *
  * Each attestation measures --roots synthetic copies of this package's runtime with the production
  * measureSyncPlacementWriters, so the per-attestation cost is real install I/O. Run it on dgx02, not the Mac.
@@ -25,8 +31,16 @@ import { measureSyncPlacementWriters } from "../src/memory/sync-placement-writer
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import type { SyncOptions } from "../src/memory/sync.ts";
 import { runCli } from "../src/cli.ts";
+import { SyncProgress } from "../src/memory/sync-progress.ts";
+import { readSelector } from "../src/memory/generation.ts";
+import { resolveShardProfile } from "../src/memory/shard.ts";
+import { advancePublicPruneView } from "../src/memory/public-prune-advance.ts";
+import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
+import type { MutationHandle } from "../src/memory/mutation.ts";
+import { publicPruneGraph } from "../test/fixtures/public-prune-graph.ts";
 
 const arg = (name: string, fallback: number) => { const at = process.argv.indexOf(name); return at < 0 ? fallback : Number(process.argv[at + 1]); };
+const advancedPrune = process.argv.includes("--advanced-prune"), phaseTimer = advancedPrune || process.argv.includes("--phase-timer");
 const rows = arg("--rows", 1000), roots = arg("--roots", 4), rowBytes = arg("--row-bytes", 300), withProgress = process.argv.includes("--progress");
 const PROJECT = "example.test/placement/bench", json = (value: unknown) => canonicalJSON(value) + "\n";
 const base = realPath(mkdtempSync(join(tmpdir(), "amem-placement-bench-")));
@@ -55,6 +69,7 @@ try {
   }
   if (!(await migrateShards({ memoryDir: home, generation: "b".repeat(32), mode: "apply", authorizedPerson: true, tty: true })).active) throw Error("shard migration unavailable");
   await activatePublicPruneView({ memoryDir: home, mode: "apply", authorizedPerson: true, tty: true });
+  const pruneInputSetHash = advancedPrune ? await advancePrune(home) : undefined;
   writeFileSync(join(home, "amem.config.json"), json({ piiPatterns: ["NEVER_PUBLIC_"] }), { mode: 0o600 });
   let attestations = 0, measureMs = 0, evaluations = 0, phase = "materialize";
   const byPhase: Record<string, number> = {};
@@ -79,19 +94,43 @@ try {
   const screen = deterministicRowScreen(configuredPolicyOptions(home, base));
   // The CLI's own policyVersion: the cached reader where this tree has it (#656), else the per-call read it replaced.
   const cliPolicyVersion = config.policyVersionReader ? config.policyVersionReader(() => home, base) : () => JSON.stringify(configuredPolicyOptions(home, base));
+  // #656: phase entry times from the package's own progress reporter; policy-evaluation spans its row loop over evaluate().
+  const phaseEntered: { phase: string; at: number }[] = [];
+  const timer = phaseTimer ? new SyncProgress({ intervalMs: 0, sink: snapshot => { if (withProgress) progressEvents++; if (phaseEntered.at(-1)?.phase !== snapshot.phase) phaseEntered.push({ phase: snapshot.phase, at: performance.now() }); } }) : undefined;
   const options = { remote, visibility: async () => "private", placementAttestation: port.attest,
     policyVersion: deterministic ? cliPolicyVersion : port.policyVersion,
-    screen: deterministic ? screen : () => { evaluations++; return true; }, ...(withProgress ? { progress: () => { progressEvents++; } } : {}) } as SyncOptions;
+    screen: deterministic ? screen : () => { evaluations++; return true; }, ...(withProgress ? { progress: () => { progressEvents++; } } : {}), ...(timer ? { progress: timer } : {}) } as SyncOptions;
   attestations = 0; measureMs = 0; for (const key of Object.keys(byPhase)) delete byPhase[key];
   let failure: unknown;
   const cpu = process.cpuUsage(), started = performance.now();
   const phaseAt: Record<string, number> = {};
   const result = await syncPlacementMemory(store, options, at => { phase = at; phaseAt[at] = Math.round(performance.now() - started); }, error => { failure = error; });
-  const wallMs = performance.now() - started, used = process.cpuUsage(cpu);
+  const wallMs = performance.now() - started, used = process.cpuUsage(cpu), ended = performance.now();
+  const phaseMs: Record<string, number> = {};
+  phaseEntered.forEach((entry, index) => { phaseMs[entry.phase] = Math.round(((phaseMs[entry.phase] ?? 0) + (phaseEntered[index + 1]?.at ?? ended) - entry.at) * 100) / 100; });
   store.close();
   const epochDir = join(home, "sync-placement", "epochs", epochHash);
   console.log(JSON.stringify({ rows, roots, rowBytes, sourceBytes, ok: result.ok, error: result.error, failure: failure instanceof Error ? failure.message : undefined,
     outcome: result.placementPublication?.outcome, exported: result.placementPublication?.exported, withheld: result.placementPublication?.withheld,
     attestations, attestationsByPhase: byPhase, measureMs: Math.round(measureMs), perAttestationMs: attestations ? Number((measureMs / attestations).toFixed(2)) : 0,
-    evaluations, progressEvents, phaseAtMs: phaseAt, wallMs: Math.round(wallMs), cpuMs: Math.round((used.user + used.system) / 1000), journalObjects: readdirSync(epochDir).length }));
+    evaluations, progressEvents, phaseAtMs: phaseAt, wallMs: Math.round(wallMs), cpuMs: Math.round((used.user + used.system) / 1000), journalObjects: readdirSync(epochDir).length,
+    ...(phaseTimer ? { phaseMs, policyEvaluationMs: phaseMs["policy-evaluation"] ?? null } : {}), ...(pruneInputSetHash ? { pruneInputSetHash } : {}) }));
 } finally { rmSync(base, { recursive: true, force: true }); }
+
+/** #656 AC1: one neutral public prune input for the bench project, then a view advance; refuses unless the hash moved. */
+async function advancePrune(memoryDir: string): Promise<string> {
+  const before = resolveShardProfile(memoryDir, { project: PROJECT }).pruneInputSetHash;
+  const proof = publicPruneGraph({ note: { project: PROJECT }, manifest: value => { value.realm = { scope: "project", key: PROJECT }; } });
+  const target = resolveShardProfile(memoryDir, { project: PROJECT }), selected = readSelector(memoryDir);
+  const binding = { realm: proof.manifest.realm, receivingGeneration: target.generation!, selectorRevision: selected.revision, inputSetHash: null };
+  const registration = persistPublicPruneInput(preparePublicPruneInput({ dir: target.dir, binding, current: () => binding, input: proof.input }));
+  const handles: MutationHandle[] = [];
+  try {
+    for (const dir of [...new Set([memoryDir, target.dir])].sort()) { const handle = acquireMutation(dir, dir); if (!handle) throw Error(`--advanced-prune: could not take the mutation lock on ${dir} in the disposable bench home; rerun the bench, and if it repeats run without --advanced-prune and report it`); handles.push(handle); }
+    await advancePublicPruneView({ memoryDir, view: { schema: "agent-mem.public-prune-view/v1", receivingGeneration: target.generation!, realms: { [`project:${PROJECT}`]: registration.inputSetHash } },
+      expectedRevision: readSelector(memoryDir).revision, mutations: handles });
+  } finally { for (const handle of handles.reverse()) handle(); }
+  const after = resolveShardProfile(memoryDir, { project: PROJECT }).pruneInputSetHash;
+  if (!after || after === before) throw Error(`--advanced-prune: pruneInputSetHash did not advance (${before ?? "none"} -> ${after ?? "none"}); run bun test test/public-prune-live-advance.test.ts on this tree to check the advance path, or run the bench without --advanced-prune`);
+  return after;
+}
