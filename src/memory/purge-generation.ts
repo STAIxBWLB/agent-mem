@@ -94,7 +94,7 @@ function preparation(value: unknown): PurgePreparation {
   return state;
 }
 
-function readPrivatePurgeText(file: string, limit: number): string {
+export function readPrivatePurgeText(file: string, limit: number): string {
   let fd: number;
   try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch { return unavailable(); }

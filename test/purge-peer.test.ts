@@ -1,10 +1,12 @@
+import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
+import { encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
 import { doctorReport } from "../src/memory/doctor.ts";
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalPurgeBytes, makePurgeAnnouncement, makePurgeRemoteBinding } from "../src/memory/purge-remote-format.ts";
+import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, makePurgeRemoteBinding, makeQualifiedPurgeRemoteBinding, testQualifiedPurgeCapability } from "../src/memory/purge-remote-format.ts";
 import { advertisedPurgeObjects, purgePredecessorRef, purgeSuccessorRef, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
 import { compilePurgeBindingGitObjects } from "../src/memory/sync-placement-git.ts";
 import { hashJSON } from "../src/memory/generation.ts";
@@ -22,14 +24,14 @@ import { activePlacementWriterContext } from "../src/sync-placement-writer-conte
 import { purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { createHash } from "node:crypto";
 import { readConfiguredPendingPurge } from "../src/memory/purge-peer-configured.ts";
-import { previewPeerPurge, confirmPeerPurge } from "../src/memory/purge-peer-cut.ts";
-import { applyPurge } from "../src/memory/purge-generation.ts";
+import { previewPeerPurge, confirmPeerPurge, previewPeerPurgeChain, confirmPeerPurgeChain } from "../src/memory/purge-peer-cut.ts";
+import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
 import { planPurge } from "../src/memory/purge-plan.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } from "../src/memory/purge-rebind-configured.ts";
 import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
 import { pathToFileURL } from "node:url";
-import { decodeSuccessorRebind, sealSuccessorRebind, successorRefFor } from "../src/memory/purge-rebind.ts";
+import { decodeSuccessorRebind, sealSuccessorRebind, successorBindingForHome, successorRefFor } from "../src/memory/purge-rebind.ts";
 
 test("notice needs exact retained predecessors and a standalone binding, not just an advertised name", async () => {
   const announcement = makePurgeAnnouncement([{ id: "a".repeat(32), rowHash: "b".repeat(64) }]);
@@ -343,3 +345,99 @@ test("a completely absent announcement still cuts to a fresh local epoch without
     expect([...after.rows.keys()].sort()).toEqual([...before.rows.keys()].sort());
   } finally { f.close(); }
 }, 30_000);
+
+test("a peer two cuts behind applies the reviewed chain and rebinds directly after intermediate refs are deleted", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, remote = createInspectionRemote(f.root), transport = purgeRemoteGit(remote, {}, true);
+    const current = openShardStore({ memoryDir: home, project: f.project });
+    let secondId: string;
+    try {
+      secondId = current.note(inspectionNote("second reviewed purge target", f.project));
+      const sync = await syncMemory(current, { remote, visibility: async () => "private",
+        placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest });
+      expect(sync.ok).toBe(true);
+    } finally { current.close(); }
+    const source = previewSyncPlacementSources(home), initialEpoch = source.activeHead!;
+    const announces = [f.allowed, secondId].map(id => {
+      const row = [...source.rows.values()].find(item => item.row.id === id)!;
+      return makePurgeAnnouncement([{ id, rowHash: row.key.rowHash }]);
+    });
+    const repository = hashJSON(["github", 20, "fixture/private"]);
+    const firstSuccessor = { generation: "2".repeat(32), epoch: "3".repeat(64) };
+    const lastSuccessor = { generation: "4".repeat(32), epoch: "5".repeat(64) };
+    const before = await transport.predecessorHeads();
+    const secondRow = [...source.rows.values()].find(item => item.row.id === secondId)!.row;
+    const snapshots = async (generation: string, original: ReadonlyMap<string, string>) => {
+      const realms = [];
+      for (const [ref, predecessor] of original) {
+        const user = ref.endsWith("/u"), realm = user ? "user" : createHash("sha256").update(f.project).digest("hex");
+        const files = encodeShardPacks(!user && generation === firstSuccessor.generation ? [secondRow] : []);
+        files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT,
+          ...(user ? { scope: "user" } : { scope: "project", key: f.project }) }));
+        const artifact = compilePlacementGitObjects(files, null, 0);
+        await transport.publish(purgeSuccessorRef(generation, realm), artifact);
+        realms.push({ realm, predecessor, successor: artifact.commit });
+      }
+      return realms.sort((a, b) => a.realm.localeCompare(b.realm));
+    };
+    const first = makePurgeRemoteBinding({ repository, predecessor: { generation: "1".repeat(32), epoch: initialEpoch },
+      successor: firstSuccessor, announcement: hashJSON(announces[0]!), realms: await snapshots(firstSuccessor.generation, before) });
+    const firstBytes = canonicalPurgeBytes(first);
+    expect(canonicalPurgeBytes(decodePurgeRemoteBinding(firstBytes))).toEqual(firstBytes);
+    const firstRoot = compilePurgeBindingGitObjects(canonicalPurgeBytes(announces[0]!), firstBytes);
+    await transport.publish(`refs/heads/amem-purge/${first.predecessor.epoch}`, firstRoot);
+    const intermediate = new Map(first.realms.map(realm => [purgeSuccessorRef(firstSuccessor.generation, realm.realm), realm.successor]));
+    const lastRealms = await snapshots(lastSuccessor.generation, intermediate);
+    const last = makeQualifiedPurgeRemoteBinding({ repository, predecessor: firstSuccessor, successor: lastSuccessor,
+      announcement: hashJSON(announces[1]!), realms: lastRealms,
+      parent: { bindingCommit: firstRoot.commit, predecessorEpoch: first.predecessor.epoch } });
+    const lastRoot = compilePurgeBindingGitObjects(canonicalPurgeBytes(announces[1]!), canonicalPurgeBytes(last));
+    await transport.publish(`refs/heads/amem-purge/${last.predecessor.epoch}`, lastRoot);
+    for (const ref of [...before.keys(), ...intermediate.keys()]) {
+      const deleted = memoryGitSync(["--git-dir", remote, "update-ref", "-d", ref], { cwd: f.root, encoding: "utf8" });
+      expect(deleted.status).toBe(0);
+    }
+    const cold = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      const stopped = await syncPlacementMemory(cold, { remote, visibility: async () => "private",
+        placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest },
+        undefined, undefined, undefined, undefined, testQualifiedPurgeCapability);
+      expect(stopped).toMatchObject({ ok: false, pushed: false, error: expect.stringContaining("pending peer purge") });
+      expect(readPeerPurgeStatus(home)).toMatchObject({ status: "pending", entries: 2 });
+    } finally { cold.close(); }
+    const cache = join(home, "shard-sync-placement", "objects.git");
+    const configured = memoryGitSync(["--git-dir", cache, "remote", "set-url", "origin", "https://github.com/fixture/private"], { cwd: home, encoding: "utf8" });
+    expect(configured.status).toBe(0);
+    const options = { transport, http: async () => ({ id: 20, private: true, visibility: "private", full_name: "fixture/private" }) };
+    const read = () => readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, { ...options, capability: testQualifiedPurgeCapability });
+    await expect(readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, options)).rejects.toThrow("unverified");
+    const parentRef = `refs/heads/amem-purge/${first.predecessor.epoch}`;
+    for (const replacement of [undefined, firstRoot.commit]) {
+      const changed = memoryGitSync(["--git-dir", remote, "update-ref", ...(replacement ? [parentRef, replacement] : ["-d", parentRef])],
+        { cwd: f.root, encoding: "utf8" });
+      expect(changed.status).toBe(0);
+      if (!replacement) await expect(read()).rejects.toThrow("unverified");
+    }
+    const proof = await read();
+    expect(proof.chain?.map(node => node.commit)).toEqual([firstRoot.commit, lastRoot.commit]);
+    expect([...intermediate.keys()].every(ref => !proof.advertisement.has(ref))).toBe(true);
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    const plan = previewPeerPurgeChain(home, proof.chain!);
+    await confirmPeerPurgeChain(home, canonicalPurgeBytes(plan), read);
+    expect(readFinishedRemotePurge(home).predecessor.epoch).not.toBe(initialEpoch);
+    const after = previewSyncPlacementSources(home);
+    expect([...after.rows.values()].some(item => item.row.id === f.allowed || item.row.id === secondId)).toBe(false);
+    const rebind = await previewConfiguredSuccessorRebind(home, activationOwnRoot, read);
+    expect(rebind.successorGeneration).toBe(lastSuccessor.generation);
+    expect(rebind.removed.map(row => row.id).sort()).toEqual([f.allowed, secondId].sort());
+    await confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(rebind), read);
+    expect(lstatSync(join(home, `purge-successor-binding-${rebind.localEpoch}.json`)).isFile()).toBe(true);
+    const reopened = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      expect(successorBindingForHome(home, reopened.profile)).toBeUndefined();
+      expect(successorBindingForHome(home, reopened.profile, testQualifiedPurgeCapability)?.seal).toBe(rebind.seal);
+    } finally { reopened.close(); }
+  } finally { f.close(); }
+}, 45_000);

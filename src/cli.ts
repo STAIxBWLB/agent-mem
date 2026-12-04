@@ -1012,7 +1012,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         throw new Error("Use amem purge remote --peer --out or amem purge remote --rebind --out to preview, then confirm the exact saved plan with --confirm --plan.");
       const home = memoryHome(), ownRoot = fileURLToPath(new URL("..", import.meta.url)), env = context.env ?? process.env;
       const { readConfiguredPendingPurge } = await import("./memory/purge-peer-configured.ts");
-      const { confirmPeerPurge, previewPeerPurge } = await import("./memory/purge-peer-cut.ts");
+      const { confirmConfiguredPeerPurge, previewPeerPurge, previewPeerPurgeChain } = await import("./memory/purge-peer-cut.ts");
       const { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } = await import("./memory/purge-rebind-configured.ts");
       const { REMOTE_PURGE_MAX_BYTES, canonicalPurgeBytes } = await import("./memory/purge-remote-format.ts");
       const read = () => readConfiguredPendingPurge(home, env);
@@ -1021,11 +1021,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         try { bytes = Buffer.from(readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
         catch { throw new Error("The saved peer purge or rebind plan is unreadable; run amem purge remote --peer --out or amem purge remote --rebind --out with a new file."); }
         administrative(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
-        const done = peer ? await confirmPeerPurge(home, bytes, async () => (await read()).pending)
+        const done = peer ? await confirmConfiguredPeerPurge(home, bytes, read)
           : await confirmConfiguredSuccessorRebind(home, ownRoot, bytes, read);
         return JSON.stringify(done, null, 2);
       }
-      const plan = administrative(peer ? previewPeerPurge(home, (await read()).pending) : await previewConfiguredSuccessorRebind(home, ownRoot, read));
+      const peerProof = peer ? await read() : undefined;
+      const plan = administrative(peerProof ? peerProof.chain && peerProof.chain.length > 1
+        ? previewPeerPurgeChain(home, peerProof.chain) : previewPeerPurge(home, peerProof.pending)
+        : await previewConfiguredSuccessorRebind(home, ownRoot, read));
       const path = resolve(context.cwd ?? process.cwd(), String(out));
       administrative({ destination: path, plan });
       writePrivatePlan(path, canonicalPurgeBytes(plan).toString("utf8"), "purge");

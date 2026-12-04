@@ -1,10 +1,14 @@
+import { readConfiguredPendingPurge } from "../src/memory/purge-peer-configured.ts";
+import { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } from "../src/memory/purge-rebind-configured.ts";
+import { inspectionNote } from "./fakes/sync-placement-inspection.ts";
+import { openShardStore } from "../src/memory/store.ts";
 import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "../src/memory/purge-remote-fence.ts";
-import { canonicalPurgeBytes, decodePurgeAnnouncement } from "../src/memory/purge-remote-format.ts";
+import { canonicalPurgeBytes, decodePurgeAnnouncement, testQualifiedPurgeCapability } from "../src/memory/purge-remote-format.ts";
 import { deleteExactPurgeHeads, ordinaryPurgeGitEnv, purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { confirmRemotePurge, previewRemotePurge, type RemotePurgePort } from "../src/memory/purge-remote.ts";
 import { hashJSON } from "../src/memory/generation.ts";
@@ -27,20 +31,31 @@ import { readPurgeDeletionDescriptor, type DeletionAppHttp } from "../src/memory
 const target = githubPurgeTarget("https://github.com/fixture/disposable.git");
 const env = { GH_TOKEN: "fixture-rest-token", GITHUB_TOKEN: "lower-priority-fixture" };
 const conditions = { ref_name: { include: ["refs/heads/amem/u", "refs/heads/amem/p/**/*"], exclude: [] } };
-function mockHttp(omitBypass = false): RemotePurgeHttp {
+function mockHttp(omitBypass = false, generation?: string): RemotePurgeHttp {
   return async (url, headers) => {
     expect(headers.Authorization).toBe("Bearer fixture-rest-token");
     const path = new URL(url).pathname, prefix = "/repos/fixture/disposable";
     if (path === prefix) return { id: 10, full_name: "fixture/disposable", private: true, visibility: "private" };
     const active = { target: "branch", enforcement: "active", source_type: "Repository" };
-    if (path === prefix + "/rulesets") return [{ ...active, id: 1 }, { ...active, id: 2 }];
+    if (path === prefix + "/rulesets") return [1, 2, ...(generation ? [11, 12] : [])].map(id => ({ ...active, id }));
+    if (generation && (path === prefix + "/rulesets/11" || path === prefix + "/rulesets/12")) {
+      const id = Number(path.split("/").at(-1)), creation = id === 11;
+      return { ...active, id, conditions: { ref_name: {
+        include: [`refs/heads/amem-next/${generation}/u`, `refs/heads/amem-next/${generation}/p/**/*`], exclude: [],
+      } }, bypass_actors: creation ? [] : [{ actor_type: "Integration", actor_id: 3, bypass_mode: "always" }],
+      rules: creation ? [{ type: "creation" }, { type: "update" }] : [{ type: "deletion" }] };
+    }
     if (path === prefix + "/rulesets/1") return { ...active, id: 1, conditions,
       ...(omitBypass ? {} : { bypass_actors: [] }), rules: [{ type: "creation" }, { type: "update" }] };
     if (path === prefix + "/rulesets/2") return { ...active, id: 2, conditions,
       bypass_actors: [{ actor_type: "Integration", actor_id: 3, bypass_mode: "always" }], rules: [{ type: "deletion" }] };
-    if (path.startsWith(prefix + "/rules/branches/")) return [
-      { type: "creation", ruleset_id: 1 }, { type: "update", ruleset_id: 1 }, { type: "deletion", ruleset_id: 2 },
-    ];
+    if (path.startsWith(prefix + "/rules/branches/")) {
+      const ref = decodeURIComponent(path.slice((prefix + "/rules/branches/").length));
+      const id = ref.startsWith("amem/") ? 1 : generation && ref.startsWith(`amem-next/${generation}/`) ? 11 : undefined;
+      return id === undefined ? [] : [
+        { type: "creation", ruleset_id: id }, { type: "update", ruleset_id: id }, { type: "deletion", ruleset_id: id + 1 },
+      ];
+    }
     throw Error("unexpected fixture HTTP endpoint");
   };
 }
@@ -269,6 +284,49 @@ test("configured publication and deletion verify the local cut and preserve only
     expect(await confirm()).toEqual(result);
     expect(writes).toBe(3);
     expect(revoked).toBe(5);
+    const readFirst = () => readConfiguredPendingPurge(home, env, options);
+    const firstRebind = await previewConfiguredSuccessorRebind(home, activationOwnRoot, readFirst);
+    await confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(firstRebind), readFirst);
+    const store = openShardStore({ memoryDir: home, project: f.project });
+    let nextId: string;
+    try { nextId = store.note(inspectionNote("second disposable purge target", f.project)); }
+    finally { store.close(); }
+    const nextRow = [...previewSyncPlacementSources(home).rows.values()].find(item => item.row.id === nextId)!.row;
+    const nextFiles = encodeShardPacks([nextRow]);
+    nextFiles.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm }));
+    const advanced = compilePlacementGitObjects(nextFiles, successor, 2);
+    for (const repo of [cache, scratchRemote]) {
+      for (const item of [...compilePlacementGitObjects(new Map([["shard.json", nextFiles.get("shard.json")!]]), null, 0).objects, ...advanced.objects])
+        expect(git(["--git-dir", repo, "hash-object", "-w", "-t", item.type, "--stdin"], item.bytes)).toBe(item.oid);
+      git(["--git-dir", repo, "update-ref", successorRef, advanced.commit]);
+    }
+    for (const name of fs.readdirSync(cache, { recursive: true })) {
+      const path = join(cache, String(name));
+      fs.chmodSync(path, fs.lstatSync(path).isDirectory() ? 0o700 : 0o600);
+    }
+    await applyPurge(home, planPurge(home, { entryId: nextId }));
+    expect(() => configuredRemotePurgePort(home, activationOwnRoot, env, read, options)).toThrow(/rebound namespace|fence proof is pending/);
+    const qualified = { ...options, http: mockHttp(false, firstRebind.successorGeneration), capability: testQualifiedPurgeCapability };
+    const second = await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, qualified));
+    expect(second.binding).toMatchObject({ parent: { bindingCommit: plan.bindingCommit, predecessorEpoch: plan.binding.predecessor.epoch } });
+    expect(second.binding.realms[0]?.predecessor).toBe(advanced.commit);
+    await confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(second), read, qualified);
+    const secondDelete = { ...qualified, env, appHttp, async deleteHeads(_url: string, token: string,
+      heads: readonly { ref: string; oid: string }[]) {
+      expect(heads).toEqual([{ ref: successorRef, oid: advanced.commit }]);
+      await deleteExactPurgeHeads(scratchRemote, token, heads, true, firstRebind.successorGeneration);
+    } };
+    const secondDeletion = await previewPredecessorDeletion(home, descriptor, secondDelete);
+    const parentRef = `refs/heads/amem-purge/${plan.binding.predecessor.epoch}`;
+    git(["--git-dir", scratchRemote, "update-ref", "-d", parentRef, plan.bindingCommit]);
+    await expect(confirmPredecessorDeletion(home, canonicalPurgeBytes(secondDeletion), descriptor, secondDelete)).rejects.toThrow(/binding|proof/);
+    expect(await options.transport.readRef(successorRef)).toBe(advanced.commit);
+    git(["--git-dir", scratchRemote, "update-ref", parentRef, plan.bindingCommit]);
+    await confirmPredecessorDeletion(home, canonicalPurgeBytes(secondDeletion), descriptor, secondDelete);
+    expect(await options.transport.readRef(successorRef)).toBeUndefined();
+    expect(await options.transport.readRef(`refs/heads/amem-next/${second.binding.successor.generation}/p/${second.binding.realms[0]!.realm}`))
+      .toBe(second.binding.realms[0]!.successor);
+
 
   } finally { f.close(); }
 }, 60_000);

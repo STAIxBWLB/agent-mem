@@ -5,8 +5,10 @@ import { realPath, memoryGitEnv, memoryGitSync } from "./platform.ts";
 import { githubPurgeTarget, fetchRemotePurgeHttp, readPurgeRepositoryIdentity, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { ordinaryPurgeGitEnv, purgeRemoteGit } from "./purge-remote-git.ts";
 import { placementCacheConfigStamp, placementCacheRootStamp, placementCacheTreePrivate, validatePlacementCacheConfig } from "./sync-placement-cache.ts";
-import { advertisedPurgeObjects, readPendingPurge, type PendingPurge } from "./purge-peer.ts";
+import { advertisedPurgeObjects, readPendingPurge, readQualifiedPurge, type PendingPurge } from "./purge-peer.ts";
 import { peerPurgeObjects, readPeerPredecessor } from "./purge-peer-objects.ts";
+import { readSuccessorRebind, retainedRebindHead } from "./purge-rebind.ts";
+import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
 import { SHARD_PACK_MAX_BYTES } from "./shard-sync-format.ts";
 
 const unavailable = (): never => {
@@ -16,7 +18,7 @@ const oid = (value: string) => /^[a-f0-9]{40}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.ProcessEnv,
-  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; matchesLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void } = {}) {
+  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; matchesLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void; capability?: symbol; expectedCommit?: string } = {}) {
   const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git");
   const gitEnv = memoryGitEnv(ordinaryPurgeGitEnv(env), { repositoryIsolation: true, readOnlyDiagnostic: true });
   if (!placementCacheTreePrivate(cache)) return unavailable();
@@ -40,7 +42,10 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
   const identity = options.matchesLocalCut ? await readPurgeRepositoryIdentity(target, env, http) : undefined;
   const advertisement = await transport.peerAdvertisement();
   options.inspectAdvertisement?.(advertisement);
-  const objects = advertisedPurgeObjects(advertisement);
+  const qualified = qualifiedPurgeEnabled(options.capability);
+  const active = qualified && !options.matchesLocalCut ? readSuccessorRebind(home) : undefined;
+  if (active && active.remote !== digest(remote)) return unavailable();
+  const objects = advertisedPurgeObjects(advertisement, qualified);
   if (!objects.length) return unavailable();
   const found = await transport.fetchPeerObjects(objects, async dir => {
     let graphBytes = 0, graphObjects = 0;
@@ -55,16 +60,21 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
       seen.set(key, result.stdout);
       return result.stdout;
     };
-    return readPendingPurge(advertisement, { ...peerPurgeObjects(home, {
+    const port = { ...peerPurgeObjects(home, {
       git: async args => { const result = git(dir, args, 8 * 1024 * 1024); if (result.status !== 0) return unavailable(); return result.stdout.toString("utf8").trim(); },
       object, blob: id => object(id, "blob"), verifySnapshot: options.verifySnapshot,
-      retainedPredecessor: ref => readPeerPredecessor(ref, async args => {
-        check();
-        const result = git(cache, args, 4096);
-        check();
-        return { code: result.status, out: result.stdout.toString("ascii").trim() };
-      }),
-    }), matchesLocalCut: options.matchesLocalCut });
+      retainedPredecessor: async ref => {
+        const retained = await readPeerPredecessor(ref, async args => {
+          check();
+          const result = git(cache, args, 4096);
+          check();
+          return { code: result.status, out: result.stdout.toString("ascii").trim() };
+        });
+        return retained === null ? retainedRebindHead(active, ref) ?? null : retained;
+      },
+    }), matchesLocalCut: options.matchesLocalCut };
+    return qualified ? readQualifiedPurge(advertisement, port, active, options.expectedCommit)
+      : { ...await readPendingPurge(advertisement, port), chain: undefined, predecessorGeneration: undefined };
   });
   if (!found.pending) {
     if (options.matchesLocalCut) throw remotePurgeRefusal("deletion proof");
@@ -73,5 +83,6 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
   // Repository identity is the only REST evidence required here, and only for an explicit purge command.
   if ((identity ?? await readPurgeRepositoryIdentity(target, env, http)) !== found.pending.binding.repository) return unavailable();
   check();
-  return { pending: found.pending, remote: digest(remote), target, advertisement, assertCurrent: check };
+  return { pending: found.pending, chain: found.chain, prior: active, predecessorGeneration: found.predecessorGeneration,
+    remote: digest(remote), target, advertisement, assertCurrent: check };
 }
