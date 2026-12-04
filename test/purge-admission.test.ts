@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { amemReaderVersion, assertPurgeFormatFloors } from "../src/memory/formats.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
-import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCKED, purgePublicationRefusal } from "../src/memory/purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePublicationRefusal } from "../src/memory/purge-intent.ts";
+import { readPurgeState, writePurgeState } from "../src/memory/purge-generation.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { withPlacementActivationFences, writePurgePublicationBlock } from "../src/memory/sync-placement-activation-locks.ts";
@@ -32,8 +33,17 @@ test("the publication block outlives the pending intent and cannot be bypassed b
     try {
       await expect(withPlacementActivationFences(home, [], async () => { throw new Error("unexpected admission"); })).rejects.toThrow("live readers");
     } finally { lease(); }
-    await withPlacementActivationFences(home, [], async mutation => {
-      writeFileSync(intent, "{}", { mode: 0o600 });
+    await withPlacementActivationFences(home, [], async (mutation, owner) => {
+      const input = {
+        source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64),
+          writerRevision: "d".repeat(64), journal: "e".repeat(64) },
+        successor: { generation: "f".repeat(32) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
+      };
+      const prepared = writePurgeState(home, input, owner);
+      expect(readPurgeState(home)).toEqual(prepared);
+      expect(prepared.successor.nonce).toMatch(/^[a-f0-9]{64}$/);
+      expect(() => writePurgeState(home, input, owner)).toThrow("Local purge intent");
+      expect(() => registerReaderLease(home)).toThrow(PURGE_PENDING);
       writePurgePublicationBlock(home, mutation);
     });
     expect(purgePublicationRefusal(home)).toBe(PURGE_PENDING);
@@ -82,6 +92,23 @@ test("doctor reports a pending purge and its recovery step without opening a sto
       purge: { status: "pending", file: PURGE_INTENT_FILE, next: expect.stringContaining("retain the barrier for recovery") },
     });
     expect(readdirSync(home)).toEqual([PURGE_INTENT_FILE]);
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    rmSync(home, { force: true, recursive: true });
+  }
+});
+
+test("doctor reports the manual remote move after the local publication block survives", async () => {
+  const home = mkdtempSync(join(tmpdir(), "amem-purge-doctor-remote-"));
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = home;
+  try {
+    writeFileSync(join(home, PURGE_PUBLICATION_BLOCK_FILE), JSON.stringify({ schema: "agent-mem.purge-publication-block/v1" }));
+    const context = { cwd: home, env: {}, stdinTTY: false };
+    expect(await runCli(["doctor"], context)).toContain("Freeze writes to the old remote");
+    expect(JSON.parse(await runCli(["doctor", "--json"], context))).toMatchObject({
+      purge: { status: "remote-move-required", remote: "unreached", next: expect.stringContaining("Rotate or revoke") },
+    });
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     rmSync(home, { force: true, recursive: true });

@@ -19,6 +19,14 @@ amem sync
 
 What this does **not** do: the authored row stays in the local log and the sync remote's Git history. Its text can remain in derived indexes even after rebuilding or vacuuming. `amem doctor` shows a `masked` row with the forget and prune counts as a reminder.
 
+## Confirm a local placement purge
+
+On an active placement home, preview an exact curated purge with `amem purge <full-entry-id> --out purge-plan.json`. Review the sealed removal closure and the unreached locations. Before confirming, upgrade the writers and raise the curated and sync reader floors using `amem formats raise`. Close cooperating readers and writers, then run `amem purge --confirm --plan purge-plan.json`.
+
+The cut replays surviving bytes into a new local generation and rebuilds its indexes. The publication block persists for the manual remote move below. Capture and candidate matches can be previewed with `--match-file`. Their deletion requires the separately reviewed sidecar stage. Unverified caches and historical copies are listed as unreached.
+
+If interrupted, keep the home closed and run `amem purge --resume`. An incomplete stage with no install is discarded and requires a fresh preview. Once the successor epoch is installed, recovery finishes the exact recorded replacement. The receipt directs you to rotate or revoke the credential.
+
 ## 3. Local bytes, if they must go
 
 **Default: accept that the masked row stays on disk.** Steps 1 and 2 revoke or rotate the credential and mask the curated entry. Reported machine-local capture, candidate and work copies remain until handled in step 4. Rebuilding the home is lossy, and in a home that holds more than one project it puts every other project at risk. Do the rebuild below only if the bytes must leave this machine, and only after you have accepted the losses it lists.
@@ -82,6 +90,14 @@ If the normal abandon preview cannot attribute a stage, stop every amem process 
 Once a person has established that a top-level staging entry is orphaned and not needed by an admission, move that exact entry intact to a private quarantine directory outside the memory home on the same filesystem. Keep the backup and quarantined bytes; do not merge, overwrite or delete them. Restart amem and repeat the remote listing or admission dry-run. If ownership, an accompanying intent or an installed curated log is uncertain, retain the original entries and obtain a review before moving anything. Quarantine is a person-directed recovery, not an automatic purge or proof that row bytes were erased.
 
 ## 5. The sync remote
+
+### After a local purge with a publication block
+
+When `amem doctor` reports `remote-move-required`, keep the old remote frozen. Verify that the sanitized successor covers every published realm, including unscoped and remote-only data, and seed a new private remote from the verified successor alone. Keep predecessor refs and old transport objects out of the seed. Rebind each participating home explicitly after preview and confirmation, then retire access to the old remote.
+
+The publication block is home-wide and persists across restarts. The regular `amem sync --remote` option cannot perform this move. The old remote, its refs and provider-retained copies remain unreached. Rotate or revoke the credential.
+
+### After masking or a manual home rebuild
 
 The remote keeps every published row in its history, and amem refuses a rewritten history by design: shard sync reports "remote history is not fast-forward" and generation sync reports "legacy main history is not fast-forward". Two ways out:
 

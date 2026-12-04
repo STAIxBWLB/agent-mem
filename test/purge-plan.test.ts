@@ -1,16 +1,31 @@
+import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
-import { hashJSON } from "../src/memory/generation.ts";
+import { amemReaderVersion } from "../src/memory/formats.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { searchFileName } from "../src/memory/search-fts.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
+import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
+import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
+import { applyPurge, resumePurge, readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
+import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
-import { planPurge } from "../src/memory/purge-plan.ts";
-import { createPlacementInspectionFixture, inspectionNote } from "./fakes/sync-placement-inspection.ts";
+import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
+import { openShardStore } from "../src/memory/store.ts";
+import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
+import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
+import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { createPlacementInspectionFixture, inspectionFilesystemSnapshot, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
 test("purge preview seals the exact target and promotion closure without modifying the home", async () => {
   const f = await createPlacementInspectionFixture({ seed(store, project) {
@@ -26,6 +41,10 @@ test("purge preview seals the exact target and promotion closure without modifyi
     expect(plan.source.generation).toBe(f.generation);
     const { seal, ...body } = plan;
     expect(seal).toBe(hashJSON(body));
+    expect(decodePurgePlan(JSON.stringify(plan))).toEqual(plan);
+    const changed = { ...body, source: { ...body.source, marker: "untrusted" } };
+    expect(() => decodePurgePlan(JSON.stringify({ ...changed, seal: hashJSON(changed) }))).toThrow("saved purge plan is invalid");
+    expect(() => decodePurgePlan(JSON.stringify({ ...body, seal: "0".repeat(64) }))).toThrow("saved purge plan is invalid");
     expect(JSON.stringify(plan)).not.toContain("synthetic purge target");
     expect(plan.next).toContain("Rotate or revoke");
     expect(f.snapshot()).toEqual(before);
@@ -71,6 +90,14 @@ test("CLI previews exact capture and candidate matches without publishing the ma
     expect(JSON.stringify(plan)).not.toContain(text);
     expect(JSON.stringify(plan)).not.toContain(file);
     expect(f.snapshot()).toEqual(before);
+    const args = ["purge", f.ids.project!, "--match-file", "matcher", "--out", "purge-plan.json"];
+    await runCli(args, { cwd: f.root, env: {} });
+    const saved = join(f.root, "purge-plan.json");
+    const savedText = readFileSync(saved, "utf8");
+    expect(lstatSync(saved).mode & 0o777).toBe(0o600);
+    expect(decodePurgePlan(savedText)).toEqual(plan);
+    await expect(runCli(args, { cwd: f.root, env: {} })).rejects.toThrow("the --out path already exists");
+    expect(readFileSync(saved, "utf8")).toBe(savedText);
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     f.close();
@@ -109,3 +136,249 @@ test("matcher streams a capture database above 64 MiB and finds path-only and to
     expect(() => previewPurgeMatches(home, machine, "needle")).toThrow("Purge matcher input is unavailable");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("purge replay removes every verified occurrence and preserves survivor bytes", () => {
+  const target = { id: "target", text: "redact this" };
+  const remove = [{ id: target.id, rowHash: hashJSON(target) }];
+  const first = ' { "id": "a", "text": "한글" }\n';
+  const second = '{"text":"keep","id":"b"}\r\n';
+  const segment = { realm: { scope: "user" as const }, source: "generation" as const, path: "log/peer.jsonl" };
+  const input = [
+    { ...segment, bytes: Buffer.from(first + JSON.stringify(target) + "\n" + second) },
+    { ...segment, source: "legacy-main" as const, bytes: Buffer.from(JSON.stringify(target) + "\n" + second) },
+  ];
+  const result = purgeSurvivorSegments(input, remove);
+  expect(result).toEqual([
+    { ...input[0]!, bytes: Buffer.from(first + second) },
+    { ...input[1]!, bytes: Buffer.from(second) },
+  ]);
+  expect(() => purgeSurvivorSegments(input, [{ ...remove[0]!, rowHash: "0".repeat(64) }])).toThrow("could not verify");
+  expect(() => purgeSurvivorSegments([], remove)).toThrow("could not verify");
+});
+
+test("a saved purge plan revalidates under placement fences and refuses a new authored row", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const directories = f.capture().directories;
+    f.store.close();
+    const plan = decodePurgePlan(JSON.stringify(planPurge(f.home, { entryId: f.ids.project! })));
+    const check = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      revalidatePurgePlan(f.home, plan, owner));
+    const verified = await check();
+    expect(verified.plan.remove).toEqual(plan.remove);
+    const survivorBytes = Buffer.concat(verified.survivors.map(segment => segment.bytes));
+    expect(survivorBytes.includes(f.ids.project!)).toBe(false);
+    expect(survivorBytes.includes(f.ids.declined!)).toBe(true);
+    const opened = openShardStore({ memoryDir: f.home, project: f.project, deferPromotions: true });
+    try { opened.note(inspectionNote("new authored source", f.project)); }
+    finally { opened.close(); }
+    await expect(check()).rejects.toThrow("changed after preview");
+  } finally { f.close(); }
+}, 30_000);
+
+test("a surviving vault_link refuses preview and locked revalidation without changing the home", async () => {
+  const f = await createPlacementInspectionFixture();
+  try {
+    const entryId = f.ids.project!, survivorId = f.ids.declined!;
+    const approved = planPurge(f.home, { entryId });
+    const survivor = f.store.vaultEntries(f.project).find(entry => entry.view.id === survivorId)!;
+    f.store.recordVaultLink(survivorId, "notes/survivor.md", f.project, survivor.rowHash);
+    const directories = f.capture().directories;
+    f.store.close();
+    const before = f.snapshot();
+    expect(() => planPurge(f.home, { entryId })).toThrow("generation-bound vault_link row");
+    expect(f.snapshot()).toEqual(before);
+    await expect(withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      revalidatePurgePlan(f.home, approved, owner))).rejects.toThrow("generation-bound vault_link row");
+    // Existing fences chmod their SQLite lock files and create temporary lock names.
+    // Compare all bytes, modes, inode identities and path sets, ignoring only those fence timestamps.
+    const fencedDirs = new Set(directories.map(dir => relative(f.root, dir)));
+    const withoutFenceTimes = (snapshot: Record<string, unknown>) => Object.fromEntries(Object.entries(snapshot).map(([path, value]) => {
+      const metadata = value as { mtimeNs?: string; ctimeNs?: string };
+      if (fencedDirs.has(path)) {
+        const { mtimeNs: _mtime, ctimeNs: _ctime, ...rest } = metadata;
+        return [path, rest];
+      }
+      if (fencedDirs.has(dirname(path)) && /(?:mutation-lock|reader-admission)\.db$/.test(path)) {
+        const { ctimeNs: _ctime, ...rest } = metadata;
+        return [path, rest];
+      }
+      return [path, metadata];
+    }));
+    expect(withoutFenceTimes(f.snapshot())).toEqual(withoutFenceTimes(before));
+  } finally { f.close(); }
+}, 30_000);
+
+test("purge replay stages verified survivors under the pending barrier and preserves the source", async () => {
+  const fixture = await placementActivationFixture();
+  const f = { ...fixture, home: fixture.base, ids: { project: fixture.allowed, declined: fixture.declined },
+    snapshot: () => inspectionFilesystemSnapshot(fixture.root) };
+  try {
+    const activated = await activateSyncPlacement(f.options("apply"));
+    expect(activated.active).toBe(true);
+    const captured = previewSyncPlacementSources(f.home), directories = captured.directories;
+    const held = [...captured.rows.values()].find(({ row }) => row.id === f.ids.declined)!;
+    await withPlacementActivationFences(f.home, directories, async (mutation) => {
+      appendPlacementEvent(f.home, captured.activeHead!, {
+        kind: "hold", reason: "person-local", requestId: "2".repeat(64), effectHash: "3".repeat(64), key: held.key, sourcePlacement: held.sourcePlacement,
+      }, captured.activeHead!, { mutation, assertCurrent: () => assertMutationHandle(mutation, f.home) });
+    });
+    const plan = planPurge(f.home, { entryId: f.ids.project! });
+    const successor = { generation: "e".repeat(32) };
+    let stages = 0;
+    const stage = () => withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
+      stagePurgeReplay(f.home, plan, successor, owner, root => {
+        const marker = join(root, "replay.json");
+        if (++stages === 1) writeFileSync(marker, readFileSync(marker));
+      }));
+    await expect(stage()).rejects.toThrow("amem formats raise curated");
+    expect(readPurgeState(f.home)).toBeUndefined();
+    const floor = ["curated", "sync"].map(surface => ({ surface, minReader: amemReaderVersion(), since: "2026-12-03" }));
+    writeFileSync(join(f.home, "formats.json"), JSON.stringify(floor), { mode: 0o600 });
+    const before = f.snapshot();
+    const staged = await stage();
+    expect(stages).toBe(2);
+    expect(readPurgeState(f.home)).toEqual(staged.state);
+    expect(staged.state.planSeal).toBe(plan.seal);
+    expect(() => openShardStore({ memoryDir: f.home, project: f.project })).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home, {} as PurgeRecovery)).toThrow("local purge is pending");
+    expect(() => readActivePlacementBinding(f.home, {}, {})).toThrow("local purge is pending");
+    expect(() => readActivePlacementBinding(f.home, {}, {}, {} as PurgeRecovery)).toThrow("local purge is pending");
+    const escaped = await withPurgeRecovery(f.home, directories, async (state, mutation, _owner, readBinding) => {
+      expect(state).toEqual(staged.state);
+      assertMutationHandle(mutation, f.home);
+      expect(readBinding()?.epoch.generation).toBe(plan.source.generation);
+      return readBinding;
+    });
+    expect(escaped).toThrow("local purge is pending");
+    expect(() => acquireMutation(f.home, f.home)).toThrow("local purge is pending");
+    const root = join(f.home, `purge-stage-${successor.generation}`);
+    const projectShard = join(root, "projects", createHash("sha256").update(f.project).digest("hex").slice(0, 16));
+    const db = new Database(join(projectShard, indexFileName(true)), { readonly: true });
+    try {
+      const has = db.query("SELECT id FROM generation_rows WHERE id = ?");
+      expect(has.get(f.ids.project!)).toBeNull();
+      expect(has.get(f.ids.declined!)).toEqual({ id: f.ids.declined! });
+    } finally { db.close(); }
+    expect(lstatSync(root).mode & 0o777).toBe(0o700);
+    const stagedBytes = [];
+    for (const file of staged.files) {
+      const path = join(root, file.path), bytes = readFileSync(path);
+      expect(lstatSync(path).mode & 0o777).toBe(0o600);
+      expect(bytes.length).toBe(file.bytes);
+      expect(createHash("sha256").update(bytes).digest("hex")).toBe(file.hash);
+      stagedBytes.push(bytes);
+    }
+    const content = Buffer.concat(stagedBytes);
+    expect(content.includes(f.ids.project!)).toBe(false);
+    expect(content.includes(f.ids.declined!)).toBe(true);
+    const manifest = readFileSync(join(root, "replay.json"), "utf8");
+    expect(manifest).not.toContain("synthetic allowed project original");
+    expect(hashJSON(JSON.parse(manifest))).toBe(staged.state.replaySeal);
+    expect(staged.replacement).toMatchObject({ intentSeal: staged.state.seal, nonce: staged.state.successor.nonce,
+      remove: plan.remove, next: "Rotate or revoke the leaked credential." });
+    expect(staged.replacement.epochHash).not.toBe(plan.source.epoch);
+    expect(readPlacementProjection(join(root, "install"), staged.replacement.epochHash).states).toEqual([
+      expect.objectContaining({ key: held.key, held: true, reasons: ["person-local"], attempts: [] }),
+    ]);
+    const receipt = join(root, "replacement.json");
+    expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
+    const sealed = readFileSync(receipt, "utf8");
+    expect(sealed).not.toContain("initial activation permitted original");
+    expect(readPurgeReplacement(f.home)).toEqual(staged.replacement);
+    const { seal: _seal, ...contents } = staged.replacement;
+    for (const change of [{ intentSeal: "1".repeat(64) }, { nonce: "2".repeat(64) }, { epochHash: plan.source.epoch }]) {
+      const invalid = { ...contents, ...change };
+      writeFileSync(receipt, canonicalJSON({ ...invalid, seal: hashJSON(invalid) }) + "\n");
+      expect(() => readPurgeReplacement(f.home)).toThrow("Local purge intent");
+      await expect(withPurgeRecovery(f.home, directories, async () => {
+        throw new Error("mismatched receipt unexpectedly admitted");
+      })).rejects.toThrow("Local purge intent");
+    }
+    writeFileSync(receipt, sealed);
+    const after = f.snapshot();
+    for (const [path, old] of Object.entries(before)) {
+      if (!/\.jsonl$|\/(profile|shards)\.json$/.test(path)) continue;
+      expect(after[path]).toEqual(old);
+    }
+  } finally { f.close(); }
+}, 30_000);
+
+
+test("local purge resumes through the commit steps and retires the predecessor artifacts", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base;
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    const approved = planPurge(home, { entryId: f.allowed });
+    const crash = (point: string) => ({ checkpoint(at: string) { if (point === at) throw Error(`crash at ${point}`); } });
+
+    for (const point of ["intent", "before-seal"] as const) {
+      await expect(applyPurge(home, approved, crash(point))).rejects.toThrow(`crash at ${point}`);
+      expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+      expect(await resumePurge(home)).toMatchObject({ discarded: true });
+      expect(readPurgeState(home)).toBeUndefined();
+    }
+
+    await expect(applyPurge(home, approved, crash("after-seal"))).rejects.toThrow("crash at after-seal");
+    const replacement = readPurgeReplacement(home);
+    for (const point of ["epoch", "data", "locator", "active", "shards", "selector", "retire", "cleanup"] as const) {
+      if (point === "selector") {
+        const module = new URL("../src/memory/purge-generation.ts", import.meta.url).href;
+        const code = `const { resumePurge } = await import(${JSON.stringify(module)});
+await resumePurge(${JSON.stringify(home)}, { checkpoint(point) {
+  if (point === "selector") { console.log(point); process.kill(process.pid, "SIGKILL"); }
+} });`;
+        const child = Bun.spawnSync([process.execPath, "-e", code], { cwd: f.cwd, env: f.env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+        expect(child.exitCode).not.toBe(0);
+        expect(child.stdout.toString(), child.stderr.toString()).toContain("selector");
+      } else await expect(resumePurge(home, crash(point))).rejects.toThrow(`crash at ${point}`);
+      expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+      expect(readPurgeReplacement(home)).toEqual(replacement);
+    }
+    await expect(resumePurge(home, crash("stage-cleaned"))).rejects.toThrow("crash at stage-cleaned");
+    expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+    const completed = await resumePurge(home);
+    expect(completed).toMatchObject({ epochHash: replacement.epochHash, removed: approved.remove,
+      next: "Rotate or revoke the leaked credential." });
+    expect(readPurgeState(home)).toBeUndefined();
+    expect(await resumePurge(home)).toEqual(completed);
+    expect(approved.source.epoch).not.toBe(replacement.epochHash);
+    const current = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      expect(current.get(f.allowed)).toBeUndefined();
+      expect(current.get(f.declined)?.id).toBe(f.declined);
+    } finally { current.close(); }
+    expect(lstatSync(join(home, "purge-publication-block.json")).isFile()).toBe(true);
+    expect(() => lstatSync(join(home, `purge-stage-${current.profile.generation}`))).toThrow();
+  } finally { f.close(); }
+}, 30_000);
+
+test("purge CLI confirms only the saved plan and publishes a local receipt", async () => {
+  const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
+  try {
+    process.env.AMEM_HOME = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    const plan = join(f.root, "purge-fixture.json");
+    const cli = (args: string[], env: Record<string, string> = {}) => runCli(["purge", ...args], { cwd: f.cwd, env, stdinTTY: false });
+    await expect(cli(["--confirm", "--plan", plan])).rejects.toThrow("The saved purge plan is unreadable");
+    await cli([f.allowed, "--out", plan]);
+    const marked = { CODEX_THREAD_ID: "fixture" };
+    const result = JSON.parse(await cli(["--confirm", "--plan", plan], marked));
+    expect(readPurgeState(f.base)).toBeUndefined();
+    expect(JSON.parse(await cli(["--resume"], marked))).toEqual(result);
+    expect(result).toMatchObject({ schema: "agent-mem.purge-local-receipt/v1",
+      removed: [expect.objectContaining({ id: f.allowed })], next: "Rotate or revoke the leaked credential." });
+    expect(result.unreached).toContain("old remote and retained history");
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    f.close();
+  }
+}, 30_000);

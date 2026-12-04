@@ -25,6 +25,8 @@ import { activePlacementWriterContext } from "../src/sync-placement-writer-conte
 import { syncMemory } from "../src/memory/sync.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { writePurgeState } from "../src/memory/purge-generation.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { openShardStore } from "../src/memory/store.ts";
@@ -89,7 +91,14 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     writeFileSync(join(active.home, "formats.json"), canonicalJSON([{ surface: "home", minReader: currentVersion, since: "2026-11-29" }]) + "\n", { mode: 0o600 });
     // Releases with the intent barrier refuse on its presence before checking the format floor.
     const hasPurgeBarrier = existsSync(resolve(root!, "src/memory/purge-intent.ts"));
-    writeFileSync(join(active.home, "purge-intent.json"), "{}", { mode: 0o600 });
+    const directories = active.capture().directories;
+    active.store.close();
+    await withPlacementActivationFences(active.home, directories, async (_mutation, owner) => {
+      writePurgeState(active.home, {
+        source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64), writerRevision: "d".repeat(64), journal: "e".repeat(64) },
+        successor: { generation: "f".repeat(32) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
+      }, owner);
+    });
     const before = active.snapshot();
     const result = JSON.parse(run(runner, `
 const { openShardStore } = await import(${JSON.stringify(prev("src/memory/store.ts"))});

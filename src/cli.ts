@@ -81,7 +81,7 @@ import { markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
 import { listAgyReceiptLocations } from "./setup-drift.ts";
-import { PURGE_INTENT_FILE, purgePending } from "./memory/purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_REMOTE_MOVE, purgePending, purgePublicationRefusal } from "./memory/purge-intent.ts";
 import { doctorReport } from "./memory/doctor.ts";
 import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
@@ -961,19 +961,45 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F15: one read-only report; see src/memory/doctor.ts for exactly what "read-only" covers.
     const where = resolveMemoryHome();
     if (purgePending(where.home)) {
-      const purge = { status: "pending", file: PURGE_INTENT_FILE,
+      const { readPurgeState } = await import("./memory/purge-generation.ts");
+      let phase: "prepared" | undefined;
+      try { phase = readPurgeState(where.home)?.phase; } catch { /* Unreadable evidence still blocks admission. */ }
+      const purge = { status: "pending", file: PURGE_INTENT_FILE, ...(phase ? { phase } : {}),
         next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
       return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
     }
+    const remoteMove = purgePublicationRefusal(where.home)
+      ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
+      : undefined;
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
       openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
-    return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));
+    if (options["--json"]) return JSON.stringify(remoteMove ? { ...report, purge: remoteMove } : report, null, 2);
+    const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
+    return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (sub === "purge") {
-    const { planPurge } = await import("./memory/purge-plan.ts");
+    const { decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
+    const confirm = options["--confirm"] === true, resume = options["--resume"] === true, saved = options["--plan"];
+    if (confirm || resume || saved !== undefined) {
+      if (confirm === resume || confirm !== (typeof saved === "string") || parsed.positionals.length || matchFile || options["--out"])
+        throw new Error("Use amem purge --confirm --plan <file> for a saved preview, or amem purge --resume to recover a pending cut.");
+      const { applyPurge, resumePurge } = await import("./memory/purge-generation.ts");
+      if (resume) return JSON.stringify(await resumePurge(memoryHome()), null, 2);
+      let bytes: string;
+      try { bytes = readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, PURGE_PLAN_MAX_BYTES); }
+      catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge with the full entry ID and a new --out file."); }
+      const confirmed = administrative(decodePurgePlan(bytes));
+      return JSON.stringify(await applyPurge(memoryHome(), confirmed), null, 2);
+    }
     const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
+    const out = options["--out"];
+    if (typeof out === "string") {
+      const destination = resolve(context.cwd ?? process.cwd(), out);
+      administrative({ destination, plan });
+      writePrivatePlan(destination, JSON.stringify(plan, null, 2) + "\n", "purge");
+    }
     return JSON.stringify(plan, null, 2);
   }
   if (sub === "prune") {
@@ -1823,11 +1849,15 @@ export function markedDeadline(error: unknown): string | undefined {
   const note: unknown = Object.getOwnPropertyDescriptor(error, "syncDeadlineNote")?.value;
   return typeof note === "string" && /^sync --if-due stopped at its \d{1,6} s deadline; run amem sync to finish without one\.$/.test(note) ? note : undefined;
 }
-/** #660: the checkpoint preview saved for its confirm step: a new private file, never an existing path or a link, synced before return. */
-function writePrivatePlan(file: string, text: string): void {
+/** Save a preview to a new private file and sync it before returning. */
+function writePrivatePlan(file: string, text: string, kind: "checkpoint" | "purge" = "checkpoint"): void {
   let fd: number;
   try { fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch (error) { throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`); }
+  catch (error) {
+    const cause = (error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created";
+    if (kind === "purge") throw new Error(`The purge plan was not saved: ${cause}; choose a new --out file and rerun amem purge.`);
+    throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`);
+  }
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
 }
 const shellQuoteArg = (value: string) => /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
