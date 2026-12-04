@@ -2,9 +2,9 @@ import { createHash } from "node:crypto";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
-import { purgeSuccessorRef, type PeerPurgeReadPort } from "./purge-peer.ts";
+import { purgeSuccessorRef, type PeerPurgeReadPort, type PendingPurge } from "./purge-peer.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
-import { ShardHistoryAuditor } from "./shard-sync-history.ts";
+import { ShardHistoryAuditor, type ShardHistory } from "./shard-sync-history.ts";
 import { decodePlacementDescriptor } from "./sync-placement-format.ts";
 import { compilePlacementGitObjects } from "./sync-placement-git.ts";
 import { shardSyncRef, type ShardSyncRealm } from "./shard-sync-format.ts";
@@ -17,6 +17,7 @@ interface PeerObjectReader {
   git(args: string[]): Promise<string>;
   object(oid: string, type: "commit" | "tree"): Promise<Buffer>;
   blob(oid: string, path: string): Promise<Buffer>;
+  verifySnapshot?(realm: ShardSyncRealm, history: ShardHistory, successor: string, pending: PendingPurge): boolean;
   retainedPredecessor(ref: string): Promise<string | null | undefined>;
 }
 
@@ -71,6 +72,11 @@ export function peerPurgeObjects(home: string, reader: PeerObjectReader): PeerPu
       const auditor = audit(realm, generation);
       if ((await auditor.history(tip)).version !== "v3") return false;
       return retained === null || await auditor.verifiedAncestor(retained, tip);
+    },
+    async verifyPublishedSnapshot(ref, id, tip, successor, pending) {
+      const realm = await identify(tip);
+      if (!reader.verifySnapshot || shardSyncRef(realm) !== ref || realmId(realm) !== id) return false;
+      return reader.verifySnapshot(realm, await audit(realm, pending.binding.predecessor.generation).history(tip), successor, pending);
     },
     async verifySuccessor(ref, head, advertisedHead, pending) {
       const generation = pending.binding.successor.generation;

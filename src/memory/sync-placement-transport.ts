@@ -467,6 +467,7 @@ class PlacementTransport {
     if (!this.rebind && !this.peerAdvertisementInspected) await this.inspectPeerPurge(advertisement);
     const incoming = new Map<Target, { tip: string; ref?: string }>();
     const fetchSpecs: string[] = [];
+    let vanished = false;
     for (const target of this.targets) {
       const ref = this.refFor(target.realm); if ((await this.git(["symbolic-ref", "--quiet", ref])).code !== 1) refuse();
       const cached = await this.git(["rev-parse", "--verify", "--quiet", ref]);
@@ -475,7 +476,8 @@ class PlacementTransport {
       const pinned = this.rebind?.heads.find(head => head.realm === (target.realm.scope === "user" ? "user" : digest(target.realm.key)))?.oid;
       const tip = advertisement.get(ref);
       if (tip === undefined) {
-        if (pinned || target.local && !this.journal.publicationReservation) refuse();
+        if (pinned || this.rebind && target.local && !this.journal.publicationReservation) refuse();
+        vanished ||= !!target.local && !this.journal.publicationReservation;
         target.remote = undefined; target.remoteHistory = undefined; continue;
       }
       if (tip === target.local) incoming.set(target, { tip });
@@ -486,14 +488,19 @@ class PlacementTransport {
         incoming.set(target, { tip, ref: temporary });
       }
     }
-    if (fetchSpecs.length) {
-      const proof = this.rebind ? [] : advertisedPurgeObjects(advertisement);
-      // Bare OIDs plus an empty refmap install only objects for the proof. The ordinary incoming
-      // refs retain their existing temporary destinations. With a hot cache this is never called.
-      await this.required(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-        ...(proof.length ? ["--refmap="] : []), "origin", ...fetchSpecs, ...proof]);
+    const proof = !this.rebind && (fetchSpecs.length || vanished) ? advertisedPurgeObjects(advertisement) : [];
+    if (fetchSpecs.length || proof.length) {
+      // On a vanished predecessor, fetch proof objects once. Ordinary incoming refs are temporary.
+      try {
+        await this.required(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+          ...(proof.length ? ["--refmap="] : []), "origin", ...fetchSpecs, ...proof]);
+      } catch (error) {
+        if (vanished) refuse();
+        throw error;
+      }
       if (proof.length) await this.inspectPeerPurge(advertisement);
     }
+    if (vanished) refuse();
     for (const [target, received] of incoming) {
       const { tip, ref } = received;
       if (ref && await this.required(["rev-parse", "--verify", ref]) !== tip) refuse();

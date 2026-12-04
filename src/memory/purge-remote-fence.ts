@@ -1,3 +1,4 @@
+import type { DeletionAppHttp } from "./purge-github-app.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { remotePurgeRefusal as refused } from "./purge-remote-refusal.ts";
 
@@ -28,7 +29,7 @@ async function readRepository(target: GitHubPurgeTarget, env: Readonly<Record<st
   const repo = object(await read());
   if (repo.private !== true || repo.visibility !== "private" || typeof repo.full_name !== "string"
     || repo.full_name.toLowerCase() !== target.repository || !numberId(repo.id)) throw refused("private repository unverified");
-  return { repository: hashJSON(["github", repo.id, target.repository]), read };
+  return { repository: hashJSON(["github", repo.id, target.repository]), repositoryId: repo.id, read };
 }
 
 export async function readPurgeRepositoryIdentity(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>,
@@ -37,8 +38,8 @@ export async function readPurgeRepositoryIdentity(target: GitHubPurgeTarget, env
 }
 
 export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>,
-  http: RemotePurgeHttp, branches: readonly string[]): Promise<{ repository: string; fence: string }> {
-  const { repository, read } = await readRepository(target, env, http);
+  http: RemotePurgeHttp, branches: readonly string[], expectedDeletionAppId?: number): Promise<{ repository: string; fence: string; repositoryId: number }> {
+  const { repository, repositoryId, read } = await readRepository(target, env, http);
   const candidates = list(await read("/rulesets?includes_parents=true&per_page=100"));
   if (candidates.length < 2 || candidates.length >= 100) throw refused("fence mismatch");
   type Fence = { id: number; rules: string[]; actors: ObjectRow[] };
@@ -58,17 +59,18 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
     fences.push({ id: candidate.id, rules: rules as string[], actors });
   }
   const writeRule = fences.find(item => item.rules[0] === "creation"), deleteRule = fences.find(item => item.rules[0] === "deletion");
-  if (!writeRule || !deleteRule || fences.length !== 2) throw refused("fence mismatch");
+  if (!writeRule || !deleteRule || fences.length !== 2 || (expectedDeletionAppId !== undefined && deleteRule.actors[0]?.actor_id !== expectedDeletionAppId)) throw refused("fence mismatch");
   for (const branch of [...new Set(["amem/u", "amem/p/probe", "amem/p/nested/probe", ...branches])]) {
     const effective = list(await read(`/rules/branches/${encodeURIComponent(branch)}?per_page=100`));
     if (effective.length >= 100 || ![["creation", writeRule.id], ["update", writeRule.id], ["deletion", deleteRule.id]]
       .every(([kind, id]) => effective.some(rule => rule.type === kind && rule.ruleset_id === id))) throw refused("fence mismatch");
   }
-  return { repository, fence: hashJSON([writeRule, deleteRule]) };
+  return { repository, repositoryId, fence: hashJSON([writeRule, deleteRule]) };
 }
 
-export const fetchRemotePurgeHttp: RemotePurgeHttp = async (url, headers) => {
-  const response = await fetch(url, { method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(10000) });
+export const fetchDeletionAppHttp: DeletionAppHttp = async (url, options) => {
+  const response = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(10000) });
+  if (options.method === "DELETE" && response.status === 204) return;
   if (!response.ok || !response.body) throw refused("fence mismatch");
   const reader = response.body.getReader(), chunks: Uint8Array[] = [];
   let size = 0;
@@ -83,3 +85,5 @@ export const fetchRemotePurgeHttp: RemotePurgeHttp = async (url, headers) => {
   } finally { await reader.cancel(); reader.releaseLock(); }
   return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
 };
+
+export const fetchRemotePurgeHttp: RemotePurgeHttp = (url, headers) => fetchDeletionAppHttp(url, { method: "GET", headers: { ...headers } });

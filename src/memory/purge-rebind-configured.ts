@@ -14,7 +14,7 @@ const unavailable = (): never => {
   throw remotePurgeRefusal("rebind proof differs");
 };
 
-type ReadProof = () => ReturnType<typeof readConfiguredPendingPurge>;
+type ReadProof = () => Promise<Pick<Awaited<ReturnType<typeof readConfiguredPendingPurge>>, "pending" | "remote" | "advertisement">>;
 export async function previewConfiguredSuccessorRebind(home: string, ownRoot: string, read: ReadProof, owner?: PlacementActivationOwner) {
   const proof = await read(), cut = readFinishedRemotePurge(home);
   const source = owner ? previewOwnedSyncPlacementSources(home, owner) : previewSyncPlacementSources(home);

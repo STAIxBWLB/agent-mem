@@ -5,7 +5,7 @@ import { realPath, memoryGitEnv, memoryGitSync } from "./platform.ts";
 import { githubPurgeTarget, fetchRemotePurgeHttp, readPurgeRepositoryIdentity, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { ordinaryPurgeGitEnv, purgeRemoteGit } from "./purge-remote-git.ts";
 import { placementCacheConfigStamp, placementCacheRootStamp, placementCacheTreePrivate, validatePlacementCacheConfig } from "./sync-placement-cache.ts";
-import { advertisedPurgeObjects, readPendingPurge } from "./purge-peer.ts";
+import { advertisedPurgeObjects, readPendingPurge, type PendingPurge } from "./purge-peer.ts";
 import { peerPurgeObjects, readPeerPredecessor } from "./purge-peer-objects.ts";
 import { SHARD_PACK_MAX_BYTES } from "./shard-sync-format.ts";
 
@@ -16,7 +16,7 @@ const oid = (value: string) => /^[a-f0-9]{40}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.ProcessEnv,
-  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit> } = {}) {
+  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; publishedByLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void } = {}) {
   const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git");
   const gitEnv = memoryGitEnv(ordinaryPurgeGitEnv(env), { repositoryIsolation: true, readOnlyDiagnostic: true });
   if (!placementCacheTreePrivate(cache)) return unavailable();
@@ -36,7 +36,9 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
     || settings.has("remote.origin.pushurl") && settings.get("remote.origin.pushurl") !== remote) return unavailable();
   check();
   const target = githubPurgeTarget(remote), transport = options.transport ?? purgeRemoteGit(remote, ordinaryPurgeGitEnv(env));
-  const advertisement = await transport.peerAdvertisement(), objects = advertisedPurgeObjects(advertisement);
+  const advertisement = await transport.peerAdvertisement();
+  options.inspectAdvertisement?.(advertisement);
+  const objects = advertisedPurgeObjects(advertisement);
   if (!objects.length) return unavailable();
   const found = await transport.fetchPeerObjects(objects, async dir => {
     let graphBytes = 0, graphObjects = 0;
@@ -51,20 +53,23 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
       seen.set(key, result.stdout);
       return result.stdout;
     };
-    return readPendingPurge(advertisement, peerPurgeObjects(home, {
+    return readPendingPurge(advertisement, { ...peerPurgeObjects(home, {
       git: async args => { const result = git(dir, args, 8 * 1024 * 1024); if (result.status !== 0) return unavailable(); return result.stdout.toString("utf8").trim(); },
-      object, blob: id => object(id, "blob"),
+      object, blob: id => object(id, "blob"), verifySnapshot: options.verifySnapshot,
       retainedPredecessor: ref => readPeerPredecessor(ref, async args => {
         check();
         const result = git(cache, args, 4096);
         check();
         return { code: result.status, out: result.stdout.toString("ascii").trim() };
       }),
-    }));
+    }), publishedByLocalCut: options.publishedByLocalCut });
   });
-  if (!found.pending) return unavailable();
+  if (!found.pending) {
+    if (options.publishedByLocalCut) throw remotePurgeRefusal("deletion proof");
+    return unavailable();
+  }
   // Repository identity is the only REST evidence required here, and only for an explicit purge command.
   if (await readPurgeRepositoryIdentity(target, env, options.http ?? fetchRemotePurgeHttp) !== found.pending.binding.repository) return unavailable();
   check();
-  return { pending: found.pending, remote: digest(remote), advertisement };
+  return { pending: found.pending, remote: digest(remote), target, advertisement, assertCurrent: check };
 }

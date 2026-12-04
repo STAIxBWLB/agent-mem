@@ -82,3 +82,27 @@ export function purgeRemoteGit(remote: string, env = process.env, fixture = fals
     },
   };
 }
+
+/** The only App-authenticated Git operation. Credentials never enter argv or disk. */
+export async function deleteExactPurgeHeads(remote: string, token: string, heads: readonly { ref: string; oid: string }[], fixture = false): Promise<void> {
+  if (!heads.length || heads.length > 256 || !heads.every(({ ref, oid }) =>
+    /^refs\/heads\/amem\/(?:u|p\/[a-f0-9]{16})$/.test(ref) && /^[a-f0-9]{40}$/.test(oid))
+    || new Set(heads.map(head => head.ref)).size !== heads.length
+    || !/^[A-Za-z0-9_=-]{20,512}$/.test(token)
+    || !(fixture || /^https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\.git$/.test(remote))) return unavailable();
+  const dir = mkdtempSync(join(tmpdir(), "amem-purge-delete-"));
+  try {
+    const env = memoryGitEnv({ PATH: process.env.PATH }, { repositoryIsolation: true, readOnlyDiagnostic: true });
+    const git = (args: string[], commandEnv = env) => {
+      const command = memoryGitArgv(["-C", dir, ...(fixture ? ["-c", "protocol.file.allow=always"] : []), ...args]);
+      const result = spawnSync(command[0]!, command.slice(1), { env: commandEnv, stdio: "ignore", timeout: 30_000, killSignal: "SIGKILL" });
+      if (result.status !== 0 || result.error) return unavailable();
+    };
+    git(["init", "--bare", "--object-format=sha1", "--template="]);
+    const authorization = Buffer.from(`x-access-token:${token}`).toString("base64");
+    git(["-c", "http.followRedirects=false", "-c", "credential.helper=", "push", "--atomic", "--no-verify", "--no-follow-tags",
+      ...heads.map(head => `--force-with-lease=${head.ref}:${head.oid}`), "--", remote, ...heads.map(head => `:${head.ref}`)], fixture ? env : {
+      ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: `http.${remote}.extraHeader`, GIT_CONFIG_VALUE_0: `Authorization: Basic ${authorization}`,
+    });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
