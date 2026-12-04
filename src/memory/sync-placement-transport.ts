@@ -1,3 +1,8 @@
+import type { ShardSyncRealm } from "./shard-sync-format.ts";
+import { decodePlacementDescriptor } from "./sync-placement-format.ts";
+import { compilePlacementGitObjects } from "./sync-placement-git.ts";
+import { PendingPeerPurgeRefusal, purgeSuccessorRef, readPendingPurge, recordPeerPurgeStatus } from "./purge-peer.ts";
+import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 /** Activated placement transport. The public sync entrypoint owns dispatch; this module never activates a profile. */
 import { createHash, randomBytes } from "node:crypto";
@@ -366,6 +371,9 @@ class PlacementTransport {
     if (!this.url || this.url.length > 4096 || this.url.startsWith("-") || /[\r\n\0]/.test(this.url)) refuse("remote");
     if (await this.call(() => placementVisibility(this.opts, this.url, this.opts.visibility ?? remoteVisibility)) !== "private") refuse("remote");
     await yieldTurn(); this.prove(); // a host callout ends any reusable proof
+    // Reuse the same advertisement later in fetch; a cache-only notice check adds no network round trip.
+    if (existing && await this.required(["remote", "get-url", "origin"]) === this.url)
+      await this.inspectPeerPurge(await this.advertisement());
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
     const transport = acquireMutation(this.root, this.home); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
     const sync = generationSyncLock(this.root); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
@@ -407,21 +415,63 @@ class PlacementTransport {
    * network round trip, and a run used to pay it once per target. The advertisement is the same read the per-ref call
    * made, so each target still proves its tip against it; a ref this run's push moved is dropped from it (see finish).
    */
+  private cachedAdvertisement?: ReadonlyMap<string, string>;
   async advertisement(): Promise<ReadonlyMap<string, string>> {
     const shared = placementAdvertisement(this.opts);
-    const cached = shared?.get(this.url);
+    const cached = this.cachedAdvertisement ?? shared?.get(this.url);
     if (cached) return cached;
-    const result = await this.call(() => generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "origin", "refs/heads/amem/u", "refs/heads/amem/p/*"]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES));
+    const result = await this.call(() => generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "--", this.url, "refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES));
     if (result.code !== 0) refuse("remote");
     let text: string; try { text = new TextDecoder("utf-8", { fatal: true }).decode(result.out); } catch { return refuse("remote"); }
     const refs = new Map<string, string>();
     for (const line of text.split("\n")) {
       if (!line) continue;
-      const fields = line.split("\t"); if (fields.length !== 2 || !oid(fields[0]) || !/^refs\/heads\/amem\/(?:u|p\/[0-9a-f]{16})$/.test(fields[1]!) || refs.has(fields[1]!)) refuse("remote");
+      const fields = line.split("\t"); if (fields.length !== 2 || !oid(fields[0]) || !/^refs\/heads\/(?:amem\/(?:u|p\/[0-9a-f]{16})|amem-purge\/[0-9a-f]{64}|amem-next\/[0-9a-f]{32}\/(?:u|p\/[0-9a-f]{64}))$/.test(fields[1]!) || refs.has(fields[1]!)) refuse("remote");
       refs.set(fields[1]!, fields[0]!);
     }
+    this.cachedAdvertisement = refs;
     shared?.set(this.url, refs);
     return refs;
+  }
+  private async inspectPeerPurge(advertisement: ReadonlyMap<string, string>): Promise<void> {
+    const tree = async (head: string) => {
+      const commit = await this.rawHistoryObject(head, "commit");
+      const first = commit.subarray(0, commit.indexOf(10)).toString("ascii"), match = /^tree ([a-f0-9]{40})$/.exec(first);
+      if (!match) return refuse("remote");
+      return parsePublicPruneGitTree(await this.rawHistoryObject(match[1]!, "tree"));
+    };
+    const fixedBlob = async (entries: Awaited<ReturnType<typeof tree>>, name: string) => {
+      const entry = entries.get(name);
+      if (!entry || entry.mode !== "100644") return refuse("remote");
+      return this.blob(entry.oid, name);
+    };
+    const found = await readPendingPurge(advertisement, {
+      payload: async head => {
+        const entries = await tree(head);
+        if (entries.size !== 2) return refuse("remote");
+        return { announcement: await fixedBlob(entries, "announcement.json"), binding: await fixedBlob(entries, "binding.json") };
+      },
+      retainedPredecessor: async ref => {
+        if ((await this.git(["symbolic-ref", "--quiet", ref])).code !== 1) return;
+        const observed = await this.git(["rev-parse", "--verify", "--quiet", ref]);
+        if (observed.code === 0 && oid(observed.out)) return observed.out;
+      },
+      verifySuccessor: async (ref, head, advertisedHead, pending) => {
+        const generation = pending.binding.successor.generation;
+        const descriptor = decodePlacementDescriptor(await fixedBlob(await tree(head), "shard.json"));
+        const realm: ShardSyncRealm = descriptor.scope === "user" ? { scope: "user" } : { scope: "project", key: descriptor.key };
+        if (purgeSuccessorRef(generation, realm.scope === "user" ? "user" : digest(realm.key)) !== ref) return false;
+        const auditor = new ShardHistoryAuditor({ realm, generation, placement: true, publicPrune: true,
+          git: args => this.required(args), blob: (object, path) => this.blob(object, path), object: (object, type) => this.rawHistoryObject(object, type) });
+        const initial = await auditor.history(head);
+        if (initial.version !== "v3" || initial.manifests.size || compilePlacementGitObjects(initial.files, null, 0).commit !== head) return false;
+        if (head !== advertisedHead && !await auditor.verifiedAncestor(head, advertisedHead)) return false;
+        const current = head === advertisedHead ? initial : await auditor.history(advertisedHead);
+        return pending.announcement.removed.every(row => !current.rows.has(row.id));
+      },
+    });
+    try { recordPeerPurgeStatus(this.home, found.status); } catch { /* Derived status cannot authorize ordinary effects. */ }
+    if (found.pending) throw new PendingPeerPurgeRefusal();
   }
   async fetch(): Promise<void> {
     const advertisement = await this.advertisement();
@@ -867,6 +917,7 @@ class PlacementTransport {
       this.factual=true;return await this.finish(material);
     }catch(error){
       try { this.testOnlyError?.(error); } catch { /* Test observers never alter production results. */ }
+      if (error instanceof PendingPeerPurgeRefusal) { this.failureCause = "remote"; return this.result(false, "not-needed", error.message); }
       // #288 step 3: a started checkpoint pauses every placement effect with its own cause and next step.
       if(this.epochHash&&placementCheckpointPending(this.home,this.epochHash)){this.failureCause="checkpoint-pending";return this.result(false,this.attemptHash?"unknown":"not-needed",PLACEMENT_CHECKPOINT_PENDING_MESSAGE);}
       if(error&&typeof error==="object"&&!types.isProxy(error)&&error instanceof SharedWriterRevisionError){

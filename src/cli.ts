@@ -982,6 +982,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (parsed.path.join(" ") === "purge remote") {
+    if (options["--peer"] || options["--rebind"]) {
+      /* refusal-by-design: world-action the reviewed successor action is not available through S1. */
+      throw new Error("Peer purge or rebind is unavailable; use the manual remote move in docs/purge.md.");
+    }
     const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;
     if (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined)
       throw new Error("Use amem purge remote --out <file> to preview, or amem purge remote --confirm --plan <file> to publish the reviewed plan.");

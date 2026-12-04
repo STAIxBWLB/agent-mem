@@ -99,7 +99,7 @@ After a local purge with a receipt that identifies its predecessor, run `amem pu
 
 Only these remote purge invocations use `GH_TOKEN`, falling back to `GITHUB_TOKEN`, to read the repository identity, visibility, active rulesets and bypass lists from GitHub. An absent or insufficient token refuses with setup guidance. Git pushes use the ordinary sync credential. Amem never creates rulesets or stores the REST token. Non-GitHub remotes stay unreached.
 
-S1 writes generation-qualified successor refs and a create-once binding. Ordinary sync on this machine remains blocked after confirmation. S2, the peer notice and explicit successor rebind stage, is where ordinary sync can resume against successor refs after a reviewed local rebind. The manual move below remains available. S1 leaves predecessor refs in place.
+S1 writes generation-qualified successor refs and a create-once binding. Ordinary sync on this machine remains blocked after confirmation. S2, the peer notice and explicit successor rebind stage, is where ordinary sync can resume against successor refs after a reviewed local rebind. The manual move below remains available. S1 leaves predecessor refs in place. Realms with prune rows, manifests or non-v3 history require the manual remote move.
 
 ### After a local purge with a publication block
 

@@ -15,7 +15,7 @@ const schema = "agent-mem.purge-plan/v1";
 const unavailable = (): never => { throw new Error("Purge preview cannot verify the active split placement sources; check amem doctor and resolve pending sync or migration work."); };
 const ambiguous = (): never => { throw new Error(/* refusal-by-design: operator-knowledge a person must reconcile the authored provenance or preserved proof. */ "Purge removal would lose an unrelated prune proof or has ambiguous row provenance; review docs/purge-design.md."); };
 
-type PurgeRow = { id: string; rowHash: string };
+export type PurgeRow = { id: string; rowHash: string };
 export interface PurgePreview {
   schema: typeof schema;
   entryId: string;
@@ -27,7 +27,7 @@ export interface PurgePreview {
   seal: string;
 }
 
-function closure(source: PlacementSourcePreview, entryId: string): PurgeRow[] {
+function closure(source: PlacementSourcePreview, entryId: string, announced?: readonly PurgeRow[]): PurgeRow[] {
   const rows = new Map<string, { rowHash: string; target: boolean }>();
   const edges = new Map<string, Set<string>>();
   const prunes: { id: string; targets: string[] }[] = [];
@@ -54,9 +54,18 @@ function closure(source: PlacementSourcePreview, entryId: string): PurgeRow[] {
       prunes.push({ id: row.id, targets: row.targets.map(target => target.id) });
     }
   }
-  if (!rows.get(entryId)?.target) throw new Error("The full purge ID was not found in the admitted authored sources; check the entry with amem show.");
-  const queue = [entryId], removed = new Set(queue);
+  if (!announced && !rows.get(entryId)?.target) throw new Error("The full purge ID was not found in the admitted authored sources; check the entry with amem show.");
+  const selected = announced && new Set(announced.map(row => row.id));
+  if (announced) for (const row of announced) {
+    const local = rows.get(row.id);
+    if (local && local.rowHash !== row.rowHash)
+      throw new Error("Peer purge refused (local row hash differs); reconcile the row and run amem purge remote --peer --out with a fresh file.");
+  }
+  // Even a missing announced parent can have a surviving dependent on this machine.
+  const queue = announced ? announced.map(row => row.id) : [entryId], removed = new Set(queue);
   for (const id of queue) for (const dependent of edges.get(id) ?? []) if (!removed.has(dependent)) {
+    if (selected && !selected.has(dependent))
+      throw new Error("Peer purge refused (unannounced local dependent); purge it first with amem purge <full-entry-id>, then preview again.");
     removed.add(dependent);
     queue.push(dependent);
   }
@@ -70,7 +79,7 @@ function closure(source: PlacementSourcePreview, entryId: string): PurgeRow[] {
       `Purge would retain a generation-bound ${row.op} row; leave its generation in place and see docs/purge-design.md.`,
     );
   }
-  return [...removed].sort().map(id => ({ id, rowHash: rows.get(id)!.rowHash }));
+  return [...removed].filter(id => rows.has(id)).sort().map(id => ({ id, rowHash: rows.get(id)!.rowHash }));
 }
 
 function unreachedLocations(hasSidecars: boolean): string[] {
@@ -78,7 +87,7 @@ function unreachedLocations(hasSidecars: boolean): string[] {
     hasSidecars ? "capture and candidates outside the selected matches" : "capture and candidates"];
 }
 
-function collectPurgeSources(source: PlacementSourcePreview, entryId: string, matchFile?: string) {
+function collectPurgeSources(source: PlacementSourcePreview, entryId: string, matchFile?: string, announced?: readonly PurgeRow[]) {
   if (!ID.test(entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
   const epoch = source.activeHead;
   if (!epoch || placementCheckpointPending(source.home, epoch)) return unavailable();
@@ -86,13 +95,13 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
   const journal = readPlacementJournal(source.home, epoch);
   if (journal.pending || journal.publicationReservation) return unavailable();
   const writers = readEffectiveSyncPlacementWriters(source.home);
-  const remove = closure(source, entryId);
+  const remove = closure(source, entryId, announced);
   const sidecars = matchFile === undefined ? null : previewPurgeMatches(source.home, validatePlacementBaseV2(source.base.profile, source.base.shards).shards.machine.id, openPurgeMatcher(matchFile));
   source.assertSourcesUnchanged();
   writers.assertCurrent();
   if (placementWriterJournalToken(source.home, epoch) !== journalToken) return unavailable();
   const body: Omit<PurgePreview, "seal"> = {
-    schema, entryId,
+    schema, entryId: announced ? remove[0]?.id ?? entryId : entryId,
     source: { epoch, generation: journal.epoch.generation, binding: hashJSON([source.markerHash, source.base.sourceHash, source.base.aliasesHash, source.base.homeHash, source.base.policyHash]),
       writerRevision: writers.revisionHash, journal: journal.headHash },
     remove, sidecars,
@@ -109,10 +118,16 @@ export function planPurge(home: string, input: { entryId: string; matchFile?: st
   return collectPurgeSources(previewSyncPlacementSources(home), input.entryId, input.matchFile).plan;
 }
 
+/** The complete local admitted source proves absent announced IDs; effects stay limited to present matches. */
+export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[]): PurgePreview {
+  if (!announced.length || announced.length > 1000 || announced.some(row => !ID.test(row.id) || !HASH.test(row.rowHash))) return unavailable();
+  return collectPurgeSources(previewSyncPlacementSources(home), announced[0]!.id, undefined, announced).plan;
+}
+
 /** Re-read the approved curated closure while holding the placement activation owner capability. */
-export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner) {
+export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[]) {
   const segments: PlacementReplaySegment[] = [];
-  const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId);
+  const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId, undefined, announced);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }

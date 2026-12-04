@@ -10,6 +10,8 @@ const messages = {
   "ref changed": `Remote purge refused (ref changed); ${previewHelp}.`,
   "read-back unavailable": "Remote purge refused (read-back unavailable); rerun amem purge remote --confirm --plan with the same saved plan.",
   /* refusal-by-design: world-action the platform does not provide the required exact proof. */
+  /* refusal-by-design: world-action unsupported history needs the person-directed remote move. */
+  "unsupported history": "Remote purge unreached (unsupported remote history); use the manual move in docs/purge.md.",
   "unsupported remote": "Remote purge unreached (unsupported remote); leave the predecessor refs in place and use the manual move in docs/purge.md.",
   /* refusal-by-design: world-action older local receipts do not identify the predecessor. */
   "predecessor unavailable": "Remote purge refused (verified predecessor evidence unavailable); use the manual remote move in docs/purge.md.",

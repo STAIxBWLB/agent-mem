@@ -1,3 +1,4 @@
+import { PEER_PURGE_NEXT, REBIND_PURGE_NEXT, readPeerPurgeStatus, type PeerPurgeStatus } from "./purge-peer.ts";
 import { placementMarkerState, placementRuntimeRefusal, withDoctorPlacementScratch } from "./sync-placement-guard.ts";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { indexFileName } from "./index-file.ts";
@@ -69,6 +70,7 @@ export interface DoctorReport {
   status: SectionStatus;
   home: { path: string; source: string };
   project: string;
+  peerPurge?: PeerPurgeStatus & { next?: string[] };
   sections: {
     duplicates: Section; stale: Section; candidates: Section; capture: Section; brief: Section; index: Section; readers: Section; policy: Section; cadence: Section;
     /** Added after v1 shipped (#132); additive, so the schema stays amem.doctor/v1. */
@@ -665,5 +667,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
-  return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
+  const peerPurge = placementMarkerState(options.home) === "not placement" ? undefined : readPeerPurgeStatus(options.home);
+  return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)),
+    ...(peerPurge ? { peerPurge: { ...peerPurge, ...(peerPurge.status === "pending" ? { next: [PEER_PURGE_NEXT, REBIND_PURGE_NEXT] } : {}) } } : {}), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
 }

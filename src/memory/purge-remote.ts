@@ -59,7 +59,7 @@ async function prepare(port: RemotePurgePort) {
     try { history = await port.history(realm, old, source.predecessor.generation); }
     catch { throw refuse("coverage or policy unverified"); }
     source.assertCurrent();
-    if (history.version !== "v3" || history.manifests.size > 0) throw refuse("coverage or policy unverified");
+    if (history.version !== "v3" || history.manifests.size > 0) throw refuse("unsupported history");
     const kept = [];
     for (const row of history.rows.values()) {
       const removed = omitted.get(row.id);
@@ -67,7 +67,8 @@ async function prepare(port: RemotePurgePort) {
         if (hashJSON(row) !== removed) throw refuse("coverage or policy unverified");
         continue;
       }
-      if (row.op === "prune" || !source.permits(row)) throw refuse("coverage or policy unverified");
+      if (row.op === "prune") throw refuse("unsupported history");
+      if (!source.permits(row)) throw refuse("coverage or policy unverified");
       if (row.op === "note" ? row.promotedFrom && omitted.has(row.promotedFrom)
         : row.op === "goal" ? row.dependsOn.some(id => omitted.has(id))
         : omitted.has(row.target) || row.op === "supersede" && row.by && omitted.has(row.by)

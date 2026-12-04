@@ -20,7 +20,7 @@ import { readMigrationSources } from "./migrate.ts";
 import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
 import { publicPruneViewHash, readPublicPruneViewForActivation, type PublicPruneViewV1 } from "./public-prune-view.ts";
-import { decodePurgePlan, revalidatePurgePlan, type PurgePreview } from "./purge-plan.ts";
+import { decodePurgePlan, revalidatePurgePlan, type PurgePreview, type PurgeRow } from "./purge-plan.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { PLACEMENT_FORMAT, validatePlacementBaseV2, validatePlacementShards } from "./sync-placement-format.ts";
@@ -464,13 +464,13 @@ function assertPurgeSidecarWriterFloors(home: string, writers: readonly { versio
 
 /** Seal the approved predecessor before writing any survivor bytes into the private stage. */
 export function stagePurgeReplay(home: string, approved: PurgePreview, successor: { generation: string }, owner: PlacementActivationOwner,
-  beforeSeal?: (root: string) => void, afterIntent?: () => void) {
+  beforeSeal?: (root: string) => void, afterIntent?: () => void, announced?: readonly PurgeRow[]) {
   assertPlacementActivationOwner(owner, home);
   const reader = amemReaderVersion();
   if (!reader) return unavailable();
   if (approved.sidecars) assertPurgeMatcherPlatform();
   assertPurgeFormatFloors(home, reader, approved.sidecars ? ["capture", "candidates"] : []);
-  const current = revalidatePurgePlan(home, approved, owner);
+  const current = revalidatePurgePlan(home, approved, owner, announced);
   const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
   if (states.some(state => state.attempts.some(attempt => attempt.status === "ambiguous"))) {
     throw new Error("Local purge found an unresolved publication outcome; run amem sync --status and reconcile it before retrying.");
@@ -778,14 +778,14 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   return sealed;
 }
 
-export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}) {
+export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}, announced?: readonly PurgeRow[]) {
   const plan = decodePurgePlan(canonicalJSON(approved));
   if (plan.sidecars) assertPurgeMatcherPlatform();
   const home = realPath(homeInput);
   const directories = previewSyncPlacementSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
-      () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"));
+      () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"), announced);
     options.checkpoint?.("after-seal");
   });
   return resumePurge(home, options);
