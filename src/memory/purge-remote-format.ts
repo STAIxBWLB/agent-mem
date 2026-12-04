@@ -6,10 +6,9 @@ const ROW_LIMIT = 1000, REALM_LIMIT = 256;
 const ANNOUNCEMENT = "agent-mem.purge-announcement/v1";
 const BINDING = "agent-mem.purge-remote-binding/v1";
 const BINDING_V2 = "agent-mem.purge-remote-binding/v2";
-const QUALIFIED_PURGE_ENABLED = false;
-export const testQualifiedPurgeCapability = Symbol("qualified purge fixture");
-export function qualifiedPurgeEnabled(capability?: symbol): boolean {
-  return QUALIFIED_PURGE_ENABLED || capability === testQualifiedPurgeCapability;
+const QUALIFIED_PURGE_ENABLED = true;
+export function qualifiedPurgeEnabled(): boolean {
+  return QUALIFIED_PURGE_ENABLED;
 }
 const PLAN = "agent-mem.purge-remote-plan/v1";
 export const invalidRemotePurge = (): never => {

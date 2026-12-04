@@ -1,6 +1,6 @@
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { readFinishedRemotePurge } from "./purge-generation.ts";
-import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, qualifiedPurgeEnabled, REMOTE_PURGE_MAX_BYTES, type PurgeRemoteBinding } from "./purge-remote-format.ts";
+import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, REMOTE_PURGE_MAX_BYTES, type PurgeRemoteBinding } from "./purge-remote-format.ts";
 import { readConfiguredPendingPurge } from "./purge-peer-configured.ts";
 import { purgePredecessorRef, purgeSuccessorRef, type PendingPurge } from "./purge-peer.ts";
 import { fetchDeletionAppHttp, fetchRemotePurgeHttp, verifyRemotePurgeFence, type RemotePurgeHttp } from "./purge-remote-fence.ts";
@@ -47,7 +47,6 @@ export interface RemoteDeletionOptions {
   appHttp?: DeletionAppHttp;
   transport?: ReturnType<typeof purgeRemoteGit>;
   deleteHeads?: (remote: string, token: string, heads: readonly Head[], fixture: boolean, predecessorGeneration?: string) => Promise<void>;
-  capability?: symbol;
 }
 
 export function decodeRemoteDeletionPlan(bytes: Uint8Array): RemoteDeletionPlan {
@@ -102,9 +101,8 @@ async function deletionProof(home: string, appId: number, options: RemoteDeletio
     && canonicalJSON(makePurgeAnnouncement(local.removed)) === canonicalJSON(announcement);
   const http = options.http ?? fetchRemotePurgeHttp, permits = outboundPolicyEvaluator(home);
   const localRebind = readSuccessorRebind(home, local.predecessor.epoch);
-  if (localRebind && !qualifiedPurgeEnabled(options.capability)) throw refuse("qualified purge disabled");
   const proof = await readConfiguredPendingPurge(home, options.env, { http, transport: options.transport,
-    matchesLocalCut, capability: options.capability, expectedCommit: approved?.bindingCommit,
+    matchesLocalCut, expectedCommit: approved?.bindingCommit,
     inspectAdvertisement: approved ? refs => { exactHeads(approved, refs); } : undefined,
     verifySnapshot(realm, history, successor, { announcement }) {
       const omitted = new Map(announcement.removed.map(row => [row.id, row.rowHash]));

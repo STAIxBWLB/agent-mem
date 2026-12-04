@@ -19,7 +19,7 @@ import { withPlacementActivationFences } from "./sync-placement-activation-locks
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { confirmRemotePurge, type VerifiedPurgePredecessor } from "./purge-remote.ts";
 import { MAX_ANNOUNCEMENTS, readPurgeAnnouncementObject, purgeSuccessorRef } from "./purge-peer.ts";
-import { qualifiedPurgeEnabled, type PurgeRemoteBinding } from "./purge-remote-format.ts";
+import { type PurgeRemoteBinding } from "./purge-remote-format.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { ShardHistoryAuditor } from "./shard-sync-history.ts";
 import { activePlacementWriterContext } from "../sync-placement-writer-context.ts";
@@ -156,14 +156,13 @@ export async function verifyReboundPredecessor(home: string, finished: FinishedR
 /** Uses the ordinary retained Git cache as read-only evidence. Uncached history is unreached. */
 export function configuredRemotePurgePort(homeInput: string, ownRoot: string, env: NodeJS.ProcessEnv,
   readFinished: () => FinishedRemotePurgeLocal, options: { http?: RemotePurgeHttp; owner?: PlacementActivationOwner;
-    transport?: ReturnType<typeof purgeRemoteGit>; capability?: symbol } = {}): RemotePurgePort {
+    transport?: ReturnType<typeof purgeRemoteGit> } = {}): RemotePurgePort {
   const { http = fetchRemotePurgeHttp, owner } = options;
   const home = realPath(homeInput);
   const finished = readFinished();
   const anyRebind = readSuccessorRebind(home);
   const rebound = readSuccessorRebind(home, finished.predecessor.epoch);
   if (anyRebind && !rebound) return qualifiedUnavailable();
-  if (rebound && !qualifiedPurgeEnabled(options.capability)) throw remotePurgeRefusal("qualified purge disabled");
   requireCredential(env);
   const cache = join(home, "shard-sync-placement", "objects.git"), gitEnv = ordinaryPurgeGitEnv(env);
   const rootStamp = placementCacheRootStamp(home), configStamp = placementCacheConfigStamp(cache);
@@ -215,7 +214,7 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
       } satisfies RemotePurgeSource;
     } catch { return unavailable(); }
   };
-  return { remote, env, http, ...git, qualifiedCapability: options.capability,
+  return { remote, env, http, ...git,
     async predecessorNamespace() {
       if (!rebound) return;
       if (await readPurgeRepositoryIdentity(githubPurgeTarget(remote), env, http) !== rebound.repository) return qualifiedUnavailable();

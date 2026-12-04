@@ -156,13 +156,13 @@ export async function writeSuccessorRebind(home: string, plan: SuccessorRebindPl
   return read;
 }
 
-export function successorBindingForHome(home: string, profile: { generation?: string; placementHead?: string; publicationFormat?: string }, capability?: symbol): SuccessorRebindPlan | undefined {
+export function successorBindingForHome(home: string, profile: { generation?: string; placementHead?: string; publicationFormat?: string }): SuccessorRebindPlan | undefined {
   if (profile.publicationFormat !== "agent-mem.sync-placement/v1" || purgePublicationRefusal(home) !== PURGE_PUBLICATION_BLOCKED) return;
   try {
-    const binding = qualifiedPurgeEnabled(capability)
+    const binding = qualifiedPurgeEnabled()
       ? profile.placementHead && readSuccessorRebind(home, profile.placementHead)
       : readRebindFile(join(home, FILE));
-    return binding && (qualifiedPurgeEnabled(capability) || binding.schema === SCHEMA) && binding.localGeneration === profile.generation && binding?.localEpoch === profile.placementHead ? binding : undefined;
+    return binding && (qualifiedPurgeEnabled() || binding.schema === SCHEMA) && binding.localGeneration === profile.generation && binding?.localEpoch === profile.placementHead ? binding : undefined;
   } catch { return undefined; }
 }
 

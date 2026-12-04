@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { remotePurgeRefusal as refuse } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { canonicalPurgeBytes, decodeRemotePurgePlan, makePurgeAnnouncement, makePurgeRemoteBinding,
-  makeRemotePurgePlan, makeQualifiedPurgeRemoteBinding, qualifiedPurgeEnabled,
+  makeRemotePurgePlan, makeQualifiedPurgeRemoteBinding,
   type PurgeAnnouncementV1, type PurgeRemoteBinding, type PurgeRemoteBindingV1, type RemotePurgePlan } from "./purge-remote-format.ts";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { encodeShardPacks, shardSyncRef, type ShardSyncRealm, type ShardSyncRow } from "./shard-sync-format.ts";
@@ -37,7 +37,6 @@ export interface RemotePurgePort {
   http: RemotePurgeHttp;
   source(): RemotePurgeSource;
   predecessorHeads(generation?: string): Promise<ReadonlyMap<string, string>>;
-  qualifiedCapability?: symbol;
   predecessorNamespace?(): Promise<VerifiedPurgePredecessor | undefined>;
   resolveRealm?(ref: string, head: string): ShardSyncRealm;
   history(realm: ShardSyncRealm, head: string, generation: string): Promise<ShardHistory>;
@@ -78,8 +77,6 @@ export function restrictedPurgeSuccessorFiles(realm: ShardSyncRealm, history: Sh
 async function prepare(port: RemotePurgePort) {
   const source = port.source();
   const predecessor = await port.predecessorNamespace?.();
-  const qualified = predecessor !== undefined;
-  if (qualified && !qualifiedPurgeEnabled(port.qualifiedCapability)) throw refuse("qualified purge disabled");
   const target = githubPurgeTarget(port.remote);
   // The configured qualified port checks private identity before fetching the parent.
   const namespace = predecessor ? { generation: predecessor.generation, successorGeneration: source.successor.generation,

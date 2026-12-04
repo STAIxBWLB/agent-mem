@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, makePurgeRemoteBinding, makeQualifiedPurgeRemoteBinding, testQualifiedPurgeCapability } from "../src/memory/purge-remote-format.ts";
+import { canonicalPurgeBytes, decodePurgeRemoteBinding, makePurgeAnnouncement, makePurgeRemoteBinding, makeQualifiedPurgeRemoteBinding } from "../src/memory/purge-remote-format.ts";
 import { advertisedPurgeObjects, purgePredecessorRef, purgeSuccessorRef, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
 import { compilePurgeBindingGitObjects } from "../src/memory/sync-placement-git.ts";
 import { hashJSON } from "../src/memory/generation.ts";
@@ -402,8 +402,7 @@ test("a peer two cuts behind applies the reviewed chain and rebinds directly aft
     const cold = openShardStore({ memoryDir: home, project: f.project });
     try {
       const stopped = await syncPlacementMemory(cold, { remote, visibility: async () => "private",
-        placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest },
-        undefined, undefined, undefined, undefined, testQualifiedPurgeCapability);
+        placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest });
       expect(stopped).toMatchObject({ ok: false, pushed: false, error: expect.stringContaining("pending peer purge") });
       expect(readPeerPurgeStatus(home)).toMatchObject({ status: "pending", entries: 2 });
     } finally { cold.close(); }
@@ -411,8 +410,7 @@ test("a peer two cuts behind applies the reviewed chain and rebinds directly aft
     const configured = memoryGitSync(["--git-dir", cache, "remote", "set-url", "origin", "https://github.com/fixture/private"], { cwd: home, encoding: "utf8" });
     expect(configured.status).toBe(0);
     const options = { transport, http: async () => ({ id: 20, private: true, visibility: "private", full_name: "fixture/private" }) };
-    const read = () => readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, { ...options, capability: testQualifiedPurgeCapability });
-    await expect(readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, options)).rejects.toThrow("unverified");
+    const read = () => readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, options);
     const parentRef = `refs/heads/amem-purge/${first.predecessor.epoch}`;
     for (const replacement of [undefined, firstRoot.commit]) {
       const changed = memoryGitSync(["--git-dir", remote, "update-ref", ...(replacement ? [parentRef, replacement] : ["-d", parentRef])],
@@ -436,8 +434,7 @@ test("a peer two cuts behind applies the reviewed chain and rebinds directly aft
     expect(lstatSync(join(home, `purge-successor-binding-${rebind.localEpoch}.json`)).isFile()).toBe(true);
     const reopened = openShardStore({ memoryDir: home, project: f.project });
     try {
-      expect(successorBindingForHome(home, reopened.profile)).toBeUndefined();
-      expect(successorBindingForHome(home, reopened.profile, testQualifiedPurgeCapability)?.seal).toBe(rebind.seal);
+      expect(successorBindingForHome(home, reopened.profile)?.seal).toBe(rebind.seal);
     } finally { reopened.close(); }
   } finally { f.close(); }
 }, 45_000);

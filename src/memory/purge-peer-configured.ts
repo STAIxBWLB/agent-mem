@@ -18,7 +18,7 @@ const oid = (value: string) => /^[a-f0-9]{40}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.ProcessEnv,
-  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; matchesLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void; capability?: symbol; expectedCommit?: string } = {}) {
+  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; matchesLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void; expectedCommit?: string } = {}) {
   const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git");
   const gitEnv = memoryGitEnv(ordinaryPurgeGitEnv(env), { repositoryIsolation: true, readOnlyDiagnostic: true });
   if (!placementCacheTreePrivate(cache)) return unavailable();
@@ -42,7 +42,7 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
   const identity = options.matchesLocalCut ? await readPurgeRepositoryIdentity(target, env, http) : undefined;
   const advertisement = await transport.peerAdvertisement();
   options.inspectAdvertisement?.(advertisement);
-  const qualified = qualifiedPurgeEnabled(options.capability);
+  const qualified = qualifiedPurgeEnabled();
   const active = qualified && !options.matchesLocalCut ? readSuccessorRebind(home) : undefined;
   if (active && active.remote !== digest(remote)) return unavailable();
   const objects = advertisedPurgeObjects(advertisement, qualified);
