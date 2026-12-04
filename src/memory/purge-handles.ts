@@ -1,31 +1,56 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 function refuse(cause: "open predecessor handle" | "handle proof unavailable"): never {
   throw new Error(`Purge sidecar refused (${cause}); close amem and hub processes, then run amem purge --resume.`);
 }
 
-function hasLinuxMatch(ids: ReadonlySet<string>, uid: number, deadline: number): boolean {
-  let visited = 0;
-  const bounded = () => { if (++visited > 200_000 || performance.now() >= deadline) refuse("handle proof unavailable"); };
+class LinuxHandleProofError extends Error {
+  constructor(readonly reason: "process credentials unavailable" | "same-user descriptors inaccessible" | "scan bound exceeded") {
+    super(`Purge sidecar refused (handle proof unavailable: ${reason}); close amem and hub processes, then run amem purge --resume.`);
+  }
+}
+
+/** procfs inode ownership is not a credential check. Dumpability and user namespaces can change it. */
+export function hasLinuxMatch(ids: ReadonlySet<string>, uid: number, deadline: number, procRoot = "/proc"): boolean {
+  let visited = 0, inaccessible = false;
+  const bounded = () => {
+    if (++visited > 200_000 || performance.now() >= deadline) throw new LinuxHandleProofError("scan bound exceeded");
+  };
   const departed = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
-  for (const pid of readdirSync("/proc")) {
+  const denied = (error: unknown) => ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
+  for (const pid of readdirSync(procRoot)) {
     bounded();
     if (!/^[1-9][0-9]*$/.test(pid)) continue;
-    const processDir = join("/proc", pid);
+    const processDir = join(procRoot, pid);
+    let credentials: RegExpMatchArray | null;
     try {
-      if (statSync(processDir).uid !== uid) continue;
-      const descriptors = join(processDir, "fd");
+      credentials = readFileSync(join(processDir, "status"), "utf8").match(/^Uid:[ 	]+([0-9]+)[ 	]+([0-9]+)[ 	]+([0-9]+)[ 	]+([0-9]+)[ 	]*$/m);
+    } catch (error) {
+      if (departed(error)) continue;
+      throw new LinuxHandleProofError("process credentials unavailable");
+    }
+    if (!credentials) throw new LinuxHandleProofError("process credentials unavailable");
+    if (!credentials.slice(1).some(value => Number(value) === uid)) continue;
+    const descriptors = join(processDir, "fd");
+    try {
       for (const fd of readdirSync(descriptors)) {
         bounded();
         try {
           const info = statSync(join(descriptors, fd), { bigint: true });
           if (ids.has(`${info.dev}:${info.ino}`)) return true;
-        } catch (error) { if (!departed(error)) throw error; }
+        } catch (error) {
+          if (denied(error)) inaccessible = true;
+          else if (!departed(error)) throw error;
+        }
       }
-    } catch (error) { if (!departed(error)) throw error; }
+    } catch (error) {
+      if (denied(error)) inaccessible = true;
+      else if (!departed(error)) throw error;
+    }
   }
+  if (inaccessible) throw new LinuxHandleProofError("same-user descriptors inaccessible");
   return false;
 }
 
@@ -70,6 +95,9 @@ export function assertPurgeSidecarsClosed(files: readonly string[]): void {
     if (process.platform === "linux") matched = hasLinuxMatch(ids, uid, performance.now() + 1500);
     else if (process.platform === "darwin") matched = hasMacMatch(ids, uid);
     else refuse("handle proof unavailable");
-  } catch { return refuse("handle proof unavailable"); }
+  } catch (error) {
+    if (error instanceof LinuxHandleProofError) throw error;
+    return refuse("handle proof unavailable");
+  }
   if (matched) refuse("open predecessor handle");
 }

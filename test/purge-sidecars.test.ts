@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { applyPurge, readPurgeState, resumePurge } from "../src/memory/purge-generation.ts";
 import { planPurge } from "../src/memory/purge-plan.ts";
-import { assertPurgeSidecarsClosed } from "../src/memory/purge-handles.ts";
+import { assertPurgeSidecarsClosed, hasLinuxMatch } from "../src/memory/purge-handles.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -58,7 +58,7 @@ test("replacement sidecars contain verified survivors and have no target bytes",
     try { db.run("CREATE TABLE unexpected (body TEXT)"); } finally { db.close(); }
     expect(() => revalidatePurgeSidecars(home, machine, plan)).toThrow("Purge matcher input");
     const now = revalidatePurgeSidecars(home, machine, previewPurgeMatches(home, machine, removed));
-    expect(() => buildPurgeSidecar(stage, now.find(source => source.store === "candidate")!)).toThrow("schema");
+    expect(() => buildPurgeSidecar(stage, now.find(source => source.store === "candidate")!)).toThrow("unsupported database schema");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -126,3 +126,28 @@ test("sidecar cut refuses open predecessor handles at seal and swap and recovers
     f.close();
   }
 }, 30_000);
+
+test("Linux handle proof filters by status UID and fails closed on inaccessible same-user fds", () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-proc-fixture-")));
+  const uid = process.getuid!(), foreign = uid + 1;
+  const denied = join(root, "1", "fd"), read = fs.readdirSync;
+  const spy = spyOn(fs, "readdirSync").mockImplementation(((path: string, options?: unknown) => {
+    if (path === denied) throw Object.assign(new Error("fixture denied"), { code: "EACCES" });
+    return Reflect.apply(read, fs, [path, options]);
+  }) as typeof fs.readdirSync);
+  try {
+    mkdirSync(join(root, "1"), { mode: 0o700 });
+    const status = join(root, "1", "status");
+    writeFileSync(status, `Uid:\t${foreign}\t${foreign}\t${foreign}\t${foreign}\n`);
+    const scan = (ids = new Set<string>()) => hasLinuxMatch(ids, uid, performance.now() + 1500, root);
+    expect(scan()).toBe(false);
+    writeFileSync(status, `Uid:\t${foreign}\t${uid}\t${foreign}\t${foreign}\n`);
+    expect(() => scan()).toThrow("same-user descriptors inaccessible");
+    mkdirSync(join(root, "2", "fd"), { recursive: true, mode: 0o700 });
+    writeFileSync(join(root, "2", "status"), `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
+    const file = join(root, "2", "fd", "3");
+    writeFileSync(file, "");
+    const identity = fs.statSync(file, { bigint: true });
+    expect(scan(new Set([`${identity.dev}:${identity.ino}`]))).toBe(true);
+  } finally { spy.mockRestore(); rmSync(root, { recursive: true, force: true }); }
+});

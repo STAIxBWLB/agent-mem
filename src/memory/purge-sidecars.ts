@@ -12,6 +12,9 @@ const maximumRows = 4_000_000;
 const unavailable = (): never => {
   throw new Error("Purge sidecar schema, source or rebuilt data could not be verified; close its readers and run amem purge with a fresh preview.");
 };
+class PurgeSidecarSchema extends Error {
+  constructor() { super("Purge sidecar refused (unsupported database schema); open the project once with the current amem, then run amem purge to preview again."); }
+}
 type SqlRow = Record<string, SQLQueryBindings>;
 type SchemaRow = { type: string; name: string; tbl_name: string; sql: string | null };
 
@@ -26,10 +29,10 @@ function assertSchema(source: Database, target: Database, table: string): Set<st
   const expected = new Map(schema(target).map(row => [row.name, canonicalJSON(row)]));
   const names = new Set<string>();
   for (const row of schema(source)) {
-    if (expected.get(row.name) !== canonicalJSON(row)) return unavailable();
+    if (expected.get(row.name) !== canonicalJSON(row)) throw new PurgeSidecarSchema();
     names.add(row.name);
   }
-  if (!names.has(table)) return unavailable();
+  if (!names.has(table)) throw new PurgeSidecarSchema();
   return names;
 }
 function scan(query: Iterable<SqlRow>) {
@@ -136,6 +139,9 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
     renameSync(seed, result);
     fsyncDirectory(stage);
     return result;
-  } catch { return unavailable(); }
+  } catch (error) {
+    if (error instanceof PurgeSidecarSchema) throw error;
+    return unavailable();
+  }
   finally { rmSync(scratch, { recursive: true, force: true }); }
 }
