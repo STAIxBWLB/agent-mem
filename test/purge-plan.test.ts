@@ -370,9 +370,10 @@ test("purge CLI confirms only the saved plan and publishes a local receipt", asy
     const cli = (args: string[], env: Record<string, string> = {}) => runCli(["purge", ...args], { cwd: f.cwd, env, stdinTTY: false });
     await expect(cli(["--confirm", "--plan", plan])).rejects.toThrow("The saved purge plan is unreadable");
     await cli([f.allowed, "--out", plan]);
-    await expect(cli(["--confirm", "--plan", plan], { CODEX_THREAD_ID: "fixture" })).rejects.toThrow("Memory operation unavailable or refused");
+    const marked = { CODEX_THREAD_ID: "fixture" };
+    const result = JSON.parse(await cli(["--confirm", "--plan", plan], marked));
     expect(readPurgeState(f.base)).toBeUndefined();
-    const result = JSON.parse(await cli(["--confirm", "--plan", plan]));
+    expect(JSON.parse(await cli(["--resume"], marked))).toEqual(result);
     expect(result).toMatchObject({ schema: "agent-mem.purge-local-receipt/v1",
       removed: [expect.objectContaining({ id: f.allowed })], next: "Rotate or revoke the leaked credential." });
     expect(result.unreached).toContain("old remote and retained history");

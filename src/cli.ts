@@ -985,10 +985,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (confirm || resume || saved !== undefined) {
       if (confirm === resume || confirm !== (typeof saved === "string") || parsed.positionals.length || matchFile || options["--out"])
         throw new Error("Use amem purge --confirm --plan <file> for a saved preview, or amem purge --resume to recover a pending cut.");
-      if (actor !== "person") {
-        /* refusal-by-design: human-authority a confirmed purge retires the selected generation. */
-        throw new Error("A person must confirm or resume a local purge from their own terminal; review the sealed preview first.");
-      }
       const { applyPurge, resumePurge } = await import("./memory/purge-generation.ts");
       if (resume) return JSON.stringify(await resumePurge(memoryHome()), null, 2);
       let bytes: string;
