@@ -2,12 +2,12 @@ import { createHash } from "node:crypto";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
-import { purgeSuccessorRef, type PeerPurgeReadPort, type PendingPurge } from "./purge-peer.ts";
+import { purgePredecessorRef, purgeSuccessorRef, type PeerPurgeReadPort, type PendingPurge } from "./purge-peer.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { ShardHistoryAuditor, type ShardHistory } from "./shard-sync-history.ts";
 import { decodePlacementDescriptor } from "./sync-placement-format.ts";
 import { compilePlacementGitObjects } from "./sync-placement-git.ts";
-import { shardSyncRef, type ShardSyncRealm } from "./shard-sync-format.ts";
+import type { ShardSyncRealm } from "./shard-sync-format.ts";
 
 const unavailable = (): never => {
   throw new Error("Peer purge proof objects are unavailable; run amem purge remote --peer --out to verify the announcement again.");
@@ -47,6 +47,11 @@ export function peerPurgeObjects(home: string, reader: PeerObjectReader): PeerPu
     return descriptor.scope === "user" ? { scope: "user" } : { scope: "project", key: descriptor.key };
   };
   const realmId = (realm: ShardSyncRealm) => realm.scope === "user" ? "user" : createHash("sha256").update(realm.key).digest("hex");
+  const matchesPredecessor = (ref: string, id: string) => {
+    if (purgePredecessorRef(id) === ref) return true;
+    const generation = /^refs\/heads\/amem-next\/([a-f0-9]{32})\//.exec(ref)?.[1];
+    return generation !== undefined && purgePredecessorRef(id, generation) === ref;
+  };
   const audit = (realm: ShardSyncRealm, generation: string) => new ShardHistoryAuditor({ realm, generation, placement: true, publicPrune: true,
     git: args => reader.git(args), blob: (object, path) => reader.blob(object, path), object: (object, type) => reader.object(object, type) });
   return {
@@ -68,14 +73,14 @@ export function peerPurgeObjects(home: string, reader: PeerObjectReader): PeerPu
     },
     async verifyPredecessor(ref, id, generation, retained, tip) {
       const realm = await identify(tip);
-      if (shardSyncRef(realm) !== ref || realmId(realm) !== id) return false;
+      if (!matchesPredecessor(ref, id) || realmId(realm) !== id) return false;
       const auditor = audit(realm, generation);
       if ((await auditor.history(tip)).version !== "v3") return false;
       return retained === null || await auditor.verifiedAncestor(retained, tip);
     },
     async verifyPublishedSnapshot(ref, id, tip, successor, pending) {
       const realm = await identify(tip);
-      if (!reader.verifySnapshot || shardSyncRef(realm) !== ref || realmId(realm) !== id) return false;
+      if (!reader.verifySnapshot || !matchesPredecessor(ref, id) || realmId(realm) !== id) return false;
       return reader.verifySnapshot(realm, await audit(realm, pending.binding.predecessor.generation).history(tip), successor, pending);
     },
     async verifySuccessor(ref, head, advertisedHead, pending) {

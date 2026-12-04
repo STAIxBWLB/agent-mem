@@ -47,7 +47,7 @@ export function purgeRemoteGit(remote: string, env = process.env, fixture = fals
       return heads(["refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"]);
     },
     async fetchPeerObjects<T>(ids: readonly string[], read: (dir: string) => Promise<T>): Promise<T> {
-      if (!ids.length || ids.length > 513 || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) return unavailable();
+      if (!ids.length || ids.length > 528 || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) return unavailable();
       const dir = mkdtempSync(join(tmpdir(), "amem-peer-proof-"));
       try {
         git(dir, ["init", "--bare", "--object-format=sha1", "--template="]);
@@ -56,9 +56,16 @@ export function purgeRemoteGit(remote: string, env = process.env, fixture = fals
         return await read(dir);
       } finally { rmSync(dir, { recursive: true, force: true }); }
     },
-    async predecessorHeads() {
-      const result = heads(["refs/heads/amem/u", "refs/heads/amem/p/*"]);
-      if ([...result.keys()].some(ref => ref !== "refs/heads/amem/u" && !ref.startsWith("refs/heads/amem/p/"))) return unavailable();
+    async predecessorHeads(generation?: string) {
+      if (generation !== undefined && !/^[a-f0-9]{32}$/.test(generation)) return unavailable();
+      const result = heads(generation
+        ? [`refs/heads/amem-next/${generation}/u`, `refs/heads/amem-next/${generation}/p/*`]
+        : ["refs/heads/amem/u", "refs/heads/amem/p/*"]);
+      const prefix = generation ? `refs/heads/amem-next/${generation}/` : "refs/heads/amem/";
+      if ([...result.keys()].some(ref => generation
+        ? !new RegExp(`^refs/heads/amem-next/${generation}/(?:u|p/[a-f0-9]{64})$`).test(ref)
+        : ref !== "refs/heads/amem/u" && !/^refs\/heads\/amem\/p\/[a-f0-9]{16}$/.test(ref))) return unavailable();
+      if (!generation && [...result.keys()].some(ref => !ref.startsWith(prefix))) return unavailable();
       return result;
     },
     async readRef(ref: string) {
@@ -84,9 +91,14 @@ export function purgeRemoteGit(remote: string, env = process.env, fixture = fals
 }
 
 /** The only App-authenticated Git operation. Credentials never enter argv or disk. */
-export async function deleteExactPurgeHeads(remote: string, token: string, heads: readonly { ref: string; oid: string }[], fixture = false): Promise<void> {
+export async function deleteExactPurgeHeads(remote: string, token: string, heads: readonly { ref: string; oid: string }[], fixture = false, predecessorGeneration?: string): Promise<void> {
+  const allowed = predecessorGeneration === undefined
+    ? (ref: string) => /^refs\/heads\/amem\/(?:u|p\/[a-f0-9]{16})$/.test(ref)
+    : (ref: string) => /^[a-f0-9]{32}$/.test(predecessorGeneration)
+      && ref.startsWith(`refs/heads/amem-next/${predecessorGeneration}/`)
+      && new RegExp(`^refs/heads/amem-next/${predecessorGeneration}/(?:u|p/[a-f0-9]{64})$`).test(ref);
   if (!heads.length || heads.length > 256 || !heads.every(({ ref, oid }) =>
-    /^refs\/heads\/amem\/(?:u|p\/[a-f0-9]{16})$/.test(ref) && /^[a-f0-9]{40}$/.test(oid))
+    allowed(ref) && /^[a-f0-9]{40}$/.test(oid))
     || new Set(heads.map(head => head.ref)).size !== heads.length
     || !/^[A-Za-z0-9_=-]{20,512}$/.test(token)
     || !(fixture || /^https:\/\/github\.com\/[a-z0-9-]+\/[a-z0-9_.-]+\.git$/.test(remote))) return unavailable();

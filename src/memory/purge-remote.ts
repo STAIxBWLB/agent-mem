@@ -2,13 +2,22 @@ import { createHash } from "node:crypto";
 import { remotePurgeRefusal as refuse } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { canonicalPurgeBytes, decodeRemotePurgePlan, makePurgeAnnouncement, makePurgeRemoteBinding,
-  makeRemotePurgePlan, type PurgeAnnouncementV1, type PurgeRemoteBindingV1, type RemotePurgePlan } from "./purge-remote-format.ts";
+  makeRemotePurgePlan, makeQualifiedPurgeRemoteBinding, qualifiedPurgeEnabled,
+  type PurgeAnnouncementV1, type PurgeRemoteBinding, type PurgeRemoteBindingV1, type RemotePurgePlan } from "./purge-remote-format.ts";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "./purge-remote-fence.ts";
 import { encodeShardPacks, shardSyncRef, type ShardSyncRealm, type ShardSyncRow } from "./shard-sync-format.ts";
 import type { ShardHistory } from "./shard-sync-history.ts";
 import { PLACEMENT_DESCRIPTOR_SCHEMA, PLACEMENT_FORMAT } from "./sync-placement-format.ts";
 import { compilePlacementGitObjects, compilePurgeBindingGitObjects, type PlacementGitObjects } from "./sync-placement-git.ts";
 
+export interface VerifiedPurgePredecessor {
+  generation: string;
+  retiredGenerations: readonly string[];
+  bindingCommit: string;
+  predecessorEpoch: string;
+  binding: PurgeRemoteBinding;
+  record: import("./purge-rebind.ts").SuccessorRebindPlan;
+}
 export interface RemotePurgeSource {
   localReceipt: string;
   predecessor: PurgeRemoteBindingV1["predecessor"];
@@ -27,7 +36,9 @@ export interface RemotePurgePort {
   env: Readonly<Record<string, string | undefined>>;
   http: RemotePurgeHttp;
   source(): RemotePurgeSource;
-  predecessorHeads(): Promise<ReadonlyMap<string, string>>;
+  predecessorHeads(generation?: string): Promise<ReadonlyMap<string, string>>;
+  qualifiedCapability?: symbol;
+  predecessorNamespace?(): Promise<VerifiedPurgePredecessor | undefined>;
   resolveRealm?(ref: string, head: string): ShardSyncRealm;
   history(realm: ShardSyncRealm, head: string, generation: string): Promise<ShardHistory>;
   readRef(ref: string): Promise<string | undefined>;
@@ -36,7 +47,7 @@ export interface RemotePurgePort {
 }
 
 const key = (realm: ShardSyncRealm) => realm.scope === "user" ? "user" : createHash("sha256").update(realm.key).digest("hex");
-const bindingRef = (binding: PurgeRemoteBindingV1) => `refs/heads/amem-purge/${binding.predecessor.epoch}`;
+const bindingRef = (binding: PurgeRemoteBinding) => `refs/heads/amem-purge/${binding.predecessor.epoch}`;
 const successorRef = (generation: string, realm: string) => `refs/heads/amem-next/${generation}/${realm === "user" ? "u" : `p/${realm}`}`;
 const sortedHeads = (heads: ReadonlyMap<string, string>) => canonicalJSON([...heads].sort(([a], [b]) => a.localeCompare(b)));
 
@@ -65,24 +76,36 @@ export function restrictedPurgeSuccessorFiles(realm: ShardSyncRealm, history: Sh
 }
 
 async function prepare(port: RemotePurgePort) {
+  const source = port.source();
+  const predecessor = await port.predecessorNamespace?.();
+  const qualified = predecessor !== undefined;
+  if (qualified && !qualifiedPurgeEnabled(port.qualifiedCapability)) throw refuse("qualified purge disabled");
   const target = githubPurgeTarget(port.remote);
-  // Establish positive private visibility and valid rules before any Git network operation.
-  const firstFence = await verifyRemotePurgeFence(target, port.env, port.http, []);
-  const source = port.source(), heads = await port.predecessorHeads();
+  // The configured qualified port checks private identity before fetching the parent.
+  const namespace = predecessor ? { generation: predecessor.generation, successorGeneration: source.successor.generation,
+    bindingEpoch: source.predecessor.epoch, retiredGenerations: predecessor.retiredGenerations } : undefined;
+  const firstFence = await verifyRemotePurgeFence(target, port.env, port.http, [], undefined, namespace);
+  if (predecessor && firstFence.repository !== predecessor.record.repository) throw refuse("qualified predecessor proof");
+  const heads = await port.predecessorHeads(predecessor?.generation);
   source.assertCurrent();
-  const byRef = new Map(source.realms.map(realm => [shardSyncRef(realm), realm]));
+  const byRef = new Map(source.realms.map(realm => [predecessor ? `refs/heads/amem-next/${predecessor.generation}/${realm.scope === "user" ? "u" : `p/${key(realm)}`}` : shardSyncRef(realm), realm]));
   if (!heads.size || heads.size > 256 || byRef.size !== source.realms.length)
     throw refuse("coverage or policy unverified");
   const announcement = makePurgeAnnouncement(source.removed), omitted = new Map(announcement.removed.map(row => [row.id, row.rowHash]));
+  const priorRemoved = new Set(predecessor?.record.removed.map(row => row.id));
   const snapshots = new Map<string, PlacementGitObjects>(), realms: PurgeRemoteBindingV1["realms"] = [];
   let total = 0;
   for (const [oldRef, old] of [...heads].sort(([a], [b]) => a.localeCompare(b))) {
     const realm = byRef.get(oldRef) ?? port.resolveRealm?.(oldRef, old);
-    if (!realm || shardSyncRef(realm) !== oldRef) throw refuse("coverage or policy unverified");
+    const expectedRef = realm && (predecessor
+      ? `refs/heads/amem-next/${predecessor.generation}/${realm.scope === "user" ? "u" : `p/${key(realm)}`}`
+      : shardSyncRef(realm));
+    if (!realm || expectedRef !== oldRef) throw refuse("coverage or policy unverified");
     let history: ShardHistory;
-    try { history = await port.history(realm, old, source.predecessor.generation); }
+    try { history = await port.history(realm, old, predecessor?.generation ?? source.predecessor.generation); }
     catch { throw refuse("coverage or policy unverified"); }
     source.assertCurrent();
+    if ([...history.rows.keys()].some(id => priorRemoved.has(id))) throw refuse("rebind proof differs");
     const files = restrictedPurgeSuccessorFiles(realm, history, omitted, row => source.permits(row));
     for (const bytes of files.values()) total += bytes.length;
     if (total > 80 * 1024 * 1024) throw refuse("coverage or policy unverified");
@@ -92,16 +115,27 @@ async function prepare(port: RemotePurgePort) {
   }
   realms.sort((a, b) => a.realm.localeCompare(b.realm));
   const branches = [...heads.keys()].map(ref => ref.slice("refs/heads/".length));
+  const protectedRefs = predecessor ? [
+    ...realms.map(item => `amem-next/${source.successor.generation}/${item.realm === "user" ? "u" : `p/${item.realm}`}`),
+    `amem-purge/${source.predecessor.epoch}`,
+  ] : undefined;
   const check = async () => {
     source.assertCurrent();
-    const proof = await verifyRemotePurgeFence(target, port.env, port.http, branches);
-    if (canonicalJSON(proof) !== canonicalJSON(firstFence) || sortedHeads(await port.predecessorHeads()) !== sortedHeads(heads))
+    const currentPredecessor = await port.predecessorNamespace?.();
+    if (canonicalJSON(currentPredecessor) !== canonicalJSON(predecessor)) throw refuse("approved inputs changed");
+    const proof = await verifyRemotePurgeFence(target, port.env, port.http, branches, undefined,
+      namespace ? { ...namespace, protectedRefs } : undefined);
+    if (canonicalJSON(proof) !== canonicalJSON(firstFence) || sortedHeads(await port.predecessorHeads(predecessor?.generation)) !== sortedHeads(heads))
       throw refuse("approved inputs changed");
     source.assertCurrent();
   };
   await check();
-  const binding = makePurgeRemoteBinding({ repository: firstFence.repository, predecessor: source.predecessor,
-    successor: source.successor, announcement: hashJSON(announcement), realms });
+  const binding = predecessor
+    ? makeQualifiedPurgeRemoteBinding({ repository: firstFence.repository, predecessor: source.predecessor,
+      successor: source.successor, announcement: hashJSON(announcement), realms,
+      parent: { bindingCommit: predecessor.bindingCommit, predecessorEpoch: predecessor.predecessorEpoch } })
+    : makePurgeRemoteBinding({ repository: firstFence.repository, predecessor: source.predecessor,
+      successor: source.successor, announcement: hashJSON(announcement), realms });
   const root = compilePurgeBindingGitObjects(canonicalPurgeBytes(announcement), canonicalPurgeBytes(binding));
   const plan = makeRemotePurgePlan({ localReceipt: source.localReceipt, policy: source.policy, writerProof: source.writerProof,
     fence: firstFence.fence, announcement, binding, bindingCommit: root.commit });
