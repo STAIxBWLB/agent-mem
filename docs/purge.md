@@ -19,6 +19,14 @@ amem sync
 
 What this does **not** do: the authored row stays in the local log and the sync remote's Git history. Its text can remain in derived indexes even after rebuilding or vacuuming. `amem doctor` shows a `masked` row with the forget and prune counts as a reminder.
 
+## Confirm a local placement purge
+
+On an active placement home, preview an exact curated purge with `amem purge <full-entry-id> --out purge-plan.json`. Review the sealed removal closure and the unreached locations. Before confirming, upgrade the writers and raise the curated and sync reader floors using `amem formats raise`. Close cooperating readers and writers, then run `amem purge --confirm --plan purge-plan.json`.
+
+The cut replays surviving bytes into a new local generation and rebuilds its indexes. The publication block persists for the manual remote move below. Capture and candidate matches can be previewed with `--match-file`. Their deletion requires the separately reviewed sidecar stage. Unverified caches and historical copies are listed as unreached.
+
+If interrupted, keep the home closed and run `amem purge --resume`. An incomplete stage with no install is discarded and requires a fresh preview. Once the successor epoch is installed, recovery finishes the exact recorded replacement. The receipt directs you to rotate or revoke the credential.
+
 ## 3. Local bytes, if they must go
 
 **Default: accept that the masked row stays on disk.** Steps 1 and 2 revoke or rotate the credential and mask the curated entry. Reported machine-local capture, candidate and work copies remain until handled in step 4. Rebuilding the home is lossy, and in a home that holds more than one project it puts every other project at risk. Do the rebuild below only if the bytes must leave this machine, and only after you have accepted the losses it lists.

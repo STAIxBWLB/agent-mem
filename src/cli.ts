@@ -979,8 +979,24 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (sub === "purge") {
-    const { planPurge } = await import("./memory/purge-plan.ts");
+    const { decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
+    const confirm = options["--confirm"] === true, resume = options["--resume"] === true, saved = options["--plan"];
+    if (confirm || resume || saved !== undefined) {
+      if (confirm === resume || confirm !== (typeof saved === "string") || parsed.positionals.length || matchFile || options["--out"])
+        throw new Error("Use amem purge --confirm --plan <file> for a saved preview, or amem purge --resume to recover a pending cut.");
+      if (actor !== "person") {
+        /* refusal-by-design: human-authority a confirmed purge retires the selected generation. */
+        throw new Error("A person must confirm or resume a local purge from their own terminal; review the sealed preview first.");
+      }
+      const { applyPurge, resumePurge } = await import("./memory/purge-generation.ts");
+      if (resume) return JSON.stringify(await resumePurge(memoryHome()), null, 2);
+      let bytes: string;
+      try { bytes = readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, PURGE_PLAN_MAX_BYTES); }
+      catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge with the full entry ID and a new --out file."); }
+      const confirmed = administrative(decodePurgePlan(bytes));
+      return JSON.stringify(await applyPurge(memoryHome(), confirmed), null, 2);
+    }
     const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
     const out = options["--out"];
     if (typeof out === "string") {

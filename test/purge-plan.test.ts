@@ -14,12 +14,14 @@ import { searchFileName } from "../src/memory/search-fts.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
-import { readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
+import { applyPurge, resumePurge, readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
 import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { openShardStore } from "../src/memory/store.ts";
+import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
+import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -214,7 +216,13 @@ test("purge replay stages verified survivors under the pending barrier and prese
   try {
     const activated = await activateSyncPlacement(f.options("apply"));
     expect(activated.active).toBe(true);
-    const directories = previewSyncPlacementSources(f.home).directories;
+    const captured = previewSyncPlacementSources(f.home), directories = captured.directories;
+    const held = [...captured.rows.values()].find(({ row }) => row.id === f.ids.declined)!;
+    await withPlacementActivationFences(f.home, directories, async (mutation) => {
+      appendPlacementEvent(f.home, captured.activeHead!, {
+        kind: "hold", reason: "person-local", requestId: "2".repeat(64), effectHash: "3".repeat(64), key: held.key, sourcePlacement: held.sourcePlacement,
+      }, captured.activeHead!, { mutation, assertCurrent: () => assertMutationHandle(mutation, f.home) });
+    });
     const plan = planPurge(f.home, { entryId: f.ids.project! });
     const successor = { generation: "e".repeat(32) };
     let stages = 0;
@@ -271,6 +279,9 @@ test("purge replay stages verified survivors under the pending barrier and prese
     expect(staged.replacement).toMatchObject({ intentSeal: staged.state.seal, nonce: staged.state.successor.nonce,
       remove: plan.remove, next: "Rotate or revoke the leaked credential." });
     expect(staged.replacement.epochHash).not.toBe(plan.source.epoch);
+    expect(readPlacementProjection(join(root, "install"), staged.replacement.epochHash).states).toEqual([
+      expect.objectContaining({ key: held.key, held: true, reasons: ["person-local"], attempts: [] }),
+    ]);
     const receipt = join(root, "replacement.json");
     expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
     const sealed = readFileSync(receipt, "utf8");
@@ -292,4 +303,81 @@ test("purge replay stages verified survivors under the pending barrier and prese
       expect(after[path]).toEqual(old);
     }
   } finally { f.close(); }
+}, 30_000);
+
+
+test("local purge resumes through the commit steps and retires the predecessor artifacts", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base;
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    const approved = planPurge(home, { entryId: f.allowed });
+    const crash = (point: string) => ({ checkpoint(at: string) { if (point === at) throw Error(`crash at ${point}`); } });
+
+    for (const point of ["intent", "before-seal"] as const) {
+      await expect(applyPurge(home, approved, crash(point))).rejects.toThrow(`crash at ${point}`);
+      expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+      expect(await resumePurge(home)).toMatchObject({ discarded: true });
+      expect(readPurgeState(home)).toBeUndefined();
+    }
+
+    await expect(applyPurge(home, approved, crash("after-seal"))).rejects.toThrow("crash at after-seal");
+    const replacement = readPurgeReplacement(home);
+    for (const point of ["epoch", "data", "locator", "active", "shards", "selector", "retire", "cleanup"] as const) {
+      if (point === "selector") {
+        const module = new URL("../src/memory/purge-generation.ts", import.meta.url).href;
+        const code = `const { resumePurge } = await import(${JSON.stringify(module)});
+await resumePurge(${JSON.stringify(home)}, { checkpoint(point) {
+  if (point === "selector") { console.log(point); process.kill(process.pid, "SIGKILL"); }
+} });`;
+        const child = Bun.spawnSync([process.execPath, "-e", code], { cwd: f.cwd, env: f.env, stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+        expect(child.exitCode).not.toBe(0);
+        expect(child.stdout.toString(), child.stderr.toString()).toContain("selector");
+      } else await expect(resumePurge(home, crash(point))).rejects.toThrow(`crash at ${point}`);
+      expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+      expect(readPurgeReplacement(home)).toEqual(replacement);
+    }
+    await expect(resumePurge(home, crash("stage-cleaned"))).rejects.toThrow("crash at stage-cleaned");
+    expect(() => openShardStore({ memoryDir: home, project: f.project })).toThrow("local purge is pending");
+    const completed = await resumePurge(home);
+    expect(completed).toMatchObject({ epochHash: replacement.epochHash, removed: approved.remove,
+      next: "Rotate or revoke the leaked credential." });
+    expect(readPurgeState(home)).toBeUndefined();
+    expect(await resumePurge(home)).toEqual(completed);
+    expect(approved.source.epoch).not.toBe(replacement.epochHash);
+    const current = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      expect(current.get(f.allowed)).toBeUndefined();
+      expect(current.get(f.declined)?.id).toBe(f.declined);
+    } finally { current.close(); }
+    expect(lstatSync(join(home, "purge-publication-block.json")).isFile()).toBe(true);
+    expect(() => lstatSync(join(home, `purge-stage-${current.profile.generation}`))).toThrow();
+  } finally { f.close(); }
+}, 30_000);
+
+test("purge CLI confirms only the saved plan and publishes a local receipt", async () => {
+  const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
+  try {
+    process.env.AMEM_HOME = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    const plan = join(f.root, "purge-fixture.json");
+    const cli = (args: string[], env: Record<string, string> = {}) => runCli(["purge", ...args], { cwd: f.cwd, env, stdinTTY: false });
+    await expect(cli(["--confirm", "--plan", plan])).rejects.toThrow("The saved purge plan is unreadable");
+    await cli([f.allowed, "--out", plan]);
+    await expect(cli(["--confirm", "--plan", plan], { CODEX_THREAD_ID: "fixture" })).rejects.toThrow("Memory operation unavailable or refused");
+    expect(readPurgeState(f.base)).toBeUndefined();
+    const result = JSON.parse(await cli(["--confirm", "--plan", plan]));
+    expect(result).toMatchObject({ schema: "agent-mem.purge-local-receipt/v1",
+      removed: [expect.objectContaining({ id: f.allowed })], next: "Rotate or revoke the leaked credential." });
+    expect(result.unreached).toContain("old remote and retained history");
+  } finally {
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    f.close();
+  }
 }, 30_000);

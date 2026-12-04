@@ -4,6 +4,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
+
+
 ### Docs
 
 - `docs/contracts.md` states the decided placement-sync event-loop bound (about 1.1 to 1.3 s on the 4,000-row fixture) and the atomic units that set it. Refs #462.

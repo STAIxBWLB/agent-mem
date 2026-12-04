@@ -1,29 +1,32 @@
 import { Database } from "bun:sqlite";
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import { types } from "node:util";
 import { amemReaderVersion, assertPurgeFormatFloors } from "./formats.ts";
 import { canonicalJSON, fsyncDirectory, generationDescriptor, hashJSON, LOCAL_METADATA_MAX_BYTES, readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { realPath } from "./platform.ts";
-import { withPurgePlacementFences } from "./sync-placement-activation-locks.ts";
+import { withPlacementActivationFences, withPurgePlacementFences, writePurgePublicationBlock } from "./sync-placement-activation-locks.ts";
 import type { MutationHandle } from "./mutation.ts";
-import { PURGE_INTENT_FILE, PURGE_PENDING, purgePending } from "./purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePending, purgePublicationRefusal } from "./purge-intent.ts";
 import { indexFileName } from "./index-file.ts";
 import { searchFileName } from "./search-fts.ts";
 import { readMigrationSources } from "./migrate.ts";
 import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
 import { publicPruneViewHash, readPublicPruneViewForActivation, type PublicPruneViewV1 } from "./public-prune-view.ts";
-import { revalidatePurgePlan, type PurgePreview } from "./purge-plan.ts";
+import { decodePurgePlan, revalidatePurgePlan, type PurgePreview } from "./purge-plan.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { PLACEMENT_FORMAT, validatePlacementBaseV2, validatePlacementShards } from "./sync-placement-format.ts";
 import { previewSyncPlacementSources } from "./sync-placement-capture.ts";
-import { PLACEMENT_ACTIVE_FENCE_SCHEMA, PLACEMENT_EPOCH_SCHEMA, placementEpochHash, type PlacementEpoch } from "./sync-placement-journal-format.ts";
-import { preparePlacementEpoch } from "./sync-placement-journal-storage.ts";
+import { invalidateCuratedCaches } from "./curated-cache-state.ts";
+import { PLACEMENT_ACTIVE_FENCE_SCHEMA, PLACEMENT_EPOCH_SCHEMA, placementEpochHash, placementKeyId, type PlacementEpoch } from "./sync-placement-journal-format.ts";
+import { appendPlacementEvent, preparePlacementEpoch, readPlacementJournal } from "./sync-placement-journal-storage.ts";
+import { rebuildPlacementProjection, type PlacementProjectedState } from "./sync-placement-projection.ts";
 import { planSyncPlacementActivation } from "./sync-placement-plan.ts";
-import { SYNC_PLACEMENT_WRITER_ROOTS_FILE, writeSyncPlacementWriterRoots } from "./sync-placement-writer-roots.ts";
+import { planSyncPlacementWriterRoots, SYNC_PLACEMENT_WRITER_ROOTS_FILE, writeSyncPlacementWriterRoots } from "./sync-placement-writer-roots.ts";
+import { readSetupWriterRoots } from "../setup-writer-roots.ts";
 import { measureSyncPlacementWriters } from "./sync-placement-writers.ts";
 import { acquireMutation, assertMutationHandle } from "./mutation.ts";
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -299,6 +302,7 @@ export interface PurgeReplacementReceipt {
   epochHash: string;
   predecessor: Record<typeof PREDECESSOR_PATHS[number], string>;
   artifacts: PurgeReplayFile[];
+  predecessorCurated: PurgeReplayFile[];
   remove: PurgePreview["remove"];
   next: typeof ROTATE;
   seal: string;
@@ -312,21 +316,26 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     const directory = lstatSync(root, { bigint: true });
     if (!directory.isDirectory() || directory.uid !== BigInt(process.getuid?.() ?? -1) || (directory.mode & 0o077n) !== 0n) return unavailable();
     const text = readPrivatePurgeText(join(root, REPLACEMENT_FILE), LOCAL_METADATA_MAX_BYTES);
-    const row = record(JSON.parse(text), ["schema", "phase", "intentSeal", "nonce", "epochHash", "predecessor", "artifacts", "remove", "next", "seal"]);
+    const row = record(JSON.parse(text), ["schema", "phase", "intentSeal", "nonce", "epochHash", "predecessor", "artifacts", "predecessorCurated", "remove", "next", "seal"]);
     const epochHash = hex(row.epochHash, HASH);
     if (row.schema !== REPLACEMENT_SCHEMA || row.phase !== "staged" || row.intentSeal !== state.seal || row.nonce !== state.successor.nonce
       || epochHash === state.source.epoch || row.next !== ROTATE || !Array.isArray(row.artifacts) || !Array.isArray(row.remove)
-      || row.artifacts.length === 0 || row.artifacts.length > 4096 || row.remove.length === 0) return unavailable();
+      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096 || row.remove.length === 0) return unavailable();
     const prior = record(row.predecessor, PREDECESSOR_PATHS);
     const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [path, hex(prior[path], HASH)])) as PurgeReplacementReceipt["predecessor"];
-    const paths = new Set<string>(), ids = new Set<string>();
-    const artifacts = row.artifacts.map(value => {
-      const { path, bytes, hash } = record(value, ["path", "bytes", "hash"]);
-      if (typeof path !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/.test(path)
-        || paths.has(path) || path === REPLACEMENT_FILE || typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return unavailable();
-      paths.add(path);
-      return { path, bytes, hash: hex(hash, HASH) };
-    });
+    const ids = new Set<string>();
+    const decodeArtifacts = (values: unknown[], accepts: (path: string) => boolean) => {
+      const paths = new Set<string>();
+      return values.map(value => {
+        const { path, bytes, hash } = record(value, ["path", "bytes", "hash"]);
+        if (typeof path !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*$/.test(path)
+          || paths.has(path) || !accepts(path) || typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 0) return unavailable();
+        paths.add(path);
+        return { path, bytes, hash: hex(hash, HASH) };
+      });
+    };
+    const artifacts = decodeArtifacts(row.artifacts, path => path !== REPLACEMENT_FILE);
+    const predecessorCurated = decodeArtifacts(row.predecessorCurated, curatedArtifact);
     const remove = row.remove.map(value => {
       const { id, rowHash } = record(value, ["id", "rowHash"]), entryId = hex(id, ID);
       if (ids.has(entryId)) return unavailable();
@@ -334,7 +343,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
       return { id: entryId, rowHash: hex(rowHash, HASH) };
     });
     const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
-      nonce: state.successor.nonce, epochHash, predecessor, artifacts, remove, next: ROTATE };
+      nonce: state.successor.nonce, epochHash, predecessor, artifacts, predecessorCurated, remove, next: ROTATE };
     if (row.seal !== hashJSON(body)) return unavailable();
     const receipt = { ...body, seal: row.seal };
     if (text !== canonicalJSON(receipt) + "\n" || artifactStamp(lstatSync(root, { bigint: true })) !== artifactStamp(directory)
@@ -343,8 +352,29 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
   } catch { return unavailable(); }
 }
 
+function carryPurgeHolds(install: string, epochHash: string, receipt: ReturnType<typeof revalidatePurgePlan>,
+  verified: ReturnType<typeof previewSyncPlacementSources>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
+  const omitted = new Set(receipt.plan.remove.map(row => row.id));
+  const survivors = new Map([...verified.rows.values()].map(row => [placementKeyId(row.key), row]));
+  let head = epochHash;
+  for (const state of states) {
+    if (!state.held || omitted.has(state.key.id)) continue;
+    const row = survivors.get(placementKeyId(state.key));
+    if (!row || row.sourcePlacement !== state.sourcePlacement) {
+      /* refusal-by-design: operator-knowledge an unmapped hold needs a reviewed preservation proof. */
+      throw new Error("Local purge cannot map a surviving hold to the successor; keep the home closed and review the hold with amem doctor.");
+    }
+    for (const reason of state.reasons) {
+      const proof = hashJSON(["agent-mem.purge-hold/v1", receipt.plan.seal, epochHash, state.key, reason]);
+      const { record } = appendPlacementEvent(install, epochHash, { kind: "hold", reason, key: state.key,
+        sourcePlacement: state.sourcePlacement, requestId: proof, effectHash: proof }, head, options);
+      head = record.seal;
+    }
+  }
+}
+
 function stageReplacement(root: string, state: PurgeState, current: ReturnType<typeof revalidatePurgePlan>,
-  view: PublicPruneViewV1, owner: PlacementActivationOwner, beforeSeal?: (root: string) => void) {
+  view: PublicPruneViewV1, owner: PlacementActivationOwner, states: readonly PlacementProjectedState[], beforeSeal?: (root: string) => void) {
   const { profile: prior, shards } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
   const profile = { ...prior, generation: state.successor.generation, pruneInputSetHash: publicPruneViewHash(view) };
   const scratchShards = { schema: shards.schema, phase: shards.phase, generation: profile.generation,
@@ -380,13 +410,14 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     const options = { mutation, assertCurrent() { assertPlacementActivationOwner(owner, current.source.home); assertMutationHandle(mutation, install); } };
     preparePlacementEpoch(install, epoch, plan, options);
     writeSyncPlacementWriterRoots(install, { epochHash, homeHash: epoch.homeHash, activationHash: plan.seal, roots: measured.roots }, plan.writers, options);
+    writeProfileJSON(join(install, "profile.json"), plan.targetProfile);
+    writeProfileJSON(join(install, "shards.json"),
+      validatePlacementShards({ ...scratchShards, schema: "agent-mem.shards/v3", selectorRevision: hashJSON(plan.targetProfile),
+        publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }, plan.targetProfile));
+    writeProfileJSON(join(install, "sync-placement", "active.json"), { schema: PLACEMENT_ACTIVE_FENCE_SCHEMA,
+      epochHash, homeHash: epoch.homeHash, generation: epoch.generation });
+    carryPurgeHolds(install, epochHash, current, verification, states, options);
   } finally { mutation(); }
-  writeProfileJSON(join(install, "profile.json"), plan.targetProfile);
-  writeProfileJSON(join(install, "shards.json"),
-    validatePlacementShards({ ...scratchShards, schema: "agent-mem.shards/v3", selectorRevision: hashJSON(plan.targetProfile),
-      publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }, plan.targetProfile));
-  writeProfileJSON(join(install, "active.json"), { schema: PLACEMENT_ACTIVE_FENCE_SCHEMA,
-    epochHash, homeHash: epoch.homeHash, generation: epoch.generation });
   const staged = captureStage(root);
   beforeSeal?.(root);
   staged.assertCurrent();
@@ -396,9 +427,10 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
   const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [
     path, createHash("sha256").update(readPrivatePurgeText(join(current.source.home, path), LOCAL_METADATA_MAX_BYTES)).digest("hex"),
   ])) as PurgeReplacementReceipt["predecessor"];
+  const predecessorCurated = capturePredecessorCurated(current.source.home, current.source.directories);
   staged.assertCurrent();
   const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
-    nonce: state.successor.nonce, epochHash, predecessor, artifacts: staged.artifacts, remove: current.plan.remove, next: ROTATE };
+    nonce: state.successor.nonce, epochHash, predecessor, artifacts: staged.artifacts, predecessorCurated, remove: current.plan.remove, next: ROTATE };
   const receipt = { ...body, seal: hashJSON(body) };
   writeProfileJSON(join(root, REPLACEMENT_FILE), receipt);
   return readPurgeReplacement(current.source.home);
@@ -406,7 +438,7 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
 
 /** Seal the approved predecessor before writing any survivor bytes into the private stage. */
 export function stagePurgeReplay(home: string, approved: PurgePreview, successor: { generation: string }, owner: PlacementActivationOwner,
-  beforeSeal?: (root: string) => void) {
+  beforeSeal?: (root: string) => void, afterIntent?: () => void) {
   assertPlacementActivationOwner(owner, home);
   if (approved.sidecars) {
     throw new Error("Local purge replay cannot stage capture or candidate matches; run amem purge with the full entry ID and omit --match-file.");
@@ -415,6 +447,10 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   if (!reader) return unavailable();
   assertPurgeFormatFloors(home, reader);
   const current = revalidatePurgePlan(home, approved, owner);
+  const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
+  if (states.some(state => state.attempts.some(attempt => attempt.status === "ambiguous"))) {
+    throw new Error("Local purge found an unresolved publication outcome; run amem sync --status and reconcile it before retrying.");
+  }
   const { profile } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
   const priorView = readPublicPruneViewForActivation(home, profile.pruneInputSetHash, approved.source.generation);
   if (Object.keys(priorView.realms).length) {
@@ -446,6 +482,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   current.source.assertSourcesUnchanged();
   current.writers.assertCurrent();
   const state = writePurgeState(home, { source: current.plan.source, successor, planSeal: approved.seal, replaySeal: hashJSON(manifest) }, owner);
+  afterIntent?.();
   for (let attempt = 0; ; attempt++) {
     mkdirSync(root, { mode: 0o700 });
     const created = lstatSync(root, { bigint: true });
@@ -463,7 +500,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
       writeProfileJSON(join(root, "replay.json"), manifest);
       fsyncDirectory(home);
       buildReplayIndexes(home, root, successor.generation, realms, machine, view, owner);
-      const replacement = stageReplacement(root, state, current, view, owner, beforeSeal);
+      const replacement = stageReplacement(root, state, current, view, owner, states, beforeSeal);
       fsyncDirectory(root);
       return { state, files, replacement };
     } catch (error) {
@@ -477,4 +514,333 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
       if (attempt === 1) throw error;
     }
   }
+}
+
+const realmRoot = /^(?:user|projects\/[a-f0-9]{16})$/;
+const realmArtifact = /^(user|projects\/[a-f0-9]{16})\/(.+)$/;
+const segmentArtifact = /^(?:(?:legacy|legacy-main)\/)?(?:log|local)\/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/;
+const derivedArtifact = /^(?:index(?:-v[0-9]+(?:-i[0-9]+)?)?|search(?:-s[0-9]+)?)\.db(?:-(?:shm|wal|journal))?$/;
+function curatedArtifact(path: string): boolean {
+  const name = realmArtifact.exec(path)?.[2];
+  return !!name && (segmentArtifact.test(name) || derivedArtifact.test(name) ||
+    ["generation.json", "generation-seal.json", "migration-sources.json", "prune-translations.jsonl", "legacy/machine.json", "legacy-main/machine.json"].includes(name));
+}
+
+/** Every directory component must remain a private, distinct directory within the home or stage. */
+function artifactPath(root: string, path: string, create = false): string | undefined {
+  let dir = root;
+  const base = lstatSync(root, { throwIfNoEntry: false });
+  if (!base || !base.isDirectory() || base.uid !== process.getuid?.() || (base.mode & 0o022) !== 0) return unavailable();
+  const parts = path.split("/");
+  if (parts.some(part => !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(part))) return unavailable();
+  for (const part of parts.slice(0, -1)) {
+    const next = join(dir, part);
+    if (!lstatSync(next, { throwIfNoEntry: false })) {
+      if (!create) return undefined;
+      mkdirSync(next, { mode: 0o700 });
+      fsyncDirectory(dir);
+    }
+    const stat = lstatSync(next);
+    if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) return unavailable();
+    dir = next;
+  }
+  return join(dir, parts.at(-1)!);
+}
+
+function readPurgeArtifact(root: string, path: string): PurgeReplayFile | undefined {
+  const file = artifactPath(root, path);
+  if (!file) return undefined;
+  const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  if (!before) return undefined;
+  if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o022n) !== 0n) return unavailable();
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stamp = artifactStamp(before), hash = createHash("sha256"), buf = Buffer.alloc(64 * 1024);
+    const bytes = Number(before.size);
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || artifactStamp(fstatSync(fd, { bigint: true })) !== stamp) return unavailable();
+    let offset = 0;
+    while (offset < bytes) {
+      const length = readSync(fd, buf, 0, Math.min(buf.length, bytes - offset), offset);
+      if (!length) return unavailable();
+      hash.update(buf.subarray(0, length)); offset += length;
+    }
+    if (artifactStamp(fstatSync(fd, { bigint: true })) !== stamp || artifactStamp(lstatSync(file, { bigint: true })) !== stamp) return unavailable();
+    return { path, bytes, hash: hash.digest("hex") };
+  } finally { closeSync(fd); }
+}
+
+function capturePredecessorCurated(home: string, directories: readonly string[]): PurgeReplayFile[] {
+  const files: PurgeReplayFile[] = [];
+  for (const dir of directories) {
+    const root = relative(home, dir);
+    if (!root) continue;
+    if (!realmRoot.test(root)) return unavailable();
+    const add = (path: string) => {
+      if (!curatedArtifact(path)) return;
+      const artifact = readPurgeArtifact(home, path);
+      if (artifact) files.push(artifact);
+    };
+    for (const name of readdirSync(dir).sort()) add(`${root}/${name}`);
+    for (const legacy of ["legacy/", "legacy-main/", ""]) {
+      if (legacy) add(`${root}/${legacy}machine.json`);
+      for (const type of ["log", "local"]) {
+        const path = `${root}/${legacy}${type}`, full = artifactPath(home, path);
+        if (!full) continue;
+        const stat = lstatSync(full, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0) return unavailable();
+        for (const name of readdirSync(full).sort()) add(`${path}/${name}`);
+      }
+    }
+  }
+  return files.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+function movePurgeArtifact(from: string, to: string): void {
+  renameSync(from, to);
+  fsyncDirectory(dirname(to));
+  fsyncDirectory(dirname(from));
+}
+
+type PurgeCutPoint = "intent" | "before-seal" | "after-seal" | "epoch" | "data" | "locator" | "active" | "shards" | "selector" | "retire" | "cleanup" | "stage-cleaned";
+type PurgeCutOptions = { checkpoint?: (point: PurgeCutPoint) => void };
+const FINAL_RECEIPT = "purge-last-receipt.json";
+const UNREACHED_CUT = ["old remote and retained history", "other machines", "unverified local caches and historical copies",
+  "capture and candidates", "work lists", "spools", "exports and backups"] as const;
+
+function installReplacement(home: string, state: PurgeState, mutation: MutationHandle, owner: PlacementActivationOwner,
+  readBinding: () => ActivePlacementBinding | undefined, options: PurgeCutOptions) {
+  const receipt = readPurgeReplacement(home), stage = join(home, `purge-stage-${state.successor.generation}`);
+  const stageIdentity = lstatSync(stage, { bigint: true });
+  const staged = new Map(receipt.artifacts.map(artifact => [artifact.path, artifact.hash]));
+  const prior = new Map(receipt.predecessorCurated.map(artifact => [artifact.path, artifact.hash]));
+  const expectHash = (root: string, path: string, expected: string | undefined) => {
+    if (readPurgeArtifact(root, path)?.hash !== expected) return unavailable();
+  };
+  const check = () => {
+    assertPlacementActivationOwner(owner, home);
+    const named = lstatSync(stage, { bigint: true });
+    if (readPurgeState(home)?.seal !== state.seal || !named.isDirectory() || named.dev !== stageIdentity.dev || named.ino !== stageIdentity.ino) return unavailable();
+  };
+  const epoch = `sync-placement/epochs/${receipt.epochHash}`;
+  const epochFiles = receipt.artifacts.filter(file => file.path.startsWith(`install/${epoch}/`));
+  const namedEpoch = artifactPath(home, epoch)!;
+  const epochInstalled = lstatSync(namedEpoch, { throwIfNoEntry: false }) !== undefined;
+  const verifyEpoch = (root: string, prefix: string) => {
+    if (!epochFiles.some(file => file.path === `install/${epoch}/epoch.json`)) return unavailable();
+    for (const file of epochFiles) expectHash(root, prefix + file.path.slice("install/".length), file.hash);
+  };
+  const metadata = (["sync-placement/active.json", SYNC_PLACEMENT_WRITER_ROOTS_FILE, "shards.json", "profile.json"] as const);
+  for (const path of metadata) {
+    const actual = readPurgeArtifact(home, path)?.hash, successor = staged.get(`install/${path}`);
+    if (!successor || (actual !== receipt.predecessor[path] && (!epochInstalled || actual !== successor))) return unavailable();
+    expectHash(stage, `install/${path}`, successor);
+  }
+  const fields = receipt.artifacts.filter(item => curatedArtifact(item.path));
+  const directories = [...new Set(fields.map(item => join(home, realmArtifact.exec(item.path)![1]!)))].sort();
+  const currentData = () => capturePredecessorCurated(home, directories);
+  if (epochInstalled) verifyEpoch(home, "");
+  else {
+    verifyEpoch(stage, "install/");
+    for (const artifact of receipt.artifacts) expectHash(stage, artifact.path, artifact.hash);
+    if (canonicalJSON(currentData()) !== canonicalJSON(receipt.predecessorCurated)) return unavailable();
+  }
+  check();
+  writePurgePublicationBlock(home, mutation);
+  // The epoch rename is the first install write. Its complete digest set records the forward-only commit point.
+  if (!epochInstalled) movePurgeArtifact(artifactPath(stage, `install/${epoch}`)!, namedEpoch);
+  verifyEpoch(home, "");
+  options.checkpoint?.("epoch");
+  const data = new Set([...prior.keys(), ...fields.map(item => item.path)]);
+  const selectorInstalled = readPurgeArtifact(home, "profile.json")?.hash === staged.get("install/profile.json");
+  const installData = (path: string, previous: string | undefined, next: string | undefined) => {
+    check();
+    const live = readPurgeArtifact(home, path)?.hash, retired = `retired/${path}`;
+    const backup = readPurgeArtifact(stage, retired)?.hash;
+    if (backup !== undefined && backup !== previous) return unavailable();
+    if (live === next) {
+      if (!selectorInstalled && previous !== undefined && previous !== next && backup !== previous) return unavailable();
+      return;
+    }
+    if (live !== undefined) {
+      if (live !== previous || backup !== undefined) return unavailable();
+      movePurgeArtifact(artifactPath(home, path)!, artifactPath(stage, retired, true)!);
+    } else if (previous !== undefined && backup === undefined) return unavailable();
+    if (next !== undefined) {
+      expectHash(stage, path, next);
+      movePurgeArtifact(artifactPath(stage, path)!, artifactPath(home, path, true)!);
+    }
+    expectHash(home, path, next);
+  };
+  for (const path of data) installData(path, prior.get(path), staged.get(path));
+  for (const file of receipt.artifacts.filter(item => item.path.startsWith("public-prune-input-sets/"))) {
+    const live = readPurgeArtifact(home, file.path)?.hash;
+    if (live !== file.hash) {
+      if (live !== undefined) return unavailable();
+      expectHash(stage, file.path, file.hash);
+      movePurgeArtifact(artifactPath(stage, file.path)!, artifactPath(home, file.path, true)!);
+    }
+  }
+  options.checkpoint?.("data");
+  const putMetadata = (path: typeof PREDECESSOR_PATHS[number], point: PurgeCutPoint) => {
+    check();
+    const source = `install/${path}`, expected = staged.get(source), live = readPurgeArtifact(home, path)?.hash;
+    if (live !== expected) {
+      if (live !== receipt.predecessor[path] || !expected) return unavailable();
+      const text = readPrivatePurgeText(artifactPath(stage, source)!, LOCAL_METADATA_MAX_BYTES);
+      if (createHash("sha256").update(text).digest("hex") !== expected) return unavailable();
+      writeProfileJSON(artifactPath(home, path)!, JSON.parse(text));
+    }
+    expectHash(home, path, expected);
+    options.checkpoint?.(point);
+  };
+  putMetadata(SYNC_PLACEMENT_WRITER_ROOTS_FILE, "locator");
+  putMetadata("sync-placement/active.json", "active");
+  putMetadata("shards.json", "shards");
+  putMetadata("profile.json", "selector");
+  const binding = readBinding();
+  if (binding?.profile.generation !== state.successor.generation || binding.profile.placementHead !== receipt.epochHash
+    || readPlacementJournal(home, receipt.epochHash).pending) return unavailable();
+  for (const path of data) expectHash(home, path, staged.get(path));
+  if (canonicalJSON(currentData()) !== canonicalJSON([...fields].sort((a, b) => a.path.localeCompare(b.path)))) return unavailable();
+  verifyEpoch(home, "");
+  const locator = readPrivatePurgeText(join(home, SYNC_PLACEMENT_WRITER_ROOTS_FILE), LOCAL_METADATA_MAX_BYTES);
+  const roots = (JSON.parse(locator) as { roots: { root: string }[] }).roots.map(row => row.root);
+  if (readSetupWriterRoots(home).some(root => !roots.includes(root))) return unavailable();
+  const measured = measureSyncPlacementWriters(roots);
+  const writerOrder = (writers: typeof binding.activation.writers) => [...writers].sort((a, b) => a.writerId.localeCompare(b.writerId));
+  if (canonicalJSON(writerOrder(measured.writers)) !== canonicalJSON(writerOrder(binding.activation.writers))) return unavailable();
+  const identity = { homeHash: binding.epoch.homeHash, epochHash: receipt.epochHash, activationHash: binding.activation.seal };
+  const validated = planSyncPlacementWriterRoots({ ...identity, roots: measured.roots }, { ...identity, writers: binding.activation.writers });
+  if (locator !== canonicalJSON(validated) + "\n") return unavailable();
+  for (const [path, expected] of prior) {
+    check();
+    const retired = `retired/${path}`, backup = readPurgeArtifact(stage, retired)?.hash;
+    if (backup === undefined) continue;
+    if (backup !== expected) return unavailable();
+    const file = artifactPath(stage, retired)!;
+    unlinkSync(file);
+    fsyncDirectory(dirname(file));
+    options.checkpoint?.("retire");
+  }
+  const done = { schema: "agent-mem.purge-local-receipt/v1", intentSeal: state.seal, replacementSeal: receipt.seal,
+    generation: state.successor.generation, epochHash: receipt.epochHash, stageIdentity: purgeDirectoryIdentity(stageIdentity), removed: receipt.remove,
+    unreached: UNREACHED_CUT, next: ROTATE };
+  check();
+  const sealed = { ...done, seal: hashJSON(done) };
+  writeProfileJSON(join(home, FINAL_RECEIPT), sealed);
+  options.checkpoint?.("cleanup");
+  invalidateCuratedCaches(home);
+  check();
+  rmSync(stage, { recursive: true });
+  fsyncDirectory(home);
+  options.checkpoint?.("stage-cleaned");
+  unlinkSync(join(home, PURGE_INTENT_FILE));
+  fsyncDirectory(home);
+  return sealed;
+}
+
+export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}) {
+  const home = realPath(homeInput), plan = decodePurgePlan(canonicalJSON(approved));
+  if (plan.sidecars) throw new Error("Local purge cannot apply capture or candidate matches in this build; run amem purge with the full entry ID and omit --match-file.");
+  const directories = previewSyncPlacementSources(home).directories;
+  await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
+    stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
+      () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"));
+    options.checkpoint?.("after-seal");
+  });
+  return resumePurge(home, options);
+}
+
+const purgeDirectoryIdentity = (stat: BigIntStats) => hashJSON([stat.dev, stat.ino, stat.uid].map(String));
+
+function readFinishedPurge(home: string, state?: PurgeState) {
+  const file = join(home, FINAL_RECEIPT);
+  if (!lstatSync(file, { throwIfNoEntry: false })) return undefined;
+  const text = readPrivatePurgeText(file, LOCAL_METADATA_MAX_BYTES);
+  const row = record(JSON.parse(text), ["schema", "intentSeal", "replacementSeal", "generation", "epochHash", "stageIdentity", "removed", "unreached", "next", "seal"]);
+  if (state && row.intentSeal !== state.seal) return undefined;
+  const { seal, ...body } = row;
+  if (row.schema !== "agent-mem.purge-local-receipt/v1" || row.next !== ROTATE || seal !== hashJSON(body)
+    || text !== canonicalJSON(row) + "\n" || (state && row.generation !== state.successor.generation)
+    || canonicalJSON(row.unreached) !== canonicalJSON(UNREACHED_CUT) || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
+  for (const field of ["intentSeal", "replacementSeal", "epochHash", "stageIdentity"]) hex(row[field], HASH);
+  hex(row.generation, ID);
+  for (const item of row.removed) {
+    const target = record(item, ["id", "rowHash"]);
+    hex(target.id, ID); hex(target.rowHash, HASH);
+  }
+  return row;
+}
+
+async function finishPurgeRetirement(home: string, state: PurgeState, options: PurgeCutOptions) {
+  return withPurgeRecovery(home, [], async (locked, _mutation, owner, readBinding) => {
+    const done = readFinishedPurge(home, locked), binding = readBinding();
+    if (locked.seal !== state.seal || !done || !binding || binding.profile.generation !== done.generation
+      || binding.profile.placementHead !== done.epochHash || readPlacementJournal(home, binding.profile.placementHead).pending) return unavailable();
+    const block = readPrivatePurgeText(join(home, PURGE_PUBLICATION_BLOCK_FILE), LIMIT);
+    if (block !== canonicalJSON({ schema: "agent-mem.purge-publication-block/v1" }) + "\n") return unavailable();
+    const root = join(home, `purge-stage-${state.successor.generation}`), stat = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+    assertPlacementActivationOwner(owner, home);
+    if (stat) {
+      if (!stat.isDirectory() || purgeDirectoryIdentity(stat) !== done.stageIdentity) return unavailable();
+      invalidateCuratedCaches(home);
+      rmSync(root, { recursive: true });
+      fsyncDirectory(home);
+    }
+    options.checkpoint?.("stage-cleaned");
+    unlinkSync(join(home, PURGE_INTENT_FILE));
+    fsyncDirectory(home);
+    if (purgePublicationRefusal(home) !== PURGE_PUBLICATION_BLOCKED) return unavailable();
+    return done;
+  });
+}
+
+async function discardIncompleteStage(home: string, state: PurgeState) {
+  const root = join(home, `purge-stage-${state.successor.generation}`);
+  return withPurgeRecovery(home, [], async (locked, _mutation, owner, readBinding) => {
+    if (state.seal !== locked.seal || lstatSync(join(root, REPLACEMENT_FILE), { throwIfNoEntry: false })) return unavailable();
+    const binding = readBinding();
+    if (binding?.profile.placementHead !== state.source.epoch || binding.profile.generation !== state.source.generation
+      || readPlacementJournal(home, state.source.epoch).headHash !== state.source.journal) return unavailable();
+    // If a sealed receipt was lost after an epoch move, missing stage data cannot authorize discard.
+    const epochs = artifactPath(home, "sync-placement/epochs")!;
+    const names = readdirSync(epochs);
+    if (names.length > 256 || names.some(name => !HASH.test(name))) return unavailable();
+    for (const name of names) {
+      const text = readPrivatePurgeText(artifactPath(home, `sync-placement/epochs/${name}/epoch.json`)!, LOCAL_METADATA_MAX_BYTES);
+      if ((JSON.parse(text) as { generation?: unknown }).generation === state.successor.generation) return unavailable();
+    }
+    assertPlacementActivationOwner(owner, home);
+    const stage = lstatSync(root, { throwIfNoEntry: false });
+    if (stage) {
+      if (!stage.isDirectory() || stage.uid !== process.getuid?.() || (stage.mode & 0o777) !== 0o700) return unavailable();
+      rmSync(root, { recursive: true });
+      fsyncDirectory(home);
+    }
+    unlinkSync(join(home, PURGE_INTENT_FILE));
+    fsyncDirectory(home);
+    return { discarded: true, next: "Run amem purge with the full entry ID to review a fresh preview. Rotate or revoke the leaked credential." };
+  });
+}
+
+export async function resumePurge(homeInput: string, options: PurgeCutOptions = {}) {
+  const home = realPath(homeInput), state = readPurgeState(home);
+  if (!state) {
+    const done = readFinishedPurge(home);
+    if (!done || purgePublicationRefusal(home) !== PURGE_PUBLICATION_BLOCKED) return unavailable();
+    const binding = readActivePlacementBinding(home, readProfileJSON(join(home, "profile.json")), readProfileJSON(join(home, "shards.json")));
+    if (!binding || binding.profile.placementHead !== done.epochHash || binding.profile.generation !== done.generation) return unavailable();
+    return done;
+  }
+  if (readFinishedPurge(home, state)) return finishPurgeRetirement(home, state, options);
+  const replacement = join(home, `purge-stage-${state.successor.generation}`, REPLACEMENT_FILE);
+  if (!lstatSync(replacement, { throwIfNoEntry: false })) return discardIncompleteStage(home, state);
+  const receipt = readPurgeReplacement(home);
+  const directories = [...new Set(receipt.artifacts.filter(item => curatedArtifact(item.path)).map(item =>
+    join(home, realmArtifact.exec(item.path)![1]!)))].sort();
+  return withPurgeRecovery(home, directories, async (locked, mutation, owner, readBinding) => {
+    if (locked.seal !== state.seal) return unavailable();
+    return installReplacement(home, locked, mutation, owner, readBinding, options);
+  });
 }
