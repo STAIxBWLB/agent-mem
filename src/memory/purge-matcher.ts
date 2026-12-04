@@ -2,7 +2,7 @@ import { Database, constants as sqlite } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { hashJSON } from "./generation.ts";
+import { canonicalJSON, hashJSON } from "./generation.ts";
 import { realPath } from "./platform.ts";
 
 const MATCHER_BYTES = 4096, MAX_ROWS = 4_000_000, MAX_MATCHES = 1000, MAX_SHARDS = 4096, MAX_SCAN_MS = 120_000;
@@ -46,37 +46,102 @@ function contains(value: unknown, needle: string): boolean {
   return false;
 }
 
+type SidecarLocation = Pick<PurgeSidecarSource, "store" | "location"> & { file: string };
+export interface VerifiedPurgeSidecar extends SidecarLocation {
+  matches: readonly PurgeSidecarMatch[];
+  stamp: string;
+  companions: Record<string, string | null>;
+}
+
+function sidecarState(file: string): { stamp: string; companions: Record<string, string | null> } {
+  const db = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+  const companions: Record<string, string | null> = {};
+  for (const suffix of ["-wal", "-shm", "-journal"]) {
+    const sidecar = lstatSync(file + suffix, { bigint: true, throwIfNoEntry: false });
+    if (sidecar && (!sidecar.isFile() || sidecar.nlink !== 1n || sidecar.uid !== BigInt(process.getuid?.() ?? -1)
+      || (suffix !== "-shm" && sidecar.size !== 0n) || (sidecar.mode & 0o022n) !== 0n)) return unavailable();
+    companions[suffix] = sidecar ? nativeStamp(sidecar) : null;
+  }
+  if (db && (!db.isFile() || db.nlink !== 1n || db.uid !== BigInt(process.getuid?.() ?? -1)
+    || (db.mode & 0o077n) !== 0n || realPath(file) !== file)) return unavailable();
+  return { stamp: db ? nativeStamp(db) : "absent", companions };
+}
+
+const nativeStamp = (db: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }) =>
+  [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":");
+
+function sidecarLocations(home: string, machine: string) {
+  if (!/^[a-f0-9]{16}$/.test(machine)) return unavailable();
+  const projects = join(home, "projects"), root = lstatSync(projects, { throwIfNoEntry: false });
+  if (root && (!root.isDirectory() || realPath(projects) !== projects)) return unavailable();
+  const dirs = root ? readdirSync(projects).sort() : [];
+  if (dirs.length > MAX_SHARDS) return unavailable();
+  const files: SidecarLocation[] = dirs.filter(location => /^[a-f0-9]{16}$/.test(location))
+    .map(location => ({ store: "capture", location, file: join(projects, location, "machine", machine, "capture.db") }));
+  files.push({ store: "candidate", location: "home", file: join(home, "candidates.db") });
+  const assertCurrent = () => {
+    const now = lstatSync(projects, { throwIfNoEntry: false });
+    if (root ? !now?.isDirectory() || now.dev !== root.dev || now.ino !== root.ino
+      || canonicalJSON(readdirSync(projects).sort()) !== canonicalJSON(dirs) : !!now) return unavailable();
+  };
+  return { files, assertCurrent };
+}
+
+export function openImmutablePurgeSidecar(file: string): Database {
+  // Bun's boolean readonly option omits SQLITE_OPEN_URI.
+  return new Database(`${pathToFileURL(file).href}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
+}
+
+export function assertPurgeSidecarUnchanged(source: VerifiedPurgeSidecar): void {
+  const current = sidecarState(source.file);
+  if (current.stamp !== source.stamp || canonicalJSON(current.companions) !== canonicalJSON(source.companions)) return unavailable();
+}
+
+/** Re-verify the sealed inventory and row hashes without retaining the matcher or its literal. */
+export function revalidatePurgeSidecars(home: string, machine: string,
+  sealed: { matches: readonly PurgeSidecarMatch[]; sources: readonly PurgeSidecarSource[] }): VerifiedPurgeSidecar[] {
+  try {
+    const locations = sidecarLocations(home, machine), sources: PurgeSidecarSource[] = [];
+    const verified: VerifiedPurgeSidecar[] = [];
+    const observed = locations.files.map(item => ({ ...item, ...sidecarState(item.file), matches: sealed.matches.filter(match =>
+      item.store === match.store && item.location === match.location) }));
+    if (sealed.matches.length > MAX_MATCHES || observed.reduce((sum, row) => sum + row.matches.length, 0) !== sealed.matches.length) return unavailable();
+    for (const source of observed) {
+      if (source.stamp === "absent") { if (source.matches.length) return unavailable(); continue; }
+      sources.push({ store: source.store, location: source.location, hash: hashJSON(source.stamp) });
+      if (!source.matches.length) continue;
+      const db = openImmutablePurgeSidecar(source.file);
+      try {
+        const table = source.store === "capture" ? "rows" : "candidates", query = db.query(`SELECT * FROM ${table} WHERE id = ?`);
+        for (const match of source.matches) {
+          const row = query.get(source.store === "capture" ? Number(match.id) : match.id);
+          if (!row || hashJSON(row) !== match.rowHash) return unavailable();
+        }
+      } finally { db.close(); }
+      verified.push(source);
+    }
+    if (canonicalJSON(sealed.sources) !== canonicalJSON(sources)) return unavailable();
+    for (const source of observed) assertPurgeSidecarUnchanged(source);
+    locations.assertCurrent();
+    return verified;
+  } catch { return unavailable(); }
+}
+
 /** Stream immutable, checkpointed databases without opening SQLite sidecars or copying the main files. */
 export function previewPurgeMatches(home: string, machine: string, needle: string): { matches: PurgeSidecarMatch[]; sources: PurgeSidecarSource[] } {
   try {
-    const files: { store: PurgeSidecarMatch["store"]; location: string; file: string }[] = [];
-    const projects = join(home, "projects"), root = lstatSync(projects, { throwIfNoEntry: false });
-    if (root && (!root.isDirectory() || realPath(projects) !== projects)) return unavailable();
-    const dirs = root ? readdirSync(projects).sort() : [];
-    if (dirs.length > MAX_SHARDS) return unavailable();
-    for (const location of dirs) if (/^[a-f0-9]{16}$/.test(location)) files.push({ store: "capture", location, file: join(projects, location, "machine", machine, "capture.db") });
-    files.push({ store: "candidate", location: "home", file: join(home, "candidates.db") });
+    const { files, assertCurrent } = sidecarLocations(home, machine);
     const matches: PurgeSidecarMatch[] = [], sources: PurgeSidecarSource[] = [];
     let rowsLeft = MAX_ROWS;
     const deadline = performance.now() + MAX_SCAN_MS;
-    const observed: { file: string; stamp: string }[] = [];
-    const state = (file: string) => {
-      const db = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-      for (const suffix of ["-wal", "-journal"]) {
-        const sidecar = lstatSync(file + suffix, { throwIfNoEntry: false });
-        if (sidecar && (!sidecar.isFile() || sidecar.size !== 0)) return unavailable();
-      }
-      if (db && (!db.isFile() || db.nlink !== 1n || db.uid !== BigInt(process.getuid?.() ?? -1)
-        || (db.mode & 0o077n) !== 0n || realPath(file) !== file)) return unavailable();
-      return db ? [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":") : "absent";
-    };
+    const observed: VerifiedPurgeSidecar[] = [];
     for (const { store, location, file } of files) {
-      const before = state(file);
-      observed.push({ file, stamp: before });
-      if (before === "absent") continue;
+      const before = { store, location, file, ...sidecarState(file), matches: [] };
+      observed.push(before);
+      if (before.stamp === "absent") continue;
       if (performance.now() >= deadline) return unavailable();
       // Bun's boolean readonly option omits SQLITE_OPEN_URI. SQLite builds without USE_URI need the flag explicitly.
-      const db = new Database(`${pathToFileURL(file).href}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
+      const db = openImmutablePurgeSidecar(file);
       try {
         const table = store === "capture" ? "rows" : "candidates";
         if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return unavailable();
@@ -91,11 +156,12 @@ export function previewPurgeMatches(home: string, machine: string, needle: strin
           matches.push({ store, location, id: String(row.id), rowHash: hashJSON(row) });
         }
       } finally { db.close(); }
-      if (state(file) !== before) return unavailable();
+      assertPurgeSidecarUnchanged(before);
       // The source digest binds filesystem identity; every selected row also carries its own content hash.
-      sources.push({ store, location, hash: hashJSON(before) });
+      sources.push({ store, location, hash: hashJSON(before.stamp) });
     }
-    if (observed.some(item => state(item.file) !== item.stamp) || (root && JSON.stringify(readdirSync(projects).sort()) !== JSON.stringify(dirs))) return unavailable();
+    for (const source of observed) assertPurgeSidecarUnchanged(source);
+    assertCurrent();
     return { matches, sources };
   } catch { return unavailable(); }
 }

@@ -113,11 +113,20 @@ for (const operation of ["read", "write"]) {
   } catch (error) { outcomes.push(store ? "late refusal" : error.code ?? error.message); }
   finally { store?.close(); }
 }
+const { CaptureStore } = await import(${JSON.stringify(prev("src/memory/capture.ts"))});
+const { CandidateStore } = await import(${JSON.stringify(prev("src/memory/candidates.ts"))});
+for (const open of [
+  () => new CaptureStore({ memoryDir: ${JSON.stringify(active.home)}, project: ${JSON.stringify(active.project)} }),
+  () => new CandidateStore({ memoryDir: ${JSON.stringify(active.home)} }),
+]) {
+  try { open().close(); outcomes.push("admitted"); }
+  catch (error) { outcomes.push(error.code ?? error.message); }
+}
 console.log(JSON.stringify(outcomes));`));
     if (hasPurgeBarrier) {
-      expect(result).toEqual([expect.stringContaining("A local purge is pending"), expect.stringContaining("A local purge is pending")]);
+      expect(result).toEqual(Array.from({ length: 4 }, () => expect.stringContaining("A local purge is pending")));
     } else {
-      expect(result).toEqual(["format_floor", "format_floor"]);
+      expect(result).toEqual(Array(4).fill("format_floor"));
     }
     expect(active.snapshot()).toEqual(before);
   }, 30_000);
