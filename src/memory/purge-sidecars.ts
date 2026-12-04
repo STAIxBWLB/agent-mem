@@ -10,7 +10,7 @@ import { shardDir } from "./shard.ts";
 
 const maximumRows = 4_000_000;
 const unavailable = (): never => {
-  throw new Error("Purge sidecar schema, source or rebuilt data could not be verified; close its readers and run amem purge with a fresh preview.");
+  throw new Error("Purge sidecar schema, source or rebuilt data could not be verified; close its readers and run amem purge <full-entry-id> for a fresh preview.");
 };
 class PurgeSidecarSchema extends Error {
   constructor() { super("Purge sidecar refused (unsupported database schema); open the project once with the current amem, then run amem purge to preview again."); }

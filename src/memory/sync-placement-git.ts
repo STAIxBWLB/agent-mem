@@ -103,3 +103,13 @@ function* compileSteps(files: ReadonlyMap<string, Uint8Array>, parent: string | 
   const commit = object("commit", body, null); objects.push(commit);
   return { objects, tree, commit: commit.oid };
 }
+
+/** The announcement and binding have a fixed two-blob tree and no parent. */
+export function compilePurgeBindingGitObjects(announcement: Buffer, binding: Buffer): PlacementGitObjects {
+  const files = [object("blob", announcement, "announcement.json"), object("blob", binding, "binding.json")];
+  const tree = object("tree", Buffer.concat(files.flatMap(file =>
+    [Buffer.from(`100644 ${file.path}\0`), Buffer.from(file.oid, "hex")])), "");
+  const identity = "agent-mem <agent-mem@sync.invalid> 0 +0000";
+  const commit = object("commit", Buffer.from(`tree ${tree.oid}\nauthor ${identity}\ncommitter ${identity}\n\nmemory: purge binding\n`), null);
+  return { objects: [...files, tree, commit], tree: tree.oid, commit: commit.oid };
+}

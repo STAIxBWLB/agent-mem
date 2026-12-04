@@ -269,7 +269,12 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       "--out": path("Save the sealed purge preview to a new private file"),
       "--plan": path("Read the sealed local purge preview"),
       "--confirm": flag("Apply the exact sealed local purge preview"),
-      "--resume": flag("Recover an interrupted local purge") } },
+      "--resume": flag("Recover an interrupted local purge") }, commands: {
+    remote: { group: "maintenance", description: "Preview or confirm a fenced remote purge", args: [], mutates: "confirm",
+      examples: ["amem purge remote --out remote-purge.json", "amem purge remote --confirm --plan remote-purge.json"],
+      options: { ...json("the sealed remote plan or receipt"), "--out": path("Save the verified private remote preview"),
+        "--plan": path("Read the reviewed remote purge preview"), "--confirm": flag("Publish the exact reviewed successor") } },
+  } },
   prune: { group: "maintenance", description: "Plan or apply exact-entry expiry in a generation", examples: ["amem prune --dry-run --cutoff 2026-01-01", "amem prune --apply --plan plan.json"], mutates: true,
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),
@@ -331,7 +336,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
         if (Array.isArray(option.value) && !option.value.includes(value)) throw new CommandUsageError(`${token} takes ${option.value.join(" or ")}`);
         options[token] = value;
       } else options[token] = true;
-    } else if (definition.commands) {
+    } else if (definition.commands && (Object.hasOwn(definition.commands, token) || !definition.args?.length)) {
       const child: CommandDefinition | undefined = Object.hasOwn(definition.commands, token) ? definition.commands[token] : undefined;
       if (!child) throw new CommandUsageError(`unknown command ${[...path, token].join(" ")}`);
       commandIndexes.add(i);

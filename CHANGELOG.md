@@ -6,6 +6,9 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Preview and confirm fenced remote purge publication on GitHub. Stage verified survivor snapshots on successor refs and publish a create-once binding with a text-free announcement. Ordinary sync stays blocked pending a separate rebind. Refs #747.
+- Purge receipt compatibility: newer readers accept older local receipts. An older strict receipt reader refuses the added predecessor fields before performing recovery or modifying data. No format floor is raised. Refs #747.
+
 - Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
 
 - On macOS, confirmed purge plans with `--match-file` rebuild affected capture and candidate databases from survivors, then replace the verified SQLite files under the purge barrier. Refs #189.

@@ -8,6 +8,8 @@ import { canonicalJSON, fsyncDirectory, generationDescriptor, hashJSON, LOCAL_ME
 import { realPath } from "./platform.ts";
 import { withPlacementActivationFences, withPurgePlacementFences, writePurgePublicationBlock } from "./sync-placement-activation-locks.ts";
 import type { MutationHandle } from "./mutation.ts";
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
+import type { FinishedRemotePurgeLocal } from "./purge-remote-configured.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePending, purgePublicationRefusal } from "./purge-intent.ts";
 import { indexFileName } from "./index-file.ts";
 import { searchFileName } from "./search-fts.ts";
@@ -759,6 +761,7 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   }
   const done = { schema: "agent-mem.purge-local-receipt/v1", intentSeal: state.seal, replacementSeal: receipt.seal,
     generation: state.successor.generation, epochHash: receipt.epochHash, stageIdentity: purgeDirectoryIdentity(stageIdentity), removed: receipt.remove,
+    predecessorGeneration: state.source.generation, predecessorEpochHash: state.source.epoch,
     ...(receipt.sidecarCut ? { sidecarsRemoved: receipt.sidecarCut.reduce((n, item) => n + item.removed, 0) } : {}),
     unreached: receipt.sidecarCut ? UNREACHED_SIDECARS : UNREACHED_CUT, next: ROTATE };
   check();
@@ -796,8 +799,9 @@ function readFinishedPurge(home: string, state?: PurgeState) {
   const text = readPrivatePurgeText(file, LOCAL_METADATA_MAX_BYTES);
   const value = JSON.parse(text) as Record<string, unknown>;
   const sidecars = Object.hasOwn(value, "sidecarsRemoved");
+  const predecessor = Object.hasOwn(value, "predecessorGeneration") || Object.hasOwn(value, "predecessorEpochHash");
   const row = record(value, ["schema", "intentSeal", "replacementSeal", "generation", "epochHash", "stageIdentity", "removed", "unreached", "next", "seal",
-    ...(sidecars ? ["sidecarsRemoved"] : [])]);
+    ...(sidecars ? ["sidecarsRemoved"] : []), ...(predecessor ? ["predecessorGeneration", "predecessorEpochHash"] : [])]);
   if (state && row.intentSeal !== state.seal) return undefined;
   const { seal, ...body } = row;
   if (row.schema !== "agent-mem.purge-local-receipt/v1" || row.next !== ROTATE || seal !== hashJSON(body)
@@ -807,11 +811,34 @@ function readFinishedPurge(home: string, state?: PurgeState) {
     || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
   for (const field of ["intentSeal", "replacementSeal", "epochHash", "stageIdentity"]) hex(row[field], HASH);
   hex(row.generation, ID);
+  if (predecessor) {
+    const generation = hex(row.predecessorGeneration, ID), epoch = hex(row.predecessorEpochHash, HASH);
+    if (generation === row.generation || epoch === row.epochHash
+      || (state && (state.source.generation !== generation || state.source.epoch !== epoch))) return unavailable();
+  }
   for (const item of row.removed) {
     const target = record(item, ["id", "rowHash"]);
     hex(target.id, ID); hex(target.rowHash, HASH);
   }
   return row;
+}
+
+/** Verify the completed local cut without resuming a pending operation. */
+export function readFinishedRemotePurge(home: string): FinishedRemotePurgeLocal {
+  const done = readFinishedPurge(home);
+  if (!done || purgePublicationRefusal(home) !== PURGE_PUBLICATION_BLOCKED
+    || !Object.hasOwn(done, "predecessorGeneration") || !Object.hasOwn(done, "predecessorEpochHash")) {
+    throw remotePurgeRefusal("predecessor unavailable");
+  }
+  return {
+    localReceipt: hex(done.seal, HASH),
+    predecessor: { generation: hex(done.predecessorGeneration, ID), epoch: hex(done.predecessorEpochHash, HASH) },
+    successor: { generation: hex(done.generation, ID), epoch: hex(done.epochHash, HASH) },
+    removed: (done.removed as unknown[]).map(item => {
+      const target = record(item, ["id", "rowHash"]);
+      return { id: hex(target.id, ID), rowHash: hex(target.rowHash, HASH) };
+    }),
+  };
 }
 
 async function finishPurgeRetirement(home: string, state: PurgeState, options: PurgeCutOptions) {

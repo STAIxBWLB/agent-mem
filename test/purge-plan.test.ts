@@ -382,6 +382,37 @@ test("purge CLI confirms only the saved plan and publishes a local receipt", asy
     expect(result).toMatchObject({ schema: "agent-mem.purge-local-receipt/v1",
       removed: [expect.objectContaining({ id: f.allowed })], next: "Rotate or revoke the leaked credential." });
     expect(result.unreached).toContain("old remote and retained history");
+    expect(result.predecessorGeneration).toMatch(/^[a-f0-9]{32}$/);
+    expect(result.predecessorEpochHash).toMatch(/^[a-f0-9]{64}$/);
+    await expect(cli(["remote", "--out", join(f.root, "remote-plan.json")], marked)).rejects.toThrow("token absent");
+    const prior = process.env.AMEM_PURGE_PRIOR_ROOT;
+    if (prior) {
+      const before = inspectionFilesystemSnapshot(f.base);
+      const cliUrl = new URL("src/cli.ts", `file://${prior}/`).href;
+      const child = Bun.spawnSync([process.execPath, "-e", `
+const { runCli } = await import(${JSON.stringify(cliUrl)});
+try { await runCli(["purge", "--resume"], { env: {} }); process.exit(2); }
+catch (error) { console.log(error.message); }`], {
+        cwd: f.cwd, env: { ...f.env, AMEM_HOME: f.base }, stdout: "pipe", stderr: "pipe", timeout: 15_000,
+      });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(child.stdout.toString()).toContain("Local purge intent is unavailable or invalid");
+      expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+    }
+    const receipt = join(f.base, "purge-last-receipt.json");
+    const { seal: _seal, predecessorGeneration, predecessorEpochHash, ...legacy } = JSON.parse(readFileSync(receipt, "utf8"));
+    const write = (body: Record<string, unknown>) => {
+      const receiptBody = { ...body, seal: hashJSON(body) };
+      writeFileSync(receipt, canonicalJSON(receiptBody) + "\n", { mode: 0o600 });
+      return receiptBody;
+    };
+    const old = write(legacy);
+    expect(JSON.parse(await cli(["--resume"]))).toEqual(old);
+    await expect(cli(["remote", "--out", join(f.root, "remote-plan.json")], marked)).rejects.toThrow("use the manual remote move in docs/purge.md");
+    for (const partial of [{ predecessorGeneration }, { predecessorEpochHash }]) {
+      write({ ...legacy, ...partial });
+      await expect(cli(["--resume"])).rejects.toThrow("Local purge intent is unavailable or invalid");
+    }
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     f.close();

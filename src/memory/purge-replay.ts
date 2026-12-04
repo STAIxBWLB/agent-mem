@@ -4,7 +4,7 @@ import type { PurgePreview } from "./purge-plan.ts";
 import type { PlacementReplaySegment } from "./sync-placement-capture.ts";
 
 function changed(): never {
-  throw new Error("Purge replay could not verify the selected rows; run amem purge with the full entry ID to preview again.");
+  throw new Error("Purge replay could not verify the selected rows; run amem purge <full-entry-id> to preview again.");
 }
 
 /** Replay every verified physical occurrence, including duplicated rows in legacy bridge segments. */
