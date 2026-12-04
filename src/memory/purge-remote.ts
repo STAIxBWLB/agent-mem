@@ -12,6 +12,7 @@ import { compilePlacementGitObjects, compilePurgeBindingGitObjects, type Placeme
 
 export interface VerifiedPurgePredecessor {
   generation: string;
+  retiredGenerations: readonly string[];
   bindingCommit: string;
   predecessorEpoch: string;
   binding: PurgeRemoteBinding;
@@ -82,7 +83,7 @@ async function prepare(port: RemotePurgePort) {
   const target = githubPurgeTarget(port.remote);
   // The configured qualified port checks private identity before fetching the parent.
   const namespace = predecessor ? { generation: predecessor.generation, successorGeneration: source.successor.generation,
-    bindingEpoch: source.predecessor.epoch } : undefined;
+    bindingEpoch: source.predecessor.epoch, retiredGenerations: predecessor.retiredGenerations } : undefined;
   const firstFence = await verifyRemotePurgeFence(target, port.env, port.http, [], undefined, namespace);
   if (predecessor && firstFence.repository !== predecessor.record.repository) throw refuse("qualified predecessor proof");
   const heads = await port.predecessorHeads(predecessor?.generation);
@@ -123,8 +124,7 @@ async function prepare(port: RemotePurgePort) {
     const currentPredecessor = await port.predecessorNamespace?.();
     if (canonicalJSON(currentPredecessor) !== canonicalJSON(predecessor)) throw refuse("approved inputs changed");
     const proof = await verifyRemotePurgeFence(target, port.env, port.http, branches, undefined,
-      predecessor ? { generation: predecessor.generation, successorGeneration: source.successor.generation,
-        bindingEpoch: source.predecessor.epoch, protectedRefs } : undefined);
+      namespace ? { ...namespace, protectedRefs } : undefined);
     if (canonicalJSON(proof) !== canonicalJSON(firstFence) || sortedHeads(await port.predecessorHeads(predecessor?.generation)) !== sortedHeads(heads))
       throw refuse("approved inputs changed");
     source.assertCurrent();

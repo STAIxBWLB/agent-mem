@@ -15,7 +15,7 @@ const deletionActor = [{ actor_type: "Integration", actor_id: 30, bypass_mode: "
 const idRules = (id: number) => [{ type: "creation", ruleset_id: id }, { type: "update", ruleset_id: id }];
 const deleteRules = (id: number) => [{ type: "deletion", ruleset_id: id }];
 
-function makeHttp(options: { duplicate?: boolean; overlap?: boolean; staticOverlap?: boolean; count?: number; pages?: boolean } = {}): {
+function makeHttp(options: { duplicate?: boolean; overlap?: boolean; staticOverlap?: boolean; specialSelector?: string; count?: number; pages?: boolean } = {}): {
   http: RemotePurgeHttp; calls: string[];
 } {
   const calls: string[] = [];
@@ -34,7 +34,10 @@ function makeHttp(options: { duplicate?: boolean; overlap?: boolean; staticOverl
   const staticOverlap = options.staticOverlap ? [{ ...active, id: 6,
     conditions: { ref_name: { include: [`refs/heads/amem-next/${nextGeneration}/p/some-specific-branch`], exclude: [] } },
     rules: [{ type: "creation" }, { type: "update" }], bypass_actors: [] }] : [];
-  const all = [...oldPair, ...currentPair, ...extra, ...staticOverlap, ...inactive];
+  const special = options.specialSelector ? [{ ...active, id: 7,
+    conditions: { ref_name: { include: [options.specialSelector], exclude: [] } },
+    rules: [{ type: "update" }], bypass_actors: [] }] : [];
+  const all = [...oldPair, ...currentPair, ...extra, ...staticOverlap, ...special, ...inactive];
   const detail = new Map(all.map(item => [item.id, item]));
   const http: RemotePurgeHttp = async url => {
     calls.push(url);
@@ -93,4 +96,13 @@ test("counts every repository branch ruleset across pages against the GitHub lim
   const paginated = makeHttp({ pages: true });
   await expect(verifyRemotePurgeFence(target, env, paginated.http, [], 30, { generation })).rejects.toThrow("75 repository rulesets");
   expect(paginated.calls.some(url => url.endsWith("page=2"))).toBe(true);
+});
+
+
+test("allows a disjoint default-branch rule and refuses an all-branches restriction", async () => {
+  const shape = { generation, successorGeneration: nextGeneration, bindingEpoch: "c".repeat(64) };
+  await expect(verifyRemotePurgeFence(target, env, makeHttp({ specialSelector: "~DEFAULT_BRANCH" }).http, [], 30, shape))
+    .resolves.toMatchObject({ repositoryId: 12 });
+  await expect(verifyRemotePurgeFence(target, env, makeHttp({ specialSelector: "~ALL" }).http, [], 30, shape))
+    .rejects.toThrow("fence mismatch");
 });

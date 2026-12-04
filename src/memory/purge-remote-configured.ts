@@ -18,7 +18,7 @@ import { outboundPolicyEvaluator } from "./sync-screen.ts";
 import { withPlacementActivationFences } from "./sync-placement-activation-locks.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { confirmRemotePurge, type VerifiedPurgePredecessor } from "./purge-remote.ts";
-import { readPurgeAnnouncementObject, purgeSuccessorRef } from "./purge-peer.ts";
+import { MAX_ANNOUNCEMENTS, readPurgeAnnouncementObject, purgeSuccessorRef } from "./purge-peer.ts";
 import { qualifiedPurgeEnabled, type PurgeRemoteBinding } from "./purge-remote-format.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { ShardHistoryAuditor } from "./shard-sync-history.ts";
@@ -103,18 +103,32 @@ export async function verifyReboundPredecessor(home: string, finished: FinishedR
   if (!record) return;
   if (record.localEpoch !== finished.predecessor.epoch || record.localGeneration !== finished.predecessor.generation
     || record.remote !== digest(remote)) return qualifiedUnavailable();
-  const matches = [...advertisement].filter(([ref, oid]) => ref.startsWith("refs/heads/amem-purge/") && oid === record.bindingCommit);
+  const announcements = [...advertisement].filter(([ref]) => ref.startsWith("refs/heads/amem-purge/"));
+  if (announcements.length > MAX_ANNOUNCEMENTS) return qualifiedUnavailable();
+  const matches = announcements.filter(([, oid]) => oid === record.bindingCommit);
   if (matches.length !== 1) return qualifiedUnavailable();
   const [ref] = matches[0]!;
   const prefix = `refs/heads/amem-next/${record.successorGeneration}/`;
   const advertised = [...advertisement].filter(([name]) => name.startsWith(prefix));
   if (advertised.length > 256 || advertised.some(([, tip]) => !/^[a-f0-9]{40}$/.test(tip))) return qualifiedUnavailable();
-  return transport.fetchPeerObjects([...new Set([record.bindingCommit, ...advertised.map(([, tip]) => tip)])], async dir => {
+  return transport.fetchPeerObjects([...new Set([...announcements, ...advertised].map(([, tip]) => tip))], async dir => {
     const state = { bytes: 0, objects: 0 };
     const parent = await readParentBinding(home, dir, ref, record.bindingCommit, state), binding = parent.binding;
     if (binding.repository !== record.repository || binding.announcement !== record.announcement
       || binding.successor.generation !== record.successorGeneration || binding.successor.epoch !== record.successorEpoch)
       return qualifiedUnavailable();
+    const retiredGenerations: string[] = [], seenGenerations = new Set([binding.successor.generation]);
+    let ancestor = binding;
+    while ("parent" in ancestor) {
+      const { bindingCommit, predecessorEpoch } = ancestor.parent;
+      const parentRef = `refs/heads/amem-purge/${predecessorEpoch}`;
+      if (advertisement.get(parentRef) !== bindingCommit || retiredGenerations.length + 1 >= MAX_ANNOUNCEMENTS)
+        return qualifiedUnavailable();
+      ancestor = (await readParentBinding(home, dir, parentRef, bindingCommit, state)).binding;
+      if (ancestor.repository !== record.repository || seenGenerations.has(ancestor.successor.generation)) return qualifiedUnavailable();
+      seenGenerations.add(ancestor.successor.generation);
+      retiredGenerations.push(ancestor.successor.generation);
+    }
     const parentEpoch = /^refs\/heads\/amem-purge\/([a-f0-9]{64})$/.exec(ref)?.[1];
     if (!parentEpoch) return qualifiedUnavailable();
     const pins = new Map(record.heads.map(head => [head.realm, head.oid]));
@@ -135,7 +149,7 @@ export async function verifyReboundPredecessor(home: string, finished: FinishedR
     if ((!allowDeleted || livePins.length) && [...roots.keys()].some(realm => !seen.has(realm))) return qualifiedUnavailable();
     if (allowDeleted && livePins.length === 0 && advertised.length !== 0) return qualifiedUnavailable();
     return { generation: record.successorGeneration, bindingCommit: record.bindingCommit,
-      predecessorEpoch: parentEpoch, binding, record };
+      predecessorEpoch: parentEpoch, binding, record, retiredGenerations };
   });
 }
 

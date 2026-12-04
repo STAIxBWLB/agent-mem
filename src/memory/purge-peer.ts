@@ -7,7 +7,7 @@ import { compilePurgeBindingGitObjects } from "./sync-placement-git.ts";
 
 const NOTICE_FILE = "purge-peer-status.json";
 const SCHEMA = "agent-mem.purge-peer-status/v1";
-const MAX_ANNOUNCEMENTS = 16;
+export const MAX_ANNOUNCEMENTS = 16;
 const OID = /^[a-f0-9]{40}$/, HASH = /^[a-f0-9]{64}$/;
 export const PEER_PURGE_NEXT = "Run amem purge remote --peer --out <file>, then amem purge remote --peer --confirm --plan <file>.";
 export const REBIND_PURGE_NEXT = "Run amem purge remote --rebind --out <file>, then amem purge remote --rebind --confirm --plan <file>.";

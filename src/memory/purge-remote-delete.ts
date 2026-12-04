@@ -115,6 +115,7 @@ async function deletionProof(home: string, appId: number, options: RemoteDeletio
   const { binding, commit: bindingCommit } = proof.pending;
   const predecessorGeneration = "parent" in binding ? proof.predecessorGeneration : undefined;
   if (localRebind && !("parent" in binding)) return noProof();
+  let retiredGenerations: readonly string[] | undefined;
   if ("parent" in binding) {
     if (!localRebind) return noProof();
     const verified = await verifyReboundPredecessor(home, local, proof.target.cloneUrl, proof.advertisement,
@@ -122,6 +123,7 @@ async function deletionProof(home: string, appId: number, options: RemoteDeletio
     if (!verified || verified.generation !== predecessorGeneration
       || verified.bindingCommit !== binding.parent.bindingCommit || verified.predecessorEpoch !== binding.parent.predecessorEpoch)
       return noProof();
+    retiredGenerations = verified.retiredGenerations;
   }
   const branches = binding.realms.map(realm => purgePredecessorRef(realm.realm, predecessorGeneration).slice("refs/heads/".length));
   const protectedRefs = ["u", "p/probe", "p/nested/probe"].map(suffix => `amem-next/${binding.successor.generation}/${suffix}`);
@@ -129,7 +131,7 @@ async function deletionProof(home: string, appId: number, options: RemoteDeletio
   protectedRefs.push(...binding.realms.map(realm => `amem-next/${binding.successor.generation}/${realm.realm === "user" ? "u" : `p/${realm.realm}`}`));
   const fence = await verifyRemotePurgeFence(proof.target, options.env, http, branches, appId,
     predecessorGeneration ? { generation: predecessorGeneration, successorGeneration: binding.successor.generation,
-      bindingEpoch: binding.predecessor.epoch, protectedRefs } : undefined);
+      bindingEpoch: binding.predecessor.epoch, protectedRefs, retiredGenerations } : undefined);
   if (fence.repository !== binding.repository) return noProof();
   const body = { schema: SCHEMA, localReceipt: local.localReceipt, remote: proof.remote, fence: fence.fence, binding, bindingCommit,
     ...(predecessorGeneration ? { predecessorGeneration } : {}) } as const;

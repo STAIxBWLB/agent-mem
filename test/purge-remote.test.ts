@@ -31,17 +31,19 @@ import { readPurgeDeletionDescriptor, type DeletionAppHttp } from "../src/memory
 const target = githubPurgeTarget("https://github.com/fixture/disposable.git");
 const env = { GH_TOKEN: "fixture-rest-token", GITHUB_TOKEN: "lower-priority-fixture" };
 const conditions = { ref_name: { include: ["refs/heads/amem/u", "refs/heads/amem/p/**/*"], exclude: [] } };
-function mockHttp(omitBypass = false, generation?: string): RemotePurgeHttp {
+function mockHttp(omitBypass = false, generation?: string, retired?: string): RemotePurgeHttp {
   return async (url, headers) => {
     expect(headers.Authorization).toBe("Bearer fixture-rest-token");
     const path = new URL(url).pathname, prefix = "/repos/fixture/disposable";
     if (path === prefix) return { id: 10, full_name: "fixture/disposable", private: true, visibility: "private" };
     const active = { target: "branch", enforcement: "active", source_type: "Repository" };
-    if (path === prefix + "/rulesets") return [1, 2, ...(generation ? [11, 12] : [])].map(id => ({ ...active, id }));
-    if (generation && (path === prefix + "/rulesets/11" || path === prefix + "/rulesets/12")) {
-      const id = Number(path.split("/").at(-1)), creation = id === 11;
+    if (path === prefix + "/rulesets") return [1, 2, ...(generation ? [11, 12] : []), ...(retired ? [21, 22] : [])].map(id => ({ ...active, id }));
+    const id = Number(path.split("/").at(-1));
+    const selected = id === 11 || id === 12 ? generation : id === 21 || id === 22 ? retired : undefined;
+    if (selected && path.startsWith(prefix + "/rulesets/")) {
+      const creation = id === 11 || id === 21;
       return { ...active, id, conditions: { ref_name: {
-        include: [`refs/heads/amem-next/${generation}/u`, `refs/heads/amem-next/${generation}/p/**/*`], exclude: [],
+        include: [`refs/heads/amem-next/${selected}/u`, `refs/heads/amem-next/${selected}/p/**/*`], exclude: [],
       } }, bypass_actors: creation ? [] : [{ actor_type: "Integration", actor_id: 3, bypass_mode: "always" }],
       rules: creation ? [{ type: "creation" }, { type: "update" }] : [{ type: "deletion" }] };
     }
@@ -51,7 +53,7 @@ function mockHttp(omitBypass = false, generation?: string): RemotePurgeHttp {
       bypass_actors: [{ actor_type: "Integration", actor_id: 3, bypass_mode: "always" }], rules: [{ type: "deletion" }] };
     if (path.startsWith(prefix + "/rules/branches/")) {
       const ref = decodeURIComponent(path.slice((prefix + "/rules/branches/").length));
-      const id = ref.startsWith("amem/") ? 1 : generation && ref.startsWith(`amem-next/${generation}/`) ? 11 : undefined;
+      const id = ref.startsWith("amem/") ? 1 : generation && ref.startsWith(`amem-next/${generation}/`) ? 11 : retired && ref.startsWith(`amem-next/${retired}/`) ? 21 : undefined;
       return id === undefined ? [] : [
         { type: "creation", ruleset_id: id }, { type: "update", ruleset_id: id }, { type: "deletion", ruleset_id: id + 1 },
       ];
@@ -326,6 +328,21 @@ test("configured publication and deletion verify the local cut and preserve only
     expect(await options.transport.readRef(successorRef)).toBeUndefined();
     expect(await options.transport.readRef(`refs/heads/amem-next/${second.binding.successor.generation}/p/${second.binding.realms[0]!.realm}`))
       .toBe(second.binding.realms[0]!.successor);
+    const readSecond = () => readConfiguredPendingPurge(home, env, qualified);
+    const secondRebind = await previewConfiguredSuccessorRebind(home, activationOwnRoot, readSecond);
+    await confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(secondRebind), readSecond);
+    const thirdStore = openShardStore({ memoryDir: home, project: f.project });
+    let thirdId: string;
+    try { thirdId = thirdStore.note(inspectionNote("third disposable purge target", f.project)); }
+    finally { thirdStore.close(); }
+    await applyPurge(home, planPurge(home, { entryId: thirdId }));
+    const missingEarlier = { ...qualified, http: mockHttp(false, secondRebind.successorGeneration) };
+    await expect(previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, missingEarlier)))
+      .rejects.toThrow("earlier retired namespace fence unverified");
+    const complete = { ...qualified, http: mockHttp(false, secondRebind.successorGeneration, firstRebind.successorGeneration) };
+    expect((await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, complete))).binding)
+      .toMatchObject({ parent: { bindingCommit: second.bindingCommit } });
+
 
 
   } finally { f.close(); }

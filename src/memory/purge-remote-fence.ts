@@ -13,6 +13,7 @@ export interface PurgeFenceNamespace {
   bindingEpoch?: string;
   /** Additional exact refs that must remain outside every predecessor fence. Branch names may include refs/heads/. */
   protectedRefs?: readonly string[];
+  retiredGenerations?: readonly string[];
 }
 
 export function githubPurgeTarget(remote: string): GitHubPurgeTarget {
@@ -92,6 +93,7 @@ function mayCoverPurgeOutput(selection: unknown, successor: string): boolean {
   if (!Array.isArray(include) || !include.length) return true;
   const output = [`refs/heads/amem-next/${successor}/`, "refs/heads/amem-purge/"];
   return include.some(value => {
+    if (value === "~DEFAULT_BRANCH") return false;
     if (typeof value !== "string" || !value.startsWith("refs/heads/")) return true;
     const prefix = value.split(/[*?\[\\]/, 1)[0]!;
     if (prefix === value) return output.some(name => value.startsWith(name));
@@ -122,7 +124,16 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
   type Fence = { id: number; rules: string[]; actors: ObjectRow[] };
   const fences: Fence[] = [];
   const matchingIds = new Set<number>();
-  const originalWrites: number[] = [], originalDeletes: number[] = [];
+  const retired = new Map<string, { prefix: string; writes: number[]; deletes: number[] }>();
+  if (namespace) {
+    for (const generation of [undefined, ...namespace.retiredGenerations ?? []]) {
+      if (generation && (generation === namespace.generation || generation === namespace.successorGeneration)) throw refused("retired fence unverified");
+      const conditions = generation ? selectionFor({ generation }) : originalSelection;
+      const key = canonicalJSON(conditions);
+      if (retired.has(key)) throw refused("retired fence unverified");
+      retired.set(key, { prefix: generation ? `amem-next/${generation}` : "amem", writes: [], deletes: [] });
+    }
+  }
   const purgeFenceIds = new Set<number>();
   const seen = new Set<number>();
   for (const candidate of rulesets) {
@@ -142,10 +153,11 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
     if (namespace && rawRules.some(rule => rule === "creation" || rule === "update" || rule === "deletion")
       && mayCoverPurgeOutput(ruleset.conditions, namespace.successorGeneration!)) throw refused("fence mismatch");
     const rules = (rawRules as string[]).sort();
-    if (namespace && canonicalJSON(ruleset.conditions) === canonicalJSON(originalSelection)) {
+    const earlier = retired.get(canonicalJSON(ruleset.conditions));
+    if (earlier) {
       if (canonicalJSON(rules) === '["creation","update"]' && Array.isArray(ruleset.bypass_actors) && ruleset.bypass_actors.length === 0)
-        originalWrites.push(candidate.id);
-      if (canonicalJSON(rules) === '["deletion"]') originalDeletes.push(candidate.id);
+        earlier.writes.push(candidate.id);
+      if (canonicalJSON(rules) === '["deletion"]') earlier.deletes.push(candidate.id);
     }
     if (!matchingIds.has(candidate.id)) continue;
     if (canonicalJSON(rules) !== '["creation","update"]' && canonicalJSON(rules) !== '["deletion"]') continue;
@@ -161,12 +173,12 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
   const writeRule = fences.find(item => item.rules[0] === "creation"), deleteRule = fences.find(item => item.rules[0] === "deletion");
   if (!writeRule || !deleteRule || (expectedDeletionAppId !== undefined && deleteRule.actors[0]?.actor_id !== expectedDeletionAppId)) throw refused("fence mismatch");
 
-  if (namespace) {
-    if (originalWrites.length !== 1 || originalDeletes.length !== 1) throw refused("fence mismatch");
-    for (const branch of ["amem/u", "amem/p/probe", "amem/p/nested/probe"]) {
+  for (const { prefix, writes, deletes } of retired.values()) {
+    if (writes.length !== 1 || deletes.length !== 1) throw refused("retired fence unverified");
+    for (const branch of ["u", "p/probe", "p/nested/probe"].map(suffix => `${prefix}/${suffix}`)) {
       const effective = list(await read(`/rules/branches/${encodeURIComponent(branch)}?per_page=100`));
-      if (effective.length >= 100 || ![["creation", originalWrites[0]], ["update", originalWrites[0]], ["deletion", originalDeletes[0]]]
-        .every(([type, id]) => effective.some(rule => rule.type === type && rule.ruleset_id === id))) throw refused("fence mismatch");
+      if (effective.length >= 100 || ![["creation", writes[0]], ["update", writes[0]], ["deletion", deletes[0]]]
+        .every(([type, id]) => effective.some(rule => rule.type === type && rule.ruleset_id === id))) throw refused("retired fence unverified");
     }
   }
   const protectedRefs = protectedBranches(namespace);
@@ -180,11 +192,11 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
     if (effective.length >= 100) throw refused("fence mismatch");
     const isProtected = protectedRefs.includes(branch);
     if (isProtected && effective.some(rule => purgeFenceIds.has(Number(rule.ruleset_id))
-      || rule.type === "creation" || rule.type === "update")) throw refused("fence mismatch");
+      || rule.type === "creation" || rule.type === "update" || rule.type === "deletion")) throw refused("fence mismatch");
     if (!isProtected && ![["creation", writeRule.id], ["update", writeRule.id], ["deletion", deleteRule.id]]
       .every(([kind, id]) => effective.some(rule => rule.type === kind && rule.ruleset_id === id))) throw refused("fence mismatch");
   }
-  return { repository, repositoryId, fence: hashJSON(namespace ? [writeRule, deleteRule, selection] : [writeRule, deleteRule]) };
+  return { repository, repositoryId, fence: hashJSON(namespace ? [writeRule, deleteRule, selection, [...retired.values()]] : [writeRule, deleteRule]) };
 }
 
 export const fetchDeletionAppHttp: DeletionAppHttp = async (url, options) => {
