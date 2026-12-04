@@ -1,3 +1,4 @@
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 export { assertPurgeMatcherPlatform } from "./purge-matcher.ts";
 import { purgeSurvivorSegments } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -59,13 +60,13 @@ function closure(source: PlacementSourcePreview, entryId: string, announced?: re
   if (announced) for (const row of announced) {
     const local = rows.get(row.id);
     if (local && local.rowHash !== row.rowHash)
-      throw new Error("Peer purge refused (local row hash differs); reconcile the row and run amem purge remote --peer --out with a fresh file.");
+      throw remotePurgeRefusal("peer local hash differs");
   }
   // Even a missing announced parent can have a surviving dependent on this machine.
   const queue = announced ? announced.map(row => row.id) : [entryId], removed = new Set(queue);
   for (const id of queue) for (const dependent of edges.get(id) ?? []) if (!removed.has(dependent)) {
     if (selected && !selected.has(dependent))
-      throw new Error("Peer purge refused (unannounced local dependent); purge it first with amem purge <full-entry-id>, then preview again.");
+      throw remotePurgeRefusal("peer unannounced dependent");
     removed.add(dependent);
     queue.push(dependent);
   }
@@ -135,7 +136,7 @@ export function revalidatePurgePlan(home: string, approved: PurgePreview, owner:
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */
-export function decodePurgePlan(text: string): PurgePreview {
+export function decodePurgePlan(text: string, allowEmptyPeerCut = false): PurgePreview {
   const invalid = (): never => { throw new Error("The saved purge plan is invalid or changed; run amem purge <full-entry-id> to preview again."); };
   const record = (value: unknown, keys: readonly string[]): Record<string, unknown> => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return invalid();
@@ -161,7 +162,7 @@ export function decodePurgePlan(text: string): PurgePreview {
     previous = id;
     hasTarget ||= id === entryId;
   }
-  if (!hasTarget) return invalid();
+  if (!hasTarget && !(allowEmptyPeerCut && Array.isArray(input.remove) && input.remove.length === 0)) return invalid();
   const location = (item: Record<string, unknown>): string => {
     if (item.store === "capture") return "capture:" + hex(item.location, /^[a-f0-9]{16}$/);
     if (item.store === "candidate" && item.location === "home") return "candidate:home";

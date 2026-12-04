@@ -1,3 +1,4 @@
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { applyPurge } from "./purge-generation.ts";
 import { planPeerLocalPurge, type PurgeRow } from "./purge-plan.ts";
@@ -6,7 +7,7 @@ import type { PendingPurge } from "./purge-peer.ts";
 
 const SCHEMA = "agent-mem.peer-purge-plan/v1";
 const unavailable = (): never => {
-  throw new Error("Peer purge refused (local plan or announcement changed); run amem purge remote --peer --out with a new plan file.");
+  throw remotePurgeRefusal("peer plan changed");
 };
 
 interface PeerBody {
@@ -34,6 +35,6 @@ export async function confirmPeerPurge(home: string, bytes: Uint8Array, readPend
   const pending = await readPending(), current = local(home, pending);
   // Exact canonical comparison is stronger than accepting any client-supplied subset or local closure.
   if (!canonicalPurgeBytes(current.plan).equals(bytes)) return unavailable();
-  if (!current.local.remove.length) return { binding: pending.commit, announcement: pending.binding.announcement, removed: [] };
+  // An all-absent peer still needs a new local epoch so the old publication proofs never acquire new ref meanings.
   return applyPurge(home, current.local, {}, pending.announcement.removed);
 }

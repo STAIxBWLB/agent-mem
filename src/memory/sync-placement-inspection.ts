@@ -1,3 +1,4 @@
+import { successorBindingForHome } from "./purge-rebind.ts";
 /** IDs-only current placement decisions and separately verified historical exposure. No effects or network. */
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -110,6 +111,8 @@ export async function inspectSyncPlacement(store: MemoryStore, input: SyncPlacem
     if (opened.some(target => selectorRevision(target.profile.home) !== target.profile.selectorRevision)) fail("binding-changed");
     const beforeBinding = binding();
     if (store.profile.publicationFormat !== PLACEMENT_FORMAT) return inactive(store);
+    if (successorBindingForHome(home, store.profile)) return { complete: false, reason: "binding-changed",
+      nextStep: "Placement inspection is unavailable for a rebound namespace. Run amem sync for the reviewed successor realms." };
     if (!options.placementAttestation) fail("attestation-unavailable");
     if (!opened.length || opened.length > 2 || !opened.includes(store) || opened.some(target => target.profile.home !== home || !target.profile.sharded
       || !target.profile.generation || !target.profile.shardUser && target.profile.shardKey !== store.profile.shardKey)) fail("binding-changed");

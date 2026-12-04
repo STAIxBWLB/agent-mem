@@ -1,6 +1,12 @@
 const tokenHelp = "run amem purge remote with a repository administration token, for example GH_TOKEN=$(gh auth token)";
 const previewHelp = "reconcile the remote and run amem purge remote --out with a new plan file";
 const messages = {
+  "peer local hash differs": "Peer purge refused (local row hash differs); reconcile the row and run amem purge remote --peer --out with a fresh file.",
+  "peer unannounced dependent": "Peer purge refused (unannounced local dependent); purge it first with amem purge <full-entry-id>, then preview again.",
+  "peer plan changed": "Peer purge refused (local plan or announcement changed); run amem purge remote --peer --out with a new plan file.",
+  "peer proof unavailable": "Peer purge refused (announcement unverified); reconcile the recorded predecessor and run amem purge remote --peer --out with a fresh file.",
+  "rebind proof unavailable": "Successor rebind refused (verified binding unavailable or changed); run amem purge remote --rebind --out with a new plan file.",
+  "rebind proof differs": "Successor rebind refused (local cut or successor proof differs); reconcile the cut and run amem purge remote --rebind --out with a fresh file.",
   "token absent": `Remote purge refused (token absent); ${tokenHelp}.`,
   "private repository unverified": `Remote purge refused (private repository unverified); ${tokenHelp}.`,
   "fence bypass evidence unavailable": `Remote purge refused (fence bypass evidence unavailable); ${tokenHelp}.`,

@@ -21,7 +21,7 @@ export interface PendingPurge {
   announcement: PurgeAnnouncementV1;
   binding: PurgeRemoteBindingV1;
 }
-export type PeerPurgeStatus = { status: "unknown" | "none" }
+export type PeerPurgeStatus = { status: "unknown" | "none" | "advertised" }
   | { status: "pending"; announcement: string; entries: number; realms: number };
 
 export interface PeerPurgeReadPort {
@@ -65,18 +65,33 @@ async function verifyAnnouncement(ref: string, commit: string, advertised: Reado
 export async function readPendingPurge(advertised: ReadonlyMap<string, string>, port: PeerPurgeReadPort): Promise<{ status: PeerPurgeStatus; pending?: PendingPurge }> {
   const refs = [...advertised].filter(([ref]) => ref.startsWith("refs/heads/amem-purge/"));
   if (!refs.length) return { status: { status: "none" } };
-  if (refs.length > MAX_ANNOUNCEMENTS) return { status: { status: "unknown" } };
+  if (refs.length > MAX_ANNOUNCEMENTS) return { status: { status: "advertised" } };
   let pending: PendingPurge | undefined;
   for (const [ref, oid] of refs) {
-    if (!OID.test(oid)) return { status: { status: "unknown" } };
+    if (!OID.test(oid)) return { status: { status: "advertised" } };
     const candidate = await verifyAnnouncement(ref, oid, advertised, port);
     if (!candidate) continue;
-    if (pending) return { status: { status: "unknown" } };
+    if (pending) return { status: { status: "advertised" } };
     pending = candidate;
   }
   return pending ? { pending, status: { status: "pending", announcement: pending.binding.announcement,
     entries: pending.announcement.removed.length, realms: pending.binding.realms.length } }
-    : { status: { status: "unknown" } };
+    : { status: { status: "advertised" } };
+}
+
+/** The advertisement does not reveal the binding tree. Bound the superset of named successor objects. */
+export function advertisedPurgeObjects(advertised: ReadonlyMap<string, string>): string[] {
+  const announcements: string[] = [], successors: string[] = [];
+  const namespaces = new Set<string>();
+  for (const [ref, oid] of advertised) {
+    if (/^refs\/heads\/amem-purge\/[a-f0-9]{64}$/.test(ref) && OID.test(oid)) announcements.push(oid);
+    const namespace = /^refs\/heads\/amem-next\/([a-f0-9]{32})\/(?:u|p\/[a-f0-9]{64})$/.exec(ref);
+    if (namespace && OID.test(oid)) { successors.push(oid); namespaces.add(namespace[1]!); }
+  }
+  // Without the announcement body, don't fetch an unrelated generation to guess which one it names.
+  // Multiple competing announcements/namespaces remain advertised but unverified.
+  if (announcements.length !== 1 || namespaces.size !== 1 || successors.length > 256) return [];
+  return [...new Set([...announcements, ...successors])];
 }
 
 /** Atomic derived note. It never authorizes a cut or rebind and carries no paths, identifiers or bodies. */
@@ -94,7 +109,7 @@ export function readPeerPurgeStatus(home: string): PeerPurgeStatus {
     if (!stat?.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0) return { status: "unknown" };
     const row = readProfileJSON(file, 4096) as Record<string, unknown> | undefined;
     if (!row || row.schema !== SCHEMA) return { status: "unknown" };
-    if (row.status === "none" && Object.keys(row).length === 2) return { status: "none" };
+    if ((row.status === "none" || row.status === "advertised") && Object.keys(row).length === 2) return { status: row.status };
     if (row.status !== "pending" || Object.keys(row).length !== 5 || typeof row.announcement !== "string" || !HASH.test(row.announcement)
       || typeof row.entries !== "number" || !Number.isSafeInteger(row.entries) || row.entries < 1 || row.entries > 1000
       || typeof row.realms !== "number" || !Number.isSafeInteger(row.realms) || row.realms < 1 || row.realms > 256) return { status: "unknown" };

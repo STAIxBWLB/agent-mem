@@ -1,6 +1,7 @@
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { join } from "node:path";
-import { canonicalJSON, hashJSON, writeProfileJSON } from "./generation.ts";
+import { canonicalJSON, hashJSON, readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { purgeSuccessorRef } from "./purge-peer.ts";
 import { purgePublicationRefusal, PURGE_PUBLICATION_BLOCKED } from "./purge-intent.ts";
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -10,7 +11,7 @@ const SCHEMA = "agent-mem.purge-successor-binding/v1";
 const MAX_BYTES = 128 * 1024;
 const ID = /^[a-f0-9]{32}$/, HASH = /^[a-f0-9]{64}$/, OID = /^[a-f0-9]{40}$/;
 const unavailable = (): never => {
-  throw new Error("Successor rebind refused (verified binding unavailable or changed); run amem purge remote --rebind --out with a new plan file.");
+  throw remotePurgeRefusal("rebind proof unavailable");
 };
 
 interface RebindBody {
@@ -27,11 +28,12 @@ interface RebindBody {
   policy: string;
   writers: string;
   heads: { realm: string; oid: string }[];
+  removed: { id: string; rowHash: string }[];
 }
 
 export interface SuccessorRebindPlan extends RebindBody { seal: string }
 const fields = ["schema", "localGeneration", "localEpoch", "localReceipt", "remote", "repository", "announcement",
-  "bindingCommit", "successorGeneration", "successorEpoch", "policy", "writers", "heads", "seal"];
+  "bindingCommit", "successorGeneration", "successorEpoch", "policy", "writers", "heads", "removed", "seal"];
 
 function exact(value: unknown, keys: readonly string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== keys.length
@@ -57,12 +59,20 @@ export function decodeSuccessorRebind(bytes: Uint8Array): SuccessorRebindPlan {
       previous = realm;
       return { realm, oid: hex(item.oid, OID) };
     });
+    if (!Array.isArray(row.removed) || !row.removed.length || row.removed.length > 1000) return unavailable();
+    let previousId = "";
+    const removed = row.removed.map(value => {
+      const item = exact(value, ["id", "rowHash"]), id = hex(item.id, ID);
+      if (id <= previousId) return unavailable();
+      previousId = id;
+      return { id, rowHash: hex(item.rowHash, HASH) };
+    });
     const body: RebindBody = {
       schema: SCHEMA, localGeneration: hex(row.localGeneration, ID), localEpoch: hex(row.localEpoch, HASH),
       localReceipt: hex(row.localReceipt, HASH), remote: hex(row.remote, HASH), repository: hex(row.repository, HASH),
       announcement: hex(row.announcement, HASH), bindingCommit: hex(row.bindingCommit, OID),
       successorGeneration: hex(row.successorGeneration, ID), successorEpoch: hex(row.successorEpoch, HASH),
-      policy: hex(row.policy, HASH), writers: hex(row.writers, HASH), heads,
+      policy: hex(row.policy, HASH), writers: hex(row.writers, HASH), heads, removed,
     };
     const seal = hex(row.seal, HASH);
     if (seal !== hashJSON(body)) return unavailable();
@@ -120,4 +130,20 @@ export async function writeSuccessorRebind(home: string, plan: SuccessorRebindPl
   const read = readSuccessorRebind(home);
   if (!read || read.seal !== plan.seal) return unavailable();
   return read;
+}
+
+export function successorBindingForHome(home: string, profile: { generation?: string; placementHead?: string; publicationFormat?: string }): SuccessorRebindPlan | undefined {
+  if (profile.publicationFormat !== "agent-mem.sync-placement/v1" || purgePublicationRefusal(home) !== PURGE_PUBLICATION_BLOCKED) return;
+  try {
+    const binding = readSuccessorRebind(home);
+    return binding?.localGeneration === profile.generation && binding?.localEpoch === profile.placementHead ? binding : undefined;
+  } catch { return undefined; }
+}
+
+
+export function currentSuccessorBinding(home: string): SuccessorRebindPlan | undefined {
+  try {
+    const profile = readProfileJSON(join(home, "profile.json"), 4096) as { generation?: string; placementHead?: string; publicationFormat?: string } | undefined;
+    return profile && successorBindingForHome(home, profile);
+  } catch { return undefined; }
 }

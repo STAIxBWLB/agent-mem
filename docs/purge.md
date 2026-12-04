@@ -101,6 +101,14 @@ Only these remote purge invocations use `GH_TOKEN`, falling back to `GITHUB_TOKE
 
 S1 writes generation-qualified successor refs and a create-once binding. Ordinary sync on this machine remains blocked after confirmation. S2, the peer notice and explicit successor rebind stage, is where ordinary sync can resume against successor refs after a reviewed local rebind. The manual move below remains available. S1 leaves predecessor refs in place. Realms with prune rows, manifests or non-v3 history require the manual remote move.
 
+### Confirm a peer cut and rebind to the successor
+
+Ordinary sync uses its existing Git advertisement. When sync already needs a fetch, it can collect advertised proof objects in that fetch without adopting refs or importing successor rows. If several competing announcements or namespaces are advertised, ordinary sync does not guess which successor to fetch. If it has no verified announcement objects, doctor reports an advertised but unverified announcement or an unknown result. Doctor reads the last observation without contacting the remote.
+
+Run `amem purge remote --peer --out peer-purge.json` to verify an advertised announcement and preview the exact local matches. Then run `amem purge remote --peer --confirm --plan peer-purge.json` to cut this home. A local dependent outside the announcement requires its own purge first. A proved absence adds no rows to the removal set. After a verified local cut, the publishing home and peers use `amem purge remote --rebind --out rebind.json` and `amem purge remote --rebind --confirm --plan rebind.json` to enable ordinary sync against the verified successor refs.
+
+The explicit peer and rebind commands can fetch proof objects with the ordinary Git credential. They use the REST token only to check GitHub repository identity. The old publication block remains on disk for older binaries. A later purge from the rebound namespace still uses the manual move until S3 or another reviewed change supplies namespace-specific fencing. Realm admission and checkpointing remain unavailable on the rebound namespace in this stage.
+
 ### After a local purge with a publication block
 
 When `amem doctor` reports `remote-move-required`, keep the old remote frozen. Verify that the sanitized successor covers every published realm, including unscoped and remote-only data, and seed a new private remote from the verified successor alone. Keep predecessor refs and old transport objects out of the seed. Rebind each participating home explicitly after preview and confirmation, then retire access to the old remote.

@@ -328,7 +328,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     const epochHash = hex(row.epochHash, HASH);
     if (row.schema !== REPLACEMENT_SCHEMA || row.phase !== "staged" || row.intentSeal !== state.seal || row.nonce !== state.successor.nonce
       || epochHash === state.source.epoch || row.next !== ROTATE || !Array.isArray(row.artifacts) || !Array.isArray(row.remove)
-      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096 || row.remove.length === 0) return unavailable();
+      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096) return unavailable();
     const prior = record(row.predecessor, PREDECESSOR_PATHS);
     const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [path, hex(prior[path], HASH)])) as PurgeReplacementReceipt["predecessor"];
     const ids = new Set<string>();
@@ -779,7 +779,7 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
 }
 
 export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}, announced?: readonly PurgeRow[]) {
-  const plan = decodePurgePlan(canonicalJSON(approved));
+  const plan = decodePurgePlan(canonicalJSON(approved), announced !== undefined);
   if (plan.sidecars) assertPurgeMatcherPlatform();
   const home = realPath(homeInput);
   const directories = previewSyncPlacementSources(home).directories;
@@ -808,7 +808,7 @@ function readFinishedPurge(home: string, state?: PurgeState) {
     || text !== canonicalJSON(row) + "\n" || (state && row.generation !== state.successor.generation)
     || canonicalJSON(row.unreached) !== canonicalJSON(sidecars ? UNREACHED_SIDECARS : UNREACHED_CUT)
     || (sidecars && (typeof row.sidecarsRemoved !== "number" || !Number.isSafeInteger(row.sidecarsRemoved) || row.sidecarsRemoved < 0 || row.sidecarsRemoved > 1000))
-    || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
+    || !Array.isArray(row.removed)) return unavailable();
   for (const field of ["intentSeal", "replacementSeal", "epochHash", "stageIdentity"]) hex(row[field], HASH);
   hex(row.generation, ID);
   if (predecessor) {

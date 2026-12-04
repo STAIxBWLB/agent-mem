@@ -138,6 +138,7 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const out = reportFrame(s, "doctor", report.status === "skipped" ? "ok" : STATE_WORD[report.status], opts, report.home);
   out.note(`project ${report.project}`);
   if (report.peerPurge?.status === "pending") findings.push({ text: `pending remote purge for ${report.peerPurge.entries} entries across ${report.peerPurge.realms} realms`, next: report.peerPurge.next ?? [] });
+  else if (report.peerPurge?.status === "advertised") findings.push({ text: "remote purge announcement advertised, unverified", next: report.peerPurge.next ?? [] });
   else if (report.peerPurge) out.note(report.peerPurge.status === "none" ? "remote purge: none in the last sync advertisement" : "remote purge: unknown until next sync");
   attention(out, findings);
   out.section("Checks", String(entries.length));

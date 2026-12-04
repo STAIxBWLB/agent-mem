@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalPurgeBytes, makePurgeAnnouncement, makePurgeRemoteBinding } from "../src/memory/purge-remote-format.ts";
-import { readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
+import { advertisedPurgeObjects, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
 import { compilePurgeBindingGitObjects } from "../src/memory/sync-placement-git.ts";
 import { hashJSON } from "../src/memory/generation.ts";
 import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
@@ -19,6 +19,14 @@ import { memoryGitSync } from "../src/memory/platform.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
 import { purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { createHash } from "node:crypto";
+import { readConfiguredPendingPurge } from "../src/memory/purge-peer-configured.ts";
+import { previewPeerPurge, confirmPeerPurge } from "../src/memory/purge-peer-cut.ts";
+import { applyPurge } from "../src/memory/purge-generation.ts";
+import { planPurge } from "../src/memory/purge-plan.ts";
+import { amemReaderVersion } from "../src/memory/formats.ts";
+import { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } from "../src/memory/purge-rebind-configured.ts";
+import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
+import { pathToFileURL } from "node:url";
 import { decodeSuccessorRebind, sealSuccessorRebind, successorRefFor } from "../src/memory/purge-rebind.ts";
 
 test("notice needs exact retained predecessors and a standalone binding, not just an advertised name", async () => {
@@ -33,8 +41,10 @@ test("notice needs exact retained predecessors and a standalone binding, not jus
   const advertisement = new Map([[ref, root.commit], [nextRef, next]]);
   const port = { payload: async () => payload, retainedPredecessor: async () => old, verifySuccessor: async () => true };
   expect((await readPendingPurge(new Map(), port)).status).toEqual({ status: "none" });
-  expect((await readPendingPurge(advertisement, { ...port, retainedPredecessor: async () => undefined })).status).toEqual({ status: "unknown" });
-  expect((await readPendingPurge(new Map([[ref, "4".repeat(40)], [nextRef, next]]), port)).status).toEqual({ status: "unknown" });
+  expect((await readPendingPurge(advertisement, { ...port, retainedPredecessor: async () => undefined })).status).toEqual({ status: "advertised" });
+  expect((await readPendingPurge(new Map([[ref, "4".repeat(40)], [nextRef, next]]), port)).status).toEqual({ status: "advertised" });
+  expect(advertisedPurgeObjects(advertisement)).toEqual([root.commit, next]);
+  expect(advertisedPurgeObjects(new Map([...advertisement, [`refs/heads/amem-next/${"a".repeat(32)}/u`, next]])).length).toBe(0);
   const verified = await readPendingPurge(advertisement, port);
   expect(verified.pending?.commit).toBe(root.commit);
   const home = mkdtempSync(join(tmpdir(), "amem-peer-notice-"));
@@ -42,6 +52,8 @@ test("notice needs exact retained predecessors and a standalone binding, not jus
     expect(readPeerPurgeStatus(home)).toEqual({ status: "unknown" });
     recordPeerPurgeStatus(home, { status: "none" });
     expect(readPeerPurgeStatus(home)).toEqual({ status: "none" });
+    recordPeerPurgeStatus(home, { status: "advertised" });
+    expect(readPeerPurgeStatus(home)).toEqual({ status: "advertised" });
     recordPeerPurgeStatus(home, verified.status);
     expect(readPeerPurgeStatus(home)).toEqual({ status: "pending", announcement: binding.announcement, entries: 1, realms: 1 });
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -67,7 +79,7 @@ test("rebind seals distinct local and remote generations and rejects unknown rea
   const plan = sealSuccessorRebind({ localGeneration: "1".repeat(32), localEpoch: "2".repeat(64), localReceipt: "3".repeat(64),
     remote: "4".repeat(64), repository: "5".repeat(64), announcement: "6".repeat(64), bindingCommit: "7".repeat(40),
     successorGeneration: "8".repeat(32), successorEpoch: "9".repeat(64), policy: "a".repeat(64), writers: "b".repeat(64),
-    heads: [{ realm: "user", oid: "c".repeat(40) }] });
+    heads: [{ realm: "user", oid: "c".repeat(40) }], removed: [{ id: "d".repeat(32), rowHash: "e".repeat(64) }] });
   expect(decodeSuccessorRebind(canonicalPurgeBytes(plan))).toEqual(plan);
   expect(successorRefFor(plan, "user")).toBe(`refs/heads/amem-next/${plan.successorGeneration}/u`);
   expect(() => successorRefFor(plan, "d".repeat(64))).toThrow("verified binding unavailable");
@@ -110,7 +122,7 @@ test("the ordinary advertisement stops on a cached validated notice without impo
       await stage(`refs/heads/amem-next/${successor.generation}/${user ? "u" : `p/${key}`}`, artifact);
       realms.push({ realm: key, predecessor: oid, successor: artifact.commit });
     }
-    const binding = makePurgeRemoteBinding({ repository: "3".repeat(64), predecessor, successor, announcement: hashJSON(announcement),
+    const binding = makePurgeRemoteBinding({ repository: hashJSON(["github", 20, "fixture/private"]), predecessor, successor, announcement: hashJSON(announcement),
       realms: realms.sort((a, b) => a.realm.localeCompare(b.realm)) });
     await stage(`refs/heads/amem-purge/${predecessor.epoch}`, compilePurgeBindingGitObjects(canonicalPurgeBytes(announcement), canonicalPurgeBytes(binding)));
     for (const name of readdirSync(join(cache, "objects"), { recursive: true })) {
@@ -122,5 +134,91 @@ test("the ordinary advertisement stops on a cached validated notice without impo
     expect(await transport.predecessorHeads()).toEqual(heads);
     expect(readPeerPurgeStatus(home)).toMatchObject({ status: "pending", entries: 1 });
     expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === f.allowed)).toBe(true);
+    const setup = memoryGitSync(["--git-dir", cache, "remote", "set-url", "origin", "https://github.com/fixture/private"], { cwd: home, encoding: "utf8" });
+    expect(setup.status).toBe(0);
+    const read = async () => (await readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, {
+      transport, http: async () => ({ id: 20, private: true, visibility: "private", full_name: "fixture/private" }),
+    })).pending;
+    const peer = await read(), plan = previewPeerPurge(home, peer);
+    expect(plan.removed).toEqual(announcement.removed);
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    expect(await confirmPeerPurge(home, canonicalPurgeBytes(plan), read)).toMatchObject({ removed: announcement.removed });
+    expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === f.allowed)).toBe(false);
+    expect(await transport.predecessorHeads()).toEqual(heads);
+  } finally { f.close(); }
+}, 30_000);
+
+test("reviewed rebind routes publication only to the successor namespace and leaves the legacy barrier", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, remote = createInspectionRemote(f.root), transport = purgeRemoteGit(remote, {}, true);
+    writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    const old = planPurge(home, { entryId: f.allowed });
+    await applyPurge(home, old);
+    const announcement = makePurgeAnnouncement(old.remove), successor = { generation: "c".repeat(32), epoch: "d".repeat(64) };
+    const heads = new Map<string, string>(), realms = [];
+    for (const [key, realm] of [[createHash("sha256").update(f.project).digest("hex"), { scope: "project", key: f.project }],
+      ["user", { scope: "user" }]] as const) {
+      const artifact = compilePlacementGitObjects(new Map([["shard.json", canonicalPurgeBytes({
+        schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm,
+      })]]), null, 0);
+      const ref = `refs/heads/amem-next/${successor.generation}/${key === "user" ? "u" : `p/${key}`}`;
+      await transport.publish(ref, artifact);
+      heads.set(ref, artifact.commit);
+      realms.push({ realm: key, predecessor: "1".repeat(40), successor: artifact.commit });
+    }
+    const binding = makePurgeRemoteBinding({ repository: "2".repeat(64), predecessor: { generation: old.source.generation, epoch: old.source.epoch },
+      successor, announcement: hashJSON(announcement), realms });
+    const read = async () => ({ remote: createHash("sha256").update(remote).digest("hex"), advertisement: heads,
+      pending: { commit: "3".repeat(40), binding, announcement } });
+    const sync = async () => {
+      const store = openShardStore({ memoryDir: home, project: f.project });
+      try { return await syncMemory(store, { remote, visibility: async () => "private",
+        placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest }); }
+      finally { store.close(); }
+    };
+    expect((await sync()).error).toContain("Publication is blocked");
+    const approved = await previewConfiguredSuccessorRebind(home, activationOwnRoot, read);
+    expect(await confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(approved), read)).toEqual(approved);
+    expect(lstatSync(join(home, "purge-publication-block.json")).isFile()).toBe(true);
+    if (process.env.AMEM_REBIND_PRIOR_ROOT) {
+      const before = inspectionFilesystemSnapshot(home);
+      const url = pathToFileURL(join(process.env.AMEM_REBIND_PRIOR_ROOT, "src/memory/sync.ts")).href;
+      const child = Bun.spawnSync([process.execPath, "-e", `const { syncMemory } = await import(${JSON.stringify(url)});
+const out = await syncMemory({ profile: { home: ${JSON.stringify(home)}, publicationFormat: "agent-mem.sync-placement/v1" } }, { visibility: () => { throw Error("network tripwire"); } });
+console.log(out.error);`], { cwd: f.cwd, env: f.env, timeout: 15_000 });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(child.stdout.toString()).toContain("Publication is blocked");
+      expect(inspectionFilesystemSnapshot(home)).toEqual(before);
+    }
+    const current = openShardStore({ memoryDir: home, project: f.project });
+    try { current.note(inspectionNote("successor publication fixture", f.project)); }
+    finally { current.close(); }
+    const result = await sync();
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(await transport.predecessorHeads()).toEqual(new Map());
+    const qualified = [...heads.keys()].find(ref => ref.includes("/p/"))!;
+    expect(await transport.readRef(qualified)).not.toBe(heads.get(qualified));
+  } finally { f.close(); }
+}, 30_000);
+
+test("a completely absent announcement still cuts to a fresh local epoch without deleting data", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
+    const before = previewSyncPlacementSources(f.base);
+    const announcement = makePurgeAnnouncement([{ id: "a".repeat(32), rowHash: "b".repeat(64) }]);
+    const binding = makePurgeRemoteBinding({ repository: "c".repeat(64),
+      predecessor: { generation: "d".repeat(32), epoch: "e".repeat(64) }, successor: { generation: "f".repeat(32), epoch: "1".repeat(64) },
+      announcement: hashJSON(announcement), realms: [{ realm: "user", predecessor: "2".repeat(40), successor: "3".repeat(40) }] });
+    const pending = { commit: "4".repeat(40), binding, announcement };
+    const plan = previewPeerPurge(f.base, pending);
+    expect(plan.removed).toEqual([]);
+    expect(await confirmPeerPurge(f.base, canonicalPurgeBytes(plan), async () => pending)).toMatchObject({ removed: [] });
+    const after = previewSyncPlacementSources(f.base);
+    expect(after.activeHead).not.toBe(before.activeHead);
+    expect([...after.rows.keys()].sort()).toEqual([...before.rows.keys()].sort());
   } finally { f.close(); }
 }, 30_000);

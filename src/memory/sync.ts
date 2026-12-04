@@ -1,3 +1,4 @@
+import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
 import { placementRuntimeRefusal } from "./sync-placement-guard.ts";
@@ -99,8 +100,10 @@ export { git as syncGit };
 
 /** Shared hardening for text history queries and bounded binary object reads. */
 function spawnGenerationGit(dir: string, args: string[], group: boolean) {
+  const env = memoryGitEnv(process.env, { repositoryIsolation: true });
+  delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
   // The shell receives only positional arguments; its umask is child-local.
-  return Bun.spawn(["/bin/sh", "-c", 'umask 077; exec "$@"', "amem-git", ...memoryGitArgv(["-C", dir, ...args], { credentials: true })], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: memoryGitEnv(process.env, { repositoryIsolation: true }), ...(group ? { detached: true } : {}) });
+  return Bun.spawn(["/bin/sh", "-c", 'umask 077; exec "$@"', "amem-git", ...memoryGitArgv(["-C", dir, ...args], { credentials: true })], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env, ...(group ? { detached: true } : {}) });
 }
 
 /** Generation-only process isolation; shared-v1 above retains its pre-P9 spawn and environment contract. */
@@ -216,6 +219,7 @@ export async function remoteVisibility(url: string): Promise<Visibility> {
     // GH_HOST (and the enterprise token variables) would send `gh repo view` to a different server: pin it, so the answer is about github.com's repository.
     const env: Record<string, string | undefined> = { ...process.env, GH_HOST: "github.com" };
     delete env.GH_ENTERPRISE_TOKEN; delete env.GITHUB_ENTERPRISE_TOKEN;
+    delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
     const p = Bun.spawn(["gh", "repo", "view", repo, "--json", "visibility", "--jq", ".visibility"], { stdout: "pipe", stderr: "ignore", stdin: "ignore", env: env as Record<string, string> });
     const timer = setTimeout(() => p.kill("SIGKILL"), 15_000);
     const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()]);
@@ -288,7 +292,8 @@ function missingSyncRemote(store: MemoryStore): string | undefined {
 
 export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Promise<SyncResult> {
   assertFormatFloor(store.profile.home, "sync");
-  const placementRefusal = purgePublicationRefusal(store.profile.home) ?? placementRuntimeRefusal(store.profile.home, store.profile);
+  const rebind = successorBindingForHome(store.profile.home, store.profile);
+  const placementRefusal = (rebind ? undefined : purgePublicationRefusal(store.profile.home)) ?? placementRuntimeRefusal(store.profile.home, store.profile);
   if (placementRefusal) return { ok: false, pushed: false, entries: 0, error: placementRefusal };
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
@@ -300,7 +305,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
-      ...(opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
+      ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!) } : {}),
     });
   }

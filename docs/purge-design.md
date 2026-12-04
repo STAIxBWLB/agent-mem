@@ -230,7 +230,7 @@ A private GitHub repository on Pro, Team or Enterprise Cloud can enforce the fen
 
 The disposable private repository gate passed. Before enabling remote deletion on the actual remote, verify enforcement: an ordinary sync credential cannot update or recreate either predecessor branch shape, and the isolated credential can delete the expected heads but cannot recreate them. Revalidate the active rules and predecessor heads after the fence is installed. This design relies on supported GitHub controls. Enforcement has yet to be demonstrated on the actual data remote.
 
-Do not begin implementation of the fenced GitHub cut until the disposable-repository proof passes. The local-first implementation uses the manual procedure above regardless of available GitHub controls.
+The local rebind file scopes v3 effects to the verified successor namespace and leaves the old publication barrier visible to prior binaries. A follow-on purge from a rebound namespace is refused until its predecessor fence selectors can follow that namespace. The disposable proof is required before any fenced remote deletion. The local-first implementation uses the manual procedure above regardless of available GitHub controls.
 
 ### Cleanup and verification
 
