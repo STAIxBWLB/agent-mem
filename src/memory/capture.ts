@@ -277,6 +277,7 @@ export class CaptureStore {
       if (!Number.isSafeInteger(timeout) || timeout < 0 || timeout > 3000) throw new Error("invalid capture busy timeout");
       const db = this.db = new Database(file, { readonly: true });
       try {
+        assertNoPendingPurge(this.base);
         db.run(`PRAGMA busy_timeout = ${timeout}`); db.run("PRAGMA cache_size = -2048"); db.run("PRAGMA mmap_size = 0");
         db.run("BEGIN");
         if (opts.recentReadRows) {
@@ -303,6 +304,7 @@ export class CaptureStore {
     }
     const db = new Database(file, { create: true });
     this.db = db;
+    try { assertNoPendingPurge(this.base); } catch (error) { db.close(); throw error; }
     try { if ((lstatSync(file).mode & 0o7777) !== 0o600) chmodSync(file, 0o600); } catch { /* best effort */ }
     try {
       db.run(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? CAPTURE_BUSY_TIMEOUT_MS}`);

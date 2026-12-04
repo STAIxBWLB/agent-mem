@@ -53,7 +53,7 @@ function copyRows(source: Database, target: Database, table: string, selected: R
   const seen = new Set<string>(), hash = createHash("sha256");
   let count = 0, visited = 0;
   for (const row of read(source)) {
-    if (++visited > maximumRows) return unavailable();
+    if (++visited > maximumRows || Object.values(row).some(value => typeof value === "number" && !Number.isSafeInteger(value))) return unavailable();
     const id = String(row.id), expected = selected.get(id);
     if (expected !== undefined) {
       const native = Object.fromEntries(columns.map(column => [column, row[column]]));

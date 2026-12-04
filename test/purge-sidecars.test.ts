@@ -1,10 +1,19 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { amemReaderVersion } from "../src/memory/formats.ts";
+import { applyPurge, readPurgeState, resumePurge } from "../src/memory/purge-generation.ts";
+import { planPurge } from "../src/memory/purge-plan.ts";
+import { assertPurgeSidecarsClosed } from "../src/memory/purge-handles.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
+import { machineId } from "../src/memory/machine.ts";
+import { shardDir } from "../src/memory/shard.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
@@ -52,3 +61,68 @@ test("replacement sidecars contain verified survivors and have no target bytes",
     expect(() => buildPurgeSidecar(stage, now.find(source => source.store === "candidate")!)).toThrow("schema");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test("constructor closes a sidecar opened just as the purge barrier appeared", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-race-")));
+  const barrier = join(home, "purge-intent.json"), lstat = fs.lstatSync;
+  let checks = 0;
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: unknown) => {
+    if (path === barrier && ++checks === 2) writeFileSync(barrier, "{}", { mode: 0o600 });
+    return Reflect.apply(lstat, fs, [path, options]);
+  }) as typeof fs.lstatSync);
+  try {
+    expect(() => new CandidateStore({ memoryDir: home })).toThrow("local purge is pending");
+    expect(checks).toBe(2);
+    assertPurgeSidecarsClosed([join(home, "candidates.db")]);
+  } finally { spy.mockRestore(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("sidecar cut refuses open predecessor handles at seal and swap and recovers a completed swap", async () => {
+  const f = await placementActivationFixture();
+  let handle: number | undefined;
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, file = join(home, "candidates.db"), matcher = join(f.root, "matcher");
+    const value = "private synthetic sidecar fixture", machine = machineId(home).id;
+    const capturePath = join(shardDir(home, f.project), "machine", machine, "capture.db");
+    const capture = new CaptureStore({ memoryDir: home, project: f.project, machine });
+    try {
+      for (const excerpt of [value, "surviving capture"]) capture.append({ project: f.project, agent: "test", event: "Record", excerpt, paths: [] });
+    } finally { capture.close(); }
+    const candidate = new CandidateStore({ memoryDir: home });
+    try {
+      candidate.put({ project: f.project, kind: "memory", text: value }, "public");
+      candidate.put({ project: f.project, kind: "memory", text: "survivor content" }, "public");
+    } finally { candidate.close(); }
+    writeFileSync(matcher, value, { mode: 0o600 });
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-04",
+    }))), { mode: 0o600 });
+    const plan = planPurge(home, { entryId: f.allowed, matchFile: matcher });
+    const before = readFileSync(file);
+    await expect(applyPurge(home, plan, { checkpoint(point) {
+      if (point === "before-seal") handle = openSync(file, "r");
+    } })).rejects.toThrow("open predecessor handle");
+    expect(readFileSync(file)).toEqual(before);
+    closeSync(handle!); handle = undefined;
+    expect(await resumePurge(home)).toMatchObject({ discarded: true });
+    await expect(applyPurge(home, plan, { checkpoint(point) {
+      if (point === "selector") handle = openSync(file, "r");
+    } })).rejects.toThrow("open predecessor handle");
+    expect(readFileSync(file)).toEqual(before);
+    expect(readPurgeState(home)).toBeDefined();
+    closeSync(handle!); handle = undefined;
+    await expect(resumePurge(home, { checkpoint(point) { if (point === "sidecar-swap") throw new Error("fixture swap interruption"); } })).rejects.toThrow("fixture swap interruption");
+    expect(readPurgeState(home)).toBeDefined();
+    expect(readFileSync(capturePath).includes(value)).toBe(false);
+    await expect(resumePurge(home, { checkpoint(point) { if (point === "sidecar-cleanup") throw new Error("fixture cleanup interruption"); } })).rejects.toThrow("fixture cleanup interruption");
+    expect(await resumePurge(home)).toMatchObject({ sidecarsRemoved: 2, next: "Rotate or revoke the leaked credential." });
+    expect(readPurgeState(home)).toBeUndefined();
+    expect(readFileSync(file).includes("survivor content")).toBe(true);
+    expect(readFileSync(capturePath).includes("surviving capture")).toBe(true);
+    expect(readFileSync(capturePath).includes(value)).toBe(false);
+  } finally {
+    if (handle !== undefined) closeSync(handle);
+    f.close();
+  }
+}, 30_000);

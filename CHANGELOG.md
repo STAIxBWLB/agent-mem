@@ -8,6 +8,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
 
+- Confirmed purge plans with `--match-file` rebuild affected capture and candidate databases from survivors, then replace the verified SQLite files under the purge barrier. Refs #189.
 
 ### Docs
 

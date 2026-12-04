@@ -53,7 +53,7 @@ export interface VerifiedPurgeSidecar extends SidecarLocation {
   companions: Record<string, string | null>;
 }
 
-function sidecarState(file: string): { stamp: string; companions: Record<string, string | null> } {
+export function purgeSidecarState(file: string): { stamp: string; companions: Record<string, string | null> } {
   const db = lstatSync(file, { bigint: true, throwIfNoEntry: false });
   const companions: Record<string, string | null> = {};
   for (const suffix of ["-wal", "-shm", "-journal"]) {
@@ -93,7 +93,7 @@ export function openImmutablePurgeSidecar(file: string): Database {
 }
 
 export function assertPurgeSidecarUnchanged(source: VerifiedPurgeSidecar): void {
-  const current = sidecarState(source.file);
+  const current = purgeSidecarState(source.file);
   if (current.stamp !== source.stamp || canonicalJSON(current.companions) !== canonicalJSON(source.companions)) return unavailable();
 }
 
@@ -103,7 +103,7 @@ export function revalidatePurgeSidecars(home: string, machine: string,
   try {
     const locations = sidecarLocations(home, machine), sources: PurgeSidecarSource[] = [];
     const verified: VerifiedPurgeSidecar[] = [];
-    const observed = locations.files.map(item => ({ ...item, ...sidecarState(item.file), matches: sealed.matches.filter(match =>
+    const observed = locations.files.map(item => ({ ...item, ...purgeSidecarState(item.file), matches: sealed.matches.filter(match =>
       item.store === match.store && item.location === match.location) }));
     if (sealed.matches.length > MAX_MATCHES || observed.reduce((sum, row) => sum + row.matches.length, 0) !== sealed.matches.length) return unavailable();
     for (const source of observed) {
@@ -136,7 +136,7 @@ export function previewPurgeMatches(home: string, machine: string, needle: strin
     const deadline = performance.now() + MAX_SCAN_MS;
     const observed: VerifiedPurgeSidecar[] = [];
     for (const { store, location, file } of files) {
-      const before = { store, location, file, ...sidecarState(file), matches: [] };
+      const before = { store, location, file, ...purgeSidecarState(file), matches: [] };
       observed.push(before);
       if (before.stamp === "absent") continue;
       if (performance.now() >= deadline) return unavailable();
