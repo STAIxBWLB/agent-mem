@@ -62,8 +62,16 @@ test("replacement sidecars contain verified survivors and have no target bytes",
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+// Keep the real kernel FD lookup for this process without depending on external runner daemons.
+function ownProcOnly() {
+  const read = fs.readdirSync;
+  return spyOn(fs, "readdirSync").mockImplementation(((path: string, options?: unknown) =>
+    process.platform === "linux" && path === "/proc" ? [String(process.pid)] : Reflect.apply(read, fs, [path, options])) as typeof fs.readdirSync);
+}
+
 test("constructor closes a sidecar opened just as the purge barrier appeared", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-race-")));
+  const proc = ownProcOnly();
   const barrier = join(home, "purge-intent.json"), lstat = fs.lstatSync;
   let checks = 0;
   const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: unknown) => {
@@ -74,11 +82,12 @@ test("constructor closes a sidecar opened just as the purge barrier appeared", (
     expect(() => new CandidateStore({ memoryDir: home })).toThrow("local purge is pending");
     expect(checks).toBe(2);
     assertPurgeSidecarsClosed([join(home, "candidates.db")]);
-  } finally { spy.mockRestore(); rmSync(home, { recursive: true, force: true }); }
+  } finally { spy.mockRestore(); proc.mockRestore(); rmSync(home, { recursive: true, force: true }); }
 });
 
 test("sidecar cut refuses open predecessor handles at seal and swap and recovers a completed swap", async () => {
   const f = await placementActivationFixture();
+  const proc = ownProcOnly();
   let handle: number | undefined;
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -123,11 +132,12 @@ test("sidecar cut refuses open predecessor handles at seal and swap and recovers
     expect(readFileSync(capturePath).includes(value)).toBe(false);
   } finally {
     if (handle !== undefined) closeSync(handle);
+    proc.mockRestore();
     f.close();
   }
 }, 30_000);
 
-test("Linux handle proof filters by status UID and fails closed on inaccessible same-user fds", () => {
+test("Linux handle proof uses locks for inaccessible same-user fds", () => {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-proc-fixture-")));
   const uid = process.getuid!(), foreign = uid + 1;
   const denied = join(root, "1", "fd"), read = fs.readdirSync;
@@ -142,7 +152,14 @@ test("Linux handle proof filters by status UID and fails closed on inaccessible 
     const scan = (ids = new Set<string>()) => hasLinuxMatch(ids, uid, performance.now() + 1500, root);
     expect(scan()).toBe(false);
     writeFileSync(status, `Uid:\t${foreign}\t${uid}\t${foreign}\t${foreign}\n`);
-    expect(() => scan()).toThrow("same-user descriptors inaccessible");
+    expect(() => scan()).toThrow("process lock table unavailable");
+    const ids = new Set(["2049:123"]); // Linux dev 8:1, inode 123.
+    writeFileSync(join(root, "locks"), "1: POSIX ADVISORY READ 1 08:01:999 128 128\n");
+    expect(scan(ids)).toBe(false);
+    writeFileSync(join(root, "locks"), "1: POSIX ADVISORY READ 1 08:01:123 128 128\n");
+    expect(scan(ids)).toBe(true);
+    rmSync(join(root, "locks"));
+    expect(() => scan(ids)).toThrow("process lock table unavailable");
     mkdirSync(join(root, "2", "fd"), { recursive: true, mode: 0o700 });
     writeFileSync(join(root, "2", "status"), `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
     const file = join(root, "2", "fd", "3");

@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { lstatSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readFileSync, readdirSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 function refuse(cause: "open predecessor handle" | "handle proof unavailable"): never {
@@ -7,14 +7,15 @@ function refuse(cause: "open predecessor handle" | "handle proof unavailable"): 
 }
 
 class LinuxHandleProofError extends Error {
-  constructor(readonly reason: "process credentials unavailable" | "same-user descriptors inaccessible" | "scan bound exceeded") {
+  constructor(readonly reason: "process credentials unavailable" | "process lock table unavailable" | "scan bound exceeded") {
     super(`Purge sidecar refused (handle proof unavailable: ${reason}); close amem and hub processes, then run amem purge --resume.`);
   }
 }
 
 /** procfs inode ownership is not a credential check. Dumpability and user namespaces can change it. */
 export function hasLinuxMatch(ids: ReadonlySet<string>, uid: number, deadline: number, procRoot = "/proc"): boolean {
-  let visited = 0, inaccessible = false;
+  let visited = 0;
+  const inaccessible = new Set<string>();
   const bounded = () => {
     if (++visited > 200_000 || performance.now() >= deadline) throw new LinuxHandleProofError("scan bound exceeded");
   };
@@ -41,16 +42,58 @@ export function hasLinuxMatch(ids: ReadonlySet<string>, uid: number, deadline: n
           const info = statSync(join(descriptors, fd), { bigint: true });
           if (ids.has(`${info.dev}:${info.ino}`)) return true;
         } catch (error) {
-          if (denied(error)) inaccessible = true;
+          if (denied(error)) inaccessible.add(pid);
           else if (!departed(error)) throw error;
         }
       }
     } catch (error) {
-      if (denied(error)) inaccessible = true;
+      if (denied(error)) inaccessible.add(pid);
       else if (!departed(error)) throw error;
     }
   }
-  if (inaccessible) throw new LinuxHandleProofError("same-user descriptors inaccessible");
+  return inaccessible.size > 0 && linuxLockMatches(procRoot, ids, inaccessible, bounded);
+}
+
+// ponytail: a non-dumpable process with a raw fd or an idle SQLite connection in rollback
+// mode may hold no lock. Use a privileged handle-inspection helper to cover lockless fds.
+function linuxLockMatches(procRoot: string, ids: ReadonlySet<string>, pids: ReadonlySet<string>, bounded: () => void): boolean {
+  const keys = new Set([...ids].map(identity => {
+    const [encoded, inode] = identity.split(":"), dev = BigInt(encoded!);
+    // Linux's dev_t stores the high bits of the major and minor in separate ranges.
+    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+    const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+    return `${major}:${minor}:${inode}`;
+  }));
+  let locks: string;
+  try {
+    const fd = openSync(join(procRoot, "locks"), "r");
+    try {
+      const bytes = Buffer.alloc(4 * 1024 * 1024 + 1);
+      let length = 0;
+      while (length < bytes.length) {
+        bounded();
+        const size = readSync(fd, bytes, length, bytes.length - length, null);
+        if (!size) break;
+        length += size;
+      }
+      if (length === bytes.length) throw new LinuxHandleProofError("scan bound exceeded");
+      locks = bytes.toString("utf8", 0, length);
+    } finally { closeSync(fd); }
+  } catch (error) {
+    if (error instanceof LinuxHandleProofError) throw error;
+    throw new LinuxHandleProofError("process lock table unavailable");
+  }
+  for (const line of locks.split("\n")) {
+    if (!line.trim()) continue;
+    bounded();
+    const fields = line.trim().split(/\s+/);
+    if (fields[1] === "->") continue; // A waiter has not acquired this lock.
+    const pid = fields[4], device = fields[5]?.match(/^([0-9a-f]+):([0-9a-f]+):([0-9]+)$/i);
+    if (!pid || !/^(?:-1|[0-9]+)$/.test(pid) || !device) throw new LinuxHandleProofError("process lock table unavailable");
+    const key = `${BigInt("0x" + device[1])}:${BigInt("0x" + device[2])}:${BigInt(device[3]!)}`;
+    // An ownerless OFD lock cannot be attributed to a different process.
+    if ((pid === "-1" || pids.has(pid)) && keys.has(key)) return true;
+  }
   return false;
 }
 
