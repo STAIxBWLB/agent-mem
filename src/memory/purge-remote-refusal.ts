@@ -25,8 +25,10 @@ const messages = {
 } as const;
 const rendered = new WeakMap<Error, string>();
 
-export function remotePurgeRefusal(cause: keyof typeof messages): Error {
-  const message = messages[cause], error = new Error(message);
+export function remotePurgeRefusal(cause: keyof typeof messages, dependent?: string): Error {
+  const message = cause === "peer unannounced dependent" && dependent && /^[a-f0-9]{32}$/.test(dependent)
+    ? messages[cause].replace("<full-entry-id>", dependent) : messages[cause];
+  const error = new Error(message);
   rendered.set(error, message);
   return error;
 }

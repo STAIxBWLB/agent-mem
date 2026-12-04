@@ -1,3 +1,4 @@
+import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,6 +44,11 @@ test("notice needs exact retained predecessors and a standalone binding, not jus
   expect((await readPendingPurge(new Map(), port)).status).toEqual({ status: "none" });
   expect((await readPendingPurge(advertisement, { ...port, retainedPredecessor: async () => undefined })).status).toEqual({ status: "advertised" });
   expect((await readPendingPurge(new Map([[ref, "4".repeat(40)], [nextRef, next]]), port)).status).toEqual({ status: "advertised" });
+  const lagging = { ...port, retainedPredecessor: async () => "5".repeat(40), verifyPredecessorAncestor: async () => false };
+  const predecessorRef = "refs/heads/amem/u";
+  const live = new Map([...advertisement, [predecessorRef, old]]);
+  expect((await readPendingPurge(live, lagging)).status).toEqual({ status: "advertised" });
+  expect((await readPendingPurge(advertisement, { ...lagging, verifyPredecessorAncestor: async () => true })).status).toEqual({ status: "advertised" });
   expect(advertisedPurgeObjects(advertisement)).toEqual([root.commit, next]);
   expect(advertisedPurgeObjects(new Map([...advertisement, [`refs/heads/amem-next/${"a".repeat(32)}/u`, next]])).length).toBe(0);
   const verified = await readPendingPurge(advertisement, port);
@@ -69,24 +75,26 @@ test("peer preview proves absent rows and refuses unannounced local dependents",
     expect(planPeerLocalPurge(f.base, announced).remove).toEqual([announced[0]!]);
     expect(() => planPeerLocalPurge(f.base, [{ id: f.allowed, rowHash: "0".repeat(64) }])).toThrow("local row hash differs");
     const store = openShardStore({ memoryDir: f.base, project: f.project });
-    try { store.note({ ...inspectionNote("peer-only dependent", f.project), promotedFrom: f.allowed }); }
+    let dependent: string;
+    try { dependent = store.note({ ...inspectionNote("peer-only dependent", f.project), promotedFrom: f.allowed }); }
     finally { store.close(); }
-    expect(() => planPeerLocalPurge(f.base, announced)).toThrow("unannounced local dependent");
+    expect(() => planPeerLocalPurge(f.base, announced)).toThrow(`amem purge ${dependent}`);
   } finally { f.close(); }
 }, 30_000);
 
-test("rebind seals distinct local and remote generations and rejects unknown realm rebinds", () => {
+test("rebind seals distinct local and remote generations and resolves new realms in the successor namespace", () => {
   const plan = sealSuccessorRebind({ localGeneration: "1".repeat(32), localEpoch: "2".repeat(64), localReceipt: "3".repeat(64),
     remote: "4".repeat(64), repository: "5".repeat(64), announcement: "6".repeat(64), bindingCommit: "7".repeat(40),
     successorGeneration: "8".repeat(32), successorEpoch: "9".repeat(64), policy: "a".repeat(64), writers: "b".repeat(64),
     heads: [{ realm: "user", oid: "c".repeat(40) }], removed: [{ id: "d".repeat(32), rowHash: "e".repeat(64) }] });
   expect(decodeSuccessorRebind(canonicalPurgeBytes(plan))).toEqual(plan);
   expect(successorRefFor(plan, "user")).toBe(`refs/heads/amem-next/${plan.successorGeneration}/u`);
-  expect(() => successorRefFor(plan, "d".repeat(64))).toThrow("verified binding unavailable");
+  expect(successorRefFor(plan, "d".repeat(64))).toBe(`refs/heads/amem-next/${plan.successorGeneration}/p/${"d".repeat(64)}`);
+  expect(() => successorRefFor(plan, "bad/realm")).toThrow("verified binding unavailable");
   expect(() => decodeSuccessorRebind(canonicalPurgeBytes({ ...plan, localEpoch: "e".repeat(64) }))).toThrow("verified binding unavailable");
 });
 
-test("the ordinary advertisement stops on a cached validated notice without importing or deleting", async () => {
+test.each([false, true])("ordinary sync and explicit peer verify a pending notice (lagging predecessor: %s)", async lagging => {
   const f = await placementActivationFixture();
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -102,6 +110,19 @@ test("the ordinary advertisement stops on a cached validated notice without impo
     const announcement = makePurgeAnnouncement([{ id: target.row.id, rowHash: target.key.rowHash }]);
     const predecessor = { generation: "c".repeat(32), epoch: "d".repeat(64) }, successor = { generation: "e".repeat(32), epoch: "f".repeat(64) };
     const heads = await transport.predecessorHeads(), cache = join(home, "shard-sync-placement", "objects.git");
+    if (lagging) {
+      const [ref, retained] = [...heads].find(([ref]) => ref.includes("/p/"))!;
+      const git = (...args: string[]) => {
+        const result = memoryGitSync(["--git-dir", cache, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args], { cwd: home, encoding: "utf8" });
+        expect(result.status, result.stderr).toBe(0);
+        return result.stdout.trim();
+      };
+      const tree = git("rev-parse", `${retained}^{tree}`);
+      const tip = git("commit-tree", tree, "-p", retained, "-m", "Final predecessor publication");
+      git("push", "origin", `${tip}:${ref}`);
+      heads.set(ref, tip);
+      expect(git("rev-parse", ref)).toBe(retained);
+    }
     const realms = [];
     const stage = async (ref: string, artifact: ReturnType<typeof compilePlacementGitObjects>) => {
       await transport.publish(ref, artifact);
@@ -172,8 +193,8 @@ test("reviewed rebind routes publication only to the successor namespace and lea
       successor, announcement: hashJSON(announcement), realms });
     const read = async () => ({ remote: createHash("sha256").update(remote).digest("hex"), advertisement: heads,
       pending: { commit: "3".repeat(40), binding, announcement } });
-    const sync = async () => {
-      const store = openShardStore({ memoryDir: home, project: f.project });
+    const sync = async (project = f.project) => {
+      const store = openShardStore({ memoryDir: home, project });
       try { return await syncMemory(store, { remote, visibility: async () => "private",
         placementAttestation: activePlacementWriterContext(home, activationOwnRoot).attest }); }
       finally { store.close(); }
@@ -200,6 +221,18 @@ console.log(out.error);`], { cwd: f.cwd, env: f.env, timeout: 15_000 });
     expect(await transport.predecessorHeads()).toEqual(new Map());
     const qualified = [...heads.keys()].find(ref => ref.includes("/p/"))!;
     expect(await transport.readRef(qualified)).not.toBe(heads.get(qualified));
+    const project = "example.test/post-purge/new-project";
+    await applyRealmAdmission(home, project, { mode: "apply" });
+    const fresh = openShardStore({ memoryDir: home, project });
+    try { fresh.note(inspectionNote("new realm after rebind", project)); }
+    finally { fresh.close(); }
+    const first = await sync(project);
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    const newRef = successorRefFor(approved, createHash("sha256").update(project).digest("hex"));
+    expect(await transport.readRef(newRef)).toMatch(/^[a-f0-9]{40}$/);
+    const again = await sync(project);
+    expect(again.ok, JSON.stringify(again)).toBe(true);
+    expect(await transport.predecessorHeads()).toEqual(new Map());
   } finally { f.close(); }
 }, 30_000);
 

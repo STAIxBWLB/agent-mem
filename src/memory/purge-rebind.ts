@@ -110,7 +110,7 @@ export function readSuccessorRebind(home: string): SuccessorRebindPlan | undefin
 
 /** A scoped resolver. A rebound peer's local generation need not equal the remote generation. */
 export function successorRefFor(record: SuccessorRebindPlan, realm: string): string {
-  if (!record.heads.some(head => head.realm === realm)) return unavailable();
+  if (realm !== "user" && !HASH.test(realm)) return unavailable();
   return purgeSuccessorRef(record.successorGeneration, realm);
 }
 

@@ -47,7 +47,7 @@ export function purgeRemoteGit(remote: string, env = process.env, fixture = fals
       return heads(["refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"]);
     },
     async fetchPeerObjects<T>(ids: readonly string[], read: (dir: string) => Promise<T>): Promise<T> {
-      if (!ids.length || ids.length > 272 || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) return unavailable();
+      if (!ids.length || ids.length > 513 || ids.some(id => !/^[a-f0-9]{40}$/.test(id))) return unavailable();
       const dir = mkdtempSync(join(tmpdir(), "amem-peer-proof-"));
       try {
         git(dir, ["init", "--bare", "--object-format=sha1", "--template="]);

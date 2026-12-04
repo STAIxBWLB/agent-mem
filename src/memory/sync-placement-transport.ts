@@ -476,9 +476,10 @@ class PlacementTransport {
       const cached = await this.git(["rev-parse", "--verify", "--quiet", ref]);
       if (cached.code !== 0 && cached.code !== 1 || cached.code === 0 && !oid(cached.out)) refuse();
       target.local = cached.code === 0 ? cached.out : undefined;
+      const pinned = this.rebind?.heads.find(head => head.realm === (target.realm.scope === "user" ? "user" : digest(target.realm.key)))?.oid;
       const tip = advertisement.get(ref);
       if (tip === undefined) {
-        if (this.rebind || target.local && !this.journal.publicationReservation) refuse();
+        if (pinned || target.local && !this.journal.publicationReservation) refuse();
         target.remote = undefined; target.remoteHistory = undefined; continue;
       }
       if (tip === target.local) incoming.set(target, { tip });
@@ -501,7 +502,7 @@ class PlacementTransport {
       const { tip, ref } = received;
       if (ref && await this.required(["rev-parse", "--verify", ref]) !== tip) refuse();
       const pinned = this.rebind?.heads.find(item => item.realm === (target.realm.scope === "user" ? "user" : digest(target.realm.key)))?.oid;
-      if (this.rebind && (!pinned || pinned !== tip && !await target.auditor.verifiedAncestor(pinned, tip))) refuse("remote");
+      if (pinned && pinned !== tip && !await target.auditor.verifiedAncestor(pinned, tip)) refuse("remote");
       if (target.local && !await target.auditor.verifiedAncestor(target.local, tip) && !this.journal.publicationReservation) refuse();
       target.remote = tip; target.remoteHistory = await target.auditor.history(tip);
       if (this.rebind?.removed.some(item => target.remoteHistory!.rows.has(item.id))) {

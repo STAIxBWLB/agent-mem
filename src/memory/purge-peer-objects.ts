@@ -4,7 +4,7 @@ import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { ShardHistoryAuditor } from "./shard-sync-history.ts";
 import { decodePlacementDescriptor } from "./sync-placement-format.ts";
 import { compilePlacementGitObjects } from "./sync-placement-git.ts";
-import type { ShardSyncRealm } from "./shard-sync-format.ts";
+import { shardSyncRef, type ShardSyncRealm } from "./shard-sync-format.ts";
 
 const unavailable = (): never => {
   throw new Error("Peer purge proof objects are unavailable; run amem purge remote --peer --out to verify the announcement again.");
@@ -29,6 +29,13 @@ export function peerPurgeObjects(reader: PeerObjectReader): PeerPurgeReadPort {
     if (!entry || entry.mode !== "100644") return unavailable();
     return reader.blob(entry.oid, name);
   };
+  const identify = async (head: string): Promise<ShardSyncRealm> => {
+    const descriptor = decodePlacementDescriptor(await fixedBlob(await tree(head), "shard.json"));
+    return descriptor.scope === "user" ? { scope: "user" } : { scope: "project", key: descriptor.key };
+  };
+  const realmId = (realm: ShardSyncRealm) => realm.scope === "user" ? "user" : createHash("sha256").update(realm.key).digest("hex");
+  const audit = (realm: ShardSyncRealm, generation: string) => new ShardHistoryAuditor({ realm, generation, placement: true, publicPrune: true,
+    git: args => reader.git(args), blob: (object, path) => reader.blob(object, path), object: (object, type) => reader.object(object, type) });
   return {
     async payload(head) {
       const entries = await tree(head);
@@ -36,14 +43,15 @@ export function peerPurgeObjects(reader: PeerObjectReader): PeerPurgeReadPort {
       return { announcement: await fixedBlob(entries, "announcement.json"), binding: await fixedBlob(entries, "binding.json") };
     },
     retainedPredecessor: ref => reader.retainedPredecessor(ref),
+    async verifyPredecessorAncestor(ref, id, generation, retained, tip) {
+      const realm = await identify(tip);
+      return shardSyncRef(realm) === ref && realmId(realm) === id && await audit(realm, generation).verifiedAncestor(retained, tip);
+    },
     async verifySuccessor(ref, head, advertisedHead, pending) {
       const generation = pending.binding.successor.generation;
-      const descriptor = decodePlacementDescriptor(await fixedBlob(await tree(head), "shard.json"));
-      const realm: ShardSyncRealm = descriptor.scope === "user" ? { scope: "user" } : { scope: "project", key: descriptor.key };
-      const id = realm.scope === "user" ? "user" : createHash("sha256").update(realm.key).digest("hex");
-      if (purgeSuccessorRef(generation, id) !== ref) return false;
-      const auditor = new ShardHistoryAuditor({ realm, generation, placement: true, publicPrune: true,
-        git: args => reader.git(args), blob: (object, path) => reader.blob(object, path), object: (object, type) => reader.object(object, type) });
+      const realm = await identify(head);
+      if (purgeSuccessorRef(generation, realmId(realm)) !== ref) return false;
+      const auditor = audit(realm, generation);
       const initial = await auditor.history(head);
       if (initial.version !== "v3" || initial.manifests.size || compilePlacementGitObjects(initial.files, null, 0).commit !== head) return false;
       if (head !== advertisedHead && !await auditor.verifiedAncestor(head, advertisedHead)) return false;

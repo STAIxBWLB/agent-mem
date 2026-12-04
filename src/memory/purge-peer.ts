@@ -29,6 +29,7 @@ export interface PeerPurgeReadPort {
   payload(commit: string): Promise<{ announcement: Buffer; binding: Buffer }>;
   /** Existing verified cache/journal evidence for this configured remote. */
   retainedPredecessor(ref: string): Promise<string | undefined>;
+  verifyPredecessorAncestor?(ref: string, realm: string, generation: string, retained: string, tip: string): Promise<boolean>;
   /** Verify a standalone v3 successor tree and its complete survivor row proofs. */
   verifySuccessor(ref: string, head: string, advertisedHead: string, pending: PendingPurge): Promise<boolean>;
 }
@@ -50,8 +51,10 @@ async function verifyAnnouncement(ref: string, commit: string, advertised: Reado
     for (const realm of binding.realms) {
       const predecessor = purgePredecessorRef(realm.realm), predecessorAdvertised = advertised.get(predecessor);
       const successor = purgeSuccessorRef(binding.successor.generation, realm.realm), successorHead = advertised.get(successor);
-      if (unique.has(predecessor) || (predecessorAdvertised !== undefined && predecessorAdvertised !== realm.predecessor)
-        || await port.retainedPredecessor(predecessor) !== realm.predecessor
+      const retained = await port.retainedPredecessor(predecessor);
+      if (!retained || !OID.test(retained) || unique.has(predecessor) || (predecessorAdvertised !== undefined && predecessorAdvertised !== realm.predecessor)
+        || (retained !== realm.predecessor && (predecessorAdvertised !== realm.predecessor
+          || !await port.verifyPredecessorAncestor?.(predecessor, realm.realm, binding.predecessor.generation, retained, realm.predecessor)))
         || !successorHead || !OID.test(successorHead)
         || !await port.verifySuccessor(successor, realm.successor, successorHead, candidate)) return;
       unique.add(predecessor);
@@ -81,17 +84,18 @@ export async function readPendingPurge(advertised: ReadonlyMap<string, string>, 
 
 /** The advertisement does not reveal the binding tree. Bound the superset of named successor objects. */
 export function advertisedPurgeObjects(advertised: ReadonlyMap<string, string>): string[] {
-  const announcements: string[] = [], successors: string[] = [];
+  const announcements: string[] = [], successors: string[] = [], predecessors: string[] = [];
   const namespaces = new Set<string>();
   for (const [ref, oid] of advertised) {
     if (/^refs\/heads\/amem-purge\/[a-f0-9]{64}$/.test(ref) && OID.test(oid)) announcements.push(oid);
+    if (/^refs\/heads\/amem\/(?:u|p\/[a-f0-9]{16})$/.test(ref) && OID.test(oid)) predecessors.push(oid);
     const namespace = /^refs\/heads\/amem-next\/([a-f0-9]{32})\/(?:u|p\/[a-f0-9]{64})$/.exec(ref);
     if (namespace && OID.test(oid)) { successors.push(oid); namespaces.add(namespace[1]!); }
   }
   // Without the announcement body, don't fetch an unrelated generation to guess which one it names.
   // Multiple competing announcements/namespaces remain advertised but unverified.
-  if (announcements.length !== 1 || namespaces.size !== 1 || successors.length > 256) return [];
-  return [...new Set([...announcements, ...successors])];
+  if (announcements.length !== 1 || namespaces.size !== 1 || successors.length > 256 || predecessors.length > 256) return [];
+  return [...new Set([...announcements, ...successors, ...predecessors])];
 }
 
 /** Atomic derived note. It never authorizes a cut or rebind and carries no paths, identifiers or bodies. */

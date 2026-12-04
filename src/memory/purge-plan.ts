@@ -66,7 +66,7 @@ function closure(source: PlacementSourcePreview, entryId: string, announced?: re
   const queue = announced ? announced.map(row => row.id) : [entryId], removed = new Set(queue);
   for (const id of queue) for (const dependent of edges.get(id) ?? []) if (!removed.has(dependent)) {
     if (selected && !selected.has(dependent))
-      throw remotePurgeRefusal("peer unannounced dependent");
+      throw remotePurgeRefusal("peer unannounced dependent", dependent);
     removed.add(dependent);
     queue.push(dependent);
   }
