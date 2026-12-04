@@ -18,8 +18,7 @@ const object = (input: unknown): ObjectRow => input && typeof input === "object"
 const list = (input: unknown): ObjectRow[] => Array.isArray(input) ? input.map(object) : [];
 const numberId = (input: unknown): input is number => typeof input === "number" && Number.isSafeInteger(input) && input > 0;
 
-export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>,
-  http: RemotePurgeHttp, branches: readonly string[]): Promise<{ repository: string; fence: string }> {
+async function readRepository(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>, http: RemotePurgeHttp) {
   const token = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
   if (!token) throw refused("token absent");
   const read = async (suffix = "") => {
@@ -29,6 +28,17 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
   const repo = object(await read());
   if (repo.private !== true || repo.visibility !== "private" || typeof repo.full_name !== "string"
     || repo.full_name.toLowerCase() !== target.repository || !numberId(repo.id)) throw refused("private repository unverified");
+  return { repository: hashJSON(["github", repo.id, target.repository]), read };
+}
+
+export async function readPurgeRepositoryIdentity(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>,
+  http: RemotePurgeHttp): Promise<string> {
+  return (await readRepository(target, env, http)).repository;
+}
+
+export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Readonly<Record<string, string | undefined>>,
+  http: RemotePurgeHttp, branches: readonly string[]): Promise<{ repository: string; fence: string }> {
+  const { repository, read } = await readRepository(target, env, http);
   const candidates = list(await read("/rulesets?includes_parents=true&per_page=100"));
   if (candidates.length < 2 || candidates.length >= 100) throw refused("fence mismatch");
   type Fence = { id: number; rules: string[]; actors: ObjectRow[] };
@@ -54,7 +64,7 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
     if (effective.length >= 100 || ![["creation", writeRule.id], ["update", writeRule.id], ["deletion", deleteRule.id]]
       .every(([kind, id]) => effective.some(rule => rule.type === kind && rule.ruleset_id === id))) throw refused("fence mismatch");
   }
-  return { repository: hashJSON(["github", repo.id, target.repository]), fence: hashJSON([writeRule, deleteRule]) };
+  return { repository, fence: hashJSON([writeRule, deleteRule]) };
 }
 
 export const fetchRemotePurgeHttp: RemotePurgeHttp = async (url, headers) => {

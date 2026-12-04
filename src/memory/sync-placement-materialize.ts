@@ -23,7 +23,7 @@ export interface PlacementMaterializeTarget {
 }
 export interface PlacementMaterializeInput {
   capture: Pick<PlacementCapture, "rows">; projection: PlacementProjection; generation: string;
-  targets: readonly PlacementMaterializeTarget[]; old: readonly (ShardHistory | undefined)[];
+  targets: readonly PlacementMaterializeTarget[]; ref?(realm: ShardSyncRealm): string; old: readonly (ShardHistory | undefined)[];
   verifiedPrunes: ReadonlySet<string>; evaluate(row: unknown): OutboundVerdict;
   readTree(index: number, head: string): Promise<string>;
   publisherLineages(index: number, rows: readonly PruneRow[]): ReadonlyMap<string, PublicPruneLineage>;
@@ -174,7 +174,7 @@ export async function materializePlacementRows(input: PlacementMaterializeInput)
         if (at % 64 === 0) await pause();
         exportRows.push({ id: row.id, rowHash: hashJSON(row) });
       }
-      plannedTargets[index]={realm:physical(target),publish,refHash:digest(shardSyncRef(target.realm)),expectedRemoteHead:frozen?.root.targets[index]?.expectedRemoteHead??target.remote??null,
+      plannedTargets[index]={realm:physical(target),publish,refHash:digest((input.ref ?? shardSyncRef)(target.realm)),expectedRemoteHead:frozen?.root.targets[index]?.expectedRemoteHead??target.remote??null,
         expectedCacheHead:frozen?.root.targets[index]?.expectedCacheHead??target.local??null,descriptorHash:digest(descriptor??Buffer.alloc(0)),
         exportSetHash:hashJSON(exportRows.sort((a,b)=>a.id.localeCompare(b.id))),
         tree:publish?target.objects.find(object=>object.type==="tree"&&object.path==="")!.oid:target.remote?frozen?.root.targets[index]?.tree??null:null,commit:target.commit??null};

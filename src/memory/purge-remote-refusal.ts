@@ -1,6 +1,12 @@
 const tokenHelp = "run amem purge remote with a repository administration token, for example GH_TOKEN=$(gh auth token)";
 const previewHelp = "reconcile the remote and run amem purge remote --out with a new plan file";
 const messages = {
+  "peer local hash differs": "Peer purge refused (local row hash differs); reconcile the row and run amem purge remote --peer --out with a fresh file.",
+  "peer unannounced dependent": "Peer purge refused (unannounced local dependent); purge it first with amem purge <full-entry-id>, then preview again.",
+  "peer plan changed": "Peer purge refused (local plan or announcement changed); run amem purge remote --peer --out with a new plan file.",
+  "peer proof unavailable": "Peer purge refused (announcement unverified); reconcile the recorded predecessor and run amem purge remote --peer --out with a fresh file.",
+  "rebind proof unavailable": "Successor rebind refused (verified binding unavailable or changed); run amem purge remote --rebind --out with a new plan file.",
+  "rebind proof differs": "Successor rebind refused (local cut or successor proof differs); reconcile the cut and run amem purge remote --rebind --out with a fresh file.",
   "token absent": `Remote purge refused (token absent); ${tokenHelp}.`,
   "private repository unverified": `Remote purge refused (private repository unverified); ${tokenHelp}.`,
   "fence bypass evidence unavailable": `Remote purge refused (fence bypass evidence unavailable); ${tokenHelp}.`,
@@ -10,6 +16,8 @@ const messages = {
   "ref changed": `Remote purge refused (ref changed); ${previewHelp}.`,
   "read-back unavailable": "Remote purge refused (read-back unavailable); rerun amem purge remote --confirm --plan with the same saved plan.",
   /* refusal-by-design: world-action the platform does not provide the required exact proof. */
+  /* refusal-by-design: world-action unsupported history needs the person-directed remote move. */
+  "unsupported history": "Remote purge unreached (unsupported remote history); use the manual move in docs/purge.md.",
   "unsupported remote": "Remote purge unreached (unsupported remote); leave the predecessor refs in place and use the manual move in docs/purge.md.",
   /* refusal-by-design: world-action older local receipts do not identify the predecessor. */
   "predecessor unavailable": "Remote purge refused (verified predecessor evidence unavailable); use the manual remote move in docs/purge.md.",
@@ -17,8 +25,10 @@ const messages = {
 } as const;
 const rendered = new WeakMap<Error, string>();
 
-export function remotePurgeRefusal(cause: keyof typeof messages): Error {
-  const message = messages[cause], error = new Error(message);
+export function remotePurgeRefusal(cause: keyof typeof messages, dependent?: string): Error {
+  const message = cause === "peer unannounced dependent" && dependent && /^[a-f0-9]{32}$/.test(dependent)
+    ? messages[cause].replace("<full-entry-id>", dependent) : messages[cause];
+  const error = new Error(message);
   rendered.set(error, message);
   return error;
 }

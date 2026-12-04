@@ -1,3 +1,7 @@
+import type { ShardSyncRealm } from "./shard-sync-format.ts";
+import { readSuccessorRebind, successorBindingForHome, successorRefFor, type SuccessorRebindPlan } from "./purge-rebind.ts";
+import { peerPurgeObjects, readPeerPredecessor } from "./purge-peer-objects.ts";
+import { advertisedPurgeObjects, PendingPeerPurgeRefusal, readPendingPurge, recordPeerPurgeStatus } from "./purge-peer.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 /** Activated placement transport. The public sync entrypoint owns dispatch; this module never activates a profile. */
 import { createHash, randomBytes } from "node:crypto";
@@ -89,10 +93,13 @@ export function classifyPlacementError(error: unknown): PlacementRefusalCategory
   } catch { return undefined; }
 }
 function directory(file: string): void { const s = lstatSync(file); if (!s.isDirectory() || s.isSymbolicLink() || s.uid !== process.getuid?.() || (s.mode & 0o077) !== 0) refuse(); }
+class ReintroducedPurgeRow extends Error {
+  constructor() { super("Placement sync refused (purged ID reappeared in a successor source); stop publication and reconcile the successor using docs/purge.md."); }
+}
 function emptyHistory(): ShardHistory { return { rows: new Map(), files: new Map(), origins: new Map(), manifests: new Map(), version: "v3" }; }
 /** Internal phase observer is a fault seam, not part of SyncOptions or the package barrel. */
 export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[]): Promise<SyncResult> {
-  const refusal = purgePublicationRefusal(store.profile.home);
+  const refusal = successorBindingForHome(store.profile.home, store.profile) ? undefined : purgePublicationRefusal(store.profile.home);
   if (refusal) return { ok: false, pushed: false, entries: 0, error: refusal };
   return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets).run();
 }
@@ -103,6 +110,7 @@ async function configuredRemoteContext(homeInput: string, opts: RemoteReadOption
   // Git tracing can write an arbitrary file outside the sync cache, which a read-only listing must not do.
   if (Object.entries(process.env).some(([name, value]) => name.startsWith("GIT_TRACE") && !!value)) throw new RemoteRealmRefusal("environment");
   const home = realPath(homeInput), markers = readPlacementRuntimeMarkers(home);
+  if (readSuccessorRebind(home)) throw new Error("Remote realm admission is unavailable in a rebound namespace; run amem sync for the reviewed successor realms.");
   if (!markers.profile || typeof markers.profile !== "object" || Object.getOwnPropertyDescriptor(markers.profile, "schema")?.value !== PLACEMENT_PROFILE_SCHEMA) return refuse("epoch");
   const active = readActivePlacementBinding(home, markers.profile, markers.shards);
   if (!active) return refuse("epoch");
@@ -250,6 +258,13 @@ class PlacementTransport {
   journalObjects?: PlacementJournalObjectComposition;
   readonly selected?: readonly MemoryStore[];
   constructor(store: MemoryStore, opts: SyncOptions, phase?: Phase, testOnlyError?: (error:unknown)=>void, clock: () => number = () => performance.now(), selected?: readonly MemoryStore[]) { this.selected=selected; this.clock=clock; this.progress=opts.progress; this.testOnlyError=testOnlyError; this.store = store; this.opts = opts; this.phase = phase; this.home = store.profile.home; this.root = join(this.home, "shard-sync-placement"); this.cache = join(this.root, "objects.git"); }
+  private rebind?: SuccessorRebindPlan;
+  private refFor(realm: ShardSyncRealm): string {
+    return this.rebind ? successorRefFor(this.rebind, realm.scope === "user" ? "user" : digest(realm.key)) : shardSyncRef(realm);
+  }
+  private assertRebind(): void {
+    if (this.rebind && readSuccessorRebind(this.home)?.seal !== this.rebind.seal) refuse("source-selection");
+  }
   attest(): void {
     if (!this.opts.placementAttestation || this.opts.screen && !this.opts.policyVersion) refuse("policy");
     const value = memoryPolicySnapshot(this.opts.placementAttestation());
@@ -259,6 +274,7 @@ class PlacementTransport {
     this.writerInventory.assertCurrent();
   }
   metadata(): void {
+    this.assertRebind();
     this.writerInventory?.assertCurrent();
     if(this.rootMutation)assertMutationHandle(this.rootMutation,this.root);
     if(this.cacheIdentity){const stat=lstatSync(this.cache);if(stat.isSymbolicLink()||!stat.isDirectory()||stat.dev!==this.cacheIdentity.dev||stat.ino!==this.cacheIdentity.ino)refuse();}
@@ -342,6 +358,8 @@ class PlacementTransport {
   async initialize(): Promise<void> {
     const markers = readPlacementRuntimeMarkers(this.home), active = readActivePlacementBinding(this.home, markers.profile, markers.shards);
     if (!active || this.store.profile.publicationFormat !== PLACEMENT_FORMAT || this.store.profile.placementHead !== active.profile.placementHead) refuse("epoch");
+    this.rebind = successorBindingForHome(this.home, this.store.profile);
+    if (!this.rebind && purgePublicationRefusal(this.home)) refuse("source-selection");
     this.epochHash = active.profile.placementHead; this.machineId = active.shards.machine.id; this.revision = readSelector(this.home).revision; this.journal = readPlacementJournal(this.home, this.epochHash);
     await yieldTurn(); // #462: no lock is held yet; each heavy read gets its own macrotask
     this.writerInventory=readEffectiveSyncPlacementWriters(this.home);await yieldTurn();this.attest();
@@ -353,19 +371,23 @@ class PlacementTransport {
     for (const item of opened) {
       const realm = item.profile.shardUser ? { scope: "user" as const } : { scope: "project" as const, key: item.profile.shardKey! };
       const target = { store: item, realm, generation: item.profile.generation!, rows: new Map(), fetched: new Set(), sources: [], pending: [], origins: new Map(), holds: [], manifests: new Map(), eligible: new Set(), registered: [], objects: [], localPrunes: new Map() } as unknown as Target;
-      target.auditor = new ShardHistoryAuditor({ realm, generation: target.generation, placement: true, publicPrune: true,
+      target.auditor = new ShardHistoryAuditor({ realm, generation: target.generation, placement: true, publicPrune: true, ref: this.refFor(realm),
         git: args => this.required(args), blob: (object, path) => this.blob(object, path), object: (oid,type) => this.rawHistoryObject(oid,type) }); this.targets.push(target);
     }
-    if (new Set(this.targets.map(target => shardSyncRef(target.realm))).size !== this.targets.length) refuse("source-selection");
+    if (new Set(this.targets.map(target => this.refFor(target.realm))).size !== this.targets.length) refuse("source-selection");
     const local = this.targets.find(target => target.realm.scope === "project" && isLocalKey(target.realm.key));
     if (local?.realm.scope === "project" && this.opts.remote === undefined) throw new LocalKeyOptInRefusal(localKeyOptInMessage(local.realm.key));
     if (existsSync(this.root)) placementCacheRootStamp(this.home);
     const existing = existsSync(this.root) ? await this.independent() : false;
     if (!existing && !this.opts.remote) refuse("remote");
     this.url = this.opts.remote ?? await this.required(["remote", "get-url", "origin"]);
+    if (this.rebind && digest(this.url) !== this.rebind.remote) refuse("remote");
     if (!this.url || this.url.length > 4096 || this.url.startsWith("-") || /[\r\n\0]/.test(this.url)) refuse("remote");
     if (await this.call(() => placementVisibility(this.opts, this.url, this.opts.visibility ?? remoteVisibility)) !== "private") refuse("remote");
     await yieldTurn(); this.prove(); // a host callout ends any reusable proof
+    // Reuse the same advertisement later in fetch; a cache-only notice check adds no network round trip.
+    if (!this.rebind && existing && await this.required(["remote", "get-url", "origin"]) === this.url)
+      await this.inspectPeerPurge(await this.advertisement());
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
     const transport = acquireMutation(this.root, this.home); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
     const sync = generationSyncLock(this.root); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
@@ -407,42 +429,82 @@ class PlacementTransport {
    * network round trip, and a run used to pay it once per target. The advertisement is the same read the per-ref call
    * made, so each target still proves its tip against it; a ref this run's push moved is dropped from it (see finish).
    */
+  private cachedAdvertisement?: ReadonlyMap<string, string>;
+  private peerAdvertisementInspected = false;
   async advertisement(): Promise<ReadonlyMap<string, string>> {
     const shared = placementAdvertisement(this.opts);
-    const cached = shared?.get(this.url);
+    const cached = this.cachedAdvertisement ?? shared?.get(this.url);
     if (cached) return cached;
-    const result = await this.call(() => generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "origin", "refs/heads/amem/u", "refs/heads/amem/p/*"]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES));
+    const result = await this.call(() => generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "--", this.url, ...(this.rebind ? [`refs/heads/amem-next/${this.rebind.successorGeneration}/*`] : ["refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"])]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES));
     if (result.code !== 0) refuse("remote");
     let text: string; try { text = new TextDecoder("utf-8", { fatal: true }).decode(result.out); } catch { return refuse("remote"); }
     const refs = new Map<string, string>();
     for (const line of text.split("\n")) {
       if (!line) continue;
-      const fields = line.split("\t"); if (fields.length !== 2 || !oid(fields[0]) || !/^refs\/heads\/amem\/(?:u|p\/[0-9a-f]{16})$/.test(fields[1]!) || refs.has(fields[1]!)) refuse("remote");
-      refs.set(fields[1]!, fields[0]!);
+      const fields = line.split("\t"), ref = fields[1]!;
+      if (fields.length !== 2 || !oid(fields[0]) || refs.has(ref)) refuse("remote");
+      if (!/^refs\/heads\/amem\/(?:u|p\/[0-9a-f]{16})$/.test(ref)
+        && !/^refs\/heads\/(?:amem-purge|amem-next)\/[A-Za-z0-9._/-]+$/.test(ref)) refuse("remote");
+      refs.set(ref, fields[0]!);
     }
+    this.cachedAdvertisement = refs;
     shared?.set(this.url, refs);
     return refs;
   }
+  private async inspectPeerPurge(advertisement: ReadonlyMap<string, string>): Promise<void> {
+    this.peerAdvertisementInspected = true;
+    const found = await readPendingPurge(advertisement, peerPurgeObjects(this.home, {
+      git: args => this.required(args),
+      object: (oid, type) => this.rawHistoryObject(oid, type),
+      blob: (oid, path) => this.blob(oid, path),
+      retainedPredecessor: ref => readPeerPredecessor(ref, args => this.git(args)),
+    }));
+    try { recordPeerPurgeStatus(this.home, found.status); } catch { /* Derived status cannot authorize ordinary effects. */ }
+    if (found.pending) throw new PendingPeerPurgeRefusal();
+  }
   async fetch(): Promise<void> {
     const advertisement = await this.advertisement();
+    if (!this.rebind && !this.peerAdvertisementInspected) await this.inspectPeerPurge(advertisement);
+    const incoming = new Map<Target, { tip: string; ref?: string }>();
+    const fetchSpecs: string[] = [];
     for (const target of this.targets) {
-      const ref = shardSyncRef(target.realm); if ((await this.git(["symbolic-ref", "--quiet", ref])).code !== 1) refuse();
+      const ref = this.refFor(target.realm); if ((await this.git(["symbolic-ref", "--quiet", ref])).code !== 1) refuse();
       const cached = await this.git(["rev-parse", "--verify", "--quiet", ref]);
-      if (cached.code !== 0 && cached.code !== 1 || cached.code === 0 && !oid(cached.out)) refuse(); target.local = cached.code === 0 ? cached.out : undefined;
-      const advertised = advertisement.get(ref);
-      if (advertised === undefined) { if (target.local && !this.journal.publicationReservation) refuse(); target.remote = undefined; target.remoteHistory = undefined; continue; }
-      let tip: string;
-      if (target.local === advertised) {
-        // #626: the advertised tip is already the verified cached ref, so its objects are local; fetching it again only
-        // repeats a round trip. Equality with the advertisement is the same proof the fetched incoming ref gave.
-        tip = advertised;
-      } else {
-        const incoming = `refs/amem/placement-incoming/${randomBytes(16).toString("hex")}`; this.refs.push(incoming);
-        await this.required(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "origin", `${ref}:${incoming}`]);
-        tip = await this.required(["rev-parse", "--verify", incoming]); if (!oid(tip) || tip !== advertised) refuse();
+      if (cached.code !== 0 && cached.code !== 1 || cached.code === 0 && !oid(cached.out)) refuse();
+      target.local = cached.code === 0 ? cached.out : undefined;
+      const pinned = this.rebind?.heads.find(head => head.realm === (target.realm.scope === "user" ? "user" : digest(target.realm.key)))?.oid;
+      const tip = advertisement.get(ref);
+      if (tip === undefined) {
+        if (pinned || target.local && !this.journal.publicationReservation) refuse();
+        target.remote = undefined; target.remoteHistory = undefined; continue;
       }
+      if (tip === target.local) incoming.set(target, { tip });
+      else {
+        const temporary = `refs/amem/placement-incoming/${randomBytes(16).toString("hex")}`;
+        this.refs.push(temporary);
+        fetchSpecs.push(`${ref}:${temporary}`);
+        incoming.set(target, { tip, ref: temporary });
+      }
+    }
+    if (fetchSpecs.length) {
+      const proof = this.rebind ? [] : advertisedPurgeObjects(advertisement);
+      // Bare OIDs plus an empty refmap install only objects for the proof. The ordinary incoming
+      // refs retain their existing temporary destinations. With a hot cache this is never called.
+      await this.required(["fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        ...(proof.length ? ["--refmap="] : []), "origin", ...fetchSpecs, ...proof]);
+      if (proof.length) await this.inspectPeerPurge(advertisement);
+    }
+    for (const [target, received] of incoming) {
+      const { tip, ref } = received;
+      if (ref && await this.required(["rev-parse", "--verify", ref]) !== tip) refuse();
+      const pinned = this.rebind?.heads.find(item => item.realm === (target.realm.scope === "user" ? "user" : digest(target.realm.key)))?.oid;
+      if (pinned && pinned !== tip && !await target.auditor.verifiedAncestor(pinned, tip)) refuse("remote");
       if (target.local && !await target.auditor.verifiedAncestor(target.local, tip) && !this.journal.publicationReservation) refuse();
       target.remote = tip; target.remoteHistory = await target.auditor.history(tip);
+      if (this.rebind?.removed.some(item => target.remoteHistory!.rows.has(item.id))) {
+        /* refusal-by-design: world-action a successor containing a purged ID needs manual reconciliation. */
+        throw new ReintroducedPurgeRow();
+      }
       target.rows = new Map(target.remoteHistory.rows); target.fetched = new Set(target.remoteHistory.rows.keys()); target.origins = new Map(target.remoteHistory.origins);
       target.manifests = new Map(target.remoteHistory.manifests); target.eligible = new Set([...target.manifests.values()].filter(item => item.eligible).map(item => item.row.id));
     }
@@ -451,7 +513,9 @@ class PlacementTransport {
     // #462: the collector yields inside the wire round trip, then re-proves the source metadata it exported.
     const pause = cooperativeYield();
     for (const target of this.targets) {
-      const source = await shardSourceRowsAsync(target.store, target.realm, pause); target.sources = source.sources; target.pending = source.pending;
+      const source = await shardSourceRowsAsync(target.store, target.realm, pause);
+      if (this.rebind?.removed.some(item => source.rows.some(row => row.id === item.id))) throw new ReintroducedPurgeRow();
+      target.sources = source.sources; target.pending = source.pending;
       target.localPrunes = new Map([...source.rows.filter((row): row is PruneRow => row.op === "prune"), ...source.pending.map(item => item.row)].map(row => [row.id,row]));
       if (mergeLocal) {
         // No await or row mutation in this loop. Reuse only the same captured object.
@@ -526,7 +590,7 @@ class PlacementTransport {
       return head ? target.auditor.history(head) : undefined;
     }));
     const verified = this.nativeProofs();
-    const materialized = await materializePlacementRows({capture,projection,generation:this.journal.epoch.generation,
+    const materialized = await materializePlacementRows({capture,projection,generation:this.journal.epoch.generation,ref: realm => this.refFor(realm),
       targets:this.targets.map(target=>({realm:target.realm,generation:target.generation,remote:target.remote,local:target.local,fetched:target.fetched,
         localPrunes:target.localPrunes,pruned:new Set(target.store.prunePort().snapshot().pruned??[])})),
       old,verifiedPrunes:verified,evaluate:value=>this.evaluate(value),createdUnixSeconds,...(frozen?{frozen}:{}),progress:{phase:(name,unit,total)=>this.enter(name,unit,total),advance:()=>this.progress?.advance()},
@@ -576,7 +640,7 @@ class PlacementTransport {
   async frozenOld(bundle:PlacementPublicationBundle):(Promise<(ShardHistory|undefined)[]>){
     const values:(ShardHistory|undefined)[]=[];
     for(const [index,target]of this.targets.entries()){
-      const planned=bundle.root.targets[index];if(!planned||!sameRealm(planned.realm,physical(target))||planned.refHash!==digest(shardSyncRef(target.realm)))refuse();
+      const planned=bundle.root.targets[index];if(!planned||!sameRealm(planned.realm,physical(target))||planned.refHash!==digest(this.refFor(target.realm)))refuse();
       values.push(planned.expectedRemoteHead?await target.auditor.history(planned.expectedRemoteHead):undefined);
     }
     return values;
@@ -728,7 +792,7 @@ class PlacementTransport {
     await this.observe("imported");this.metadata();
     for(const target of this.targets)ensurePublisherBoundary(target.store.profile,target.mutation!);
     for(const [index,target]of this.targets.entries())if(root.targets[index]!.publish){
-      const planned=root.targets[index]!, ref=shardSyncRef(target.realm), existing=await this.git(["rev-parse","--verify","--quiet",ref]);
+      const planned=root.targets[index]!, ref=this.refFor(target.realm), existing=await this.git(["rev-parse","--verify","--quiet",ref]);
       if (existing.code === 0 && existing.out === planned.commit) continue;
       if (existing.code !== 1 && (existing.code !== 0 || existing.out !== planned.expectedCacheHead)) refuse();
       if (existing.code === 1 && planned.expectedCacheHead !== null) refuse();
@@ -802,7 +866,7 @@ class PlacementTransport {
       }
       this.enter("source-capture");
       try { await yieldTurn();await this.preflight();for(const target of this.targets)if(existsSync(join(target.store.dir,"local",`publisher-boundary-${this.machineId}.json`)))assertPublisherBoundary(target.store.profile,target.mutation!);await yieldTurn();await this.startCapture(); }
-      catch(error) { if(retained)return await this.terminalUnknown(retained);if(placementSyncBoundReceipt(error))throw error;throw new PlacementSyncRefusal(placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other"); }
+      catch(error) { if(error instanceof ReintroducedPurgeRow)throw error;if(retained)return await this.terminalUnknown(retained);if(placementSyncBoundReceipt(error))throw error;throw new PlacementSyncRefusal(placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other"); }
       if(retained){
         const root=retained.bundle.root;
         const stable=root.contextHash===placementCaptureContextHash(this.capture!)&&root.markerHash===this.capture!.markerHash&&root.sourceHash===this.capture!.context.sourceHash
@@ -856,17 +920,19 @@ class PlacementTransport {
       installedGuard();
       this.lastPolicyCheckUnixMs=Date.now(); this.lastPolicyHash=material.bundle.root.policyHash;this.policyCheckSource="live";
       const participating=material.bundle.root.targets.map((target,index)=>({target,index})).filter(item=>item.target.publish);
-      const refusal = purgePublicationRefusal(this.home);
+      this.assertRebind();
+      const refusal = this.rebind ? undefined : purgePublicationRefusal(this.home);
       if (refusal) return this.result(false, this.attemptHash ? "unknown" : "not-needed", refusal);
       this.attempted=participating.length>0;
       // #626: a push moves advertised refs, so no later publication of this run may reuse the advertisement read before it.
       if(this.attempted)placementAdvertisement(this.opts)?.delete(this.url);
-      const sent=participating.length?await generationSyncGit(this.root,this.args(["push","--atomic","--no-follow-tags","-q",...participating.map(({target,index})=>`--force-with-lease=${shardSyncRef(this.targets[index]!.realm)}:${target.expectedRemoteHead??""}`),"origin",...participating.map(({target,index})=>`${target.commit}:${shardSyncRef(this.targets[index]!.realm)}`)]),this.opts.signal):{code:0};
+      const sent=participating.length?await generationSyncGit(this.root,this.args(["push","--atomic","--no-follow-tags","-q",...participating.map(({target,index})=>`--force-with-lease=${this.refFor(this.targets[index]!.realm)}:${target.expectedRemoteHead??""}`),"origin",...participating.map(({target,index})=>`${target.commit}:${this.refFor(this.targets[index]!.realm)}`)]),this.opts.signal):{code:0};
       this.accepted=sent.code===0;await this.observe("cas-returned");
       if(!this.accepted)return this.result(false,"unknown","The placement publication outcome is unknown; retained receipts may have published. Recheck this exact attempt before retrying.");
       this.factual=true;return await this.finish(material);
     }catch(error){
       try { this.testOnlyError?.(error); } catch { /* Test observers never alter production results. */ }
+      if (error instanceof PendingPeerPurgeRefusal || error instanceof ReintroducedPurgeRow) { this.failureCause = "remote"; return this.result(false, "not-needed", error.message); }
       // #288 step 3: a started checkpoint pauses every placement effect with its own cause and next step.
       if(this.epochHash&&placementCheckpointPending(this.home,this.epochHash)){this.failureCause="checkpoint-pending";return this.result(false,this.attemptHash?"unknown":"not-needed",PLACEMENT_CHECKPOINT_PENDING_MESSAGE);}
       if(error&&typeof error==="object"&&!types.isProxy(error)&&error instanceof SharedWriterRevisionError){

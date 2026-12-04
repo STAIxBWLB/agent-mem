@@ -1,3 +1,4 @@
+import { readSuccessorRebind } from "./purge-rebind.ts";
 /**
  * Person surface of the placement checkpoint (#288 step 3): a readonly preview, confirm of one exact sealed plan, resume
  * and abandon. Never automatic and never on the capture or hook path. Code never raises a floor: confirm only reads the
@@ -125,8 +126,17 @@ export interface PlacementCheckpointPreview {
  * headroom after the checkpoint. The headroom covers one next renewal plus the largest observed plan and its reserved journal
  * chunks; a checkpoint that cannot unblock the next sync refuses with the exact shortfall.
  */
+function assertCheckpointNamespace(home: string): void {
+  if (readSuccessorRebind(home)) {
+    /* refusal-by-design: world-action successor checkpoint proof requires a separate reviewed namespace rule. */
+    throw new Error("Placement checkpoint unavailable on the rebound successor namespace; retain the journal and use the manual procedure in docs/purge.md.");
+  }
+}
+
 export async function previewPlacementCheckpoint(homeInput: string, opts: { writerRoots: readonly string[]; ownRoot: string }): Promise<PlacementCheckpointPreview> {
-  const home = realPath(homeInput), a = active(home), epochHash = a.profile.placementHead;
+  const home = realPath(homeInput);
+  assertCheckpointNamespace(home);
+  const a = active(home), epochHash = a.profile.placementHead;
   const roots = measured(home, opts.writerRoots, opts.ownRoot);
   if (placementCheckpointPending(home, epochHash)) throw new PlacementCheckpointError("pending");
   checkWriterVersions(home, roots);
@@ -202,7 +212,9 @@ function checkWriterVersions(home: string, roots: PlacementCheckpointInput["root
  * revalidation (fresh install, journal and history must reproduce the sealed bytes), then intent, staging and the commit line.
  */
 export async function confirmPlacementCheckpoint(homeInput: string, value: unknown, opts: { writerRoots: readonly string[]; ownRoot: string; phase?: (phase: PlacementCheckpointPhase) => void }): Promise<{ window: number; renewed: true; planHash: string; nextStep: string }> {
-  const home = realPath(homeInput), intent = checkpointPlanFrom(value), a = active(home), minReader = PLACEMENT_CHECKPOINT_MIN_READER;
+  const home = realPath(homeInput);
+  assertCheckpointNamespace(home);
+  const intent = checkpointPlanFrom(value), a = active(home), minReader = PLACEMENT_CHECKPOINT_MIN_READER;
   // #660: without --writer-root the sealed plan names the roots; every one is still measured fresh here and under the fences.
   const writerRoots = opts.writerRoots.length ? opts.writerRoots : intent.writerRevision.roots.map(root => root.root);
   if (intent.epochHash !== a.profile.placementHead) throw new PlacementCheckpointError("changed");

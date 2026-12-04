@@ -6,6 +6,9 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Report verified pending remote purges in sync and doctor, with explicit peer cut and successor rebind commands. Ordinary sync uses successor refs only after a reviewed rebind. Refs #747.
+- Rebind compatibility: older binaries ignore the new rebind record and continue to refuse ordinary publication on the retained block, with no data effects. No format floor is raised. Refs #747.
+
 - Preview and confirm fenced remote purge publication on GitHub. Stage verified survivor snapshots on successor refs and publish a create-once binding with a text-free announcement. Ordinary sync stays blocked pending a separate rebind. Refs #747.
 - Purge receipt compatibility: newer readers accept older local receipts. An older strict receipt reader refuses the added predecessor fields before performing recovery or modifying data. No format floor is raised. Refs #747.
 

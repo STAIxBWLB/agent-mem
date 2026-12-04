@@ -20,7 +20,7 @@ import { readMigrationSources } from "./migrate.ts";
 import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
 import { publicPruneViewHash, readPublicPruneViewForActivation, type PublicPruneViewV1 } from "./public-prune-view.ts";
-import { decodePurgePlan, revalidatePurgePlan, type PurgePreview } from "./purge-plan.ts";
+import { decodePurgePlan, revalidatePurgePlan, type PurgePreview, type PurgeRow } from "./purge-plan.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
 import { PLACEMENT_FORMAT, validatePlacementBaseV2, validatePlacementShards } from "./sync-placement-format.ts";
@@ -328,7 +328,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     const epochHash = hex(row.epochHash, HASH);
     if (row.schema !== REPLACEMENT_SCHEMA || row.phase !== "staged" || row.intentSeal !== state.seal || row.nonce !== state.successor.nonce
       || epochHash === state.source.epoch || row.next !== ROTATE || !Array.isArray(row.artifacts) || !Array.isArray(row.remove)
-      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096 || row.remove.length === 0) return unavailable();
+      || row.artifacts.length === 0 || row.artifacts.length > 4096 || !Array.isArray(row.predecessorCurated) || row.predecessorCurated.length > 4096) return unavailable();
     const prior = record(row.predecessor, PREDECESSOR_PATHS);
     const predecessor = Object.fromEntries(PREDECESSOR_PATHS.map(path => [path, hex(prior[path], HASH)])) as PurgeReplacementReceipt["predecessor"];
     const ids = new Set<string>();
@@ -464,13 +464,13 @@ function assertPurgeSidecarWriterFloors(home: string, writers: readonly { versio
 
 /** Seal the approved predecessor before writing any survivor bytes into the private stage. */
 export function stagePurgeReplay(home: string, approved: PurgePreview, successor: { generation: string }, owner: PlacementActivationOwner,
-  beforeSeal?: (root: string) => void, afterIntent?: () => void) {
+  beforeSeal?: (root: string) => void, afterIntent?: () => void, announced?: readonly PurgeRow[]) {
   assertPlacementActivationOwner(owner, home);
   const reader = amemReaderVersion();
   if (!reader) return unavailable();
   if (approved.sidecars) assertPurgeMatcherPlatform();
   assertPurgeFormatFloors(home, reader, approved.sidecars ? ["capture", "candidates"] : []);
-  const current = revalidatePurgePlan(home, approved, owner);
+  const current = revalidatePurgePlan(home, approved, owner, announced);
   const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
   if (states.some(state => state.attempts.some(attempt => attempt.status === "ambiguous"))) {
     throw new Error("Local purge found an unresolved publication outcome; run amem sync --status and reconcile it before retrying.");
@@ -547,10 +547,12 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
 const realmRoot = /^(?:user|projects\/[a-f0-9]{16})$/;
 const realmArtifact = /^(user|projects\/[a-f0-9]{16})\/(.+)$/;
 const segmentArtifact = /^(?:(?:legacy|legacy-main)\/)?(?:log|local)\/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/;
+// The boundary seals a predecessor generation and log prefix. Replay never carries it forward.
+const publisherBoundaryArtifact = /^local\/publisher-boundary-[a-f0-9]{16}\.json$/;
 const derivedArtifact = /^(?:index(?:-v[0-9]+(?:-i[0-9]+)?)?|search(?:-s[0-9]+)?)\.db(?:-(?:shm|wal|journal))?$/;
 function curatedArtifact(path: string): boolean {
   const name = realmArtifact.exec(path)?.[2];
-  return !!name && (segmentArtifact.test(name) || derivedArtifact.test(name) ||
+  return !!name && (segmentArtifact.test(name) || publisherBoundaryArtifact.test(name) || derivedArtifact.test(name) ||
     ["generation.json", "generation-seal.json", "migration-sources.json", "prune-translations.jsonl", "legacy/machine.json", "legacy-main/machine.json"].includes(name));
 }
 
@@ -778,14 +780,14 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   return sealed;
 }
 
-export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}) {
-  const plan = decodePurgePlan(canonicalJSON(approved));
+export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}, announced?: readonly PurgeRow[]) {
+  const plan = decodePurgePlan(canonicalJSON(approved), announced !== undefined);
   if (plan.sidecars) assertPurgeMatcherPlatform();
   const home = realPath(homeInput);
   const directories = previewSyncPlacementSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
-      () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"));
+      () => options.checkpoint?.("before-seal"), () => options.checkpoint?.("intent"), announced);
     options.checkpoint?.("after-seal");
   });
   return resumePurge(home, options);
@@ -808,7 +810,7 @@ function readFinishedPurge(home: string, state?: PurgeState) {
     || text !== canonicalJSON(row) + "\n" || (state && row.generation !== state.successor.generation)
     || canonicalJSON(row.unreached) !== canonicalJSON(sidecars ? UNREACHED_SIDECARS : UNREACHED_CUT)
     || (sidecars && (typeof row.sidecarsRemoved !== "number" || !Number.isSafeInteger(row.sidecarsRemoved) || row.sidecarsRemoved < 0 || row.sidecarsRemoved > 1000))
-    || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
+    || !Array.isArray(row.removed)) return unavailable();
   for (const field of ["intentSeal", "replacementSeal", "epochHash", "stageIdentity"]) hex(row[field], HASH);
   hex(row.generation, ID);
   if (predecessor) {

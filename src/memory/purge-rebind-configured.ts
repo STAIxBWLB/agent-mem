@@ -1,0 +1,46 @@
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
+import { canonicalJSON, hashJSON } from "./generation.ts";
+import { readFinishedRemotePurge } from "./purge-generation.ts";
+import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
+import { withPlacementActivationFences } from "./sync-placement-activation-locks.ts";
+import { activePlacementWriterContext } from "../sync-placement-writer-context.ts";
+import { writeSuccessorRebind, decodeSuccessorRebind, sealSuccessorRebind } from "./purge-rebind.ts";
+import { readConfiguredPendingPurge } from "./purge-peer-configured.ts";
+import { purgeSuccessorRef } from "./purge-peer.ts";
+import { planPeerLocalPurge } from "./purge-plan.ts";
+
+const unavailable = (): never => {
+  throw remotePurgeRefusal("rebind proof differs");
+};
+
+type ReadProof = () => ReturnType<typeof readConfiguredPendingPurge>;
+export async function previewConfiguredSuccessorRebind(home: string, ownRoot: string, read: ReadProof, owner?: PlacementActivationOwner) {
+  const proof = await read(), cut = readFinishedRemotePurge(home);
+  const source = owner ? previewOwnedSyncPlacementSources(home, owner) : previewSyncPlacementSources(home);
+  const known = new Map(proof.pending.announcement.removed.map(item => [item.id, item.rowHash]));
+  if (source.activeHead !== cut.successor.epoch || cut.removed.some(item => known.get(item.id) !== item.rowHash)) return unavailable();
+  // A complete local source proves all selected rows gone. Dependency closure was reviewed during the cut.
+  if ([...source.rows.values(), ...source.specialRows.values()].some(item => known.has(item.row.id))) return unavailable();
+  if (!owner && planPeerLocalPurge(home, proof.pending.announcement.removed).remove.length) return unavailable();
+  const writers = activePlacementWriterContext(home, ownRoot);
+  const heads = proof.pending.binding.realms.map(realm => {
+    const oid = proof.advertisement.get(purgeSuccessorRef(proof.pending.binding.successor.generation, realm.realm));
+    if (!oid) return unavailable();
+    return { realm: realm.realm, oid };
+  });
+  source.assertSourcesUnchanged(); writers.attest();
+  return sealSuccessorRebind({ localEpoch: cut.successor.epoch, localGeneration: cut.successor.generation, localReceipt: cut.localReceipt,
+    remote: proof.remote, repository: proof.pending.binding.repository, announcement: proof.pending.binding.announcement,
+    bindingCommit: proof.pending.commit, successorGeneration: proof.pending.binding.successor.generation,
+    successorEpoch: proof.pending.binding.successor.epoch, policy: source.base.policyHash,
+    writers: hashJSON(writers.measurement.writers), heads, removed: proof.pending.announcement.removed });
+}
+
+export async function confirmConfiguredSuccessorRebind(home: string, ownRoot: string, bytes: Uint8Array, read: ReadProof) {
+  const approved = decodeSuccessorRebind(bytes), preview = await previewConfiguredSuccessorRebind(home, ownRoot, read);
+  if (canonicalJSON(preview) !== canonicalJSON(approved)) return unavailable();
+  const dirs = previewSyncPlacementSources(home).directories;
+  return withPlacementActivationFences(home, dirs, async (_mutation, owner) =>
+    writeSuccessorRebind(home, approved, owner, () => previewConfiguredSuccessorRebind(home, ownRoot, read, owner)));
+}

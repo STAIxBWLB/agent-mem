@@ -1,3 +1,4 @@
+import { readSuccessorRebind } from "./purge-rebind.ts";
 import { createHash } from "node:crypto";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 import { join } from "node:path";
@@ -38,7 +39,12 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
     transport?: ReturnType<typeof purgeRemoteGit> } = {}): RemotePurgePort {
   const { http = fetchRemotePurgeHttp, owner } = options;
   requireCredential(env);
-  const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git"), gitEnv = ordinaryPurgeGitEnv(env);
+  const home = realPath(homeInput);
+  if (readSuccessorRebind(home)) {
+    /* refusal-by-design: world-action the successor namespace lacks reviewed predecessor fence coverage. */
+    throw new Error("Remote purge unreached (rebound namespace fence unavailable); use the manual move in docs/purge.md.");
+  }
+  const cache = join(home, "shard-sync-placement", "objects.git"), gitEnv = ordinaryPurgeGitEnv(env);
   const rootStamp = placementCacheRootStamp(home), configStamp = placementCacheConfigStamp(cache);
   const checkCache = () => {
     if (rootStamp !== placementCacheRootStamp(home) || configStamp !== placementCacheConfigStamp(cache)) return unavailable();
