@@ -179,7 +179,7 @@ export class PlacementInspectionObjects {
   private sourceRows = 0;
   private readonly sourcePacks = new Set<string>();
   private readonly objects = new Map<string, { type: string; bytes: Buffer }>();
-  constructor(home: string, check: () => void) {
+  constructor(home: string, check: () => void, private readonly processEnv = process.env) {
     this.home = home; this.cache = join(home, "shard-sync-placement", "objects.git"); this.check = check;
     this.rootStamp = placementCacheRootStamp(home);
     this.inventory = cacheInventory(this.cache); this.stamp = placementCacheConfigStamp(this.cache);
@@ -202,7 +202,7 @@ export class PlacementInspectionObjects {
   private run(args: string[], maximum: number): { code: number; bytes: Buffer } {
     this.quick();
     if (!readCommand(args)) unavailable();
-    const env = memoryGitEnv(process.env, { repositoryIsolation: true, readOnlyDiagnostic: true });
+    const env = memoryGitEnv(this.processEnv, { repositoryIsolation: true, readOnlyDiagnostic: true });
     const result = memoryGitSync(["--no-replace-objects", "--git-dir", this.cache, "-c", "protocol.allow=never", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.commitGraph=false", ...args],
       { encoding: "buffer", cwd: this.home, env, timeout: 10000, killSignal: "SIGKILL", maxBuffer: maximum });
     this.quick();
