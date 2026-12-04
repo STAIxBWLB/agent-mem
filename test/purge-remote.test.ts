@@ -1,10 +1,11 @@
+import { createPublicKey, generateKeyPairSync, verify } from "node:crypto";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "../src/memory/purge-remote-fence.ts";
 import { canonicalPurgeBytes, decodePurgeAnnouncement } from "../src/memory/purge-remote-format.ts";
-import { ordinaryPurgeGitEnv, purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
+import { deleteExactPurgeHeads, ordinaryPurgeGitEnv, purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { confirmRemotePurge, previewRemotePurge, type RemotePurgePort } from "../src/memory/purge-remote.ts";
 import { hashJSON } from "../src/memory/generation.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
@@ -19,6 +20,9 @@ import { configuredRemotePurgePort, confirmConfiguredRemotePurge } from "../src/
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { confirmPredecessorDeletion, decodeRemoteDeletionPlan, previewPredecessorDeletion } from "../src/memory/purge-remote-delete.ts";
+import { readPurgeDeletionDescriptor, type DeletionAppHttp } from "../src/memory/purge-github-app.ts";
+
 
 const target = githubPurgeTarget("https://github.com/fixture/disposable.git");
 const env = { GH_TOKEN: "fixture-rest-token", GITHUB_TOKEN: "lower-priority-fixture" };
@@ -127,9 +131,9 @@ for (const competitor of [false, true]) test(competitor
       expect(await confirmRemotePurge(canonicalPurgeBytes(plan), port)).toEqual({ seal: plan.seal, bindingCommit: plan.bindingCommit });
     }
   } finally { fixture.close(); rmSync(root, { recursive: true, force: true }); }
-}, 30_000);
+}, 60_000);
 
-test("configured S1 verifies a completed local cut and leaves ordinary publication blocked", async () => {
+test("configured publication and deletion verify the local cut and preserve only successor refs", async () => {
   const f = await placementActivationFixture();
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -175,5 +179,123 @@ test("configured S1 verifies a completed local cut and leaves ordinary publicati
       .toBe(plan.bindingCommit);
     expect(await options.transport.readRef(oldRef)).toBe(historical.commit);
     expect(fs.existsSync(join(home, "purge-publication-block.json"))).toBe(true);
+    const directory = join(realPath(f.root), "deletion-app");
+    mkdirSync(directory, { mode: 0o700 });
+    const key = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+    const pem = join(directory, "key.pem"), descriptor = join(directory, "descriptor.json");
+    writeFileSync(pem, key.export({ type: "pkcs8", format: "pem" }), { mode: 0o600 });
+    writeFileSync(descriptor, JSON.stringify({ appId: 3, installationId: 4, pem }), { mode: 0o600 });
+    const fakeToken = "ghs_fixture_token_for_deletion";
+    let revoked = 0, minted = 0, writes = 0, badScope = false, expired = false, variation = "fail-before-push";
+    const appHttp: DeletionAppHttp = async (url, init) => {
+      const path = new URL(url).pathname;
+      if (path.startsWith("/app")) {
+        const jwt = init.headers.Authorization!.slice("Bearer ".length);
+        const [header, payload, signature] = jwt.split(".");
+        expect(JSON.parse(Buffer.from(header!, "base64url").toString()).alg).toBe("RS256");
+        expect(JSON.parse(Buffer.from(payload!, "base64url").toString()).iss).toBe("3");
+        expect(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), createPublicKey(key), Buffer.from(signature!, "base64url"))).toBe(true);
+        if (path === "/app") return { id: 3, public: false };
+        if (path === "/app/installations/4") return { id: 4, app_id: 3, suspended_at: null, repository_selection: "selected",
+          permissions: { contents: "write", metadata: "read" }, events: [] };
+        if (path === "/app/installations/4/access_tokens") {
+          minted++;
+          expect(init.method).toBe("POST");
+          expect(JSON.parse(init.body!)).toEqual({ repository_ids: [10], permissions: { contents: "write" } });
+          return { token: fakeToken, expires_at: new Date(Date.now() + (expired ? -1000 : 3600_000)).toISOString(), permissions: { contents: "write" } };
+        }
+      }
+      expect(init.headers.Authorization).toBe(`Bearer ${fakeToken}`);
+      if (path === "/installation/repositories") return { total_count: badScope ? 2 : 1,
+        repositories: [{ id: 10, private: true, full_name: "fixture/disposable" }] };
+      if (path === "/installation/token") { expect(init.method).toBe("DELETE"); revoked++; return; }
+      throw new Error("unexpected fixture App endpoint");
+    };
+    const deleteOptions = { ...options, env, appHttp, async deleteHeads(url: string, token: string, heads: readonly { ref: string; oid: string }[]) {
+      writes++;
+      expect(url).toBe(target.cloneUrl);
+      expect(token).toBe(fakeToken);
+      expect(heads).toEqual([{ ref: oldRef, oid: historical.commit }]);
+      if (variation === "fail-before-push") throw new Error(fakeToken);
+      if (variation === "race") git(["--git-dir", scratchRemote, "update-ref", oldRef, plan.binding.realms[0]!.successor]);
+      await deleteExactPurgeHeads(scratchRemote, token, heads, true);
+      throw new Error(fakeToken); // Lost acknowledgement. Only read-back verifies the deletion.
+    } };
+    expect(readPurgeDeletionDescriptor(descriptor, home).installationId).toBe(4);
+    const wrongDescriptor = join(directory, "wrong.json");
+    writeFileSync(wrongDescriptor, JSON.stringify({ appId: 99, installationId: 4, pem }), { mode: 0o600 });
+    await expect(previewPredecessorDeletion(home, wrongDescriptor, deleteOptions)).rejects.toThrow("fence mismatch");
+    fs.symlinkSync(descriptor, join(directory, "linked.json"));
+    expect(() => readPurgeDeletionDescriptor(join(directory, "linked.json"), home)).toThrow("descriptor or key");
+    fs.chmodSync(descriptor, 0o644);
+    expect(() => readPurgeDeletionDescriptor(descriptor, home)).toThrow("descriptor or key");
+    fs.chmodSync(descriptor, 0o600);
+    const deletion = await previewPredecessorDeletion(home, descriptor, deleteOptions);
+    const bytes = canonicalPurgeBytes(deletion);
+    expect(decodeRemoteDeletionPlan(bytes)).toEqual(deletion);
+    expect(() => decodeRemoteDeletionPlan(canonicalPurgeBytes({ ...deletion, pem }))).toThrow("saved plan invalid");
+    expect(minted).toBe(0);
+    expect(writes).toBe(0);
+    expect(deletion.bindingCommit).toBe(plan.bindingCommit);
+    const confirm = () => confirmPredecessorDeletion(home, bytes, descriptor, deleteOptions);
+    const successorRef = `refs/heads/amem-next/${plan.binding.successor.generation}/p/${plan.binding.realms[0]!.realm}`;
+    const successor = plan.binding.realms[0]!.successor;
+    git(["--git-dir", scratchRemote, "update-ref", successorRef, historical.commit, successor]);
+    await expect(confirm()).rejects.toThrow("successor heads could not be verified");
+    git(["--git-dir", scratchRemote, "update-ref", successorRef, successor, historical.commit]);
+    expect(minted).toBe(0);
+    badScope = true;
+    await expect(confirm()).rejects.toThrow("token scope could not be verified");
+    badScope = false;
+    expired = true;
+    await expect(confirm()).rejects.toThrow("token scope could not be verified");
+    expired = false;
+    expect(revoked).toBe(2);
+    expect(writes).toBe(0);
+    await expect(confirm()).rejects.toThrow("outcome needs read-back");
+    expect(revoked).toBe(3);
+    expect(await options.transport.readRef(oldRef)).toBe(historical.commit);
+    variation = "race";
+    await expect(confirm()).rejects.toThrow("predecessor heads changed");
+    expect(await options.transport.readRef(oldRef)).toBe(successor);
+    expect(revoked).toBe(4);
+    git(["--git-dir", scratchRemote, "update-ref", oldRef, historical.commit, successor]);
+    variation = "lost-ack";
+    const result = await confirm();
+    expect(result).toMatchObject({ bindingCommit: plan.bindingCommit, predecessorRefsAbsent: 1, next: "Rotate or revoke the leaked credential." });
+    expect(JSON.stringify(result)).not.toContain(fakeToken);
+    expect(await options.transport.readRef(oldRef)).toBeUndefined();
+    expect(await options.transport.readRef(successorRef)).toBe(successor);
+    expect(await confirm()).toEqual(result);
+    expect(writes).toBe(3);
+    expect(revoked).toBe(5);
+
   } finally { f.close(); }
-}, 30_000);
+}, 60_000);
+
+test("atomic leased deletion leaves the whole predecessor set when one lease is stale", async () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-delete-cas-")));
+  try {
+    const remote = join(root, "remote.git");
+    const git = (args: string[], input?: Buffer) => {
+      const result = memoryGitSync(args, { cwd: root, encoding: "utf8", input });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    git(["init", "--bare", remote]);
+    const refs = ["refs/heads/amem/u", "refs/heads/amem/p/0123456789abcdef"];
+    const make = (second: number) => {
+      const artifact = compilePlacementGitObjects(new Map([["shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, scope: "user" })]]), null, second);
+      for (const item of artifact.objects) git(["--git-dir", remote, "hash-object", "-w", "-t", item.type, "--stdin"], item.bytes);
+      return artifact.commit;
+    };
+    const original = make(1), replacement = make(2), transport = purgeRemoteGit(remote, {}, true);
+    git(["--git-dir", remote, "update-ref", refs[0]!, original]);
+    git(["--git-dir", remote, "update-ref", refs[1]!, replacement]);
+    const token = "ghs_fixture_token_for_deletion";
+    await expect(deleteExactPurgeHeads(remote, token, refs.map(ref => ({ ref, oid: original })), true)).rejects.toThrow("Git transport");
+    expect(await transport.predecessorHeads()).toEqual(new Map([[refs[0]!, original], [refs[1]!, replacement]]));
+    await deleteExactPurgeHeads(remote, token, [{ ref: refs[0]!, oid: original }, { ref: refs[1]!, oid: replacement }], true);
+    expect(await transport.predecessorHeads()).toEqual(new Map());
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

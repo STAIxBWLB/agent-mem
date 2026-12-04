@@ -1,6 +1,13 @@
 const tokenHelp = "run amem purge remote with a repository administration token, for example GH_TOKEN=$(gh auth token)";
 const previewHelp = "reconcile the remote and run amem purge remote --out with a new plan file";
 const messages = {
+  "deletion descriptor": "Remote deletion refused (App descriptor or key could not be verified); check the private App setup in docs/purge.md and retry.",
+  "deletion credential": "Remote deletion refused (App identity, permissions or token scope could not be verified); check the private App installation in docs/purge.md and retry.",
+  "deletion revoke": "Remote deletion token revocation could not be confirmed; uninstall the deletion App, then follow remote read-back and teardown in docs/purge.md.",
+  "deletion proof": "Remote deletion refused (local receipt, binding or successor heads could not be verified); check the published heads and use the manual move in docs/purge.md if they changed.",
+  "deletion changed": "Remote deletion refused (approved fence or predecessor heads changed); reconcile the remote and run amem purge remote --delete --out with a new plan file.",
+  "deletion retry": "Remote deletion outcome needs read-back; rerun amem purge remote --delete --confirm --plan with the same saved plan.",
+  "deletion plan": "Remote deletion refused (saved plan invalid or unreadable); run amem purge remote --delete --out with a new plan file.",
   "peer local hash differs": "Peer purge refused (local row hash differs); reconcile the row and run amem purge remote --peer --out with a fresh file.",
   "peer unannounced dependent": "Peer purge refused (unannounced local dependent); purge it first with amem purge <full-entry-id>, then preview again.",
   "peer plan changed": "Peer purge refused (local plan or announcement changed); run amem purge remote --peer --out with a new plan file.",

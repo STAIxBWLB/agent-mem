@@ -983,6 +983,28 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (parsed.path.join(" ") === "purge remote") {
+    if (options["--delete"] || options["--app-descriptor"] !== undefined) {
+      const out = options["--out"], saved = options["--plan"], descriptor = options["--app-descriptor"], confirm = options["--confirm"] === true;
+      if (!options["--delete"] || options["--peer"] || options["--rebind"] || typeof descriptor !== "string"
+        || (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined))
+        throw new Error("Remote deletion options are incomplete or conflicting; use amem purge remote --delete --app-descriptor --out to preview, then --delete --app-descriptor --confirm --plan.");
+      const home = memoryHome(), env = context.env ?? process.env, cwd = context.cwd ?? process.cwd();
+      const { canonicalPurgeBytes, REMOTE_PURGE_MAX_BYTES } = await import("./memory/purge-remote-format.ts");
+      const { previewPredecessorDeletion, confirmPredecessorDeletion, decodeRemoteDeletionPlan } = await import("./memory/purge-remote-delete.ts");
+      if (confirm) {
+        let bytes: Buffer;
+        try { bytes = Buffer.from(readPrunePlanFile(resolve(cwd, String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
+        catch { throw new Error("The saved remote deletion plan is unreadable; run amem purge remote --delete --out with a new file."); }
+        administrative(decodeRemoteDeletionPlan(bytes));
+        return JSON.stringify(await confirmPredecessorDeletion(home, bytes, descriptor, { env }), null, 2);
+      }
+      const plan = administrative(await previewPredecessorDeletion(home, descriptor, { env }));
+      const destination = resolve(cwd, String(out));
+      administrative({ destination, plan });
+      writePrivatePlan(destination, canonicalPurgeBytes(plan).toString("utf8"), "purge");
+      return JSON.stringify(plan, null, 2);
+    }
+
     if (options["--peer"] || options["--rebind"]) {
       const peer = options["--peer"] === true, rebind = options["--rebind"] === true;
       const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;

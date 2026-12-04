@@ -28,6 +28,8 @@ export interface PeerPurgeReadPort {
   /** Get the fixed two blobs from the exact object, without following Git aliases. */
   payload(commit: string): Promise<{ announcement: Buffer; binding: Buffer }>;
   /** Existing verified cache/journal evidence for this configured remote. */
+  matchesLocalCut?(pending: PendingPurge): boolean;
+  verifyPublishedSnapshot?(ref: string, realm: string, predecessor: string, successor: string, pending: PendingPurge): Promise<boolean>;
   retainedPredecessor(ref: string): Promise<string | null | undefined>;
   /** True only for project realms outside the verified local inventory. */
   unadmittedProject?(realm: string): boolean;
@@ -50,16 +52,19 @@ async function verifyAnnouncement(ref: string, commit: string, advertised: Reado
     if (`refs/heads/amem-purge/${binding.predecessor.epoch}` !== ref || hashJSON(announcement) !== binding.announcement
       || compilePurgeBindingGitObjects(canonicalPurgeBytes(announcement), canonicalPurgeBytes(binding)).commit !== commit) return;
     const candidate = { commit, announcement, binding }, unique = new Set<string>();
-    let anchored = false;
+    const ownPublication = port.matchesLocalCut?.(candidate) === true;
+    let anchored = ownPublication;
     for (const realm of binding.realms) {
       const predecessor = purgePredecessorRef(realm.realm), predecessorAdvertised = advertised.get(predecessor);
       const successor = purgeSuccessorRef(binding.successor.generation, realm.realm), successorHead = advertised.get(successor);
-      const retained = await port.retainedPredecessor(predecessor);
+      const retained = ownPublication ? realm.predecessor : await port.retainedPredecessor(predecessor);
       if (retained === undefined || (retained !== null && !OID.test(retained)) || unique.has(predecessor)
         || (predecessorAdvertised !== undefined && predecessorAdvertised !== realm.predecessor)
         || (retained === null && (realm.realm === "user" || !port.unadmittedProject?.(realm.realm)))
         || (retained !== realm.predecessor && (predecessorAdvertised !== realm.predecessor
           || !await port.verifyPredecessor?.(predecessor, realm.realm, binding.predecessor.generation, retained, realm.predecessor)))
+        || (ownPublication && predecessorAdvertised !== undefined
+          && !await port.verifyPublishedSnapshot?.(predecessor, realm.realm, realm.predecessor, realm.successor, candidate))
         || !successorHead || !OID.test(successorHead)
         || !await port.verifySuccessor(successor, realm.successor, successorHead, candidate)) return;
       anchored ||= retained !== null;

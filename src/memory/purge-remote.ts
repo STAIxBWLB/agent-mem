@@ -40,6 +40,30 @@ const bindingRef = (binding: PurgeRemoteBindingV1) => `refs/heads/amem-purge/${b
 const successorRef = (generation: string, realm: string) => `refs/heads/amem-next/${generation}/${realm === "user" ? "u" : `p/${realm}`}`;
 const sortedHeads = (heads: ReadonlyMap<string, string>) => canonicalJSON([...heads].sort(([a], [b]) => a.localeCompare(b)));
 
+/** Deterministic survivor files shared by publication and the pre-deletion read-back. */
+export function restrictedPurgeSuccessorFiles(realm: ShardSyncRealm, history: ShardHistory, omitted: ReadonlyMap<string, string>,
+  permits: RemotePurgeSource["permits"]): Map<string, Buffer> {
+  if (history.version !== "v3" || history.manifests.size > 0) throw refuse("unsupported history");
+  const kept = [];
+  for (const row of history.rows.values()) {
+    const removed = omitted.get(row.id);
+    if (removed !== undefined) {
+      if (hashJSON(row) !== removed) throw refuse("coverage or policy unverified");
+      continue;
+    }
+    if (row.op === "prune") throw refuse("unsupported history");
+    if (!permits(row)) throw refuse("coverage or policy unverified");
+    if (row.op === "note" ? row.promotedFrom && omitted.has(row.promotedFrom)
+      : row.op === "goal" ? row.dependsOn.some(id => omitted.has(id))
+      : omitted.has(row.target) || row.op === "supersede" && row.by && omitted.has(row.by)
+        || row.op === "suggest" && row.by && omitted.has(row.by.split(":").at(-1)!)) throw refuse("coverage or policy unverified");
+    kept.push(row);
+  }
+  const files = encodeShardPacks(kept);
+  files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm }));
+  return files;
+}
+
 async function prepare(port: RemotePurgePort) {
   const target = githubPurgeTarget(port.remote);
   // Establish positive private visibility and valid rules before any Git network operation.
@@ -59,24 +83,7 @@ async function prepare(port: RemotePurgePort) {
     try { history = await port.history(realm, old, source.predecessor.generation); }
     catch { throw refuse("coverage or policy unverified"); }
     source.assertCurrent();
-    if (history.version !== "v3" || history.manifests.size > 0) throw refuse("unsupported history");
-    const kept = [];
-    for (const row of history.rows.values()) {
-      const removed = omitted.get(row.id);
-      if (removed !== undefined) {
-        if (hashJSON(row) !== removed) throw refuse("coverage or policy unverified");
-        continue;
-      }
-      if (row.op === "prune") throw refuse("unsupported history");
-      if (!source.permits(row)) throw refuse("coverage or policy unverified");
-      if (row.op === "note" ? row.promotedFrom && omitted.has(row.promotedFrom)
-        : row.op === "goal" ? row.dependsOn.some(id => omitted.has(id))
-        : omitted.has(row.target) || row.op === "supersede" && row.by && omitted.has(row.by)
-          || row.op === "suggest" && row.by && omitted.has(row.by.split(":").at(-1)!)) throw refuse("coverage or policy unverified");
-      kept.push(row);
-    }
-    const files = encodeShardPacks(kept);
-    files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm }));
+    const files = restrictedPurgeSuccessorFiles(realm, history, omitted, row => source.permits(row));
     for (const bytes of files.values()) total += bytes.length;
     if (total > 80 * 1024 * 1024) throw refuse("coverage or policy unverified");
     const root = compilePlacementGitObjects(files, null, 0), identity = key(realm);
