@@ -185,27 +185,25 @@ A is recommended. Only the invoking user can run it, it needs no compiled artifa
 
 amem runs `sudo -n /usr/local/libexec/amem-handle-proof` with a timeout and a bounded output buffer. The helper runs only on the purge confirm and resume path, at seal and immediately before replacement. It never runs on hooks, capture or MCP. Nothing is installed automatically, and no new runtime dependency is added.
 
-**What it reads and returns.** Input: at most 64 `device:inode` pairs on stdin, decimal, one per line. The helper takes no arguments and no paths. The uid comes only from `SUDO_UID`, which sudo sets, never from the caller. For each `/proc/<pid>` whose `status` real, effective or filesystem uid equals `SUDO_UID`, the helper calls `stat -L` on each `/proc/<pid>/fd/*` entry. That reads the inode of the descriptor's target and never opens or reads file contents. It also reads `/proc/<pid>/maps` device and inode columns, because SQLite may mmap a file. Output is exactly one line: `match`, `no-match` or `incomplete`. It never prints pids, paths or which pair matched.
+**What it reads and returns.** Input: at most 64 `device:inode` pairs on stdin, decimal, one per line. The helper takes no arguments and no paths. The helper scans every `/proc/<pid>`, whatever its uid, because a root or other-uid holder (a backup daemon, an indexer, a root shell) must refuse the swap too. For each process, the helper calls `stat -L` on each `/proc/<pid>/fd/*` entry. That reads the inode of the descriptor's target and never opens or reads file contents. It also reads `/proc/<pid>/maps` device and inode columns, because SQLite may mmap a file. Output is exactly one line: `match`, `no-match` or `incomplete`. It never prints pids, paths or which pair matched.
 
 **Fail closed.** amem treats only an exact `no-match` with exit status 0 as proof. Every other outcome refuses with the existing `handle proof unavailable` cause: the helper path is missing; it is not a regular root-owned file without group or other write permission; a parent directory is writable by a non-root user; its SHA-256 differs from the pinned digest; `sudo -n` asks for a password or is denied; the run exits nonzero, times out, overflows the buffer, writes stderr, or prints anything else. Inside the helper, an fd directory or maps file that fails to read for any reason other than the process exiting (`ENOENT`) makes the whole answer `incomplete`. A process that exits during the scan cannot still hold the file. A `match` refuses with `open predecessor handle`, as today.
 
 **Threat model.**
 
 - Compromised helper: it runs as root, so it could read anything on the host. This is why amem never installs or updates it, the person installs it root-owned from reviewed source, and amem verifies owner, mode, parent directories and the pinned digest before each run. An update changes the digest, so the person reinstalls it deliberately.
-- Compromised caller (any process running as the person): it can call the helper with up to 64 identities and learn one bit per call, whether some same-user process holds one of them open. It cannot learn pids, paths, contents or anything about other uids. Without the helper, a same-user caller can already read the fds of every dumpable same-user process. The new information is limited to the fd identities of the person's own non-dumpable processes, reduced to that one bit.
+- Compromised caller (any process running as the person): it can call the helper with up to 64 identities and learn one bit per call: whether any process, of any uid, holds one of them open. It cannot learn pids, paths or contents. In practice the identities are the person's own files, and stat already reveals a file's identity to anyone who can reach it, so the bit only says whether some process holds a reachable file open. It never names which process.
 - Swapping the helper between the check and the exec needs root-owned write access, which is already outside the threat model.
-- Argument injection is impossible, because the sudoers rule allows no arguments and the helper ignores its environment except `SUDO_UID`. sudo also scrubs the environment and sets `secure_path`.
+- Argument injection is impossible, because the sudoers rule allows no arguments and the helper ignores its environment. sudo also scrubs the environment and sets `secure_path`.
 
-**CI.** Ubuntu hosted runners have passwordless sudo. A Linux-only test job installs the helper root-owned into a root-owned temporary directory, adds the drop-in after `visudo -cf`, and points amem at that path through a test-only setting that the existing `test/home.ts` isolation resolves. It then covers these cases:
+**CI.** Ubuntu hosted runners have passwordless sudo. A Linux-only test job installs the helper root-owned into a root-owned temporary directory, adds the drop-in after `visudo -cf`, and points amem at that path through a test-only setting that the existing `test/home.ts` isolation resolves. That setting cannot redirect a production run: the sudoers rule names the one installed path, so `sudo -n` denies any other path and amem refuses. It then covers these cases:
 
 - `no-match`;
-- `match` against a child that holds the file open;
+- `match` against a child that holds the file open, and against a root-owned process that holds it open;
 - `match` against a child that holds it open after `PR_SET_DUMPABLE 0`, the case that fails today;
 - refusal for a missing helper, a wrong owner or mode, a digest mismatch and a denied `sudo -n`.
 
 Platform-neutral unit tests cover output parsing and the identity checks on every OS. The macOS job and its `lsof` proof are unchanged.
-
-ponytail: the helper sees only `SUDO_UID` processes, so a matcher plan still refuses while a process owned by another uid holds the file. Upgrade path: an owner-approved scope extension in this section.
 
 ### First implementation: local purge and manual remote move
 
