@@ -162,6 +162,51 @@ A matcher plan adds capture and candidate floors to the curated and sync checks.
 
 The sidecar swap runs after the durable successor epoch and verification of its selector and writer locator, under the existing pending barrier. Same-user native device and inode checks refuse a predecessor with open handles at seal and immediately before replacement. The full proof is currently available only on macOS via a bounded same-user lsof scan. On Linux and other platforms a read-only matcher preview is available, but saving or confirming a matcher plan refuses before writing a purge intent or stage. Use the manual procedure in [the purge guide](purge.md). A reviewed privileged handle-inspection helper is the upgrade path. After a crash, recovery recognizes an installed replacement by its digest, then finishes removing the bound SQLite companions and capture brief before clearing the barrier. A cut reports other machines, snapshots, backups, unallocated disk blocks, pending spools and unselected copies as unreached.
 
+#### Linux open-handle proof through a privileged helper (#748, design)
+
+Status: design only, for an owner decision on #748. Until the owner approves it, Linux keeps refusing a matcher plan before any write (`assertPurgeMatcherPlatform`), and the macOS `lsof` proof in `src/memory/purge-handles.ts` does not change.
+
+The gap: a same-user process that is not dumpable (`ssh-agent`, a running `sudo`, anything that called `prctl(PR_SET_DUMPABLE, 0)`) has a root-owned `/proc/<pid>/fd`. An unprivileged scan cannot read it, so it cannot prove that the old capture and candidate files are closed. Reading the identities behind those descriptors requires `CAP_SYS_PTRACE` or root.
+
+Options:
+
+| Option | Privilege and who approves it | Limits | Owner | Revisit when |
+| --- | --- | --- | --- | --- |
+| A. One-shot helper invoked with `sudo -n`, allowed by a dedicated sudoers drop-in (recommended) | Root for one process run. The machine administrator approves it by installing the helper and the drop-in. amem never writes either file. | Needs sudo. The drop-in has to name the exact helper path, so the helper cannot live in the user-writable package tree. Hosts without sudo stay refused. | person (machine admin); amem maintainers for the helper's code and digest | A distribution offers an unprivileged way to read non-dumpable fd identities, or sudo is unavailable on target hosts |
+| B. Helper binary with the `CAP_SYS_PTRACE` file capability (`setcap`) | The capability lets any local user, not only the person, run the helper. The admin approves it by running `setcap`. | File capabilities apply only to compiled binaries, so this needs a native build per architecture (a build toolchain, not a runtime dependency). The capability reaches every uid's processes, so the uid filter is the helper's own code. `nosuid` mounts drop the capability. | person; maintainers for the binary build | A signed native build pipeline exists for other reasons |
+| C. `pkexec` through polkit | A polkit action. Usually interactive authentication through an agent. | Needs the polkit daemon, a resident system service missing on headless servers, containers and CI images. Non-interactive use needs a custom rule that is as broad as A. pkexec has had serious privilege-escalation history (CVE-2021-4034). | person | Desktop-only deployments become the target |
+
+A is recommended. Only the invoking user can run it, it needs no compiled artifact, nothing stays resident, and approval is one auditable sudoers line. B grants a standing capability to every local user. C adds a daemon dependency and an interactive path that the non-interactive `--confirm` flow cannot use.
+
+**Install and invocation (A).** The package ships the helper source under `scripts/` as a short POSIX `sh` script that uses only `/proc` and coreutils `stat`. The package also publishes its SHA-256 in `docs/purge.md` and in a constant in `src/memory/purge-handles.ts`. The person installs it outside any agent session, with commands that amem prints and never runs:
+
+- `sudo install -o root -g root -m 0755 <package>/scripts/amem-handle-proof /usr/local/libexec/amem-handle-proof`
+- a drop-in at `/etc/sudoers.d/amem-handle-proof`, checked with `visudo -cf`, containing one rule: `<user> ALL=(root) NOPASSWD: /usr/local/libexec/amem-handle-proof ""`. The empty string forbids arguments.
+
+amem runs `sudo -n /usr/local/libexec/amem-handle-proof` with a timeout and a bounded output buffer. The helper runs only on the purge confirm and resume path, at seal and immediately before replacement. It never runs on hooks, capture or MCP. Nothing is installed automatically, and no new runtime dependency is added.
+
+**What it reads and returns.** Input: at most 64 `device:inode` pairs on stdin, decimal, one per line. The helper takes no arguments and no paths. The uid comes only from `SUDO_UID`, which sudo sets, never from the caller. For each `/proc/<pid>` whose `status` real, effective or filesystem uid equals `SUDO_UID`, the helper calls `stat -L` on each `/proc/<pid>/fd/*` entry. That reads the inode of the descriptor's target and never opens or reads file contents. It also reads `/proc/<pid>/maps` device and inode columns, because SQLite may mmap a file. Output is exactly one line: `match`, `no-match` or `incomplete`. It never prints pids, paths or which pair matched.
+
+**Fail closed.** amem treats only an exact `no-match` with exit status 0 as proof. Every other outcome refuses with the existing `handle proof unavailable` cause: the helper path is missing; it is not a regular root-owned file without group or other write permission; a parent directory is writable by a non-root user; its SHA-256 differs from the pinned digest; `sudo -n` asks for a password or is denied; the run exits nonzero, times out, overflows the buffer, writes stderr, or prints anything else. Inside the helper, an fd directory or maps file that fails to read for any reason other than the process exiting (`ENOENT`) makes the whole answer `incomplete`. A process that exits during the scan cannot still hold the file. A `match` refuses with `open predecessor handle`, as today.
+
+**Threat model.**
+
+- Compromised helper: it runs as root, so it could read anything on the host. This is why amem never installs or updates it, the person installs it root-owned from reviewed source, and amem verifies owner, mode, parent directories and the pinned digest before each run. An update changes the digest, so the person reinstalls it deliberately.
+- Compromised caller (any process running as the person): it can call the helper with up to 64 identities and learn one bit per call, whether some same-user process holds one of them open. It cannot learn pids, paths, contents or anything about other uids. Without the helper, a same-user caller can already read the fds of every dumpable same-user process. The new information is limited to the fd identities of the person's own non-dumpable processes, reduced to that one bit.
+- Swapping the helper between the check and the exec needs root-owned write access, which is already outside the threat model.
+- Argument injection is impossible, because the sudoers rule allows no arguments and the helper ignores its environment except `SUDO_UID`. sudo also scrubs the environment and sets `secure_path`.
+
+**CI.** Ubuntu hosted runners have passwordless sudo. A Linux-only test job installs the helper root-owned into a root-owned temporary directory, adds the drop-in after `visudo -cf`, and points amem at that path through a test-only setting that the existing `test/home.ts` isolation resolves. It then covers these cases:
+
+- `no-match`;
+- `match` against a child that holds the file open;
+- `match` against a child that holds it open after `PR_SET_DUMPABLE 0`, the case that fails today;
+- refusal for a missing helper, a wrong owner or mode, a digest mismatch and a denied `sudo -n`.
+
+Platform-neutral unit tests cover output parsing and the identity checks on every OS. The macOS job and its `lsof` proof are unchanged.
+
+ponytail: the helper sees only `SUDO_UID` processes, so a matcher plan still refuses while a process owned by another uid holds the file. Upgrade path: an owner-approved scope extension in this section.
+
 ### First implementation: local purge and manual remote move
 
 Confirmation performs the local cut without remote writes. The receipt always reports the old remote, its refs and its retained copies as unreached. Ordinary sync must refuse publication to the prior remote for the replaced binding before it starts a push, including after restart. The first implementation does not activate the proposed vanished-ref exception or delete a remote ref. Doctor reports the local cut, any incomplete recovery, and the outstanding remote move.
