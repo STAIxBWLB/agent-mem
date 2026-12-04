@@ -114,14 +114,14 @@ export function revalidatePurgePlan(home: string, approved: PurgePreview, owner:
   const segments: PlacementReplaySegment[] = [];
   const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
-    throw new Error("Purge sources or placement evidence changed after preview; run amem purge with the full entry ID to review the current plan.");
+    throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }
   return { ...current, survivors: purgeSurvivorSegments(segments, current.plan.remove) };
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */
 export function decodePurgePlan(text: string): PurgePreview {
-  const invalid = (): never => { throw new Error("The saved purge plan is invalid or changed; run amem purge with the full entry ID to preview again."); };
+  const invalid = (): never => { throw new Error("The saved purge plan is invalid or changed; run amem purge <full-entry-id> to preview again."); };
   const record = (value: unknown, keys: readonly string[]): Record<string, unknown> => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return invalid();
     const object = value as Record<string, unknown>, actual = Object.keys(object);

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 import { join } from "node:path";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { realPath, memoryGitEnv, memoryGitSync } from "./platform.ts";
@@ -5,8 +7,9 @@ import { githubPurgeTarget, fetchRemotePurgeHttp, type RemotePurgeHttp } from ".
 import { ordinaryPurgeGitEnv, purgeRemoteGit } from "./purge-remote-git.ts";
 import type { RemotePurgePort, RemotePurgeSource } from "./purge-remote.ts";
 import { placementCacheConfigStamp, placementCacheRootStamp, placementCacheTreePrivate, validatePlacementCacheConfig } from "./sync-placement-cache.ts";
-import { PlacementInspectionObjects } from "./sync-placement-inspection-evidence.ts";
+import { captureInspectionJournal, PlacementInspectionObjects } from "./sync-placement-inspection-evidence.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
+import { shardSyncRef } from "./shard-sync-format.ts";
 import { decodePlacementDescriptor } from "./sync-placement-format.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
@@ -18,17 +21,23 @@ import { confirmRemotePurge } from "./purge-remote.ts";
 import { activePlacementWriterContext } from "../sync-placement-writer-context.ts";
 
 const unavailable = (): never => {
-  throw new Error("Remote purge lacks verified local cut or retained predecessor evidence; use amem doctor and review the manual move in docs/purge.md.");
+  throw remotePurgeRefusal("local proof unavailable");
 };
+
+function requireCredential(env: NodeJS.ProcessEnv): void {
+  if (!env.GH_TOKEN?.trim() && !env.GITHUB_TOKEN?.trim()) {
+    throw remotePurgeRefusal("token absent");
+  }
+}
 
 export type FinishedRemotePurgeLocal = Pick<RemotePurgeSource, "localReceipt" | "predecessor" | "successor" | "removed">;
 
 /** Uses the ordinary retained Git cache as read-only evidence. Uncached history is unreached. */
 export function configuredRemotePurgePort(homeInput: string, ownRoot: string, env: NodeJS.ProcessEnv,
-  readFinished: () => FinishedRemotePurgeLocal, http: RemotePurgeHttp = fetchRemotePurgeHttp, owner?: PlacementActivationOwner): RemotePurgePort {
-  if (!env.GH_TOKEN?.trim() && !env.GITHUB_TOKEN?.trim()) {
-    throw new Error("Remote purge refused (token absent); run amem purge remote with a repository administration token, for example GH_TOKEN=$(gh auth token).");
-  }
+  readFinished: () => FinishedRemotePurgeLocal, options: { http?: RemotePurgeHttp; owner?: PlacementActivationOwner;
+    transport?: ReturnType<typeof purgeRemoteGit> } = {}): RemotePurgePort {
+  const { http = fetchRemotePurgeHttp, owner } = options;
+  requireCredential(env);
   const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git"), gitEnv = ordinaryPurgeGitEnv(env);
   const rootStamp = placementCacheRootStamp(home), configStamp = placementCacheConfigStamp(cache);
   const checkCache = () => {
@@ -45,7 +54,23 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
   if (!remote || config.get("core.bare") !== "true"
     || config.has("remote.origin.pushurl") && config.get("remote.origin.pushurl") !== remote) return unavailable();
   githubPurgeTarget(remote);
-  const git = purgeRemoteGit(remote, gitEnv), cached = new PlacementInspectionObjects(home, checkCache, gitEnv);
+  const git = options.transport ?? purgeRemoteGit(remote, gitEnv), cached = new PlacementInspectionObjects(home, checkCache, gitEnv);
+  const approved = readFinished();
+  const old = captureInspectionJournal(home, approved.predecessor.epoch);
+  if (old.journal.epoch.generation !== approved.predecessor.generation) return unavailable();
+  const retained = new Map<string, Set<string>>();
+  for (const publication of old.publications.values()) {
+    const completion = publication.facts.find(fact => fact.phase === "completed");
+    if (completion?.phase !== "completed" || completion.outcome !== "committed") return unavailable();
+    if (publication.bundle.root.remoteHash !== cached.remoteHash) return unavailable();
+    for (const target of publication.bundle.root.targets) {
+      const tip = target.commit ?? target.expectedRemoteHead;
+      if (!tip) continue;
+      const heads = retained.get(target.refHash) ?? new Set<string>();
+      heads.add(tip); retained.set(target.refHash, heads);
+    }
+  }
+  const refHash = (ref: string) => createHash("sha256").update(ref).digest("hex");
   const source = () => {
     try {
       const evidence = readFinished(), source = owner ? previewOwnedSyncPlacementSources(home, owner) : previewSyncPlacementSources(home);
@@ -56,7 +81,7 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
       return { ...evidence, realms: [], writerProof, policy: source.base.policyHash,
         permits: row => permits(row as unknown as Record<string, unknown>).ok,
         assertCurrent() {
-          checkCache(); source.assertSourcesUnchanged(); cached.assertCurrent();
+          checkCache(); source.assertSourcesUnchanged(); cached.assertCurrent(); old.assertCurrent();
           writer.attest();
           if (canonicalJSON(readFinished()) !== binding) return unavailable();
         },
@@ -64,6 +89,11 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
     } catch { return unavailable(); }
   };
   return { remote, env, http, ...git, source,
+    async predecessorHeads() {
+      const heads = await git.predecessorHeads(), advertised = new Set([...heads.keys()].map(refHash));
+      if ([...retained.keys()].some(ref => !advertised.has(ref))) return unavailable();
+      return heads;
+    },
     resolveRealm(_ref, head) {
       try {
         const tree = cached.object(cached.tree(head), "tree", 1024 * 1024);
@@ -73,16 +103,24 @@ export function configuredRemotePurgePort(homeInput: string, ownRoot: string, en
         return descriptor.scope === "user" ? { scope: "user" } : { scope: "project", key: descriptor.key };
       } catch { return unavailable(); }
     },
-    history: (realm, head, generation) => cached.auditor(realm, generation).history(head),
+    async history(realm, head, generation) {
+      const auditor = cached.auditor(realm, generation), history = await auditor.history(head);
+      for (const recorded of retained.get(refHash(shardSyncRef(realm))) ?? []) {
+        if (recorded !== head && !await auditor.verifiedAncestor(recorded, head)) return unavailable();
+      }
+      return history;
+    },
   };
 }
 
 
 export async function confirmConfiguredRemotePurge(home: string, ownRoot: string, env: NodeJS.ProcessEnv,
-  bytes: Uint8Array, readFinished: () => FinishedRemotePurgeLocal) {
+  bytes: Uint8Array, readFinished: () => FinishedRemotePurgeLocal,
+  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit> } = {}) {
+  requireCredential(env);
   const physical = realPath(home), source = previewSyncPlacementSources(physical);
   return withPlacementActivationFences(physical, source.directories, async (_mutation, owner) => {
-    const port = configuredRemotePurgePort(physical, ownRoot, env, readFinished, fetchRemotePurgeHttp, owner);
+    const port = configuredRemotePurgePort(physical, ownRoot, env, readFinished, { ...options, owner });
     return confirmRemotePurge(bytes, port);
   });
 }

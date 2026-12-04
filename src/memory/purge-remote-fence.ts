@@ -1,4 +1,5 @@
 import { canonicalJSON, hashJSON } from "./generation.ts";
+import { remotePurgeRefusal as refused } from "./purge-remote-refusal.ts";
 
 export type RemotePurgeHttp = (url: string, headers: Readonly<Record<string, string>>) => Promise<unknown>;
 export interface GitHubPurgeTarget { repository: string; cloneUrl: string }
@@ -6,15 +7,11 @@ export interface GitHubPurgeTarget { repository: string; cloneUrl: string }
 export function githubPurgeTarget(remote: string): GitHubPurgeTarget {
   const value = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/.exec(remote);
   if (!value || !value[1] || !value[2] || /^(?:\.{1,2})$/.test(value[2])) {
-    /* refusal-by-design: world-action only the supported hosting provider exposes the required fence evidence. */
-    throw new Error("Remote purge unreached (unsupported remote); leave the predecessor refs in place and use the manual move in docs/purge.md.");
+    throw refused("unsupported remote");
   }
   return { repository: `${value[1]}/${value[2]}`.toLowerCase(), cloneUrl: remote };
 }
 
-const remedy = "run amem purge remote with a repository administration token, for example GH_TOKEN=$(gh auth token)";
-const refused = (cause: "token absent" | "private repository unverified" | "fence bypass evidence unavailable" | "fence mismatch") =>
-  new Error(`Remote purge refused (${cause}); ${remedy}.`);
 const selection = { ref_name: { include: ["refs/heads/amem/u", "refs/heads/amem/p/**/*"], exclude: [] } };
 type ObjectRow = Record<string, unknown>;
 const object = (input: unknown): ObjectRow => input && typeof input === "object" && !Array.isArray(input) ? input as ObjectRow : {};

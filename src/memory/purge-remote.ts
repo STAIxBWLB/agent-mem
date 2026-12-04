@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { remotePurgeRefusal as refuse } from "./purge-remote-refusal.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { canonicalPurgeBytes, decodeRemotePurgePlan, makePurgeAnnouncement, makePurgeRemoteBinding,
   makeRemotePurgePlan, type PurgeAnnouncementV1, type PurgeRemoteBindingV1, type RemotePurgePlan } from "./purge-remote-format.ts";
@@ -34,11 +35,6 @@ export interface RemotePurgePort {
   publish(ref: string, root: PlacementGitObjects): Promise<void>;
 }
 
-const refuse = (cause: "coverage or policy unverified" | "approved inputs changed" | "ref changed" | "read-back unavailable") => {
-  const next = cause === "read-back unavailable" ? "rerun amem purge remote --confirm --plan with the same saved plan"
-    : "reconcile the remote and run amem purge remote --out with a new plan file";
-  return new Error(`Remote purge refused (${cause}); ${next}.`);
-};
 const key = (realm: ShardSyncRealm) => realm.scope === "user" ? "user" : createHash("sha256").update(realm.key).digest("hex");
 const bindingRef = (binding: PurgeRemoteBindingV1) => `refs/heads/amem-purge/${binding.predecessor.epoch}`;
 const successorRef = (generation: string, realm: string) => `refs/heads/amem-next/${generation}/${realm === "user" ? "u" : `p/${realm}`}`;

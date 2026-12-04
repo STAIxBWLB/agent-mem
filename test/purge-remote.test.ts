@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "../src/memory/purge-remote-fence.ts";
@@ -12,7 +12,13 @@ import { compilePlacementGitObjects } from "../src/memory/sync-placement-git.ts"
 import { encodeShardPacks } from "../src/memory/shard-sync-format.ts";
 import { PLACEMENT_DESCRIPTOR_SCHEMA, PLACEMENT_FORMAT } from "../src/memory/sync-placement-format.ts";
 import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
-import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { applyPurge, readFinishedRemotePurge } from "../src/memory/purge-generation.ts";
+import { planPurge } from "../src/memory/purge-plan.ts";
+import { configuredRemotePurgePort, confirmConfiguredRemotePurge } from "../src/memory/purge-remote-configured.ts";
+import { shardKeyHash } from "../src/memory/shard.ts";
+import { amemReaderVersion } from "../src/memory/formats.ts";
+import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 
 const target = githubPurgeTarget("https://github.com/fixture/disposable.git");
 const env = { GH_TOKEN: "fixture-rest-token", GITHUB_TOKEN: "lower-priority-fixture" };
@@ -69,7 +75,7 @@ for (const competitor of [false, true]) test(competitor
     const files = encodeShardPacks([removed, retained]);
     files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm }));
     const predecessor = compilePlacementGitObjects(files, null, 1);
-    const oldRef = "refs/heads/amem/p/" + (await import("../src/memory/shard.ts")).shardKeyHash(realm.key);
+    const oldRef = "refs/heads/amem/p/" + shardKeyHash(realm.key);
     for (const object of predecessor.objects) {
       const result = memoryGitSync(["--git-dir", remote, "hash-object", "-w", "-t", object.type, "--stdin"], { input: object.bytes, encoding: "utf8", cwd: root });
       expect(result.stdout.trim()).toBe(object.oid);
@@ -121,4 +127,53 @@ for (const competitor of [false, true]) test(competitor
       expect(await confirmRemotePurge(canonicalPurgeBytes(plan), port)).toEqual({ seal: plan.seal, bindingCommit: plan.bindingCommit });
     }
   } finally { fixture.close(); rmSync(root, { recursive: true, force: true }); }
+}, 30_000);
+
+test("configured S1 verifies a completed local cut and leaves ordinary publication blocked", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, source = previewSyncPlacementSources(home);
+    const row = [...source.rows.values()].find(item => item.row.id === f.allowed)!.row;
+    const realm = { scope: "project", key: f.project } as const;
+    const files = encodeShardPacks([row]);
+    files.set("shard.json", canonicalPurgeBytes({ schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm }));
+    const historical = compilePlacementGitObjects(files, null, 1);
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["home", "curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-04",
+    }))), { mode: 0o600 });
+    await applyPurge(home, planPurge(home, { entryId: f.allowed }));
+    const cacheParent = join(home, "shard-sync-placement"), cache = join(cacheParent, "objects.git"), scratchRemote = join(f.root, "remote.git");
+    mkdirSync(cacheParent, { mode: 0o700 });
+    const git = (args: string[], input?: Buffer) => {
+      const result = memoryGitSync(args, { encoding: "utf8", input, cwd: f.root, timeout: 10_000 });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    git(["init", "--bare", cache]);
+    git(["init", "--bare", scratchRemote]);
+    git(["--git-dir", cache, "remote", "add", "origin", target.cloneUrl]);
+    // Emulate the private cache permissions of the normal placement transport.
+    const fs = await import("node:fs");
+    fs.chmodSync(cache, 0o700);
+    const oldRef = `refs/heads/amem/p/${shardKeyHash(f.project)}`;
+    for (const repo of [cache, scratchRemote]) {
+      for (const item of historical.objects) {
+        expect(git(["--git-dir", repo, "hash-object", "-w", "-t", item.type, "--stdin"], item.bytes)).toBe(item.oid);
+      }
+      git(["--git-dir", repo, "update-ref", oldRef, historical.commit]);
+    }
+    for (const name of fs.readdirSync(cache, { recursive: true })) {
+      const path = join(cache, String(name));
+      fs.chmodSync(path, fs.lstatSync(path).isDirectory() ? 0o700 : 0o600);
+    }
+    const read = () => readFinishedRemotePurge(home);
+    const options = { http: mockHttp(), transport: purgeRemoteGit(scratchRemote, {}, true) };
+    const plan = await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, options));
+    expect(plan.binding.predecessor.epoch).toBe(source.activeHead!);
+    expect((await confirmConfiguredRemotePurge(home, activationOwnRoot, env, canonicalPurgeBytes(plan), read, options)).bindingCommit)
+      .toBe(plan.bindingCommit);
+    expect(await options.transport.readRef(oldRef)).toBe(historical.commit);
+    expect(fs.existsSync(join(home, "purge-publication-block.json"))).toBe(true);
+  } finally { f.close(); }
 }, 30_000);

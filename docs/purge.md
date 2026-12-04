@@ -93,6 +93,14 @@ Once a person has established that a top-level staging entry is orphaned and not
 
 ## 5. The sync remote
 
+### Publish a reviewed remote successor on GitHub
+
+After a local purge with a receipt that identifies its predecessor, run `amem purge remote --out remote-purge.json`. Review the verified private repository and the saved plan, then run `amem purge remote --confirm --plan remote-purge.json`. The plan contains only structural evidence and the selected IDs and hashes. An older local receipt without predecessor evidence requires the manual move below.
+
+Only these remote purge invocations use `GH_TOKEN`, falling back to `GITHUB_TOKEN`, to read the repository identity, visibility, active rulesets and bypass lists from GitHub. An absent or insufficient token refuses with setup guidance. Git pushes use the ordinary sync credential. Amem never creates rulesets or stores the REST token. Non-GitHub remotes stay unreached.
+
+S1 writes generation-qualified successor refs and a create-once binding. Ordinary sync on this machine remains blocked after confirmation. S2, the peer notice and explicit successor rebind stage, is where ordinary sync can resume against successor refs after a reviewed local rebind. The manual move below remains available. S1 leaves predecessor refs in place.
+
 ### After a local purge with a publication block
 
 When `amem doctor` reports `remote-move-required`, keep the old remote frozen. Verify that the sanitized successor covers every published realm, including unscoped and remote-only data, and seed a new private remote from the verified successor alone. Keep predecessor refs and old transport objects out of the seed. Rebind each participating home explicitly after preview and confirmation, then retire access to the old remote.

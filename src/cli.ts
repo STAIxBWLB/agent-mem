@@ -1,3 +1,4 @@
+import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { parseRecordLines } from "./hook-record.ts";
 import { assertFormatFloor } from "./memory/formats.ts";
@@ -429,6 +430,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
+    const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
+    if (remotePurge) throw remotePurge;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
     if (marked && error instanceof Error && error.message === PLACEMENT_CHECKPOINT_PENDING_MESSAGE) throw new Error(PLACEMENT_CHECKPOINT_PENDING_MESSAGE);
     // #326: the audit score refusal is a fixed cause-class string that names no matched value.
@@ -978,6 +981,31 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
     return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
+  if (parsed.path.join(" ") === "purge remote") {
+    const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;
+    if (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined)
+      throw new Error("Use amem purge remote --out <file> to preview, or amem purge remote --confirm --plan <file> to publish the reviewed plan.");
+    const { readFinishedRemotePurge } = await import("./memory/purge-generation.ts");
+    const { REMOTE_PURGE_MAX_BYTES, canonicalPurgeBytes, decodeRemotePurgePlan } = await import("./memory/purge-remote-format.ts");
+    const { confirmConfiguredRemotePurge, configuredRemotePurgePort } = await import("./memory/purge-remote-configured.ts");
+    const { previewRemotePurge } = await import("./memory/purge-remote.ts");
+    const home = memoryHome(), ownRoot = fileURLToPath(new URL("..", import.meta.url)), env = context.env ?? process.env;
+    const readFinished = () => readFinishedRemotePurge(home);
+    // Verify the local predecessor before inspecting remote credentials, including the old-receipt remedy.
+    readFinished();
+    if (confirm) {
+      let bytes: Buffer;
+      try { bytes = Buffer.from(readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
+      catch { throw new Error("The saved remote purge plan is unreadable or too large; run amem purge remote --out with a new file."); }
+      administrative(decodeRemotePurgePlan(bytes));
+      return JSON.stringify(await confirmConfiguredRemotePurge(home, ownRoot, env, bytes, readFinished), null, 2);
+    }
+    const plan = administrative(await previewRemotePurge(configuredRemotePurgePort(home, ownRoot, env, readFinished)));
+    const destination = resolve(context.cwd ?? process.cwd(), String(out));
+    administrative({ destination, plan });
+    writePrivatePlan(destination, canonicalPurgeBytes(plan).toString("utf8"), "purge");
+    return JSON.stringify(plan, null, 2);
+  }
   if (sub === "purge") {
     const { assertPurgeMatcherPlatform, decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
@@ -989,7 +1017,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (resume) return JSON.stringify(await resumePurge(memoryHome()), null, 2);
       let bytes: string;
       try { bytes = readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, PURGE_PLAN_MAX_BYTES); }
-      catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge with the full entry ID and a new --out file."); }
+      catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge <full-entry-id> and a new --out file."); }
       const confirmed = administrative(decodePurgePlan(bytes));
       return JSON.stringify(await applyPurge(memoryHome(), confirmed), null, 2);
     }
