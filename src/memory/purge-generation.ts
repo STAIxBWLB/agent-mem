@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openS
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { types } from "node:util";
-import { amemReaderVersion, assertPurgeFormatFloors } from "./formats.ts";
+import { amemReaderVersion, assertPurgeFormatFloors, formatFloorAtLeast, formatVersionBelow, readFormatFloors } from "./formats.ts";
 import { canonicalJSON, fsyncDirectory, generationDescriptor, hashJSON, LOCAL_METADATA_MAX_BYTES, readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { realPath } from "./platform.ts";
 import { withPlacementActivationFences, withPurgePlacementFences, writePurgePublicationBlock } from "./sync-placement-activation-locks.ts";
@@ -11,6 +11,9 @@ import type { MutationHandle } from "./mutation.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePending, purgePublicationRefusal } from "./purge-intent.ts";
 import { indexFileName } from "./index-file.ts";
 import { searchFileName } from "./search-fts.ts";
+import { assertPurgeSidecarsClosed } from "./purge-handles.ts";
+import { buildPurgeSidecar } from "./purge-sidecars.ts";
+import { assertPurgeMatcherPlatform, assertPurgeSidecarUnchanged, purgeSidecarState, revalidatePurgeSidecars, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
 import { readMigrationSources } from "./migrate.ts";
 import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
@@ -303,6 +306,7 @@ export interface PurgeReplacementReceipt {
   predecessor: Record<typeof PREDECESSOR_PATHS[number], string>;
   artifacts: PurgeReplayFile[];
   predecessorCurated: PurgeReplayFile[];
+  sidecarCut?: SidecarCut[];
   remove: PurgePreview["remove"];
   next: typeof ROTATE;
   seal: string;
@@ -316,7 +320,9 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     const directory = lstatSync(root, { bigint: true });
     if (!directory.isDirectory() || directory.uid !== BigInt(process.getuid?.() ?? -1) || (directory.mode & 0o077n) !== 0n) return unavailable();
     const text = readPrivatePurgeText(join(root, REPLACEMENT_FILE), LOCAL_METADATA_MAX_BYTES);
-    const row = record(JSON.parse(text), ["schema", "phase", "intentSeal", "nonce", "epochHash", "predecessor", "artifacts", "predecessorCurated", "remove", "next", "seal"]);
+    const value = JSON.parse(text) as Record<string, unknown>;
+    const row = record(value, ["schema", "phase", "intentSeal", "nonce", "epochHash", "predecessor", "artifacts", "predecessorCurated", "remove", "next", "seal",
+      ...(Object.hasOwn(value, "sidecarCut") ? ["sidecarCut"] : [])]);
     const epochHash = hex(row.epochHash, HASH);
     if (row.schema !== REPLACEMENT_SCHEMA || row.phase !== "staged" || row.intentSeal !== state.seal || row.nonce !== state.successor.nonce
       || epochHash === state.source.epoch || row.next !== ROTATE || !Array.isArray(row.artifacts) || !Array.isArray(row.remove)
@@ -336,6 +342,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
     };
     const artifacts = decodeArtifacts(row.artifacts, path => path !== REPLACEMENT_FILE);
     const predecessorCurated = decodeArtifacts(row.predecessorCurated, curatedArtifact);
+    const sidecarCut = row.sidecarCut === undefined ? undefined : decodeSidecarCut(row.sidecarCut);
     const remove = row.remove.map(value => {
       const { id, rowHash } = record(value, ["id", "rowHash"]), entryId = hex(id, ID);
       if (ids.has(entryId)) return unavailable();
@@ -343,7 +350,7 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
       return { id: entryId, rowHash: hex(rowHash, HASH) };
     });
     const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
-      nonce: state.successor.nonce, epochHash, predecessor, artifacts, predecessorCurated, remove, next: ROTATE };
+      nonce: state.successor.nonce, epochHash, predecessor, artifacts, predecessorCurated, ...(sidecarCut ? { sidecarCut } : {}), remove, next: ROTATE };
     if (row.seal !== hashJSON(body)) return unavailable();
     const receipt = { ...body, seal: row.seal };
     if (text !== canonicalJSON(receipt) + "\n" || artifactStamp(lstatSync(root, { bigint: true })) !== artifactStamp(directory)
@@ -374,7 +381,8 @@ function carryPurgeHolds(install: string, epochHash: string, receipt: ReturnType
 }
 
 function stageReplacement(root: string, state: PurgeState, current: ReturnType<typeof revalidatePurgePlan>,
-  view: PublicPruneViewV1, owner: PlacementActivationOwner, states: readonly PlacementProjectedState[], beforeSeal?: (root: string) => void) {
+  view: PublicPruneViewV1, owner: PlacementActivationOwner, states: readonly PlacementProjectedState[],
+  approvedSidecars: PurgePreview["sidecars"], beforeSeal?: (root: string) => void) {
   const { profile: prior, shards } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
   const profile = { ...prior, generation: state.successor.generation, pruneInputSetHash: publicPruneViewHash(view) };
   const scratchShards = { schema: shards.schema, phase: shards.phase, generation: profile.generation,
@@ -418,6 +426,8 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
       epochHash, homeHash: epoch.homeHash, generation: epoch.generation });
     carryPurgeHolds(install, epochHash, current, verification, states, options);
   } finally { mutation(); }
+  const sourceSidecars = approvedSidecars ? revalidatePurgeSidecars(current.source.home, shards.machine.id, approvedSidecars) : undefined;
+  const sidecarCut = sourceSidecars ? stageSidecarCut(current.source.home, root, sourceSidecars) : undefined;
   const staged = captureStage(root);
   beforeSeal?.(root);
   staged.assertCurrent();
@@ -429,29 +439,45 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
   ])) as PurgeReplacementReceipt["predecessor"];
   const predecessorCurated = capturePredecessorCurated(current.source.home, current.source.directories);
   staged.assertCurrent();
+  if (sourceSidecars) {
+    assertPurgeSidecarsClosed(sourceSidecars.map(source => source.file));
+    for (const source of sourceSidecars) assertPurgeSidecarUnchanged(source);
+    staged.assertCurrent();
+  }
   const body: Omit<PurgeReplacementReceipt, "seal"> = { schema: REPLACEMENT_SCHEMA, phase: "staged", intentSeal: state.seal,
-    nonce: state.successor.nonce, epochHash, predecessor, artifacts: staged.artifacts, predecessorCurated, remove: current.plan.remove, next: ROTATE };
+    nonce: state.successor.nonce, epochHash, predecessor, artifacts: staged.artifacts, predecessorCurated, ...(sidecarCut ? { sidecarCut } : {}), remove: current.plan.remove, next: ROTATE };
   const receipt = { ...body, seal: hashJSON(body) };
   writeProfileJSON(join(root, REPLACEMENT_FILE), receipt);
   return readPurgeReplacement(current.source.home);
+}
+
+function assertPurgeSidecarWriterFloors(home: string, writers: readonly { version: string }[]): void {
+  const version = amemReaderVersion(), floors = readFormatFloors(home) ?? [];
+  if (!version || !formatFloorAtLeast(home, "capture", version) || !formatFloorAtLeast(home, "candidates", version)
+    || floors.some(floor => ["home", "capture", "candidates"].includes(floor.surface)
+      && writers.some(writer => formatVersionBelow(writer.version, floor.minReader)))) {
+    throw new Error("Purge sidecar reader floors or writer versions are insufficient; review amem formats raise and upgrade all declared writers before amem purge --resume.");
+  }
 }
 
 /** Seal the approved predecessor before writing any survivor bytes into the private stage. */
 export function stagePurgeReplay(home: string, approved: PurgePreview, successor: { generation: string }, owner: PlacementActivationOwner,
   beforeSeal?: (root: string) => void, afterIntent?: () => void) {
   assertPlacementActivationOwner(owner, home);
-  if (approved.sidecars) {
-    throw new Error("Local purge replay cannot stage capture or candidate matches; run amem purge with the full entry ID and omit --match-file.");
-  }
   const reader = amemReaderVersion();
   if (!reader) return unavailable();
-  assertPurgeFormatFloors(home, reader);
+  if (approved.sidecars) assertPurgeMatcherPlatform();
+  assertPurgeFormatFloors(home, reader, approved.sidecars ? ["capture", "candidates"] : []);
   const current = revalidatePurgePlan(home, approved, owner);
   const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
   if (states.some(state => state.attempts.some(attempt => attempt.status === "ambiguous"))) {
     throw new Error("Local purge found an unresolved publication outcome; run amem sync --status and reconcile it before retrying.");
   }
-  const { profile } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
+  const { profile, shards } = validatePlacementBaseV2(current.source.base.profile, current.source.base.shards);
+  if (approved.sidecars) {
+    assertPurgeSidecarWriterFloors(home, current.writers.writers);
+    revalidatePurgeSidecars(home, shards.machine.id, approved.sidecars);
+  }
   const priorView = readPublicPruneViewForActivation(home, profile.pruneInputSetHash, approved.source.generation);
   if (Object.keys(priorView.realms).length) {
     /* refusal-by-design: operator-knowledge a surviving generation-bound prune projection needs a reviewed predecessor witness. */
@@ -500,7 +526,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
       writeProfileJSON(join(root, "replay.json"), manifest);
       fsyncDirectory(home);
       buildReplayIndexes(home, root, successor.generation, realms, machine, view, owner);
-      const replacement = stageReplacement(root, state, current, view, owner, states, beforeSeal);
+      const replacement = stageReplacement(root, state, current, view, owner, states, approved.sidecars, beforeSeal);
       fsyncDirectory(root);
       return { state, files, replacement };
     } catch (error) {
@@ -602,11 +628,14 @@ function movePurgeArtifact(from: string, to: string): void {
   fsyncDirectory(dirname(from));
 }
 
-type PurgeCutPoint = "intent" | "before-seal" | "after-seal" | "epoch" | "data" | "locator" | "active" | "shards" | "selector" | "retire" | "cleanup" | "stage-cleaned";
+type PurgeCutPoint = "intent" | "before-seal" | "after-seal" | "epoch" | "data" | "locator" | "active" | "shards" | "selector" | "sidecar-swap" | "sidecar-cleanup" | "retire" | "cleanup" | "stage-cleaned";
 type PurgeCutOptions = { checkpoint?: (point: PurgeCutPoint) => void };
 const FINAL_RECEIPT = "purge-last-receipt.json";
 const UNREACHED_CUT = ["old remote and retained history", "other machines", "unverified local caches and historical copies",
   "capture and candidates", "work lists", "spools", "exports and backups"] as const;
+const UNREACHED_SIDECARS = ["old remote and retained history", "unmatched or unverified sidecars", "other machines' databases",
+  "unverified local caches and historical copies", "work lists", "pending and quarantined spools", "exports and backups",
+  "OS snapshots and free blocks"] as const;
 
 function installReplacement(home: string, state: PurgeState, mutation: MutationHandle, owner: PlacementActivationOwner,
   readBinding: () => ActivePlacementBinding | undefined, options: PurgeCutOptions) {
@@ -713,6 +742,11 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   const identity = { homeHash: binding.epoch.homeHash, epochHash: receipt.epochHash, activationHash: binding.activation.seal };
   const validated = planSyncPlacementWriterRoots({ ...identity, roots: measured.roots }, { ...identity, writers: binding.activation.writers });
   if (locator !== canonicalJSON(validated) + "\n") return unavailable();
+  if (receipt.sidecarCut) assertPurgeSidecarWriterFloors(home, measured.writers);
+  for (const replacement of receipt.sidecarCut ?? []) {
+    check();
+    installSidecarCut(home, stage, replacement, staged, options);
+  }
   for (const [path, expected] of prior) {
     check();
     const retired = `retired/${path}`, backup = readPurgeArtifact(stage, retired)?.hash;
@@ -725,7 +759,8 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   }
   const done = { schema: "agent-mem.purge-local-receipt/v1", intentSeal: state.seal, replacementSeal: receipt.seal,
     generation: state.successor.generation, epochHash: receipt.epochHash, stageIdentity: purgeDirectoryIdentity(stageIdentity), removed: receipt.remove,
-    unreached: UNREACHED_CUT, next: ROTATE };
+    ...(receipt.sidecarCut ? { sidecarsRemoved: receipt.sidecarCut.reduce((n, item) => n + item.removed, 0) } : {}),
+    unreached: receipt.sidecarCut ? UNREACHED_SIDECARS : UNREACHED_CUT, next: ROTATE };
   check();
   const sealed = { ...done, seal: hashJSON(done) };
   writeProfileJSON(join(home, FINAL_RECEIPT), sealed);
@@ -741,8 +776,9 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
 }
 
 export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}) {
-  const home = realPath(homeInput), plan = decodePurgePlan(canonicalJSON(approved));
-  if (plan.sidecars) throw new Error("Local purge cannot apply capture or candidate matches in this build; run amem purge with the full entry ID and omit --match-file.");
+  const plan = decodePurgePlan(canonicalJSON(approved));
+  if (plan.sidecars) assertPurgeMatcherPlatform();
+  const home = realPath(homeInput);
   const directories = previewSyncPlacementSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
@@ -758,12 +794,17 @@ function readFinishedPurge(home: string, state?: PurgeState) {
   const file = join(home, FINAL_RECEIPT);
   if (!lstatSync(file, { throwIfNoEntry: false })) return undefined;
   const text = readPrivatePurgeText(file, LOCAL_METADATA_MAX_BYTES);
-  const row = record(JSON.parse(text), ["schema", "intentSeal", "replacementSeal", "generation", "epochHash", "stageIdentity", "removed", "unreached", "next", "seal"]);
+  const value = JSON.parse(text) as Record<string, unknown>;
+  const sidecars = Object.hasOwn(value, "sidecarsRemoved");
+  const row = record(value, ["schema", "intentSeal", "replacementSeal", "generation", "epochHash", "stageIdentity", "removed", "unreached", "next", "seal",
+    ...(sidecars ? ["sidecarsRemoved"] : [])]);
   if (state && row.intentSeal !== state.seal) return undefined;
   const { seal, ...body } = row;
   if (row.schema !== "agent-mem.purge-local-receipt/v1" || row.next !== ROTATE || seal !== hashJSON(body)
     || text !== canonicalJSON(row) + "\n" || (state && row.generation !== state.successor.generation)
-    || canonicalJSON(row.unreached) !== canonicalJSON(UNREACHED_CUT) || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
+    || canonicalJSON(row.unreached) !== canonicalJSON(sidecars ? UNREACHED_SIDECARS : UNREACHED_CUT)
+    || (sidecars && (typeof row.sidecarsRemoved !== "number" || !Number.isSafeInteger(row.sidecarsRemoved) || row.sidecarsRemoved < 0 || row.sidecarsRemoved > 1000))
+    || !Array.isArray(row.removed) || row.removed.length === 0) return unavailable();
   for (const field of ["intentSeal", "replacementSeal", "epochHash", "stageIdentity"]) hex(row[field], HASH);
   hex(row.generation, ID);
   for (const item of row.removed) {
@@ -837,10 +878,95 @@ export async function resumePurge(homeInput: string, options: PurgeCutOptions = 
   const replacement = join(home, `purge-stage-${state.successor.generation}`, REPLACEMENT_FILE);
   if (!lstatSync(replacement, { throwIfNoEntry: false })) return discardIncompleteStage(home, state);
   const receipt = readPurgeReplacement(home);
+  if (receipt.sidecarCut) assertPurgeMatcherPlatform();
   const directories = [...new Set(receipt.artifacts.filter(item => curatedArtifact(item.path)).map(item =>
     join(home, realmArtifact.exec(item.path)![1]!)))].sort();
   return withPurgeRecovery(home, directories, async (locked, mutation, owner, readBinding) => {
     if (locked.seal !== state.seal) return unavailable();
     return installReplacement(home, locked, mutation, owner, readBinding, options);
   });
+}
+
+interface SidecarCut {
+  store: VerifiedPurgeSidecar["store"];
+  location: string;
+  path: string;
+  stamp: string;
+  companions: Record<string, string | null>;
+  brief: string | null;
+  removed: number;
+}
+const sidecarCompanions = ["-wal", "-shm", "-journal"] as const;
+const sidecarStagePath = (store: SidecarCut["store"], location: string) => `sidecars/${hashJSON([store, location])}.db`;
+
+function decodeSidecarCut(value: unknown): SidecarCut[] {
+  if (!Array.isArray(value) || value.length > 1000) return unavailable();
+  const locations = new Set<string>();
+  const stamp = (value: unknown): string => {
+    if (typeof value !== "string" || !/^[0-9]+:[0-9]+:[0-9]+:-?[0-9]+:-?[0-9]+$/.test(value) || value.length > 128) return unavailable();
+    return value;
+  };
+  return value.map(item => {
+    const row = record(item, ["store", "location", "path", "stamp", "companions", "brief", "removed"]);
+    const { store, location, path, brief, removed } = row;
+    if (typeof path !== "string" || typeof location !== "string" || typeof removed !== "number" || !Number.isSafeInteger(removed)
+      || removed < 1 || removed > 1000 || locations.has(path)) return unavailable();
+    if (store === "candidate") {
+      if (location !== "home" || path !== "candidates.db" || brief !== null) return unavailable();
+    } else if (store === "capture") {
+      if (!/^[a-f0-9]{16}$/.test(location) || !new RegExp(`^projects/${location}/machine/[a-f0-9]{16}/capture[.]db$`).test(path)) return unavailable();
+      if (brief !== null) hex(brief, HASH);
+    } else return unavailable();
+    locations.add(path);
+    const evidence = record(row.companions, sidecarCompanions);
+    return { store, location, path, stamp: stamp(row.stamp), companions: Object.fromEntries(sidecarCompanions.map(suffix => [
+      suffix, evidence[suffix] === null ? null : stamp(evidence[suffix]),
+    ])), brief: brief as string | null, removed };
+  });
+}
+
+function stageSidecarCut(home: string, stage: string, sources: readonly VerifiedPurgeSidecar[]): SidecarCut[] {
+  if (!sources.length) return [];
+  const root = join(stage, "sidecars");
+  mkdirSync(root, { mode: 0o700 });
+  return decodeSidecarCut(sources.map(source => {
+    buildPurgeSidecar(root, source);
+    const path = relative(home, source.file);
+    const brief = source.store === "capture" ? readPurgeArtifact(home, `${dirname(path)}/brief-capture.json`)?.hash ?? null : null;
+    return { store: source.store, location: source.location, path, stamp: source.stamp,
+      companions: source.companions, brief, removed: source.matches.length };
+  }));
+}
+
+function installSidecarCut(home: string, stage: string, cut: SidecarCut, artifacts: ReadonlyMap<string, string>, options: PurgeCutOptions): void {
+  const path = artifactPath(home, cut.path), staged = sidecarStagePath(cut.store, cut.location), expected = artifacts.get(staged);
+  if (!path || !expected) return unavailable();
+  const live = readPurgeArtifact(home, cut.path)?.hash;
+  if (live !== expected) {
+    if (readPurgeArtifact(stage, staged)?.hash !== expected) return unavailable();
+    if (cut.store === "capture" && (readPurgeArtifact(home, `${dirname(cut.path)}/brief-capture.json`)?.hash ?? null) !== cut.brief) return unavailable();
+    assertPurgeSidecarUnchanged({ ...cut, file: path, matches: [] });
+    assertPurgeSidecarsClosed([path]);
+    assertPurgeSidecarUnchanged({ ...cut, file: path, matches: [] });
+    movePurgeArtifact(artifactPath(stage, staged)!, path);
+  }
+  if (readPurgeArtifact(home, cut.path)?.hash !== expected) return unavailable();
+  options.checkpoint?.("sidecar-swap");
+  const companions = purgeSidecarState(path).companions;
+  for (const suffix of sidecarCompanions) {
+    const observed = companions[suffix];
+    if (observed === null) continue;
+    if (observed !== cut.companions[suffix]) return unavailable();
+    unlinkSync(path + suffix);
+    fsyncDirectory(dirname(path));
+  }
+  if (cut.store === "capture") {
+    const brief = `${dirname(cut.path)}/brief-capture.json`, actual = readPurgeArtifact(home, brief)?.hash;
+    if (actual !== undefined) {
+      if (actual !== cut.brief) return unavailable();
+      unlinkSync(artifactPath(home, brief)!);
+      fsyncDirectory(dirname(path));
+    }
+  }
+  options.checkpoint?.("sidecar-cleanup");
 }

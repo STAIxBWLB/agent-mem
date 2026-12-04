@@ -1,3 +1,4 @@
+export { assertPurgeMatcherPlatform } from "./purge-matcher.ts";
 import { purgeSurvivorSegments } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";

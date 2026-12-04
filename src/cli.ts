@@ -979,7 +979,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
   }
   if (sub === "purge") {
-    const { decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
+    const { assertPurgeMatcherPlatform, decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
     const confirm = options["--confirm"] === true, resume = options["--resume"] === true, saved = options["--plan"];
     if (confirm || resume || saved !== undefined) {
@@ -993,8 +993,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const confirmed = administrative(decodePurgePlan(bytes));
       return JSON.stringify(await applyPurge(memoryHome(), confirmed), null, 2);
     }
-    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
     const out = options["--out"];
+    if (typeof matchFile === "string" && typeof out === "string") assertPurgeMatcherPlatform();
+    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
     if (typeof out === "string") {
       const destination = resolve(context.cwd ?? process.cwd(), out);
       administrative({ destination, plan });

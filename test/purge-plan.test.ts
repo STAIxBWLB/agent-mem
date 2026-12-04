@@ -91,6 +91,11 @@ test("CLI previews exact capture and candidate matches without publishing the ma
     expect(JSON.stringify(plan)).not.toContain(file);
     expect(f.snapshot()).toEqual(before);
     const args = ["purge", f.ids.project!, "--match-file", "matcher", "--out", "purge-plan.json"];
+    if (process.platform !== "darwin") {
+      await expect(runCli(args, { cwd: f.root, env: {} })).rejects.toThrow("open-handle proof unavailable on this platform");
+      expect(f.snapshot()).toEqual(before);
+      return;
+    }
     await runCli(args, { cwd: f.root, env: {} });
     const saved = join(f.root, "purge-plan.json");
     const savedText = readFileSync(saved, "utf8");
