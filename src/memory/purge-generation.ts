@@ -547,10 +547,12 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
 const realmRoot = /^(?:user|projects\/[a-f0-9]{16})$/;
 const realmArtifact = /^(user|projects\/[a-f0-9]{16})\/(.+)$/;
 const segmentArtifact = /^(?:(?:legacy|legacy-main)\/)?(?:log|local)\/[A-Za-z0-9][A-Za-z0-9._-]*\.jsonl$/;
+// The boundary seals a predecessor generation and log prefix. Replay never carries it forward.
+const publisherBoundaryArtifact = /^local\/publisher-boundary-[a-f0-9]{16}\.json$/;
 const derivedArtifact = /^(?:index(?:-v[0-9]+(?:-i[0-9]+)?)?|search(?:-s[0-9]+)?)\.db(?:-(?:shm|wal|journal))?$/;
 function curatedArtifact(path: string): boolean {
   const name = realmArtifact.exec(path)?.[2];
-  return !!name && (segmentArtifact.test(name) || derivedArtifact.test(name) ||
+  return !!name && (segmentArtifact.test(name) || publisherBoundaryArtifact.test(name) || derivedArtifact.test(name) ||
     ["generation.json", "generation-seal.json", "migration-sources.json", "prune-translations.jsonl", "legacy/machine.json", "legacy-main/machine.json"].includes(name));
 }
 

@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { readActivePlacementBinding } from "./sync-placement-active.ts";
+import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
+import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
 import { purgeSuccessorRef, type PeerPurgeReadPort } from "./purge-peer.ts";
 import { parsePublicPruneGitTree } from "./shard-sync-graph.ts";
 import { ShardHistoryAuditor } from "./shard-sync-history.ts";
@@ -14,10 +17,19 @@ interface PeerObjectReader {
   git(args: string[]): Promise<string>;
   object(oid: string, type: "commit" | "tree"): Promise<Buffer>;
   blob(oid: string, path: string): Promise<Buffer>;
-  retainedPredecessor(ref: string): Promise<string | undefined>;
+  retainedPredecessor(ref: string): Promise<string | null | undefined>;
 }
 
-export function peerPurgeObjects(reader: PeerObjectReader): PeerPurgeReadPort {
+/** Undefined is unavailable. A separate existence check distinguishes clean absence from a broken ref. */
+export async function readPeerPredecessor(ref: string, git: (args: string[]) => Promise<{ code: number | null; out: string }>): Promise<string | null | undefined> {
+  if ((await git(["symbolic-ref", "--quiet", ref])).code !== 1) return;
+  const observed = await git(["rev-parse", "--verify", "--quiet", ref]);
+  if (observed.code === 0 && /^[a-f0-9]{40}$/.test(observed.out)) return observed.out;
+  if (observed.code === 1 && (await git(["show-ref", "--exists", ref])).code === 2) return null;
+}
+
+export function peerPurgeObjects(home: string, reader: PeerObjectReader): PeerPurgeReadPort {
+  let inventory: ReturnType<typeof readEffectiveRealmInventory> | undefined;
   const tree = async (head: string) => {
     const commit = await reader.object(head, "commit");
     const first = commit.subarray(0, commit.indexOf(10)).toString("ascii"), match = /^tree ([a-f0-9]{40})$/.exec(first);
@@ -43,9 +55,22 @@ export function peerPurgeObjects(reader: PeerObjectReader): PeerPurgeReadPort {
       return { announcement: await fixedBlob(entries, "announcement.json"), binding: await fixedBlob(entries, "binding.json") };
     },
     retainedPredecessor: ref => reader.retainedPredecessor(ref),
-    async verifyPredecessorAncestor(ref, id, generation, retained, tip) {
+    unadmittedProject(id) {
+      if (!inventory) {
+        const markers = readPlacementRuntimeMarkers(home);
+        const active = readActivePlacementBinding(home, markers.profile, markers.shards);
+        if (!active) return false;
+        inventory = readEffectiveRealmInventory(home, active);
+      }
+      inventory.assertCurrent();
+      return !inventory.realms.some(realm => realm.scope === "project" && realm.keyHash === id);
+    },
+    async verifyPredecessor(ref, id, generation, retained, tip) {
       const realm = await identify(tip);
-      return shardSyncRef(realm) === ref && realmId(realm) === id && await audit(realm, generation).verifiedAncestor(retained, tip);
+      if (shardSyncRef(realm) !== ref || realmId(realm) !== id) return false;
+      const auditor = audit(realm, generation);
+      if ((await auditor.history(tip)).version !== "v3") return false;
+      return retained === null || await auditor.verifiedAncestor(retained, tip);
     },
     async verifySuccessor(ref, head, advertisedHead, pending) {
       const generation = pending.binding.successor.generation;

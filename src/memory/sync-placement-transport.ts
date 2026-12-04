@@ -1,6 +1,6 @@
 import type { ShardSyncRealm } from "./shard-sync-format.ts";
 import { readSuccessorRebind, successorBindingForHome, successorRefFor, type SuccessorRebindPlan } from "./purge-rebind.ts";
-import { peerPurgeObjects } from "./purge-peer-objects.ts";
+import { peerPurgeObjects, readPeerPredecessor } from "./purge-peer-objects.ts";
 import { advertisedPurgeObjects, PendingPeerPurgeRefusal, readPendingPurge, recordPeerPurgeStatus } from "./purge-peer.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 /** Activated placement transport. The public sync entrypoint owns dispatch; this module never activates a profile. */
@@ -453,15 +453,11 @@ class PlacementTransport {
   }
   private async inspectPeerPurge(advertisement: ReadonlyMap<string, string>): Promise<void> {
     this.peerAdvertisementInspected = true;
-    const found = await readPendingPurge(advertisement, peerPurgeObjects({
+    const found = await readPendingPurge(advertisement, peerPurgeObjects(this.home, {
       git: args => this.required(args),
       object: (oid, type) => this.rawHistoryObject(oid, type),
       blob: (oid, path) => this.blob(oid, path),
-      retainedPredecessor: async ref => {
-        if ((await this.git(["symbolic-ref", "--quiet", ref])).code !== 1) return;
-        const observed = await this.git(["rev-parse", "--verify", "--quiet", ref]);
-        if (observed.code === 0 && oid(observed.out)) return observed.out;
-      },
+      retainedPredecessor: ref => readPeerPredecessor(ref, args => this.git(args)),
     }));
     try { recordPeerPurgeStatus(this.home, found.status); } catch { /* Derived status cannot authorize ordinary effects. */ }
     if (found.pending) throw new PendingPeerPurgeRefusal();

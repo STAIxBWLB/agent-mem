@@ -4,7 +4,7 @@ import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalPurgeBytes, makePurgeAnnouncement, makePurgeRemoteBinding } from "../src/memory/purge-remote-format.ts";
-import { advertisedPurgeObjects, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
+import { advertisedPurgeObjects, purgePredecessorRef, purgeSuccessorRef, readPendingPurge, readPeerPurgeStatus, recordPeerPurgeStatus } from "../src/memory/purge-peer.ts";
 import { compilePurgeBindingGitObjects } from "../src/memory/sync-placement-git.ts";
 import { hashJSON } from "../src/memory/generation.ts";
 import { previewSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
@@ -44,11 +44,11 @@ test("notice needs exact retained predecessors and a standalone binding, not jus
   expect((await readPendingPurge(new Map(), port)).status).toEqual({ status: "none" });
   expect((await readPendingPurge(advertisement, { ...port, retainedPredecessor: async () => undefined })).status).toEqual({ status: "advertised" });
   expect((await readPendingPurge(new Map([[ref, "4".repeat(40)], [nextRef, next]]), port)).status).toEqual({ status: "advertised" });
-  const lagging = { ...port, retainedPredecessor: async () => "5".repeat(40), verifyPredecessorAncestor: async () => false };
+  const lagging = { ...port, retainedPredecessor: async () => "5".repeat(40), verifyPredecessor: async () => false };
   const predecessorRef = "refs/heads/amem/u";
   const live = new Map([...advertisement, [predecessorRef, old]]);
   expect((await readPendingPurge(live, lagging)).status).toEqual({ status: "advertised" });
-  expect((await readPendingPurge(advertisement, { ...lagging, verifyPredecessorAncestor: async () => true })).status).toEqual({ status: "advertised" });
+  expect((await readPendingPurge(advertisement, { ...lagging, verifyPredecessor: async () => true })).status).toEqual({ status: "advertised" });
   expect(advertisedPurgeObjects(advertisement)).toEqual([root.commit, next]);
   expect(advertisedPurgeObjects(new Map([...advertisement, [`refs/heads/amem-next/${"a".repeat(32)}/u`, next]])).length).toBe(0);
   const verified = await readPendingPurge(advertisement, port);
@@ -63,6 +63,29 @@ test("notice needs exact retained predecessors and a standalone binding, not jus
     recordPeerPurgeStatus(home, verified.status);
     expect(readPeerPurgeStatus(home)).toEqual({ status: "pending", announcement: binding.announcement, entries: 1, realms: 1 });
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("an unadmitted project needs a verified live predecessor and a retained anchor in another realm", async () => {
+  const announcement = makePurgeAnnouncement([{ id: "a".repeat(32), rowHash: "b".repeat(64) }]);
+  const predecessor = { generation: "c".repeat(32), epoch: "d".repeat(64) };
+  const successor = { generation: "e".repeat(32), epoch: "f".repeat(64) };
+  const project = "a".repeat(64), legacy = purgePredecessorRef(project), tip = "3".repeat(40);
+  const anchor = "b".repeat(64), anchorRef = purgePredecessorRef(anchor), anchorTip = "5".repeat(40);
+  const binding = makePurgeRemoteBinding({ repository: "3".repeat(64), predecessor, successor, announcement: hashJSON(announcement),
+    realms: [{ realm: project, predecessor: tip, successor: "4".repeat(40) },
+      { realm: anchor, predecessor: anchorTip, successor: "6".repeat(40) }] });
+  const payload = { announcement: canonicalPurgeBytes(announcement), binding: canonicalPurgeBytes(binding) };
+  const root = compilePurgeBindingGitObjects(payload.announcement, payload.binding);
+  const live = new Map([[`refs/heads/amem-purge/${predecessor.epoch}`, root.commit], [legacy, tip], [anchorRef, anchorTip],
+    ...binding.realms.map(realm => [purgeSuccessorRef(successor.generation, realm.realm), realm.successor] as const)]);
+  const port = { payload: async () => payload, retainedPredecessor: async (ref: string) => ref === anchorRef ? anchorTip : null,
+    unadmittedProject: (realm: string) => realm === project, verifyPredecessor: async () => true, verifySuccessor: async () => true };
+  expect((await readPendingPurge(live, port)).status.status).toBe("pending");
+  expect((await readPendingPurge(live, { ...port, unadmittedProject: () => false })).status.status).toBe("advertised");
+  expect((await readPendingPurge(live, { ...port, verifyPredecessor: async () => false })).status.status).toBe("advertised");
+  expect((await readPendingPurge(live, { ...port, retainedPredecessor: async () => null, unadmittedProject: () => true })).status.status).toBe("advertised");
+  live.delete(legacy);
+  expect((await readPendingPurge(live, port)).status.status).toBe("advertised");
 });
 
 test("peer preview proves absent rows and refuses unannounced local dependents", async () => {
@@ -94,7 +117,7 @@ test("rebind seals distinct local and remote generations and resolves new realms
   expect(() => decodeSuccessorRebind(canonicalPurgeBytes({ ...plan, localEpoch: "e".repeat(64) }))).toThrow("verified binding unavailable");
 });
 
-test.each([false, true])("ordinary sync and explicit peer verify a pending notice (lagging predecessor: %s)", async lagging => {
+test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync and explicit peer verify a pending notice (%s)", async mode => {
   const f = await placementActivationFixture();
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -110,22 +133,26 @@ test.each([false, true])("ordinary sync and explicit peer verify a pending notic
     const announcement = makePurgeAnnouncement([{ id: target.row.id, rowHash: target.key.rowHash }]);
     const predecessor = { generation: "c".repeat(32), epoch: "d".repeat(64) }, successor = { generation: "e".repeat(32), epoch: "f".repeat(64) };
     const heads = await transport.predecessorHeads(), cache = join(home, "shard-sync-placement", "objects.git");
-    if (lagging) {
+    const git = (...args: string[]) => {
+      const result = memoryGitSync(["--git-dir", cache, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args], { cwd: home, encoding: "utf8" });
+      expect(result.status, result.stderr).toBe(0);
+      return result.stdout.trim();
+    };
+    let unpublished: string | undefined;
+    if (mode === "lagging with unpublished rows") {
+      const store = openShardStore({ memoryDir: home, project: f.project });
+      try { unpublished = store.note(inspectionNote("peer unpublished survivor", f.project)); }
+      finally { store.close(); }
+    }
+    if (mode !== "exact") {
       const [ref, retained] = [...heads].find(([ref]) => ref.includes("/p/"))!;
-      const git = (...args: string[]) => {
-        const result = memoryGitSync(["--git-dir", cache, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args], { cwd: home, encoding: "utf8" });
-        expect(result.status, result.stderr).toBe(0);
-        return result.stdout.trim();
-      };
       const tree = git("rev-parse", `${retained}^{tree}`);
       const tip = git("commit-tree", tree, "-p", retained, "-m", "Final predecessor publication");
       git("push", "origin", `${tip}:${ref}`);
       heads.set(ref, tip);
       expect(git("rev-parse", ref)).toBe(retained);
     }
-    const realms = [];
-    const stage = async (ref: string, artifact: ReturnType<typeof compilePlacementGitObjects>) => {
-      await transport.publish(ref, artifact);
+    const cacheObjects = (artifact: ReturnType<typeof compilePlacementGitObjects>) => {
       for (const item of artifact.objects) {
         const stored = memoryGitSync(["--git-dir", cache, "hash-object", "-w", "-t", item.type, "--stdin"], {
           cwd: home, encoding: "utf8", input: item.bytes,
@@ -134,13 +161,27 @@ test.each([false, true])("ordinary sync and explicit peer verify a pending notic
         expect(stored.stdout.trim()).toBe(item.oid);
       }
     };
+    const stage = async (ref: string, artifact: ReturnType<typeof compilePlacementGitObjects>) => {
+      await transport.publish(ref, artifact);
+      cacheObjects(artifact);
+    };
+    const remoteProject = "example.test/remote-only/project";
+    const remoteRealm = createHash("sha256").update(remoteProject).digest("hex");
+    const descriptor = (realm: { scope: string; key?: string }, timestamp = 0) => compilePlacementGitObjects(new Map([["shard.json", canonicalPurgeBytes({
+      schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm,
+    })]]), null, timestamp);
+    const remoteArtifact = descriptor({ scope: "project", key: remoteProject }, 1);
+    cacheObjects(remoteArtifact);
+    const remoteRef = purgePredecessorRef(remoteRealm);
+    git("push", "origin", `${remoteArtifact.commit}:${remoteRef}`);
+    heads.set(remoteRef, remoteArtifact.commit);
+    const realms = [];
     for (const [ref, oid] of heads) {
-      const user = ref === "refs/heads/amem/u", realm = user ? { scope: "user" } : { scope: "project", key: f.project };
-      const key = user ? "user" : createHash("sha256").update(f.project).digest("hex");
-      const artifact = compilePlacementGitObjects(new Map([["shard.json", canonicalPurgeBytes({
-        schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm,
-      })]]), null, 0);
-      await stage(`refs/heads/amem-next/${successor.generation}/${user ? "u" : `p/${key}`}`, artifact);
+      const user = ref === "refs/heads/amem/u";
+      const project = ref === remoteRef ? remoteProject : f.project;
+      const key = user ? "user" : createHash("sha256").update(project).digest("hex");
+      const artifact = descriptor(user ? { scope: "user" } : { scope: "project", key: project });
+      await stage(purgeSuccessorRef(successor.generation, key), artifact);
       realms.push({ realm: key, predecessor: oid, successor: artifact.commit });
     }
     const binding = makePurgeRemoteBinding({ repository: hashJSON(["github", 20, "fixture/private"]), predecessor, successor, announcement: hashJSON(announcement),
@@ -157,14 +198,34 @@ test.each([false, true])("ordinary sync and explicit peer verify a pending notic
     expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === f.allowed)).toBe(true);
     const setup = memoryGitSync(["--git-dir", cache, "remote", "set-url", "origin", "https://github.com/fixture/private"], { cwd: home, encoding: "utf8" });
     expect(setup.status).toBe(0);
-    const read = async () => (await readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, {
+    const readProof = () => readConfiguredPendingPurge(home, { GH_TOKEN: "fixture-only" }, {
       transport, http: async () => ({ id: 20, private: true, visibility: "private", full_name: "fixture/private" }),
-    })).pending;
+    });
+    const read = async () => (await readProof()).pending;
+    if (mode === "lagging") {
+      const [projectRef] = [...heads].find(([ref]) => ref !== remoteRef && ref.includes("/p/"))!;
+      const retained = git("rev-parse", projectRef);
+      git("update-ref", projectRef, remoteArtifact.commit, retained);
+      await expect(read()).rejects.toThrow("announcement unverified");
+      git("update-ref", projectRef, retained, remoteArtifact.commit);
+    }
     const peer = await read(), plan = previewPeerPurge(home, peer);
     expect(plan.removed).toEqual(announcement.removed);
     writeFileSync(join(home, "formats.json"), JSON.stringify([{ surface: "home", minReader: amemReaderVersion(), since: "2026-12-04" }]), { mode: 0o600 });
     expect(await confirmPeerPurge(home, canonicalPurgeBytes(plan), read)).toMatchObject({ removed: announcement.removed });
     expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === f.allowed)).toBe(false);
+    if (unpublished) {
+      // The transport is an injected bare remote. Production uses the configured GitHub URL for both roles.
+      const fixtureProof = async () => ({ ...await readProof(), remote: createHash("sha256").update(remote).digest("hex") });
+      const approved = await previewConfiguredSuccessorRebind(home, activationOwnRoot, fixtureProof);
+      await confirmConfiguredSuccessorRebind(home, activationOwnRoot, canonicalPurgeBytes(approved), fixtureProof);
+      const published = await sync();
+      expect(published, JSON.stringify(published)).toMatchObject({ ok: true, pushed: true, entries: 1 });
+      const projectRealm = createHash("sha256").update(f.project).digest("hex");
+      expect(await transport.readRef(purgeSuccessorRef(successor.generation, projectRealm)))
+        .not.toBe(binding.realms.find(realm => realm.realm === projectRealm)?.successor);
+      expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === unpublished)).toBe(true);
+    }
     expect(await transport.predecessorHeads()).toEqual(heads);
   } finally { f.close(); }
 }, 30_000);

@@ -6,7 +6,7 @@ import { githubPurgeTarget, fetchRemotePurgeHttp, readPurgeRepositoryIdentity, t
 import { ordinaryPurgeGitEnv, purgeRemoteGit } from "./purge-remote-git.ts";
 import { placementCacheConfigStamp, placementCacheRootStamp, placementCacheTreePrivate, validatePlacementCacheConfig } from "./sync-placement-cache.ts";
 import { advertisedPurgeObjects, readPendingPurge } from "./purge-peer.ts";
-import { peerPurgeObjects } from "./purge-peer-objects.ts";
+import { peerPurgeObjects, readPeerPredecessor } from "./purge-peer-objects.ts";
 import { SHARD_PACK_MAX_BYTES } from "./shard-sync-format.ts";
 
 const unavailable = (): never => {
@@ -51,16 +51,15 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
       seen.set(key, result.stdout);
       return result.stdout;
     };
-    return readPendingPurge(advertisement, peerPurgeObjects({
+    return readPendingPurge(advertisement, peerPurgeObjects(home, {
       git: async args => { const result = git(dir, args, 8 * 1024 * 1024); if (result.status !== 0) return unavailable(); return result.stdout.toString("utf8").trim(); },
       object, blob: id => object(id, "blob"),
-      async retainedPredecessor(ref) {
+      retainedPredecessor: ref => readPeerPredecessor(ref, async args => {
         check();
-        if ((git(cache, ["symbolic-ref", "--quiet", ref], 4096)).status !== 1) return;
-        const result = git(cache, ["rev-parse", "--verify", "--quiet", ref], 4096), value = result.stdout.toString("ascii").trim();
+        const result = git(cache, args, 4096);
         check();
-        return result.status === 0 && oid(value) ? value : undefined;
-      },
+        return { code: result.status, out: result.stdout.toString("ascii").trim() };
+      }),
     }));
   });
   if (!found.pending) return unavailable();
