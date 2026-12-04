@@ -13,7 +13,7 @@ import { indexFileName } from "./index-file.ts";
 import { searchFileName } from "./search-fts.ts";
 import { assertPurgeSidecarsClosed } from "./purge-handles.ts";
 import { buildPurgeSidecar } from "./purge-sidecars.ts";
-import { assertPurgeSidecarUnchanged, purgeSidecarState, revalidatePurgeSidecars, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
+import { assertPurgeMatcherPlatform, assertPurgeSidecarUnchanged, purgeSidecarState, revalidatePurgeSidecars, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
 import { readMigrationSources } from "./migrate.ts";
 import { buildGenerationIndex } from "./store.ts";
 import { readShardDescriptor } from "./shard.ts";
@@ -466,6 +466,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   assertPlacementActivationOwner(owner, home);
   const reader = amemReaderVersion();
   if (!reader) return unavailable();
+  if (approved.sidecars) assertPurgeMatcherPlatform();
   assertPurgeFormatFloors(home, reader, approved.sidecars ? ["capture", "candidates"] : []);
   const current = revalidatePurgePlan(home, approved, owner);
   const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
@@ -775,7 +776,9 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
 }
 
 export async function applyPurge(homeInput: string, approved: PurgePreview, options: PurgeCutOptions = {}) {
-  const home = realPath(homeInput), plan = decodePurgePlan(canonicalJSON(approved));
+  const plan = decodePurgePlan(canonicalJSON(approved));
+  if (plan.sidecars) assertPurgeMatcherPlatform();
+  const home = realPath(homeInput);
   const directories = previewSyncPlacementSources(home).directories;
   await withPlacementActivationFences(home, directories, async (_mutation, owner) => {
     stagePurgeReplay(home, plan, { generation: randomBytes(16).toString("hex") }, owner,
@@ -875,6 +878,7 @@ export async function resumePurge(homeInput: string, options: PurgeCutOptions = 
   const replacement = join(home, `purge-stage-${state.successor.generation}`, REPLACEMENT_FILE);
   if (!lstatSync(replacement, { throwIfNoEntry: false })) return discardIncompleteStage(home, state);
   const receipt = readPurgeReplacement(home);
+  if (receipt.sidecarCut) assertPurgeMatcherPlatform();
   const directories = [...new Set(receipt.artifacts.filter(item => curatedArtifact(item.path)).map(item =>
     join(home, realmArtifact.exec(item.path)![1]!)))].sort();
   return withPurgeRecovery(home, directories, async (locked, mutation, owner, readBinding) => {

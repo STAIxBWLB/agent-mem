@@ -1,12 +1,19 @@
 import { Database, constants as sqlite } from "bun:sqlite";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { join } from "node:path";
+import { platform } from "node:os";
 import { pathToFileURL } from "node:url";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { realPath } from "./platform.ts";
 
 const MATCHER_BYTES = 4096, MAX_ROWS = 4_000_000, MAX_MATCHES = 1000, MAX_SHARDS = 4096, MAX_SCAN_MS = 120_000;
 const unavailable = (): never => { throw new Error(/* refusal-by-design: operator-knowledge close the sidecar readers or supply a private bounded file. */ "Purge matcher input is unavailable, unclean or over its preview bound; close capture and candidate readers and check docs/purge-design.md."); };
+export function assertPurgeMatcherPlatform(): void {
+  if (platform() === "darwin") return;
+  /* refusal-by-design: world-action the platform cannot prove all predecessor handles are closed. */
+  throw new Error("Purge matcher refused (open-handle proof unavailable on this platform); stop amem and hub processes, then remove matched capture and candidate data using the manual procedure in docs/purge.md.");
+}
+
 const stamp = (stat: ReturnType<typeof fstatSync>) => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 
 function privateBytes(file: string, maximum: number): Buffer {

@@ -1,15 +1,18 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
+import * as os from "node:os";
+import { runCli } from "../src/cli.ts";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { applyPurge, readPurgeState, resumePurge } from "../src/memory/purge-generation.ts";
 import { planPurge } from "../src/memory/purge-plan.ts";
-import { assertPurgeSidecarsClosed, hasLinuxMatch } from "../src/memory/purge-handles.ts";
+import { assertPurgeSidecarsClosed } from "../src/memory/purge-handles.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { machineId } from "../src/memory/machine.ts";
@@ -62,16 +65,8 @@ test("replacement sidecars contain verified survivors and have no target bytes",
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-// Keep the real kernel FD lookup for this process without depending on external runner daemons.
-function ownProcOnly() {
-  const read = fs.readdirSync;
-  return spyOn(fs, "readdirSync").mockImplementation(((path: string, options?: unknown) =>
-    process.platform === "linux" && path === "/proc" ? [String(process.pid)] : Reflect.apply(read, fs, [path, options])) as typeof fs.readdirSync);
-}
-
-test("constructor closes a sidecar opened just as the purge barrier appeared", () => {
+test.skipIf(process.platform !== "darwin")("constructor closes a sidecar opened just as the purge barrier appeared", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-race-")));
-  const proc = ownProcOnly();
   const barrier = join(home, "purge-intent.json"), lstat = fs.lstatSync;
   let checks = 0;
   const spy = spyOn(fs, "lstatSync").mockImplementation(((path: string, options?: unknown) => {
@@ -82,12 +77,11 @@ test("constructor closes a sidecar opened just as the purge barrier appeared", (
     expect(() => new CandidateStore({ memoryDir: home })).toThrow("local purge is pending");
     expect(checks).toBe(2);
     assertPurgeSidecarsClosed([join(home, "candidates.db")]);
-  } finally { spy.mockRestore(); proc.mockRestore(); rmSync(home, { recursive: true, force: true }); }
+  } finally { spy.mockRestore(); rmSync(home, { recursive: true, force: true }); }
 });
 
-test("sidecar cut refuses open predecessor handles at seal and swap and recovers a completed swap", async () => {
+test.skipIf(process.platform !== "darwin")("sidecar cut refuses open predecessor handles at seal and swap and recovers a completed swap", async () => {
   const f = await placementActivationFixture();
-  const proc = ownProcOnly();
   let handle: number | undefined;
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -132,39 +126,32 @@ test("sidecar cut refuses open predecessor handles at seal and swap and recovers
     expect(readFileSync(capturePath).includes(value)).toBe(false);
   } finally {
     if (handle !== undefined) closeSync(handle);
-    proc.mockRestore();
     f.close();
   }
 }, 30_000);
 
-test("Linux handle proof uses locks for inaccessible same-user fds", () => {
-  const root = realPath(mkdtempSync(join(tmpdir(), "amem-proc-fixture-")));
-  const uid = process.getuid!(), foreign = uid + 1;
-  const denied = join(root, "1", "fd"), read = fs.readdirSync;
-  const spy = spyOn(fs, "readdirSync").mockImplementation(((path: string, options?: unknown) => {
-    if (path === denied) throw Object.assign(new Error("fixture denied"), { code: "EACCES" });
-    return Reflect.apply(read, fs, [path, options]);
-  }) as typeof fs.readdirSync);
+test("Linux refuses saving or confirming a matcher plan without writing to the home", async () => {
+  const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
+  const platform = spyOn(os, "platform").mockReturnValue("linux");
   try {
-    mkdirSync(join(root, "1"), { mode: 0o700 });
-    const status = join(root, "1", "status");
-    writeFileSync(status, `Uid:\t${foreign}\t${foreign}\t${foreign}\t${foreign}\n`);
-    const scan = (ids = new Set<string>()) => hasLinuxMatch(ids, uid, performance.now() + 1500, root);
-    expect(scan()).toBe(false);
-    writeFileSync(status, `Uid:\t${foreign}\t${uid}\t${foreign}\t${foreign}\n`);
-    expect(() => scan()).toThrow("process lock table unavailable");
-    const ids = new Set(["2049:123"]); // Linux dev 8:1, inode 123.
-    writeFileSync(join(root, "locks"), "1: POSIX ADVISORY READ 1 08:01:999 128 128\n");
-    expect(scan(ids)).toBe(false);
-    writeFileSync(join(root, "locks"), "1: POSIX ADVISORY READ 1 08:01:123 128 128\n");
-    expect(scan(ids)).toBe(true);
-    rmSync(join(root, "locks"));
-    expect(() => scan(ids)).toThrow("process lock table unavailable");
-    mkdirSync(join(root, "2", "fd"), { recursive: true, mode: 0o700 });
-    writeFileSync(join(root, "2", "status"), `Uid:\t${uid}\t${uid}\t${uid}\t${uid}\n`);
-    const file = join(root, "2", "fd", "3");
-    writeFileSync(file, "");
-    const identity = fs.statSync(file, { bigint: true });
-    expect(scan(new Set([`${identity.dev}:${identity.ino}`]))).toBe(true);
-  } finally { spy.mockRestore(); rmSync(root, { recursive: true, force: true }); }
-});
+    process.env.AMEM_HOME = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    const matcher = join(f.root, "matcher"), output = join(f.root, "saved.json");
+    writeFileSync(matcher, "synthetic sidecar bytes", { mode: 0o600 });
+    const plan = planPurge(f.base, { entryId: f.allowed, matchFile: matcher });
+    const saved = join(f.root, "imported.json");
+    writeFileSync(saved, JSON.stringify(plan), { mode: 0o600 });
+    const context = { cwd: f.root, env: {} };
+    const before = inspectionFilesystemSnapshot(f.base);
+    const reason = "open-handle proof unavailable on this platform";
+    await expect(runCli(["purge", f.allowed, "--match-file", matcher, "--out", output], context)).rejects.toThrow(reason);
+    await expect(runCli(["purge", "--confirm", "--plan", saved], context)).rejects.toThrow(reason);
+    expect(fs.existsSync(output)).toBe(false);
+    expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+    expect(readPurgeState(f.base)).toBeUndefined();
+  } finally {
+    platform.mockRestore();
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    f.close();
+  }
+}, 30_000);
