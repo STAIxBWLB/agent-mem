@@ -10,6 +10,9 @@ export type DeletionAppHttp = (url: string, options: { method: "GET" | "POST" | 
 const invalid = (): never => { throw refuse("deletion descriptor"); };
 const validId = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 const object = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const contentsOnly = (value: Record<string, unknown>) => value.contents === "write"
+  && (value.metadata === undefined || value.metadata === "read")
+  && Object.keys(value).every(name => name === "metadata" || name === "contents");
 const tokenPattern = /^[A-Za-z0-9_=-]{20,512}$/;
 
 function privateFile(file: string, home: string, limit?: number): Buffer | undefined {
@@ -20,7 +23,7 @@ function privateFile(file: string, home: string, limit?: number): Buffer | undef
   const present = (path: string) => lstatSync(path, { throwIfNoEntry: false }) !== undefined;
   for (let dir = dirname(file);; dir = dirname(dir)) {
     const stat = lstatSync(dir);
-    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== uid) || (stat.mode & 0o022) !== 0
+    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== uid) || ((stat.mode & 0o022) !== 0 && !(stat.uid === 0 && (stat.mode & 0o1000) !== 0))
       || (dir === dirname(file) && (stat.uid !== uid || (stat.mode & 0o077) !== 0))
       || present(resolve(dir, ".git")) || (present(resolve(dir, "HEAD")) && present(resolve(dir, "objects")))) return invalid();
     if (dirname(dir) === dir) break;
@@ -80,19 +83,21 @@ export async function withPurgeDeletionToken<T>(descriptor: DeletionAppDescripto
       const permissions = object(installation.permissions);
       if (app.id !== descriptor.appId || app.public !== false || installation.id !== descriptor.installationId
         || installation.app_id !== descriptor.appId || installation.suspended_at !== null || installation.repository_selection !== "selected"
-        || permissions.contents !== "write" || Object.keys(permissions).some(name => !["metadata", "contents"].includes(name))
+        || !contentsOnly(permissions)
         || !Array.isArray(installation.events) || installation.events.length !== 0) throw refuse("deletion credential");
       const minted = object(await api(`${installationPath}/access_tokens`, jwt, "POST", JSON.stringify({
         repository_ids: [repository.repositoryId], permissions: { contents: "write" },
       })));
       if (typeof minted.token !== "string" || !tokenPattern.test(minted.token)) throw refuse("deletion credential");
       token = minted.token;
+      const expires = typeof minted.expires_at === "string" ? Date.parse(minted.expires_at) : NaN;
+      if (!Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 61 * 60_000) throw refuse("deletion credential");
       const scope = object(await api("/installation/repositories?per_page=2", token));
       const repos = Array.isArray(scope.repositories) ? scope.repositories : [];
       const repo = object(repos[0]), access = object(minted.permissions);
       if (scope.total_count !== 1 || repos.length !== 1 || repo.private !== true || repo.id !== repository.repositoryId
         || typeof repo.full_name !== "string" || repo.full_name.toLowerCase() !== repository.repository
-        || access.contents !== "write" || Object.keys(access).some(name => !["metadata", "contents"].includes(name))) throw refuse("deletion credential");
+        || !contentsOnly(access)) throw refuse("deletion credential");
     } catch { throw refuse("deletion credential"); }
     return await run(token);
   } finally {

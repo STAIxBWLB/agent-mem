@@ -1,4 +1,5 @@
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { doctorReport } from "../src/memory/doctor.ts";
 import { expect, test } from "bun:test";
 import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -117,7 +118,7 @@ test("rebind seals distinct local and remote generations and resolves new realms
   expect(() => decodeSuccessorRebind(canonicalPurgeBytes({ ...plan, localEpoch: "e".repeat(64) }))).toThrow("verified binding unavailable");
 });
 
-test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync and explicit peer verify a pending notice (%s)", async mode => {
+test.each(["exact", "lagging", "lagging with unpublished rows", "cold after deletion"])("ordinary sync and explicit peer verify a pending notice (%s)", async mode => {
   const f = await placementActivationFixture();
   try {
     await activateSyncPlacement(f.options("apply"));
@@ -144,7 +145,8 @@ test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync 
       try { unpublished = store.note(inspectionNote("peer unpublished survivor", f.project)); }
       finally { store.close(); }
     }
-    if (mode !== "exact") {
+    const coldAfterDeletion = mode === "cold after deletion";
+    if (!coldAfterDeletion && mode !== "exact") {
       const [ref, retained] = [...heads].find(([ref]) => ref.includes("/p/"))!;
       const tree = git("rev-parse", `${retained}^{tree}`);
       const tip = git("commit-tree", tree, "-p", retained, "-m", "Final predecessor publication");
@@ -163,7 +165,7 @@ test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync 
     };
     const stage = async (ref: string, artifact: ReturnType<typeof compilePlacementGitObjects>) => {
       await transport.publish(ref, artifact);
-      cacheObjects(artifact);
+      if (!coldAfterDeletion) cacheObjects(artifact);
     };
     const remoteProject = "example.test/remote-only/project";
     const remoteRealm = createHash("sha256").update(remoteProject).digest("hex");
@@ -171,10 +173,18 @@ test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync 
       schema: PLACEMENT_DESCRIPTOR_SCHEMA, publicationFormat: PLACEMENT_FORMAT, ...realm,
     })]]), null, timestamp);
     const remoteArtifact = descriptor({ scope: "project", key: remoteProject }, 1);
-    cacheObjects(remoteArtifact);
     const remoteRef = purgePredecessorRef(remoteRealm);
-    git("push", "origin", `${remoteArtifact.commit}:${remoteRef}`);
-    heads.set(remoteRef, remoteArtifact.commit);
+    if (!coldAfterDeletion) {
+      cacheObjects(remoteArtifact);
+      git("push", "origin", `${remoteArtifact.commit}:${remoteRef}`);
+      heads.set(remoteRef, remoteArtifact.commit);
+    } else {
+      for (const [ref, oid] of heads) git("push", `--force-with-lease=${ref}:${oid}`, "origin", `:${ref}`);
+      const missing = await sync();
+      expect(missing.ok).toBe(false);
+      expect(missing.error).not.toContain("pending peer purge");
+      expect(readPeerPurgeStatus(home)).toEqual({ status: "none" });
+    }
     const realms = [];
     for (const [ref, oid] of heads) {
       const user = ref === "refs/heads/amem/u";
@@ -190,6 +200,23 @@ test.each(["exact", "lagging", "lagging with unpublished rows"])("ordinary sync 
     for (const name of readdirSync(join(cache, "objects"), { recursive: true })) {
       const path = join(cache, "objects", String(name));
       chmodSync(path, lstatSync(path).isDirectory() ? 0o700 : 0o600);
+    }
+    if (coldAfterDeletion) {
+      const before = git("for-each-ref", "--format=%(refname) %(objectname)");
+      const missing = memoryGitSync(["--git-dir", cache, "cat-file", "-e", compilePurgeBindingGitObjects(
+        canonicalPurgeBytes(announcement), canonicalPurgeBytes(binding)).commit], { cwd: home, encoding: "utf8" });
+      expect(missing.status).not.toBe(0);
+      const stopped = await sync();
+      expect(stopped).toMatchObject({ ok: false, pushed: false, entries: 0, error: expect.stringContaining("pending peer purge") });
+      expect(readPeerPurgeStatus(home)).toMatchObject({ status: "pending", entries: 1 });
+      const doctor = await doctorReport({ home, homeSource: "fixture", cwd: f.cwd, project: f.project, aliases: [], now: Date.now(),
+        openCurated: base => openShardStore({ memoryDir: base, project: f.project }) });
+      expect(doctor.peerPurge).toMatchObject({ status: "pending", entries: 1,
+        next: [expect.stringContaining("amem purge remote --peer"), expect.stringContaining("amem purge remote --rebind")] });
+      expect(git("for-each-ref", "--format=%(refname) %(objectname)")).toBe(before);
+      expect([...previewSyncPlacementSources(home).rows.values()].some(item => item.row.id === f.allowed)).toBe(true);
+      expect(await transport.predecessorHeads()).toEqual(new Map());
+      return;
     }
     const stopped = await sync();
     expect(stopped).toMatchObject({ ok: false, pushed: false, entries: 0, error: expect.stringContaining("pending peer purge") });

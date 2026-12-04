@@ -489,6 +489,7 @@ class PlacementTransport {
       }
     }
     const proof = !this.rebind && (fetchSpecs.length || vanished) ? advertisedPurgeObjects(advertisement) : [];
+    if (vanished && !proof.length) refuse();
     if (fetchSpecs.length || proof.length) {
       // On a vanished predecessor, fetch proof objects once. Ordinary incoming refs are temporary.
       try {

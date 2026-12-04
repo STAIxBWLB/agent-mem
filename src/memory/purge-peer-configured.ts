@@ -16,7 +16,7 @@ const oid = (value: string) => /^[a-f0-9]{40}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
 export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.ProcessEnv,
-  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; publishedByLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void } = {}) {
+  options: { http?: RemotePurgeHttp; transport?: ReturnType<typeof purgeRemoteGit>; matchesLocalCut?: (pending: PendingPurge) => boolean; verifySnapshot?: Parameters<typeof peerPurgeObjects>[1]["verifySnapshot"]; inspectAdvertisement?: (refs: ReadonlyMap<string, string>) => void } = {}) {
   const home = realPath(homeInput), cache = join(home, "shard-sync-placement", "objects.git");
   const gitEnv = memoryGitEnv(ordinaryPurgeGitEnv(env), { repositoryIsolation: true, readOnlyDiagnostic: true });
   if (!placementCacheTreePrivate(cache)) return unavailable();
@@ -36,6 +36,8 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
     || settings.has("remote.origin.pushurl") && settings.get("remote.origin.pushurl") !== remote) return unavailable();
   check();
   const target = githubPurgeTarget(remote), transport = options.transport ?? purgeRemoteGit(remote, ordinaryPurgeGitEnv(env));
+  const http = options.http ?? fetchRemotePurgeHttp;
+  const identity = options.matchesLocalCut ? await readPurgeRepositoryIdentity(target, env, http) : undefined;
   const advertisement = await transport.peerAdvertisement();
   options.inspectAdvertisement?.(advertisement);
   const objects = advertisedPurgeObjects(advertisement);
@@ -62,14 +64,14 @@ export async function readConfiguredPendingPurge(homeInput: string, env: NodeJS.
         check();
         return { code: result.status, out: result.stdout.toString("ascii").trim() };
       }),
-    }), publishedByLocalCut: options.publishedByLocalCut });
+    }), matchesLocalCut: options.matchesLocalCut });
   });
   if (!found.pending) {
-    if (options.publishedByLocalCut) throw remotePurgeRefusal("deletion proof");
+    if (options.matchesLocalCut) throw remotePurgeRefusal("deletion proof");
     return unavailable();
   }
   // Repository identity is the only REST evidence required here, and only for an explicit purge command.
-  if (await readPurgeRepositoryIdentity(target, env, options.http ?? fetchRemotePurgeHttp) !== found.pending.binding.repository) return unavailable();
+  if ((identity ?? await readPurgeRepositoryIdentity(target, env, http)) !== found.pending.binding.repository) return unavailable();
   check();
   return { pending: found.pending, remote: digest(remote), target, advertisement, assertCurrent: check };
 }

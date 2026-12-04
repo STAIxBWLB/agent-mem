@@ -70,7 +70,10 @@ export async function verifyRemotePurgeFence(target: GitHubPurgeTarget, env: Rea
 
 export const fetchDeletionAppHttp: DeletionAppHttp = async (url, options) => {
   const response = await fetch(url, { ...options, redirect: "error", signal: AbortSignal.timeout(10000) });
-  if (options.method === "DELETE" && response.status === 204) return;
+  if (options.method === "DELETE") {
+    if (response.status === 204) return;
+    throw refused("deletion revoke");
+  }
   if (!response.ok || !response.body) throw refused("fence mismatch");
   const reader = response.body.getReader(), chunks: Uint8Array[] = [];
   let size = 0;

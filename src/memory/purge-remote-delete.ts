@@ -81,19 +81,19 @@ function exactHeads(plan: RemoteDeletionPlan, refs: ReadonlyMap<string, string>)
 
 async function deletionProof(home: string, appId: number, options: RemoteDeletionOptions, approved?: RemoteDeletionPlan) {
   const local = readFinishedRemotePurge(home);
-  const publishedByLocalCut = ({ binding, announcement }: PendingPurge) =>
+  const matchesLocalCut = ({ binding, announcement }: PendingPurge) =>
     canonicalJSON(local.predecessor) === canonicalJSON(binding.predecessor)
     && canonicalJSON(local.successor) === canonicalJSON(binding.successor)
     && canonicalJSON(makePurgeAnnouncement(local.removed)) === canonicalJSON(announcement);
   const http = options.http ?? fetchRemotePurgeHttp, permits = outboundPolicyEvaluator(home);
-  const proof = await readConfiguredPendingPurge(home, options.env, { http, transport: options.transport, publishedByLocalCut,
+  const proof = await readConfiguredPendingPurge(home, options.env, { http, transport: options.transport, matchesLocalCut,
     inspectAdvertisement: approved ? refs => { exactHeads(approved, refs); } : undefined,
     verifySnapshot(realm, history, successor, { announcement }) {
       const omitted = new Map(announcement.removed.map(row => [row.id, row.rowHash]));
       const files = restrictedPurgeSuccessorFiles(realm, history, omitted, row => permits(row as unknown as Record<string, unknown>).ok);
       return compilePlacementGitObjects(files, null, 0).commit === successor;
     } });
-  if (!publishedByLocalCut(proof.pending)) return noProof();
+  if (!matchesLocalCut(proof.pending)) return noProof();
   const { binding, commit: bindingCommit } = proof.pending;
   const branches = binding.realms.map(realm => purgePredecessorRef(realm.realm).slice("refs/heads/".length));
   const fence = await verifyRemotePurgeFence(proof.target, options.env, http, branches, appId);
@@ -137,16 +137,20 @@ export async function confirmPredecessorDeletion(homeInput: string, bytes: Uint8
       const current = await deletionProof(home, app.appId, options, approved);
       if (repositoryId !== current.repositoryId || target.repository !== current.target.repository) return changed();
       const git = options.transport ?? purgeRemoteGit(current.target.cloneUrl, ordinaryPurgeGitEnv(options.env));
+      const readBack = async () => {
+        try { return await git.peerAdvertisement(); }
+        catch { throw refuse("deletion retry"); }
+      };
+      const remaining = exactHeads(approved, await readBack());
+      // A ref that reappeared after the snapshot audit was not approved by that audit.
+      if (remaining.some(head => !current.remaining.some(verified => verified.ref === head.ref && verified.oid === head.oid))) return changed();
       source.assertSourcesUnchanged(); current.assertCurrent();
-      if (current.remaining.length) {
+      if (remaining.length) {
         try {
-          await (options.deleteHeads ?? deleteExactPurgeHeads)(`https://github.com/${target.repository}.git`, token, current.remaining);
+          await (options.deleteHeads ?? deleteExactPurgeHeads)(`https://github.com/${target.repository}.git`, token, remaining);
         } catch { /* Exit status cannot distinguish a rejected push from a lost acknowledgement. */ }
       }
-      let refs: Map<string, string>;
-      try { refs = await git.peerAdvertisement(); }
-      catch { throw refuse("deletion retry"); }
-      if (exactHeads(approved, refs).length) throw refuse("deletion retry");
+      if (exactHeads(approved, await readBack()).length) throw refuse("deletion retry");
       return receipt(approved);
     });
   });
