@@ -90,17 +90,17 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     const f = fixture();
     new CandidateStore({ memoryDir: f.base }).close();
     const id = seedPrivateModelReviewRow(f.base, f.project, "private host fixture");
+    const load = `import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};`;
     const read = `
-      import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};
       const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
       try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
       finally { queue.close(); }
     `;
-    expect(JSON.parse(run(f, read))).toEqual({ list: [], get: null });
+    expect(JSON.parse(run(f, load + read))).toEqual({ list: [], get: null });
     const { version } = JSON.parse(readFileSync(join(root!, "package.json"), "utf8")) as { version: string };
     if (formatVersionBelow(version, "0.51.0")) {
       writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "candidates", minReader: "0.51.0", since: "2026-12-05" }]));
-      expect(run(f, `try { await import("data:text/javascript," + encodeURIComponent(${JSON.stringify(read)})); } catch (error) { console.log(error.code); }`)).toBe("format_floor");
+      expect(run(f, `${load}try { ${read} } catch (error) { console.log(error.code); }`)).toBe("format_floor");
     }
   });
 
