@@ -82,7 +82,9 @@ test("host intake isolates pending private data and preserves privacy through ac
     const result = JSON.parse(await cli(["review", "decide", candidate.id, "accept", "--confirm", "--json"]));
     const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
     try {
-      expect(store.get(result.noteId, f.project)).toMatchObject({ tier: "short", local: true, scope: "project", text: marker });
+      const note = store.get(result.noteId, f.project);
+      expect(note).toMatchObject({ tier: "short", local: true, scope: "project" });
+      expect(note?.text).toBe(`Accepted candidate: ${candidate.id}\nOrigin: model-derived\nProducer: {"provider":"fixture","model":"fixture","version":"1"}\n\n${marker}`);
     } finally { store.close(); }
     const published = join(f.base, "log");
     const outbound = existsSync(published) ? readdirSync(published).map(name => readFileSync(join(published, name), "utf8")).join("") : "";
@@ -91,7 +93,7 @@ test("host intake isolates pending private data and preserves privacy through ac
     await submit(proposed("edit"));
     await runCli(["review", "walk"], { cwd: f.cwd, env, stdinTTY: true, stdoutTTY: true, write() {}, prompt: () => "e", edit: () => "Edited locally" });
     const edited = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
-    try { expect(edited.list({ project: f.project }).find(note => note.text === "Edited locally")).toMatchObject({ tier: "short", local: true }); }
+    try { expect(edited.list({ project: f.project }).find(note => note.text.endsWith("\n\nEdited locally"))).toMatchObject({ tier: "short", local: true }); }
     finally { edited.close(); }
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
@@ -110,11 +112,11 @@ test("host intake checks exact targets, replacement reach and current policy bef
   }));
   try {
     const store = new MemoryStore({ memoryDir: f.base, screen: () => "promote" });
-    const target = (text: string, tier: "long" | "short" = "long") => {
-      const id = store.note({ op: "note", project: f.project, scope: "project", tier, kind: "finding", peer: "person", source: "person", about: [], text });
+    const target = (text: string, tier: "long" | "short" = "long", kind: "finding" | "contract" = "finding") => {
+      const id = store.note({ op: "note", project: f.project, scope: "project", tier, kind, peer: "person", source: "person", about: [], text });
       return { id, revision: candidateTargetRevision(store.get(id, f.project)!) };
     };
-    const original = target("First retained assertion"), second = target("Second retained assertion"), third = target("Third retained assertion");
+    const original = target("First retained assertion"), second = target("Second retained assertion"), third = target("Third retained assertion", "long", "contract");
     const localA = target("First local assertion", "short"), localB = target("Second local assertion", "short");
     store.close();
     await raiseCandidateFloor(runCli, f);
@@ -134,7 +136,7 @@ test("host intake checks exact targets, replacement reach and current policy bef
     const idFor = (proposalId: string) => rows.find((row: { input: { proposalId: string } }) => row.input.proposalId === proposalId).id;
     await cli(["review", "reject", idFor("consolidate")]);
     const local = JSON.parse(await cli(["review", "accept", idFor("local-consolidate"), "--json"]));
-    await cli(["review", "accept", find("supersedes")]);
+    const replacement = JSON.parse(await cli(["review", "accept", find("supersedes"), "--json"]));
     const id = find("contradicts"), config = join(f.base, "amem.config.json");
     writeFileSync(config, JSON.stringify({ piiPatterns: ["disagree over the budget"] }));
     await expect(cli(["review", "accept", id])).rejects.toThrow();
@@ -144,10 +146,13 @@ test("host intake checks exact targets, replacement reach and current policy bef
     try {
       expect(read.get(original.id, f.project)?.supersededBy).toBeNull();
       expect(read.get(second.id, f.project)?.supersededBy).toBeNull();
-      expect(read.get(third.id, f.project)?.supersededBy).toBeTruthy();
+      expect(read.get(third.id, f.project)?.supersededBy).toBe(replacement.noteId);
+      const revised = read.get(replacement.noteId, f.project);
+      expect(revised).toMatchObject({ kind: "contract" });
+      expect(revised?.text).toContain(`Target: mem:${third.id} revision ${third.revision}`);
       expect(read.get(localA.id, f.project)?.supersededBy).toBe(local.noteId);
       expect(read.get(localB.id, f.project)?.supersededBy).toBe(local.noteId);
-      expect(read.get(local.noteId, f.project)).toMatchObject({ local: true, tier: "short" });
+      expect(read.get(local.noteId, f.project)).toMatchObject({ local: true, tier: "short", kind: "decision" });
       expect(read.get(receipt.noteId, f.project)).toMatchObject({ local: true, about: [`mem:${original.id}`, `mem:${second.id}`] });
     } finally { read.close(); }
   } finally {

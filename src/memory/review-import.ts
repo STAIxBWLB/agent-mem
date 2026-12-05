@@ -173,25 +173,41 @@ export class ModelReviewStore {
     const { input, id } = candidate, { store, project, screen, assertCurrent } = context;
     if (candidate.status === "accepted" && candidate.acceptedNoteId) return candidate.acceptedNoteId;
     const body = stripPrivateSpans(edit ?? input.text ?? "These entries contradict each other.").trim();
-    const text = input.kind === "contradicts" ? `Contradiction: ${body}` : body;
-    if (!body || !bounded(text, 4000)) throw Error("Host review text is empty or over its limit. Edit it with amem review walk.");
-    const note: NoteInput = { op: "note", project, scope: "project", tier: input.privacyTier === "private" ? "short" : "long",
-      kind: "finding", source: "person", peer, about: input.targets.map(target => `mem:${target.id}`), text };
-    const apply = () => store.withAcceptedNote(note, append => {
-      assertCurrent();
-      const targets = resolveTargets(input, store, project);
-      if (typeof targets === "string") throw Error(`Host candidate target refused (${targets}). Run amem review list and submit a fresh proposal with amem review import.`);
-      if (!screen(input) || !screen(note) || targets.some(target => !screen(target))) throw Error("Host candidate refused by current privacy policy. Inspect the policy with amem doctor.");
-      if (this.db.run("UPDATE model_review_candidates SET status = 'accepting' WHERE id = ? AND project = ? AND status = 'pending'", [id, project]).changes !== 1)
-        throw Error("Host candidate is settled or acceptance was interrupted. Run amem review list --status all.");
-      const noteId = append();
-      if (input.kind === "consolidate" || input.kind === "supersedes") for (const target of targets) {
-        if (!store.supersede(target.id, noteId, actor, project)) throw Error("Host replacement was interrupted. Inspect the candidate with amem review show.");
-      }
-      this.db.run("UPDATE model_review_candidates SET status = 'accepted', note_id = ? WHERE id = ? AND project = ?", [noteId, id, project]);
-      return noteId;
-    });
-    return input.targets.length ? store.withCurrentEntries(input.targets.map(target => target.id), project, apply) : apply();
+    const { provider, model, version } = input.producer;
+    const text = [
+      `Accepted candidate: ${id}`,
+      "Origin: model-derived",
+      `Producer: ${JSON.stringify({ provider, model, version })}`,
+      ...input.targets.map(target => `Target: mem:${target.id} revision ${target.revision}`),
+      "",
+      input.kind === "contradicts" ? `Contradiction: ${body}` : body,
+    ].join("\n");
+    if (!body || !bounded(text, 4000)) throw Error("Host review text with its provenance is empty or over its limit. Edit it with amem review walk.");
+    const replaces = input.kind === "consolidate" || input.kind === "supersedes";
+    const apply = (locked: readonly View[]) => {
+      const original = locked[0]?.kind;
+      const keepKind = (original === "contract" || original === "fail" || original === "preference")
+        && locked.every(target => target.kind === original);
+      const replacementKind = keepKind ? original : "decision";
+      const note: NoteInput = { op: "note", project, scope: "project", tier: input.privacyTier === "private" ? "short" : "long",
+        kind: replaces ? replacementKind : "finding", source: "person", peer,
+        about: input.targets.map(target => `mem:${target.id}`), text };
+      return store.withAcceptedNote(note, append => {
+        assertCurrent();
+        const targets = resolveTargets(input, store, project);
+        if (typeof targets === "string") throw Error(`Host candidate target refused (${targets}). Run amem review list and submit a fresh proposal with amem review import.`);
+        if (!screen(input) || !screen(note) || targets.some(target => !screen(target))) throw Error("Host candidate refused by current privacy policy. Inspect the policy with amem doctor.");
+        if (this.db.run("UPDATE model_review_candidates SET status = 'accepting' WHERE id = ? AND project = ? AND status = 'pending'", [id, project]).changes !== 1)
+          throw Error("Host candidate is settled or acceptance was interrupted. Run amem review list --status all.");
+        const noteId = append();
+        if (replaces) for (const target of targets) {
+          if (!store.supersede(target.id, noteId, actor, project)) throw Error("Host replacement was interrupted. Inspect the candidate with amem review show.");
+        }
+        this.db.run("UPDATE model_review_candidates SET status = 'accepted', note_id = ? WHERE id = ? AND project = ?", [noteId, id, project]);
+        return noteId;
+      });
+    };
+    return input.targets.length ? store.withCurrentEntries(input.targets.map(target => target.id), project, apply) : apply([]);
   }
 }
 
