@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -14,7 +14,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases } from "./memory/shard.ts";
+import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -85,6 +85,67 @@ function privateDirectory(dir: string): void {
 }
 
 /** A transaction-owned per-source lease prevents concurrent awaited screens from regressing a cursor. */
+type Lease = { position: Position; save(value: Position): void; close(): void };
+/**
+ * #778: a cursor that can live in memory, in the per-project pending cursor directory or in the shard, and moves between them. bind() moves its
+ * file (when it has one) into `dir`, reopens it there and writes the last saved position through; a cursor that cannot move is detached and this
+ * call's progress for that source is not kept.
+ */
+class CursorLease implements Lease {
+  position: Position;
+  private saved?: Position; private closed = false; private detached = false;
+  constructor(readonly name: string, private real?: Lease) { this.position = real ? real.position : blank(); }
+  save(value: Position): void { this.saved = { ...value }; this.real?.save(value); }
+  close(): void { this.closed = true; this.real?.close(); this.real = undefined; }
+  bind(dir: string, from?: string): void {
+    if (this.detached) return;
+    if (this.real) { this.real.close(); this.real = undefined; }
+    if (from !== undefined && !moveCursor(from, dir, this.name)) { this.detached = true; return; }
+    const real = lease(join(dir, this.name));
+    if (!real) { this.detached = true; return; }
+    if (this.saved) real.save(this.saved);
+    if (this.closed) real.close(); else this.real = real;
+  }
+}
+/**
+ * Moves one cursor file between private directories under its lease protocol: it claims the cursor's token (refusing one another live ingest holds,
+ * even while that ingest awaits outside SQL), closes the database, renames the file and releases the token at its new path. False leaves it in place
+ * for a later call. A pending copy whose destination already exists is a stale duplicate (row receipts dedupe) and is removed once it is unleased.
+ */
+function moveCursor(from: string, to: string, name: string): boolean {
+  const source = join(from, name), target = join(to, name);
+  if (!existsSync(source)) return true;
+  const signature = processSignature(process.pid);
+  if (!signature) return false;
+  const token = randomUUID();
+  let db: Database | undefined;
+  try {
+    const stat = lstatSync(source);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > MAX_CURSOR_BYTES) return false;
+    db = new Database(source);
+    db.run("PRAGMA busy_timeout = 25");
+    const database = db;
+    const claimed = database.transaction(() => {
+      const current = database.query("SELECT token, pid, signature FROM cursor WHERE id=1").get() as { token: string | null; pid: number | null; signature: string | null } | null;
+      if (current?.token && processLiveness(current.pid, current.signature) !== "gone") return false;
+      if (current) database.query("UPDATE cursor SET token=?, pid=?, signature=? WHERE id=1").run(token, process.pid, signature);
+      return true;
+    }).immediate();
+    db.close(); db = undefined;
+    if (!claimed) return false;
+    if (existsSync(target)) { rmSync(source, { force: true }); return false; }
+    if (existsSync(`${source}-journal`) || existsSync(`${source}-wal`)) return false;
+    renameSync(source, target);
+    db = new Database(target);
+    db.query("UPDATE cursor SET token=NULL, pid=NULL, signature=NULL WHERE id=1 AND token=?").run(token);
+    return true;
+  } catch { return false; } finally { db?.close(); }
+}
+/** Moves every pending cursor it can into the shard and removes the pending directory once it is empty; the rest are retried on later calls. */
+function migratePending(from: string, to: string): void {
+  for (const name of readdirSync(from)) if (name.endsWith(".db")) moveCursor(from, to, name);
+  try { rmdirSync(from); } catch { /* cursors left behind: retried next call */ }
+}
 function lease(file: string): { position: Position; save(value: Position): void; close(): void } | undefined {
   let fd: number | undefined = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   let db: Database | undefined;
@@ -315,33 +376,67 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const recordPolicyStamp = JSON.stringify(policyOptions);
     const policy = createStandalonePolicy(policyOptions);
     const scopes = new Map<string, Scope>();
+    // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation) before any row is admitted, outside the shard.
+    let owned = () => {};
     const guard = () => { if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
     const scopeOf = (value: unknown): Scope => {
       if (typeof value !== "string" || !isAbsolute(value)) return "unknown";
       if (scopes.has(value)) return scopes.get(value)!;
       let scope: Scope = "unknown";
       try { const key = memoryProjectKey(realPath(value), { repositoryIsolation: true }); scope = (aliases.get(key) ?? key) === project ? "own" : "foreign"; } catch { /* unavailable cwd */ }
+      if (scope === "own") owned();
       if (scopes.size < 64) scopes.set(value, scope);
       return scope;
     };
-    capture = new CaptureStore({ memoryDir: base, project, cwd });
-    const directory = join(capture.dir, "ingest"); privateDirectory(directory);
+    // #778: the shard is created only on the first admitted row. Before that, cursors stay in memory; once a source attributed to this project is
+    // read, they move to `<home>/ingest-pending/<shard hash>/`, outside every shard, and into the shard's ingest directory when it is created.
+    // A call that sees only other projects' sources persists nothing and does at most the existing per-call work (maxFiles sources, maxBytes read).
+    // ponytail: pending cursor directories are never retired; add idle retirement to `amem gc --empty-shards` if they accumulate.
+    const pendingDir = join(base, "ingest-pending", shardKeyHash(project));
+    let directory: string | undefined;
+    const tracked: CursorLease[] = [];
+    const materialize = () => {
+      capture = new CaptureStore({ memoryDir: base, project, cwd });
+      const from = directory, target = join(capture.dir, "ingest"); privateDirectory(target);
+      directory = target;
+      for (const item of tracked) item.bind(target, from);
+      // Cursors this call did not open move too; a leased, conflicting or busy one stays behind and a later call retries it.
+      if (existsSync(pendingDir)) migratePending(pendingDir, target);
+    };
+    if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
+    else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }
+    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    owned = () => {
+      if (directory !== undefined) return;
+      privateDirectory(join(base, "ingest-pending")); privateDirectory(pendingDir);
+      directory = pendingDir;
+      for (const item of tracked) item.bind(pendingDir);
+    };
+    const open = (name: string): Lease | undefined => {
+      if (directory === undefined) { const item = new CursorLease(name); tracked.push(item); return item; }
+      const real = lease(join(directory, name));
+      if (!real) return undefined;
+      const item = new CursorLease(name, real); tracked.push(item); return item;
+    };
     const found = options.files === undefined ? discover(kind) : { files: [...new Set(options.files)], bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
+    const shardless = directory === undefined;
     const candidates = found.files.map(file => {
       const id = hash(`${kind}\n${file}`);
-      try { const stat = lstatSync(file); return { file, id, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
-      catch { return { file, id, stamp: "unavailable" }; }
+      try { const stat = lstatSync(file); return { file, id, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
+      catch { return { file, id, mtime: 0, stamp: "unavailable" }; }
     }).sort((a, b) => a.id.localeCompare(b.id));
     if (!candidates.length) return result;
-    rotation = lease(join(directory, `.rotation-${kind}.db`));
+    rotation = open(`.rotation-${kind}.db`);
     if (!rotation) { fail("cursor_busy", true); return result; }
     const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
     const tour = rotation.position;
     if (tour.anchor !== fingerprint || tour.offset >= candidates.length) { tour.offset = 0; tour.scope = "unknown"; }
     tour.anchor = fingerprint; tour.protocol = "rotation-v1"; tour.cutoff = since ?? "";
-    const nextIndex = candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
+    // #778: with no shard there is no rotation to resume, so the tour starts at the newest source (the session that just ended), keeping id order.
+    const newest = shardless ? candidates.reduce((best, item, index) => item.mtime > candidates[best]!.mtime ? index : best, 0) : -1;
+    const nextIndex = newest >= 0 ? newest : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
@@ -354,7 +449,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       try {
         fd = publicFile(file);
         const canonical = realPath(file), initial = fstatSync(fd), identity = sourceIdentity(initial);
-        cursor = lease(join(directory, hash(`${kind}\n${canonical}`) + ".db"));
+        cursor = open(hash(`${kind}\n${canonical}`) + ".db");
         if (!cursor) { fail("cursor_busy", true); continue; }
         let position = cursor.position;
         const cutoff = since ?? "", broader = position.cutoff !== "" && (cutoff === "" || cutoff < position.cutoff);
@@ -447,7 +542,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt) => {
               const staged = stagedReceipts.get(receipt);
               staged?.current();
-              const appended = capture!.append(input, { receipt });
+              const appended = store().append(input, { receipt });
               const already = "already" in appended && appended.already;
               if (staged && !staged.checked && staged.fresh && already) {
                 recordCounts.staged--; recordCounts.duplicatesSkipped++;
@@ -523,7 +618,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                   if (!same(initial, now) || !same(initial, named) || now.size !== initial.size || now.mtimeMs !== initial.mtimeMs
                     || hash(readBytes(fd, offset, line.length)) !== hash(line)) throw new Error("source changed");
                   const receipt = hash(`${kind}\n${identity}\n${offset}\n${hash(line)}`);
-                  const appended = capture.append(input, { receipt });
+                  const appended = store().append(input, { receipt });
                   if ("spooled" in appended) result.spooled++;
                   else if (appended.already) result.skipped++;
                   else result.imported++;
