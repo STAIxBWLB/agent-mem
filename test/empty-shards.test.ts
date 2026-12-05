@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { retireEmptyShards } from "../src/memory/empty-shards.ts";
+import { FORMATS_FILE } from "../src/memory/formats.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
 
@@ -147,4 +149,34 @@ test("#778: a tombstone that gained a non-capture file or lost its placement pro
   swept = retireEmptyShards(base, { confirm: true, now: later });
   expect(swept.removed).toEqual([]);
   expect(existsSync(join(dirC, "project.json"))).toBe(true);
+});
+
+test("#778: a pending purge or a too-new capture floor refuses preview, retirement and the tombstone sweep", () => {
+  const base = home();
+  const tombKey = "launch@0000aaab", tombDir = shard(base, tombKey); age(tombDir, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired.map(row => row.hash)).toEqual([shardKeyHash(tombKey)]);
+  const live = "launch@00009999", dir = shard(base, live); age(dir, 2 * DAY);
+  const tombstones = () => readdirSync(join(base, "retired-shards"));
+  const before = tombstones(), later = () => Date.now() + 11 * 60_000;
+  writeFileSync(join(base, PURGE_INTENT_FILE), "{}\n");
+  expect(() => retireEmptyShards(base)).toThrow(PURGE_PENDING);
+  expect(() => retireEmptyShards(base, { confirm: true, now: later })).toThrow(PURGE_PENDING);
+  expect(existsSync(join(dir, "project.json"))).toBe(true);
+  expect(tombstones()).toEqual(before);
+  rmSync(join(base, PURGE_INTENT_FILE));
+  writeFileSync(join(base, FORMATS_FILE), JSON.stringify([{ surface: "capture", minReader: "999.0.0", since: "2026-12-05" }]) + "\n");
+  expect(() => retireEmptyShards(base)).toThrow("format floor");
+  expect(() => retireEmptyShards(base, { confirm: true, now: later })).toThrow("format floor");
+  expect(existsSync(join(dir, "project.json"))).toBe(true);
+  expect(tombstones()).toEqual(before);
+});
+
+test("#778: a purge recorded at the final-check-to-rename seam keeps the shard in place", () => {
+  const base = home();
+  const key = "launch@0000bbbc", dir = shard(base, key); age(dir, 2 * DAY);
+  const result = retireEmptyShards(base, { confirm: true, beforeRename: () => writeFileSync(join(base, PURGE_INTENT_FILE), "{}\n") });
+  expect(result.retired).toEqual([]);
+  expect(result.skipped).toEqual([{ hash: shardKeyHash(key), reason: "refused" }]);
+  expect(existsSync(join(dir, "project.json"))).toBe(true);
+  expect(existsSync(join(base, "retired-shards"))).toBe(false);
 });

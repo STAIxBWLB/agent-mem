@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
+import { assertFormatFloor } from "./formats.ts";
 import { walkShards } from "./catalog.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS } from "./capture.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
@@ -132,6 +133,8 @@ interface RetireOptions { confirm?: boolean; now?: () => number; idleMs?: number
  * hashes, counts and bytes only, never keys or paths.
  */
 export function retireEmptyShards(base: string, opts: RetireOptions = {}): EmptyShardReport {
+  // A pending purge or a capture floor above this reader refuses the preview and every effect, before any database is opened.
+  assertFormatFloor(base, "capture");
   const now = (opts.now ?? Date.now)(), idleMs = opts.idleMs ?? EMPTY_SHARD_IDLE_MS;
   const report: EmptyShardReport = { dryRun: opts.confirm !== true, idleHours: idleMs / 3600_000, candidates: [], retired: [], removed: [], skipped: [] };
   if (!report.dryRun) sweep(base, now, opts.graceMs ?? RETIRED_GRACE_MS, report);
@@ -172,6 +175,7 @@ function retireOne(base: string, hash: string, key: string, dir: string, now: nu
     if (again.cursors.some(leaseHeld)) return "busy";
     if (!placementAllows(base, key)) return "placement unproved";
     beforeRename?.(dir);
+    if (!admitted(base)) return "refused";
     const root = join(base, RETIRED); mkdirSync(root, { recursive: true, mode: 0o700 });
     const tombstone = join(root, `${hash}-${String(now).padStart(13, "0")}-${randomUUID()}`);
     renameSync(dir, tombstone);
@@ -198,6 +202,11 @@ function tombstoneEmpty(base: string, hash: string, tombstone: string): boolean 
     if ([...aliases.keys(), ...aliases.values()].includes(key) || lifecycleResolver(base)(key) !== "active") return false;
     return placementAllows(base, key);
   } catch { return false; }
+}
+
+/** Rechecks the pending-purge barrier and capture format admission immediately before a destructive step. */
+function admitted(base: string): boolean {
+  try { assertFormatFloor(base, "capture"); return true; } catch { return false; }
 }
 
 /** Puts a tombstone back at its shard path; false (and the tombstone kept) when that path was recreated meanwhile. */
@@ -229,6 +238,8 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
         if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) { verdict = "data"; break; }
       }
       if (verdict === "empty" && !tombstoneEmpty(base, hash, tombstone)) verdict = "data";
+      // A purge or floor recorded since the run began keeps the tombstone exactly where it is: no delete and no restore.
+      if (!admitted(base)) { report.skipped.push({ hash, reason: "refused" }); continue; }
       if (verdict === "empty") { rmSync(tombstone, { recursive: true, force: true }); report.removed.push({ hash, bytes }); continue; }
     } catch { verdict = "busy"; }
     finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
