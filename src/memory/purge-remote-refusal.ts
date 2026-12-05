@@ -4,7 +4,6 @@ const messages = {
   "retired fence unverified": "Remote purge refused (earlier retired namespace fence unverified); keep the old refs fenced and use the manual move in docs/purge.md.",
   "fence capacity": "Remote purge unreached (GitHub limit of 75 repository rulesets); keep retired fences and use the manual move in docs/purge.md.",
   "qualified predecessor proof": "Remote purge refused (qualified predecessor binding could not be verified); reconcile the prior cut or use the manual move in docs/purge.md.",
-  "qualified purge disabled": "Remote purge unreached (generation-qualified fence proof is pending); use the manual move in docs/purge.md.",
   "deletion descriptor": "Remote deletion refused (App descriptor or key could not be verified); check the private App setup in docs/purge.md and retry.",
   "deletion credential": "Remote deletion refused (App identity, permissions or token scope could not be verified); check the private App installation in docs/purge.md and retry.",
   "deletion revoke": "Remote deletion token revocation could not be confirmed; uninstall the deletion App, then follow remote read-back and teardown in docs/purge.md.",

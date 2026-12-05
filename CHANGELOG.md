@@ -7,7 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Added
 
 - Preview and confirm exact fenced GitHub predecessor ref deletion with an isolated App. Peers can verify a pending purge after predecessor refs disappear. Refs #747.
-- Document generation-specific predecessor fences and multi-cut peer catch-up. Subsequent cuts remain behind a code-owned gate pending the disposable GitHub proof and a separate reviewed enabling change. Refs #747 and #753.
+- Enable generation-qualified remote purges for rebound homes. Sync discovers original, successor and purge announcement refs and checks for pending peer cuts. Chained rebinds use epoch-specific files. Older binaries retain the original publication barrier. Refs #747 and #753.
 - Report verified pending remote purges in sync and doctor, with explicit peer cut and successor rebind commands. Ordinary sync uses successor refs only after a reviewed rebind. Refs #747.
 - Rebind compatibility: older binaries ignore the new rebind record and continue to refuse ordinary publication on the retained block, with no data effects. No format floor is raised. Refs #747.
 

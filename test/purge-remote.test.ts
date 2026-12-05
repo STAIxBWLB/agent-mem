@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { githubPurgeTarget, verifyRemotePurgeFence, type RemotePurgeHttp } from "../src/memory/purge-remote-fence.ts";
-import { canonicalPurgeBytes, decodePurgeAnnouncement, testQualifiedPurgeCapability } from "../src/memory/purge-remote-format.ts";
+import { canonicalPurgeBytes, decodePurgeAnnouncement } from "../src/memory/purge-remote-format.ts";
 import { deleteExactPurgeHeads, ordinaryPurgeGitEnv, purgeRemoteGit } from "../src/memory/purge-remote-git.ts";
 import { confirmRemotePurge, previewRemotePurge, type RemotePurgePort } from "../src/memory/purge-remote.ts";
 import { hashJSON } from "../src/memory/generation.ts";
@@ -307,8 +307,8 @@ test("configured publication and deletion verify the local cut and preserve only
       fs.chmodSync(path, fs.lstatSync(path).isDirectory() ? 0o700 : 0o600);
     }
     await applyPurge(home, planPurge(home, { entryId: nextId }));
-    expect(() => configuredRemotePurgePort(home, activationOwnRoot, env, read, options)).toThrow(/rebound namespace|fence proof is pending/);
-    const qualified = { ...options, http: mockHttp(false, firstRebind.successorGeneration), capability: testQualifiedPurgeCapability };
+    await expect(previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, options))).rejects.toThrow("fence mismatch");
+    const qualified = { ...options, http: mockHttp(false, firstRebind.successorGeneration) };
     const second = await previewRemotePurge(configuredRemotePurgePort(home, activationOwnRoot, env, read, qualified));
     expect(second.binding).toMatchObject({ parent: { bindingCommit: plan.bindingCommit, predecessorEpoch: plan.binding.predecessor.epoch } });
     expect(second.binding.realms[0]?.predecessor).toBe(advanced.commit);
