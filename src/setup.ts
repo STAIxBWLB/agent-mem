@@ -757,6 +757,25 @@ export function applySetup(plan: SetupPlan, options: SetupContext = {}): SetupAp
   // #551 AC2: `--apply` prints only this result, so the plan's placement warning is repeated on the receipt.
   return plan.placementWriter ? { ...result, warnings: [plan.placementWriter] } : result;
 }
+/** #751: hosts whose skill root `skillRoot` resolves; the only targets `amem skills remove` accepts. */
+export const SKILL_REMOVE_TARGETS = ["claude", "codex", "kimi", "qwen"] as const;
+/**
+ * #751 `amem skills remove <host>`: the skills-only hand-over. It previews unless `apply`, and removes only directories whose
+ * `.amem-skill.json` marker verifies against the tree (installSkills' undo checks). It never reads or writes a host config,
+ * hook, MCP entry or setup receipt; apply holds the transient setup lock so it cannot interleave with setup.
+ */
+export function removeSkills(target: string, apply: boolean, options: SetupContext = {}): SetupSkillResult[] {
+  if (!(SKILL_REMOVE_TARGETS as readonly string[]).includes(target)) throw Error(`amem skills remove refuses ${target}: it has no amem skill root; run amem skills remove claude|codex|kimi|qwen`);
+  const run = (): SetupSkillResult[] => {
+    const host = target as SetupTarget, retry = `amem skills remove ${host} --apply`;
+    try {
+      const env = options.env ?? process.env, root = skillRoot(host, env, realPath(resolve(env.HOME?.trim() || homedir())));
+      if (!root) throw Error(`${host} has no amem skill root; run amem skills remove claude|codex|kimi|qwen`);
+      return [{ target: host, report: installSkills(root, apply ? "undo" : "undo-preview", undefined, undefined, retry, env) }];
+    } catch (error) { return [{ target: host, refused: true, reason: `${error instanceof Error ? error.message : String(error)}; inspect and retry ${retry}` }]; }
+  };
+  return apply ? withSetupLock(options, run) : run();
+}
 export function undoSetup(plan: SetupPlan, options: SetupContext = {}): { restored: SetupTarget[]; skills?: SetupSkillResult[] } {
   if (plan.targets.includes("jcode")) assertJcodeHome(options.env ?? process.env);
   if (plan.targets.includes("agy")) contextForPlan(plan, options);

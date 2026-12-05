@@ -293,6 +293,9 @@ export function manifest() {
     mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
     // #719: the package owns the agents instruction block; installers (asuite blocks) read this package-relative file and add their own markers.
     instructionBlock: INSTRUCTION_BLOCK,
+    // #751: packaged skills as package-relative directories, so installers plan links from the manifest.
+    // ponytail: literal list keeps skills-install.ts out of the eager CLI import closure; test/skills-remove.test.ts pins it to SKILL_NAMES.
+    skills: ["amem-ops", "amem-recall", "amem-remember", "amem-review", "amem-status"].map(name => ({ name, path: `skills/${name}` })),
     commands: Object.keys(COMMANDS) };
 }
 
@@ -611,6 +614,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     throw new CommandUsageError("usage: amem migrate --sync-placement --writers [--json]");
   } else if (parsed.path[0] === "migrate" && (options["--writer-root"] !== undefined||options["--abandon"]!==undefined||options["--admit"]!==undefined||options["--list-remote"]!==undefined||options["--from-remote"]!==undefined||options["--checkpoint"]!==undefined||options["--plan"]!==undefined||options["--out"]!==undefined||options["--discovered-writers"]!==undefined)) {
     throw new AgentUsageError("--writer-root, --abandon, --admit, --list-remote, --from-remote, --checkpoint, --plan, --out and --discovered-writers apply only to --sync-placement; run amem migrate --sync-placement --dry-run to review the inventory.");
+  }
+  if (parsed.path[0] === "skills" && parsed.path[1] === "remove") {
+    if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills remove claude|codex|kimi|qwen [--apply] [--json]");
+    const { removeSkills } = await import("./setup.ts");
+    const rows = removeSkills(parsed.positionals[0]!, options["--apply"] === true, { env: context.env ?? process.env });
+    if (rows.some(row => row.refused || row.report?.actions.some(a => ["refused", "foreign", "modified"].includes(a.change)))) context.onExitCode?.(1);
+    if (options["--json"] === true) return JSON.stringify(rows, null, 2);
+    return rows.flatMap(row => row.report ? [`amem skills remove ${row.target}${options["--apply"] === true ? "" : " (preview; rerun with --apply to remove)"}: ${row.report.root}${row.report.linkedFrom ? ` (linked from ${row.report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...row.report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)] : [`amem skills remove ${row.target}: refused / ${row.reason}`]).join("\n");
   }
   if (parsed.path[0] === "skills" && parsed.path[1] === "export") {
     if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills export <dir> [--json]");

@@ -50,12 +50,14 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     details: "Covers native coding CLIs, or the acon console plugin manifest (console). Apply and undo use explicit flags.",
     examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup agy --refresh --apply"],
     options: { ...json("the setup plan or receipt list"), "--list": flag("List agy receipt workspaces and repair commands", "Use only with the agy target."),
-      "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration"),
+      "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
       "--verbose": flag("Show static notes and history lines (human output only)"),
       "--root": path("Register this absolute install root", "Such as <install>/releases/<version>/, resolved to its real path, instead of the running one."),
       "--adopt-current": flag("With --apply: adopt the current wiring", "Keeps a stale setup receipt aside (its entries were replaced at another install root) and adopts the current wiring, which --undo restores.") },
     args: [{ name: "target", values: setupTargets }] },
-  skills: { group: "setup", description: "Export packaged skills to a directory", commands: {
+  skills: { group: "setup", description: "Export or remove packaged skills", commands: {
+    remove: { description: "Remove amem skills from one host's skill root", details: "Previews unless --apply. Removes only directories whose amem marker verifies; modified or foreign directories stay. Never touches host configuration, hooks, MCP entries or setup receipts.",
+      examples: ["amem skills remove claude", "amem skills remove claude --apply"], options: { ...json("the skill rows"), "--apply": flag("Remove the verified skill directories") }, args: [{ name: "host", values: ["claude", "codex", "kimi", "qwen"] }], mutates: true },
     export: { description: "Export self-contained skills", examples: ["amem skills export ./skills"], options: json("the export receipt"), args: [{ name: "dir", path: true }], mutates: true } } },
   mcp: { group: "setup", description: "Run the project-bound MCP stdio server", options: { "--skills": flag("Serve the bundled skills over MCP") }, examples: ["amem mcp --skills"] },
   manifest: { group: "setup", description: "Describe this install, its MCP tools and commands", details: "Package name, version, MCP server and tools (read-only ones marked), and the command list.",
