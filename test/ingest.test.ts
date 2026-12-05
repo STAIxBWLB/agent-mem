@@ -1,3 +1,4 @@
+import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -227,7 +228,9 @@ test("#136: timestamped Kimi records with no metadata stay schema_or_time with n
 });
 
 function kimiCursorProtocols(f: ReturnType<typeof fixture>): string[] {
-  const store = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) }), dir = join(store.dir, "ingest"); store.close();
+  // #778: before the first admitted row, a same-project source's cursors wait in the pending cursor directory outside the shard.
+  const pending = join(f.base, "ingest-pending", shardKeyHash(memoryProjectKey(f.cwd)));
+  const dir = existsSync(pending) ? pending : (() => { const store = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) }), ingest = join(store.dir, "ingest"); store.close(); return ingest; })();
   return readdirSync(dir).filter(name => name.endsWith(".db")).map(name => { const db = new Database(join(dir, name), { readonly: true }); try { return (db.query("SELECT protocol FROM cursor").get() as { protocol: string }).protocol; } finally { db.close(); } });
 }
 

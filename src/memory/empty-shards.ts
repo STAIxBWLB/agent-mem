@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { lstatSync, readdirSync, renameSync, rmSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
 import { walkShards } from "./catalog.ts";
@@ -11,9 +11,8 @@ import { isLocalKey, placementRealmView } from "./shard.ts";
 
 /**
  * #778: retirement of empty, idle, capture-only local-key shards. A shard qualifies only when every proof holds; any unknown file, an unreadable
- * database or a proof that cannot be completed keeps it. Removal re-proves emptiness under the capture write lock, renames the shard to a tombstone in
- * the same parent (walkShards matches only 16-hex names, so a tombstone is never read as a shard) and then removes it. Nothing is appended to any log:
- * the shard held no entries.
+ * database or a proof that cannot be completed keeps it. Retirement re-proves emptiness under the capture write lock and renames the shard to a
+ * tombstone; a later run past the grace period deletes it only if it is still empty. Nothing is appended to any log: the shard held no entries.
  */
 // ponytail: a fixed 24 h idle window and a 256-entry walk per shard; make them configurable if real homes need other bounds.
 export const EMPTY_SHARD_IDLE_MS = 24 * 3600_000;
@@ -23,7 +22,6 @@ const cursorFile = /^(?:\.rotation-[a-z]+\.db|[0-9a-f]{64}\.db|[a-z]+-[0-9a-f]{3
 
 export interface EmptyShard { hash: string; bytes: number }
 export interface EmptyShardSkip { hash: string; reason: string }
-export interface EmptyShardReport { dryRun: boolean; idleHours: number; candidates: EmptyShard[]; removed: EmptyShard[]; skipped: EmptyShardSkip[] }
 
 type Proof = { ok: true; bytes: number; databases: string[]; cursors: string[] } | { ok: false; reason: string };
 
@@ -53,7 +51,7 @@ function inspect(dir: string, now: number, idleMs: number): Proof {
         if (cstat.isFile() && child === "capture.db-journal") return { ok: false, reason: "busy" };
         if (fresh(cstat.mtimeMs)) return { ok: false, reason: "recent" };
         if (cstat.isFile() && machineFile.test(child)) { bytes += cstat.size; if (child === "capture.db") databases.push(file); continue; }
-        if (cstat.isDirectory() && child === "spool") { if (readdirSync(file).length) return { ok: false, reason: "pending spool" }; continue; }
+        if (cstat.isDirectory() && child === "spool") { if (!spoolEmpty(file)) return { ok: false, reason: "pending spool" }; continue; }
         if (cstat.isDirectory() && child === "ingest") {
           for (const cursor of readdirSync(file)) {
             if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
@@ -92,17 +90,56 @@ function rowCount(file: string): number | undefined {
   } catch { return undefined; } finally { db?.close(); }
 }
 
-/** Preview unless `confirm`. Keys and paths never leave this function: the report carries shard hashes, counts and bytes only. */
-export function retireEmptyShards(base: string, opts: { confirm?: boolean; now?: () => number; idleMs?: number } = {}): EmptyShardReport {
+/** A grace period after the tombstone rename: a writer that opened the shard before it can still finish, and the sweep then finds its data. */
+// ponytail: a fixed 10 min grace; a shared shard fence for spool writers, shard creators and retirement is the upgrade that removes it.
+export const RETIRED_GRACE_MS = 10 * 60_000;
+const RETIRED = "retired-shards";
+const tombstoneName = /^([0-9a-f]{16})-(\d{13})-[0-9a-f-]{36}$/;
+
+/** Only a verified placement view counts: a non-v3 home (`none`) or an inventory that does not admit the key. Anything unproved keeps the shard. */
+function placementAllows(base: string, key: string): boolean {
+  try {
+    const view = placementRealmView(base);
+    if (!view) return false;
+    if (view.kind === "none") return true;
+    view.assertCurrent();
+    return !view.admitted(createHash("sha256").update(key).digest("hex"));
+  } catch { return false; }
+}
+/** The spool holds nothing but possibly an empty `.writing` staging directory. */
+function spoolEmpty(dir: string): boolean {
+  for (const name of readdirSync(dir)) {
+    const stat = lstatSync(join(dir, name));
+    if (name !== ".writing" || !stat.isDirectory() || stat.isSymbolicLink() || readdirSync(join(dir, name)).length) return false;
+  }
+  return true;
+}
+/** Every spool under a shard (or tombstone) directory is empty. */
+function spoolsEmpty(dir: string): boolean {
+  const machines = join(dir, "machine");
+  if (!existsSync(machines)) return true;
+  for (const machine of readdirSync(machines)) { const spool = join(machines, machine, "spool"); if (existsSync(spool) && !spoolEmpty(spool)) return false; }
+  return true;
+}
+
+export interface EmptyShardReport { dryRun: boolean; idleHours: number; candidates: EmptyShard[]; retired: EmptyShard[]; removed: EmptyShard[]; skipped: EmptyShardSkip[] }
+interface RetireOptions { confirm?: boolean; now?: () => number; idleMs?: number; graceMs?: number; /** Test seam: runs between the final check under the lock and the rename. */ beforeRename?: (dir: string) => void }
+
+/**
+ * Preview unless `confirm`. Confirmation moves each proven shard to a tombstone under `<home>/retired-shards/` (outside `projects/`, which placement
+ * capture requires to hold only shards), and a later confirmation past the grace period deletes a tombstone only after proving it still empty under its
+ * capture write lock. A tombstone that gained data is restored to its path, or kept and reported when that path was recreated. The report carries shard
+ * hashes, counts and bytes only, never keys or paths.
+ */
+export function retireEmptyShards(base: string, opts: RetireOptions = {}): EmptyShardReport {
   const now = (opts.now ?? Date.now)(), idleMs = opts.idleMs ?? EMPTY_SHARD_IDLE_MS;
-  const report: EmptyShardReport = { dryRun: opts.confirm !== true, idleHours: idleMs / 3600_000, candidates: [], removed: [], skipped: [] };
+  const report: EmptyShardReport = { dryRun: opts.confirm !== true, idleHours: idleMs / 3600_000, candidates: [], retired: [], removed: [], skipped: [] };
+  if (!report.dryRun) sweep(base, now, opts.graceMs ?? RETIRED_GRACE_MS, report);
   const aliases = effectiveAliases(base), named = new Set([...aliases.keys(), ...aliases.values()]);
   const state = lifecycleResolver(base);
-  let view: ReturnType<typeof placementRealmView>;
-  try { view = placementRealmView(base); } catch { return report; } // no placement proof: keep everything
   for (const shard of walkShards(base)) {
     if (!shard.local || !isLocalKey(shard.key) || named.has(shard.key) || state(shard.key) !== "active") continue;
-    if (view?.kind === "inventory" && view.admitted(shard.hash)) continue;
+    if (!placementAllows(base, shard.key)) continue;
     const dir = join(base, "projects", shard.hash);
     let proof: Proof;
     try { proof = inspect(dir, now, idleMs); } catch { proof = { ok: false, reason: "unreadable" }; }
@@ -111,14 +148,14 @@ export function retireEmptyShards(base: string, opts: { confirm?: boolean; now?:
     if (proof.databases.some(file => rowCount(file) !== 0)) continue;
     report.candidates.push({ hash: shard.hash, bytes: proof.bytes });
     if (report.dryRun) continue;
-    const reason = retireOne(base, shard.hash, dir, now, idleMs);
-    if (reason) report.skipped.push({ hash: shard.hash, reason }); else report.removed.push({ hash: shard.hash, bytes: proof.bytes });
+    const reason = retireOne(base, shard.hash, shard.key, dir, now, idleMs, opts.beforeRename);
+    if (reason) report.skipped.push({ hash: shard.hash, reason }); else report.retired.push({ hash: shard.hash, bytes: proof.bytes });
   }
   return report;
 }
 
-/** Re-proves under each capture database's write lock, then tombstones and removes. Returns a skip reason, or undefined when removed. */
-function retireOne(base: string, hash: string, dir: string, now: number, idleMs: number): string | undefined {
+/** Re-proves under each capture database's write lock, then renames the shard to a tombstone. Returns a skip reason, or undefined when retired. */
+function retireOne(base: string, hash: string, key: string, dir: string, now: number, idleMs: number, beforeRename?: (dir: string) => void): string | undefined {
   const first = (() => { try { return inspect(dir, now, idleMs); } catch { return { ok: false as const, reason: "unreadable" }; } })();
   if (!first.ok) return first.reason;
   const locks: Database[] = [];
@@ -129,17 +166,57 @@ function retireOne(base: string, hash: string, dir: string, now: number, idleMs:
       try { db.run("BEGIN IMMEDIATE"); } catch { return "busy"; }
       if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) return "not empty";
     }
-    // Under the lock: no spool segment, no WAL or journal frames beyond our own connection's, no live lease, nothing new.
+    // Under the lock: no spool segment, no WAL frames beyond our own connection's, no live lease, nothing new, and placement still allows it.
     const again = (() => { try { return inspectLocked(dir, now, idleMs); } catch { return { ok: false as const, reason: "unreadable" }; } })();
     if (!again.ok) return again.reason;
     if (again.cursors.some(leaseHeld)) return "busy";
-    const tombstone = join(base, "projects", `.retired-${hash}-${randomUUID()}`);
+    if (!placementAllows(base, key)) return "placement unproved";
+    beforeRename?.(dir);
+    const root = join(base, RETIRED); mkdirSync(root, { recursive: true, mode: 0o700 });
+    const tombstone = join(root, `${hash}-${String(now).padStart(13, "0")}-${randomUUID()}`);
     renameSync(dir, tombstone);
-    for (const db of locks.splice(0)) { try { db.run("ROLLBACK"); } catch { /* closing releases it */ } db.close(); }
-    rmSync(tombstone, { recursive: true, force: true });
+    // A spool writer is not fenced by the SQLite lock: a segment published after the final check is now in the tombstone, so it goes back.
+    if (!spoolsEmpty(tombstone)) return restore(tombstone, dir) ? "busy" : "conflict";
     return undefined;
   } catch { return "unavailable"; }
   finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
+}
+
+/** Puts a tombstone back at its shard path; false (and the tombstone kept) when that path was recreated meanwhile. */
+function restore(tombstone: string, dir: string): boolean {
+  if (existsSync(dir)) return false;
+  renameSync(tombstone, dir);
+  return true;
+}
+
+/** Deletes tombstones past the grace period that are still provably empty; restores or keeps any that gained data. */
+function sweep(base: string, now: number, graceMs: number, report: EmptyShardReport): void {
+  const root = join(base, RETIRED);
+  if (!existsSync(root)) return;
+  for (const name of readdirSync(root).sort()) {
+    const match = tombstoneName.exec(name);
+    if (!match) continue;
+    const hash = match[1]!, tombstone = join(root, name), dir = join(base, "projects", hash);
+    if (now - Number(match[2]) < graceMs) continue;
+    const locks: Database[] = [];
+    let verdict: "empty" | "busy" | "data" = "empty", bytes = 0;
+    try {
+      for (const machine of existsSync(join(tombstone, "machine")) ? readdirSync(join(tombstone, "machine")) : []) {
+        const file = join(tombstone, "machine", machine, "capture.db");
+        if (!existsSync(file)) continue;
+        bytes += lstatSync(file).size;
+        const db = new Database(file); locks.push(db);
+        db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+        try { db.run("BEGIN IMMEDIATE"); } catch { verdict = "busy"; break; }
+        if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) { verdict = "data"; break; }
+      }
+      if (verdict === "empty" && !spoolsEmpty(tombstone)) verdict = "data";
+      if (verdict === "empty") { rmSync(tombstone, { recursive: true, force: true }); report.removed.push({ hash, bytes }); continue; }
+    } catch { verdict = "busy"; }
+    finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
+    if (verdict === "busy") { report.skipped.push({ hash, reason: "busy" }); continue; }
+    try { report.skipped.push({ hash, reason: restore(tombstone, dir) ? "restored" : "conflict" }); } catch { report.skipped.push({ hash, reason: "conflict" }); }
+  }
 }
 
 /** The same proof, tolerating the WAL and shared-memory files our own locking connection creates (no other connection can write while we hold it). */
@@ -151,7 +228,7 @@ function inspectLocked(dir: string, now: number, idleMs: number): Proof {
     const mdir = join(dir, "machine", machine);
     for (const child of readdirSync(mdir)) {
       const file = join(mdir, child);
-      if (child === "spool") { if (readdirSync(file).length) return { ok: false, reason: "pending spool" }; continue; }
+      if (child === "spool") { if (!spoolEmpty(file)) return { ok: false, reason: "pending spool" }; continue; }
       if (child === "capture.db-wal") { if (lstatSync(file).size > 0) return { ok: false, reason: "busy" }; continue; }
       if (child === "capture.db-shm" || child === "capture.db-journal") continue;
       if (child === "ingest") {

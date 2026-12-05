@@ -1691,8 +1691,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const bytes = (rows: { bytes: number }[]) => rows.reduce((total, row) => total + row.bytes, 0);
     const lines = result.dryRun
       ? [`preview (nothing removed; add --confirm): ${result.candidates.length} empty shards idle over ${result.idleHours} h, ${bytes(result.candidates)} bytes`]
-      : [`removed ${result.removed.length} empty shards, ${bytes(result.removed)} bytes`];
-    for (const row of result.dryRun ? result.candidates : result.removed) lines.push(`  ${row.hash} ${row.bytes} bytes`);
+      : [`retired ${result.retired.length} empty shards (${bytes(result.retired)} bytes; deleted by a later --confirm once still empty), deleted ${result.removed.length} earlier retired shards (${bytes(result.removed)} bytes)`];
+    for (const row of result.dryRun ? result.candidates : result.retired) lines.push(`  ${row.hash} ${row.bytes} bytes`);
     for (const row of result.skipped) lines.push(`  kept ${row.hash}: ${row.reason}`);
     if (result.dryRun && result.candidates.length) lines.push("next: amem gc --empty-shards --confirm");
     return lines.join("\n");

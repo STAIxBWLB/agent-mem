@@ -1298,14 +1298,19 @@ See [the contract and coverage tables](https://github.com/STAIxBWLB/agent-mem/bl
 
 ## Capture shard creation and empty-shard retirement (#778)
 
-`amem ingest` and the host ingest paths create a project's capture shard only when they admit a row or, for native ingest, read a source attributed to this project (whose skip state, cutoff and rotation must persist). Until then, native ingest keeps its cursors in memory and writes them through when the shard is created; a call that sees only other projects' sources persists no cursor and does at most the existing per-call work (`maxFiles` sources and `maxBytes` read). With no shard, the tour starts at the newest source, so the session that just ended is inside the window. Host ingest skips seen-state writes until the shard exists. The R2 contended path is unchanged: a writer that meets the lock spools once the shard exists.
+`amem ingest` and the host ingest paths create a project's capture shard only when they admit a row. Until then, native ingest keeps its cursors in memory. Once it reads a source attributed to this project, whose skip state, cutoff and rotation must persist, those cursors move to `<home>/ingest-pending/<shard hash>/`, outside every shard. They move into the shard's `ingest/` directory when the first row is admitted. A call that sees only other projects' sources persists nothing and does at most the existing per-call work (`maxFiles` sources and `maxBytes` read). With no cursor directory, the tour starts at the newest source, so the session that just ended is inside the window. Host ingest skips seen-state writes until the shard exists. The R2 contended path is unchanged: a writer that meets the lock spools once the shard exists.
 
 `amem gc --empty-shards` previews, and `--confirm` retires, a shard only when all of these hold:
-- its descriptor names a local key that no alias, lifecycle op or placement inventory entry names;
-- it holds only `project.json` and, per machine, `capture.db` with an empty `-wal` and its `-shm`, `config.json`, an empty `spool/` and ingest cursor files;
+- its descriptor names a local key that no alias or lifecycle op names;
+- the placement view is verified: the home is not placement-v3, or its activated inventory is proven and does not admit the key. An unproved v3 binding keeps every shard;
+- it holds only `project.json` and, per machine, `capture.db` with an empty `-wal` and its `-shm`, `config.json`, a spool holding at most an empty `.writing` directory, and ingest cursor files;
 - `capture.db` has no row, no cursor or rotation lease is held, and nothing in it changed in the last 24 hours.
 
-Confirmation takes each capture database's write lock (`BEGIN IMMEDIATE` within the capture busy timeout) and re-proves the conditions under it. A busy shard is kept with reason `busy`. The shard directory is then renamed to a `.retired-` tombstone in `projects/` (never read as a shard) and removed. No log line is written or rewritten. Preview and `--json` print shard hashes, counts and bytes only; `amem doctor` reports the count. Plain `amem gc` is unchanged.
+Confirmation takes each capture database's write lock (`BEGIN IMMEDIATE` within the capture busy timeout) and re-proves the conditions, placement included, under it. A busy shard is kept with reason `busy`. The shard is then renamed to a tombstone under `<home>/retired-shards/`, outside `projects/`.
+
+The SQLite lock does not fence spool writers. A tombstone whose spool gained a segment by the time of the rename is therefore put back at once. A later `--confirm`, at least 10 minutes after the rename, deletes a tombstone only after proving under its write lock that it is still empty. A tombstone that gained data is restored to its path, or kept and reported as `conflict` when that path was recreated.
+
+No log line is written or rewritten. Preview and `--json` print shard hashes, counts and bytes only, and `amem doctor` reports the count. Plain `amem gc` is unchanged.
 
 ## Capture hooks of a removed install (#512)
 

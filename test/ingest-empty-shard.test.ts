@@ -1,11 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ingestTranscript } from "../src/ingest.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { shardDir } from "../src/memory/shard.ts";
+import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 // #778: SessionEnd-style ingest (discovery bounded by explicit files) in a temporary home only.
@@ -53,4 +53,21 @@ test("#778: a shardless cwd reads the newest source first, admits its rows withi
   } finally { capture.close(); }
   // The cursor persisted: a second call imports nothing new.
   expect((await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [...old, own], maxFiles: 6 })).imported).toBe(0);
+});
+
+test("#778: a same-project source whose only message is before the cutoff admits nothing and creates no shard; its cursor waits outside", async () => {
+  const f = hookFixture(); clean.push(f.close);
+  const sources = join(f.root, "sources"); mkdirSync(sources);
+  const file = codexFile(sources, f.cwd, "old public note");
+  const result = await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [file], since: new Date().toISOString() });
+  expect(result.imported).toBe(0);
+  const key = memoryProjectKey(f.cwd, { repositoryIsolation: true });
+  expect(existsSync(shardDir(f.base, key))).toBe(false);
+  expect(readdirSync(join(f.base, "ingest-pending", shardKeyHash(key))).some(name => name.endsWith(".db"))).toBe(true);
+  // A later admitted row creates the shard and moves the cursors into it.
+  writeFileSync(file, readFileSync(file, "utf8") + line({ type: "response_item", timestamp: new Date().toISOString(), payload: { type: "message", id: randomUUID(), role: "user", content: [{ type: "input_text", text: "new public note" }] } }));
+  expect((await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [file] })).imported).toBeGreaterThan(0);
+  expect(existsSync(join(f.base, "ingest-pending", shardKeyHash(key)))).toBe(false);
+  const capture = new CaptureStore({ memoryDir: f.base, project: key });
+  try { expect(readdirSync(join(capture.dir, "ingest")).some(name => name.endsWith(".db"))).toBe(true); } finally { capture.close(); }
 });

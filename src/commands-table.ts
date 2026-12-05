@@ -123,7 +123,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   gc: { group: "maintenance", description: "Apply each shard's retention and cap in batches", details: "Previews without --confirm.",
     examples: ["amem gc", "amem gc --confirm --batches 10"], mutates: "confirm",
     options: { ...json("the gc result"), "--confirm": flag("Evict now; without it, preview only"), "--batches": number("Evict windows per shard (1..1000, default 1)"),
-      "--empty-shards": flag("Retire empty, idle, capture-only local-key shards instead", "Previews without --confirm; prints shard hashes, counts and bytes only (#778).") } },
+      "--empty-shards": flag("Retire empty, idle, capture-only local-key shards instead", "Previews without --confirm; prints shard hashes, counts and bytes only.") } },
   capture: { group: "read", description: "Read machine-local session capture", commands: {
     export: { description: "Export one finished capture session as JSONL",
       examples: ["amem capture export <project> --session <hash> --format jsonl --read-only"],

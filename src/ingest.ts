@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, existsSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -14,7 +14,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir } from "./memory/shard.ts";
+import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -86,18 +86,34 @@ function privateDirectory(dir: string): void {
 
 /** A transaction-owned per-source lease prevents concurrent awaited screens from regressing a cursor. */
 type Lease = { position: Position; save(value: Position): void; close(): void };
-/** #778: a cursor kept in memory until the shard exists; attach() writes its last position through a real lease and delegates from then on. */
-class MemoryLease implements Lease {
-  position: Position = blank();
-  private saved?: Position; private real?: Lease; private closed = false; private detached = false;
-  constructor(readonly name: string) {}
-  save(value: Position): void { if (this.real) this.real.save(value); else if (!this.detached) this.saved = { ...value }; }
-  close(): void { this.closed = true; this.real?.close(); }
-  attach(real: Lease | undefined): void {
-    if (!real) { this.detached = true; return; } // busy: this call's progress for that source is not kept
+/**
+ * #778: a cursor that can live in memory, in the per-project pending cursor directory or in the shard, and moves between them. bind() moves its
+ * file (when it has one) into `dir`, reopens it there and writes the last saved position through; a cursor that cannot move is detached and this
+ * call's progress for that source is not kept.
+ */
+class CursorLease implements Lease {
+  position: Position;
+  private saved?: Position; private closed = false; private detached = false;
+  constructor(readonly name: string, private real?: Lease) { this.position = real ? real.position : blank(); }
+  save(value: Position): void { this.saved = { ...value }; this.real?.save(value); }
+  close(): void { this.closed = true; this.real?.close(); this.real = undefined; }
+  bind(dir: string, from?: string): void {
+    if (this.detached) return;
+    if (this.real) { this.real.close(); this.real = undefined; }
+    if (from !== undefined && !moveCursor(from, dir, this.name)) { this.detached = true; return; }
+    const real = lease(join(dir, this.name));
+    if (!real) { this.detached = true; return; }
     if (this.saved) real.save(this.saved);
     if (this.closed) real.close(); else this.real = real;
   }
+}
+/** Moves one cursor file between private directories; false when it is mid-transaction or the destination already holds one. */
+function moveCursor(from: string, to: string, name: string): boolean {
+  const source = join(from, name), target = join(to, name);
+  if (!existsSync(source)) return true;
+  if (existsSync(`${source}-journal`) || existsSync(`${source}-wal`) || existsSync(target)) return false;
+  renameSync(source, target);
+  return true;
 }
 function lease(file: string): { position: Position; save(value: Position): void; close(): void } | undefined {
   let fd: number | undefined = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
@@ -329,7 +345,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const recordPolicyStamp = JSON.stringify(policyOptions);
     const policy = createStandalonePolicy(policyOptions);
     const scopes = new Map<string, Scope>();
-    // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation), so it creates the shard even before a row is admitted.
+    // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation) before any row is admitted, outside the shard.
     let owned = () => {};
     const guard = () => { if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
     const scopeOf = (value: unknown): Scope => {
@@ -341,26 +357,43 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (scopes.size < 64) scopes.set(value, scope);
       return scope;
     };
-    // #778: a cwd that admits nothing gets no shard. With no shard yet, cursors live in memory and are written through on the first admitted row.
-    // A call that admits nothing does at most the existing per-call work (maxFiles sources, maxBytes read) and persists no cursor.
+    // #778: the shard is created only on the first admitted row. Before that, cursors stay in memory; once a source attributed to this project is
+    // read, they move to `<home>/ingest-pending/<shard hash>/`, outside every shard, and into the shard's ingest directory when it is created.
+    // A call that sees only other projects' sources persists nothing and does at most the existing per-call work (maxFiles sources, maxBytes read).
+    // ponytail: pending cursor directories are never retired; add idle retirement to `amem gc --empty-shards` if they accumulate.
+    const pendingDir = join(base, "ingest-pending", shardKeyHash(project));
     let directory: string | undefined;
-    const pending: MemoryLease[] = [];
+    const tracked: CursorLease[] = [];
     const materialize = () => {
       capture = new CaptureStore({ memoryDir: base, project, cwd });
-      directory = join(capture.dir, "ingest"); privateDirectory(directory);
-      for (const item of pending.splice(0)) item.attach(lease(join(directory, item.name)));
+      const from = directory, target = join(capture.dir, "ingest"); privateDirectory(target);
+      directory = target;
+      for (const item of tracked) item.bind(target, from);
+      if (from !== undefined && from === pendingDir) {
+        // Cursors this call did not open move too; a conflicting or busy one stays behind and the directory is kept.
+        for (const name of readdirSync(from)) if (name.endsWith(".db")) moveCursor(from, target, name);
+        try { rmdirSync(from); } catch { /* not empty: kept */ }
+      }
     };
     if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
+    else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }
     const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
-    owned = () => { if (!capture) materialize(); };
-    const open = (name: string) => {
-      if (directory) return lease(join(directory, name));
-      const item = new MemoryLease(name); pending.push(item); return item;
+    owned = () => {
+      if (directory !== undefined) return;
+      privateDirectory(join(base, "ingest-pending")); privateDirectory(pendingDir);
+      directory = pendingDir;
+      for (const item of tracked) item.bind(pendingDir);
+    };
+    const open = (name: string): Lease | undefined => {
+      if (directory === undefined) { const item = new CursorLease(name); tracked.push(item); return item; }
+      const real = lease(join(directory, name));
+      if (!real) return undefined;
+      const item = new CursorLease(name, real); tracked.push(item); return item;
     };
     const found = options.files === undefined ? discover(kind) : { files: [...new Set(options.files)], bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
-    const shardless = !directory;
+    const shardless = directory === undefined;
     const candidates = found.files.map(file => {
       const id = hash(`${kind}\n${file}`);
       try { const stat = lstatSync(file); return { file, id, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
