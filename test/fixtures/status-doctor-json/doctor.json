@@ -103,7 +103,8 @@
           "machineLastCaptureAt": null,
           "machineRows": 0
         }
-      }
+      },
+      "emptyShards": 0
     },
     "brief": {
       "status": "ok",
