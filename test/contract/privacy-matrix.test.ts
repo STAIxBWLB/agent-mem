@@ -81,6 +81,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
   { path: "review targets", mode: "prioritized curated targets", outcome: "admin-screened", detail: "each view and the rendered receipt are screened by the current policy" },
   { path: "review walk", mode: "marked in any TTY mode", outcome: "refused", detail: "pending-candidate bodies have no MCP equivalent; never expose them as an admin receipt" },
   { path: "repo status", mode: "repository log status", outcome: "refused", detail: "repository scope crosses the current MCP surface" },
+  { path: "capture export", mode: "one opted-in finished session", outcome: "admin-screened", detail: "ordinary CLI capture export screens each portable row with current policy" },
   { path: "project export", mode: "write bundle outside home", outcome: "refused", detail: "cross-project export is outside MCP" },
   { path: "alias list", mode: "alias history", outcome: "refused", detail: "alias metadata outside MCP" },
   { path: "list", mode: "--history/--as-of/filters beyond MCP", outcome: "refused", detail: "only the MCP timeline argument subset is exposed" },

@@ -117,6 +117,25 @@ Discovery throws if a readable store's index is still stale after refresh, inclu
 
 Pages are live. A write behind the cursor appears on a later sweep starting from the beginning. Restart from the beginning with a newly bound store if the profile, project or aliases change. Before acting, the host rechecks board identity, approval, privacy, entry presence and settlement. The host decides whether to settle each key.
 
+### Finished-session capture export (#772)
+
+`amem capture export <project> --session <hash> --format jsonl --read-only` emits one session from the current machine's canonical project shard. Run from that project with its key listed in the home configuration's `captureExportProjects`. Only the machine configuration can opt in. The command preserves the machine and repository privacy screens and does not read other machines, other projects or archived alias shards.
+
+The session is a 16-character lowercase hexadecimal capture session key. The latest activity row must be a main-session `SessionEnd` from the same agent. `Stop` closes a turn. It cannot establish session finality by itself, even when it is the latest row. Derived `Title`, `Recap`, `Compact` and `Record` rows after `SessionEnd` do not reopen it. Importers without a persisted `SessionEnd` cannot prove a finished session.
+
+Rows are in ascending native row-ID order. Each JSON line has schema `agent-mem.capture-read-only-export/v1`, type `capture`, `rowId`, `contentHash`, `project`, `machineId`, `session`, `at`, `agent`, `event`, `tool`, `paths`, `status`, `excerpt`, optional `subagent: true` and `privacyTier`. The row ID is SHA-256 over the canonical JSON array of the schema, machine, project, session, native row ID and timestamp. `contentHash` is SHA-256 over canonical JSON of the exported fields excluding `schema`, `type`, `rowId` and `contentHash`. The configured policy withholds rows containing PII and other denied content. Every admitted row is `private` and must remain on-prem.
+
+The final JSON line uses the same schema and type `trailer`, with `incomplete`, `exported` and `withheld`. Withheld rows expose counts only. Incomplete reads exit 1 and emit a trailer with both counts zero and a `reason`. Complete reads exit 0. Refusals such as missing opt-in or invalid flags use the CLI error path.
+
+- `absent` means the machine, capture DB or session has no retained rows.
+- `session-open` means the retained activity has no matching terminal marker. Wait for `SessionEnd` before retrying.
+- `pending-wal` means the SQLite source has an active journal or pending WAL frames. Let writers close and retry.
+- `stale` means capture is still queued or the source changed during the read. Let capture replay finish and retry.
+- `bounds` means the database is larger than 512 MiB, the session has over 1,000 rows, or the output exceeds 4 MiB.
+- `unprovable` means the capture layout, row shapes or project state could not be verified. Run `amem doctor` to inspect the home.
+
+Capture databases open only as SQLite `immutable=1` and the command checks metadata for source changes before returning rows. It never creates or refreshes a store, acquires a lease, replays a spool, evicts capture, or writes into the memory home.
+
 ### Read-only curated lookup (#680)
 
 On host API v1, check `typeof readCuratedEntries === "function"` on the package root; its presence is the capability signal. `readCuratedEntries(base, ids, { policy, includeArchived?, maxRows? })` resolves `{ entries: Map<id, View>, incomplete: boolean }` for at most 256 ids (`READ_CURATED_MAX_IDS`; `maxRows` 1..256, default 256). A `mem:` prefix is accepted.

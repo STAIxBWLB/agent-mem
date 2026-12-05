@@ -1711,6 +1711,20 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return options["--json"] ? JSON.stringify({ kept: { previousKey: line.prev, key: line.key, at: line.at }, file: rootsLogPath(home) }, null, 2)
       : `kept ${line.key} apart from ${line.prev} for this directory; the notice stops. To join them later: ${transition.aliasCommand}`;
   }
+  if (sub === "capture") {
+    const session = options["--session"];
+    if (typeof session !== "string" || !/^[0-9a-f]{16}$/.test(session) || options["--format"] !== "jsonl" || options["--read-only"] !== true)
+      throw new CommandUsageError("usage: amem capture export <project> --session <hash> --format jsonl --read-only");
+    const { CaptureExportRefusal, exportCaptureSession } = require("./memory/capture-export.ts") as typeof import("./memory/capture-export.ts");
+    try {
+      const result = exportCaptureSession(parsed.positionals[0]!, session, { base: memoryHome(), cwd: policyCwd });
+      if (result.incomplete) context.onExitCode?.(EXIT.fail);
+      return result.jsonl;
+    } catch (error) {
+      if (actor === "agent" && error instanceof CaptureExportRefusal) throw new AgentUsageError(error.message);
+      throw error;
+    }
+  }
   if (sub === "project") {
     const op = parsed.path[1]!, [requested] = parsed.positionals;
     if (!requested) throw new Error(`usage: amem project ${op} <key>`);

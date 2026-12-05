@@ -17,7 +17,7 @@ export const CONFIG_FILE = "amem.config.json";
 export const REPO_CONFIG_DIR = ".amem";
 export const REPO_CONFIG_FILE = "config";
 const MAX_CONFIG_BYTES = 64 * 1024;
-const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement", "decide"] as const;
+const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement", "decide", "captureExportProjects"] as const;
 const REPO_KEYS = ["denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "records"] as const;
 
 export interface RecordKindShadowSettings { recordKind?: "off" | "shadow"; endpoint?: string }
@@ -46,6 +46,8 @@ export interface AmemConfig {
   capturePaths?: number;
   /** The capture tier's own R6 bounds. Machine file only (a repository cannot widen the machine's disk use). */
   capture: { capMb?: number; retentionDays?: number };
+  /** Explicit machine-only project allowlist for portable session capture export. */
+  captureExportProjects?: string[];
   /** Exact non-GitHub remote URLs the person attests are private (#420). A statement, not a check. Machine file only. */
   privateRemotes?: string[];
   /** #578 Q2 (owner choice c): opt-in for a sync-run placement checkpoint at the journal-objects bound. Machine file only; absent means off. */
@@ -127,6 +129,8 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
     for (const url of remotes) if (/^\s*(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]*@)?github\.com(?:[:/]|$)/i.test(url) || /\/\/[^/@]*:[^/@]*@/.test(url)) return fail(label, "privateRemotes lists a GitHub URL or a URL with a password; GitHub visibility is asked of GitHub, and credentials never belong in this file");
     out.privateRemotes = remotes;
   }
+  if (body.captureExportProjects !== undefined)
+    out.captureExportProjects = listOf(body.captureExportProjects, "captureExportProjects", label);
   if (body.capture !== undefined) {
     const capture = body.capture;
     if (!capture || typeof capture !== "object" || Array.isArray(capture) || Object.keys(capture).some(key => !["capMb", "retentionDays"].includes(key))) return fail(label, "capture takes only capMb and retentionDays");
@@ -206,6 +210,7 @@ export function loadAmemConfig(base: string, repoRoot?: string): LoadedConfig {
   if (denyPaths.length > 64) fail(machinePath, "denyPaths and the repository's denyPaths name more than 64 entries together");
   if (piiPatterns.length > 64) fail(machinePath, "piiPatterns and the repository's piiPatterns name more than 64 entries together");
   const config: AmemConfig = { denyPaths, piiPatterns, capture: { ...(machine?.capture ?? {}) } };
+  if (machine?.captureExportProjects !== undefined) config.captureExportProjects = machine.captureExportProjects;
   if (machine?.decide !== undefined) config.decide = { ...machine.decide };
   if (machine?.review !== undefined) config.review = { ...machine.review };
   if (machine?.home !== undefined) config.home = machine.home;
