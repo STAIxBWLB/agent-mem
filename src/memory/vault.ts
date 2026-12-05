@@ -1,5 +1,7 @@
+import { validateVaultSelection } from "./vault-selection.ts";
 import { validVaultPath } from "./generation.ts";
 import { createStandalonePolicy, type MemoryPolicy } from "./policy.ts";
+import type { VaultCandidatesAll } from "./cross-project.ts";
 import type { MemoryStore, View, VaultEntry } from "./store.ts";
 import { label, PLAIN, singleLine, type Style } from "./style.ts";
 
@@ -9,8 +11,7 @@ export { vaultLinkId, validVaultPath, validateVaultLinkRow, type VaultLinkRow, t
 const invalid = (): never => { throw new Error("invalid vault link or unavailable exact entry"); };
 
 function selection(options: VaultSelection): MemoryPolicy {
-  if (!options || typeof options.project !== "string" || !options.project.trim() || options.project.length > 400
-    || !options.policy || typeof options.policy.screen !== "function" || options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 200)) throw new Error("invalid startup-bound vault selection");
+  validateVaultSelection(options);
   return createStandalonePolicy({ host: options.policy });
 }
 function durable(view: View): boolean {
@@ -21,7 +22,7 @@ function durable(view: View): boolean {
   return !/(?:\b(?:task|ticket)\s*#?\d+\b[^\n]*(?:completed|done|in.progress|blocked|checkpoint)|\b(?:review|ci|checks?|pipeline|build)\s*(?::|-)?\s*(?:is\s+)?(?:approved|passed|green|failed|pending|rejected)|\b(?:pr|pull request)\s*#?\d+\b[^\n]*(?:merged|closed|approved|opened|ready)|\b(?:task progress|review verdict|pr status|ci status|working on|progress checkpoint)\b)/i.test(text);
 }
 
-/** Policy runs over every startup-project value before durable selection, ordering, limit or returned counts. */
+/** Policy runs over every live long-tier candidate before status-text exclusion, ordering, limits or returned counts. */
 export async function vaultCandidates(store: MemoryStore, options: VaultSelection): Promise<View[]> {
   const policy = selection(options), visible: VaultEntry[] = [];
   for (const entry of store.vaultEntries(options.project)) if (await policy.screen(entry.view)) visible.push(entry);
@@ -47,6 +48,7 @@ export function vaultCandidatesText(rows: readonly View[], s: Style = PLAIN): st
 export function vaultCandidatesAllText(result: {
   crossedProjects: boolean;
   projects: readonly { project: string; candidates: readonly View[] }[];
+  skipped?: VaultCandidatesAll["skipped"];
 }, s: Style = PLAIN): string {
   const count = result.projects.reduce((sum, group) => sum + group.candidates.length, 0);
   return [
@@ -56,6 +58,7 @@ export function vaultCandidatesAllText(result: {
       const title = singleLine(row.title ?? "(untitled)").slice(0, 120);
       return `  ${label(s, "attention")} ${singleLine(group.project)}: ${row.id}  ${row.kind}  ${title}`;
     })),
+    ...(result.skipped ?? []).map(row => `  ${label(s, "skipped")} ${singleLine(row.project)}: ${row.cause}. ${row.remedy}`),
     `Next action: ${count ? (result.crossedProjects ? "open the candidate's source repository, then review it with amem show <id> before recording it in your vault" : "open the source repository, then review a candidate with amem show <id> before recording it in your vault") : "none; no screened durable candidates are available"}`,
   ].join("\n");
 }

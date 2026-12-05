@@ -401,16 +401,18 @@ export class MemoryStore {
   vaultEntries(project: string): VaultEntry[] {
     if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
     this.withDeferredPromotions(() => this.ensureFresh());
-    const scanLimit = 5000;
-    const own = this.db.query("SELECT id FROM entries WHERE project IN (SELECT value FROM json_each(?)) LIMIT ?").all(JSON.stringify(this.scopeKeys(project)), scanLimit + 1) as { id: string }[];
-    if (own.length > scanLimit) throw new Error("vault scan budget exceeded; refine the store before retrying");
-    const overlay = new Map([...(this.userOverlay?.vaultEntries(project) ?? []), ...this.aliasStores.flatMap(store => store.vaultEntries(store.profile.shardKey!))].map(entry => [entry.view.id, entry.rowHash]));
-    if (new Set([...own.map(row => row.id), ...overlay.keys()]).size > scanLimit) throw new Error("vault scan budget exceeded; refine the store before retrying");
-    const authored = this.generationIndex?.vaultWitnesses(own.map(row => row.id));
-    return this.views(false, { project }).filter(view => view.project === project).map(view => {
-      // A shared-v1 read cannot record links and needs no authored witness or new index field.
-      const rowHash = this.generationIndex ? authored?.get(view.id) ?? overlay.get(view.id) : "";
-      if (rowHash === undefined) throw new Error("authored vault entry witness unavailable");
+    const views = this.views(false, { project, tier: "long", vaultOnly: true }).filter(view => view.project === project);
+    const witnesses = new Map<string, string>();
+    if (this.generationIndex) {
+      const ids = views.map(view => view.id);
+      for (const store of this.readStores()) {
+        for (const [id, hash] of store.generationIndex?.vaultWitnesses(ids) ?? []) if (!witnesses.has(id)) witnesses.set(id, hash);
+      }
+    }
+    return views.map(view => {
+      // A shared-v1 read cannot record links and needs no authored witness.
+      const rowHash = this.generationIndex ? witnesses.get(view.id) : "";
+      if (rowHash === undefined) throw new Error("Authored vault entry witness unavailable. Run amem rebuild and retry amem vault-candidates.");
       return { view, rowHash };
     });
   }
@@ -1255,14 +1257,14 @@ export class MemoryStore {
    * prune. Lifecycle relations still fold globally; SQL selects full rows before View/JSON materialization.
    * ponytail: lifecycle metadata is still scanned on every read; measure before adding a revision cache.
    */
-  private views(expired = false, selection?: Filter & { ids?: string[] }, expiredOnly = false): View[] {
+  private views(expired = false, selection?: Filter & { ids?: string[]; vaultOnly?: true }, expiredOnly = false): View[] {
     // Metadata, ops and candidate bodies must describe one WAL snapshot, even if another process indexes a copy.
     const read = () => this.viewRows(expired, selection, expiredOnly);
     const nest = (stores: MemoryStore[]): View[] => stores.length ? stores[0]!.db.transaction(() => nest(stores.slice(1))).deferred() : read();
     return nest(this.readStores());
   }
 
-  private viewRows(expired: boolean, selection: (Filter & { ids?: string[] }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection): View[] {
+  private viewRows(expired: boolean, selection: (Filter & { ids?: string[]; vaultOnly?: true }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection): View[] {
     const now = projection?.now ?? this.now(), selecting = selection !== undefined || expiredOnly;
     const pruned = projection?.pruned ?? (this.generationIndex ? new Set((this.readRows("SELECT id FROM generation_targets") as { id: string }[]).map(row => row.id)) : undefined);
     if (!projection && this.generationIndex) this.generationIndex.pruned = new Set((this.db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id));
@@ -1293,10 +1295,12 @@ export class MemoryStore {
         if (selection.project) {
           // The exact-key form is unchanged unless a reconciled read widens it (#27).
           const keys = this.scopeKeys(selection.project);
-          if (keys.length === 1) { where.push("(project = ? OR scope = 'shared')"); bind.push(selection.project); }
+          if (selection.vaultOnly) { where.push("project IN (SELECT value FROM json_each(?))"); bind.push(JSON.stringify(keys)); }
+          else if (keys.length === 1) { where.push("(project = ? OR scope = 'shared')"); bind.push(selection.project); }
           else { where.push("(project IN (SELECT value FROM json_each(?)) OR scope = 'shared')"); bind.push(JSON.stringify(keys)); }
         }
         if (selection.ids) ids(selection.ids, false);
+        if (selection.vaultOnly) where.push("expires IS NULL AND kind IN ('decision', 'finding', 'contract', 'fail')");
         if (selection.tier) {
           if (demoted.size) { where.push("CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'short' ELSE tier END = ?"); bind.push(JSON.stringify([...demoted.keys()]), selection.tier); }
           else { where.push("tier = ?"); bind.push(selection.tier); }

@@ -13,6 +13,7 @@ import { PROMOTED_KINDS, type Entry } from "./store.ts";
 import { InspectionBoundError, type InspectionBound } from "./inspection-bound.ts";
 import { InspectionStreamError, readInspectionRow, visitInspectionFile, type InspectionLocation } from "./inspection-stream.ts";
 
+const VAULT_READ_PAGE = 128;
 const FOREIGN_TABLES = ["generation_foreign_inputs", "generation_foreign_rows", "generation_foreign_targets"] as const;
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const fail = (): never => { throw new Error("generation input unavailable or changed; person inspection required"); };
@@ -467,16 +468,32 @@ export class GenerationIndex {
   }
 
   vaultWitnesses(ids: readonly string[]): Map<string, string> {
-    if (ids.length > 5000) throw new Error("vault scan budget exceeded");
-    return new Map((this.options.db.query("SELECT id,line FROM generation_rows WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids)) as { id: string; line: string }[])
-      .map(row => [row.id, hashJSON(JSON.parse(row.line))]));
+    const witnesses = new Map<string, string>();
+    const read = this.options.db.query("SELECT id,line FROM generation_rows WHERE id IN (SELECT value FROM json_each(?))");
+    for (let start = 0; start < ids.length; start += VAULT_READ_PAGE) {
+      const rows = read.all(JSON.stringify(ids.slice(start, start + VAULT_READ_PAGE))) as { id: string; line: string }[];
+      for (const row of rows) witnesses.set(row.id, hashJSON(JSON.parse(row.line)));
+    }
+    return witnesses;
   }
+
   vaultLinks(project: string): VaultLink[] {
-    const rows = this.options.db.query("SELECT l.id,l.target,l.row_hash AS rowHash,l.project,l.path,l.at,r.line FROM generation_vault_links l JOIN generation_rows r ON r.id=l.target WHERE l.project=? ORDER BY l.at,l.id LIMIT 5001").all(project) as (VaultLink & { line: string })[];
-    if (rows.length > 5000) throw new Error("vault scan budget exceeded");
-    return rows
-      .filter(row => { const note = JSON.parse(row.line) as Entry; return note.op === "note" && note.project === row.project && hashJSON(note) === row.rowHash; })
-      .map(({ line: _line, ...row }) => row);
+    return this.options.db.transaction(() => {
+      const result: VaultLink[] = [];
+      let afterId = "";
+      const read = this.options.db.query(`SELECT l.id,l.target,l.row_hash AS rowHash,l.project,l.path,l.at,r.line
+        FROM generation_vault_links l JOIN generation_rows r ON r.id=l.target
+        WHERE l.project=? AND l.id>? ORDER BY l.id LIMIT ?`);
+      for (;;) {
+        const rows = read.all(project, afterId, VAULT_READ_PAGE) as (VaultLink & { line: string })[];
+        for (const { line, ...link } of rows) {
+          const note = JSON.parse(line) as Entry;
+          if (note.op === "note" && note.project === link.project && hashJSON(note) === link.rowHash) result.push(link);
+        }
+        if (rows.length < VAULT_READ_PAGE) return result.sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id));
+        afterId = rows[rows.length - 1]!.id;
+      }
+    }).deferred();
   }
   authoredNote(id: string): Entry | undefined {
     const found = this.options.db.query("SELECT line FROM generation_rows WHERE id=? AND own=1").get(id) as { line: string } | null;

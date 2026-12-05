@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.
+
 ## 0.51.0
 
 ### Added

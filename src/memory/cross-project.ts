@@ -1,10 +1,11 @@
 import { captureSearch } from "./search-fts.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
-import { openCuratedForRead } from "./curated-read.ts";
+import { assertCuratedCatalogReadable, openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import type { SearchHit, View } from "./store.ts";
+import { validateVaultSelection } from "./vault-selection.ts";
 import { vaultCandidates } from "./vault.ts";
 
 /**
@@ -58,19 +59,32 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
   return { crossedProjects: true, projects: projects.sort(), hits: hits.slice(0, limit), engine };
 }
 
-export interface VaultCandidatesAll { crossedProjects: boolean; projects: { project: string; candidates: View[] }[] }
+export interface VaultCandidatesAll {
+  crossedProjects: boolean;
+  projects: { project: string; candidates: View[] }[];
+  skipped?: { project: string; cause: "curated-unavailable"; remedy: string }[];
+}
 
 export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPolicy; project?: string; limit?: number; includeArchived?: boolean }): Promise<VaultCandidatesAll> {
   const shards = readableProjects(base, opts).filter(shard => opts.project === undefined || shard.key === opts.project);
   if (opts.project !== undefined && !shards.length) throw new Error(`no readable project shard for ${opts.project}`);
-  const projects: { project: string; candidates: View[] }[] = [];
-  for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
-    const store = openCuratedForRead(base, shard.key);
-    if (!store) continue;
-    try {
-      const candidates = await vaultCandidates(store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) });
-      if (candidates.length) projects.push({ project: shard.key, candidates });
-    } finally { store.close(); }
+  if (shards.length) {
+    // Keep shared admission and caller errors distinct from an individual project read failure.
+    validateVaultSelection({ ...opts, project: opts.project ?? shards[0]!.key });
+    assertCuratedCatalogReadable(base);
   }
-  return { crossedProjects: opts.project === undefined, projects };
+  const projects: VaultCandidatesAll["projects"] = [], skipped: NonNullable<VaultCandidatesAll["skipped"]> = [];
+  for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
+    try {
+      const store = openCuratedForRead(base, shard.key);
+      if (!store) continue;
+      let candidates: View[];
+      try { candidates = await vaultCandidates(store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); }
+      finally { store.close(); }
+      if (candidates.length) projects.push({ project: shard.key, candidates });
+    } catch {
+      skipped.push({ project: shard.key, cause: "curated-unavailable", remedy: "Open this project and run amem doctor." });
+    }
+  }
+  return { crossedProjects: opts.project === undefined, projects, ...(skipped.length ? { skipped } : {}) };
 }
