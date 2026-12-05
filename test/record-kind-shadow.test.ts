@@ -13,7 +13,7 @@ const decision = (id: string, choice: string | null = "finding", error?: string)
 });
 function home() { return mkdtempSync(join(tmpdir(), "amem-record-kind-shadow-")); }
 
-test("question has only record text, current kind and the five choices; sidecar stores only decision ids", async () => {
+test("question has only record text, current kind and the five choices; sidecar stores only decision ids and recorded kinds", async () => {
   const base = home(), calls: { url: string; init: RequestInit; body: Record<string, unknown> }[] = [];
   const fetcher: RecordKindShadowFetcher = async (input, init) => {
     const url = String(input), body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -43,13 +43,13 @@ test("question has only record text, current kind and the five choices; sidecar 
     const directory = join(base, ".record-kind-shadow"), files = readdirSync(directory);
     expect(files.sort()).toEqual([candidate(1) + ".json", candidate(2) + ".json", "status.json"]);
     const saved = readFileSync(join(directory, candidate(1) + ".json"), "utf8");
-    expect(JSON.parse(saved)).toEqual({ decisionId: candidate(99).slice(0, 32) });
+    expect(JSON.parse(saved)).toEqual({ decisionId: candidate(99).slice(0, 32), kind: "fix" });
     expect(lstatSync(join(directory, candidate(1) + ".json")).mode & 0o777).toBe(0o600);
     expect(lstatSync(directory).mode & 0o777).toBe(0o700);
     expect(readRecordKindShadowStatus(base, true)).toMatchObject({ lastRun: { sent: 2, abstained: 0, failed: 0, skipped: 0 } });
-    expect(await postRecordKindLabel(base, settings, candidate(1), "finding", fetcher)).toBe(true);
-    expect(JSON.parse(String(calls[2]!.init.body))).toEqual({ id: candidate(99).slice(0, 32), label: "finding" });
-    expect(await postRecordKindLabel(base, settings, candidate(1), "finding", fetcher)).toBeUndefined();
+    expect(await postRecordKindLabel(base, settings, candidate(1), "accepted", fetcher)).toBe(true);
+    expect(JSON.parse(String(calls[2]!.init.body))).toEqual({ id: candidate(99).slice(0, 32), label: "fix" });
+    expect(await postRecordKindLabel(base, settings, candidate(1), "accepted", fetcher)).toBeUndefined();
     expect(calls).toHaveLength(3);
   } finally { rmSync(base, { recursive: true, force: true }); }
 });

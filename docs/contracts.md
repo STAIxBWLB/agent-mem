@@ -1246,7 +1246,7 @@ On a `push` to main, the `check` decision job looks up the single merged PR whos
 
 The machine-local `decide.recordKind` setting opts into the [adec shadow contract](configuration.md#record-kind-shadow). Only candidates queued from existing Records during consolidation are eligible. Both the source and candidate pass the current policy, and the outbound record text passes the standalone screen again. Policy-declined, private and PII-flagged records never enter the request. The loopback request uses the record text, the five kind choices, the existing kind and an optional Korean-language tag. The answer is evidence for adec alone. The queue and curated log remain authoritative for review.
 
-A private, local-only association holds only the candidate ID and adec decision ID. It is outside sync and project exports. After a local review outcome commits, its optional label reports the accepted kind or `rejected` to adec. Failed labels add a count to review output and preserve the committed outcome. Association orphan retention and the network budget are bounded. Hooks, capture and `amem mcp` do not load the client.
+A private, local-only association holds only the candidate ID, adec decision ID and original Record kind. It is outside sync and project exports. After a local review outcome commits, its optional label reports the original Record kind for acceptance or editing and `rejected` for rejection. A `fix` Record still labels as `fix` when its curated note is a finding. Failed labels add a count to review output and preserve the committed outcome. Association orphan retention and the network budget are bounded. Hooks, capture and `amem mcp` do not load the client.
 
 ## Contracts
 

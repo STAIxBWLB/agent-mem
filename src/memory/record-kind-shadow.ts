@@ -77,9 +77,12 @@ function atomicWrite(directory: string, file: string, bytes: Buffer): void {
   }
 }
 
+type Association = { decisionId: string; kind: RecordKind };
+const isRecordKind = (value: unknown): value is RecordKind => OPTIONS.some(kind => kind === value);
+
 const associationExists = Symbol("association already exists");
-function writeAssociation(directory: string, candidateId: string, decisionId: string): void {
-  const path = join(directory, candidateId + ".json"), bytes = Buffer.from(JSON.stringify({ decisionId }) + "\n");
+function writeAssociation(directory: string, candidateId: string, association: Association): void {
+  const path = join(directory, candidateId + ".json"), bytes = Buffer.from(JSON.stringify(association) + "\n");
   let fd: number;
   try { fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") throw associationExists; throw shadowFailure; }
@@ -98,7 +101,7 @@ function endpoint(settings: RecordKindShadowSettings): string | undefined {
   return isRecordKindLoopback(value) ? value : undefined;
 }
 
-function association(home: string, candidateId: string): string | undefined {
+function association(home: string, candidateId: string): Association | undefined {
   if (!CANDIDATE_ID.test(candidateId)) return;
   const directoryPath = join(home, DIRECTORY);
   if (!lstatSync(directoryPath, { throwIfNoEntry: false })) return;
@@ -107,8 +110,9 @@ function association(home: string, candidateId: string): string | undefined {
   const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(file.bytes));
   if (!value || typeof value !== "object" || Array.isArray(value)) throw shadowFailure;
   const row = value as Record<string, unknown>;
-  if (Object.keys(row).join(",") !== "decisionId" || typeof row.decisionId !== "string" || !DECISION_ID.test(row.decisionId)) throw shadowFailure;
-  return row.decisionId;
+  if (Object.keys(row).sort().join(",") !== "decisionId,kind" || typeof row.decisionId !== "string"
+    || !DECISION_ID.test(row.decisionId) || !isRecordKind(row.kind)) throw shadowFailure;
+  return { decisionId: row.decisionId, kind: row.kind };
 }
 
 function pruneAssociations(directory: string): void {
@@ -208,9 +212,10 @@ export function recordKindShadow(home: string, settings: RecordKindShadowSetting
     async observe(candidateId, record) {
       if (finished) return;
       if (!storageAvailable) { counts.failed++; return; }
-      if (!CANDIDATE_ID.test(candidateId) || !OPTIONS.includes(record.kind as RecordKind) || !record.text
+      const kind = record.kind;
+      if (!CANDIDATE_ID.test(candidateId) || !isRecordKind(kind) || !record.text
         || Buffer.byteLength(record.text) > 3000) { counts.skipped++; return; }
-      let known: string | undefined;
+      let known: Association | undefined;
       try { known = association(home, candidateId); } catch { /* no mapping means no shadow label */ }
       if (known) { counts.skipped++; return; }
       const at = now(); started ??= at;
@@ -227,7 +232,7 @@ export function recordKindShadow(home: string, settings: RecordKindShadowSetting
         }
         const directory = safeDirectory(home, true);
         try {
-          writeAssociation(directory, candidateId, decision.id);
+          writeAssociation(directory, candidateId, { decisionId: decision.id, kind });
           pruneAssociations(directory);
         } catch (error) {
           if (error === associationExists) counts.skipped++;
@@ -246,16 +251,16 @@ export function recordKindShadow(home: string, settings: RecordKindShadowSetting
 }
 
 /** Post an outcome only after the caller has committed the corresponding local decision. Consume the id first to prevent retries. */
-export async function postRecordKindLabel(home: string, settings: RecordKindShadowSettings, candidateId: string, label: string,
+export async function postRecordKindLabel(home: string, settings: RecordKindShadowSettings, candidateId: string, outcome: "accepted" | "rejected",
   fetcher: RecordKindShadowFetcher = fetch as RecordKindShadowFetcher): Promise<boolean | undefined> {
   const base = endpoint(settings);
   if (settings.recordKind !== "shadow" || !base) return;
-  if (!CANDIDATE_ID.test(candidateId) || ![...OPTIONS, "rejected"].includes(label)) return false;
-  let decision: string | undefined;
+  if (!CANDIDATE_ID.test(candidateId) || (outcome !== "accepted" && outcome !== "rejected")) return false;
+  let decision: Association | undefined;
   try { decision = association(home, candidateId); } catch { return false; }
   if (!decision) return;
   try { unlinkSync(join(safeDirectory(home), candidateId + ".json")); } catch { return false; }
-  try { await postJson(fetcher, base + "/v1/shadow/label", { id: decision, label }, CALL_TIMEOUT_MS); return true; }
+  try { await postJson(fetcher, base + "/v1/shadow/label", { id: decision.decisionId, label: outcome === "accepted" ? decision.kind : "rejected" }, CALL_TIMEOUT_MS); return true; }
   catch { return false; }
 }
 

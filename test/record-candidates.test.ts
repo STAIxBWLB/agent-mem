@@ -263,7 +263,7 @@ test("record-kind shadow is opt-in, receives only raw kind/text, and leaves cand
     const candidateId = enabled.candidates.find(row => row.action.startsWith("record:"))!.id;
     expect(readRecordKindShadowStatus(shadowed.root, true)).toMatchObject({ lastRun: { sent: 1, failed: 0, abstained: 0 } });
     const sidecar = JSON.parse(readFileSync(join(shadowed.root, ".record-kind-shadow", candidateId + ".json"), "utf8"));
-    expect(sidecar).toEqual({ decisionId: "e".repeat(32) });
+    expect(sidecar).toEqual({ decisionId: "e".repeat(32), kind: "fix" });
     expect(enabled.candidates).toEqual(old.candidates);
     expect(fileBytes(join(baseline.root, "candidates.db"), "candidates.db")).toEqual(fileBytes(join(shadowed.root, "candidates.db"), "candidates.db"));
     expect(fileBytes(shadowed.capture.dir, "capture")).toEqual(captureBefore);

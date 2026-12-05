@@ -63,6 +63,7 @@ test("review commits every Record label locally first and counts a failed label"
     { kind: "finding", text: "Edit this candidate's text", file: "edit" },
     { kind: "decision", text: "Walk rejection candidate", file: "walk-r" },
     { kind: "contract", text: "Walk acceptance candidate", file: "walk-a" },
+    { kind: "fix", text: "Walk edit fixture symptom -> Walk edit remedy", file: "walk-fix" },
   ] as const;
   try {
     process.env.AMEM_HOME = f.base;
@@ -100,7 +101,7 @@ test("review commits every Record label locally first and counts a failed label"
     const received = (i: number) => labels.find(label => label.id === decisions.get(records[i]!.text));
     failId = decisions.get(records[0].text);
     expect(JSON.parse(await cli(["review", "accept", id(0), "--json"]))).toMatchObject({ candidateId: id(0), shadowLabelFailed: 1 });
-    expect(received(0)).toMatchObject({ label: "finding", status: "accepted" });
+    expect(received(0)).toMatchObject({ label: "fix", status: "accepted" });
     expect(JSON.parse(await cli(["review", "accept", id(0), "--json"]))).toMatchObject({ alreadyAccepted: true });
     expect(labels).toHaveLength(1);
     await cli(["review", "reject", id(1)]);
@@ -115,15 +116,16 @@ test("review commits every Record label locally first and counts a failed label"
     const remaining = new CandidateStore({ memoryDir: f.base });
     let answers: string[];
     try {
-      answers = remaining.list({ project: f.project, status: "pending" }).reverse().map(row => row.id === id(4) ? "e" : row.id === id(5) ? "r" : "a");
+      answers = remaining.list({ project: f.project, status: "pending" }).reverse().map(row => row.id === id(4) || row.id === id(7) ? "e" : row.id === id(5) ? "r" : "a");
     } finally { remaining.close(); }
-    expect(answers).toHaveLength(3);
+    expect(answers).toHaveLength(4);
     const walked = await runCli(["review", "walk"], { cwd: f.cwd, env, stdinTTY: true, write() {},
       prompt: () => answers.shift() ?? "q", edit: () => "Independent reviewed note" });
-    expect(walked).toContain("accepted 1, edited 1, rejected 1");
+    expect(walked).toContain("accepted 1, edited 2, rejected 1");
     expect(received(4)).toMatchObject({ label: "finding", status: "rejected" });
     expect(received(5)).toMatchObject({ label: "rejected", status: "rejected" });
     expect(received(6)).toMatchObject({ label: "contract", status: "accepted" });
+    expect(received(7)).toMatchObject({ label: "fix", status: "rejected" });
     expect(labels).toHaveLength(records.length);
     const status = JSON.parse(await cli(["status", "--json"]));
     expect(status.recordKindShadow).toEqual({ mode: "shadow", lastRun: { sent: records.length, abstained: 0, failed: 0, skipped: 0 } });

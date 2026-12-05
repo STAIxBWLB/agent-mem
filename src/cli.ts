@@ -1252,17 +1252,20 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
     let overlapStore: MemoryStore | undefined;
-    const recordKindLabelFailure = async (candidateId: string, label: string): Promise<number> => {
+    const recordKindLabelFailure = async (candidateId: string, outcome: "accepted" | "rejected"): Promise<number> => {
       try {
         const settings = loadAmemConfig(candidates.dir).config.decide;
         if (settings?.recordKind !== "shadow") return 0;
         const { postRecordKindLabel } = await import("./memory/record-kind-shadow.ts");
-        return await postRecordKindLabel(candidates.dir, settings, candidateId, label) === false ? 1 : 0;
+        return await postRecordKindLabel(candidates.dir, settings, candidateId, outcome) === false ? 1 : 0;
       } catch { return 1; }
     };
+    const shadowLabelNote = (failed: number) => failed
+      ? `\n${failed} record-kind shadow ${failed === 1 ? "label" : "labels"} failed. Check that adec is running at decide.endpoint. Run amem status for the last run.`
+      : "";
     const reviewReceipt = (receipt: object, text: string, failed: number) => options["--json"]
       ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
-      : text + (failed ? `\n${failed} record-kind shadow label failed.` : "");
+      : text + shadowLabelNote(failed);
     try {
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
@@ -1410,12 +1413,12 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
               try { noteAdd(store, project, editedKind === "fail" ? { kind: "fail", tier: "long", scope: "project", fail: parseFailTemplate(edited), ...(input.kind === "memory" && input.title ? { title: input.title } : {}) } : { kind: editedKind, tier: "long", scope: "project", text: edited, ...(input.kind === "memory" && input.title ? { title: input.title } : {}) }, standalone); }
               finally { store.close(); }
               candidates.reject(candidate.id, { project, actor, verdict: "public" }); done.edited++;
-              shadowLabelFailed += await recordKindLabelFailure(candidate.id, editedKind);
+              shadowLabelFailed += await recordKindLabelFailure(candidate.id, "accepted");
             } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
           } else done.skipped++;
         }
         return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`
-          + (shadowLabelFailed ? `\n${shadowLabelFailed} record-kind shadow label(s) failed.` : "");
+          + shadowLabelNote(shadowLabelFailed);
       }
       if (sub === "list") {
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
@@ -1466,9 +1469,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           },
         });
         const input = candidate.input;
-        const kind = input.kind === "fail" && input.record ? "fail"
-          : input.kind === "memory" && input.record ? input.noteKind ?? "decision" : undefined;
-        const failed = kind ? await recordKindLabelFailure(id!, kind) : 0;
+        const isRecord = (input.kind === "fail" || input.kind === "memory") && input.record !== undefined;
+        const failed = isRecord ? await recordKindLabelFailure(id!, "accepted") : 0;
         return reviewReceipt(result, `accepted candidate ${id} as ${input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`, failed);
       } finally { store.close(); }
     } finally { overlapStore?.close(); candidates.close(); }
