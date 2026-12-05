@@ -215,7 +215,7 @@ test('real aggregate CLI fails missing decision and malformed needs and succeeds
   }
 });
 
-test('workflow retains required names, conservative job conditions and install-free light checks', async () => {
+test('workflow retains required names and installs docs tools only for light checks', async () => {
   const workflow = Bun.YAML.parse(await Bun.file(new URL('../.github/workflows/check.yml', import.meta.url)).text()) as {
     on: Record<string, unknown>; jobs: Record<string, { name?: string; needs?: string | string[]; if?: string;
       'runs-on': string; 'timeout-minutes': number; strategy?: { matrix: { os: string[] } };
