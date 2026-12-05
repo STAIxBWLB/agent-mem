@@ -141,7 +141,7 @@ jobs:
           else
             bun scripts/refusal-inventory.ts
           fi
-      - run: bun scripts/check-docs.ts
+      - run: bun run check:docs
       - run: npm pack --dry-run
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
@@ -299,9 +299,12 @@ jobs:
           if [ "$(git rev-parse --is-shallow-repository)" = true ]; then
             git fetch --no-tags --filter=blob:none --unshallow origin
           fi
+      - name: Install dependencies for light documentation checks
+        if: needs.decision.outputs.run_full == 'false'
+        run: bun install --frozen-lockfile
       - name: Light documentation stamp check
         if: needs.decision.outputs.run_full == 'false'
-        run: bun scripts/check-docs.ts
+        run: bun run check:docs
       - name: Light README facts check
         if: needs.decision.outputs.run_full == 'false'
         run: bun scripts/readme-facts.ts
