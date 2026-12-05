@@ -7,6 +7,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Added
 
 - `amem skills remove <host>` removes only amem's verified skill directories (preview by default, `--apply` to remove) and never touches host configuration, hooks, MCP entries or setup receipts; `amem manifest --json` lists the packaged skills under `skills`; `setup --undo` help names it for the skills-only hand-over to agent-suite. Refs #751, task 556.
+- Add stdout-only read-only JSONL export of live curated project notes with session metadata for non-JavaScript hosts. Incomplete index snapshots produce a trailer without note rows. Refs #761 (task 554).
+
 - On Linux, confirmed purge plans with `--match-file` now rebuild and replace capture and candidate databases. They use the optional root-owned sudo helper or a per-run `--accept-unproven-handles` acknowledgement. Refs #748.
 - Linux matcher proof adds optional handle evidence to saved plans and purge receipts. Older strict readers reject the new fields before any purge effect and leave pending recovery state intact. macOS and curated-only receipt bytes stay unchanged. Refs #748.
 
