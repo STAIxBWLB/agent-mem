@@ -1562,6 +1562,11 @@
           "type": "{ project: string; candidates: View[]; }[]",
           "calls": [],
           "constructors": []
+        },
+        "skipped": {
+          "type": "{ project: string; cause: \"curated-unavailable\"; remedy: string; }[] | undefined",
+          "calls": [],
+          "constructors": []
         }
       }
     },
@@ -11060,6 +11065,11 @@
           },
           "projects": {
             "type": "{ project: string; candidates: View[]; }[]",
+            "calls": [],
+            "constructors": []
+          },
+          "skipped": {
+            "type": "{ project: string; cause: \"curated-unavailable\"; remedy: string; }[] | undefined",
             "calls": [],
             "constructors": []
           }

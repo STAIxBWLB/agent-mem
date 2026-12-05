@@ -1,3 +1,4 @@
+import type { VaultCandidatesAll } from "./cross-project.ts";
 import { Report } from "@staix/cli-output";
 import type { CatalogProject } from "./catalog.ts";
 import type { DecayPlan } from "./decay-review.ts";
@@ -219,9 +220,13 @@ export function repoStatusReportText(status: { root: string; file: string; state
 }
 
 /** `amem vault-candidates` (one project or across projects); never a note body. */
-export function vaultReportText(groups: readonly { project: string; candidates: readonly View[] }[], crossed: boolean, s: Style = PLAIN, opts: RenderOptions = {}): string {
+export function vaultReportText(groups: readonly { project: string; candidates: readonly View[] }[], crossed: boolean, s: Style = PLAIN, opts: RenderOptions = {}, skipped?: VaultCandidatesAll["skipped"]): string {
   const count = groups.reduce((sum, g) => sum + g.candidates.length, 0);
   const report = frame(s, "Vault candidates", `${count ? plural(count, "candidate") : "none"}${crossed ? ", across projects" : ""}`, opts);
+  if (skipped?.length) {
+    report.section("Skipped projects", String(skipped.length));
+    for (const row of skipped) report.bullet("warn", `${singleLine(row.project)}: ${row.cause}. ${row.remedy}`);
+  }
   if (!count) return done(report, s);
   report.section("Candidates", String(count));
   report.table([...(crossed ? ["Project"] : []), "ID", "Kind", "Title"], groups.flatMap(g => g.candidates.map(row =>
