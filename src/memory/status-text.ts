@@ -6,6 +6,7 @@ export interface StatusView {
   home: { path: string; source: string };
   config: { machine: string | null; repo: string | null; denyPaths: number; piiPatterns: number } & Record<string, unknown>;
   candidates: { unavailable: string } | ({ count: number; oldestExpiresInDays: number | null; dueWithin7Days: number; unshown: number; warning?: string });
+  recordKindShadow?: { mode: "off" | "shadow"; lastRun?: { sent: number; abstained: number; failed: number; skipped: number } };
   active: boolean; generation?: string; phase?: string;
   pending: Record<string, unknown> & { rows: number };
   deadLeasesRemoved?: { lease: string; at: string }[]; refusals?: string[];
@@ -85,7 +86,10 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   const report = reportFrame(s, "status", STATE_WORD[overall], opts, status.home);
   attention(report, findings);
   report.section("Memory");
+  const shadow = status.recordKindShadow, last = shadow?.lastRun;
   stateRows(report, [
+    ...(shadow ? [{ state: "ok" as const, name: "record kind shadow", fact: shadow.mode + (last
+      ? `, last run ${last.sent} sent, ${last.abstained} abstained, ${last.failed} failed, ${last.skipped} skipped` : "") }] : []),
     { state: "ok", name: "policy", fact: `machine ${machine ?? "none (defaults)"}, repo ${repo ?? "none"}, ${plural(denyPaths, "deny path")}, ${plural(piiPatterns, "PII pattern")}${limitFacts.length ? `, ${limitFacts.join(", ")}` : ""}` },
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },

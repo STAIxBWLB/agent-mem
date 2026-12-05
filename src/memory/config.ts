@@ -17,10 +17,20 @@ export const CONFIG_FILE = "amem.config.json";
 export const REPO_CONFIG_DIR = ".amem";
 export const REPO_CONFIG_FILE = "config";
 const MAX_CONFIG_BYTES = 64 * 1024;
-const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement"] as const;
+const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement", "decide"] as const;
 const REPO_KEYS = ["denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "records"] as const;
 
+export interface RecordKindShadowSettings { recordKind?: "off" | "shadow"; endpoint?: string }
+
+/** Machine-only adec origin. DNS, credentials, paths, queries and fragments are outside this contract. */
+export function isRecordKindLoopback(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/.exec(value);
+  return match !== null && match[0] === value && Number(match[1]) <= 65535;
+}
+
 export interface AmemConfig {
+  decide?: RecordKindShadowSettings;
   review?: { recheck_days?: number; unused_rendered?: number; unused_days?: number };
   /** Static SessionStart record instruction; absent means enabled. Repository false only narrows. */
   records?: boolean;
@@ -84,6 +94,18 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
   const out: Partial<AmemConfig> & { capture?: AmemConfig["capture"] } = {
     denyPaths: listOf(body.denyPaths, "denyPaths", label), piiPatterns: listOf(body.piiPatterns, "piiPatterns", label),
   };
+  if (Object.hasOwn(body, "decide")) {
+    const value = body.decide;
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).some(key => key !== "recordKind" && key !== "endpoint"))
+      return fail(label, "decide takes only recordKind and endpoint");
+    const { recordKind, endpoint } = value as Record<string, unknown>;
+    if (recordKind !== undefined && recordKind !== "off" && recordKind !== "shadow")
+      return fail(label, "decide.recordKind must be off or shadow");
+    if (endpoint !== undefined && !isRecordKindLoopback(endpoint))
+      return fail(label, "decide.endpoint must be an HTTP origin at 127.0.0.1 or [::1] with an explicit port");
+    out.decide = { ...(recordKind === undefined ? {} : { recordKind }), ...(endpoint === undefined ? {} : { endpoint }) };
+  }
   if (Object.hasOwn(body, "records")) {
     if (typeof body.records !== "boolean") return fail(label, "records is not a boolean");
     out.records = body.records;
@@ -184,6 +206,7 @@ export function loadAmemConfig(base: string, repoRoot?: string): LoadedConfig {
   if (denyPaths.length > 64) fail(machinePath, "denyPaths and the repository's denyPaths name more than 64 entries together");
   if (piiPatterns.length > 64) fail(machinePath, "piiPatterns and the repository's piiPatterns name more than 64 entries together");
   const config: AmemConfig = { denyPaths, piiPatterns, capture: { ...(machine?.capture ?? {}) } };
+  if (machine?.decide !== undefined) config.decide = { ...machine.decide };
   if (machine?.review !== undefined) config.review = { ...machine.review };
   if (machine?.home !== undefined) config.home = machine.home;
   if (machine?.privateRemotes?.length) config.privateRemotes = machine.privateRemotes;

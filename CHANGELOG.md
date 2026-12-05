@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Let consolidation optionally ask an adec shadow question about a Record's existing kind, and label the answer after review. The shadow starts off and never selects the recorded kind. Refs #760.
+
 ## 0.49.0
 
 ### Added

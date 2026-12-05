@@ -20,6 +20,12 @@ export interface ConsolidationOptions {
    * Record candidate is proposed and nothing else changes.
    */
   records?: () => RecordCandidateWindow;
+  /** Optional host-created shadow observer. Consolidation never imports its transport or lets it affect candidate writes. */
+  recordKindShadow?: RecordKindShadowObserver;
+}
+export interface RecordKindShadowObserver {
+  observe(candidateId: string, record: { kind: string; text: string }): Promise<void>;
+  finish(): void;
 }
 /** Record proposals are counted apart from consolidation ones, so a person can see which pass queued what. */
 export interface RecordConsolidationReport extends RecordCandidateCounts { queued: number; refused: number }
@@ -89,6 +95,7 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
   }
   check();
   const report: ConsolidationReport = { schema: "amem.consolidation/v1", project, candidates: [], engine: clustered.engine, truncated: raw.length === 257 || clustered.truncated, oversized, localExcluded: rows.slice(0, 256).length - synced.length, alreadyReviewed: 0 };
+  const shadowQueue: { id: string; record: { kind: string; text: string }; source: unknown; input: unknown }[] = [];
   try {
     // All asynchronous host work finishes before the first candidate write. The ordinary candidate
     // queue cap still applies; a full queue reports the ids already enqueued, never a silent batch.
@@ -117,12 +124,29 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
         // #323: the proposer's origin only. The Record's own capture sessions stay in its bound sources; none is promoted to origin.
         candidates.put(proposal.input, "public", runOrigin && policy.screenStandalone({ project, origin: runOrigin }) ? runOrigin : undefined);
         counts.queued++;
-        report.candidates.push({ id: candidateInputId(proposal.input), action: `record:${proposal.input.kind === "fail" ? "fail" : proposal.input.noteKind}`,
+        const candidateId = candidateInputId(proposal.input);
+        report.candidates.push({ id: candidateId, action: `record:${proposal.input.kind === "fail" ? "fail" : proposal.input.noteKind}`,
           sources: (proposal.input.record?.sources ?? []).map(source => `capture:${source.session}@${source.at}`) });
+        if (options.recordKindShadow) shadowQueue.push({ id: candidateId, record: proposal.shadow,
+          source: proposal.source, input: proposal.input });
       }
       report.records = counts;
     }
     if (options.model !== undefined) report.model = await proposeModelConsolidations(store, candidates, synced, options.model, { project, actor: options.actor, check, policy, ...(runOrigin ? { origin: runOrigin } : {}) });
   } catch (error) { throw new ConsolidationProposalError(report.candidates.map(row => row.id), error instanceof ConsolidationReviewLimit ? error : undefined); }
+  finally {
+    if (options.recordKindShadow) {
+      // Observe only after all ordinary writes and model work have finished. Network latency cannot shift the
+      // creation/expiry timestamps of the later candidates in this consolidation run.
+      for (const item of shadowQueue) try {
+        check();
+        if (!policy.screenStandalone(item.source) || !policy.screenStandalone(item.input)
+          || !policy.screenStandalone(item.record.text)) continue;
+        check();
+        await options.recordKindShadow.observe(item.id, item.record);
+      } catch { /* Shadow work never changes the local candidate result. */ }
+      try { options.recordKindShadow.finish(); } catch { /* Sidecar reporting is fail-open too. */ }
+    }
+  }
   return report;
 }

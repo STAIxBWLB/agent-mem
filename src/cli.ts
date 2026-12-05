@@ -741,7 +741,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
       const readRecords = recordWindow(base, project, policyCwd);
       const origin = { peer: identity.peer, at: new Date().toISOString(), ...(captureSessionKey((context.env ?? process.env).AMEM_ORIGIN_SESSION) ? { session: captureSessionKey((context.env ?? process.env).AMEM_ORIGIN_SESSION)! } : {}) };
-      const report = await proposeConsolidation(store, candidates, { project, actor, origin, policy: policyOf, policyVersion: policyKey, assertCurrent, ...(readRecords ? { records: readRecords } : {}) });
+      const decide = readRecords && loadAmemConfig(base).config.decide;
+      const shadow = decide && decide.recordKind === "shadow"
+        ? (await import("./memory/record-kind-shadow.ts")).recordKindShadow(base, decide) : undefined;
+      const shadowSettings = shadow && JSON.stringify(decide);
+      const report = await proposeConsolidation(store, candidates, { project, actor, origin, policy: policyOf, policyVersion: policyKey,
+        assertCurrent, ...(readRecords ? { records: readRecords } : {}),
+        ...(shadow ? { recordKindShadow: {
+          async observe(candidateId, record) {
+            if (JSON.stringify(loadAmemConfig(base).config.decide) === shadowSettings) await shadow.observe(candidateId, record);
+          },
+          finish: () => shadow.finish(),
+        } } : {}) });
       return options["--json"] ? JSON.stringify(report, null, 2) : `${report.candidates.length} consolidation candidates queued for amem review; no curated notes changed${report.records ? `; ${report.records.queued} of ${report.records.found} Record(s)${report.records.truncated ? " in the newest 32" : ""}` : ""}${report.alreadyReviewed ? `; ${report.alreadyReviewed} already reviewed` : ""}${report.truncated ? "; scan truncated" : ""}${report.oversized ? `; ${report.oversized} proposals too large` : ""}${report.localExcluded ? `; ${report.localExcluded} local sources excluded` : ""}`;
     } finally { candidates?.close(); store.close(); }
   }
@@ -909,7 +920,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F1: say where the memory lives and which configuration is in effect. The migration fields keep their names and shape; `home` and `config` are added.
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
+    const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const status = { home: { path: where.home, source: where.source },
+      ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
@@ -921,7 +934,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })() };
-    return options["--json"] ? JSON.stringify(status, null, 2) : statusText(status as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
+    return options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
     const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots } = await import("./memory/formats-raise.ts");
@@ -1239,6 +1252,20 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
     let overlapStore: MemoryStore | undefined;
+    const recordKindLabelFailure = async (candidateId: string, outcome: "accepted" | "rejected"): Promise<number> => {
+      try {
+        const settings = loadAmemConfig(candidates.dir).config.decide;
+        if (settings?.recordKind !== "shadow") return 0;
+        const { postRecordKindLabel } = await import("./memory/record-kind-shadow.ts");
+        return await postRecordKindLabel(candidates.dir, settings, candidateId, outcome) === false ? 1 : 0;
+      } catch { return 1; }
+    };
+    const shadowLabelNote = (failed: number) => failed
+      ? `\n${failed} record-kind shadow ${failed === 1 ? "label" : "labels"} failed. Check that adec is running at decide.endpoint. Run amem status for the last run.`
+      : "";
+    const reviewReceipt = (receipt: object, text: string, failed: number) => options["--json"]
+      ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
+      : text + shadowLabelNote(failed);
     try {
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
@@ -1328,7 +1355,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (decision === "defer") return options["--json"] ? JSON.stringify({ candidateId: candidate.id, status: "pending", decision }, null, 2) : `deferred candidate ${candidate.id}; it stays pending`;
         if (decision === "reject") {
           candidates.reject(candidate.id, { project, actor, verdict: "public" });
-          return options["--json"] ? JSON.stringify({ candidateId: candidate.id, status: "rejected" }, null, 2) : `rejected candidate ${candidate.id}`;
+          const failed = await recordKindLabelFailure(candidate.id, "rejected");
+          return reviewReceipt({ candidateId: candidate.id, status: "rejected" }, `rejected candidate ${candidate.id}`, failed);
         }
         candidates.close(); overlapStore?.close(); overlapStore = undefined;
         return runCli(["review", "accept", candidate.id, "--kind", candidate.input.kind, ...(options["--json"] === true ? ["--json"] : [])], context);
@@ -1347,7 +1375,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (!rows.length) return "no candidates pending";
         const done = { accepted: 0, edited: 0, rejected: 0, skipped: 0, failed: 0 };
         const lines = { push: (...texts: string[]) => { for (const text of texts) write(text); return 0; } };
-        const step = async (args: string[]) => { try { await runCli(args, context); return true; } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false; } };
+        let shadowLabelFailed = 0;
+        const step = async (args: string[]) => {
+          try {
+            const result = await runCli(args, context);
+            try {
+              if ((JSON.parse(result) as { shadowLabelFailed?: number }).shadowLabelFailed === 1) shadowLabelFailed++;
+            } catch { /* A withheld receipt does not undo the review. */ }
+            return true;
+          } catch (error) {
+            lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false;
+          }
+        };
         for (const [index, candidate] of rows.entries()) {
           assertWalkCurrent();
           if (!candidatePermitted(candidate)) throw Error("Memory operation unavailable or refused; no partial result is shown.");
@@ -1359,7 +1398,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           assertWalkCurrent();
           if (answer === "q") break;
           if (answer === "a") { if (await step(["review", "accept", candidate.id, ...(candidate.input.kind === "memory" ? ["--kind", "memory"] : []), "--json"])) done.accepted++; }
-          else if (answer === "r") { if (await step(["review", "reject", candidate.id])) done.rejected++; }
+          else if (answer === "r") { if (await step(["review", "reject", candidate.id, "--json"])) done.rejected++; }
           else if (answer === "e") {
             const input = candidate.input;
             if (input.kind !== "memory" && input.kind !== "fail") { lines.push("  edit is for memory and fail candidates; accept, reject or skip this one"); done.failed++; continue; }
@@ -1370,14 +1409,16 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             try {
               const edited = await edit(first); assertWalkCurrent(); const standalone = policyOf(), store = curatedStore(project, { deferPromotions: true, screen: note => standalone.screenStandalone(note) ? "promote" : "keep" });
               // A fail candidate, and a general memory candidate proposed as a fail note, are both written as a structured fail note from the labelled body the person edited.
-              const asFail = input.kind === "fail" || input.noteKind === "fail";
-              try { noteAdd(store, project, asFail ? { kind: "fail", tier: "long", scope: "project", fail: parseFailTemplate(edited), ...(input.kind === "memory" && input.title ? { title: input.title } : {}) } : { kind: input.kind === "memory" ? input.noteKind ?? "finding" : "finding", tier: "long", scope: "project", text: edited, ...(input.kind === "memory" && input.title ? { title: input.title } : {}) }, standalone); }
+              const editedKind = input.kind === "fail" ? "fail" : input.noteKind ?? "finding";
+              try { noteAdd(store, project, editedKind === "fail" ? { kind: "fail", tier: "long", scope: "project", fail: parseFailTemplate(edited), ...(input.kind === "memory" && input.title ? { title: input.title } : {}) } : { kind: editedKind, tier: "long", scope: "project", text: edited, ...(input.kind === "memory" && input.title ? { title: input.title } : {}) }, standalone); }
               finally { store.close(); }
               candidates.reject(candidate.id, { project, actor, verdict: "public" }); done.edited++;
+              shadowLabelFailed += await recordKindLabelFailure(candidate.id, "accepted");
             } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
           } else done.skipped++;
         }
-        return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`;
+        return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`
+          + shadowLabelNote(shadowLabelFailed);
       }
       if (sub === "list") {
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
@@ -1402,7 +1443,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       }
       if (sub === "reject") {
         candidates.reject(id!, { project, actor, verdict: "public" });
-        return options["--json"] ? JSON.stringify({ candidateId: id, status: "rejected" }, null, 2) : `rejected candidate ${id}`;
+        const failed = await recordKindLabelFailure(id!, "rejected");
+        return reviewReceipt({ candidateId: id, status: "rejected" }, `rejected candidate ${id}`, failed);
       }
       const candidate = candidates.get(id!, project);
       if (!candidate) throw new Error("candidate unavailable");
@@ -1426,7 +1468,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             return unusedInjectionTargets(store, project, readReviewSnapshot(store.profile.home, [project, ...aliases]), { now: store.readNow(), days: settings?.unused_days ?? REVIEW_DEFAULTS.unused_days, threshold: settings?.unused_rendered ?? REVIEW_DEFAULTS.unused_rendered, aliases, id: view.id, screen: row => policyOf().screenStandalone(row) }).some(entry => entry.target.id === view.id);
           },
         });
-        return options["--json"] ? JSON.stringify(result, null, 2) : `accepted candidate ${id} as ${candidate.input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`;
+        const input = candidate.input;
+        const isRecord = (input.kind === "fail" || input.kind === "memory") && input.record !== undefined;
+        const failed = isRecord ? await recordKindLabelFailure(id!, "accepted") : 0;
+        return reviewReceipt(result, `accepted candidate ${id} as ${input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`, failed);
       } finally { store.close(); }
     } finally { overlapStore?.close(); candidates.close(); }
   }
