@@ -180,6 +180,7 @@ One catalog view across every project shard of the memory home. Commands retain 
 amem projects [--all] [--json]            # key, state, aliases, capture and curated sizes, disk use; forgotten ones only with --all
 amem usage [--limit N] [--all] [--json]   # totals and the largest shards
 amem gc [--confirm] [--batches N]         # each shard's own retention and cap, in bounded batches; a preview without --confirm
+amem gc --empty-shards [--confirm]        # retire empty, idle, capture-only local-key shards (#778); a preview without --confirm
 amem project export <key> --to <file> [--include-capture]  # one project's notes, goals and work lists (capture only with the flag) as one new 0600 bundle (never overwrites)
 amem project export <key> --format jsonl --read-only  # live curated notes on stdout, with a completeness trailer
 amem capture export <key> --session <hash> --format jsonl --read-only  # one opted-in finished session

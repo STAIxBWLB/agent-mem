@@ -18,6 +18,7 @@ import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-ro
 import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
+import { countEmptyShards } from "./empty-shards.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, withGitTimeout } from "./platform.ts";
@@ -421,7 +422,10 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
     clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(source === "wal_pending" ? { source: "wal pending: ingest waits until OpenCode checkpoints its database" } : {}), ...(hint ? { hint } : {}) };
   }
-  return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis };
+  // #778: a count only, never keys or paths; retirement is the person's `amem gc --empty-shards --confirm`.
+  const emptyShards = countEmptyShards(options.home, options.now);
+  return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis,
+    emptyShards, ...(emptyShards ? { emptyShardsHint: "amem gc --empty-shards previews their retirement" } : {}) };
 }
 
 /**

@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -223,4 +223,15 @@ test("#647 review: a foreign gemini session is unattributed without opening a ca
   geminiSession(f, "other", f.other, [header("s9"), gem("m1", "user", "elsewhere", 1)]);
   expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, unattributed: 1, errors: 0 });
   expect(readdirSync(f.root)).not.toContain("memory");
+});
+
+test("#778: opencode ingest from a cwd it admits nothing for creates no capture shard", async () => {
+  const f = fixture(), now = day + 3600000, quiet = now - OPENCODE_QUIET_MS - 1;
+  opencode(f, [{ id: "away", directory: f.other, updated: quiet, messages: [{ id: "a1", role: "user", created: quiet - 3000, parts: [{ type: "text", text: "elsewhere" }] }, { id: "a2", role: "assistant", finish: "stop", created: quiet - 2000, parts: [{ type: "text", text: "elsewhere reply" }] }] }]);
+  for (let run = 0; run < 2; run++) expect(await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now })).toMatchObject({ imported: 0, unattributed: 1 });
+  expect(existsSync(join(f.base, "projects")) ? readdirSync(join(f.base, "projects")).filter(name => /^[0-9a-f]{16}$/.test(name)).length : 0).toBe(0);
+  // The owning project's ingest creates its shard on the first admitted row.
+  expect(await ingestHost("opencode", { cwd: f.other, base: f.base, env: f.env, now: () => now })).toMatchObject({ errors: 0 });
+  expect(rows({ ...f, cwd: f.other }).length).toBeGreaterThan(0);
+  expect(readdirSync(join(f.base, "projects")).filter(name => /^[0-9a-f]{16}$/.test(name)).length).toBe(1);
 });

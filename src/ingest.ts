@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -14,7 +14,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases } from "./memory/shard.ts";
+import { effectiveAliases, shardDir } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -85,6 +85,20 @@ function privateDirectory(dir: string): void {
 }
 
 /** A transaction-owned per-source lease prevents concurrent awaited screens from regressing a cursor. */
+type Lease = { position: Position; save(value: Position): void; close(): void };
+/** #778: a cursor kept in memory until the shard exists; attach() writes its last position through a real lease and delegates from then on. */
+class MemoryLease implements Lease {
+  position: Position = blank();
+  private saved?: Position; private real?: Lease; private closed = false; private detached = false;
+  constructor(readonly name: string) {}
+  save(value: Position): void { if (this.real) this.real.save(value); else if (!this.detached) this.saved = { ...value }; }
+  close(): void { this.closed = true; this.real?.close(); }
+  attach(real: Lease | undefined): void {
+    if (!real) { this.detached = true; return; } // busy: this call's progress for that source is not kept
+    if (this.saved) real.save(this.saved);
+    if (this.closed) real.close(); else this.real = real;
+  }
+}
 function lease(file: string): { position: Position; save(value: Position): void; close(): void } | undefined {
   let fd: number | undefined = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
   let db: Database | undefined;
@@ -315,33 +329,53 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const recordPolicyStamp = JSON.stringify(policyOptions);
     const policy = createStandalonePolicy(policyOptions);
     const scopes = new Map<string, Scope>();
+    // #778: a source attributed to this project keeps its cursors (skip state, cutoffs, rotation), so it creates the shard even before a row is admitted.
+    let owned = () => {};
     const guard = () => { if (JSON.stringify([...effectiveAliases(base)].sort()) !== aliasStamp) throw new Error("scope changed"); };
     const scopeOf = (value: unknown): Scope => {
       if (typeof value !== "string" || !isAbsolute(value)) return "unknown";
       if (scopes.has(value)) return scopes.get(value)!;
       let scope: Scope = "unknown";
       try { const key = memoryProjectKey(realPath(value), { repositoryIsolation: true }); scope = (aliases.get(key) ?? key) === project ? "own" : "foreign"; } catch { /* unavailable cwd */ }
+      if (scope === "own") owned();
       if (scopes.size < 64) scopes.set(value, scope);
       return scope;
     };
-    capture = new CaptureStore({ memoryDir: base, project, cwd });
-    const directory = join(capture.dir, "ingest"); privateDirectory(directory);
+    // #778: a cwd that admits nothing gets no shard. With no shard yet, cursors live in memory and are written through on the first admitted row.
+    // A call that admits nothing does at most the existing per-call work (maxFiles sources, maxBytes read) and persists no cursor.
+    let directory: string | undefined;
+    const pending: MemoryLease[] = [];
+    const materialize = () => {
+      capture = new CaptureStore({ memoryDir: base, project, cwd });
+      directory = join(capture.dir, "ingest"); privateDirectory(directory);
+      for (const item of pending.splice(0)) item.attach(lease(join(directory, item.name)));
+    };
+    if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
+    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    owned = () => { if (!capture) materialize(); };
+    const open = (name: string) => {
+      if (directory) return lease(join(directory, name));
+      const item = new MemoryLease(name); pending.push(item); return item;
+    };
     const found = options.files === undefined ? discover(kind) : { files: [...new Set(options.files)], bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
+    const shardless = !directory;
     const candidates = found.files.map(file => {
       const id = hash(`${kind}\n${file}`);
-      try { const stat = lstatSync(file); return { file, id, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
-      catch { return { file, id, stamp: "unavailable" }; }
+      try { const stat = lstatSync(file); return { file, id, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
+      catch { return { file, id, mtime: 0, stamp: "unavailable" }; }
     }).sort((a, b) => a.id.localeCompare(b.id));
     if (!candidates.length) return result;
-    rotation = lease(join(directory, `.rotation-${kind}.db`));
+    rotation = open(`.rotation-${kind}.db`);
     if (!rotation) { fail("cursor_busy", true); return result; }
     const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
     const tour = rotation.position;
     if (tour.anchor !== fingerprint || tour.offset >= candidates.length) { tour.offset = 0; tour.scope = "unknown"; }
     tour.anchor = fingerprint; tour.protocol = "rotation-v1"; tour.cutoff = since ?? "";
-    const nextIndex = candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
+    // #778: with no shard there is no rotation to resume, so the tour starts at the newest source (the session that just ended), keeping id order.
+    const newest = shardless ? candidates.reduce((best, item, index) => item.mtime > candidates[best]!.mtime ? index : best, 0) : -1;
+    const nextIndex = newest >= 0 ? newest : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
@@ -354,7 +388,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       try {
         fd = publicFile(file);
         const canonical = realPath(file), initial = fstatSync(fd), identity = sourceIdentity(initial);
-        cursor = lease(join(directory, hash(`${kind}\n${canonical}`) + ".db"));
+        cursor = open(hash(`${kind}\n${canonical}`) + ".db");
         if (!cursor) { fail("cursor_busy", true); continue; }
         let position = cursor.position;
         const cutoff = since ?? "", broader = position.cutoff !== "" && (cutoff === "" || cutoff < position.cutoff);
@@ -447,7 +481,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt) => {
               const staged = stagedReceipts.get(receipt);
               staged?.current();
-              const appended = capture!.append(input, { receipt });
+              const appended = store().append(input, { receipt });
               const already = "already" in appended && appended.already;
               if (staged && !staged.checked && staged.fresh && already) {
                 recordCounts.staged--; recordCounts.duplicatesSkipped++;
@@ -523,7 +557,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                   if (!same(initial, now) || !same(initial, named) || now.size !== initial.size || now.mtimeMs !== initial.mtimeMs
                     || hash(readBytes(fd, offset, line.length)) !== hash(line)) throw new Error("source changed");
                   const receipt = hash(`${kind}\n${identity}\n${offset}\n${hash(line)}`);
-                  const appended = capture.append(input, { receipt });
+                  const appended = store().append(input, { receipt });
                   if ("spooled" in appended) result.spooled++;
                   else if (appended.already) result.skipped++;
                   else result.imported++;

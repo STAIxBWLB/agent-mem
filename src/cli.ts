@@ -1681,6 +1681,22 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true });
     return options["--json"] ? JSON.stringify(report, null, 2) : screenedReadPair(usageText(report), reports.usageReportText(report, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
   }
+  if (sub === "gc" && options["--empty-shards"] === true) {
+    // #778: preview by default; --confirm removes only shards re-proven empty and idle under their capture lock.
+    if (options["--batches"] !== undefined) throw new CommandUsageError("--batches does not apply to amem gc --empty-shards; run amem gc --empty-shards [--confirm]");
+    const { retireEmptyShards } = await import("./memory/empty-shards.ts");
+    if (actor === "agent") administrative(retireEmptyShards(memoryHome()));
+    const result = retireEmptyShards(memoryHome(), { confirm: options["--confirm"] === true });
+    if (options["--json"]) return JSON.stringify(result, null, 2);
+    const bytes = (rows: { bytes: number }[]) => rows.reduce((total, row) => total + row.bytes, 0);
+    const lines = result.dryRun
+      ? [`preview (nothing removed; add --confirm): ${result.candidates.length} empty shards idle over ${result.idleHours} h, ${bytes(result.candidates)} bytes`]
+      : [`removed ${result.removed.length} empty shards, ${bytes(result.removed)} bytes`];
+    for (const row of result.dryRun ? result.candidates : result.removed) lines.push(`  ${row.hash} ${row.bytes} bytes`);
+    for (const row of result.skipped) lines.push(`  kept ${row.hash}: ${row.reason}`);
+    if (result.dryRun && result.candidates.length) lines.push("next: amem gc --empty-shards --confirm");
+    return lines.join("\n");
+  }
   if (sub === "gc") {
     // A preview reads; only explicit --confirm evicts, after the administrative preflight.
     const batches = options["--batches"] === undefined ? undefined : Number(options["--batches"]);

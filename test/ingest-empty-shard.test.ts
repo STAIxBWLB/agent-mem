@@ -1,0 +1,56 @@
+import { afterEach, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { ingestTranscript } from "../src/ingest.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { shardDir } from "../src/memory/shard.ts";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
+
+// #778: SessionEnd-style ingest (discovery bounded by explicit files) in a temporary home only.
+const clean: (() => void)[] = [];
+afterEach(() => { for (const close of clean.splice(0)) close(); });
+const at = new Date(Date.now() - 3600000).toISOString();
+const line = (value: unknown) => JSON.stringify(value) + "\n";
+function codexFile(dir: string, cwd: string, text: string, name = `${randomUUID()}.jsonl`) {
+  const file = join(dir, name);
+  writeFileSync(file, line({ type: "session_meta", timestamp: at, payload: { id: randomUUID(), cwd, source: "cli" } })
+    + line({ type: "response_item", timestamp: at, payload: { type: "message", id: randomUUID(), role: "user", content: [{ type: "input_text", text }] } }));
+  return file;
+}
+const shards = (base: string) => existsSync(join(base, "projects")) ? readdirSync(join(base, "projects")).filter(name => /^[0-9a-f]{16}$/.test(name)) : [];
+
+test("#778: ingest in a fresh cwd that admits no row creates no shard, also when repeated, and does bounded work", async () => {
+  const f = hookFixture(); clean.push(f.close);
+  const launch = join(f.root, "launch"); mkdirSync(launch);
+  const sources = join(f.root, "sources"); mkdirSync(sources);
+  const files = Array.from({ length: 6 }, (_, index) => codexFile(sources, f.cwd, `public note ${index}`));
+  const before = shards(f.base);
+  for (let run = 0; run < 3; run++) {
+    const result = await ingestTranscript("codex", { cwd: launch, base: f.base, files, maxFiles: 4 });
+    expect(result.imported).toBe(0);
+    expect(result.files).toBeLessThanOrEqual(4); // the existing per-call source bound, also on every repeat
+  }
+  expect(shards(f.base)).toEqual(before);
+  expect(existsSync(shardDir(f.base, memoryProjectKey(launch, { repositoryIsolation: true })))).toBe(false);
+});
+
+test("#778: a shardless cwd reads the newest source first, admits its rows within the window and then keeps cursors", async () => {
+  const f = hookFixture(); clean.push(f.close);
+  const sources = join(f.root, "sources"); mkdirSync(sources);
+  const old = Array.from({ length: 5 }, (_, index) => codexFile(sources, join(f.root, "elsewhere"), `foreign ${index}`));
+  for (const file of old) utimesSync(file, new Date(Date.now() - 7200_000), new Date(Date.now() - 7200_000));
+  const own = codexFile(sources, f.cwd, "own public note");
+  const result = await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [...old, own], maxFiles: 1 });
+  expect(result.imported).toBeGreaterThan(0);
+  const key = memoryProjectKey(f.cwd, { repositoryIsolation: true });
+  expect(existsSync(join(shardDir(f.base, key), "project.json"))).toBe(true);
+  const capture = new CaptureStore({ memoryDir: f.base, project: key });
+  try {
+    expect(capture.rows({ limit: 10 }).map(row => row.excerpt)).toContain("own public note");
+    expect(readdirSync(join(capture.dir, "ingest")).some(name => name.endsWith(".db"))).toBe(true);
+  } finally { capture.close(); }
+  // The cursor persisted: a second call imports nothing new.
+  expect((await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [...old, own], maxFiles: 6 })).imported).toBe(0);
+});

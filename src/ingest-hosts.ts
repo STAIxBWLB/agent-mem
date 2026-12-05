@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, opendirSync, readSync, constants, chmodSync, mkdirSync, readFileSync, writeFileSync, renameSync, type Stats } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, constants, chmodSync, mkdirSync, readFileSync, writeFileSync, renameSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ import { captureSessionKey, RecordNormalizationRefusal, withholdToolArguments } 
 import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases } from "./memory/shard.ts";
+import { effectiveAliases, shardDir } from "./memory/shard.ts";
 
 /**
  * #647: session transcript capture for OpenCode, Gemini CLI and Antigravity (agy). Owner decisions 2026-11-28 (#647 D3, D4):
@@ -390,14 +390,20 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       }
     }
     if (!sessions.length) return result;
-    capture = new CaptureStore({ memoryDir: base, project, cwd });
-    const cursorDir = join(capture.dir, "ingest"); mkdirSync(cursorDir, { recursive: true, mode: 0o700 }); chmodSync(cursorDir, 0o700);
+    // #778: the shard is created on the first admitted row. Until then no seen state is written; the next call rereads at most the same bounded sessions.
+    let cursorDir: string | undefined;
+    const materialize = () => {
+      capture = new CaptureStore({ memoryDir: base, project, cwd });
+      cursorDir = join(capture.dir, "ingest"); mkdirSync(cursorDir, { recursive: true, mode: 0o700 }); chmodSync(cursorDir, 0o700);
+    };
+    if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
+    const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
     const enabled = recordsEnabled(base, cwd);
     for (const session of sessions) {
       result.files++;
       // D3: a whole session belongs to the one project directory it is bound to; anything else is skipped.
       if (session.ambiguous || !ownProject(session.origin)) { result.unattributed!++; result.skipped += session.messages.length; continue; }
-      const file = seenFile(cursorDir, kind, session.source), seen = loadSeen(file);
+      const seen = cursorDir ? loadSeen(seenFile(cursorDir, kind, session.source)) : { stamp: "", ids: [] as string[] };
       const fresh = session.messages.filter(message => !seen.ids.includes(hash(`${kind}\n${session.id}\n${message.key}`)));
       if (seen.stamp === session.stamp && !fresh.length) continue;
       const sessionKey = captureSessionKey(`${kind}:${session.id}`);
@@ -408,7 +414,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         const input: CaptureInput = { ...message.input, project, at: message.at, ...(sessionKey ? { session: sessionKey } : {}) } as CaptureInput;
         if (!await policy.screen(message.sources) || !await policy.screen(input)) { result.skipped++; seen.ids.push(receipt); continue; }
         // D4: keyed by session and message id, so a rewritten message never adds a second row.
-        const appended = capture.append(input, { receipt });
+        const appended = store().append(input, { receipt });
         if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
         if (message.recordText?.includes("amem:")) {
           const parsed = parseRecordLines(message.recordText);
@@ -423,7 +429,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
               const row: CaptureInput = { project, agent: kind, event: "Record", excerpt: record.line, paths: record.anchors, at: message.at, ...(sessionKey ? { session: sessionKey } : {}) };
               if (stripPrivateSpans(record.line) !== record.line || !await policy.screen({ cwd, input: row, paths: record.anchors.map(anchor => anchor.split("#")[0]!) })) { recordRefusal(records, "record_policy"); continue; }
               try {
-                const stored = capture.append(row, { receipt: hash(`${kind}\n${session.id}\n${message.key}\nrecord\n${record.line}`) });
+                const stored = store().append(row, { receipt: hash(`${kind}\n${session.id}\n${message.key}\nrecord\n${record.line}`) });
                 if ("already" in stored && stored.already) records.duplicatesSkipped++; else records.staged++;
               } catch (error) { if (error instanceof RecordNormalizationRefusal) recordRefusal(records, "record_length"); else throw error; }
             }
@@ -432,7 +438,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         seen.ids.push(receipt);
       }
       seen.stamp = session.stamp;
-      try { saveSeen(file, seen); } catch { fail("cursor_busy"); }
+      if (cursorDir) { try { saveSeen(seenFile(cursorDir, kind, session.source), seen); } catch { fail("cursor_busy"); } }
     }
   } catch { fail("scope_changed"); }
   finally { capture?.close(); }
