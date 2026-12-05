@@ -13,6 +13,7 @@ import { checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { canonicalJSON, legacyProfileMarkerShape, readProfileJSON, readSelector, resolveProfile, validGeneration, type BoundProfile } from "./generation.ts";
@@ -56,6 +57,7 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   // Gates first: a purge barrier or a curated format floor refuses before any store file is opened.
   assertNoPendingPurge(base);
   assertFormatFloor(base, "curated");
+  const policy = bindHostPolicyFloor(base, options.policy);
   if (!wanted.length) return { entries, incomplete };
   const sources = curatedSources(base, options.includeArchived === true);
   if (sources.incomplete) incomplete = true;
@@ -73,8 +75,9 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   for (const id of wanted) {
     const view = found.get(id);
     // Screened exactly as returned; a declined view is absent, indistinguishable from a missing one.
-    if (view && await options.policy.screen(view)) entries.set(id, view);
+    if (view && await policy.screen(view)) entries.set(id, view);
   }
+  policy.assertCurrent();
   return { entries, incomplete };
 }
 

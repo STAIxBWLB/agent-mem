@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
@@ -126,3 +126,28 @@ test("vault scan and exact link ignore more than 5000 short entries in a generat
   expect(pagedLinks).toHaveLength(130);
   expect(pagedLinks.filter(row => row.at === at).map(row => row.id)).toEqual(links.map(row => row.id).sort());
 }, 20000);
+
+
+test("#780: machine deny paths and PII filter vault candidates before the caller", async () => {
+  const f = fixture(), store = open(f.memoryDir);
+  const visible = add(store, { text: "A portable contract", about: [] });
+  const deniedPath = add(store, { text: "Path-hidden lesson", about: ["path:restricted/a.ts"] });
+  const deniedText = add(store, { text: "Local canary phrase", about: [] });
+  const settings = join(f.memoryDir, "amem.config.json");
+  writeFileSync(settings, JSON.stringify({ denyPaths: ["restricted"], piiPatterns: ["canary phrase"] }));
+  expect((await vaultCandidates(store, { project, policy: createStandalonePolicy() })).map(row => row.id)).toEqual([visible]);
+  const seen: string[] = [];
+  expect(await vaultCandidates(store, { project, policy: createStandalonePolicy({ host: { async screen(value) {
+    seen.push((value as { id: string }).id);
+    return false;
+  } } }) })).toEqual([]);
+  expect(seen).toEqual([visible]);
+  expect(seen).not.toContain(deniedPath);
+  expect(seen).not.toContain(deniedText);
+  await expect(vaultCandidates(store, { project, policy: { async screen() {
+    writeFileSync(settings, JSON.stringify({ piiPatterns: ["portable contract"] }));
+    return true;
+  } } })).rejects.toThrow("home-policy-changed");
+  writeFileSync(settings, "invalid JSON");
+  await expect(vaultCandidates(store, { project, policy: createStandalonePolicy() })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+});

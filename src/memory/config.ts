@@ -240,7 +240,7 @@ export function configuredPolicy(base: string, cwd?: string, options: Standalone
  * or any change reads and parses the files again. Keyed by those paths, so test homes never share an entry.
  * ponytail: same-size in-place rewrites within one stat tick are not seen (profile-marker-cache ceiling); upgrade is a content hash.
  */
-export function policyVersionReader(resolveHome: () => string, cwd: string): () => string {
+export function policyVersionReader(resolveHome: () => string, cwd?: string): () => string {
   let memo: { key: string; value: string } | undefined;
   const stamp = (file: string): string | undefined => {
     try { const s = lstatSync(file, { bigint: true, throwIfNoEntry: false }); return s ? [s.dev, s.ino, s.mode, s.size, s.mtimeNs, s.ctimeNs].map(String).join(":") : "absent"; }
@@ -251,7 +251,7 @@ export function policyVersionReader(resolveHome: () => string, cwd: string): () 
     return machine === undefined || repo === undefined ? undefined : JSON.stringify([home, root ?? null, machine, repo]);
   };
   return () => {
-    const home = resolveHome(), root = repoConfigRoot(cwd), before = key(home, root);
+    const home = resolveHome(), root = cwd === undefined ? undefined : repoConfigRoot(cwd), before = key(home, root);
     if (before !== undefined && memo?.key === before) return memo.value;
     memo = undefined;
     const value = JSON.stringify(configuredPolicyOptions(home, cwd));
