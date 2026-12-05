@@ -5,7 +5,7 @@ import { isAbsolute, join, parse } from "node:path";
 import { userInfo } from "node:os";
 
 export const PURGE_HANDLE_HELPER_PATH = "/usr/local/libexec/amem-purge-handles";
-export const PURGE_HANDLE_HELPER_TIMEOUT_MS = 3000;
+export const PURGE_HANDLE_HELPER_TIMEOUT_MS = 20_000;
 const MAX_HELPER_BYTES = 8192;
 const MAX_IDENTITIES = 64;
 const IDENTITY = /^[0-9]+:[0-9]+$/;
@@ -32,30 +32,53 @@ for expected do
     ''|*[!0-9]*|*:* ) printf 'incomplete\\n'; exit 0 ;;
   esac
 done
+expected_ids="$*"
 uncertain=0
+processes=0
+descriptors=0
 for proc in /proc/[0-9]*; do
-  [ -d "$proc/fd" ] || { uncertain=1; continue; }
-  [ -r "$proc/fd" ] || { uncertain=1; continue; }
-  entries=$(/usr/bin/ls -A -- "$proc/fd") || { uncertain=1; continue; }
-  [ -n "$entries" ] || continue
-  found_fd=0
-  for fd in "$proc"/fd/*; do
-    [ -L "$fd" ] || { uncertain=1; continue; }
-    name=\${fd##*/}
-    case "$name" in *[!0-9]*) uncertain=1; continue ;; esac
-    found_fd=1
-    identity=$(/usr/bin/stat -L -c '%d:%i' -- "$fd") || { uncertain=1; continue; }
-    case "$identity" in
-      *[!0-9:]*|:*|*:) uncertain=1; continue ;;
-    esac
-    for expected do
-      if [ "$identity" = "$expected" ]; then
-        printf 'match\\n'
-        exit 0
-      fi
+  [ -d "$proc" ] || continue
+  processes=$((processes + 1))
+  if [ "$processes" -gt 16384 ]; then uncertain=1; break; fi
+  # A failed stat can be an fd closing. Retry one fresh directory snapshot.
+  for attempt in 1 2; do
+    [ -d "$proc" ] || break
+    if [ ! -r "$proc/fd" ] || [ ! -x "$proc/fd" ]; then
+      if [ -d "$proc" ]; then uncertain=1; fi
+      break
+    fi
+    set -- "$proc"/fd/*
+    if [ "$#" -eq 1 ] && [ "$1" = "$proc/fd/*" ]; then
+      entries=$(/usr/bin/ls -A -- "$proc/fd") || entries=unknown
+      [ -z "$entries" ] && break
+      [ -d "$proc" ] || break
+      if [ "$attempt" -eq 2 ]; then uncertain=1; fi
+      continue
+    fi
+    descriptors=$((descriptors + $#))
+    if [ "$descriptors" -gt 65536 ]; then
+      printf 'incomplete\\n'
+      exit 0
+    fi
+    complete=1
+    identities=$(/usr/bin/stat -L -c '%d:%i' -- "$@") || complete=0
+    count=0
+    IFS='
+'
+    for identity in $identities; do
+      count=$((count + 1))
+      case " $expected_ids " in
+        *" $identity "*) printf 'match\\n'; exit 0 ;;
+      esac
     done
+    unset IFS
+    if [ "$complete" -eq 1 ] && [ "$count" -eq "$#" ]; then break; fi
+    [ -d "$proc" ] || break
+    if [ "$attempt" -eq 2 ]; then
+      # A live process with no complete batch still leaves an evidence gap.
+      uncertain=1
+    fi
   done
-  [ "$found_fd" -eq 1 ] || [ -r "$proc/fd" ] || uncertain=1
 done
 if [ "$uncertain" -eq 1 ]; then
   printf 'incomplete\\n'

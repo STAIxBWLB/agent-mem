@@ -2,7 +2,7 @@ import "./home.ts";
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, lstatSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { purgeHandleIdentity, parseLinuxHandleHelperOutput, renderPurgeHandleHelper, renderPurgeHandleHelperInstructions, runLinuxHandleHelper, validatePurgeHandleHelper } from "../src/memory/purge-handle-helper.ts";
@@ -57,6 +57,38 @@ test.skipIf(process.platform !== "linux")("embedded helper reports a readable pr
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test.skipIf(process.platform !== "linux")("helper rechecks vanished descriptors and skips a process that exits mid-scan", () => {
+  const dir = mkdtempSync(join(tmpdir(), "amem-purge-helper-vanish-"));
+  try {
+    const target = join(dir, "fixture");
+    writeFileSync(target, "fixture");
+    for (const pid of ["100", "200"]) {
+      mkdirSync(join(dir, pid, "fd"), { recursive: true });
+      symlinkSync(target, join(dir, pid, "fd", "0"));
+    }
+    symlinkSync(target, join(dir, "100", "fd", "1"));
+    mkdirSync(join(dir, "300", "fd"), { recursive: true });
+    for (let fd = 0; fd < 2048; fd++) symlinkSync(target, join(dir, "300", "fd", String(fd)));
+    const script = renderPurgeHandleHelper()
+      .replace("for proc in /proc/[0-9]*", 'for proc in "$PURGE_TEST_PROC"/[0-9]*')
+      .replace("    complete=1", `    if [ "$attempt" -eq 1 ]; then
+      case "$proc" in
+        */100) /usr/bin/unlink "$proc/fd/0" ;;
+        */200) /usr/bin/unlink "$proc/fd/0"; /usr/bin/rmdir "$proc/fd" "$proc" ;;
+      esac
+    fi
+    printf '%s\\n' "$#" >> "$PURGE_TEST_PROC/batches"
+    complete=1`);
+    const result = spawnSync("/bin/sh", ["-c", script, "purge-helper", "0:0"], {
+      env: { PURGE_TEST_PROC: dir }, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("no-match\n");
+    expect(result.stderr).toBe("");
+    expect(readFileSync(join(dir, "batches"), "utf8").trim().split("\n")).toEqual(["2", "1", "1", "2048"]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test.skipIf(process.platform !== "linux")("bigint stat identity matches the helper's GNU stat format", () => {
   const dir = mkdtempSync(join(tmpdir(), "amem-purge-helper-id-"));
   const file = join(dir, "fixture");
@@ -100,7 +132,7 @@ test.skipIf(process.platform !== "linux" || !process.env.CI || process.env.GITHU
 
     writeFileSync(target, "target", { mode: 0o600 });
     const ids = new Set([purgeHandleIdentity(lstatSync(target, { bigint: true }))]);
-    expect(["no-match", "incomplete"]).toContain(runLinuxHandleHelper(ids, { helperPath: installed }));
+    expect(runLinuxHandleHelper(ids, { helperPath: installed })).toBe("no-match");
     const fd = openSync(target, "r");
     try { expect(runLinuxHandleHelper(ids, { helperPath: installed })).toBe("match"); }
     finally { closeSync(fd); }
@@ -109,7 +141,7 @@ test.skipIf(process.platform !== "linux" || !process.env.CI || process.env.GITHU
     if (installedDir) expect(administrate("/usr/bin/rmdir", installedDir).status).toBe(0);
     rmSync(temp, { recursive: true, force: true });
   }
-}, 20_000);
+}, 60_000);
 
 test("helper refuses an untrusted path", () => {
   const dir = mkdtempSync(join(tmpdir(), "amem-purge-helper-invalid-"));
