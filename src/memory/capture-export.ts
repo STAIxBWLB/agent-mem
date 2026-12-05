@@ -18,6 +18,7 @@ import { readShardDescriptor, shardKeyHash } from "./shard.ts";
 const SCHEMA = "agent-mem.capture-read-only-export/v1";
 const MAX_ROWS = 1000, MAX_OUTPUT_BYTES = 4 * 1024 * 1024, MAX_DATABASE_BYTES = 512 * 1024 * 1024;
 const SESSION = /^[a-f0-9]{16}$/;
+type SessionOpenCause = "finished-session-evidence-unavailable" | "activity-after-session-end";
 type Reason = "absent" | "session-open" | "stale" | "pending-wal" | "bounds" | "unprovable";
 interface CaptureExportOptions { base: string; cwd: string }
 interface CaptureExportResult { incomplete: boolean; jsonl: string }
@@ -30,9 +31,9 @@ interface CaptureExportRow {
 export class CaptureExportRefusal extends Error {}
 
 class IncompleteCapture extends Error {
-  constructor(readonly reason: Reason) { super(reason); }
+  constructor(readonly reason: Reason, readonly detail?: SessionOpenCause) { super(reason); }
 }
-const incomplete = (reason: Reason): never => { throw new IncompleteCapture(reason); };
+const incomplete = (reason: Reason, cause?: SessionOpenCause): never => { throw new IncompleteCapture(reason, cause); };
 
 function stamp(path: string): string {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
@@ -69,8 +70,8 @@ function checkedPaths(row: CaptureExportRow, project: string, session: string): 
   return paths;
 }
 
-function result(rows: string[], withheld: number, reason?: Reason): CaptureExportResult {
-  const trailer = { schema: SCHEMA, type: "trailer", incomplete: reason !== undefined, exported: rows.length, withheld, ...(reason ? { reason } : {}) };
+function result(rows: string[], withheld: number, reason?: Reason, cause?: SessionOpenCause): CaptureExportResult {
+  const trailer = { schema: SCHEMA, type: "trailer", incomplete: reason !== undefined, exported: rows.length, withheld, ...(reason ? { reason } : {}), ...(cause ? { cause } : {}) };
   return { incomplete: reason !== undefined, jsonl: [...rows, JSON.stringify(trailer)].join("\n") };
 }
 
@@ -136,7 +137,7 @@ export function exportCaptureSession(project: string, session: string, options: 
       constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
     const policy = createStandalonePolicy({ denyPaths: config.denyPaths, piiPatterns: config.piiPatterns });
     const output: string[] = [];
-    let bytes = 0, withheld = 0, count = 0, agent: string | undefined, latest: CaptureExportRow | undefined;
+    let bytes = 0, withheld = 0, count = 0, sawMainEnd = false, agent: string | undefined, latest: CaptureExportRow | undefined;
     try {
       const query = db.query(`SELECT id, project, at, agent, event, tool,
         CASE WHEN length(CAST(paths AS BLOB)) <= 80000 THEN paths END AS paths,
@@ -145,7 +146,8 @@ export function exportCaptureSession(project: string, session: string, options: 
         if (++count > MAX_ROWS) return incomplete("bounds");
         const paths = checkedPaths(row, key, session);
         agent ??= row.agent;
-        if (agent !== row.agent) return incomplete("unprovable");
+        if (agent !== row.agent) return incomplete("session-open", "finished-session-evidence-unavailable");
+        if (row.event === "SessionEnd" && row.subagent !== 1) sawMainEnd = true;
         // Stop ends a turn. A trailing derived Record may have been indexed after the SessionEnd hook.
         if (!TRANSCRIPT_CAPTURE_EVENTS.includes(row.event)) latest = row;
         const body = { project: key, machineId: machine.id, session, at: row.at, agent: row.agent, event: row.event,
@@ -160,12 +162,13 @@ export function exportCaptureSession(project: string, session: string, options: 
       }
     } finally { db.close(); }
     if (!count) return incomplete("absent");
-    if (latest?.event !== "SessionEnd" || latest.subagent === 1) return incomplete("session-open");
+    if (!sawMainEnd) return incomplete("session-open", "finished-session-evidence-unavailable");
+    if (latest?.event !== "SessionEnd" || latest.subagent === 1) return incomplete("session-open", "activity-after-session-end");
     if ([...pins].some(([path, before]) => stamp(path) !== before) || repoConfigRoot(options.cwd) !== root || currentProject() !== key)
       return incomplete("stale");
     assertNoPendingPurge(base);
     return result(output, withheld);
   } catch (error) {
-    return result([], 0, error instanceof IncompleteCapture ? error.reason : "unprovable");
+    return error instanceof IncompleteCapture ? result([], 0, error.reason, error.detail) : result([], 0, "unprovable");
   }
 }

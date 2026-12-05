@@ -89,22 +89,27 @@ test("Stop, reopened sessions, pending capture and WAL refuse without partial ro
     row(store, f.project, "Stop");
     store.close();
     writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ captureExportProjects: [f.project] }));
-    const check = async (reason: string) => {
+    const check = async (reason: string, cause?: string) => {
       const before = tree(f.base), run = await f.cli();
       expect(run.exitCode).toBe(1);
-      expect(run.rows).toEqual([{ schema: "agent-mem.capture-read-only-export/v1", type: "trailer", incomplete: true, exported: 0, withheld: 0, reason }]);
+      expect(run.rows).toEqual([{ schema: "agent-mem.capture-read-only-export/v1", type: "trailer", incomplete: true, exported: 0, withheld: 0, reason, ...(cause ? { cause } : {}) }]);
       expect(tree(f.base)).toEqual(before);
     };
-    await check("session-open");
+    await check("session-open", "finished-session-evidence-unavailable");
     const next = new CaptureStore({ memoryDir: f.base, project: f.project });
     row(next, f.project, "SessionEnd", { subagent: true });
     next.close();
-    await check("session-open");
+    await check("session-open", "finished-session-evidence-unavailable");
     const reopened = new CaptureStore({ memoryDir: f.base, project: f.project });
     row(reopened, f.project, "SessionEnd");
-    row(reopened, f.project, "SessionStart");
+    row(reopened, f.project, "UserPromptSubmit");
     reopened.close();
-    await check("session-open");
+    await check("session-open", "activity-after-session-end");
+    const stopped = new CaptureStore({ memoryDir: f.base, project: f.project });
+    row(stopped, f.project, "SessionEnd");
+    row(stopped, f.project, "Stop");
+    stopped.close();
+    await check("session-open", "activity-after-session-end");
     const finished = new CaptureStore({ memoryDir: f.base, project: f.project });
     row(finished, f.project, "SessionEnd");
     finished.close();
@@ -119,5 +124,22 @@ test("Stop, reopened sessions, pending capture and WAL refuse without partial ro
       await check("pending-wal");
     } finally { db.close(); }
     expect((await f.cli()).exitCode).toBe(0);
+  } finally { f.close(); }
+});
+
+test("ingest-only activity and an end marker from another agent have no finished-session evidence", async () => {
+  const f = fixture();
+  try {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    row(store, f.project, "message", { agent: "opencode", excerpt: "a final transcript response" });
+    store.close();
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ captureExportProjects: [f.project] }));
+    const refused = { exitCode: 1, rows: [{ schema: "agent-mem.capture-read-only-export/v1", type: "trailer", incomplete: true,
+      exported: 0, withheld: 0, reason: "session-open", cause: "finished-session-evidence-unavailable" }] };
+    expect(await f.cli()).toEqual(refused);
+    const foreign = new CaptureStore({ memoryDir: f.base, project: f.project });
+    row(foreign, f.project, "SessionEnd", { agent: "claude" });
+    foreign.close();
+    expect(await f.cli()).toEqual(refused);
   } finally { f.close(); }
 });
