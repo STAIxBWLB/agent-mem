@@ -16,7 +16,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Compatibility with N-1 (0.50.0)
 
-- **Storage and formats.** No index version change. Curated, capture and sync data keep their formats, and an accepted host proposal is an ordinary v1 note: a public one is long-term, a private one is short-term and machine-local. `amem review import` refuses until a person runs `amem formats raise candidates 0.51.0 --confirm`. Only then does it add the `model_review_candidates` and `model_review_seen` tables to `candidates.db`. 0.50.0 ignores those tables, but its purge preview scans only the legacy candidate table, so once the floor is recorded 0.50.0 and older refuse the candidates surface. Without the floor, `candidates.db` is unchanged.
+- **Storage and formats.** No index version change. Curated, capture and sync data keep their formats, and an accepted host proposal is an ordinary v1 note: a public one is long-term, a private one is short-term and machine-local. `amem review import` refuses until `formats.json` records a `candidates` floor of at least 0.51.0 (`amem formats raise candidates 0.51.0 --confirm`). Only then does it add the `model_review_candidates` and `model_review_seen` tables to `candidates.db`. 0.50.0 ignores those tables, but its purge preview scans only the legacy candidate table, so once the floor is recorded 0.50.0 and older refuse the candidates surface. Without the floor, `candidates.db` is unchanged.
 - **Configuration.** Unchanged from 0.50.0.
 - **Host API.** The host API version, runtime exports and types are unchanged.
 - **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. No MCP tool reads or lists host proposals.
