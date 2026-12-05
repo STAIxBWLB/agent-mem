@@ -77,8 +77,9 @@ test("#751: a host without a skill root refuses before any filesystem access", (
 
 test("#751: the manifest declares the five packaged skills additively", () => {
   const value = manifest();
-  expect(value.skills).toEqual([...SKILL_NAMES].sort().map(name => ({ name, path: `skills/${name}` })));
-  for (const row of value.skills) expect(statSync(join(import.meta.dir, "..", row.path, "SKILL.md")).isFile()).toBe(true);
+  // agent-suite parses `skills` as a list of path strings; an object entry makes `asuite install amem` fail.
+  expect(value.skills).toEqual([...SKILL_NAMES].sort().map(name => `skills/${name}`));
+  for (const path of value.skills) expect(statSync(join(import.meta.dir, "..", path, "SKILL.md")).isFile()).toBe(true);
   expect(value.instructionBlock).toBe("instructions/amem-agents.md");
   expect(value.mcp.server).toBe("amem");
 });

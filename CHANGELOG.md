@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Queue bounded host model proposals through `amem review import`, with exact target checks, counted privacy refusals and local-only private acceptance. Refs #773.
 
+### Changed
+
+- `amem manifest --json` now lists `skills` as package-relative `skills/<name>` path strings, the shape agent-suite and vault-mem use. The `{name, path}` objects that 0.49.0 and 0.50.0 printed made `asuite install amem` fail with `invalid type: map, expected a string`. A consumer of the object form reads each entry as the path string instead. Refs #751.
+
 ## 0.50.0
 
 ### Added
