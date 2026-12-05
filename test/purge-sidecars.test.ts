@@ -1,3 +1,4 @@
+import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -21,6 +22,26 @@ import { shardDir } from "../src/memory/shard.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
+
+test("matcher cuts remove host-only proposal bytes while preserving idempotency keys", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-host-proposal-cut-")));
+  try {
+    const stage = join(home, "stage"), project = "fixture/project", needle = "host-only purge fixture";
+    mkdirSync(stage);
+    new CandidateStore({ memoryDir: home }).close();
+    seedPrivateModelReviewRow(home, project, needle);
+    const machine = "0".repeat(16), preview = previewPurgeMatches(home, machine, needle);
+    expect(preview.matches).toHaveLength(1);
+    const [cut] = revalidatePurgeSidecars(home, machine, preview);
+    const rebuilt = buildPurgeSidecar(stage, cut!);
+    expect(readFileSync(rebuilt).includes(needle)).toBe(false);
+    const db = new Database(rebuilt, { readonly: true });
+    try {
+      expect(db.query("SELECT * FROM model_review_candidates").all()).toEqual([]);
+      expect(db.query("SELECT * FROM model_review_seen").all()).toHaveLength(1);
+    } finally { db.close(); }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test("replacement sidecars contain verified survivors and have no target bytes", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-rebuild-")));

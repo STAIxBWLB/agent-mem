@@ -212,6 +212,11 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     take: { description: "Take a goal lease", examples: ["amem goal take abcdef12", "amem goal take abcdef12 --force"], options: { "--force": flag("Override the prior lease") }, args: [{ name: "id" }], mutates: true },
   } },
   review: { group: "review", description: "Review machine-local memory candidates", options: json("the candidates"), defaultCommand: "list", commands: {
+    import: { description: "Queue host model proposals from JSONL", options: json("the import receipt"),
+      examples: ["amem review import proposals.jsonl --json", "amem review import - --json"],
+      args: [{ name: "file|-" }], mutates: true },
+    show: { description: "Show one review candidate", options: json("the candidate"),
+      examples: ["amem review show <full-candidate-id>"], args: [{ name: "full-candidate-id" }] },
     targets: { description: "List notes to re-check, in priority order", examples: ["amem review targets --limit 10"],
       options: { ...json("the targets"), "--project": text("Current project or alias"), "--limit": number("Maximum targets (1..500, default 50)") } },
     list: { description: "List review candidates", examples: ["amem review list --status all", "amem review list --kind fail --json"], options: { ...json("the candidates"),

@@ -1,3 +1,4 @@
+import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { createHash } from "node:crypto";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -8,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, cpSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
+import { formatVersionBelow, PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
 import { drainHookCaptures, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
@@ -84,6 +85,24 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     expect(child.exitCode, child.stderr.toString()).toBe(0);
     return child.stdout.toString().trim();
   };
+
+  test("older candidate readers ignore host-only private rows", () => {
+    const f = fixture();
+    new CandidateStore({ memoryDir: f.base }).close();
+    const id = seedPrivateModelReviewRow(f.base, f.project, "private host fixture");
+    const load = `import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};`;
+    const read = `
+      const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
+      try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
+      finally { queue.close(); }
+    `;
+    expect(JSON.parse(run(f, load + read))).toEqual({ list: [], get: null });
+    const { version } = JSON.parse(readFileSync(join(root!, "package.json"), "utf8")) as { version: string };
+    if (formatVersionBelow(version, "0.51.0")) {
+      writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "candidates", minReader: "0.51.0", since: "2026-12-05" }]));
+      expect(run(f, `${load}try { ${read} } catch (error) { console.log(error.code); }`)).toBe("format_floor");
+    }
+  });
 
   test("purge prerequisites stop N-1 before reader or writer admission", async () => {
     const runner = fixture(), active = await createPlacementInspectionFixture();

@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { CaptureStore } from "./capture.ts";
 import { CandidateStore } from "./candidates.ts";
 import { canonicalJSON, fsyncDirectory, hashJSON } from "./generation.ts";
-import { assertPurgeSidecarUnchanged, openImmutablePurgeSidecar, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
+import { assertPurgeSidecarUnchanged, openImmutablePurgeSidecar, purgeMatchRows, type VerifiedPurgeSidecar } from "./purge-matcher.ts";
+import { createModelReviewSchema, MODEL_REVIEW_TABLE } from "./model-review-schema.ts";
 import { shardDir } from "./shard.ts";
 
 const maximumRows = 4_000_000;
@@ -100,11 +101,13 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
         const mode = next.query("PRAGMA journal_mode = DELETE").get() as { journal_mode: string } | null;
         if (mode?.journal_mode !== "delete") return unavailable();
         next.run("PRAGMA temp_store = MEMORY");
-        if (source.store === "candidate") next.run("CREATE TABLE IF NOT EXISTS consolidation_budget (day TEXT PRIMARY KEY, calls INTEGER NOT NULL, input_bytes INTEGER NOT NULL)");
+        if (source.store === "candidate") {
+          next.run("CREATE TABLE IF NOT EXISTS consolidation_budget (day TEXT PRIMARY KEY, calls INTEGER NOT NULL, input_bytes INTEGER NOT NULL)");
+          if (old.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(MODEL_REVIEW_TABLE)) createModelReviewSchema(next);
+        }
         const table = source.store === "capture" ? "rows" : "candidates", names = assertSchema(old, next, table);
         next.transaction(() => {
-          const removed = new Map(source.matches.map(match => [match.id, match.rowHash]));
-          copyRows(old, next, table, removed);
+          for (const [matchTable, removed] of purgeMatchRows(old, source.store, source.matches)) copyRows(old, next, matchTable, removed);
           if (source.store === "capture") {
             if (!names.has("sqlite_sequence") || !names.has("meta")
               || old.query("SELECT 1 FROM meta WHERE key <> 'bytes' LIMIT 1").get()) return unavailable();
@@ -119,7 +122,7 @@ export function buildPurgeSidecar(stage: string, source: VerifiedPurgeSidecar): 
             if (names.has("fts")) next.run("INSERT INTO fts(fts) VALUES('integrity-check')");
             if (names.has("mcp_fts")) next.run("INSERT INTO mcp_fts(mcp_fts) VALUES('integrity-check')");
           } else {
-            for (const aux of ["consolidation_reviews", "counters", "consolidation_budget"]) {
+            for (const aux of ["consolidation_reviews", "counters", "consolidation_budget", "model_review_seen"]) {
               if (names.has(aux)) copyRows(old, next, aux, new Map());
             }
           }
