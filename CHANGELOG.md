@@ -4,6 +4,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- On Linux, confirmed purge plans with `--match-file` now rebuild and replace capture and candidate databases. They use the optional root-owned sudo helper or a per-run `--accept-unproven-handles` acknowledgement. Refs #748.
+- Linux matcher proof adds optional handle evidence to saved plans and purge receipts. Older strict readers reject the new fields before any purge effect and leave pending recovery state intact. macOS and curated-only receipt bytes stay unchanged. Refs #748.
+
 ## 0.48.0
 
 ### Added

@@ -91,16 +91,21 @@ test("CLI previews exact capture and candidate matches without publishing the ma
     expect(JSON.stringify(plan)).not.toContain(file);
     expect(f.snapshot()).toEqual(before);
     const args = ["purge", f.ids.project!, "--match-file", "matcher", "--out", "purge-plan.json"];
-    if (process.platform !== "darwin") {
+    if (process.platform !== "darwin" && process.platform !== "linux") {
       await expect(runCli(args, { cwd: f.root, env: {} })).rejects.toThrow("open-handle proof unavailable on this platform");
       expect(f.snapshot()).toEqual(before);
       return;
     }
+    if (process.platform === "linux") args.push("--accept-unproven-handles");
     await runCli(args, { cwd: f.root, env: {} });
     const saved = join(f.root, "purge-plan.json");
     const savedText = readFileSync(saved, "utf8");
     expect(lstatSync(saved).mode & 0o777).toBe(0o600);
-    expect(decodePurgePlan(savedText)).toEqual(plan);
+    const approved = decodePurgePlan(savedText);
+    if (process.platform === "linux") {
+      expect(approved.handleProof?.phase).toBe("preview");
+      expect(approved.sidecars).toEqual(plan.sidecars);
+    } else expect(approved).toEqual(plan);
     await expect(runCli(args, { cwd: f.root, env: {} })).rejects.toThrow("the --out path already exists");
     expect(readFileSync(saved, "utf8")).toBe(savedText);
   } finally {

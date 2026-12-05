@@ -8,8 +8,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { amemReaderVersion } from "../src/memory/formats.ts";
 import { applyPurge, readPurgeState, resumePurge } from "../src/memory/purge-generation.ts";
-import { planPurge } from "../src/memory/purge-plan.ts";
-import { assertPurgeSidecarsClosed } from "../src/memory/purge-handles.ts";
+import { decodePurgePlan, planPurge } from "../src/memory/purge-plan.ts";
+import * as handleHelper from "../src/memory/purge-handle-helper.ts";
+import { assertPurgeSidecarsClosed, scanReadableLinuxHandles } from "../src/memory/purge-handles.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
@@ -130,9 +131,9 @@ test.skipIf(process.platform !== "darwin")("sidecar cut refuses open predecessor
   }
 }, 30_000);
 
-test("Linux refuses saving or confirming a matcher plan without writing to the home", async () => {
+test("unsupported platforms refuse saving or confirming a matcher plan without writing", async () => {
   const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
-  const platform = spyOn(os, "platform").mockReturnValue("linux");
+  const platform = spyOn(os, "platform").mockReturnValue("freebsd");
   try {
     process.env.AMEM_HOME = f.base;
     await activateSyncPlacement(f.options("apply"));
@@ -151,6 +152,94 @@ test("Linux refuses saving or confirming a matcher plan without writing to the h
     expect(readPurgeState(f.base)).toBeUndefined();
   } finally {
     platform.mockRestore();
+    if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
+    f.close();
+  }
+}, 30_000);
+
+test("readable Linux descriptor scanning finds matches and counts unreadable same-user processes", () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-proc-")));
+  try {
+    const uid = process.getuid!(), target = join(root, "target");
+    writeFileSync(target, "fixture", { mode: 0o600 });
+    for (const [pid, owner] of [["1", uid], ["2", uid], ["3", uid + 1]] as const) {
+      mkdirSync(join(root, pid));
+      writeFileSync(join(root, pid, "status"), `Name: fixture\nUid:\t${owner}\t${owner}\t${owner}\t${owner}\n`);
+    }
+    mkdirSync(join(root, "2", "fd"));
+    fs.symlinkSync(target, join(root, "2", "fd", "5"));
+    const stat = fs.statSync(target, { bigint: true });
+    expect(scanReadableLinuxHandles(new Set([`${stat.dev}:${stat.ino}`]), uid, root))
+      .toMatchObject({ matched: true });
+    expect(scanReadableLinuxHandles(new Set(["0:0"]), uid, root))
+      .toEqual({ matched: false, unreadableProcesses: 1 });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Linux helper proof is sufficient and an acknowledged helper match still refuses", () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-helper-mode-")));
+  const platform = spyOn(os, "platform").mockReturnValue("linux");
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("no-match");
+  try {
+    const file = join(root, "fixture");
+    writeFileSync(file, "fixture");
+    expect(assertPurgeSidecarsClosed([file], {}, "preview")).toEqual({ phase: "preview", handleProof: "helper", unreadableProcesses: 0 });
+    helper.mockReturnValue("match");
+    expect(() => assertPurgeSidecarsClosed([file], { acceptUnprovenHandles: true })).toThrow("open predecessor handle");
+  } finally {
+    helper.mockRestore(); platform.mockRestore();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("Linux requires fresh acknowledgement and preserves swap proof across resume", async () => {
+  const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;
+  const helper = spyOn(handleHelper, "runLinuxHandleHelper").mockReturnValue("incomplete");
+  let handle: number | undefined;
+  try {
+    process.env.AMEM_HOME = f.base;
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base, file = join(home, "candidates.db"), matcher = join(f.root, "matcher"), saved = join(f.root, "plan.json");
+    const value = "private fixture text for Linux sidecar proof";
+    const candidate = new CandidateStore({ memoryDir: home });
+    try { candidate.put({ project: f.project, kind: "memory", text: value }, "public"); }
+    finally { candidate.close(); }
+    writeFileSync(matcher, value, { mode: 0o600 });
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync", "capture", "candidates"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-05",
+    }))), { mode: 0o600 });
+    const preview = ["purge", f.allowed, "--match-file", matcher, "--out", saved], context = { cwd: f.root, env: {} };
+    const acknowledge = "--accept-unproven-handles", unavailable = "Linux handle proof unavailable";
+    await expect(runCli(preview, context)).rejects.toThrow(unavailable);
+    expect(fs.existsSync(saved)).toBe(false);
+    handle = openSync(file, "r");
+    await expect(runCli([...preview, acknowledge], context)).rejects.toThrow("open predecessor handle");
+    closeSync(handle); handle = undefined;
+    const announced = JSON.parse(await runCli([...preview, acknowledge], context));
+    expect(announced.handleProof).toMatchObject({ phase: "preview", handleProof: "unproven" });
+    const plan = decodePurgePlan(readFileSync(saved, "utf8"));
+    await expect(runCli(["purge", "--confirm", "--plan", saved], context)).rejects.toThrow(unavailable);
+    expect(readPurgeState(home)).toBeUndefined();
+    const before = readFileSync(file);
+    await expect(applyPurge(home, plan, { acceptUnprovenHandles: true, checkpoint(point) {
+      if (point === "selector") throw new Error("interrupted before Linux swap");
+    } })).rejects.toThrow("interrupted before Linux swap");
+    await expect(runCli(["purge", "--resume"], context)).rejects.toThrow(unavailable);
+    expect(readFileSync(file)).toEqual(before);
+    await expect(resumePurge(home, { acceptUnprovenHandles: true, checkpoint(point) {
+      if (point === "sidecar-swap") throw new Error("interrupted after Linux swap");
+    } })).rejects.toThrow("interrupted after Linux swap");
+    const receipt = await resumePurge(home);
+    expect(receipt).toMatchObject({ sidecarsRemoved: 1, handleProof: [
+      { phase: "preview", handleProof: "unproven" },
+      { phase: "seal", handleProof: "unproven" }, { phase: "seal", handleProof: "unproven" },
+      { phase: "swap", handleProof: "unproven" },
+    ], unreached: expect.arrayContaining(["open handles in unreadable processes"]) });
+    expect(readPurgeState(home)).toBeUndefined();
+    expect(readFileSync(file).includes(value)).toBe(false);
+  } finally {
+    helper.mockRestore();
+    if (handle !== undefined) closeSync(handle);
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     f.close();
   }
