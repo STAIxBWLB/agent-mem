@@ -4,12 +4,27 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.49.0
+
 ### Added
 
 - `amem skills remove <host>` removes only amem's verified skill directories (preview by default, `--apply` to remove) and never touches host configuration, hooks, MCP entries or setup receipts; `amem manifest --json` lists the packaged skills under `skills`; `setup --undo` help names it for the skills-only hand-over to agent-suite. Refs #751, task 556.
 - Add stdout-only read-only JSONL export of live curated project notes with session metadata for non-JavaScript hosts. Incomplete index snapshots produce a trailer without note rows. Refs #761 (task 554).
 - On Linux, confirmed purge plans with `--match-file` now rebuild and replace capture and candidate databases. They use the optional root-owned sudo helper or a per-run `--accept-unproven-handles` acknowledgement. Refs #748.
 - Linux matcher proof adds optional handle evidence to saved plans and purge receipts. Older strict readers reject the new fields before any purge effect and leave pending recovery state intact. macOS and curated-only receipt bytes stay unchanged. Refs #748.
+
+### Changed
+
+- Development and release tooling uses `@staix/repo-tools` 0.1.0 (exact dev pin): `bun run check:docs` replaces `scripts/check-docs.ts`, and a closing-reference check pinned by full commit SHA runs on pull requests. The release verifies the tag in a read-only job after both OS gates. The OIDC publish job runs no repository script and publishes with `--ignore-scripts`. Refs #764 (task 558).
+
+### Compatibility with N-1 (0.48.0)
+
+- **Storage and formats.** No index version change and no format floor is raised. Curated, capture, candidate and sync data are unchanged. Linux `--match-file` purge plans and receipts may carry the new optional handle evidence; 0.48.0's strict readers refuse such a plan or receipt before any purge effect and leave pending recovery state intact. macOS and curated-only plans and receipts keep their 0.48.0 bytes.
+- **Host API.** The library exports (runtime and types) and the host API version are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New: `amem skills remove <host>` (preview by default, `--apply`), `amem project export <key> --format jsonl --read-only` (stdout only, with a completeness trailer), and `--print-handle-helper` and `--accept-unproven-handles` on `amem purge`. On Linux, `--match-file` purges that 0.48.0 refused are now confirmed with the root-owned helper or a per-run `--accept-unproven-handles`. `amem manifest --json` adds a `skills` list of `{name, path}` entries; the existing fields keep their shape, `version` reads 0.49.0, and `commands` lists the same top-level commands. Existing commands keep their 0.48.0 behavior.
+- **Sync and doctor.** Sync and doctor behavior is unchanged from 0.48.0. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5 and no runtime dependency changed, so agent-hub pin compatibility is the same as for 0.48.0. `@staix/repo-tools` is a development dependency only and is not in the package.
 
 ## 0.48.0
 
