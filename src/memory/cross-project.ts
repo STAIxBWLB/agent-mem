@@ -1,13 +1,8 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { captureSearch } from "./search-fts.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
-import { openCuratedForRead } from "./curated-read.ts";
+import { assertCuratedCatalogReadable, openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { assertFormatFloor } from "./formats.ts";
-import { readSelector } from "./generation.ts";
-import { readShardedSelection } from "./shard.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import type { SearchHit, View } from "./store.ts";
 import { validateVaultSelection } from "./vault-selection.ts";
@@ -76,9 +71,7 @@ export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPol
   if (shards.length) {
     // Keep shared admission and caller errors distinct from an individual project read failure.
     validateVaultSelection({ ...opts, project: opts.project ?? shards[0]!.key });
-    assertFormatFloor(base, "curated");
-    if (existsSync(join(base, "shards.json"))) readShardedSelection(base);
-    else readSelector(base);
+    assertCuratedCatalogReadable(base);
   }
   const projects: VaultCandidatesAll["projects"] = [], skipped: NonNullable<VaultCandidatesAll["skipped"]> = [];
   for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
