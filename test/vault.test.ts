@@ -101,7 +101,7 @@ test("vault scan and exact link ignore more than 5000 short entries in a generat
   const history = Array.from({ length: 5001 }, (_, index) => {
     const body = { schema: MEMORY_SCHEMA, op: "note", machine, at, project, scope: "project", tier: "short", kind: "finding",
       source: "person", peer: "person", text: `Synthetic short note ${index}`, about: [], expires } as const;
-    return canonicalJSON({ ...body, id: entryId({ ...body, about: [] }) });
+    return canonicalJSON({ ...body, id: entryId(body) });
   });
   appendFileSync(join(f.memoryDir, "local", `${machine}.jsonl`), history.join("\n") + "\n");
   await migrate({ memoryDir: f.memoryDir, mode: "apply", generation: "e".repeat(32), authorizedPerson: true, tty: true });

@@ -208,6 +208,9 @@ test("vault candidates report an unavailable shard while keeping other projects"
     expect(terminal).toContain(bad);
     expect(terminal).toContain("amem doctor");
     expect(terminal).not.toContain(cause);
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ piiPatterns: [bad] }));
+    await expect(runCli(["vault-candidates", "--all-projects", "--json"], { env: { CODEX_THREAD_ID: "fixture" }, cwd: dir }))
+      .rejects.toThrow("policy_withheld");
     await expect(vaultCandidatesAll(base, { policy: createStandalonePolicy(), limit: 201 })).rejects.toThrow("invalid startup-bound vault selection");
     writeFileSync(join(base, "shards.json"), "invalid catalog marker");
     await expect(vaultCandidatesAll(base, { policy: createStandalonePolicy() })).rejects.toThrow();
