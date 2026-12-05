@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.51.0
+
 ### Added
 
 - Queue bounded host model proposals through `amem review import`, with exact target checks, counted privacy refusals and local-only private acceptance. Refs #773.
@@ -11,6 +13,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - `amem manifest --json` now lists `skills` as package-relative `skills/<name>` path strings, the shape agent-suite and vault-mem use. The `{name, path}` objects that 0.49.0 and 0.50.0 printed made `asuite install amem` fail with `invalid type: map, expected a string`. A consumer of the object form reads each entry as the path string instead. Refs #751.
+
+### Compatibility with N-1 (0.50.0)
+
+- **Storage and formats.** No index version change. Curated, capture and sync data keep their formats, and an accepted host proposal is an ordinary v1 note: a public one is long-term, a private one is short-term and machine-local. `amem review import` refuses until a person runs `amem formats raise candidates 0.51.0 --confirm`. Only then does it add the `model_review_candidates` and `model_review_seen` tables to `candidates.db`. 0.50.0 ignores those tables, but its purge preview scans only the legacy candidate table, so once the floor is recorded 0.50.0 and older refuse the candidates surface. Without the floor, `candidates.db` is unchanged.
+- **Configuration.** Unchanged from 0.50.0.
+- **Host API.** The host API version, runtime exports and types are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. No MCP tool reads or lists host proposals.
+- **CLI.** New commands are `amem review import <file|->` and `amem review show <full-candidate-id>`. `amem review list`, `walk`, `decide`, `accept` and `reject` also cover host proposals, and `review list --json` mixes legacy candidate objects with host proposal objects (`input.privacyTier`, `input.producer`). With no host proposals queued, the output is the same as 0.50.0. `amem manifest --json` prints `skills` as `skills/<name>` strings instead of the `{name, path}` objects of 0.49.0 and 0.50.0. Other manifest fields keep their shape, and `commands` adds no top-level command.
+- **Sync and doctor.** Behavior is unchanged from 0.50.0. Host proposals are never synced. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release pins 0.1.6 (agent-hub#1949).
 
 ## 0.50.0
 
