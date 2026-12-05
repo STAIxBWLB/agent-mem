@@ -10,7 +10,7 @@ import { hookClosureFailures, hookEagerClosure, type HookClosureAllow } from "./
 const root = realPath(resolve(import.meta.dir, "../src"));
 const failures: string[] = [];
 const manifest = JSON.parse(readFileSync(resolve(root, "../package.json"), "utf8")) as { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
-const runtimeDependencies = { "@staix/cli-output": "0.1.5", "@staix/mcp-stdio": "1.2.1" };
+const runtimeDependencies = { "@staix/cli-output": "0.1.6", "@staix/mcp-stdio": "1.2.1" };
 const declared = manifest.dependencies ?? {};
 if (Object.keys(declared).length !== Object.keys(runtimeDependencies).length
   || Object.entries(runtimeDependencies).some(([name, version]) => declared[name] !== version)

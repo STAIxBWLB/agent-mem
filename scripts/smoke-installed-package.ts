@@ -247,7 +247,7 @@ export async function runInstalledPackageSmoke(options: { afterInstall?: (instal
     const packed = JSON.parse(await ownedCommand(bun, [npm!, "pack", checkout, "--offline", "--json", "--ignore-scripts", "--pack-destination", artifacts], artifacts, env));
     requireSmoke(Array.isArray(packed) && packed.length === 1 && typeof packed[0]?.filename === "string" && basename(packed[0].filename) === packed[0].filename, "npm pack did not return one local artifact");
     const tarball = realPath(join(artifacts, packed[0].filename)); requireSmoke(inside(artifacts, tarball), "packed artifact escaped its private directory");
-    const dependencies = { "@staix/cli-output": "0.1.5", "@staix/mcp-stdio": "1.2.1" };
+    const dependencies = { "@staix/cli-output": "0.1.6", "@staix/mcp-stdio": "1.2.1" };
     const dependencyTarballs: string[] = [];
     for (const [name, version] of Object.entries(dependencies)) {
       const dependencyRoot = realPath(join(checkout, "node_modules", name));
