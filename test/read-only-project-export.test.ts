@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { appendFileSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -80,6 +80,7 @@ test("read-only stdout export preserves authored sessions, projects promotions a
     const result = decode(await exportReadOnlyProjectJsonl(base, project, { screen: async value => (value as NoteEntry).id !== hidden }));
     expect(tree(base)).toEqual(before);
     expect(result.trailer).toMatchObject({ incomplete: false, exported: 4, withheld: 1 });
+    expect(result.trailer).not.toHaveProperty("reason");
     expect(JSON.stringify(result.trailer)).not.toContain(hidden);
     expect(result.rows.find(row => row.id === live)?.session).toBe(session);
     expect(result.rows.find(row => row.id === aliased)).toMatchObject({ project: alias });
@@ -109,7 +110,8 @@ test("cold, pending WAL and stale inputs emit only an incomplete trailer without
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-read-only-incomplete-")));
   const base = join(root, "memory");
   try {
-    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow)).trailer.incomplete).toBe(true);
+    const cold = decode(await exportReadOnlyProjectJsonl(base, project, allow));
+    expect(cold).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "cold" } });
     expect(readdirSync(root)).toEqual([]);
     const seed = new MemoryStore({ memoryDir: base });
     try { seed.note(note("checked project state")); } finally { seed.close(); }
@@ -118,13 +120,26 @@ test("cold, pending WAL and stale inputs emit only an incomplete trailer without
     const dir = shardDir(base, project), wal = join(dir, indexFileName(false) + "-wal");
     writeFileSync(wal, "uncheckpointed test frames", { mode: 0o600 });
     const beforeWal = tree(base);
-    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow)).trailer.incomplete).toBe(true);
+    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "pending-wal" } });
     expect(tree(base)).toEqual(beforeWal);
     rmSync(wal);
-    appendFileSync(join(dir, "log", "fixture.jsonl"), "{}\n");
+    const pending = join(dir, "prune-plans", "pending-local-fixture.json");
+    mkdirSync(join(dir, "prune-plans"), { recursive: true });
+    writeFileSync(pending, "{}");
+    const beforePrune = tree(base);
+    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "pending-prune" } });
+    expect(tree(base)).toEqual(beforePrune);
+    rmSync(pending);
+
+    const segment = join(dir, "log", "fixture.jsonl");
+    appendFileSync(segment, "{}\n");
     const beforeStale = tree(base);
-    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow)).trailer.incomplete).toBe(true);
+    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "stale" } });
     expect(tree(base)).toEqual(beforeStale);
+    truncateSync(segment, 17 * 1024 * 1024);
+    const beforeBound = tree(base);
+    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "bounds" } });
+    expect(tree(base)).toEqual(beforeBound);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
@@ -143,7 +158,7 @@ test("a placement home exports only verified current indexes, including its user
     const dir = shardDir(f.base, f.project);
     rmSync(join(dir, "generation.json"));
     const broken = tree(f.base);
-    expect(decode(await exportReadOnlyProjectJsonl(f.base, f.project, allow)).trailer.incomplete).toBe(true);
+    expect(decode(await exportReadOnlyProjectJsonl(f.base, f.project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "unprovable" } });
     expect(tree(f.base)).toEqual(broken);
   } finally { f.close(); }
 }, 30_000);

@@ -177,6 +177,7 @@ amem projects [--all] [--json]            # key, state, aliases, capture and cur
 amem usage [--limit N] [--all] [--json]   # totals and the largest shards
 amem gc [--confirm] [--batches N]         # each shard's own retention and cap, in bounded batches; a preview without --confirm
 amem project export <key> --to <file> [--include-capture]  # one project's notes, goals and work lists (capture only with the flag) as one new 0600 bundle (never overwrites)
+amem project export <key> --format jsonl --read-only  # live curated notes on stdout, with a completeness trailer
 amem project archive|unarchive <key>      # take a cold project out of recall, or bring it back (append-only ops)
 amem project forget <key> [--confirm]     # append-only record that takes one project out of recall and every listing for good; preview first
 amem project keep-separate [--confirm]    # end a project key transition for this directory without joining the keys; preview first

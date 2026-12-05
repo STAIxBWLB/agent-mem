@@ -5,7 +5,7 @@ import { walkShards } from "./catalog.ts";
 import { openCuratedForRead, requireShard } from "./curated-read.ts";
 import { projectState } from "./lifecycle.ts";
 import { hashJSON } from "./generation.ts";
-import { readProjectCuratedNotes } from "./read-curated-entries.ts";
+import { readProjectCuratedNotes, type ProjectExportReason } from "./read-curated-entries.ts";
 import { realPath } from "./platform.ts";
 import { createStandalonePolicy, type MemoryPolicy } from "./policy.ts";
 import { looksSecret } from "./screen.ts";
@@ -46,13 +46,14 @@ export interface ReadOnlyProjectExportTrailer {
   incomplete: boolean;
   exported: number;
   withheld: number;
+  reason?: ProjectExportReason;
 }
 
 /** Emit authored project entries to stdout without opening a writable curated store or a destination file. */
 export async function exportReadOnlyProjectJsonl(home: string, project: string, policy: MemoryPolicy): Promise<string> {
   const snapshot = readProjectCuratedNotes(home, project);
   if (snapshot.incomplete) return JSON.stringify({
-    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: true, exported: 0, withheld: 0,
+    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: true, reason: snapshot.reason, exported: 0, withheld: 0,
   } satisfies ReadOnlyProjectExportTrailer) + "\n";
   const rows: string[] = [];
   let withheld = 0;
