@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -107,13 +107,44 @@ class CursorLease implements Lease {
     if (this.closed) real.close(); else this.real = real;
   }
 }
-/** Moves one cursor file between private directories; false when it is mid-transaction or the destination already holds one. */
+/**
+ * Moves one cursor file between private directories under its lease protocol: it claims the cursor's token (refusing one another live ingest holds,
+ * even while that ingest awaits outside SQL), closes the database, renames the file and releases the token at its new path. False leaves it in place
+ * for a later call. A pending copy whose destination already exists is a stale duplicate (row receipts dedupe) and is removed once it is unleased.
+ */
 function moveCursor(from: string, to: string, name: string): boolean {
   const source = join(from, name), target = join(to, name);
   if (!existsSync(source)) return true;
-  if (existsSync(`${source}-journal`) || existsSync(`${source}-wal`) || existsSync(target)) return false;
-  renameSync(source, target);
-  return true;
+  const signature = processSignature(process.pid);
+  if (!signature) return false;
+  const token = randomUUID();
+  let db: Database | undefined;
+  try {
+    const stat = lstatSync(source);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || stat.size > MAX_CURSOR_BYTES) return false;
+    db = new Database(source);
+    db.run("PRAGMA busy_timeout = 25");
+    const database = db;
+    const claimed = database.transaction(() => {
+      const current = database.query("SELECT token, pid, signature FROM cursor WHERE id=1").get() as { token: string | null; pid: number | null; signature: string | null } | null;
+      if (current?.token && processLiveness(current.pid, current.signature) !== "gone") return false;
+      if (current) database.query("UPDATE cursor SET token=?, pid=?, signature=? WHERE id=1").run(token, process.pid, signature);
+      return true;
+    }).immediate();
+    db.close(); db = undefined;
+    if (!claimed) return false;
+    if (existsSync(target)) { rmSync(source, { force: true }); return false; }
+    if (existsSync(`${source}-journal`) || existsSync(`${source}-wal`)) return false;
+    renameSync(source, target);
+    db = new Database(target);
+    db.query("UPDATE cursor SET token=NULL, pid=NULL, signature=NULL WHERE id=1 AND token=?").run(token);
+    return true;
+  } catch { return false; } finally { db?.close(); }
+}
+/** Moves every pending cursor it can into the shard and removes the pending directory once it is empty; the rest are retried on later calls. */
+function migratePending(from: string, to: string): void {
+  for (const name of readdirSync(from)) if (name.endsWith(".db")) moveCursor(from, to, name);
+  try { rmdirSync(from); } catch { /* cursors left behind: retried next call */ }
 }
 function lease(file: string): { position: Position; save(value: Position): void; close(): void } | undefined {
   let fd: number | undefined = openSync(file, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
@@ -369,11 +400,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       const from = directory, target = join(capture.dir, "ingest"); privateDirectory(target);
       directory = target;
       for (const item of tracked) item.bind(target, from);
-      if (from !== undefined && from === pendingDir) {
-        // Cursors this call did not open move too; a conflicting or busy one stays behind and the directory is kept.
-        for (const name of readdirSync(from)) if (name.endsWith(".db")) moveCursor(from, target, name);
-        try { rmdirSync(from); } catch { /* not empty: kept */ }
-      }
+      // Cursors this call did not open move too; a leased, conflicting or busy one stays behind and a later call retries it.
+      if (existsSync(pendingDir)) migratePending(pendingDir, target);
     };
     if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
     else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }

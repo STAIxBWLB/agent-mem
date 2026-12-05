@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { ingestTranscript } from "../src/ingest.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
+import { processSignature } from "../src/memory/platform.ts";
 import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
@@ -70,4 +72,26 @@ test("#778: a same-project source whose only message is before the cutoff admits
   expect(existsSync(join(f.base, "ingest-pending", shardKeyHash(key)))).toBe(false);
   const capture = new CaptureStore({ memoryDir: f.base, project: key });
   try { expect(readdirSync(join(capture.dir, "ingest")).some(name => name.endsWith(".db"))).toBe(true); } finally { capture.close(); }
+});
+
+test("#778: a pending cursor leased by another ingest is not moved, and a later call migrates it", async () => {
+  const f = hookFixture(); clean.push(f.close);
+  const sources = join(f.root, "sources"); mkdirSync(sources);
+  const key = memoryProjectKey(f.cwd, { repositoryIsolation: true }), pending = join(f.base, "ingest-pending", shardKeyHash(key));
+  const early = codexFile(sources, f.cwd, "early public note");
+  expect((await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [early], since: new Date().toISOString() })).imported).toBe(0);
+  const leased = readdirSync(pending).find(name => name.endsWith(".db") && !name.startsWith(".rotation"))!;
+  // Another ingest holds this cursor's lease while it awaits outside SQL: a live token from a live process.
+  const holder = new Database(join(pending, leased));
+  holder.query("UPDATE cursor SET token='other', pid=?, signature=? WHERE id=1").run(process.pid, processSignature(process.pid) ?? null); holder.close();
+  const second = codexFile(sources, f.cwd, "second public note");
+  expect((await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [second] })).imported).toBeGreaterThan(0);
+  expect(existsSync(join(pending, leased))).toBe(true);
+  const capture = new CaptureStore({ memoryDir: f.base, project: key }), ingestDir = join(capture.dir, "ingest"); capture.close();
+  expect(existsSync(join(ingestDir, leased))).toBe(false);
+  // The holder releases its lease; the next call moves the cursor and removes the pending directory.
+  const release = new Database(join(pending, leased)); release.run("UPDATE cursor SET token=NULL, pid=NULL, signature=NULL WHERE id=1"); release.close();
+  await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [second] });
+  expect(existsSync(join(ingestDir, leased))).toBe(true);
+  expect(existsSync(pending)).toBe(false);
 });

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
@@ -7,7 +7,7 @@ import { walkShards } from "./catalog.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS } from "./capture.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { processLiveness } from "./platform.ts";
-import { isLocalKey, placementRealmView } from "./shard.ts";
+import { isLocalKey, placementRealmView, shardKeyHash } from "./shard.ts";
 
 /**
  * #778: retirement of empty, idle, capture-only local-key shards. A shard qualifies only when every proof holds; any unknown file, an unreadable
@@ -175,11 +175,29 @@ function retireOne(base: string, hash: string, key: string, dir: string, now: nu
     const root = join(base, RETIRED); mkdirSync(root, { recursive: true, mode: 0o700 });
     const tombstone = join(root, `${hash}-${String(now).padStart(13, "0")}-${randomUUID()}`);
     renameSync(dir, tombstone);
-    // A spool writer is not fenced by the SQLite lock: a segment published after the final check is now in the tombstone, so it goes back.
-    if (!spoolsEmpty(tombstone)) return restore(tombstone, dir) ? "busy" : "conflict";
+    // Nothing but the SQLite lock fences other writers: anything published after the final check (a spool segment, a curated or generation file)
+    // is now in the tombstone, so the whole tree is proven again and the tombstone goes back unless it is still a capture-only empty shard.
+    if (!tombstoneEmpty(base, hash, tombstone)) return restore(tombstone, dir) ? "busy" : "conflict";
     return undefined;
   } catch { return "unavailable"; }
   finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
+}
+
+/**
+ * The complete proof on a tombstone: the same capture-only file tree (idle bound aside: our own locking touched it), no held cursor lease, empty
+ * spools, and a descriptor whose local key still hashes to this name and that no alias, lifecycle op or unverified placement protects.
+ */
+function tombstoneEmpty(base: string, hash: string, tombstone: string): boolean {
+  try {
+    const proof = inspect(tombstone, Date.now(), 0);
+    if (!proof.ok || proof.cursors.some(leaseHeld) || !spoolsEmpty(tombstone)) return false;
+    const descriptor = JSON.parse(readFileSync(join(tombstone, "project.json"), "utf8")) as { key?: unknown; local?: unknown };
+    const key = descriptor?.key;
+    if (typeof key !== "string" || descriptor.local !== true || !isLocalKey(key) || shardKeyHash(key) !== hash) return false;
+    const aliases = effectiveAliases(base);
+    if ([...aliases.keys(), ...aliases.values()].includes(key) || lifecycleResolver(base)(key) !== "active") return false;
+    return placementAllows(base, key);
+  } catch { return false; }
 }
 
 /** Puts a tombstone back at its shard path; false (and the tombstone kept) when that path was recreated meanwhile. */
@@ -210,7 +228,7 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
         try { db.run("BEGIN IMMEDIATE"); } catch { verdict = "busy"; break; }
         if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) { verdict = "data"; break; }
       }
-      if (verdict === "empty" && !spoolsEmpty(tombstone)) verdict = "data";
+      if (verdict === "empty" && !tombstoneEmpty(base, hash, tombstone)) verdict = "data";
       if (verdict === "empty") { rmSync(tombstone, { recursive: true, force: true }); report.removed.push({ hash, bytes }); continue; }
     } catch { verdict = "busy"; }
     finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }

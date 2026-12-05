@@ -118,3 +118,33 @@ test("#778: an unproved placement-v3 binding keeps every shard", () => {
   expect(result.candidates).toEqual([]);
   expect(existsSync(dir)).toBe(true);
 });
+
+test("#778: a non-capture file written at the final-check-to-rename seam keeps the shard", () => {
+  const base = home();
+  const key = "launch@00005555", dir = shard(base, key); age(dir, 2 * DAY);
+  const result = retireEmptyShards(base, { confirm: true, beforeRename: () => writeFileSync(join(dir, "generation.json"), "{}\n") });
+  expect(result.retired).toEqual([]);
+  expect(result.skipped).toEqual([{ hash: shardKeyHash(key), reason: "busy" }]);
+  expect(existsSync(join(dir, "generation.json"))).toBe(true);
+});
+
+test("#778: a tombstone that gained a non-capture file or lost its placement proof survives the sweep", () => {
+  const base = home();
+  const a = "launch@00006666", b = "launch@00007777", dirA = shard(base, a), dirB = shard(base, b); age(dirA, 2 * DAY); age(dirB, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toHaveLength(2);
+  const tomb = (hash: string) => join(base, "retired-shards", readdirSync(join(base, "retired-shards")).find(name => name.startsWith(hash))!);
+  writeFileSync(join(tomb(shardKeyHash(a)), "generation.json"), "{}\n");
+  const later = () => Date.now() + 11 * 60_000;
+  let swept = retireEmptyShards(base, { confirm: true, now: later });
+  expect(swept.removed.map(row => row.hash)).toEqual([shardKeyHash(b)]);
+  expect(swept.skipped).toContainEqual({ hash: shardKeyHash(a), reason: "restored" });
+  expect(existsSync(join(dirA, "generation.json"))).toBe(true);
+  // Unproved placement: a later tombstone is kept while the v3 binding cannot be verified.
+  const c = "launch@00008888", dirC = shard(base, c); age(dirC, 2 * DAY);
+  rmSync(join(dirA, "generation.json")); age(dirA, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired.map(row => row.hash).sort()).toEqual([shardKeyHash(a), shardKeyHash(c)].sort());
+  writeFileSync(join(base, "profile.json"), JSON.stringify({ schema: "agent-mem.profile/v3" }));
+  swept = retireEmptyShards(base, { confirm: true, now: later });
+  expect(swept.removed).toEqual([]);
+  expect(existsSync(join(dirC, "project.json"))).toBe(true);
+});
