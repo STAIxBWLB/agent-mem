@@ -24,7 +24,12 @@ export type RecordSourceLookup = (project: string, turns: readonly RecordTurn[])
 export type RecordCandidateInput = Extract<CandidateInput, { kind: "fail" | "memory" }>;
 /** Exactly the capture content the policy screens before the row becomes a candidate. */
 export interface RecordCandidateSource { event: "Record"; paths: string[]; excerpt: string }
-export interface RecordProposal { input: RecordCandidateInput; source: RecordCandidateSource }
+export interface RecordProposal {
+  input: RecordCandidateInput;
+  source: RecordCandidateSource;
+  /** Raw parsed kind/text for opt-in consolidation-only shadow questions. Never persisted with the candidate. */
+  shadow: { kind: ParsedRecord["kind"]; text: string };
+}
 /** Group keys already in the queue: pending/accepting is queued, accepted/rejected is reviewed. */
 export interface RecordQueueIndex { queued: ReadonlySet<string>; reviewed: ReadonlySet<string> }
 export interface RecordCandidateCounts {
@@ -114,7 +119,8 @@ export function recordCandidates(window: RecordCandidateWindow, project: string,
     if (index.queued.has(key)) { counts.alreadyQueued++; continue; }
     if (group.sources.length > 1) counts.grouped++;
     proposals.push({ input: propose(project, key, group.record, group.sources),
-      source: { event: "Record", paths: [...group.record.anchors], excerpt: group.record.line } });
+      source: { event: "Record", paths: [...group.record.anchors], excerpt: group.record.line },
+      shadow: { kind: group.record.kind, text: group.record.text } });
   }
   return { proposals, counts };
 }

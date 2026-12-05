@@ -1,6 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -10,6 +10,7 @@ import { proposeConsolidation, type ConsolidationOptions } from "../src/memory/c
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { recordCandidates, recordCaptureLookup, recordSourceCheck, type RecordCandidateWindow } from "../src/memory/record-candidates.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import { readRecordKindShadowStatus, recordKindShadow } from "../src/memory/record-kind-shadow.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -207,6 +208,7 @@ test("a realistic volume proposes across sessions and acceptance outlives the br
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "amem-record-candidates-")), project = "project";
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, "machine.json"), JSON.stringify({ id: "a".repeat(16), label: "fixture" }), { mode: 0o600 });
   let now = Date.parse("2026-11-11T00:00:00.000Z");
   const store = new MemoryStore({ memoryDir: root, deferPromotions: true, screen: () => "promote", now: () => now++ }),
     candidates = new CandidateStore({ memoryDir: root }), capture = new CaptureStore({ memoryDir: root, project });
@@ -231,6 +233,74 @@ function fixture() {
     },
   };
 }
+
+test("record-kind shadow is opt-in, receives only raw kind/text, and leaves candidate and capture bytes identical", async () => {
+  const now = spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-12T00:00:00.000Z"));
+  const baseline = fixture(), shadowed = fixture();
+  try {
+    const record = "amem: fix | src/writer.ts#lease | deadline exceeded -> shorten the lease";
+    baseline.stage(1, record); shadowed.stage(1, record);
+    const fileBytes = (file: string, label: string): unknown[] => {
+      const stat = lstatSync(file);
+      if ((stat.mode & 0o170000) !== 0o40000) return [[label, readFileSync(file).toString("base64")]];
+      return [[label, readdirSync(file).sort().flatMap(name => fileBytes(join(file, name), label + "/" + name))]];
+    };
+    const captureBefore = fileBytes(shadowed.capture.dir, "capture");
+    const neverFetch = async () => { throw new Error("off mode must not fetch"); };
+    expect(recordKindShadow(baseline.root, { recordKind: "off" }, neverFetch)).toBeUndefined();
+    const old = await baseline.run();
+    const observer = recordKindShadow(shadowed.root, { recordKind: "shadow" }, async (url, init) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      expect(url).toBe("http://127.0.0.1:8740/v1/systemone");
+      expect(body).toEqual({ questions: { decision: { type: "choice", instructions: "Choose the best record kind for this text.",
+        criteria: { decision: null, fix: null, fail: null, contract: null, finding: null } } },
+        state: "deadline exceeded -> shorten the lease", adec: { questionId: "amem.kind.v1", current: "fix" } });
+      return Response.json({ answers: { decision: { type: "choice", choice: "finding", probabilities: { finding: 1 }, confidence: 1 } },
+        adec: { id: "e".repeat(32), questionId: "amem.kind.v1", choice: "finding", abstain: false } });
+    });
+    expect(observer).toBeDefined();
+    const enabled = await shadowed.run({ recordKindShadow: observer });
+    const candidateId = enabled.candidates.find(row => row.action.startsWith("record:"))!.id;
+    expect(readRecordKindShadowStatus(shadowed.root, true)).toMatchObject({ lastRun: { sent: 1, failed: 0, abstained: 0 } });
+    const sidecar = JSON.parse(readFileSync(join(shadowed.root, ".record-kind-shadow", candidateId + ".json"), "utf8"));
+    expect(sidecar).toEqual({ decisionId: "e".repeat(32) });
+    expect(enabled.candidates).toEqual(old.candidates);
+    expect(fileBytes(join(baseline.root, "candidates.db"), "candidates.db")).toEqual(fileBytes(join(shadowed.root, "candidates.db"), "candidates.db"));
+    expect(fileBytes(shadowed.capture.dir, "capture")).toEqual(captureBefore);
+    const baselineAccepted = baseline.candidates.accept(enabled.candidates.find(row => row.action.startsWith("record:"))!.id, baseline.acceptance);
+    const shadowAccepted = shadowed.candidates.accept(enabled.candidates.find(row => row.action.startsWith("record:"))!.id, shadowed.acceptance);
+    expect(shadowAccepted.noteId).toBe(baselineAccepted.noteId);
+    expect(fileBytes(join(baseline.store.dir, "log"), "log")).toEqual(fileBytes(join(shadowed.store.dir, "log"), "log"));
+  } finally { now.mockRestore(); }
+});
+
+test("shadow observer failures are fail-open, and a PII row never reaches the decider", async () => {
+  const failed = fixture();
+  failed.stage(1, "amem: decision | src/writer.ts | a bounded writer lease helps");
+  let finished = 0;
+  const result = await failed.run({ recordKindShadow: { async observe() { throw Error("shadow unavailable"); }, finish() { finished++; } } });
+  expect(result.records?.queued).toBe(1);
+  expect(failed.candidates.list({ project: failed.project })).toHaveLength(1);
+  expect(finished).toBe(1);
+
+  const denied = fixture(); denied.stage(1, "amem: decision | src/writer.ts | contact person@example.com about the lease");
+  let observe = 0;
+  const transport = recordKindShadow(denied.root, { recordKind: "shadow" }, async () => {
+    observe++;
+    throw new Error("PII source reached the decider");
+  });
+  const policy = {
+    async screen() { return true; },
+    screenStandalone(value: unknown) {
+      return typeof value !== "string" || !value.includes("person@example.com");
+    },
+    declinesPersonal() { return false; },
+  };
+  const response = await denied.run({ policy: () => policy, recordKindShadow: transport });
+  expect(response.records?.queued).toBe(1);
+  expect(denied.candidates.list({ project: denied.project })).toHaveLength(1);
+  expect(observe).toBe(0);
+});
 
 // A pruned row must also disappear from the window the acceptance recheck reads, so the two agree.
 test("a pruned row is gone from the read-only window the acceptance recheck opens", () => {

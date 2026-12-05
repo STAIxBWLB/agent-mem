@@ -1,0 +1,22 @@
+# Configuration
+
+The machine's memory home contains `amem.config.json`. A repository's `.amem/config` can narrow its privacy policy. See [setup](setup.md) for the home and policy rules.
+
+## Record-kind shadow
+
+Record-kind shadowing starts off. To enable it, add this machine-only setting to the configuration inside the memory home.
+
+```json
+{
+  "decide": {
+    "recordKind": "shadow",
+    "endpoint": "http://127.0.0.1:8740"
+  }
+}
+```
+
+The endpoint defaults to `http://127.0.0.1:8740`. An explicit endpoint must be an HTTP origin at numeric `127.0.0.1` or `[::1]` with a port. The client connects directly and rejects redirects. Set `recordKind` to `off` to stop sending requests and labels.
+
+When `amem consolidate` queues a new Record candidate, it may call adec 0.2.0's loopback HTTP API. Only screened public text is eligible. The request includes the text, the five choices, the original kind, and the `ko` tag if the text contains Hangul. Anchors, project and host identifiers stay local. Records over 3,000 UTF-8 bytes are skipped. A request has a 250 ms timeout. A run makes at most 8 calls in a 1,500 ms shadow window starting with the first eligible Record. The remaining eligible Records are counted as skipped once either limit is reached. A failure or abstention does not change the candidate, and there are no retries.
+
+`amem status` shows the configured mode and the last run's sent, abstained, failed and skipped counts. After a local review decision commits, amem asks adec to label the matching decision with the accepted kind or `rejected`. A label also has a 250 ms timeout and no retries. A failed label adds a count to the review result.
