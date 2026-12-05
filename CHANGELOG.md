@@ -4,19 +4,18 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.48.0
+
 ### Added
 
-- Preview and confirm exact fenced GitHub predecessor ref deletion with an isolated App. Peers can verify a pending purge after predecessor refs disappear. Refs #747.
-- Enable generation-qualified remote purges for rebound homes. Sync discovers original, successor and purge announcement refs and checks for pending peer cuts. Chained rebinds use epoch-specific files. Older binaries retain the original publication barrier. Refs #747 and #753.
-- Report verified pending remote purges in sync and doctor, with explicit peer cut and successor rebind commands. Ordinary sync uses successor refs only after a reviewed rebind. Refs #747.
-- Rebind compatibility: older binaries ignore the new rebind record and continue to refuse ordinary publication on the retained block, with no data effects. No format floor is raised. Refs #747.
-
+- Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
+- On macOS, confirmed purge plans with `--match-file` rebuild affected capture and candidate databases from survivors, then replace the verified SQLite files under the purge barrier. Refs #189.
 - Preview and confirm fenced remote purge publication on GitHub. Stage verified survivor snapshots on successor refs and publish a create-once binding with a text-free announcement. Ordinary sync stays blocked pending a separate rebind. Refs #747.
 - Purge receipt compatibility: newer readers accept older local receipts. An older strict receipt reader refuses the added predecessor fields before performing recovery or modifying data. No format floor is raised. Refs #747.
-
-- Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
-
-- On macOS, confirmed purge plans with `--match-file` rebuild affected capture and candidate databases from survivors, then replace the verified SQLite files under the purge barrier. Refs #189.
+- Report verified pending remote purges in sync and doctor, with explicit peer cut and successor rebind commands. Ordinary sync uses successor refs only after a reviewed rebind. Refs #747.
+- Rebind compatibility: older binaries ignore the new rebind record and continue to refuse ordinary publication on the retained block, with no data effects. No format floor is raised. Refs #747.
+- Preview and confirm exact fenced GitHub predecessor ref deletion with an isolated App. Peers can verify a pending purge after predecessor refs disappear. Refs #747.
+- Enable generation-qualified remote purges for rebound homes. Sync discovers original, successor and purge announcement refs and checks for pending peer cuts. Chained rebinds use epoch-specific files. Older binaries retain the original publication barrier. Refs #747 and #753.
 
 ### Docs
 
@@ -25,6 +24,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Placement writer listing, renewal and checkpoints use the active agent-suite install for a setup target once its MCP shim and all amem hooks can be verified at that root. Mixed or unresolved wiring keeps the recorded root required. Refs #743.
+
+### Compatibility with N-1 (0.47.0)
+
+- **Storage and formats.** No index version change, and no command raises a format floor implicitly. A home that never runs a purge is unchanged. Confirming a local purge requires the person to raise the curated and sync reader floors with `amem formats raise` first (plus capture and candidates for a `--match-file` cut), after which 0.47.0 is refused by those floors. Purge receipts, rebind records and peer purge status are new files that 0.47.0 does not read.
+- **Host API.** The library exports and host API version are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** `amem purge <id>` and its `--match-file` preview keep their 0.47.0 output, but now refuse when a surviving generation-bound prune or `vault_link` row lies outside the removal set, where 0.47.0 returned the preview. New: `--out`, `--plan`, `--confirm` and `--resume` on `amem purge`, and the `amem purge remote` command with `--peer`, `--rebind` and `--delete`. Matcher cleanup is confirmed only on macOS; other platforms refuse the matcher plan before any write and point to the manual cleanup.
+- **Sync and doctor.** Placement sync now also lists `amem-purge/*` and `amem-next/*` refs and refuses with a pending peer purge when a validated announcement is advertised. 0.47.0 does not read announcements: until the fenced predecessor refs are deleted it keeps fetching and importing them, including the purged rows, and only refuses with its ordinary missing-ref refusal after a cached predecessor ref disappears. Upgrade every peer to 0.48.0 before relying on an announcement as a cutoff, or treat 0.47.0 peers as unreached. `amem doctor --json` adds an optional `peerPurge` object. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, unchanged from 0.47.0, so agent-hub pin compatibility is the same as for 0.47.0.
 
 ## 0.47.0
 
