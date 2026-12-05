@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Export screened, finished-session capture as read-only JSONL for projects enabled in local configuration. Refs #772.
+
 ### Fixed
 
 - List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.

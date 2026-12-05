@@ -123,6 +123,13 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   gc: { group: "maintenance", description: "Apply each shard's retention and cap in batches", details: "Previews without --confirm.",
     examples: ["amem gc", "amem gc --confirm --batches 10"], mutates: "confirm",
     options: { ...json("the gc result"), "--confirm": flag("Evict now; without it, preview only"), "--batches": number("Evict windows per shard (1..1000, default 1)") } },
+  capture: { group: "read", description: "Read machine-local session capture", commands: {
+    export: { description: "Export one finished capture session as JSONL",
+      examples: ["amem capture export <project> --session <hash> --format jsonl --read-only"],
+      options: { "--session": text("Capture session hash (16 lowercase hex digits)"),
+        "--format": { description: "Portable output format", value: ["jsonl"] }, "--read-only": flag("Write JSONL only to stdout") },
+      args: [{ name: "project" }] },
+  } },
   project: { group: "maintenance", description: "Export, import, archive or forget one project", options: json("the project receipt"), commands: {
     export: { description: "Write one project's memory to a new export file",
       details: "Curated notes, goals and work lists, as JSON, JSONL or Markdown; capture only with --include-capture. Never overwrites.",
