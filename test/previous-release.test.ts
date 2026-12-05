@@ -1,4 +1,4 @@
-import { ModelReviewStore } from "../src/memory/review-import.ts";
+import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { createHash } from "node:crypto";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -9,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, cpSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
+import { formatVersionBelow, PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
 import { drainHookCaptures, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
@@ -89,19 +89,19 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
   test("older candidate readers ignore host-only private rows", () => {
     const f = fixture();
     new CandidateStore({ memoryDir: f.base }).close();
-    const host = new ModelReviewStore(f.base, true);
-    try {
-      expect(host.put(f.project, { proposalId: "older-reader-fixture", kind: "note", text: "private host fixture",
-        origin: "model-derived", privacyTier: "private", producer: { provider: "fixture", model: "fixture", version: "1",
-          promptSha256: "a".repeat(64), createdAt: "2026-01-01T00:00:00.000Z" }, sourceRefs: [], targets: [] })).toBe("imported");
-      const id = host.list(f.project, "all", 1)[0]!.id;
-      expect(JSON.parse(run(f, `
-        import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};
-        const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
-        try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
-        finally { queue.close(); }
-      `))).toEqual({ list: [], get: null });
-    } finally { host.close(); }
+    const id = seedPrivateModelReviewRow(f.base, f.project, "private host fixture");
+    const read = `
+      import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};
+      const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
+      try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
+      finally { queue.close(); }
+    `;
+    expect(JSON.parse(run(f, read))).toEqual({ list: [], get: null });
+    const { version } = JSON.parse(readFileSync(join(root!, "package.json"), "utf8")) as { version: string };
+    if (formatVersionBelow(version, "0.51.0")) {
+      writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "candidates", minReader: "0.51.0", since: "2026-12-05" }]));
+      expect(run(f, `try { await import("data:text/javascript," + encodeURIComponent(${JSON.stringify(read)})); } catch (error) { console.log(error.code); }`)).toBe("format_floor");
+    }
   });
 
   test("purge prerequisites stop N-1 before reader or writer admission", async () => {

@@ -1,12 +1,31 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { createMemoryMcp } from "../src/mcp-memory.ts";
-import { runCli } from "../src/cli.ts";
-import { CandidateStore, candidateTargetRevision, withPendingCandidates } from "../src/memory/candidates.ts";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { Database } from "bun:sqlite";
+import { candidateTargetRevision } from "../src/memory/candidates.ts";
 import { pendingSummary } from "../src/memory/candidate-pending.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
+
+async function shippingFixture(root: string) {
+  const install = join(root, "shipping-install"), checkout = resolve(import.meta.dir, "..");
+  mkdirSync(install);
+  for (const name of ["src", "bin"]) cpSync(join(checkout, name), join(install, name), { recursive: true });
+  const manifest = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8"));
+  writeFileSync(join(install, "package.json"), JSON.stringify({ ...manifest, version: "0.51.0" }));
+  installRuntimeFixtures(install);
+  const url = (name: string) => pathToFileURL(join(install, "src", name)).href;
+  const { runCli } = await import(url("cli.ts")) as typeof import("../src/cli.ts");
+  const { createMemoryMcp } = await import(url("mcp-memory.ts")) as typeof import("../src/mcp-memory.ts");
+  const { CandidateStore, withPendingCandidates } = await import(url("memory/candidates.ts")) as typeof import("../src/memory/candidates.ts");
+  return { runCli, createMemoryMcp, CandidateStore, withPendingCandidates };
+}
+
+async function raiseCandidateFloor(cli: typeof import("../src/cli.ts").runCli, fixture: ReturnType<typeof hookFixture>) {
+  await cli(["formats", "raise", "candidates", "0.51.0", "--confirm"], { cwd: fixture.cwd, env: fixture.env, processTable: () => "" });
+}
 
 const proposed = (proposalId: string, extra: object = {}) => ({
   proposalId, kind: "note", text: "A host observation awaiting review", origin: "model-derived", privacyTier: "private",
@@ -17,6 +36,7 @@ const proposed = (proposalId: string, extra: object = {}) => ({
 test("host intake isolates pending private data and preserves privacy through acceptance and walk edits", async () => {
   const f = hookFixture(), previous = process.env.AMEM_HOME;
   process.env.AMEM_HOME = f.base;
+  const { runCli, createMemoryMcp, CandidateStore, withPendingCandidates } = await shippingFixture(f.root);
   const env = { ...f.env, CLAUDECODE: undefined };
   const cli = (args: string[]) => runCli(args, { cwd: f.cwd, env });
   const submit = async (...records: object[]) => JSON.parse(await runCli(["review", "import", "-", "--json"], {
@@ -24,6 +44,15 @@ test("host intake isolates pending private data and preserves privacy through ac
   }));
   const marker = "Unique cinnamon provenance phrase";
   try {
+    const before = new CandidateStore({ memoryDir: f.base });
+    before.close();
+    const file = join(f.base, "candidates.db"), original = readFileSync(file);
+    await expect(submit(proposed("blocked"))).rejects.toThrow("amem formats raise candidates 0.51.0 --confirm");
+    expect(readFileSync(file)).toEqual(original);
+    const check = new Database(file, { readonly: true });
+    try { expect(check.query("SELECT name FROM sqlite_schema WHERE name LIKE 'model_review_%'").all()).toEqual([]); }
+    finally { check.close(); }
+    await raiseCandidateFloor(runCli, f);
     const accepted = await submit(proposed("first", { text: marker }), proposed("pii", { privacyTier: "pii" }), proposed("unknown", { privacyTier: "unknown" }));
     expect(accepted.imported).toBe(1);
     expect(accepted.refused["pii-tier"]).toBe(1);
@@ -73,6 +102,7 @@ test("host intake isolates pending private data and preserves privacy through ac
 test("host intake checks exact targets, replacement reach and current policy before mutation", async () => {
   const f = hookFixture(), previous = process.env.AMEM_HOME;
   process.env.AMEM_HOME = f.base;
+  const { runCli } = await shippingFixture(f.root);
   const env = { ...f.env, CLAUDECODE: undefined };
   const cli = (args: string[]) => runCli(args, { cwd: f.cwd, env });
   const submit = async (...records: object[]) => JSON.parse(await runCli(["review", "import", "-", "--json"], {
@@ -87,6 +117,7 @@ test("host intake checks exact targets, replacement reach and current policy bef
     const original = target("First retained assertion"), second = target("Second retained assertion"), third = target("Third retained assertion");
     const localA = target("First local assertion", "short"), localB = target("Second local assertion", "short");
     store.close();
+    await raiseCandidateFloor(runCli, f);
     const result = await submit(
       proposed("rejected", { kind: "supersedes", targets: [original] }),
       proposed("stale", { kind: "supersedes", targets: [{ ...original, revision: "0".repeat(64) }] }),

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { closeSync, constants, createReadStream, fstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { candidateTargetRevision, type CandidateTarget } from "./candidates.ts";
+import { assertFormatFloor, formatFloorAtLeast } from "./formats.ts";
 import { hashJSON } from "./generation.ts";
 import { createModelReviewSchema } from "./model-review-schema.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
@@ -112,9 +113,17 @@ function inputUnavailable(): Error {
   return Error("Review input is unreadable or exceeds the batch limit. Split valid UTF-8 JSONL into batches and run amem review import again.");
 }
 
+export function assertReviewImportFloor(home: string): void {
+  if (!formatFloorAtLeast(home, "candidates", "0.51.0")) {
+    throw Error("Host proposal intake needs a candidates format floor of 0.51.0. Run amem formats raise candidates 0.51.0 --confirm.");
+  }
+  assertFormatFloor(home, "candidates");
+}
+
 export class ModelReviewStore {
   private db: Database;
-  constructor(home: string, create: boolean) {
+  constructor(private readonly home: string, create: boolean) {
+    if (create) assertReviewImportFloor(home);
     assertNoPendingPurge(home);
     this.db = new Database(join(home, "candidates.db"), { create: false });
     try {
@@ -142,6 +151,7 @@ export class ModelReviewStore {
     return !!this.db.query("SELECT 1 FROM model_review_seen WHERE id = ?").get(idFor(project, proposalId));
   }
   put(project: string, input: Proposal): "imported" | "duplicate" | "queue-full" {
+    assertReviewImportFloor(this.home);
     const id = idFor(project, input.proposalId), now = Date.now();
     return this.db.transaction(() => {
       if (this.db.query("SELECT 1 FROM model_review_seen WHERE id = ?").get(id)) return "duplicate";

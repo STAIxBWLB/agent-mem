@@ -1250,6 +1250,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub !== "import" && sub !== "list" && sub !== "walk" && (!id || !/^[a-f0-9]{64}$/.test(id))) throw new Error(`review ${sub} requires a full 64-character candidate id`);
     if (sub === "walk" && !(context.stdinTTY ?? process.stdin.isTTY)) throw Error("review walk requires a terminal on stdin; stdout must be a terminal too");
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
+    const { ModelReviewStore, assertReviewImportFloor, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
+    if (sub === "import") assertReviewImportFloor(memoryHome());
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
     let overlapStore: MemoryStore | undefined;
     let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
@@ -1268,7 +1270,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
       : text + shadowLabelNote(failed);
     try {
-      const { ModelReviewStore, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
       const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import");
       const withHostTargets = async <T>(run: (bound: import("./memory/review-import.ts").ReviewImportContext) => T | Promise<T>): Promise<T> => {
         const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
