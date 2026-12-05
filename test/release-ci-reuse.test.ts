@@ -130,3 +130,40 @@ test("OIDC publish waits for tag-check and runs no repository scripts", () => {
   for (const [name, job] of Object.entries(release.jobs))
     expect(job.permissions?.["id-token"]).toBe(name === "publish" ? "write" : undefined);
 });
+
+test("publish precheck reports every refusal before invoking npm", () => {
+  const root = join(import.meta.dir, "..");
+  const release = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: { publish: { steps: { run?: string }[] } };
+  };
+  const publish = release.jobs.publish.steps.at(-1)!.run!;
+  const mock = `
+timeout() {
+  [[ "$*" == '15s gh api repos/acme/memory/git/ref/tags/v0.48.0 --jq .object.sha' ]] || return 2
+  [[ "$MOCK_API_FAILURE" == 'yes' ]] && return 124
+  printf '%s\n' "$MOCK_TAG_OBJECT"
+}
+npm() { printf 'would publish: %s\n' "$*"; }
+`;
+  const run = (overrides: Record<string, string> = {}) => Bun.spawnSync(["bash", "-e", "-c", mock + publish], {
+    env: { PATH: process.env.PATH, GITHUB_REPOSITORY: repository, GITHUB_REF_NAME: "v0.48.0",
+      RELEASE_TAG_OBJECT: tagObject, MOCK_TAG_OBJECT: tagObject, MOCK_API_FAILURE: "no", ...overrides },
+  });
+  const refuses = [
+    [{ GITHUB_REF_NAME: "not/a/tag" }, "tag name or verified object SHA is invalid"],
+    [{ RELEASE_TAG_OBJECT: "missing" }, "inspect the tag and rerun the release proof"],
+    [{ MOCK_API_FAILURE: "yes" }, "API error or timeout"],
+    [{ MOCK_TAG_OBJECT: other }, "Release tag object moved"],
+  ] as const;
+  for (const [env, reason] of refuses) {
+    const result = run(env);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString().toLowerCase()).toContain(reason.toLowerCase());
+    expect(result.stderr.toString()).toMatch(/rerun/i);
+  }
+  const allowed = run();
+  expect(allowed.exitCode).toBe(0);
+  expect(allowed.stderr.toString()).toBe("");
+  expect(allowed.stdout.toString().trim()).toBe("would publish: publish --access public --ignore-scripts");
+});

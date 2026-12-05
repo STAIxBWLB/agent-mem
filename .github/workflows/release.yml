@@ -131,8 +131,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG_OBJECT: ${{ needs.reuse.outputs.tagObject }}
         run: |
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9A-Za-z][0-9A-Za-z.+-]{0,100}$ && "$RELEASE_TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]]
-          actual=$(timeout 15s gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.sha)
+          if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9A-Za-z][0-9A-Za-z.+-]{0,100}$ && "$RELEASE_TAG_OBJECT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Release tag name or verified object SHA is invalid. Inspect the tag and rerun the release proof before publishing." >&2
+            exit 1
+          fi
+          if ! actual=$(timeout 15s gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.sha); then
+            echo "Could not read the release tag ref from GitHub (API error or timeout). Rerun the publish job once GitHub is reachable." >&2
+            exit 1
+          fi
           if [[ "$actual" != "$RELEASE_TAG_OBJECT" ]]; then
             echo "Release tag object moved. Inspect the tag and rerun the release proof before publishing." >&2
             exit 1
