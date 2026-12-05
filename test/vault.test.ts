@@ -103,10 +103,10 @@ test("vault scan and exact link ignore more than 5000 short entries in a generat
       source: "person", peer: "person", text: `Synthetic short note ${index}`, about: [], expires } as const;
     return canonicalJSON({ ...body, id: entryId(body) });
   });
-  appendFileSync(join(f.memoryDir, "local", `${machine}.jsonl`), history.join("\n") + "\n");
   await migrate({ memoryDir: f.memoryDir, mode: "apply", generation: "e".repeat(32), authorizedPerson: true, tty: true });
   await migrateShards({ memoryDir: f.memoryDir, mode: "apply", authorizedPerson: true, tty: true });
   const shard = openShardStore({ memoryDir: f.memoryDir, project, deferPromotions: true }); handles.push(shard);
+  appendFileSync(join(shard.dir, "local", `${machine}.jsonl`), history.join("\n") + "\n");
   expect(shard.list({ project, tier: "short", limit: 6000 })).toHaveLength(5001);
   expect((await vaultCandidates(shard, { project, policy })).map(row => row.id)).toEqual([live]);
   const [entry] = shard.vaultEntries(project);
