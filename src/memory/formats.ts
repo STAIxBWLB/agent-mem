@@ -10,6 +10,7 @@ import { join } from "node:path";
  * A record naming a surface this version does not know is not its concern. Releases before this one do not read the file.
  */
 export const FORMATS_FILE = "formats.json";
+export const formatsPath = (home: string): string => join(home, FORMATS_FILE);
 export const FORMAT_SURFACES = ["curated", "capture", "hook-spool", "candidates", "work-lists", "sync"] as const;
 export type FormatSurface = typeof FORMAT_SURFACES[number];
 export interface FormatFloor { surface: string; minReader: string; since: string }
@@ -49,7 +50,7 @@ const floorMemo = new Map<string, { stamp: string; floors: FormatFloor[] }>();
 const floorStamp = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].map(String).join(":");
 /** Bounded read of the floor records: undefined when there is no file; anything that is not a regular file of valid records refuses. */
 export function readFormatFloors(home: string): FormatFloor[] | undefined {
-  const file = join(home, FORMATS_FILE);
+  const file = formatsPath(home);
   let before: BigIntStats | undefined;
   try { before = lstatSync(file, { bigint: true, throwIfNoEntry: false }); } catch { before = undefined; }
   const cached = floorMemo.get(file);
@@ -90,7 +91,7 @@ export function assertFormatFloor(home: string, surface: FormatSurface): void {
   if (!floors) return;
   const reader = READER_VERSION ?? "unknown";
   for (const floor of floors) if ((floor.surface === surface || floor.surface === "home") && (READER_VERSION === undefined || formatVersionBelow(READER_VERSION, floor.minReader))) {
-    throw new FormatFloorError("format_floor", `amem ${reader} is below the ${surface} format floor ${floor.minReader} (since ${floor.since}) recorded in ${join(home, FORMATS_FILE)}; nothing was read or written. Upgrade amem to ${floor.minReader} or later.`, { ...floor, reader });
+    throw new FormatFloorError("format_floor", `amem ${reader} is below the ${surface} format floor ${floor.minReader} (since ${floor.since}) recorded in ${formatsPath(home)}; nothing was read or written. Upgrade amem to ${floor.minReader} or later.`, { ...floor, reader });
   }
 }
 
@@ -102,7 +103,7 @@ export function formatFloorAtLeast(home: string, surface: FormatSurface, minimum
 
 /** The preview and explicit confirmation a person uses to append a format floor. */
 export function floorRaiseHint(home: string, surface: FormatSurface, minReader: string): string {
-  return `preview amem formats raise ${surface} ${minReader}, then run amem formats raise ${surface} ${minReader} --confirm to append the floor to ${join(home, FORMATS_FILE)}`;
+  return `preview amem formats raise ${surface} ${minReader}, then run amem formats raise ${surface} ${minReader} --confirm to append the floor to ${formatsPath(home)}`;
 }
 
 

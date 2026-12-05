@@ -5,7 +5,7 @@ import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdt
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute } from "node:path";
 import { realPath } from "./platform.ts";
-import { assertFormatFloor } from "./formats.ts";
+import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { aliasLogPath, aliasedKeys, resolveAlias } from "./aliases.ts";
 import { lifecyclePath } from "./lifecycle-log.ts";
@@ -414,8 +414,8 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
       if (previous !== undefined && previous !== stamp) throw unprovableExport;
       guards.set(file, stamp);
     };
-    for (const file of ["profile.json", "shards.json", "formats.json", "machine.json"]) pin(join(base, file));
-    pin(aliasLogPath(base)); pin(lifecyclePath(base));
+    for (const file of ["profile.json", "shards.json", "machine.json"]) pin(join(base, file));
+    pin(formatsPath(base)); pin(aliasLogPath(base)); pin(lifecyclePath(base));
     const project = resolveAlias(base, key.trim()), stateOf = lifecycleResolver(base);
     if (!project || project.length > 400 || stateOf(project) === "forgotten") return incomplete("unprovable");
     const keys = [project, ...aliasedKeys(base, project)].filter(candidate => stateOf(candidate) !== "forgotten");

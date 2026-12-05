@@ -926,7 +926,7 @@ Acceptance rechecks the binding: `CandidateAcceptance.recordSource(project, bind
   | Incomplete reason | How to make a later read complete |
   | --- | --- |
   | `cold` | Open or initialize the project with ordinary amem commands, then migrate it with `amem migrate --shards` if needed. A never-opened home has no index to export. |
-  | `stale` | Run `amem show <entry-id>` from the project to refresh its existing index, or run `amem rebuild` to recreate it. Retry the export after that read or rebuild finishes. |
+  | `stale` | Run `amem list --limit 1` from the project to refresh its existing index, or run `amem rebuild` to recreate it. Retry the export after that read or rebuild finishes. |
   | `pending-wal` | Let writers finish and close their SQLite connections to clear the pending WAL or rollback journal, then retry. If the files remain, run `amem doctor` before retrying. |
   | `pending-prune` | Run `amem doctor` and finish the interrupted operation using the reviewed `amem prune --apply --plan <file>` command, then retry. |
   | `bounds` | Use the screened `amem project export <key> --format jsonl --to <file>` when you can allow the normal store read path to refresh the index. The read-only contract has no flag to raise its bounds. |
