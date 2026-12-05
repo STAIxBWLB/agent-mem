@@ -10,7 +10,8 @@ import { readSelector } from "./generation.ts";
 import { readShardedSelection } from "./shard.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import type { SearchHit, View } from "./store.ts";
-import { validateVaultSelection, vaultCandidates } from "./vault.ts";
+import { validateVaultSelection } from "./vault-selection.ts";
+import { vaultCandidates } from "./vault.ts";
 
 /**
  * #15 T5 / D4 and D8: the two reads that deliberately cross project boundaries, each one project at a time.

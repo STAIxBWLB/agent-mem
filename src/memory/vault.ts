@@ -1,3 +1,4 @@
+import { validateVaultSelection } from "./vault-selection.ts";
 import { validVaultPath } from "./generation.ts";
 import { createStandalonePolicy, type MemoryPolicy } from "./policy.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
@@ -8,11 +9,6 @@ export interface VaultSelection { project: string; policy: MemoryPolicy; limit?:
 export type { VaultEntry } from "./store.ts";
 export { vaultLinkId, validVaultPath, validateVaultLinkRow, type VaultLinkRow, type VaultLink } from "./generation.ts";
 const invalid = (): never => { throw new Error("invalid vault link or unavailable exact entry"); };
-
-export function validateVaultSelection(options: VaultSelection): void {
-  if (!options || typeof options.project !== "string" || !options.project.trim() || options.project.length > 400
-    || !options.policy || typeof options.policy.screen !== "function" || options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 200)) throw new Error("invalid startup-bound vault selection");
-}
 
 function selection(options: VaultSelection): MemoryPolicy {
   validateVaultSelection(options);
