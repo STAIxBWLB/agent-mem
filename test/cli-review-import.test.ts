@@ -60,6 +60,13 @@ test("host intake isolates pending private data and preserves privacy through ac
     const [candidate] = JSON.parse(await cli(["review", "list", "--json"]));
     expect(candidate.input).toEqual(proposed("first", { text: marker }));
     expect(JSON.parse(await cli(["review", "show", candidate.id, "--json"])).input.text).toBe(marker);
+    const markedShow = () => runCli(["review", "show", candidate.id, "--json"], { cwd: f.cwd, env: f.env });
+    expect(JSON.parse(await markedShow()).input.text).toBe(marker);
+    const config = join(f.base, "amem.config.json");
+    writeFileSync(config, JSON.stringify({ piiPatterns: [marker] }));
+    await expect(markedShow()).rejects.toThrow("policy_withheld");
+    expect(JSON.parse(await cli(["review", "show", candidate.id, "--json"])).input.text).toBe(marker);
+    writeFileSync(config, "{}");
     const legacy = new CandidateStore({ memoryDir: f.base });
     try {
       expect(legacy.list({ project: f.project, status: "all" })).toEqual([]);
