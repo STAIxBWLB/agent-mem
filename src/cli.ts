@@ -920,8 +920,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F1: say where the memory lives and which configuration is in effect. The migration fields keep their names and shape; `home` and `config` are added.
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
+    const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const status = { home: { path: where.home, source: where.source },
-      recordKindShadow: (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow"),
+      ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
@@ -933,7 +934,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })() };
-    return options["--json"] ? JSON.stringify(status, null, 2) : statusText(status as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
+    return options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
     const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots } = await import("./memory/formats-raise.ts");
