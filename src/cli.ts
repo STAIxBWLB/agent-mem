@@ -66,7 +66,7 @@ import { runGc } from "./memory/gc.ts";
 import { gcText } from "./memory/gc-text.ts";
 import { usageReport, usageText } from "./memory/usage.ts";
 import * as reports from "./memory/report-text.ts";
-import { exportProject, type ProjectExportFormat } from "./memory/project-export.ts";
+import { exportProject, exportReadOnlyProjectJsonl, type ProjectExportFormat } from "./memory/project-export.ts";
 import { importProject } from "./memory/project-import.ts";
 import { importExternalMemory, type ExternalMemorySource } from "./memory/external-import.ts";
 import { forgetNearby } from "./memory/forget-nearby.ts";
@@ -481,6 +481,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     try {
       const parsed = parseCommand(argv);
       if (parsed.options["--help"] === true || argv.includes("--help")) return output;
+      if (parsed.path[0] === "project" && parsed.path[1] === "export" && parsed.options["--read-only"] === true) return output;
       if (parsed.options["--json"] === true) return JSON.stringify(JSON.parse(output), null, 2);
       // #590: status and doctor wrap through the Report builder at the same width, so a continuation aligns under its value.
       const rendered = receiptText(output, parsed, context);
@@ -1597,6 +1598,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const op = parsed.path[1]!, [requested] = parsed.positionals;
     if (!requested) throw new Error(`usage: amem project ${op} <key>`);
     if (op === "export") {
+      if (options["--read-only"] === true) {
+        if (options["--format"] !== "jsonl" || options["--to"] !== undefined || options["--include-capture"] === true || options["--json"] === true)
+          throw new Error("Read-only export emits JSONL on stdout; use amem project export <key> --format jsonl --read-only.");
+        return await exportReadOnlyProjectJsonl(memoryHome(), requested, policyOf());
+      }
       if (typeof options["--to"] !== "string") throw new Error("usage: amem project export <key> --to <file>");
       const format = (options["--format"] ?? "json") as ProjectExportFormat;
       // The bundle leaves the home, so it is screened by the configured policy (secrets, personal data, the configured patterns and deny paths).

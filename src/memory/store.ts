@@ -102,6 +102,12 @@ export type Suggested = (typeof SUGGESTED)[number];
 export interface Suggestion { id: string; at: string; from: string; to: string; rel: Suggested; status: "suggested" | "confirmed" | "rejected" }
 export type NoteInput = Omit<NoteEntry, "schema" | "id" | "at" | "machine">;
 
+/** The shared append-time normalization for authored note bodies. */
+function normalizeNoteInput(entry: NoteInput): NoteInput {
+  return { ...entry, text: stripPrivateSpans(entry.text).slice(0, MAX_TEXT),
+    ...(entry.title ? { title: stripPrivateSpans(entry.title).slice(0, MAX_TITLE) } : {}) };
+}
+
 function assertNoteSession(session: unknown): void {
   if (session === undefined || typeof session === "string" && SESSION_KEY.test(session)) return;
   // refusal-by-design: world-action the library caller must supply a session key or omit it.
@@ -177,6 +183,25 @@ export interface View {
   /** Written as short-term, so it lives in this machine's local segment and never syncs. */
   local: boolean;
 }
+
+/** Build the exact authored body written by promotion, without appending it. */
+function promotedNoteBody(authored: NoteEntry,
+  view: Pick<View, "scope" | "kind" | "peer" | "title" | "text" | "task" | "about" | "source">,
+  project: string): NoteInput {
+  return { op: "note", project, scope: view.scope, tier: "long", kind: view.kind, peer: view.peer,
+    ...(view.title ? { title: view.title } : {}), text: view.text,
+    ...(view.task ? { task: view.task } : {}), ...(authored.session === undefined ? {} : { session: authored.session }),
+    about: view.about, promotedFrom: authored.id, source: view.source as NoteEntry["source"] };
+}
+
+/** A read-only projection of the row the store would append if it promoted this view. */
+export function projectedPromotedNote(authored: NoteEntry,
+  view: Pick<View, "at" | "machine" | "scope" | "kind" | "peer" | "title" | "text" | "task" | "about" | "source">,
+  project: string): NoteEntry {
+  const body: Omit<NoteEntry, "id"> = { schema: MEMORY_SCHEMA, at: view.at, machine: view.machine, ...normalizeNoteInput(promotedNoteBody(authored, view, project)) };
+  return { ...body, id: entryId(body) };
+}
+
 export interface VaultEntry { view: View; /** Full authored hash in generation profiles; empty for read-only shared-v1. */ rowHash: string }
 export interface RecallStateOptions { person?: boolean; asOf?: string; history?: boolean; maxRows?: number; maxBytes?: number }
 export interface RecallRelation { from: string; to: string; at: string; kind: "supersede" | "promote" }
@@ -749,7 +774,7 @@ export class MemoryStore {
   /** Append one entry to this machine's long-term (synced) or local segment and index it. Returns its id. */
   private append(entry: NoteInput | OpInput | GoalInput, local: boolean, at = new Date(this.now()).toISOString(), machine = this.machine.id): string {
     // `<private>` spans are never stored, whoever writes (note, goal, promotion): dropped before the cap, the hash and the log line.
-    const capped = entry.op === "note" ? { ...entry, text: stripPrivateSpans(entry.text).slice(0, MAX_TEXT), ...(entry.title ? { title: stripPrivateSpans(entry.title).slice(0, MAX_TITLE) } : {}) }
+    const capped = entry.op === "note" ? normalizeNoteInput(entry)
       : entry.op === "goal" ? stripPrivateDeep(entry) : entry;
     const body = { schema: MEMORY_SCHEMA, at, machine, ...capped } as Omit<Entry, "id">;
     return this.appendBody(body, local);
@@ -968,9 +993,7 @@ export class MemoryStore {
       ? this.generationIndex.authoredNote(v.id)
       : legacyEntries(readLegacySnapshot(this.dir)).find(row => row.op === "note" && row.id === v.id);
     if (!authored || authored.op !== "note") throw new Error("Promotion source note is unavailable in the authored log. Run amem rebuild and retry promotion.");
-    const session = authored.session;
-    return this.append({ op: "note", project: this.rawProject(v), scope: v.scope, tier: "long", kind: v.kind, peer: v.peer, ...(v.title ? { title: v.title } : {}), text: v.text,
-      ...(v.task ? { task: v.task } : {}), ...(session === undefined ? {} : { session }), about: v.about, promotedFrom: v.id, source: v.source as NoteEntry["source"] }, false,
+    return this.append(promotedNoteBody(authored, v, this.rawProject(v)), false,
       // Dated as its source, from its source's machine and with its fields, whoever promotes and wherever: two processes or
       // two machines promoting the same entry write one id, which the index keeps once.
       v.at, v.machine);

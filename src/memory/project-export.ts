@@ -4,6 +4,8 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { walkShards } from "./catalog.ts";
 import { openCuratedForRead, requireShard } from "./curated-read.ts";
 import { projectState } from "./lifecycle.ts";
+import { hashJSON } from "./generation.ts";
+import { readProjectCuratedNotes, type ProjectExportReason } from "./read-curated-entries.ts";
 import { realPath } from "./platform.ts";
 import { createStandalonePolicy, type MemoryPolicy } from "./policy.ts";
 import { looksSecret } from "./screen.ts";
@@ -36,6 +38,44 @@ type ExportSection = keyof ExportCounts;
 const PAGE = 500;
 
 interface CaptureRowRaw { id: number; at: string; project: string; agent: string; event: string; tool: string | null; paths: string; status: string | null; excerpt: string }
+
+export const READ_ONLY_PROJECT_EXPORT_SCHEMA = "agent-mem.project-read-only-export/v1";
+export interface ReadOnlyProjectExportTrailer {
+  schema: typeof READ_ONLY_PROJECT_EXPORT_SCHEMA;
+  type: "trailer";
+  incomplete: boolean;
+  exported: number;
+  withheld: number;
+  reason?: ProjectExportReason;
+}
+
+/** Emit authored project entries to stdout without opening a writable curated store or a destination file. */
+export async function exportReadOnlyProjectJsonl(home: string, project: string, policy: MemoryPolicy): Promise<string> {
+  const snapshot = readProjectCuratedNotes(home, project);
+  if (snapshot.incomplete) return JSON.stringify({
+    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: true, reason: snapshot.reason, exported: 0, withheld: 0,
+  } satisfies ReadOnlyProjectExportTrailer) + "\n";
+  const rows: string[] = [];
+  let withheld = 0;
+  const allowed = async (note: unknown) => !looksSecret(JSON.stringify(note)) && await policy.screen(note);
+  for (const note of snapshot.notes) {
+    const source = snapshot.promotionSources?.get(note.id);
+    if (source && !await allowed(source)) { withheld++; continue; }
+    if (!await allowed(note)) { withheld++; continue; }
+    const value = {
+      ...note,
+      entryId: note.id,
+      contentHash: hashJSON(note),
+      machineId: note.machine,
+    };
+    rows.push(JSON.stringify(value));
+  }
+  const trailer: ReadOnlyProjectExportTrailer = {
+    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: false, exported: rows.length, withheld,
+  };
+  rows.push(JSON.stringify(trailer));
+  return rows.map(row => row + "\n").join("");
+}
 
 function destination(base: string, to: string): string {
   if (typeof to !== "string" || !to.trim()) throw new Error("export needs --to <file>");
