@@ -105,8 +105,65 @@ test("read adapter has fixed GitHub origin, refuses large/error/malformed bodies
 test("workflow dispatch cannot reach publication and release checkouts are pinned",()=>{
   const root=join(import.meta.dir,".."),workflow=readFileSync(join(root,".github/workflows/release.yml"),"utf8");
   expect(workflow).not.toContain("--shard=");expect(workflow).toContain("workflow_dispatch:");expect(workflow).toContain("cancel-in-progress: false");
-  for(const name of ["gate","publish","release-notes","site-dispatch"]){const block=workflow.split(`  ${name}:`)[1]!.split(/\n  [a-z][a-z-]*:/)[0]!;expect(block).toContain("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");}
+  for(const name of ["gate","tag-check","publish","release-notes","site-dispatch"]){const block=workflow.split(`  ${name}:`)[1]!.split(/\n  [a-z][a-z-]*:/)[0]!;expect(block).toContain("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')");}
   expect(workflow).toContain("ref: ${{ needs.reuse.outputs.commit }}");expect(workflow).toContain("--verify-tag-only");
   expect(workflow).toContain("npm pack --dry-run");expect(workflow).toContain("id-token: write");
   const check=readFileSync(join(root,".github/workflows/check.yml"),"utf8");expect(check).not.toContain("fetch-depth: 0");expect(check).toContain("--depth=1 origin 6d557ad");
+});
+
+test("OIDC publish waits for tag-check and runs no repository scripts", () => {
+  const root = join(import.meta.dir, "..");
+  const release = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: Record<string, { needs?: string[]; permissions?: Record<string, string>; steps: { run?: string }[] }>;
+  };
+  const tag = release.jobs["tag-check"]!, publish = release.jobs.publish!;
+  expect(tag.needs).toEqual(["gate", "reuse"]);
+  expect(tag.permissions).toEqual({ contents: "read" });
+  expect(tag.steps.some(step => step.run === "node scripts/release-ci-reuse.mjs --verify-tag-only")).toBe(true);
+  expect(publish.needs).toEqual(["tag-check", "reuse"]);
+  const runs = publish.steps.flatMap(step => step.run ? [step.run] : []);
+  expect(runs).toHaveLength(2);
+  expect(runs[0]).toBe("npm install -g npm@11.20.0 --ignore-scripts");
+  expect(runs[1]).toContain('git/ref/tags/');
+  expect(runs[1]).toContain('[[ "$actual" != "$RELEASE_TAG_OBJECT" ]]');
+  expect(runs[1]?.trimEnd().endsWith("npm publish --access public --ignore-scripts")).toBe(true);
+  for (const [name, job] of Object.entries(release.jobs))
+    expect(job.permissions?.["id-token"]).toBe(name === "publish" ? "write" : undefined);
+});
+
+test("publish precheck reports every refusal before invoking npm", () => {
+  const root = join(import.meta.dir, "..");
+  const release = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/release.yml"), "utf8")) as {
+    jobs: { publish: { steps: { run?: string }[] } };
+  };
+  const publish = release.jobs.publish.steps.at(-1)!.run!;
+  const mock = `
+timeout() {
+  [[ "$*" == '15s gh api repos/acme/memory/git/ref/tags/v0.48.0 --jq .object.sha' ]] || return 2
+  [[ "$MOCK_API_FAILURE" == 'yes' ]] && return 124
+  printf '%s\n' "$MOCK_TAG_OBJECT"
+}
+npm() { printf 'would publish: %s\n' "$*"; }
+`;
+  const run = (overrides: Record<string, string> = {}) => Bun.spawnSync(["bash", "-e", "-c", mock + publish], {
+    env: { PATH: process.env.PATH, GITHUB_REPOSITORY: repository, GITHUB_REF_NAME: "v0.48.0",
+      RELEASE_TAG_OBJECT: tagObject, MOCK_TAG_OBJECT: tagObject, MOCK_API_FAILURE: "no", ...overrides },
+  });
+  const refuses = [
+    [{ GITHUB_REF_NAME: "not/a/tag" }, "tag name or verified object SHA is invalid"],
+    [{ RELEASE_TAG_OBJECT: "missing" }, "inspect the tag and rerun the release proof"],
+    [{ MOCK_API_FAILURE: "yes" }, "API error or timeout"],
+    [{ MOCK_TAG_OBJECT: other }, "Release tag object moved"],
+  ] as const;
+  for (const [env, reason] of refuses) {
+    const result = run(env);
+    expect(result.exitCode).toBe(1);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString().toLowerCase()).toContain(reason.toLowerCase());
+    expect(result.stderr.toString()).toMatch(/rerun/i);
+  }
+  const allowed = run();
+  expect(allowed.exitCode).toBe(0);
+  expect(allowed.stderr.toString()).toBe("");
+  expect(allowed.stdout.toString().trim()).toBe("would publish: publish --access public --ignore-scripts");
 });

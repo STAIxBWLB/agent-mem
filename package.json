@@ -17,6 +17,7 @@
   },
   "devDependencies": {
     "@staix/agent-console": "0.1.3",
+    "@staix/repo-tools": "0.1.0",
     "@types/bun": "^1.3.0",
     "typescript": "^5.8.0",
     "@staix/agent-mem-v1": "npm:@staix/agent-mem@0.1.1",
@@ -53,6 +54,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "bun x tsc --noEmit && bun scripts/check-boundary.ts && bun scripts/refusal-inventory.ts && bun scripts/readme-facts.ts && bun scripts/check-docs.ts && bun test --timeout 20000"
+    "check:docs": "bun ./node_modules/.bin/check-docs",
+    "check": "bun x tsc --noEmit && bun scripts/check-boundary.ts && bun scripts/refusal-inventory.ts && bun scripts/readme-facts.ts && bun run check:docs && bun test --timeout 20000"
   }
 }
