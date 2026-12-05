@@ -11,6 +11,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   index: "index equals rebuild", readers: "reader leases", policy: "policy in effect", cadence: "ingest and sync cadence", drops: "recent capture drops",
   writers: "placement writers",
   spool: "pending hook spool",
+  curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
   masked: "forgotten or pruned entries (informational)",
   transition: "project key transition",
@@ -70,6 +71,9 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 }
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
+  if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
+    ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
+    : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
   if (name === "capture" && detail.clis && typeof detail.clis === "object") {
     return Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
       `${cli} hook ${row.hook}${row.setup ? ` (${row.setup})` : ""}, capture ${row.capture}${row.lastCaptureAt ? ` ${relativeTime(String(row.lastCaptureAt), now)}` : ""}, ${row.rows} rows; machine-wide ${row.machineCapture ?? "unknown"}${row.machineLastCaptureAt ? ` ${relativeTime(String(row.machineLastCaptureAt), now)}` : ""}${row.note ? `, ${row.note}` : ""}`);

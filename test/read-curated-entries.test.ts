@@ -2,12 +2,14 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { canonicalJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { READ_CURATED_COPY_MAX_BYTES, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFreshnessHook } from "../src/memory/read-curated-entries.ts";
+import { READ_CURATED_COPY_MAX_BYTES, estimateCuratedFreshness, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFreshnessHook } from "../src/memory/read-curated-entries.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
-import { MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { shardKeyHash } from "../src/memory/shard.ts";
 
@@ -227,7 +229,7 @@ test("#684: a throw while the copy is read still removes the private directory",
   } finally { setReadCuratedAfterCopyHook(undefined); setReadCuratedAfterReadHook(undefined); writer.close(); }
 });
 
-test("#692: a segment tail with no newline beyond the budget is incomplete, and the scan reads at most the per-call cap", async () => {
+test("#692: a segment tail with no newline beyond the budget is incomplete, and the scan reads at most the per-source cap", async () => {
   const f = await fixture(false);
   const logDir = join(f.base, "log"), segment = join(logDir, readdirSync(logDir).find(name => name.endsWith(".jsonl"))!);
   appendFileSync(segment, "x".repeat(17 * 1024 * 1024)); // a partial line longer than the 16 MiB freshness budget
@@ -252,6 +254,63 @@ test("#692: a normal store stays fresh with one backward step per segment", asyn
     expect(used).toBeLessThanOrEqual(hashed + segments.length * 65536);
   } finally { setReadCuratedFreshnessHook(undefined); }
 });
+
+test("#776: lookup and miss stay complete across more than 16 MiB of fresh shards", async () => {
+  const f = await fixture(true), keys = [f.project, f.other].sort((a, b) => shardKeyHash(a).localeCompare(shardKeyHash(b)));
+  const limitBytes = 16 * 1024 * 1024;
+  const at = new Date().toISOString(), expires = new Date(Date.now() + 86400_000).toISOString();
+  let serial = 0;
+  const extend = (key: string): number => {
+    const store = openShardStore({ memoryDir: f.base, project: key, deferPromotions: true, lifecycle: "ignore" });
+    const machine = store.machine.id, segment = join(store.dir, "local", `${machine}.jsonl`);
+    try {
+      const lines = Array.from({ length: 2250 }, () => {
+        const body = { schema: MEMORY_SCHEMA, op: "note", project: key, scope: "project", tier: "short", kind: "finding",
+          machine, at, expires, peer: "person", source: "person", about: [], text: `Fixture ${serial++} ${"x".repeat(3800)}` } as const;
+        return canonicalJSON({ ...body, id: entryId(body) });
+      });
+      appendFileSync(segment, lines.join("\n") + "\n");
+      store.refresh();
+      return lstatSync(segment).size;
+    } finally { store.close(); }
+  };
+  const sizes = keys.map(extend);
+  for (const size of sizes) expect(size).toBeLessThan(limitBytes);
+  const total = sizes.reduce((sum, size) => sum + size, 0);
+  expect(total).toBeGreaterThan(limitBytes);
+  const id = keys[1] === f.project ? f.ids.live! : f.ids.archived!;
+  const before = tree(f.base), options = { policy: allow, includeArchived: true };
+  const hit = await readCuratedEntries(f.base, [id], options);
+  expect(hit.incomplete).toBe(false);
+  expect(hit.entries.get(id)?.id).toBe(id);
+  expect(await readCuratedEntries(f.base, ["f".repeat(32)], options)).toEqual({ entries: new Map(), incomplete: false });
+  expect(tree(f.base)).toEqual(before);
+  expect(extend(keys[1]!)).toBeGreaterThan(limitBytes);
+  const oversized = tree(f.base);
+  expect(await readCuratedEntries(f.base, [id], options)).toEqual({ entries: new Map(), incomplete: true });
+  expect(tree(f.base)).toEqual(oversized);
+}, 40000);
+
+test("#776: doctor reports largest proof upper bound and limit without reading segment content", async () => {
+  const f = await fixture(false), before = tree(f.base), chunk = 65536, limitBytes = 16 * 1024 * 1024;
+  const files = ["log", "local"].flatMap(folder => readdirSync(join(f.base, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(f.base, folder, name)));
+  const requiredBytes = files.reduce((sum, file) => {
+    const { size } = lstatSync(file);
+    return sum + size + Math.min(size, chunk);
+  }, 0);
+  const target = { status: "ok", requiredBytes, limitBytes };
+  expect(estimateCuratedFreshness(f.base)).toEqual(target);
+  expect(tree(f.base)).toEqual(before);
+  const context = { cwd: f.root, env: {} };
+  const json = JSON.parse(await runCli(["doctor", "--json"], context));
+  expect(json.sections.curatedLookup).toEqual(target);
+  expect(await runCli(["doctor", "--color=never"], context)).toContain(`largest source needs up to ${requiredBytes} bytes, limit ${limitBytes} bytes`);
+  symlinkSync(files[0]!, join(f.base, "log", "unproved.jsonl"));
+  const unavailable = { status: "unavailable", limitBytes }, unproved = tree(f.base);
+  expect(estimateCuratedFreshness(f.base)).toEqual(unavailable);
+  expect(tree(f.base)).toEqual(unproved);
+  expect(JSON.parse(await runCli(["doctor", "--json"], context)).sections.curatedLookup).toEqual(unavailable);
+}, 20000);
 
 test("#680: bounds, gates and refusals", async () => {
   const f = await fixture(false);

@@ -135,6 +135,11 @@
         },
         "status": "attention"
       },
+      "curatedLookup": {
+        "limitBytes": "number",
+        "requiredBytes": "number",
+        "status": "ok"
+      },
       "drops": {
         "counts": {},
         "status": "ok",
@@ -352,6 +357,11 @@
             "rows": "number"
           }
         },
+        "status": "ok"
+      },
+      "curatedLookup": {
+        "limitBytes": "number",
+        "requiredBytes": "number",
         "status": "ok"
       },
       "drops": {

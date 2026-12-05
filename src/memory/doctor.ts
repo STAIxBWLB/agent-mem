@@ -1,3 +1,4 @@
+import { estimateCuratedFreshness } from "./read-curated-entries.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
 import { currentSuccessorBinding } from "./purge-rebind.ts";
 import { PEER_PURGE_NEXT, REBIND_PURGE_NEXT, readPeerPurgeStatus, type PeerPurgeStatus } from "./purge-peer.ts";
@@ -77,6 +78,8 @@ export interface DoctorReport {
     duplicates: Section; stale: Section; candidates: Section; capture: Section; brief: Section; index: Section; readers: Section; policy: Section; cadence: Section;
     /** Added after v1 shipped (#132); additive, so the schema stays amem.doctor/v1. */
     drops: Section;
+    /** #776: stat-only upper bound on freshness work for the largest curated source. */
+    curatedLookup?: ReturnType<typeof estimateCuratedFreshness>;
     /** #217, additive: bounded read-only home-wide hook backlog inventory. */
     spool?: Section;
     /** #188, additive: present only when the project's curated logs hold forget or prune operations. Informational; status is always ok. */
@@ -666,7 +669,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
   try {
     await tick();
     const writers = await writersSection(options);
-    sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);
