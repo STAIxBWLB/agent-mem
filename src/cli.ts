@@ -293,9 +293,9 @@ export function manifest() {
     mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
     // #719: the package owns the agents instruction block; installers (asuite blocks) read this package-relative file and add their own markers.
     instructionBlock: INSTRUCTION_BLOCK,
-    // #751: packaged skills as package-relative directories, so installers plan links from the manifest.
+    // #751: packaged skills as package-relative directory strings, the shape asuite and vmem's manifest use (agent-suite#69).
     // ponytail: literal list keeps skills-install.ts out of the eager CLI import closure; test/skills-remove.test.ts pins it to SKILL_NAMES.
-    skills: ["amem-ops", "amem-recall", "amem-remember", "amem-review", "amem-status"].map(name => ({ name, path: `skills/${name}` })),
+    skills: ["amem-ops", "amem-recall", "amem-remember", "amem-review", "amem-status"].map(name => `skills/${name}`),
     commands: Object.keys(COMMANDS) };
 }
 
