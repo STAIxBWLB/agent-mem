@@ -1059,6 +1059,15 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return JSON.stringify(plan, null, 2);
   }
   if (sub === "purge") {
+    const acceptUnprovenHandles = options["--accept-unproven-handles"] === true;
+    if (options["--print-handle-helper"]) {
+      if (parsed.positionals.length || Object.keys(options).some(option => option !== "--print-handle-helper"))
+        throw new Error("Handle helper output takes no other purge arguments; run amem purge --print-handle-helper.");
+      const instructions = (await import("./memory/purge-handle-helper.ts")).renderPurgeHandleHelperInstructions();
+      if (!instructions) throw new Error(/* refusal-by-design: operator-knowledge sudoers principal needs manual review. */ "The local username cannot be used in the helper sudoers entry; consult docs/purge.md for manual cleanup.");
+      return instructions;
+    }
+
     const { assertPurgeMatcherPlatform, decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
     const confirm = options["--confirm"] === true, resume = options["--resume"] === true, saved = options["--plan"];
@@ -1066,16 +1075,21 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (confirm === resume || confirm !== (typeof saved === "string") || parsed.positionals.length || matchFile || options["--out"])
         throw new Error("Use amem purge --confirm --plan <file> for a saved preview, or amem purge --resume to recover a pending cut.");
       const { applyPurge, resumePurge } = await import("./memory/purge-generation.ts");
-      if (resume) return JSON.stringify(await resumePurge(memoryHome()), null, 2);
+      if (resume) return JSON.stringify(await resumePurge(memoryHome(), { acceptUnprovenHandles }), null, 2);
       let bytes: string;
       try { bytes = readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, PURGE_PLAN_MAX_BYTES); }
       catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge <full-entry-id> and a new --out file."); }
       const confirmed = administrative(decodePurgePlan(bytes));
-      return JSON.stringify(await applyPurge(memoryHome(), confirmed), null, 2);
+      return JSON.stringify(await applyPurge(memoryHome(), confirmed, { acceptUnprovenHandles }), null, 2);
     }
     const out = options["--out"];
-    if (typeof matchFile === "string" && typeof out === "string") assertPurgeMatcherPlatform();
-    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
+    const savingMatcher = typeof matchFile === "string" && typeof out === "string";
+    if (savingMatcher) assertPurgeMatcherPlatform();
+    if (acceptUnprovenHandles && !savingMatcher)
+      throw new Error("Handle acknowledgement requires a matcher plan or pending cut; use amem purge --match-file --out, amem purge --confirm --plan, or amem purge --resume.");
+    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "",
+      ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}),
+      ...(savingMatcher ? { savedHandleProof: { acceptUnprovenHandles } } : {}) }));
     if (typeof out === "string") {
       const destination = resolve(context.cwd ?? process.cwd(), out);
       administrative({ destination, plan });

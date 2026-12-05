@@ -1,10 +1,12 @@
+import { platform } from "node:os";
+import { assertPurgeSidecarsClosed, decodePurgeHandleProof, type PurgeHandleOptions, type PurgeHandleProof } from "./purge-handles.ts";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 export { assertPurgeMatcherPlatform } from "./purge-matcher.ts";
 import { purgeSurvivorSegments } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
-import { openPurgeMatcher, previewPurgeMatches, type PurgeSidecarMatch, type PurgeSidecarSource } from "./purge-matcher.ts";
+import { openPurgeMatcher, previewPurgeMatches, revalidatePurgeSidecars, type PurgeSidecarMatch, type PurgeSidecarSource } from "./purge-matcher.ts";
 import { previewOwnedSyncPlacementSources, previewSyncPlacementSources, type PlacementReplaySegment, type PlacementSourcePreview } from "./sync-placement-capture.ts";
 import { placementCheckpointPending } from "./sync-placement-checkpoint-storage.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
@@ -23,6 +25,7 @@ export interface PurgePreview {
   source: { epoch: string; generation: string; binding: string; writerRevision: string; journal: string };
   remove: PurgeRow[];
   sidecars: { matches: PurgeSidecarMatch[]; sources: PurgeSidecarSource[] } | null;
+  handleProof?: PurgeHandleProof;
   unreached: readonly string[];
   next: string;
   seal: string;
@@ -88,7 +91,7 @@ function unreachedLocations(hasSidecars: boolean): string[] {
     hasSidecars ? "capture and candidates outside the selected matches" : "capture and candidates"];
 }
 
-function collectPurgeSources(source: PlacementSourcePreview, entryId: string, matchFile?: string, announced?: readonly PurgeRow[]) {
+function collectPurgeSources(source: PlacementSourcePreview, entryId: string, matchFile?: string, announced?: readonly PurgeRow[], proofOptions?: PurgeHandleOptions) {
   if (!ID.test(entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
   const epoch = source.activeHead;
   if (!epoch || placementCheckpointPending(source.home, epoch)) return unavailable();
@@ -98,6 +101,9 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
   const writers = readEffectiveSyncPlacementWriters(source.home);
   const remove = closure(source, entryId, announced);
   const sidecars = matchFile === undefined ? null : previewPurgeMatches(source.home, validatePlacementBaseV2(source.base.profile, source.base.shards).shards.machine.id, openPurgeMatcher(matchFile));
+  const handleProof = sidecars && proofOptions && platform() === "linux"
+    ? assertPurgeSidecarsClosed(revalidatePurgeSidecars(source.home, validatePlacementBaseV2(source.base.profile, source.base.shards).shards.machine.id,
+      sidecars).map(item => item.file), proofOptions, "preview") : undefined;
   source.assertSourcesUnchanged();
   writers.assertCurrent();
   if (placementWriterJournalToken(source.home, epoch) !== journalToken) return unavailable();
@@ -105,7 +111,7 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
     schema, entryId: announced ? remove[0]?.id ?? entryId : entryId,
     source: { epoch, generation: journal.epoch.generation, binding: hashJSON([source.markerHash, source.base.sourceHash, source.base.aliasesHash, source.base.homeHash, source.base.policyHash]),
       writerRevision: writers.revisionHash, journal: journal.headHash },
-    remove, sidecars,
+    remove, sidecars, ...(handleProof ? { handleProof } : {}),
     unreached: unreachedLocations(sidecars !== null),
     next: "Rotate or revoke the leaked credential.",
   };
@@ -114,9 +120,9 @@ function collectPurgeSources(source: PlacementSourcePreview, entryId: string, ma
   return { plan: sealed, source, journal, writers };
 }
 
-export function planPurge(home: string, input: { entryId: string; matchFile?: string }): PurgePreview {
+export function planPurge(home: string, input: { entryId: string; matchFile?: string; savedHandleProof?: PurgeHandleOptions }): PurgePreview {
   if (!ID.test(input.entryId)) throw new Error("Purge preview requires a full 32-character entry ID; check the identifier with amem show.");
-  return collectPurgeSources(previewSyncPlacementSources(home), input.entryId, input.matchFile).plan;
+  return collectPurgeSources(previewSyncPlacementSources(home), input.entryId, input.matchFile, undefined, input.savedHandleProof).plan;
 }
 
 /** The complete local admitted source proves absent announced IDs; effects stay limited to present matches. */
@@ -148,7 +154,10 @@ export function decodePurgePlan(text: string, allowEmptyPeerCut = false): PurgeP
   if (Buffer.byteLength(text) > PURGE_PLAN_MAX_BYTES) return invalid();
   let value: unknown;
   try { value = JSON.parse(text); } catch { return invalid(); }
-  const input = record(value, ["schema", "entryId", "source", "remove", "sidecars", "unreached", "next", "seal"]);
+  const withProof = !!value && typeof value === "object" && Object.hasOwn(value, "handleProof");
+  const input = record(value, ["schema", "entryId", "source", "remove", "sidecars", "unreached", "next", "seal", ...(withProof ? ["handleProof"] : [])]);
+  if (withProof && (input.sidecars === null || !(input.sidecars as { matches?: unknown[] } | undefined)?.matches?.length
+    || decodePurgeHandleProof(input.handleProof)?.phase !== "preview")) return invalid();
   if (input.schema !== schema || input.next !== "Rotate or revoke the leaked credential.") return invalid();
   const entryId = hex(input.entryId, ID);
   const source = record(input.source, ["epoch", "generation", "binding", "writerRevision", "journal"]);

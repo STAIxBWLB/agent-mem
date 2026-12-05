@@ -265,11 +265,13 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     examples: ["amem doctor", "amem doctor --json"], options: { ...json("the doctor report"), "--verbose": flag("Show static notes and history lines (human output only)") } },
   purge: { group: "maintenance", description: "Preview or confirm a local purge of an exact curated entry", args: [{ name: "id" }], mutates: "confirm",
     examples: ["amem purge <id> --out purge-plan.json", "amem purge --confirm --plan purge-plan.json", "amem purge --resume"],
-    options: { ...json("the sealed purge preview or receipt"), "--match-file": path("Private file with literal capture and candidate text"),
+    options: { ...json("the sealed purge preview or receipt"), "--match-file": path("Private matcher for capture and candidate text"),
       "--out": path("Save the sealed purge preview to a new private file"),
       "--plan": path("Read the sealed local purge preview"),
       "--confirm": flag("Apply the exact sealed local purge preview"),
-      "--resume": flag("Recover an interrupted local purge") }, commands: {
+      "--resume": flag("Recover an interrupted local purge"),
+      "--print-handle-helper": flag("Print the Linux helper and sudoers entry"),
+      "--accept-unproven-handles": flag("Accept incomplete Linux handle proof") }, commands: {
     remote: { group: "maintenance", description: "Preview or confirm a fenced remote purge", args: [], mutates: "confirm",
       examples: ["amem purge remote --out remote-purge.json", "amem purge remote --confirm --plan remote-purge.json"],
       options: { ...json("the sealed remote plan or receipt"), "--peer": flag("Preview or confirm the pending peer cut"),
