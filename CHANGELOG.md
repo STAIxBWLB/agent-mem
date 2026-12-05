@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.
+- Give each curated lookup source its own freshness budget so earlier shards cannot exhaust the proof for later ones. Doctor reports the largest source estimate. Refs #776.
 
 ## 0.51.0
 

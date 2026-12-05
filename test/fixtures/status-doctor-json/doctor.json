@@ -169,6 +169,11 @@
       "total": 0,
       "counts": {}
     },
+    "curatedLookup": {
+      "status": "ok",
+      "requiredBytes": 0,
+      "limitBytes": 16777216
+    },
     "spool": {
       "active": {
         "files": 0,

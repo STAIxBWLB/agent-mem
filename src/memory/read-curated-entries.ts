@@ -15,8 +15,8 @@ import { readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { canonicalJSON, readProfileJSON, readSelector, resolveProfile, type BoundProfile } from "./generation.ts";
-import { readShardDescriptor, readShardedSelection, resolveShardProfile, shardDir, shardKeyHash, userShardDir } from "./shard.ts";
+import { canonicalJSON, legacyProfileMarkerShape, readProfileJSON, readSelector, resolveProfile, validGeneration, type BoundProfile } from "./generation.ts";
+import { readShardDescriptor, readShardedSelection, resolveShardProfile, SHARDED_SCHEMA, SHARDED_V2_SCHEMA, shardDir, shardKeyHash, userShardDir } from "./shard.ts";
 import { DEFAULT_TTL_MS, PROMOTED_KINDS, UNSETTLED_MS, projectedPromotedNote, type NoteEntry, type View } from "./store.ts";
 import { foldLiveState } from "./live-state.ts";
 
@@ -32,9 +32,11 @@ export interface ReadCuratedEntriesResult { entries: Map<string, View>; incomple
 export const READ_CURATED_MAX_IDS = 256;
 const MAX_SHARDS = 64;
 
-/** Bytes one call may read to prove its indexes current: newline scans and prefix hashes share it (#692); beyond it a store counts as stale. */
+// ponytail: each of at most 64 sources may spend 16 MiB on full prefix proofs plus tail scanning. The 256 MiB copy cap is shared by the call.
+// To avoid rescanning history within a source, adopt a verified offset and a tail check with append-only integrity evidence.
 const FRESHNESS_HASH_BYTES = 16 * 1024 * 1024;
-/** Test seam (#692): the freshness bytes a call has left when it returns. */
+const FRESHNESS_TAIL_CHUNK = 65536;
+/** Test seam (#692): bytes left in the last source's proof budget. */
 let freshnessLeft: ((bytes: number) => void) | undefined;
 export function setReadCuratedFreshnessHook(hook: ((bytes: number) => void) | undefined): void { freshnessLeft = hook; }
 /** #684: bytes (main file plus `-wal`) one index may copy to read pending WAL frames, and the total one call may copy. */
@@ -62,6 +64,7 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   for (const source of sources.list) {
     const missing = wanted.filter(id => !found.has(id));
     if (!missing.length) break;
+    budget.bytes = FRESHNESS_HASH_BYTES;
     const read = readSource(source, missing, budget);
     if (read === undefined) { incomplete = true; continue; }
     for (const view of read) if (!found.has(view.id)) found.set(view.id, view);
@@ -113,6 +116,69 @@ function curatedSources(base: string, includeArchived: boolean): { list: Source[
   return { list, incomplete };
 }
 
+type FreshnessEstimate =
+  | { status: "ok"; requiredBytes: number; limitBytes: number }
+  | { status: "unavailable"; limitBytes: number };
+
+/** Doctor's conservative largest-source bound. Selection hints and file sizes only: no content hashes, locks or database opens. */
+export function estimateCuratedFreshness(base: string): FreshnessEstimate {
+  const limitBytes = FRESHNESS_HASH_BYTES;
+  const unavailable = { status: "unavailable", limitBytes } as const;
+  try {
+    const split = readProfileJSON(join(base, "shards.json")) as { schema?: string; phase?: string; generation?: string } | undefined;
+    const sources: string[] = [];
+    if (split !== undefined) {
+      if (!split || ![SHARDED_SCHEMA, SHARDED_V2_SCHEMA, "agent-mem.shards/v3"].includes(split.schema ?? "")
+        || split.phase !== "active" || !validGeneration(split.generation)) return unavailable;
+      const projects = join(base, "projects");
+      // Include on-disk curated shards regardless of lifecycle. This is an upper bound, not a claim that the binding is readable.
+      const root = lstatSync(projects, { throwIfNoEntry: false });
+      if (root && !root.isDirectory()) return unavailable;
+      const potential = [userShardDir(base), ...(root ? readdirSync(projects, { withFileTypes: true })
+        .filter(entry => /^[a-f0-9]{16}$/.test(entry.name) && entry.isDirectory())
+        .map(entry => join(projects, entry.name)) : [])];
+      for (const dir of potential) {
+        const stat = lstatSync(dir, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isDirectory()) return unavailable;
+        const marker = lstatSync(join(dir, "generation.json"), { throwIfNoEntry: false });
+        if (!marker) continue;
+        if (!marker.isFile() || sources.length === MAX_SHARDS) return unavailable;
+        sources.push(dir);
+      }
+    } else {
+      const selector = readProfileJSON(join(base, "profile.json"));
+      if (!legacyProfileMarkerShape(selector)) return unavailable;
+      if (selector?.kind === "generation") {
+        if (!lstatSync(join(base, "generations"), { throwIfNoEntry: false })?.isDirectory()) return unavailable;
+        sources.push(join(base, "generations", selector.generation!));
+      } else sources.push(base);
+    }
+    let requiredBytes = 0;
+    for (const dir of sources) {
+      const source = lstatSync(dir, { throwIfNoEntry: false });
+      if (!source && dir === base) continue;
+      if (!source?.isDirectory()) return unavailable;
+      let bytes = 0;
+      for (const folder of ["log", "local"]) {
+        const path = join(dir, folder), stat = lstatSync(path, { throwIfNoEntry: false });
+        if (!stat) continue;
+        if (!stat.isDirectory()) return unavailable;
+        for (const name of readdirSync(path)) {
+          if (!name.endsWith(".jsonl")) continue;
+          const segment = lstatSync(join(path, name));
+          if (!segment.isFile() || !Number.isSafeInteger(segment.size)) return unavailable;
+          // The backward scan and the verified prefix overlap by at most one chunk, even with a partial tail.
+          bytes += segment.size + Math.min(segment.size, FRESHNESS_TAIL_CHUNK);
+          if (!Number.isSafeInteger(bytes)) return unavailable;
+        }
+      }
+      requiredBytes = Math.max(requiredBytes, bytes);
+    }
+    return { status: "ok", requiredBytes, limitBytes };
+  } catch { return unavailable; }
+}
+
 /**
  * A handle on an existing index that writes nothing, or undefined. Even a `readonly` connection to a WAL database writes its `-shm` index, so the
  * only zero-write form is `immutable=1`, and that is sound only while no WAL frames are pending. With frames pending the index cannot be read
@@ -150,7 +216,7 @@ function prefixHash(file: string, length: number, budget: { bytes: number; limit
 }
 /**
  * The complete-line length of a segment now; a trailing partial line is not yet indexable, so it does not make the index stale.
- * #692: every backward step is charged (bytes actually read) to the per-call budget that prefix hashing also draws from; when the next step
+ * #692: every backward step is charged (bytes actually read) to the freshness budget that prefix hashing also draws from; when the next step
  * would exceed what is left, nothing more is read and the length is unknown, so the caller reports the store stale.
  */
 function completeLength(file: string, budget: { bytes: number; limited?: boolean }): number | undefined {
@@ -161,7 +227,7 @@ function completeLength(file: string, budget: { bytes: number; limited?: boolean
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       // Scan back for the last newline in bounded steps.
-      const chunk = Buffer.alloc(65536);
+      const chunk = Buffer.alloc(FRESHNESS_TAIL_CHUNK);
       for (let end = stat.size; end > 0;) {
         const start = Math.max(0, end - chunk.length);
         if (end - start > budget.bytes) { budget.limited = true; return undefined; }
