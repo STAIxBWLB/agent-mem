@@ -298,7 +298,7 @@ test("#776: doctor reports largest proof upper bound and limit without reading s
     const { size } = lstatSync(file);
     return sum + size + Math.min(size, chunk);
   }, 0);
-  const target = { status: "ok", requiredBytes, limitBytes };
+  const target = { status: "ok", requiredBytes, limitBytes } as const;
   expect(estimateCuratedFreshness(f.base)).toEqual(target);
   expect(tree(f.base)).toEqual(before);
   const context = { cwd: f.root, env: {} };
@@ -306,7 +306,7 @@ test("#776: doctor reports largest proof upper bound and limit without reading s
   expect(json.sections.curatedLookup).toEqual(target);
   expect(await runCli(["doctor", "--color=never"], context)).toContain(`largest source needs up to ${requiredBytes} bytes, limit ${limitBytes} bytes`);
   symlinkSync(files[0]!, join(f.base, "log", "unproved.jsonl"));
-  const unavailable = { status: "unavailable", limitBytes }, unproved = tree(f.base);
+  const unavailable = { status: "unavailable", limitBytes } as const, unproved = tree(f.base);
   expect(estimateCuratedFreshness(f.base)).toEqual(unavailable);
   expect(tree(f.base)).toEqual(unproved);
   expect(JSON.parse(await runCli(["doctor", "--json"], context)).sections.curatedLookup).toEqual(unavailable);
