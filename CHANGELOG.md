@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.50.0
+
 ### Added
 
 - Let consolidation optionally ask an adec shadow question about a Record's existing kind, and label the answer after review. The shadow starts off and never selects the recorded kind. Refs #760.
@@ -11,6 +13,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - Pin the shared CLI output package `@staix/cli-output` to 0.1.6. The TypeScript output behavior is unchanged.
+
+### Compatibility with N-1 (0.49.0)
+
+- **Storage and formats.** No index version change and no format floor is raised. Curated, capture, candidate and sync data are unchanged, and with `decide.recordKind` off (the default) consolidation writes the same bytes as 0.49.0. With the shadow on, amem keeps a private `.record-kind-shadow/` directory in the memory home holding candidate-to-decision ids and the last run's counts; 0.49.0 ignores it.
+- **Configuration.** `amem.config.json` accepts a new machine-only `decide` key. 0.49.0 refuses a configuration file with keys it does not know, so a home whose config sets `decide` is refused by 0.49.0 and older installs (and by hosts that bundle them) until they are upgraded. Leave `decide` unset while any such install shares the home.
+- **Host API.** The host API version and runtime exports are unchanged. `ConsolidationOptions` gains an optional `recordKindShadow` observer and the package root adds the `RecordKindShadowObserver` type.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. No MCP path calls adec.
+- **CLI.** `amem consolidate` and the review commands behave as in 0.49.0 unless `decide.recordKind` is `shadow`. Then consolidation sends permitted Record text to the configured loopback adec, and review accept, reject, decide and walk add a counted note (`shadowLabelFailed` in JSON) when a label fails. `amem status` shows a `recordKindShadow` entry only when `decide` is configured or a shadow run was recorded.
+- **Sync and doctor.** Behavior is unchanged from 0.49.0. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin moves from 0.1.5 to 0.1.6, so agent-hub 0.52.0, which pins 0.1.5, refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.6.
 
 ## 0.49.0
 
