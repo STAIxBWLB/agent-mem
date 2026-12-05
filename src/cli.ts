@@ -364,7 +364,7 @@ class ReadPolicyWithheld extends Error {
 /** Human-only receipts; host handlers and every JSON response retain their existing bytes. */
 function receiptText(output: string, parsed: ReturnType<typeof parseCommand>, context: CliContext): string {
   const command = parsed.path.join(" ");
-  const receipts = new Set(["note", "note add", "confirm", "reject", "promote", "demote", "forget", "supersede", "rebuild", "dedupe", "consolidate", "review accept", "review reject", "review decide", "project export", "project import", "project archive", "project unarchive", "project forget", "alias add", "alias remove", "goal new", "goal state", "goal done", "goal take", "import claude-mem", "import claude-auto", "import codex", "repo attributes"]);
+  const receipts = new Set(["review import", "note", "note add", "confirm", "reject", "promote", "demote", "forget", "supersede", "rebuild", "dedupe", "consolidate", "review accept", "review reject", "review decide", "project export", "project import", "project archive", "project unarchive", "project forget", "alias add", "alias remove", "goal new", "goal state", "goal done", "goal take", "import claude-mem", "import claude-auto", "import codex", "repo attributes"]);
   if (!receipts.has(command) || !output || command === "import claude-mem" || output === "Operation completed; receipt withheld by policy. Run amem status to inspect state." || output === "Operation did not complete; receipt withheld by policy. Inspect state before retrying." || command === "promote" && parsed.options["--to"] === "repo") return output;
   const preview = /^preview\b/i.test(output) || command === "review decide" && parsed.options["--confirm"] !== true || command === "dedupe" && parsed.options["--apply"] !== true;
   const s = outputStyle(context, parsed.options), lines = (command === "alias add" && !s.ascii ? output.replace(" -> ", " → ") : output).split("\n"), out = new Report(reportWidth(context) ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
@@ -404,7 +404,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
         let receipt: unknown = output;
         // Import receipts contain fixed counters named `pii`; they are not row privacy flags.
         // Screen the complete rendered receipt, including every key and value, as text.
-        if (!(parsed.path[0] === "import" && parsed.path[1] === "claude-mem")) {
+        if (!(parsed.path[0] === "import" && parsed.path[1] === "claude-mem" || parsed.path[0] === "review" && parsed.path[1] === "import")) {
           try { receipt = JSON.parse(output); } catch { /* human receipts remain strings */ }
         }
         try { assertAgentAdministrative(receipt, configuredPolicy(parsed.path[0] === "setup" ? memoryHome({ ...process.env, ...env }) : memoryHome(), context.cwd ?? process.cwd())); }
@@ -1247,11 +1247,12 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       } finally { store.close(); }
     }
     const id = parsed.positionals[0];
-    if (sub !== "list" && sub !== "walk" && (!id || !/^[a-f0-9]{64}$/.test(id))) throw new Error(`review ${sub} requires a full 64-character candidate id`);
+    if (sub !== "import" && sub !== "list" && sub !== "walk" && (!id || !/^[a-f0-9]{64}$/.test(id))) throw new Error(`review ${sub} requires a full 64-character candidate id`);
     if (sub === "walk" && !(context.stdinTTY ?? process.stdin.isTTY)) throw Error("review walk requires a terminal on stdin; stdout must be a terminal too");
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
     let overlapStore: MemoryStore | undefined;
+    let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
     const recordKindLabelFailure = async (candidateId: string, outcome: "accepted" | "rejected"): Promise<number> => {
       try {
         const settings = loadAmemConfig(candidates.dir).config.decide;
@@ -1267,6 +1268,45 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
       : text + shadowLabelNote(failed);
     try {
+      const { ModelReviewStore, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
+      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import");
+      const withHostTargets = async <T>(run: (bound: import("./memory/review-import.ts").ReviewImportContext) => T | Promise<T>): Promise<T> => {
+        const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
+        try { return await run({ store, project, screen: value => policyOf().screenStandalone(value), assertCurrent: commandBinding(store.profile.home, project) }); }
+        finally { store.close(); }
+      };
+      if (sub === "import") {
+        const receipt = await withHostTargets(bound => importReviewProposals(reviewImportInput(id!, context.stdin), bound, queue));
+        return options["--json"] ? JSON.stringify(receipt) : [
+          `Imported ${receipt.imported}, duplicate ${receipt.duplicate}, withheld ${receipt.withheld}.`,
+          ...Object.entries(receipt.refused).filter(([, count]) => count > 0).map(([reason, count]) => `  ${reason}  ${count}`),
+          "Run amem review list to inspect queued proposals.",
+        ].join("\n");
+      }
+      const hostPermitted = (candidate: import("./memory/review-import.ts").ModelReviewCandidate) =>
+        actor !== "agent" || policyOf().screenStandalone(candidate);
+      const acceptHost = (candidate: import("./memory/review-import.ts").ModelReviewCandidate, edit?: string) =>
+        withHostTargets(bound => queue.accept(candidate, bound, actor, actor === "agent" && identity.peer === "person" ? "agent" : identity.peer, edit));
+      const selectedHost = id ? queue.get(id, project) : undefined;
+      if (selectedHost) {
+        if (!hostPermitted(selectedHost)) throw new ReadPolicyWithheld();
+        const checked = commandBinding(candidates.dir, project); checked();
+        const decision = parsed.positionals[1];
+        if (sub === "show" || sub === "decide" && options["--confirm"] !== true) {
+          const result = { ...selectedHost, ...(sub === "decide" ? { decision, next: `amem review decide ${id} ${decision} --confirm` } : {}) };
+          return options["--json"] ? JSON.stringify(result, null, 2) : terminalSafe(JSON.stringify(result, null, 2));
+        }
+        if (sub === "decide" && decision === "defer") return reviewReceipt({ candidateId: id, status: selectedHost.status }, `deferred candidate ${id}`, 0);
+        if (sub === "reject" || sub === "decide" && decision === "reject") {
+          queue.reject(selectedHost, project);
+          return reviewReceipt({ candidateId: id, status: "rejected" }, `rejected candidate ${id}`, 0);
+        }
+        if (sub === "accept" || sub === "decide" && decision === "accept") {
+          if (options["--kind"] !== undefined) throw Error("Host candidates use their recorded proposal kind. Run amem review accept without --kind.");
+          const noteId = await acceptHost(selectedHost);
+          return reviewReceipt({ candidateId: id, noteId }, `accepted candidate ${id} as note ${noteId}`, 0);
+        }
+      }
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
         overlapStore ??= openCuratedForRead(memoryHome(), project);
@@ -1331,6 +1371,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           });
         } catch { return "unavailable" as const; } finally { capture?.close(); }
       };
+      if (sub === "show") {
+        const candidate = candidates.get(id!, project);
+        if (!candidate || !candidatePermitted(candidate)) throw Error("Candidate unavailable. Run amem review list to find its full ID.");
+        return options["--json"] ? JSON.stringify(candidate, null, 2) : terminalSafe(body(candidate));
+      }
       if (sub === "decide") {
         // #431 AC5: what `review walk` gives a person, one candidate at a time and without a terminal. The preview prints the
         // candidate and its overlaps and stamps it shown (the caller read it); --confirm then applies exactly the named decision.
@@ -1372,7 +1417,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         const ask = context.prompt ?? ((question: string) => prompt(question)), scope = [project, ...aliases], base = realPath(candidates.dir), assertWalkCurrent = commandBinding(candidates.dir, project);
         // Oldest first: those are the ones nearest their expiry (`list` is newest first).
         const rows = candidates.list({ project, status: "pending", ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}) }).reverse().filter(candidatePermitted);
-        if (!rows.length) return "no candidates pending";
+        const hostRows = options["--kind"] ? [] : queue.list(project, "pending", 500).reverse().filter(hostPermitted);
+        if (!rows.length && !hostRows.length) return "no candidates pending";
         const done = { accepted: 0, edited: 0, rejected: 0, skipped: 0, failed: 0 };
         const lines = { push: (...texts: string[]) => { for (const text of texts) write(text); return 0; } };
         let shadowLabelFailed = 0;
@@ -1387,6 +1433,24 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false;
           }
         };
+        for (const candidate of hostRows) {
+          assertWalkCurrent();
+          if (!hostPermitted(candidate)) throw new ReadPolicyWithheld();
+          lines.push(`${candidate.id}  ${candidate.input.kind}  ${candidate.input.privacyTier}`, `  ${terminalSafe(candidate.input.text ?? "Contradicts")}`,
+            ...candidate.input.targets.map(target => `  target mem:${target.id}`));
+          const answer = ((await ask("[a]ccept [e]dit [r]eject [s]kip [q]uit: ")) ?? "q").trim().toLowerCase()[0];
+          assertWalkCurrent();
+          if (answer === "q") return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`;
+          try {
+            if (answer === "a") { await acceptHost(candidate); done.accepted++; }
+            else if (answer === "r") { queue.reject(candidate, project); done.rejected++; }
+            else if (answer === "e") {
+              const edit = context.edit ?? ((initial: string) => runEditor(context.env ?? process.env, initial));
+              const edited = await edit(candidate.input.text ?? ""); assertWalkCurrent();
+              await acceptHost(candidate, edited); done.edited++;
+            } else done.skipped++;
+          } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
+        }
         for (const [index, candidate] of rows.entries()) {
           assertWalkCurrent();
           if (!candidatePermitted(candidate)) throw Error("Memory operation unavailable or refused; no partial result is shown.");
@@ -1423,6 +1487,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (sub === "list") {
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
           ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
+        const limit = Number(options["--limit"] ?? 500);
+        const hosts = options["--kind"] ? [] : queue.list(project, String(options["--status"] ?? "waiting"), limit).filter(hostPermitted);
+        const combine = <T extends { createdAt: string }>(legacy: T[], additions: typeof hosts) =>
+          [...legacy, ...additions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
         // AC4, "shown" means the person read the candidate's content, and the list cannot know that: it prints an id, a kind and a date (no content), it is run by scripts and cron, and
         // `--json` may be piped to a program. So `review list` stamps nothing, exactly like the hook; only `review walk`, which prints each candidate before it asks, does.
         if (options["--json"]) {
@@ -1437,9 +1505,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           const hinted = rows.map((candidate, index) => ({ ...candidate, overlaps: overlaps[index]! }));
           assertCurrent(); sourceCurrent?.();
           if (JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)) !== revision) throw Error("overlap policy changed");
-          return JSON.stringify(hinted, null, 2);
+          return JSON.stringify(combine(hinted, hosts), null, 2);
         }
-        return rows.length ? rows.map(candidate => `${candidate.id}  ${candidate.input.kind}  ${candidate.status}  ${candidate.createdAt}  ${originLine(candidate.origin, candidate.originKnown)}`).join("\n") : "no candidates waiting for review";
+        const lines = combine(rows.map(candidate => ({ createdAt: candidate.createdAt,
+          display: `${candidate.id}  ${candidate.input.kind}  ${candidate.status}  ${candidate.createdAt}  ${originLine(candidate.origin, candidate.originKnown)}` })), hosts);
+        return lines.length ? lines.map(row => "display" in row ? row.display : `${row.id}  ${row.input.kind}  ${row.status}  ${row.createdAt}  model-derived  ${row.input.privacyTier}`).join("\n") : "no candidates waiting for review";
       }
       if (sub === "reject") {
         candidates.reject(id!, { project, actor, verdict: "public" });
@@ -1473,7 +1543,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         const failed = isRecord ? await recordKindLabelFailure(id!, "accepted") : 0;
         return reviewReceipt(result, `accepted candidate ${id} as ${input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`, failed);
       } finally { store.close(); }
-    } finally { overlapStore?.close(); candidates.close(); }
+    } finally { overlapStore?.close(); hostQueue?.close(); candidates.close(); }
   }
   if (sub === "vault-candidates" && (options["--all-projects"] === true || options["--project"] !== undefined)) {
     if (options["--all-projects"] === true && options["--project"] !== undefined) throw new Error("choose either --all-projects or --project <key>, not both");

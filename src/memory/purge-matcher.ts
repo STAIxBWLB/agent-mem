@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { platform } from "node:os";
 import { pathToFileURL } from "node:url";
 import { canonicalJSON, hashJSON } from "./generation.ts";
+import { MODEL_REVIEW_TABLE } from "./model-review-schema.ts";
 import { realPath } from "./platform.ts";
 
 const MATCHER_BYTES = 4096, MAX_ROWS = 4_000_000, MAX_MATCHES = 1000, MAX_SHARDS = 4096, MAX_SCAN_MS = 120_000;
@@ -99,6 +100,27 @@ export function openImmutablePurgeSidecar(file: string): Database {
   return new Database(`${pathToFileURL(file).href}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
 }
 
+export function purgeMatchTables(db: Database, store: PurgeSidecarMatch["store"]): string[] {
+  if (store === "capture") return ["rows"];
+  return db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(MODEL_REVIEW_TABLE)
+    ? ["candidates", MODEL_REVIEW_TABLE] : ["candidates"];
+}
+
+export function purgeMatchRows(db: Database, store: PurgeSidecarMatch["store"], matches: readonly PurgeSidecarMatch[]): Map<string, Map<string, string>> {
+  const tables = new Map(purgeMatchTables(db, store).map(name => [name, new Map<string, string>()]));
+  for (const match of matches) {
+    const valid = [...tables.keys()].filter(name => {
+      const row = db.query(`SELECT * FROM ${name} WHERE id = ?`).get(store === "capture" ? Number(match.id) : match.id);
+      return row && hashJSON(row) === match.rowHash;
+    });
+    if (valid.length !== 1) return unavailable();
+    const table = tables.get(valid[0]!)!;
+    if (table.has(match.id)) return unavailable();
+    table.set(match.id, match.rowHash);
+  }
+  return tables;
+}
+
 export function assertPurgeSidecarUnchanged(source: VerifiedPurgeSidecar): void {
   const current = purgeSidecarState(source.file);
   if (current.stamp !== source.stamp || canonicalJSON(current.companions) !== canonicalJSON(source.companions)) return unavailable();
@@ -119,11 +141,7 @@ export function revalidatePurgeSidecars(home: string, machine: string,
       if (!source.matches.length) continue;
       const db = openImmutablePurgeSidecar(source.file);
       try {
-        const table = source.store === "capture" ? "rows" : "candidates", query = db.query(`SELECT * FROM ${table} WHERE id = ?`);
-        for (const match of source.matches) {
-          const row = query.get(source.store === "capture" ? Number(match.id) : match.id);
-          if (!row || hashJSON(row) !== match.rowHash) return unavailable();
-        }
+        purgeMatchRows(db, source.store, source.matches);
       } finally { db.close(); }
       verified.push(source);
     }
@@ -150,17 +168,18 @@ export function previewPurgeMatches(home: string, machine: string, needle: strin
       // Bun's boolean readonly option omits SQLITE_OPEN_URI. SQLite builds without USE_URI need the flag explicitly.
       const db = openImmutablePurgeSidecar(file);
       try {
-        const table = store === "capture" ? "rows" : "candidates";
-        if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return unavailable();
-        const query = `SELECT * FROM ${table} ORDER BY id LIMIT ?`;
-        for (const row of db.query(query).iterate(rowsLeft + 1) as Iterable<Record<string, unknown>>) {
-          if (--rowsLeft < 0 || performance.now() >= deadline) return unavailable();
-          const input = store === "capture" ? [row.excerpt, JSON.parse(String(row.paths)), row.tool] : JSON.parse(String(row.payload));
-          if (!contains(input, needle)) continue;
-          if (store === "capture" ? typeof row.id !== "number" || !Number.isSafeInteger(row.id) || row.id < 1
-            : typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id)) return unavailable();
-          if (matches.length >= MAX_MATCHES) return unavailable();
-          matches.push({ store, location, id: String(row.id), rowHash: hashJSON(row) });
+        for (const table of purgeMatchTables(db, store)) {
+          if (!db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table)) return unavailable();
+          const query = `SELECT * FROM ${table} ORDER BY id LIMIT ?`;
+          for (const row of db.query(query).iterate(rowsLeft + 1) as Iterable<Record<string, unknown>>) {
+            if (--rowsLeft < 0 || performance.now() >= deadline) return unavailable();
+            const input = store === "capture" ? [row.excerpt, JSON.parse(String(row.paths)), row.tool] : JSON.parse(String(row.payload));
+            if (!contains(input, needle)) continue;
+            if (store === "capture" ? typeof row.id !== "number" || !Number.isSafeInteger(row.id) || row.id < 1
+              : typeof row.id !== "string" || !/^[a-f0-9]{64}$/.test(row.id)) return unavailable();
+            if (matches.length >= MAX_MATCHES) return unavailable();
+            matches.push({ store, location, id: String(row.id), rowHash: hashJSON(row) });
+          }
         }
       } finally { db.close(); }
       assertPurgeSidecarUnchanged(before);

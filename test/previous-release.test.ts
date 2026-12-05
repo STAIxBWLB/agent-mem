@@ -1,3 +1,4 @@
+import { ModelReviewStore } from "../src/memory/review-import.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { createHash } from "node:crypto";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -84,6 +85,24 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     expect(child.exitCode, child.stderr.toString()).toBe(0);
     return child.stdout.toString().trim();
   };
+
+  test("older candidate readers ignore host-only private rows", () => {
+    const f = fixture();
+    new CandidateStore({ memoryDir: f.base }).close();
+    const host = new ModelReviewStore(f.base, true);
+    try {
+      expect(host.put(f.project, { proposalId: "older-reader-fixture", kind: "note", text: "private host fixture",
+        origin: "model-derived", privacyTier: "private", producer: { provider: "fixture", model: "fixture", version: "1",
+          promptSha256: "a".repeat(64), createdAt: "2026-01-01T00:00:00.000Z" }, sourceRefs: [], targets: [] })).toBe("imported");
+      const id = host.list(f.project, "all", 1)[0]!.id;
+      expect(JSON.parse(run(f, `
+        import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};
+        const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
+        try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
+        finally { queue.close(); }
+      `))).toEqual({ list: [], get: null });
+    } finally { host.close(); }
+  });
 
   test("purge prerequisites stop N-1 before reader or writer admission", async () => {
     const runner = fixture(), active = await createPlacementInspectionFixture();

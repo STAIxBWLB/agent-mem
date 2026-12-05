@@ -1,3 +1,4 @@
+import { ModelReviewStore } from "../src/memory/review-import.ts";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
@@ -21,6 +22,32 @@ import { shardDir } from "../src/memory/shard.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { buildPurgeSidecar } from "../src/memory/purge-sidecars.ts";
 import { previewPurgeMatches, revalidatePurgeSidecars } from "../src/memory/purge-matcher.ts";
+
+test("matcher cuts remove host-only proposal bytes while preserving idempotency keys", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-host-proposal-cut-")));
+  try {
+    const stage = join(home, "stage"), project = "fixture/project", needle = "host-only purge fixture";
+    mkdirSync(stage);
+    new CandidateStore({ memoryDir: home }).close();
+    const host = new ModelReviewStore(home, true);
+    try {
+      const row = { proposalId: "host-fixture", kind: "note", text: needle, origin: "model-derived", privacyTier: "private",
+        producer: { provider: "fixture", model: "fixture", version: "1", createdAt: "2026-01-01T00:00:00.000Z", promptSha256: "a".repeat(64) },
+        targets: [], sourceRefs: [] } as const;
+      expect(host.put(project, { ...row, targets: [], sourceRefs: [] })).toBe("imported");
+    } finally { host.close(); }
+    const machine = "0".repeat(16), preview = previewPurgeMatches(home, machine, needle);
+    expect(preview.matches).toHaveLength(1);
+    const [cut] = revalidatePurgeSidecars(home, machine, preview);
+    const rebuilt = buildPurgeSidecar(stage, cut!);
+    expect(readFileSync(rebuilt).includes(needle)).toBe(false);
+    const db = new Database(rebuilt, { readonly: true });
+    try {
+      expect(db.query("SELECT * FROM model_review_candidates").all()).toEqual([]);
+      expect(db.query("SELECT * FROM model_review_seen").all()).toHaveLength(1);
+    } finally { db.close(); }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
 
 test("replacement sidecars contain verified survivors and have no target bytes", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-rebuild-")));

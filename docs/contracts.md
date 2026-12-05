@@ -1,5 +1,21 @@
 # Memory profile contracts
 
+## Host model proposal intake (#773)
+
+`amem review import <file|-> --json` reads up to 128 nonblank lines and 256 KiB of UTF-8 JSONL for the current project. The file must be regular. Each line is one object with these keys:
+
+- `proposalId` (nonempty string up to 128 bytes), `origin` (the literal `model-derived`) and `privacyTier` (`public`, `private`, `pii` or `unknown`).
+- `kind` is `note`, `consolidate`, `supersedes` or `contradicts`. `text` is required except for `contradicts` and is bounded to 4,000 UTF-8 bytes.
+- `producer` has `provider`, `model` and `version` (nonempty strings up to 128 bytes), `promptSha256` (64 lowercase hex digits), and `createdAt` (canonical UTC timestamp with milliseconds).
+- `sourceRefs` has at most 16 objects with `kind` (up to 32 bytes), `id` (up to 256 bytes) and `sha256` (64 lowercase hex digits). This is producer provenance.
+- `targets` contains distinct `{id, revision}` objects, 32 lowercase hex digits for the entry ID and 64 for the revision. The revision is SHA-256 of the canonical current view from `amem show <entry-id> --json`. Remove the display-only `topic` field, sort the `about` and `supersedes` arrays, then serialize compact JSON with object keys in sorted order. This matches `candidateTargetRevision` and includes lifecycle state. Use zero targets for `note`, one for `supersedes` and two to eight for `consolidate` or `contradicts`.
+
+The JSON receipt reports `imported`, `duplicate`, `withheld` and a `refused` object of counts (`invalid`, `target-unavailable`, `target-stale`, `private-replacement-target`, `shared-replacement-target`, `pii-tier`, `unknown-tier`, `queue-full`). It contains no proposal content. Correct invalid input or submit a new ID with fresh target revisions for unavailable or stale targets. Only public and private tiers are admitted. Review the current configured policy before resubmitting withheld input. Batch-level encoding, I/O or size failures refuse before queueing rows.
+
+The idempotency key binds the project to the proposal ID. A successful first import reserves that key even after a decision or payload expiry. The review queue holds at most 500 rows per project and retires decided payloads after 30 days on import. A content-free ledger caps the home at 100,000 successful proposal IDs. The command refuses new IDs at that bound. Only CLI review reads the host candidate table. Ordinary candidate readers, briefs, recall, search, ask, graph evidence, MCP and sync do not surface those proposals. Older candidate readers skip the separate tables.
+
+Import never applies a curated proposal. Acceptance screens the source and the accepted note and rechecks exact current target state under the mutation fence. A public note enters ordinary long-tier project storage. A private acceptance or edit writes a short-tier local note without task attribution. It leaves the index after 14 days by default. `amem promote <entry-id>` screens it and makes it synced. Private `consolidate` and `supersedes` refuse synced or repo-scoped targets. Public replacements preserve scope. `contradicts` appends linked evidence and leaves the targets visible. An interrupted acceptance remains inspectable in `amem review list --status all` and is never replayed automatically.
+
 ## Review targets and unused injection
 
 `amem review targets [--project P] [--limit N]` lists stale hints first, then rendered notes without a recent review, then old decision and contract notes. Machine `amem.config.json` accepts `review.recheck_days` (default 30), `review.unused_rendered` (default 20), and `review.unused_days` (default 30, maximum 90). A retained accepted or rejected candidate whose creation time is in the recheck window counts as a review; creation is a proxy, not the decision time. An older candidate decided recently can therefore lead to one extra review. Candidate retention is 30 days; decisions older than retention are unknown and treated as absent when the configured window is longer.

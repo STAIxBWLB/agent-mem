@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Queue bounded host model proposals through `amem review import`, with exact target checks, counted privacy refusals and local-only private acceptance. Refs #773.
+
 ## 0.50.0
 
 ### Added
