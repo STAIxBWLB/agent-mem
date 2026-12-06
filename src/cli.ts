@@ -916,6 +916,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const { activateSyncPlacement } = await import("./memory/sync-placement-activation.ts");
       const result = await activateSyncPlacement({ memoryDir:memoryHome(),mode:options["--abandon"]?"abandon":mode as "dry-run"|"apply"|"resume",
         writerRoots:repeated(argv,"--writer-root"),ownRoot:fileURLToPath(new URL("..",import.meta.url)),
+        ...(mode === "dry-run" ? { writerDiscovery: placementDiscovery(context) } : {}),
         authorize:()=>true });
       // #732: warn (never refuse) when --writer-root omits a root a running process loads.
       const writerRoots = repeated(argv,"--writer-root"), listingModule = writerRoots.length && (mode === "dry-run" || mode === "apply") && !options["--abandon"] ? await import("./memory/sync-placement-writer-listing.ts") : undefined;
@@ -927,7 +928,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const writerBound = (result as { writers?: { refusal?: { cause?: unknown }; message?: unknown } }).writers;
       const boundLine = writerBound?.refusal?.cause === "bound" && typeof writerBound.message === "string" ? `${writerBound.message}\n` : "";
       const liveLine = listingModule && omittedLive.length ? `${listingModule.omittedLiveRootsText(omittedLive)}\n` : "";
-      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(result,null,2)}`;
+      const { applyCommand, ...receipt } = result as Record<string, unknown>;
+      const applyLine = typeof applyCommand === "string" ? `\n${applyCommand}\n` : "";
+      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(receipt,null,2)}${applyLine}`;
     }
     const common = { memoryDir: memoryHome(), ...(options["--generation"] ? { generation: String(options["--generation"]) } : {}), authorizedPerson: true, tty: true };
     if (options["--public-prune-view"] === true) {

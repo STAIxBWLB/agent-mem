@@ -27,6 +27,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **Sync and doctor.** Sync is unchanged. `amem doctor --json` and `amem usage --json` add a `retiredIndexes` section with eligible file counts, bytes and notices. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
 - **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
 
+- Admit verified agent-suite writer installs at or above the applicable format floors without a placement writer revision per upgrade. Migration dry-run prints the exact apply command for a complete renewal candidate. The 0.52.x CLI and hosts still require exact roots and can read the same placement storage. Refs #804.
+
 ## 0.52.0
 
 ### Added

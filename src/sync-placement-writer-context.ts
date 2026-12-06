@@ -8,7 +8,9 @@ import { placementMarkerState } from "./memory/sync-placement-guard.ts";
 import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure, syncPlacementWriterBoundMessage, type SyncPlacementWriterBound, type SyncPlacementWriterFailureDetail, type SyncPlacementWriterMeasurement } from "./memory/sync-placement-writers.ts";
 import { readEffectiveSyncPlacementWriters } from "./memory/sync-placement-effective-writers.ts";
 import { PlacementHomeFloorError, requirePlacementHomeFloor } from "./memory/sync-placement-prerequisites.ts";
-import { FormatFloorError } from "./memory/formats.ts";
+import { installVersion } from "./memory/formats-raise.ts";
+import { suiteWriterReceipt } from "./setup-suite-wiring.ts";
+import { FormatFloorError, formatVersionBelow, readFormatFloors } from "./memory/formats.ts";
 import type { PlacementCapturePort } from "./memory/sync-placement-capture.ts";
 import { SharedWriterRevisionError } from "./memory/sync-placement-writer-revision-format.ts";
 
@@ -187,11 +189,28 @@ function measurementRefusal(error:unknown,roots:readonly string[],needed:ReturnT
   return new PlacementWriterContextError(rootCategory(root,needed),detail?.code==="changed"?"changed":"unavailable",phase,detail?.detail??"unreadable",undefined,undefined,
     detail?.bound?{...detail.bound,...(detail.rootIndex===undefined?{}:{rootIndex:detail.rootIndex})}:undefined);
 }
-function measureComplete(home: string, roots: readonly string[], ownRoot: string,phase:PlacementWriterContextPhase="active"): SyncPlacementWriterMeasurement {
+/** Admission is local proof. It never adds a writer to the sealed inventory. */
+export function isAdmittedSuitePlacementWriter(home: string, root: string): boolean {
+  try {
+    const floor = requirePlacementHomeFloor(home);
+    const floors = readFormatFloors(home) ?? [];
+    const version = installVersion(root);
+    if (version === null || floors.some(row => ["home", "curated", "sync"].includes(row.surface)
+      && formatVersionBelow(version, row.minReader))) return false;
+    const receipt = suiteWriterReceipt(root, version, process.env);
+    if (!receipt) return false;
+    const current = measureSyncPlacementWriters([root]).roots[0]!;
+    return current.root === root && current.version === version
+      && suiteWriterReceipt(root, version, process.env) === receipt
+      && requirePlacementHomeFloor(home) === floor;
+  } catch { return false; }
+}
+
+function measureComplete(home: string, roots: readonly string[], ownRoot: string,phase:PlacementWriterContextPhase="active", admitted: (root: string) => boolean = () => false): SyncPlacementWriterMeasurement {
   const before = required(home,ownRoot,phase);let result: SyncPlacementWriterMeasurement;
   try { result = measureSyncPlacementWriters(roots); } catch(error) { throw measurementRefusal(error,roots,before,phase); }
-  if (!result.roots.some(row => row.root === before.own)) fail("running CLI","missing",phase);
-  if (before.receipt.some(root => !result.roots.some(row => row.root === root))) fail("setup receipt","missing",phase);
+  if (!result.roots.some(row => row.root === before.own) && !admitted(before.own)) fail("running CLI","missing",phase);
+  if (before.receipt.some(root => !result.roots.some(row => row.root === root) && !admitted(root))) fail("setup receipt","missing",phase);
   let after: ReturnType<typeof required>;
   try { after = required(home,ownRoot,phase); }
   catch (error) {
@@ -236,9 +255,11 @@ export function activePlacementWriterContext(home: string, ownRoot: string): Pla
     catch (error) { if (unprovenWriterHistory(error)) throw new UnprovenWriterInventory(); throw safeRefusal(error,"active locator"); }
     const roots=effective.roots;if(!roots)return fail("active locator","unavailable");
     const needed = required(home,ownRoot);
-    if(!roots.includes(needed.own))return fail("running CLI","missing");
-    if(needed.receipt.some(root=>!roots.includes(root)))return fail("setup receipt","missing");
-    const measurement = measureComplete(home,roots,ownRoot);
+    const admitted = new Map<string, boolean>();
+    const measurement = measureComplete(home, roots, ownRoot, "active", root => {
+      if (!admitted.has(root)) admitted.set(root, isAdmittedSuitePlacementWriter(home, root));
+      return admitted.get(root) === true;
+    });
     if (canonicalJSON(measurement.writers) !== canonicalJSON(effective.writers)) {
       const changed=measurement.roots.find(row=>!effective.writers.some(old=>old.writerId===row.writerId&&old.version===row.version&&old.pin===row.pin));
       return fail(rootCategory(changed?.root,needed),"changed","active","changed");
@@ -290,8 +311,8 @@ export function previewActivePlacementWriters(home: string, ownRoot: string, req
     return { complete:false, matches:false, roots:[] as SyncPlacementWriterMeasurement["roots"], expected, missingCategories:["declared writer"] as PlacementWriterRootCategory[], differences:expected.map(row=>({writerId:row.writerId,state:"unverified" as const})),refusalCategory:"declared writer" as PlacementWriterRootCategory }; 
   }
   const needed = required(home,ownRoot), missingCategories: PlacementWriterRootCategory[] = [];
-  if (!measurement.roots.some(row=>row.root===needed.own)) missingCategories.push("running CLI");
-  if (needed.receipt.some(root=>!measurement.roots.some(row=>row.root===root))) missingCategories.push("setup receipt");
+  if (!measurement.roots.some(row=>row.root===needed.own) && (requested.length || !isAdmittedSuitePlacementWriter(home,needed.own))) missingCategories.push("running CLI");
+  if (needed.receipt.some(root=>!measurement.roots.some(row=>row.root===root) && (requested.length || !isAdmittedSuitePlacementWriter(home,root)))) missingCategories.push("setup receipt");
   const differences = expected.map(row=>{
     const actual = measurement.writers.find(value=>value.writerId===row.writerId);
     return {writerId:row.writerId,state:!actual?"missing":canonicalJSON(row)===canonicalJSON(actual)?"unchanged":"changed"};
