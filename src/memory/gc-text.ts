@@ -1,3 +1,4 @@
+import { retiredIndexNotice } from "./retired-index-text.ts";
 import { Report } from "@staix/cli-output";
 import { PLAIN, singleLine, type Style } from "./style.ts";
 import type { GcResult } from "./gc.ts";
@@ -8,7 +9,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   const retired = result.retiredIndexes;
   const indexes = retired && [
     `Retired index files ${result.dryRun ? "eligible" : "removed"}: ${retired.files} (${retired.bytes} bytes).`,
-    ...retired.paths, ...retired.notices.map(row => `Retired index cleanup: ${row.cause}. Run ${row.next}.`),
+    ...retired.paths, ...retired.notices.map(retiredIndexNotice),
   ];
   if (render) {
     const s = render.style ?? PLAIN, out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });

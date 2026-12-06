@@ -635,6 +635,7 @@ Released decoders 0.14.0 through 0.17.0 accept only the closed `agent-mem.hook-c
 
 `amem gc` previews eligible index files and their total bytes. `amem gc --confirm`
 rechecks the format floor and file identities before removing them.
+The console GC action previews and confirms capture eviction only.
 `amem usage` and `amem doctor` report eligible file counts and bytes.
 Cleanup requires an applicable home or curated format floor at or above
 the first release that stopped opening a file. It also keeps caches needed

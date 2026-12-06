@@ -21,7 +21,7 @@ export interface GcShardPlan { key: string; state: "active" | "archived"; rows: 
 export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean }
 export interface GcSkip { key: string; reason: string }
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
-export interface GcOptions { now?: () => number; dryRun?: boolean; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
+export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
 
 /** What gc would do: read-only counts per shard, nothing opened for writing. */
 export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] {
@@ -72,7 +72,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   if (!Number.isSafeInteger(maxBatches) || maxBatches < 1 || maxBatches > 1000) throw new Error("maxBatchesPerShard takes a number from 1 to 1000");
   const now = opts.now ?? Date.now, stateOf = lifecycleResolver(base);
   const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
-    retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) };
+    ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
   if (opts.dryRun === true) {
     for (const plan of planGc(base, { now })) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap });
     for (const shard of walkShards(base)) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });

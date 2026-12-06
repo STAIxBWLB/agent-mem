@@ -230,7 +230,7 @@ test("gc previews retired derived indexes by filename and bytes and removes only
   const log = join(shard, "log"); mkdirSync(log); writeFileSync(join(log, "entry.jsonl"), "unchanged");
   const snapshot = () => [...walk(base)].sort().map(([path, bytes]) => [path, bytes, lstatSync(path, { bigint: true }).mtimeNs]);
   const before = snapshot();
-  const gc = runGc(base, { dryRun: true });
+  const gc = runGc(base, { dryRun: true, retiredIndexes: true });
   const paths = retired.map(path => relative(base, path)).sort();
   expect(gc.retiredIndexes?.paths.slice().sort()).toEqual(paths);
   expect(gc.retiredIndexes?.bytes).toBe(42);
@@ -238,13 +238,13 @@ test("gc previews retired derived indexes by filename and bytes and removes only
   expect(usageReport(base).retiredIndexes).toMatchObject({ files: 6, bytes: 42, notices: [] });
   expect(usageText(usageReport(base))).toContain("amem gc");
   expect(snapshot()).toEqual(before);
-  expect(runGc(base).retiredIndexes?.paths.slice().sort()).toEqual(paths);
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.paths.slice().sort()).toEqual(paths);
   expect(retired.some(existsSync)).toBe(false);
   for (const path of kept) expect(readFileSync(path, "utf8")).toBe("fixture");
   expect(readFileSync(join(log, "entry.jsonl"), "utf8")).toBe("unchanged");
   expect(JSON.parse(readFileSync(formatsPath(base), "utf8"))[0].minReader).toBe("0.30.0");
   floor(base, "0.42.0");
-  expect(runGc(base).retiredIndexes?.paths.sort()).toEqual([indexFileName(true, 5), "search.db"].sort());
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.paths.sort()).toEqual([indexFileName(true, 5), "search.db"].sort());
 });
 
 test("index cleanup refuses an unproved floor, pending purge, changed files or unexpected sidecars", () => {
@@ -252,11 +252,11 @@ test("index cleanup refuses an unproved floor, pending purge, changed files or u
   mkdirSync(base);
   const name = indexFileName(false, 3), retired = join(base, name);
   writeFileSync(retired, "index");
-  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("missing-floor");
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.notices[0]?.cause).toBe("missing-floor");
   writeFileSync(formatsPath(base), "invalid");
-  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
   floor(base, "999.0.0");
-  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
   floor(base, "0.30.0");
   const plan = planRetiredIndexes(base);
   const barrier = join(base, PURGE_INTENT_FILE);
@@ -264,7 +264,7 @@ test("index cleanup refuses an unproved floor, pending purge, changed files or u
   expect(collectRetiredIndexes(plan, true).notices[0]?.cause).toBe("pending-purge");
   rmSync(barrier);
   const sidecar = retired + "-other"; writeFileSync(sidecar, "unsupported");
-  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unexpected-sidecar");
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.notices[0]?.cause).toBe("unexpected-sidecar");
   expect(existsSync(sidecar)).toBe(true);
   rmSync(sidecar);
   writeFileSync(retired, "changed");
@@ -273,7 +273,7 @@ test("index cleanup refuses an unproved floor, pending purge, changed files or u
   rmSync(retired);
   const current = join(base, indexFileName(false)); writeFileSync(current, "current");
   symlinkSync(current, retired);
-  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("path-unavailable");
+  expect(runGc(base, { retiredIndexes: true }).retiredIndexes?.notices[0]?.cause).toBe("path-unavailable");
   expect(lstatSync(retired).isSymbolicLink()).toBe(true);
   expect(readFileSync(current, "utf8")).toBe("current");
 });

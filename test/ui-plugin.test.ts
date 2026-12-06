@@ -11,6 +11,8 @@ import { Database } from "bun:sqlite";
 import type { ConsolePlugin } from "@staix/agent-console/contract";
 import { registerConsoleConformance } from "@staix/agent-console/conformance";
 import { scanPlugins } from "../node_modules/@staix/agent-console/src/plugins.ts";
+import { formatsPath } from "../src/memory/formats.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
 import { runCli } from "../src/cli.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import * as mcpModule from "../src/mcp-memory.ts";
@@ -711,6 +713,17 @@ test("a destructive action without the console's confirmation writes nothing", a
     expect(forged.ok).toBe(false);
   }
   expect(tree(f.base)).toEqual(before);
+});
+
+test("confirming an empty console gc preview leaves eligible retired indexes in place", async () => {
+  const f = fixture(), retired = join(f.base, indexFileName(false, 3));
+  writeFileSync(retired, "retired fixture");
+  writeFileSync(formatsPath(f.base), JSON.stringify([{ surface: "curated", minReader: "0.30.0", since: "2026-12-01" }]));
+  const provider = await open(f.family);
+  const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
+  expect(preview).toMatchObject({ needsConfirm: true, preview: ["nothing to evict"], changes: [] });
+  expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ ok: true });
+  expect(readFileSync(retired, "utf8")).toBe("retired fixture");
 });
 
 test("confirmed capacity apply and project forget write exactly what the preview showed", async () => {

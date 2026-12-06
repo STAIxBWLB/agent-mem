@@ -21,7 +21,8 @@ interface Family { dir: string; name: string; retiredAt: string; parents: string
 interface Plan { base: string; families: Family[]; notices: Notice[] }
 
 function notice(cause: Cause): Notice {
-  return { cause, next: cause === "missing-floor" ? "amem formats raise curated 0.25.0" : cause === "changed-or-unreadable" ? "amem gc" : "amem doctor" };
+  return { cause, next: cause === "missing-floor" ? "amem formats raise curated 0.25.0"
+    : cause === "pending-purge" ? "amem purge --resume" : "amem gc" };
 }
 
 function admission(base: string): { floor: string; currentMinor: string } | Cause {
