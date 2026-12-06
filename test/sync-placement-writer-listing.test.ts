@@ -1,3 +1,6 @@
+import { openShardStore } from "../src/memory/store.ts";
+import { syncMemory } from "../src/memory/sync.ts";
+import { createInspectionRemote, inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -309,17 +312,20 @@ test("#732 AC3: --writers prints the renewal only when the inventory differs fro
 async function suiteWiring(target: "qwen" | "pi" | "jcode" | "codex" = "qwen") {
   const f = await placementActivationFixture();
   cleanup.push(f.close);
-  const userHome = join(realPath(f.root), "native-home");
+  const userHome = join(realPath(f.root), "native-home"), suite = join(userHome, "suite");
   mkdirSync(userHome);
-  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", CODEX_HOME: join(userHome, ".codex"), JCODE_HOME: join(userHome, ".jcode") })) {
+  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, AGENT_SUITE_HOME: suite, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", CODEX_HOME: join(userHome, ".codex"), JCODE_HOME: join(userHome, ".jcode") })) {
     const old = process.env[key];
     cleanup.push(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
     process.env[key] = value;
   }
   const paths = resolveSetupPaths().paths[target];
-  const suite = join(userHome, "suite"), pkgs = join(suite, "pkgs", "amem");
+  mkdirSync(suite, { mode: 0o700 });
+  const pkgs = join(suite, "pkgs", "amem");
   const rootA = writer(join(userHome, "retired"), "0.45.0");
   const rootB = writer(join(pkgs, "0.47.0", "node_modules", "@staix", "agent-mem"), "0.47.0");
+  writeFileSync(join(pkgs, "0.47.0", ".suite.json"), JSON.stringify({ source: "@staix/agent-mem", version: "0.47.0",
+    tree_sha256: "a".repeat(64), resolved_versions: { "node_modules/@staix/agent-mem": "0.47.0" } }), { mode: 0o600 });
   const pointer = join(pkgs, "current"), shim = join(suite, "bin", "asuite");
   mkdirSync(join(suite, "bin"), { recursive: true });
   writeFileSync(join(suite, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
@@ -389,6 +395,40 @@ test("#743: listing, placement verification and checkpoint use the same suite wr
   expect(list().suggestedRoots).toEqual(roots);
   expect(initialPlacementWriterContext(f.base, roots, own).measurement.roots.map(row => row.root)).toEqual(roots);
 }, 30_000);
+
+test("#807: retire only a proven stale suite receipt and sync without renewing the inventory", async () => {
+  const { f, rootA, own, entryA, live, receiptFile, receiptBytes } = await suiteWiring();
+  const cli = (args: string[]) => runCli(args, { cwd: f.root, env: process.env, stdinTTY: false, processTable: () => "" });
+  const retire = ["setup", "qwen", "--retire-receipt"];
+  const homeFloor = [{ surface: "home", minReader: "0.30.0", since: "2026-11-19" }];
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify(homeFloor), { mode: 0o600 });
+  await expect(cli([...retire, "--confirm"])).rejects.toThrow("recorded install is still present");
+  rmSync(rootA, { recursive: true });
+  live(true, entryA);
+  await expect(cli([...retire, "--confirm"])).rejects.toThrow("MCP and hook wiring");
+  expect(readFileSync(receiptFile, "utf8")).toBe(receiptBytes);
+  expect(() => activePlacementWriterContext(f.base, own)).toThrow("the qwen setup receipt names an amem install that no longer exists");
+  live(true);
+  const before = inspectionFilesystemSnapshot(f.base), nativeConfig = resolveSetupPaths().paths.qwen[0]!;
+  const configBytes = readFileSync(nativeConfig);
+  const doctor = JSON.parse(await cli(["doctor", "--json"])).sections.writers;
+  const preview = `AMEM_HOME=${shellQuote(f.base)} amem setup qwen --retire-receipt`;
+  expect(doctor.retireReceipts).toEqual([{ target: "qwen", preview, confirm: `${preview} --confirm` }]);
+  expect(await cli(["doctor"])).toContain(`${preview} --confirm`);
+  expect(JSON.parse(await cli([...retire, "--json"]))).toMatchObject({ target: "qwen", state: "eligible" });
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+  const inventory = activePlacementWriterContext(f.base, own).measurement;
+  expect(JSON.parse(await cli([...retire, "--confirm", "--json"]))).toEqual({ target: "qwen", state: "retired" });
+  expect(existsSync(receiptFile)).toBe(false);
+  expect(readFileSync(nativeConfig)).toEqual(configBytes);
+  const writers = activePlacementWriterContext(f.base, own);
+  expect(writers.measurement).toEqual(inventory);
+  const remote = createInspectionRemote(f.root), store = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+  try {
+    const result = await syncMemory(store, { remote, visibility: async () => "private", placementAttestation: writers.attest });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  } finally { store.close(); }
+}, 60_000);
 
 test("#743: direct, mixed and unresolved wiring keeps the receipt root required", async () => {
   const { f, rootA, rootB, own, entryA, suiteEntry, pointer, live, hook, list } = await suiteWiring();
