@@ -26,7 +26,7 @@ test("preview inventories one global file, MCP only, no native command, hook or 
   const f = fixture(), action = f.plan().actions[0]!;
   expect(action.files).toEqual([f.file]);
   expect(action.registration).toBeNull(); expect(action.commands).toEqual([]); expect(action.hooks).toEqual([]);
-  expect(action.lifecycle).toContain("MCP only"); expect(action.mcpChange).toBe("add");
+  expect(action.lifecycle).toBe("manual transcript ingest with amem ingest opencode"); expect(action.mcpChange).toBe("add");
   expect(f.plan().notes.join("\n")).toContain("No plugin or ingest hook is installed");
   expect(existsSync(f.file)).toBe(false); expect(existsSync(join(f.home, "memory"))).toBe(false);
 });

@@ -138,6 +138,8 @@ test("undo and repository-only Antigravity never invoke a version executable", (
   const agy = versionFixture("agy", 'throw Error("must not run");'); agyGit(agy.home, "init", "-q");
   const original = snapshot(agy.home), options = { ...agy.options, cwd: agy.home, env: { ...agy.options.env, PATH: `${join(agy.home, "probe-bin")}:/usr/bin:/bin` } };
   const plan = planSetup("agy", "preview", options); expect(plan.actions[0]!.available).toBe(true); expect(plan.actions[0]!.version).toBeUndefined();
+  expect(plan.actions[0]!.hooks).toEqual([]);
+  expect(plan.actions[0]!.lifecycle).toBe("manual transcript ingest with amem ingest agy");
   expect(existsSync(agy.log)).toBe(false); expect(snapshot(agy.home)).toEqual(original);
 });
 test("unavailable clients are not version-probed", () => {

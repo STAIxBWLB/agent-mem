@@ -28,7 +28,7 @@ amem review accept CANDIDATE_ID  # or: amem review reject CANDIDATE_ID
 
 Replace `CANDIDATE_ID` with an id from the list. MCP remains proposal-only: it never accepts a candidate or writes a curated note.
 
-Claude's registered hooks capture events during the session. The configured Codex/Kimi/Qwen SessionEnd hooks and Pi shutdown extension ingest transcript tails incrementally at session end. If those integrations are unavailable, run `amem ingest codex` (or `kimi` / `pi` / `qwen`) after each session, then repeat the review loop. The [setup section](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/setup.md#setup--plugin) describes the registration and native trust steps.
+Claude's registered hooks capture events during the session. The configured Codex/Kimi/Qwen/Gemini SessionEnd hooks and Pi shutdown extension ingest transcript tails incrementally at session end. If those integrations are unavailable, run `amem ingest codex` (or `kimi` / `pi` / `qwen` / `gemini`) after each session, then repeat the review loop. The [setup section](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/setup.md#setup--plugin) describes the registration and native trust steps.
 
 From a checkout, install development dependencies with `bun install` and run `bun src/cli.ts --help`.
 
