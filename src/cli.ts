@@ -66,7 +66,7 @@ import { runGc } from "./memory/gc.ts";
 import { gcText } from "./memory/gc-text.ts";
 import { usageReport, usageText } from "./memory/usage.ts";
 import * as reports from "./memory/report-text.ts";
-import { exportProject, exportReadOnlyProjectJsonl, type ProjectExportFormat } from "./memory/project-export.ts";
+import { exportProject, exportReadOnlyProjectJsonl, readOnlyProjectExportLines, READ_ONLY_PROJECT_EXPORT_MAX_ROWS, type ProjectExportFormat } from "./memory/project-export.ts";
 import { importProject } from "./memory/project-import.ts";
 import { importExternalMemory, type ExternalMemorySource } from "./memory/external-import.ts";
 import { forgetNearby } from "./memory/forget-nearby.ts";
@@ -97,6 +97,7 @@ export interface CliContext {
   /** Prepared output metadata only. Invoke rendered only after the output writer succeeds. */
   onOutputReady?: (receipt: CliOutputReceipt) => void;
   onExitCode?: (code: number) => void;
+  writeProjectExportLine?: (line: string) => Promise<void>;
   cwd?: string; env?: Readonly<Record<string, string | undefined>>; stdinTTY?: boolean;
   /** Narrow seam for deterministic fixtures standing in for `gh` (#15 T4): the CLI always uses the native remote visibility check. */
   visibility?: (url: string) => Promise<Visibility>;
@@ -1776,11 +1777,28 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const op = parsed.path[1]!, [requested] = parsed.positionals;
     if (!requested) throw new Error(`usage: amem project ${op} <key>`);
     if (op === "export") {
+      const cursor = options["--after"], since = options["--since"], limit = options["--limit"];
+      const paged = cursor !== undefined || since !== undefined || limit !== undefined;
       if (options["--read-only"] === true) {
         if (options["--format"] !== "jsonl" || options["--to"] !== undefined || options["--include-capture"] === true || options["--json"] === true)
           throw new Error("Read-only export emits JSONL on stdout; use amem project export <key> --format jsonl --read-only.");
-        return await exportReadOnlyProjectJsonl(memoryHome(), requested, policyOf());
+        if (!paged) return await exportReadOnlyProjectJsonl(memoryHome(), requested, policyOf());
+        if (cursor !== undefined && (typeof cursor !== "string" || !/^[a-f0-9]{32}$/.test(cursor)))
+          throw new CommandUsageError("Use a full lowercase entry ID with amem project export --after.");
+        if (since !== undefined && (typeof since !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(since) || !Number.isFinite(Date.parse(since))))
+          throw new CommandUsageError("Use an ISO timestamp with amem project export --since.");
+        if (limit !== undefined && (typeof limit !== "string" || !/^[1-9][0-9]*$/.test(limit) || Number(limit) > READ_ONLY_PROJECT_EXPORT_MAX_ROWS))
+          throw new CommandUsageError("Use a limit from 1 to 20000 with amem project export --limit.");
+        const lines = await readOnlyProjectExportLines(memoryHome(), requested, policyOf(), {
+          ...(typeof cursor === "string" ? { after: cursor } : {}),
+          ...(typeof since === "string" ? { since: new Date(since).toISOString() } : {}),
+          ...(typeof limit === "string" ? { limit: Number(limit) } : {}),
+        });
+        if (!context.writeProjectExportLine) return lines.join("\n") + "\n";
+        for (const line of lines) await context.writeProjectExportLine(line + "\n");
+        return "";
       }
+      if (paged) throw new CommandUsageError("Paging requires amem project export <key> --format jsonl --read-only.");
       if (typeof options["--to"] !== "string") throw new Error("usage: amem project export <key> --to <file>");
       const format = (options["--format"] ?? "json") as ProjectExportFormat;
       // The bundle leaves the home, so it is screened by the configured policy (secrets, personal data, the configured patterns and deny paths).
@@ -2236,7 +2254,7 @@ export async function writeCliOutput(text: string, output: Writable = process.st
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   let personStop: string | undefined;
   try {
-    const receipts: CliOutputReceipt[] = [], output = await runCli(argv, { onOutputReady: receipt => receipts.push(receipt), onPersonStop: name => { personStop ??= name; }, onExitCode: code => { process.exitCode = code; } });
+    const receipts: CliOutputReceipt[] = [], output = await runCli(argv, { onOutputReady: receipt => receipts.push(receipt), onPersonStop: name => { personStop ??= name; }, onExitCode: code => { process.exitCode = code; }, writeProjectExportLine: line => writeCliOutput(line) });
     if (output) { await writeCliOutput(output + "\n"); for (const receipt of receipts) { try { receipt.rendered(); } catch { /* telemetry stays optional */ } } }
   } catch (error) {
     let prefix = "";

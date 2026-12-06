@@ -185,6 +185,7 @@ amem gc [--confirm] [--batches N]         # each shard's own retention and cap, 
 amem gc --empty-shards [--confirm]        # retire empty, idle, capture-only local-key shards (#778); a preview without --confirm
 amem project export <key> --to <file> [--include-capture]  # one project's notes, goals and work lists (capture only with the flag) as one new 0600 bundle (never overwrites)
 amem project export <key> --format jsonl --read-only  # live curated notes on stdout, with a completeness trailer
+amem project export <key> --format jsonl --read-only --limit 500  # opt in to pages and resume with --after
 amem capture export <key> --session <hash> --format jsonl --read-only  # one opted-in finished session
 amem project archive|unarchive <key>      # take a cold project out of recall, or bring it back (append-only ops)
 amem project forget <key> [--confirm]     # append-only record that takes one project out of recall and every listing for good; preview first

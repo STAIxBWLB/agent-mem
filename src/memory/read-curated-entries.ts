@@ -211,10 +211,15 @@ function prefixHash(file: string, length: number, budget: { bytes: number; limit
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size < length) return undefined;
-    const bytes = Buffer.alloc(length); let at = 0;
-    while (at < length) { const n = readSync(fd, bytes, at, length - at, at); if (n <= 0) return undefined; at += n; }
-    budget.bytes -= length;
-    return createHash("sha256").update(bytes).digest("hex");
+    const hash = createHash("sha256"), bytes = Buffer.alloc(Math.min(FRESHNESS_TAIL_CHUNK, length));
+    for (let at = 0; at < length;) {
+      const n = readSync(fd, bytes, 0, Math.min(bytes.length, length - at), at);
+      if (n <= 0) return undefined;
+      budget.bytes -= n;
+      at += n;
+      hash.update(bytes.subarray(0, n));
+    }
+    return hash.digest("hex");
   } finally { closeSync(fd); }
 }
 /**
@@ -414,13 +419,19 @@ function readViews(db: Database, source: Source, ids: readonly string[]): View[]
 }
 
 export type ProjectExportReason = "cold" | "stale" | "pending-wal" | "pending-prune" | "bounds" | "unprovable";
-type ProjectCuratedNotes = { notes: NoteEntry[]; promotionSources: ReadonlyMap<string, NoteEntry>; incomplete: false }
-  | { notes: []; incomplete: true; reason: ProjectExportReason };
+interface ProjectExportNotes {
+  entries(after: string, since: string): Iterable<{ note: NoteEntry; source?: NoteEntry }>;
+  assertCurrent(): void;
+}
+type ProjectCuratedNotes = { incomplete: false; exportNotes: ProjectExportNotes }
+  | { incomplete: true; reason: ProjectExportReason };
 type EntryMetadata = Record<string, string | null>;
 type IndexedOp = { id: string; op: string; at: string; target: string; by: string | null };
 type IndexedRealm = { id: string; own: number; legacy: number };
 const PROJECT_EXPORT_MAX_ROWS = 20_000, PROJECT_EXPORT_MAX_FILES = 4096;
-const PROJECT_EXPORT_MAX_BODY_BYTES = 16 * 1024 * 1024;
+// ponytail: full-history integrity proof and the lightweight lifecycle fold retain separate safety ceilings.
+// Verified append offsets and an indexed lifecycle projection are the upgrade before increasing these ceilings.
+const PROJECT_EXPORT_PROOF_BYTES = 1024 * 1024 * 1024, PROJECT_EXPORT_METADATA_ROWS = 1_000_000;
 const unprovableExport = Symbol("unprovable project export");
 const boundedExport = Symbol("project export bound exceeded");
 const staleExport = Symbol("stale project export");
@@ -474,12 +485,13 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
 }
 
 type ProjectCurrentViews = { views: View[]; incomplete: false } | { views: []; incomplete: true; reason: ProjectExportReason };
-type ProjectSnapshot = ProjectCuratedNotes & { views: View[] };
+type ProjectSnapshot = ProjectCurrentViews | { incomplete: false; views: View[]; exportNotes: ProjectExportNotes };
 
 export function readProjectCuratedNotes(base: string, key: string): ProjectCuratedNotes {
   const snapshot = readProjectSnapshot(base, key);
-  return snapshot.incomplete ? { notes: [], incomplete: true, reason: snapshot.reason }
-    : { notes: snapshot.notes, promotionSources: snapshot.promotionSources, incomplete: false };
+  if (snapshot.incomplete) return { incomplete: true, reason: snapshot.reason };
+  if ("exportNotes" in snapshot) return { incomplete: false, exportNotes: snapshot.exportNotes };
+  return { incomplete: true, reason: "unprovable" };
 }
 
 export function readProjectCurrentViews(base: string, key: string, ids: readonly string[]): ProjectCurrentViews {
@@ -492,7 +504,7 @@ export function readProjectCurrentViews(base: string, key: string, ids: readonly
 function readProjectSnapshot(base: string, key: string, showIds?: readonly string[]): ProjectSnapshot {
   assertNoPendingPurge(base);
   assertFormatFloor(base, "curated");
-  const incomplete = (reason: ProjectExportReason): ProjectSnapshot => ({ notes: [], views: [], incomplete: true, reason });
+  const incomplete = (reason: ProjectExportReason): ProjectSnapshot => ({ views: [], incomplete: true, reason });
   try {
     const guards = new Map<string, string>();
     const pin = (file: string) => {
@@ -505,7 +517,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
     const project = resolveAlias(base, key.trim()), stateOf = lifecycleResolver(base);
     if (!project || project.length > 400 || (showIds ? stateOf(project) !== "active" : stateOf(project) === "forgotten")) return incomplete("unprovable");
     const keys = [project, ...aliasedKeys(base, project)].filter(candidate => stateOf(candidate) !== "forgotten");
-    if (keys.length > MAX_SHARDS) return incomplete("bounds");
+    if (keys.length > MAX_SHARDS) return incomplete(showIds ? "bounds" : "unprovable");
     const resolveSources = (): BoundProfile[] => {
       if (!existsSync(join(base, "shards.json"))) {
         const profile = resolveProfile(base);
@@ -529,18 +541,18 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
     if (!profiles.length) return incomplete(existsSync(join(base, "machine.json")) ? "unprovable" : "cold");
     const ownFiles = profiles.map(profile => exportOwnFiles(profile.dir, profile.kind === "shared-v1"));
     const rows = new Map<string, EntryMetadata>(), ops = new Map<string, IndexedOp>(), realms = new Map<string, IndexedRealm>();
-    const bodies = new Map<string, NoteEntry>(), selected = new Map<string, EntryMetadata>(), pruned = new Set<string>(), held = new Set<string>();
-    const budget = { bytes: FRESHNESS_HASH_BYTES, limited: false };
-    let bodyBytes = 0;
+    const owners = new Map<string, number[]>(), selected = new Map<string, EntryMetadata>(), pruned = new Set<string>(), held = new Set<string>();
+    const budget = { bytes: showIds ? FRESHNESS_HASH_BYTES : PROJECT_EXPORT_PROOF_BYTES, limited: false };
+    const metadataLimit = showIds ? PROJECT_EXPORT_MAX_ROWS : PROJECT_EXPORT_METADATA_ROWS;
     const bounded = <T>(values: T[]): T[] => {
-      if (values.length > PROJECT_EXPORT_MAX_ROWS) throw boundedExport;
+      if (values.length > metadataLimit) throw boundedExport;
       return values;
     };
     const put = <T>(map: Map<string, T>, id: string, value: T) => {
       const prior = map.get(id);
       if (prior !== undefined && canonicalJSON(prior) !== canonicalJSON(value)) throw unprovableExport;
       map.set(id, value);
-      if (map.size > PROJECT_EXPORT_MAX_ROWS) throw boundedExport;
+      if (map.size > metadataLimit) throw boundedExport;
     };
     for (const [index, profile] of profiles.entries()) {
       const file = join(profile.dir, indexFileName(!!profile.foreignPruneFormat));
@@ -559,7 +571,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
       const db = openIndex(file);
       if (!db) return incomplete("unprovable");
       try {
-        if (!indexFresh(db, { dir: profile.dir, generation: profile.kind === "generation", foreign: !!profile.foreignPruneFormat }, budget)) return incomplete(budget.limited ? "bounds" : "stale");
+        if (!indexFresh(db, { dir: profile.dir, generation: profile.kind === "generation", foreign: !!profile.foreignPruneFormat }, budget)) return incomplete(budget.limited ? showIds ? "bounds" : "unprovable" : "stale");
         if (profile.kind === "generation") verifyExportLegacy(db, profile, budget, pin);
         if (profile.foreignPruneFormat) {
           if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return incomplete("unprovable");
@@ -568,20 +580,20 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
           const applied = (db.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get() as { value: string } | null)?.value;
           if (expected !== applied) return incomplete("stale");
         }
-        const localRows = bounded(db.query("SELECT id, at, tier, kind, task, expires, supersedes, promoted_from FROM entries LIMIT ?")
-          .all(PROJECT_EXPORT_MAX_ROWS + 1) as EntryMetadata[]);
-        const localOps = bounded(db.query("SELECT id, op, at, target, by FROM ops LIMIT ?").all(PROJECT_EXPORT_MAX_ROWS + 1) as IndexedOp[]);
+        const localRows = bounded(db.query("SELECT id, project, at, tier, kind, task, expires, supersedes, promoted_from FROM entries LIMIT ?")
+          .all(metadataLimit + 1) as EntryMetadata[]);
+        const localOps = bounded(db.query("SELECT id, op, at, target, by FROM ops LIMIT ?").all(metadataLimit + 1) as IndexedOp[]);
         const localRealms = new Map(profile.kind === "generation" ? bounded(db.query("SELECT id, own, legacy FROM generation_rows LIMIT ?")
-          .all(PROJECT_EXPORT_MAX_ROWS + 1) as IndexedRealm[]).map(row => [row.id, row]) : []);
+          .all(metadataLimit + 1) as IndexedRealm[]).map(row => [row.id, row]) : []);
         for (const [id, realm] of localRealms) {
           const previous = realms.get(id);
           realms.set(id, { id, own: realm.own || previous?.own || 0, legacy: realm.legacy || previous?.legacy || 0 });
-          if (realms.size > PROJECT_EXPORT_MAX_ROWS) return incomplete("bounds");
+          if (realms.size > metadataLimit) return incomplete(showIds ? "bounds" : "unprovable");
         }
         for (const row of localRows) put(rows, row.id!, row);
         for (const op of localOps) put(ops, op.id, op);
-        if (profile.kind === "generation") for (const { id } of bounded(db.query("SELECT id FROM generation_targets LIMIT ?").all(PROJECT_EXPORT_MAX_ROWS + 1) as { id: string }[])) pruned.add(id);
-        if (pruned.size > PROJECT_EXPORT_MAX_ROWS) return incomplete("bounds");
+        if (profile.kind === "generation") for (const { id } of bounded(db.query("SELECT id FROM generation_targets LIMIT ?").all(metadataLimit + 1) as { id: string }[])) pruned.add(id);
+        if (pruned.size > metadataLimit) return incomplete(showIds ? "bounds" : "unprovable");
         const owns = (id: string) => profile.kind === "shared-v1" || localRealms.get(id)?.own === 1;
         const settled = new Set(localOps.filter(op => op.op === "settle" && owns(op.id)).map(op => op.target));
         if (showIds) {
@@ -591,24 +603,25 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
             put(selected, row.id!, row);
             if (row.task && owns(row.id!) && settled.has(row.task)) held.add(row.id!);
           }
-        } else for (const row of db.query("SELECT e.id, g.line FROM entries e LEFT JOIN generation_rows g ON e.id = g.id WHERE e.project IN (SELECT value FROM json_each(?))")
-          .iterate(JSON.stringify(keys)) as Iterable<{ id: string; line: string | null }>) {
-          if (typeof row.line !== "string") return incomplete("unprovable");
-          if ((bodyBytes += Buffer.byteLength(row.line)) > PROJECT_EXPORT_MAX_BODY_BYTES) return incomplete("bounds");
-          const note = checkedEntry(JSON.parse(row.line));
-          if (note.op !== "note" || note.id !== row.id || canonicalJSON(note) !== row.line || !keys.includes(note.project)
-            || ["entryId", "machineId", "contentHash", "incomplete"].some(field => Object.hasOwn(note, field))) return incomplete("unprovable");
-          put(bodies, note.id, note);
-          if (note.task && localRealms.get(note.id)?.own && settled.has(note.task)) held.add(note.id);
+        } else {
+          for (const row of localRows) {
+            if (!keys.includes(row.project!)) continue;
+            const id = row.id!, prior = owners.get(id);
+            if (prior) prior.push(index); else owners.set(id, [index]);
+            if (row.task && owns(id) && settled.has(row.task)) held.add(id);
+          }
         }
       } finally { db.close(); }
       afterRead?.(file);
     }
-    assertNoPendingPurge(base);
-    assertFormatFloor(base, "curated");
-    if (canonicalJSON(resolveSources()) !== canonicalJSON(profiles)
-      || profiles.some((profile, index) => canonicalJSON(exportOwnFiles(profile.dir, profile.kind === "shared-v1")) !== canonicalJSON(ownFiles[index]))
-      || [...guards].some(([file, stamp]) => exportStamp(file) !== stamp)) return incomplete("unprovable");
+    const assertCurrent = () => {
+      assertNoPendingPurge(base);
+      assertFormatFloor(base, "curated");
+      if (canonicalJSON(resolveSources()) !== canonicalJSON(profiles)
+        || profiles.some((profile, index) => canonicalJSON(exportOwnFiles(profile.dir, profile.kind === "shared-v1")) !== canonicalJSON(ownFiles[index]))
+        || [...guards].some(([file, stamp]) => exportStamp(file) !== stamp)) throw unprovableExport;
+    };
+    assertCurrent();
     const now = Date.now(), input = { now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS,
       rows: [...rows.values()], ops: [...ops.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id)),
       ...(profiles[0]?.kind === "shared-v1" ? {} : { realms }), pruned };
@@ -617,7 +630,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
       return !pruned.has(id) && !state.forgotten.has(id) && !(row.promoted_from && state.forgotten.has(row.promoted_from))
         && !state.promoted.has(id) && !state.superseded.has(id) && !(expires && Date.parse(expires) <= now);
     };
-    const before = foldLiveState(input), promotionSources = new Map<string, NoteEntry>();
+    const before = foldLiveState(input);
     if (showIds) {
       const views: View[] = [];
       for (const row of selected.values()) {
@@ -631,28 +644,79 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
           task: row.task ?? null, about: JSON.parse(row.about!), source: row.source!, supersededBy: null,
           supersedes: before.supersedes.get(id) ?? [], promotedFrom: row.promoted_from ?? null, expiresAt, local: row.tier === "short" });
       }
-      return { notes: [], views, promotionSources, incomplete: false };
+      return { views, incomplete: false };
     }
-    for (const note of [...bodies.values()]) {
-      const row = rows.get(note.id);
-      if (!row) return incomplete("unprovable");
-      if (!held.has(note.id) || row.tier !== "short" || before.demoted.has(note.id) || !PROMOTED_KINDS.includes(note.kind)
-        || before.expiry(row) !== null || !live(before, row)) continue;
+    // Keep only the IDs and ownership map in memory. Materialize authored bodies on demand once liveness is known.
+    const bodyReader = () => {
+      const indexes = new Map<number, Database>();
+      const read = (id: string): NoteEntry => {
+        let note: NoteEntry | undefined, canonical: string | undefined;
+        for (const index of owners.get(id) ?? []) {
+          let db = indexes.get(index);
+          if (!db) {
+            const profile = profiles[index]!, file = join(profile.dir, indexFileName(!!profile.foreignPruneFormat));
+            if (exportStamp(file) !== guards.get(file) || exportStamp(file + "-wal") !== guards.get(file + "-wal")) throw unprovableExport;
+            db = openIndex(file);
+            if (!db) throw unprovableExport;
+            indexes.set(index, db);
+          }
+          const row = db.query("SELECT line FROM generation_rows WHERE id=?").get(id) as { line: string } | null;
+          if (typeof row?.line !== "string" || (canonical !== undefined && row.line !== canonical)) throw unprovableExport;
+          if (note) continue;
+          const authored = checkedEntry(JSON.parse(row.line));
+          if (authored.op !== "note" || authored.id !== id || canonicalJSON(authored) !== row.line || !keys.includes(authored.project)
+            || ["entryId", "machineId", "contentHash", "incomplete"].some(field => Object.hasOwn(authored, field))) throw unprovableExport;
+          canonical = row.line;
+          note = authored;
+        }
+        if (!note) throw unprovableExport;
+        return note;
+      };
+      return { read, close: () => { for (const db of indexes.values()) db.close(); } };
+    };
+    const projectNote = (note: NoteEntry) => {
       const view: View = { ...note, source: note.source ?? "hub", title: note.title ?? null, task: note.task ?? null, supersededBy: null,
         supersedes: before.supersedes.get(note.id) ?? [], promotedFrom: note.promotedFrom ?? null, expiresAt: null, local: true };
-      const projected = projectedPromotedNote(note, view, note.project);
-      if (bodies.has(projected.id)) return incomplete("unprovable");
-      bodies.set(projected.id, projected);
-      promotionSources.set(projected.id, note);
-      rows.set(projected.id, { id: projected.id, at: projected.at, tier: projected.tier, kind: projected.kind,
-        task: projected.task ?? null, expires: null, supersedes: projected.supersedes ?? null, promoted_from: note.id });
-      realms.set(projected.id, { id: projected.id, own: 1, legacy: 0 });
-    }
-    const after = promotionSources.size ? foldLiveState({ ...input, rows: [...rows.values()] }) : before;
-    return { notes: [...bodies.values()].filter(note => live(after, rows.get(note.id)!))
-      .sort((a, b) => a.id.localeCompare(b.id)), views: [], promotionSources, incomplete: false };
+      return projectedPromotedNote(note, view, note.project);
+    };
+    const promotions = new Map<string, string>(), projection = bodyReader();
+    try {
+      for (const id of held) {
+        const row = rows.get(id)!;
+        if (row.tier !== "short" || before.demoted.has(id) || !PROMOTED_KINDS.includes(row.kind as NoteEntry["kind"])
+          || before.expiry(row) !== null || !live(before, row)) continue;
+        const projected = projectNote(projection.read(id));
+        if (owners.has(projected.id) || promotions.has(projected.id)) throw unprovableExport;
+        promotions.set(projected.id, id);
+        rows.set(projected.id, { id: projected.id, at: projected.at, tier: projected.tier, kind: projected.kind,
+          task: projected.task ?? null, expires: null, supersedes: projected.supersedes ?? null, promoted_from: id });
+        realms.set(projected.id, { id: projected.id, own: 1, legacy: 0 });
+      }
+    } finally { projection.close(); }
+    const after = promotions.size ? foldLiveState({ ...input, rows: [...rows.values()] }) : before;
+    const ids = [...owners.keys(), ...promotions.keys()].sort();
+    assertCurrent();
+    return { views: [], incomplete: false, exportNotes: {
+      assertCurrent,
+      *entries(cursor, since) {
+        const reader = bodyReader();
+        try {
+          for (const id of ids) {
+            const row = rows.get(id)!;
+            if (id <= cursor || row.at! < since || !live(after, row)) continue;
+            const original = promotions.get(id);
+            if (!original) yield { note: reader.read(id) };
+            else {
+              const source = reader.read(original), note = projectNote(source);
+              if (note.id !== id) throw unprovableExport;
+              yield { note, source };
+            }
+          }
+        } finally { reader.close(); }
+      },
+    } };
   } catch (error) {
-    if (error === boundedExport || error instanceof SegmentReadBudgetError) return incomplete("bounds");
+    if (error === boundedExport || error instanceof SegmentReadBudgetError) return incomplete(showIds ? "bounds" : "unprovable");
     return incomplete(error === staleExport ? "stale" : "unprovable");
   }
 }
