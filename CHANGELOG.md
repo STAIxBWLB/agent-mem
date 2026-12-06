@@ -19,7 +19,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Compatibility with N-1 (0.52.0)
 
-- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. `amem gc --confirm` removes only derived index files that no release since 0.42.0 opens, and only when a recorded home or curated format floor already excludes their readers; the files 0.52.0 and this release open stay in place. Without such a floor nothing is removed, and the report names the `amem formats raise` command to preview.
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. Of the index files, `amem gc --confirm` removes only those no release since 0.42.0 opens, and only when a recorded home or curated format floor already excludes their readers; the files 0.52.0 and this release open stay in place. With no recorded floor no index file is removed and the report names the `amem formats raise` command to preview; a recorded floor below a file's retirement release keeps that file without a notice. The same command still applies capture expiry and cap eviction to active and archived shards, as in 0.52.0, so read the whole `amem gc` preview before confirming.
 - **Configuration.** Unchanged.
 - **Host API.** The host API version stays 1 and existing exports and signatures are unchanged. The package root adds `buildHandoffBrief` with its `HandoffBriefOptions` and `HandoffCheckpoint` types; it returns the existing `BriefResult`.
 - **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
