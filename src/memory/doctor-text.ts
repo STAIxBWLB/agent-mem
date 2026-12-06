@@ -1,3 +1,5 @@
+import { retiredIndexLines } from "./retired-index-text.ts";
+import type { RetiredIndexReport } from "./retired-indexes.ts";
 import { CLIS, type DoctorReport, type Section, type SectionStatus } from "./doctor.ts";
 import { humanBytes, relativeTime, singleLine, wordedFacts, wordedKey, PLAIN, type Style } from "./style.ts";
 import { validPlacementWriterRefusal } from "./sync-placement-refusal-category.ts";
@@ -11,6 +13,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   index: "index equals rebuild", readers: "reader leases", policy: "policy in effect", cadence: "ingest and sync cadence", drops: "recent capture drops",
   writers: "placement writers",
   spool: "pending hook spool",
+  retiredIndexes: "retired index files",
   curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
   masked: "forgotten or pruned entries (informational)",
@@ -71,6 +74,7 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 }
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
+  if (name === "retiredIndexes") return retiredIndexLines(detail as unknown as RetiredIndexReport);
   if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
     ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];

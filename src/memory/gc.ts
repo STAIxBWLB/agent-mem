@@ -1,3 +1,4 @@
+import { collectRetiredIndexes, planRetiredIndexes } from "./retired-indexes.ts";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -10,7 +11,8 @@ import { lifecycleResolver } from "./lifecycle.ts";
  * shard, in the same bounded batches the capture path uses (R2): one `evict()` call is at most CAPTURE_EVICT_MAX_BATCHES batches of 256 rows and 25 ms, so a
  * cap shrink never takes a shard in one pass. The caller repeats it (the report says `remainingOverCap`) until every shard is under its bound.
  *
- * This is the only thing gc opens: the capture store of a shard. It never opens a curated store, a goal or a work list, so none of them can be evicted
+ * The capture store is the only database gc opens. Retired derived indexes are inspected by stat.
+ * Gc never opens a curated store, a goal or a work list, so none of their authoritative data can be evicted
  * or rewritten (#13 AC5, #15 D7). An archived project is still bounded (cold shards shrink first); a forgotten one is skipped, never opened.
  */
 
@@ -18,8 +20,8 @@ import { lifecycleResolver } from "./lifecycle.ts";
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number }
 export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean }
 export interface GcSkip { key: string; reason: string }
-export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[] }
-export interface GcOptions { now?: () => number; dryRun?: boolean; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
+export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
+export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
 
 /** What gc would do: read-only counts per shard, nothing opened for writing. */
 export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] {
@@ -69,7 +71,8 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const maxBatches = opts.maxBatchesPerShard ?? 1;
   if (!Number.isSafeInteger(maxBatches) || maxBatches < 1 || maxBatches > 1000) throw new Error("maxBatchesPerShard takes a number from 1 to 1000");
   const now = opts.now ?? Date.now, stateOf = lifecycleResolver(base);
-  const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [] };
+  const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
+    ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
   if (opts.dryRun === true) {
     for (const plan of planGc(base, { now })) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap });
     for (const shard of walkShards(base)) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });

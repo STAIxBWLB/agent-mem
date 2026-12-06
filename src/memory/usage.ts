@@ -1,3 +1,5 @@
+import { retiredIndexLines } from "./retired-index-text.ts";
+import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readCatalogFresh, type CatalogProject } from "./catalog.ts";
@@ -8,7 +10,7 @@ import { readCatalogFresh, type CatalogProject } from "./catalog.ts";
  */
 export interface UsageTotals { shards: number; captureRows: number; captureBytes: number; curatedEntries: number | null; diskBytes: number }
 /** `curatedSplit`: curated notes are counted per project only once the home is split into shards (`amem migrate --shards`); before that they live in one shared store and no per-project count exists, so it is unavailable, never 0. */
-export interface UsageReport { projects: CatalogProject[]; totals: UsageTotals; largest: CatalogProject[]; curatedSplit: boolean }
+export interface UsageReport { projects: CatalogProject[]; totals: UsageTotals; largest: CatalogProject[]; curatedSplit: boolean; retiredIndexes?: RetiredIndexReport }
 
 export function usageReport(base: string, opts: { limit?: number; includeForgotten?: boolean } = {}): UsageReport {
   const limit = opts.limit ?? 5;
@@ -19,7 +21,7 @@ export function usageReport(base: string, opts: { limit?: number; includeForgott
   const totals: UsageTotals = { shards: projects.length, captureRows: projects.reduce((s, p) => s + p.captureRows, 0), captureBytes: projects.reduce((s, p) => s + p.captureBytes, 0),
     curatedEntries: curated, diskBytes: projects.reduce((s, p) => s + p.diskBytes, 0) };
   const largest = [...projects].sort((a, b) => b.diskBytes - a.diskBytes || b.captureBytes - a.captureBytes || a.key.localeCompare(b.key)).slice(0, limit);
-  return { projects, totals, largest, curatedSplit };
+  return { projects, totals, largest, curatedSplit, retiredIndexes: summarizeRetiredIndexes(planRetiredIndexes(base)) };
 }
 
 const MB = 1048576;
@@ -30,6 +32,7 @@ export function usageText(report: UsageReport): string {
   const t = report.totals;
   return [
     `${t.shards} project shard(s): ${t.captureRows} capture rows (${mb(t.captureBytes)}), ${t.curatedEntries === null ? `curated count unavailable${report.curatedSplit ? "" : " (home not split into shards)"}` : `${t.curatedEntries} curated entries`}, ${mb(t.diskBytes)} on disk`,
+    ...retiredIndexLines(report.retiredIndexes),
     ...(report.largest.length ? ["largest:", ...report.largest.map(p => `  ${mb(p.diskBytes).padStart(10)}  ${p.key}${p.state === "active" ? "" : ` (${p.state})`}  ${p.captureRows} rows`)] : []),
   ].join("\n");
 }

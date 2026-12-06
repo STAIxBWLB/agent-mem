@@ -175,6 +175,17 @@
         "status": "ok",
         "unreadable": "number"
       },
+      "retiredIndexes": {
+        "bytes": "number",
+        "files": "number",
+        "notices": [
+          {
+            "cause": "string",
+            "next": "string"
+          }
+        ],
+        "status": "ok"
+      },
       "setup": {
         "checked": "number",
         "entries": [
@@ -392,6 +403,17 @@
         "stale": "number",
         "status": "ok",
         "unreadable": "number"
+      },
+      "retiredIndexes": {
+        "bytes": "number",
+        "files": "number",
+        "notices": [
+          {
+            "cause": "string",
+            "next": "string"
+          }
+        ],
+        "status": "ok"
       },
       "setup": {
         "checked": "number",
