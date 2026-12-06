@@ -4,6 +4,7 @@ import { types } from "node:util";
 import { realPath } from "./memory/platform.ts";
 import { mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
+import { suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 
 /**
@@ -17,13 +18,13 @@ export const JOURNAL_MAX = 12 * MAX;
 type Image = ConfigImage;
 interface Change { key: string; path: string; before: Image; after: Image; start?: Image }
 interface DirectoryIdentity { dev: number; ino: number }
-export interface Receipt { suiteHooks?: { bun: string; entry: string }; createdDirectory?: DirectoryIdentity; version: 1 | 2; target: SetupTarget; intent: string; phase: "prepared" | "applied"; changes: Change[] }
+export interface Receipt { createdDirectory?: DirectoryIdentity; version: 1 | 2; target: SetupTarget; intent: string; phase: "prepared" | "applied"; changes: Change[] }
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw Error("setup configuration must be an object");
   return value as Record<string, unknown>;
 }
 export function decodeReceipt(value: Record<string, unknown>, target: SetupTarget, count: number, strict = false): Receipt {
-  if (strict && Object.keys(value).some(key => !["version", "target", "intent", "phase", "changes", "createdDirectory", "suiteHooks"].includes(key))) throw Error("setup receipt invalid");
+  if (strict && Object.keys(value).some(key => !["version", "target", "intent", "phase", "changes", "createdDirectory"].includes(key))) throw Error("setup receipt invalid");
   if (value.version !== 1 && value.version !== 2) throw Error("setup receipt version is unsupported; run setup or undo with the release that wrote it");
   if (value.target !== target || typeof value.intent !== "string" || !/^[a-f0-9]{64}$/.test(value.intent) || strict && value.intent.length !== 64 || !["prepared", "applied"].includes(String(value.phase)) || !Array.isArray(value.changes) || value.changes.length !== count && !(target === "jcode" && value.changes.length === 1)) throw Error("setup receipt does not match this installation");
   for (let i = 0; i < value.changes.length; i++) {
@@ -33,14 +34,6 @@ export function decodeReceipt(value: Record<string, unknown>, target: SetupTarge
       const v = record(change[key]);
       if (strict && Object.keys(v).sort().join() !== "bytes,mode" || !Number.isInteger(v.mode) || Number(v.mode) < 0 || Number(v.mode) > 0o777 || v.bytes !== null && (typeof v.bytes !== "string" || v.bytes.length > 2 * MAX || strict && (v.bytes.length > Math.ceil(MAX / 3) * 4 || v.bytes.length / 4 * 3 - (v.bytes.endsWith("==") ? 2 : v.bytes.endsWith("=") ? 1 : 0) > MAX) || Buffer.from(v.bytes, "base64").toString("base64") !== v.bytes)) throw Error("setup receipt invalid");
     }
-  }
-  if (value.suiteHooks !== undefined) {
-    const runtime = record(value.suiteHooks);
-    if (Object.keys(runtime).sort().join() !== "bun,entry"
-      || typeof runtime.bun !== "string" || !isAbsolute(runtime.bun)
-      || typeof runtime.entry !== "string" || !isAbsolute(runtime.entry)
-      || !runtime.entry.includes("/pkgs/amem/current/")
-      || !runtime.entry.endsWith("/bin/amem.js")) throw Error("setup receipt invalid");
   }
   if (value.createdDirectory !== undefined) {
     const created = record(value.createdDirectory);
@@ -72,7 +65,7 @@ export class SetupWriterRootsError extends Error {
   }
 }
 export function receiptLauncher(value: Receipt) {
-  const runtime = value.suiteHooks ?? mcpLauncher(mcpRecord(value.target, value.changes[0]!.after), value.target);
+  const runtime = mcpLauncher(mcpRecord(value.target, value.changes[0]!.after), value.target);
   if (!runtime || runtime.bun.includes("\0") || runtime.entry.length > 4096 || runtime.entry.includes("\0")
     || !["/bin/amem.js", "/src/cli.ts"].some(suffix => runtime.entry.endsWith(suffix))
     || value.target === "opencode" && [runtime.bun, runtime.entry].some(part => /\{(?:env|file):/.test(part))) return;
@@ -157,7 +150,8 @@ function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly
         suite.push({ receipt: value, name: file.name, entry: runtime.entry, root: suiteRoot });
         continue;
       }
-      if (value.suiteHooks && !recordedOnly) fail("unavailable");
+      // The compatibility image is not evidence that the live suite-owned hooks follow the shim.
+      if (!recordedOnly && suiteReceiptRuntime(target, value.changes[0]!)) fail("unavailable");
       // #520: only a positively identified ENOENT/ENOTDIR for the recorded root names its setup target; a non-directory,
       // a permission error and every other unreadable state stay anonymous.
       let root: string;

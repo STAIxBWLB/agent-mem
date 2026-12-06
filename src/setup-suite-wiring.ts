@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { realPath } from "./memory/platform.ts";
 import type { SetupEnvironment } from "./setup-paths.ts";
-import type { ConfigImage } from "./setup-owned.ts";
+import { mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import type { SetupTarget } from "./setup-writer-roots.ts";
 
 const plain = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -99,6 +99,13 @@ export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersio
 
 export function suiteAmemCurrentEntry(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null): string | undefined {
   return suiteAmemBinding(shim, env, installVersion, false)?.entry;
+}
+
+/** The saved launcher is for receipt readers. A shim in the before-image identifies suite ownership. */
+export function suiteReceiptRuntime(target: SetupTarget, change: { before: ConfigImage; after: ConfigImage }) {
+  if (!suiteAmemShim(mcpRecord(target, change.before), target)) return;
+  const runtime = mcpLauncher(mcpRecord(target, change.after), target);
+  if (runtime?.entry.includes("/pkgs/amem/current/") && runtime.entry.endsWith("/bin/amem.js")) return runtime;
 }
 
 export function suiteHookEntry(actual: string, expected: string): boolean {

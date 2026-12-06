@@ -5,6 +5,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HOOK_EVENTS } from "../src/hook-contract.ts";
 import { resolveSuiteWriterRoot } from "../src/setup-suite-writer-root.ts";
+import { decodeReceipt, receiptLauncher } from "../src/setup-writer-roots.ts";
 import { readSetupDrift } from "../src/setup-drift.ts";
 import { runCli, type CliContext } from "../src/cli.ts";
 import { COMMANDS, parseCommand } from "../src/commands-table.ts";
@@ -107,7 +108,9 @@ test("setup keeps suite MCP and skills across a version switch and rewrites a pr
   const receipt = join(f.env.AMEM_HOME!, "setup", "claude.json");
   const recorded = readFileSync(receipt, "utf8");
   const recordedReceipt = JSON.parse(recorded);
-  expect(recordedReceipt.suiteHooks.entry).toBe(entry);
+  const legacyReceiptKeys = ["version", "target", "intent", "phase", "changes", "createdDirectory"];
+  expect(Object.keys(recordedReceipt).every(key => legacyReceiptKeys.includes(key))).toBe(true);
+  expect(receiptLauncher(decodeReceipt(recordedReceipt, "claude", 2, true))?.entry).toBe(entry);
   const writerRoot = () => resolveSuiteWriterRoot(recordedReceipt, "claude.json", entry, f.env, { remaining: 1024 * 1024 });
   expect(writerRoot()).toBe(rootFor("0.54.0"));
   expect(readFileSync(mcpFile, "utf8")).toBe(shim);

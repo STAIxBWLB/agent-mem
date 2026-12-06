@@ -1,4 +1,4 @@
-import { suiteAmemCurrentEntry, suiteAmemShim } from "./setup-suite-wiring.ts";
+import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
 import { isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
@@ -374,7 +374,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
       const files = c.paths[target], availableClient = available(c, target, options);
       const hooks = managed.entry && mode !== "undo" ? plannedHooks({ ...c, entry: managed.entry }, target) : [];
       const prepared = managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
-      const hooksCurrent = !!prepared && prepared.value.changes.every((change, i) => sameImage(change.after, prepared.expected[i]!));
+      const hooksCurrent = !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
       const state = !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
         : hooksCurrent ? "current (agent-suite manages MCP and skills)" : "hook changes needed (agent-suite manages MCP and skills)";
       const receiptUpdate = !!prepared && !prepared.unchanged;
@@ -557,10 +557,11 @@ function setReceiptAside(file: string): void {
   if (lstatSync(aside, { throwIfNoEntry: false })) throw Error("setup is busy; retry after the active setup exits");
   renameSync(file, aside); const parent = openSync(dirname(file), constants.O_RDONLY); try { fsyncSync(parent); } finally { closeSync(parent); }
 }
-interface Prepared { value: Receipt; expected: Image[]; unchanged: boolean; setAside?: string }
+interface Prepared { value: Receipt; expected: Image[]; publish: Image[]; unchanged: boolean; setAside?: string }
 function restoreChange(value: Receipt, change: Change, index: number, live: Image): Image {
+  const suiteOwnsMcp = index === 0 && !!suiteReceiptRuntime(value.target, value.changes[0]!);
   const restore = (before: Image, after: Image, current: Image) =>
-    restoreOwned(value.target, index, before, after, current, !!value.suiteHooks);
+    restoreOwned(value.target, index, before, after, current, suiteOwnsMcp);
   const start = value.phase === "prepared" && change.start && !sameImage(change.start, change.before) ? change.start : undefined;
   if (start) {
     const newest = managedAfter(value.target, index, change.before, change.after, live), previous = managedAfter(value.target, index, change.before, start, live);
@@ -576,7 +577,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
   if (target === "opencode") assertOpencodeLayout(c, "apply");
   if (target === "gemini") assertGeminiHome(c.env);
   const recorded = receipt(c, target, false);
-  let prior = recorded && !!recorded.suiteHooks === !!suiteEntry ? recorded : undefined;
+  let prior = recorded && !!suiteReceiptRuntime(target, recorded.changes[0]!) === !!suiteEntry ? recorded : undefined;
   let setAside: string | undefined;
   if (prior && staleReceipt(target, prior)) {
     if (!options.adoptCurrent) throw Error(STALE_RECEIPT);
@@ -595,7 +596,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
   const surface = HOOK_SURFACE[target], currentCapture = plannedHooks(c, target)[0]?.command ?? "";
   // The restored baseline can carry an orphan back from the prior receipt's before-image: retire strays from both images (#512).
   const strays = surface === undefined ? [] : [...new Set([...strayCaptures(target, expected[surface]!, currentCapture), ...strayCaptures(target, restored[surface]!, currentCapture)].map(row => row.command))];
-  if (!suiteEntry && !strays.length && prior?.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => managedAfter(target, index, change.before, change.after, expected[index]!))) return { value: prior, expected, unchanged: true };
+  if (!suiteEntry && !strays.length && prior?.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => managedAfter(target, index, change.before, change.after, expected[index]!))) return { value: prior, expected, publish: expected, unchanged: true };
   const changes: Change[] = c.paths[target].map((path, i) => ({ key: `${target}:${i}`, path, before: restored[i]!, after: restored[i]!, start: expected[i]! }));
   const previousMcp = (suiteEntry ? recorded : prior)?.changes[0];
   const previous = previousRuntimes(target, [expected[0]!, ...(previousMcp && previousMcp.path === c.paths[target][0] ? [previousMcp.before, previousMcp.after, ...(previousMcp.start ? [previousMcp.start] : [])] : [])], c.bun, c.entry);
@@ -730,10 +731,20 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     }
     if (suiteEntry && prior?.phase === "applied" && prior.intent === intent(c, target)
       && changes.every((change, i) => sameImage(change.after, expected[i]!)))
-      return { value: prior, expected, unchanged: true };
+      return { value: prior, expected, publish: expected, unchanged: true };
+    const publish = changes.map(change => change.after);
+    if (suiteEntry) {
+      // The strict placement receipt reader expects a generated launcher in after. Keep that
+      // compatibility image separate from the live bytes, which keep the suite shim.
+      const launcher = target === "opencode" ? opencodeServer(c.bun, suiteEntry)
+        : { command: c.bun, args: ["--smol", suiteEntry, "mcp"] };
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, launcher);
+    }
+    if (publish.some(after => after.bytes !== null && Buffer.from(after.bytes, "base64").byteLength > MAX))
+      throw Error("planned setup configuration exceeds the size bound; no configuration published");
     // Never publish an image that this installer's own read/undo boundary cannot reopen.
     if (changes.some(change => change.after.bytes !== null && Buffer.from(change.after.bytes, "base64").byteLength > MAX)) throw Error("planned setup configuration exceeds the size bound; no configuration published");
-    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target), phase: "prepared", changes, ...(suiteEntry ? { suiteHooks: { bun: c.bun, entry: suiteEntry } } : {}), ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, unchanged: false, ...(setAside ? { setAside } : {}) };
+    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
   } finally { if (staging) rmSync(staging, { recursive: true, force: true }); }
 }
 function save(c: ReturnType<typeof context>, value: Receipt): void { write(journal(c, value.target), image(JSON.stringify(value) + "\n")); }
@@ -809,7 +820,7 @@ function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyR
     if (item.setAside) setReceiptAside(item.setAside);
     save(c, value);
     prepareCreatedDirectory(c, value);
-    for (let i = 0; i < value.changes.length; i++) { const change = value.changes[i]!; if (!sameImage(item.expected[i]!, change.after)) write(change.path, change.after, item.expected[i]!, publishGuard(c, value.target, options)); }
+    for (let i = 0; i < value.changes.length; i++) { const change = value.changes[i]!; if (!sameImage(item.expected[i]!, item.publish[i]!)) write(change.path, item.publish[i]!, item.expected[i]!, publishGuard(c, value.target, options)); }
     value.phase = "applied"; save(c, value); applied.push(value.target);
   }
   const skills = skillResults(c, targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "apply", "apply", plan.skills);
@@ -821,10 +832,11 @@ function undoUnlocked(plan: SetupPlan, options: SetupContext = {}): { restored: 
   const managed = new Set(plan.targets.filter(target => suiteBinding(c, target)));
   const receipts = plan.targets.map(target => receipt(c, target, false)).filter((value): value is Receipt => !!value);
   for (const value of receipts) {
-    if (managed.has(value.target) && !value.suiteHooks) {
+    const suiteOwned = !!suiteReceiptRuntime(value.target, value.changes[0]!);
+    if (managed.has(value.target) && !suiteOwned) {
       throw Error(`agent-suite manages MCP and skills; run amem setup ${value.target} --apply to update the setup receipt before undo`);
     }
-    if (value.suiteHooks) managed.add(value.target);
+    if (suiteOwned) managed.add(value.target);
   }
   const pending = receipts.map(value => ({ value, files: value.changes.map((change, index) => { const expected = read(change.path); return { change, expected, restored: restoreChange(value, change, index, expected) }; }) }));
   for (const item of pending) for (const file of item.files) if (!sameImage(read(file.change.path), file.expected)) throw Error("setup configuration changed during undo preparation");

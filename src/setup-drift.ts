@@ -7,7 +7,7 @@ import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-wri
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
-import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry } from "./setup-suite-wiring.ts";
+import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
 import { HOOK_EVENTS } from "./hook-contract.ts";
 import { realPath } from "./memory/platform.ts";
@@ -36,7 +36,7 @@ export interface SetupDriftReport {
 }
 
 interface ReceiptChange { key: string; path: string; before: ConfigImage; after: ConfigImage }
-interface Receipt { suiteHooks?: { bun: string; entry: string }; version: 1 | 2; target: SetupTarget; phase: "prepared" | "applied"; changes: ReceiptChange[] }
+interface Receipt { version: 1 | 2; target: SetupTarget; phase: "prepared" | "applied"; changes: ReceiptChange[] }
 const JOURNAL_BYTES = 12 * SETUP_CONFIG_BYTES;
 // ponytail: at most 32 MiB of receipt/config input per doctor call; use metadata-only receipts before widening.
 const READ_BYTES = 32 * 1024 * 1024;
@@ -64,8 +64,7 @@ function parseReceipt(value: unknown, target: SetupTarget, count: number): Recei
     if (!plain(item) || item.key !== `${target}:${index}` || typeof item.path !== "string" || !isAbsolute(item.path) || item.path.length > 4096 || item.path.includes("\0")) throw Error("invalid receipt");
     changes.push({ key: `${target}:${index}`, path: item.path, before: parseImage(item.before), after: parseImage(item.after) });
   }
-  const suiteHooks = value.suiteHooks === undefined ? undefined : decodeReceipt(value, target, count, true).suiteHooks;
-  return { version: value.version as 1 | 2, target, phase: value.phase as Receipt["phase"], changes, ...(suiteHooks ? { suiteHooks } : {}) };
+  return { version: value.version as 1 | 2, target, phase: value.phase as Receipt["phase"], changes };
 }
 
 function workspaceRoot(cwd: string): string | undefined {
@@ -108,10 +107,10 @@ function launch(record: unknown): string | undefined {
   return [shellQuote(record.command), ...args.map(arg => arg === "--smol" ? arg : shellQuote(arg))].join(" ");
 }
 
-function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage, suiteHooks?: Receipt["suiteHooks"]): { event: string; command: string }[] {
+function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): { event: string; command: string }[] {
   if (["jcode", "opencode", "agy"].includes(target)) return [];
-  if (target === "gemini") { const base = suiteHooks ? `${shellQuote(suiteHooks.bun)} --smol ${shellQuote(suiteHooks.entry)}` : launch(mcpRecord(target, after)); return base && amemCaptureHooks("gemini", after).length ? [{ event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` }] : []; }
-  const base = suiteHooks ? `${shellQuote(suiteHooks.bun)} --smol ${shellQuote(suiteHooks.entry)}` : launch(mcpRecord(target, after));
+  if (target === "gemini") { const base = launch(mcpRecord(target, after)); return base && amemCaptureHooks("gemini", after).length ? [{ event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` }] : []; }
+  const base = launch(mcpRecord(target, after));
   if (!base) return [];
   if (target === "claude") return HOOK_EVENTS.map(event => ({ event, command: `${base} hook ${event}` }));
   if (target === "pi") return [];
@@ -297,7 +296,9 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
     // The entry names the target and receipt phase only: the recorded path, version and command text are never diagnostics.
     const activeSuiteRoot = shim ? suiteAmemRoot(shim, env, installVersion) : undefined;
     const suiteApply = `agent-suite manages MCP; run amem setup ${target} --apply to update the setup receipt and hooks`;
-    const install = !receipt.suiteHooks && installMissing(target, receipt.changes[0]!.after);
+    let suiteOwned = false;
+    try { suiteOwned = !!suiteReceiptRuntime(target, receipt.changes[0]!); } catch { /* Diagnosed at the MCP comparison. */ }
+    const install = installMissing(target, receipt.changes[0]!.after);
     if (install) {
       const finding = installEntry(target, "setup receipt", install);
       if (shim) finding.reason = activeSuiteRoot ? suiteApply
@@ -306,7 +307,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       if (install === "unavailable") unavailable = true;
     }
     let receiptEntry: string | undefined;
-    try { receiptEntry = receipt.suiteHooks?.entry ?? mcpLauncher(mcpRecord(target, receipt.changes[0]!.after), target)?.entry; } catch { /* Diagnosed at the MCP comparison. */ }
+    try { receiptEntry = mcpLauncher(mcpRecord(target, receipt.changes[0]!.after), target)?.entry; } catch { /* Diagnosed at the MCP comparison. */ }
     const normalizeCommand = receiptEntry ? suiteHookNormalizer(receiptEntry) : undefined;
     const liveImages: (ConfigImage | undefined)[] = [];
     for (const change of receipt.changes) {
@@ -330,7 +331,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
               unavailable = true;
             } else if (activeSuiteRoot !== recorded) {
               entries.push(entry(target, change.path, name, `agent-suite manages MCP; its active amem install differs from the setup receipt; run amem setup ${target} --apply to update the receipt and hooks`, "drift"));
-            } else if (!receipt.suiteHooks) {
+            } else if (!suiteOwned) {
               entries.push(entry(target, receiptPath, "receipt", suiteApply, "review-needed"));
             }
           } else if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
@@ -340,7 +341,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       const hasHookSurface = (target === "qwen" || target === "gemini") && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
       if (hasHookSurface) {
         try {
-          const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after, receipt.suiteHooks);
+          const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
             if (!row.present) entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
           }
@@ -367,7 +368,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           const configImage = configPath === receipt.changes[0]!.path ? liveImages[0] : safeImage(configPath, SETUP_CONFIG_BYTES, budget);
           if (!configImage) throw Error("Codex config is unavailable");
           const hookImage = hooksPath === change.path ? current : safeImage(hooksPath, SETUP_CONFIG_BYTES, budget);
-          const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after, receipt.suiteHooks);
+          const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
           if (hooksPath !== change.path && (hookImage.bytes === null || configImage.bytes === null || managedHookEntries(target, change.before, change.after, hookImage, expected, normalizeCommand).some(row => !row.present))) {
             entries.push(entry(target, hooksPath, "hooks.SessionEnd", "personal hook source is waiting for the managed runtime copy; start a new Orca session, then review the hook", "review-needed"));
           } else {
@@ -376,7 +377,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         } catch { entries.push(entry(target, configPath, "hooks.state", "Codex hook trust could not be checked safely", "unavailable")); unavailable = true; }
       }
     }
-    if (activeSuiteRoot && (!receipt.suiteHooks || entries.some(row => row.target === target && row.kind === "drift")))
+    if (activeSuiteRoot && (!suiteOwned || entries.some(row => row.target === target && row.kind === "drift")))
       suiteApplyTargets.push(target);
   }
   // #520: placement sync reads every `agy-<hash>.json` under setup/, so another workspace's receipt whose install is gone
