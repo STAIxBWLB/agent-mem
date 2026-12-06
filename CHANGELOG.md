@@ -4,12 +4,28 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.53.0
+
 ### Added
 
 - Preview and reclaim derived indexes whose readers are excluded by the recorded format floor and N-1 window. Usage and doctor report eligible bytes. Refs #781.
 - Build a bounded, screened handoff brief from a caller checkpoint and captured session decisions and tool paths for session rotation. Refs #796.
 - Page read-only project JSONL exports by entry ID, with an inclusive authored-time filter and live-only payload bounds. Refs #779.
 - Read current note views and exact review-import revisions with `amem show --json --read-only`. Refs #791.
+
+### Fixed
+
+- Setup derives the Gemini capture label from the hooks it plans, names the manual ingest command for older Gemini versions, OpenCode and Antigravity, and the README quick start lists the Gemini SessionEnd hook. Refs #783.
+
+### Compatibility with N-1 (0.52.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. `amem gc --confirm` removes only derived index files that no release since 0.42.0 opens, and only when a recorded home or curated format floor already excludes their readers; the files 0.52.0 and this release open stay in place. Without such a floor nothing is removed, and the report names the `amem formats raise` command to preview.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1 and existing exports and signatures are unchanged. The package root adds `buildHandoffBrief` with its `HandoffBriefOptions` and `HandoffCheckpoint` types; it returns the existing `BriefResult`.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New are `amem show <full-id>... --json --read-only` and the opt-in paging flags `--limit`, `--after` and `--since` on `amem project export <key> --format jsonl --read-only`; a paged trailer adds `next`. Without paging flags the read-only export keeps its output, and its `bounds` remedy now names the paged form. Plain `amem gc` adds a retired-index preview, and `amem gc --confirm` also reclaims the eligible files. Setup labels for Gemini, OpenCode and Antigravity changed wording only.
+- **Sync and doctor.** Sync is unchanged. `amem doctor --json` and `amem usage --json` add a `retiredIndexes` section with eligible file counts, bytes and notices. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
 
 ## 0.52.0
 
