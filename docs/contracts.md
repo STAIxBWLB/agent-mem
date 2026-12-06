@@ -1423,3 +1423,7 @@ with the capture row ID, rotate into a fresh session, and give its first turn
 only the generated brief. Check that the first turn identifies the task, the
 last recorded decision and the touched files. The automated fixture runs the
 same check with a stub first turn and requires recall of at least 0.9.
+
+## Suite-managed placement writers
+
+Active placement may admit an otherwise unlisted executing or receipt writer backed by a canonical agent-suite installation receipt and a bounded runtime measurement at or above all applicable placement floors. Each attestation takes fresh local proof. The measured exact-pin set remains the input to transport and no suite proof enters the locator, revisions, or journal. The previous minor line reads the same storage and keeps its exact-root eligibility checks. Dry-run's optional `applyCommand` is additive to the CLI JSON receipt.

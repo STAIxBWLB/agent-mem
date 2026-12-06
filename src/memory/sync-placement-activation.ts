@@ -24,11 +24,13 @@ import { outboundPolicyEvaluator, type SyncPolicyCategory } from "./sync-screen.
 import { initialPlacementWriterContext, PlacementWriterContextError, type PlacementWriterContext } from "../sync-placement-writer-context.ts";
 import { abandonPlacementActivation, PlacementActivationAbandonError } from "./sync-placement-abandon.ts";
 import { renewSyncPlacementWriters } from "./sync-placement-writer-renewal.ts";
+import { placementWriterRenewalCommands, type PlacementWriterDiscovery } from "./sync-placement-writer-listing.ts";
 import type { WriterHistoryPhase } from "./sync-placement-writer-history.ts";
 
 export type PlacementActivationStage = "after-intent"|"after-epoch"|"after-root-map"|"after-shards"|"after-profile"|"after-fence"|"after-remove";
 export interface PlacementActivationOptions {
   memoryDir: string; mode: "dry-run"|"apply"|"resume"|"abandon"; writerRoots: readonly string[]; ownRoot: string;
+  writerDiscovery?: PlacementWriterDiscovery;
   authorize(binding: Readonly<{seal:string;generation:string;homeHash:string}>): boolean;
   checkpoint?(stage: PlacementActivationStage): void|Promise<void>;
   /** Internal renewal fault seam; the CLI never supplies it. */
@@ -132,7 +134,8 @@ export async function activateSyncPlacement(options:PlacementActivationOptions) 
   const source=pending?undefined:previewSyncPlacementSources(home);
   const writer=pending?undefined:initialPlacementWriterContext(home,options.writerRoots,options.ownRoot);
   const report=source?counts(source):undefined;
-  if(options.mode==="dry-run")return{mode:options.mode,active:false,forwardOnly:true,quiescence:"deferred-to-apply",realms:source!.base.realms.length,writers:writer!.measurement.roots,source:report};
+  if(options.mode==="dry-run")return{mode:options.mode,active:false,forwardOnly:true,quiescence:"deferred-to-apply",realms:source!.base.realms.length,writers:writer!.measurement.roots,source:report,
+    applyCommand:placementWriterRenewalCommands(writer!.measurement.roots.map(row=>row.root),home).apply};
   if(!pending&&!options.writerRoots.length)throw Error("Initial sync placement apply requires an explicit complete --writer-root inventory; run amem migrate --sync-placement --dry-run, then apply the reviewed roots.");
   const directories=pending?pending.plan.realms.map(realm=>realm.scope==="user"?join(home,"user"):join(home,"projects",realm.keyHash.slice(0,16))):source!.directories;
   try{

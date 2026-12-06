@@ -20,7 +20,8 @@ import { assertPlacementActivationOwner, type PlacementActivationOwner } from ".
 import { previewSyncPlacementSources, previewOwnedSyncPlacementSources } from "./sync-placement-capture.ts";
 import { captureInspectionPendingPrunes } from "./sync-placement-inspection-pending.ts";
 import { validatePrunePlan } from "./prune.ts";
-import { initialPlacementWriterContext, previewActivePlacementWriters } from "../sync-placement-writer-context.ts";
+import { listPlacementWriters, omittedLiveRoots, placementWriterRenewalCommands } from "./sync-placement-writer-listing.ts";
+import { initialPlacementWriterContext, isAdmittedSuitePlacementWriter, previewActivePlacementWriters } from "../sync-placement-writer-context.ts";
 import type { PlacementActivationOptions } from "./sync-placement-activation.ts";
 
 export class WriterRenewalError extends Error{
@@ -116,11 +117,30 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
     // epoch directory, so `objectSlotsRemaining` can be smaller than the composition suggests.
     try{journalClear(home,b.epochHash);pendingSources(home);objectSlotsRemaining=256-readPlacementJournal(home,b.epochHash).objects;
       journalObjects=readPlacementPublicationMetadata(home,b.epochHash,io=>placementJournalObjectComposition({names:io.names()}));}catch{recoveryReady=false;}
-    const writers=previewActivePlacementWriters(home,options.ownRoot,options.writerRoots),remaining=WRITER_REVISION_LIMIT-history.sequence;
+    let writers = previewActivePlacementWriters(home, options.ownRoot, options.writerRoots);
+    if (!options.writerRoots.length) {
+      try {
+        const listing = listPlacementWriters(home, options.ownRoot, options.writerDiscovery, { measure: false });
+        const outside = omittedLiveRoots(listing, expected.roots ?? []);
+        if (!writers.matches || outside.some(root => !isAdmittedSuitePlacementWriter(home, root))) {
+          writers = previewActivePlacementWriters(home, options.ownRoot, listing.suggestedRoots);
+        }
+      } catch { /* Keep the original diagnostic if discovery cannot prove a candidate. */ }
+    }
+    const remaining = WRITER_REVISION_LIMIT - history.sequence;
+    const candidatesSupported = writers.complete && writers.roots.every(row => supported(row.version));
+    let applyCommand: string | undefined;
+    if (floorReady && recoveryReady && remaining > 0 && candidatesSupported
+      && !writers.matches && !writers.missingCategories.length) {
+      try {
+        writerRenewalCapacity(home, b.epochHash, history.sequence + 1);
+        applyCommand = placementWriterRenewalCommands(writers.roots.map(row => row.root), home).apply;
+      } catch { /* The existing capacity fields describe the window. */ }
+    }
     return{mode:options.mode,active:true,renewalSupported:true,forwardOnly:true,sequence:history.sequence,revisionHash:history.headHash,remainingRevisions:WRITER_REVISION_LIMIT-history.sequence,
       quiescence:"deferred-to-apply",floorReady,requiredHomeFloor:"0.22.0",recoveryReady,...(recoveryReady?{}:{nextStep:new WriterRenewalError("pending").message}),
       ...(objectSlotsRemaining===undefined?{}:{objectSlotsRemaining}),...(journalObjects?{journalObjects}:{}),...(remaining<=4?{capacityNotice:`${remaining} renewals remain before the 64-revision ceiling; the shared object budget may refuse earlier. Archival/checkpointing requires a separate reviewed protocol.`}:{}),
-      writers,candidateMinimumVersion:"0.22.0",candidatesSupported:writers.complete&&writers.roots.every(r=>supported(r.version)),expectedWriterCount:expected.writers.length};
+      writers,...(applyCommand ? { applyCommand } : {}),candidateMinimumVersion:"0.22.0",candidatesSupported,expectedWriterCount:expected.writers.length};
   }
   requireWriterRenewalHomeFloor(home);
   if(history.pending&&options.mode==="apply")throw new SharedWriterRevisionError("pending");

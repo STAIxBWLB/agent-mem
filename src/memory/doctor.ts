@@ -477,7 +477,7 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
-  const { placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
   const result = placementWriterVerification(options.home, fileURLToPath(new URL("../../", import.meta.url)));
   if (result.refusal) return { status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
   if (result.unverified) return { status: "unavailable", reason: result.unverified };
@@ -486,7 +486,8 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
     const { listPlacementWriters, omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
     let liveOutside: string[] = [];
     try { const listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
-      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root)); } catch { /* discovery proves nothing */ }
+      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
+        .filter(root => !isAdmittedSuitePlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
     if (liveOutside.length) return { status: "attention", writers: result.writers, liveOutside,
       reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
   }

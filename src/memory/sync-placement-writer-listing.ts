@@ -48,9 +48,10 @@ export interface PlacementWriterRootRow {
   root: string; version: string | null; class: PlacementWriterRootClass; evidence: string[]; suggested: boolean;
   files?: number; bytes?: number; entries?: number; bound?: SyncPlacementWriterBound;
 }
-export function placementWriterRenewalCommands(roots: readonly string[]): { dryRun: string; apply: string } {
+export function placementWriterRenewalCommands(roots: readonly string[], home?: string): { dryRun: string; apply: string } {
   const flags = roots.map(root => `--writer-root ${shellQuote(root)}`).join(" ");
-  return { dryRun: `amem migrate --sync-placement --dry-run ${flags}`, apply: `amem migrate --sync-placement --apply ${flags}` };
+  const prefix = home === undefined ? "" : `AMEM_HOME=${shellQuote(home)} `;
+  return { dryRun: `${prefix}amem migrate --sync-placement --dry-run ${flags}`, apply: `${prefix}amem migrate --sync-placement --apply ${flags}` };
 }
 /** The same host's installs differ only in version-like path segments (releases/0.46.0, amem@0.44.1). */
 function hostFamily(root: string): string { return root.split("/").map(part => part.replace(/\d+\.\d+\.\d+[^/]*/g, "*")).join("/"); }
