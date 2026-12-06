@@ -155,3 +155,36 @@ test("#613: a full inventory plus writer refusal fits 4 KiB, and an oversized up
   expect(() => sink(oversized)).toThrow("sync status exceeds its byte bound");
   expect(readFileSync(file)).toEqual(before);
 });
+
+test("#806: failed status names a category and both CLI versions accept a busy skip", () => {
+  const dir = home();
+  const failed = new SyncProgress({ sink: syncProgressSidecar(dir) });
+  failed.finish("failed", "unavailable");
+  const skip = new SyncProgress({ sink: syncProgressSidecar(dir) });
+  skip.skipBusy();
+  const current = readSyncStatus(dir);
+  expect(current.malformed).toBe(0);
+  expect(current.operations).toContainEqual(expect.objectContaining({ operationId: failed.operationId, state: "failed", category: "other" }));
+  const skipped = current.operations.find(row => row.operationId === skip.operationId);
+  expect(skipped).toMatchObject({ state: "cancelled", skipped: "busy" });
+  expect(skipped?.cause).toBeUndefined();
+  expect(renderSyncStatus(current)).toContain("skipped (busy)");
+
+  const runCli = (entry: string, ...args: string[]) => {
+    const result = Bun.spawnSync([process.execPath, join(import.meta.dir, entry), ...args], {
+      cwd: dir, env: { PATH: process.env.PATH, HOME: dir, AMEM_HOME: dir }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    return result.stdout.toString();
+  };
+  const currentEntry = "../bin/amem.js", oldEntry = "../node_modules/@staix/agent-mem-v0530/bin/amem.js";
+  expect(runCli(currentEntry, "sync", "--status")).toContain("skipped (busy)");
+  const old = JSON.parse(runCli(oldEntry, "sync", "--status", "--json"));
+  expect(old.malformed).toBe(0);
+  expect(old.operations).toHaveLength(2);
+  expect(old.operations.find((row: { operationId: string }) => row.operationId === skip.operationId)).toMatchObject({ state: "cancelled" });
+  for (const entry of [currentEntry, oldEntry]) {
+    const doctor = JSON.parse(runCli(entry, "doctor", "--json"));
+    expect(doctor.sections.cadence).toMatchObject({ status: "ok", sync: { failures: 0 } });
+  }
+});

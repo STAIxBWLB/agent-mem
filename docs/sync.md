@@ -85,6 +85,12 @@ To let `amem sync` (and `amem sync --if-due`) run that checkpoint itself when th
 
 After every writer is upgraded to 0.36.0 or later, an explicit `home` floor of 0.36.0 opts into reusing unchanged decision chunks from completed publications. Preview `amem formats raise home 0.36.0`, then use `--confirm` after the exact command is approved. Older readers, including 0.35.0, refuse the raised home. Without that floor sync continues to write v1 plans. Reuse depends on stable decision content; policy or state changes can reduce it. Archived owners remain required checkpoint evidence.
 
+## Library sync cadence and status
+
+Hosts retain their own schedules. A caller can pass `ifRecentOkWithinMs` to `syncMemory` to read the home-wide last success before placement writer verification and locking. When the timestamp falls inside the caller's window, the result is `ok: true` with `skipped: "recent-success"` and no transport work or status write. Ordinary `amem sync` still runs on request. `amem sync --if-due` still uses its own interval and backoff.
+
+If a placement pass encounters lock contention during acquisition, it stops with `skipped: "busy"` and `amem sync --status` displays `skipped (busy)`. Earlier completed publications, if any, remain in the result. A lock error later in the pass is a failure. Failed status rows always name a category, using `writer-pin` for typed writer verification refusals and `other` when a more specific category is unavailable.
+
 ## Upgrade and renew on an active home
 
 1. **Finish outstanding placement work.** Run `amem sync --status` and `amem doctor` before changing any install. If a publication or source recovery is outstanding, restore the inventoried runtime if necessary and finish it with that runtime. For an interrupted checkpoint, follow the refusal's `--checkpoint --resume` command. Resolve a busy sync, admission or renewal before saving another plan.
@@ -105,7 +111,7 @@ If a native setup receipt still names an install removed after agent-suite took 
 
 ## Waiting for placement locks
 
-A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the profile lock and the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish.
+A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the profile lock and the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish. A placement sync pass itself does not wait: on acquisition contention it still stops and records `skipped (busy)` as described above.
 
 ## Pending peer purge
 

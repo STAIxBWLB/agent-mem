@@ -261,6 +261,7 @@ export async function rawMemoryCommand(args: string[], cwd: string, opts: Memory
         if (rest.length) fail(`usage: ${names.memory} sync [--remote <private git url>]`);
         const r = await syncMemory(store, { ...opts.sync, ...(remote ? { remote } : {}) });
         if (json) return JSON.stringify(r, null, 2);
+        if (r.skipped && !r.entries && !r.pushed) return r.skipped === "busy" ? "sync skipped: another placement pass holds a lock" : "sync skipped: this home synced recently";
         const placement = r.placementPublication, placementText = placement ? `; placement ${placement.outcome}, ${placement.exported} exported, ${placement.withheld} withheld this attempt` : "";
         // #450: one line per activated realm (`user` or a key hash; never a project name).
         const realmLines = r.placementRealms?.length ? `\n${r.placementRealms.map(item => `realm ${item.realm === "user" ? "user" : item.realm.slice(0, 16)}: ${item.outcome}${item.publication ? ` (publication ${item.publication})` : ""}`).join("\n")}` : "";
@@ -272,7 +273,7 @@ export async function rawMemoryCommand(args: string[], cwd: string, opts: Memory
           fail(`${names.memory} sync: ${r.error}${checkpointLine}${realmLines}`);
         }
         // #590 (task 429): the CLI renders the success report; hosts keep the legacy line below byte for byte.
-        const cliSync = (legacy: string) => internal ? rendered(legacy, syncReportText(r, internal.render.style ?? PLAIN, { columns: internal.render.columns ?? 80 })) : legacy;
+        const cliSync = (legacy: string) => r.skipped === "busy" ? `sync skipped after partial progress (placement busy)\n${legacy}` : internal ? rendered(legacy, syncReportText(r, internal.render.style ?? PLAIN, { columns: internal.render.columns ?? 80 })) : legacy;
         if (r.pruneApplication) {
           const a = r.pruneApplication;
           return cliSync(`synced${r.pushed ? " and pushed" : ""}: ${r.entries} long-term entries transported; ${a.proofComplete} prune proofs complete, ${a.projectionActive ?? "pending"} foreign projections active, ${a.nativeApplied ?? "pending"} native prunes applied, ${a.held} held${placementText}${r.warning ? `\nnote: ${r.warning}` : ""}${realmLines}`);

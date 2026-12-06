@@ -495,5 +495,11 @@ test("#657: a typed writer-context refusal returned by --json keeps the deadline
     const result = JSON.parse(await runCli(["sync", "--if-due", "--force", "--json", "--progress", "off", "--remote", "ssh://example.invalid/x.git"], { cwd, env: {}, stdinTTY: false, syncDeadlineMs: 2000 }));
     expect(result).toMatchObject({ ok: false, failure: { cause: "refusal" } });
     expect(result.error).toBe(`${text} sync --if-due stopped at its 2 s deadline; run amem sync to finish without one.`);
+    const { readSyncStatus } = await import("../src/memory/sync-progress.ts");
+    expect(readSyncStatus(memory).operations).toEqual([expect.objectContaining({
+      state: "failed", category: "writer-pin", phase: "writer-verification",
+      writerRefusal: { rootCategory: "setup receipt", causeClass: "missing" },
+    })]);
+    expect(readSyncState(memory)).toMatchObject({ lastAttemptAt: expect.any(String), lastOkAt: null, failures: 1 });
   } finally { for (const spy of spies) spy.mockRestore(); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 });

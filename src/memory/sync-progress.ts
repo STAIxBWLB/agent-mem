@@ -45,6 +45,8 @@ export interface SyncProgressSnapshot {
   /** #450: a whole-inventory run of sequential publications; counts only, never a realm name or key. */
   inventory?: SyncProgressInventory;
   cause?: SyncProgressCause;
+  /** Busy acquisitions use the v1 cancelled state without a cause. */
+  skipped?: "busy";
   /** #426: for a failed placement sync, the fixed category of the check that refused (allowlisted, no text). */
   category?: PlacementRefusalCategory;
 }
@@ -71,7 +73,8 @@ export class SyncProgress {
   private state: SyncProgressState = "running"; private cause?: SyncProgressCause; private category?: PlacementRefusalCategory; private work: number; private aliveAt: number;
   private readonly proofs = { complete: 0, fence: 0 };
   private inventoryCounts?: SyncProgressInventory; private finishDeferred = false;
-  private pendingTerminal?: { state: "failed" | "cancelled"; cause?: SyncProgressCause; category?: PlacementRefusalCategory };
+  private pendingTerminal?: { state: "failed" | "cancelled"; cause?: SyncProgressCause; category?: PlacementRefusalCategory; skipped?: "busy" };
+  private skipped?: "busy";
   constructor(options: SyncProgressOptions) {
     this.sink = options.sink; this.intervalMs = Math.max(0, options.intervalMs ?? SYNC_PROGRESS_INTERVAL_MS);
     this.now = options.now ?? Date.now; this.mono = options.mono ?? (() => performance.now());
@@ -84,7 +87,7 @@ export class SyncProgress {
       startedUnixMs: this.started, elapsedMs: Math.round(mono - this.startedMono), phaseElapsedMs: Math.round(mono - this.phaseMono),
       ...(this.unit ? { unit: this.unit, completed: this.completed ?? 0, ...(this.total !== undefined ? { total: this.total } : {}) } : {}),
       ...(this.outcome ? { counts: { ...this.outcome } } : {}), proofs: { ...this.proofs },
-      lastWorkProgressUnixMs: this.work, lastAliveUnixMs: this.aliveAt, ...(this.inventoryCounts ? { inventory: { ...this.inventoryCounts } } : {}), ...(this.cause ? { cause: this.cause } : {}), ...(this.category ? { category: this.category } : {}) };
+      lastWorkProgressUnixMs: this.work, lastAliveUnixMs: this.aliveAt, ...(this.inventoryCounts ? { inventory: { ...this.inventoryCounts } } : {}), ...(this.cause ? { cause: this.cause } : {}), ...(this.skipped ? { skipped: this.skipped } : {}), ...(this.category ? { category: this.category } : {}) };
   }
   private emit(force: boolean): void {
     if (!this.sink) return; const mono = this.mono();
@@ -116,18 +119,22 @@ export class SyncProgress {
     this.finishDeferred = deferred;
     if (!deferred && this.pendingTerminal) {
       const pending = this.pendingTerminal; this.pendingTerminal = undefined;
-      this.finish(pending.state, pending.cause, pending.category);
+      this.finishTerminal(pending.state, pending.cause, pending.category, pending.skipped);
     }
   }
   /** Terminal state. Success is reported only by the caller that holds the real sync receipt. */
   finish(state: Exclude<SyncProgressState, "running" | "interrupted">, cause?: SyncProgressCause, category?: PlacementRefusalCategory): void {
+    this.finishTerminal(state, cause, category);
+  }
+  skipBusy(): void { this.finishTerminal("cancelled", undefined, undefined, "busy"); }
+  private finishTerminal(state: Exclude<SyncProgressState, "running" | "interrupted">, cause?: SyncProgressCause, category?: PlacementRefusalCategory, skipped?: "busy"): void {
     if (this.state !== "running") return;
     if (this.finishDeferred) {
-      if (state !== "succeeded" && !this.pendingTerminal) this.pendingTerminal = { state, cause, category };
+      if (state !== "succeeded" && !this.pendingTerminal) this.pendingTerminal = { state, cause, category, skipped };
       return;
     }
-    this.state = state; this.cause = state === "succeeded" ? undefined : cause;
-    this.category = state === "failed" && category && (PLACEMENT_REFUSAL_CATEGORIES as readonly string[]).includes(category) ? category : undefined; this.aliveAt = this.now();
+    this.skipped = skipped; this.state = state; this.cause = state === "succeeded" ? undefined : cause;
+    this.category = state === "failed" ? category && PLACEMENT_REFUSAL_CATEGORIES.includes(category) ? category : "other" : undefined; this.aliveAt = this.now();
     if (state === "succeeded") this.work = this.aliveAt; this.emit(true);
   }
 }
@@ -140,7 +147,7 @@ export function renderSyncProgress(snapshot: SyncProgressSnapshot, now = Date.no
   const attempt = snapshot.attempt > 1 ? `; attempt ${snapshot.attempt}` : "";
   const realmText = snapshot.inventory?.outcomes?.length ? `; realms ${snapshot.inventory.outcomes.map(item => `${item.realm}=${item.outcome}`).join(" ")}${snapshot.inventory.truncated ? " ..." : ""}` : "";
   const inventory = snapshot.inventory ? `; publications ${snapshot.inventory.completed}/${snapshot.inventory.publications} over ${snapshot.inventory.realms} realms${realmText}` : "";
-  if (snapshot.state !== "running") return `amem sync: ${snapshot.state}${snapshot.cause ? ` (${snapshot.cause}${snapshot.category ? `, ${snapshot.category}` : ""})` : ""} in ${phase}${units}${counts}${inventory}; elapsed ${seconds(snapshot.elapsedMs)}`;
+  if (snapshot.state !== "running") return `amem sync: ${snapshot.skipped ? "skipped (busy)" : snapshot.state}${snapshot.cause ? ` (${snapshot.cause}${snapshot.category ? `, ${snapshot.category}` : ""})` : ""} in ${phase}${units}${counts}${inventory}; elapsed ${seconds(snapshot.elapsedMs)}`;
   return `amem sync: ${phase}${units}${attempt}${counts}${inventory}; elapsed ${seconds(snapshot.elapsedMs)}; last work progress ${seconds(now - snapshot.lastWorkProgressUnixMs)} ago`;
 }
 
@@ -174,6 +181,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
     || ![v.attempt, v.startedUnixMs, v.elapsedMs, v.phaseElapsedMs, v.lastWorkProgressUnixMs, v.lastAliveUnixMs].every(count)
     || !proofs || !count(proofs.complete) || !count(proofs.fence) || !owner || !count(owner.pid) || owner.signature !== undefined && (typeof owner.signature !== "string" || owner.signature.length > 256)
     || v.unit !== undefined && (!(UNITS as readonly unknown[]).includes(v.unit) || !count(v.completed)) || v.total !== undefined && !count(v.total)
+    || v.skipped !== undefined && (v.skipped !== "busy" || v.state !== "cancelled" || v.cause !== undefined || v.category !== undefined)
     || v.cause !== undefined && !(CAUSES as readonly unknown[]).includes(v.cause)
     || v.category !== undefined && !(PLACEMENT_REFUSAL_CATEGORIES as readonly unknown[]).includes(v.category)
     || v.writerRefusal !== undefined && (v.state !== "failed" || !validPlacementWriterRefusal(v.writerRefusal))
@@ -190,7 +198,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
     ...(inventory ? { inventory: { publications: inventory.publications as number, completed: inventory.completed as number, realms: inventory.realms as number,
       ...(Array.isArray(inventory.outcomes) ? { outcomes: (inventory.outcomes as { realm: string; outcome: SyncRealmOutcome }[]).map(item => ({ realm: item.realm, outcome: item.outcome })) } : {}),
       ...(inventory.truncated === true ? { truncated: true } : {}) } } : {}),
-    ...(v.cause !== undefined ? { cause: v.cause as SyncProgressCause } : {}), ...(v.category !== undefined ? { category: v.category as PlacementRefusalCategory } : {}),
+    ...(v.skipped === "busy" ? { skipped: v.skipped } : {}), ...(v.cause !== undefined ? { cause: v.cause as SyncProgressCause } : {}), ...(v.state === "failed" ? { category: (v.category as PlacementRefusalCategory | undefined) ?? (v.writerRefusal ? "writer-pin" : "other") } : v.category !== undefined ? { category: v.category as PlacementRefusalCategory } : {}),
     ...(v.writerRefusal !== undefined ? { writerRefusal: v.writerRefusal as PlacementWriterRefusal } : {}) };
   return { snapshot, owner: { pid: owner.pid as number, ...(typeof owner.signature === "string" ? { signature: owner.signature } : {}) } };
 }

@@ -28,7 +28,7 @@ export function assertMutationHandle(handle: MutationHandle, dir: string): void 
 }
 /** Sync holds a separate connection across awaits; an unrelated call cannot bypass it. */
 /** `busyTimeoutMs` only shortens the wait for a held lock (0..MUTATION_BUSY_TIMEOUT_MS). */
-export function acquireMutation(dir: string, memoryHome: string, recovery?: PurgeRecovery, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS): MutationHandle | undefined {
+export function acquireMutation(dir: string, memoryHome: string, recovery?: PurgeRecovery, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS, onContention?: () => never): MutationHandle | undefined {
   const admit = () => {
     if (recovery === undefined) assertNoPendingPurge(memoryHome);
     else (require("./purge-generation.ts") as typeof import("./purge-generation.ts")).assertPurgeRecovery(recovery, memoryHome);
@@ -39,7 +39,14 @@ export function acquireMutation(dir: string, memoryHome: string, recovery?: Purg
   admit();
   const db = mutationDatabase(canonical, busyTimeoutMs);
   try { db.run("BEGIN IMMEDIATE"); }
-  catch { db.close(); return undefined; }
+  catch (error) {
+    db.close();
+    if (onContention) {
+      if ((error as { code?: string }).code === "SQLITE_BUSY") onContention();
+      throw error;
+    }
+    return undefined;
+  }
   const release = (() => {
     const state = mutations.get(release)!;
     if (!state.active) return;
