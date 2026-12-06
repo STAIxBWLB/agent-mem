@@ -1,3 +1,5 @@
+import { generationSyncLock } from "../src/memory/generation-sync.ts";
+import { placementFenceWaitForTest } from "../src/memory/sync-placement-activation-locks.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -25,13 +27,15 @@ const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); });
 /** The real publication refuses the journal-objects bound while window 0 is live; after a checkpoint it runs unchanged. */
 const timing = { checkpointMs: -1 };
+/** #805: runs inside the sync-run checkpoint port, before the real checkpoint takes its fences. */
+const hooks: { beforeCheckpoint?: () => void } = {};
 function boundInWindowZero(home: string, epochHash: string) {
   timing.checkpointMs = -1;
   const real = materialize.materializePlacementRows, realCheckpoint = person.checkpointOnBound;
   let inCheckpoint = false;
   // The checkpoint preview plans through the same materializer; only the sync publication sees the forced bound.
   const wrap = spyOn(person, "checkpointOnBound").mockImplementation(async (...args) => {
-    inCheckpoint = true; const start = performance.now();
+    hooks.beforeCheckpoint?.(); inCheckpoint = true; const start = performance.now();
     try { return await realCheckpoint(...args); } finally { inCheckpoint = false; timing.checkpointMs = performance.now() - start; }
   });
   const spy = spyOn(materialize, "materializePlacementRows").mockImplementation(async (...args: Parameters<typeof real>) => {
@@ -173,3 +177,29 @@ test("#578 Q2: hooks, amem mcp and capture never pass placementCheckpoint", () =
   const cli = readFileSync(join(src, "cli.ts"), "utf8");
   expect(cli.match(/placementCheckpoint\s*:\s*true/g)?.length).toBe(1);
 });
+
+test("#805: the sync-run checkpoint inherits the bounded fence wait from syncMemory", async () => {
+  const f = await fixture();
+  f.fill(254); f.optIn(true);
+  placementFenceWaitForTest.set({ waitMs: 10_000, minMs: 100, maxMs: 300 });
+  let held: (() => void) | undefined, missesAtRelease = -1;
+  // The failed publication has released its locks; a competing holder takes the sync lock before the checkpoint fences.
+  hooks.beforeCheckpoint = () => {
+    held = generationSyncLock(f.base); expect(held).toBeTruthy();
+    // Release only after a counted busy miss (deterministic), with a bounded fallback well inside the 10 s wait.
+    const started = Date.now();
+    const poll = setInterval(() => {
+      const misses = placementFenceWaitForTest.misses();
+      if (misses === 0 && Date.now() - started < 8_000) return;
+      clearInterval(poll); missesAtRelease = misses; held!(); held = undefined;
+    }, 20);
+  };
+  try {
+    const result = await f.sync({ placementCheckpoint: true });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+    expect(result.checkpoint).toMatchObject({ window: 1 });
+  } finally { delete hooks.beforeCheckpoint; held?.(); placementFenceWaitForTest.reset(); }
+  // The checkpoint saw at least one busy acquisition before the competing lock went away.
+  expect(missesAtRelease).toBeGreaterThan(0);
+  expect(f.window()).toBe(1);
+}, 300_000);

@@ -109,6 +109,10 @@ If a placement pass encounters lock contention during acquisition, it stops with
 
 If a native setup receipt still names an install removed after agent-suite took over, `amem doctor` can print a target-specific preview and confirmation command. See [Retire a stale setup receipt](setup.md#retire-a-stale-setup-receipt). Retirement removes the receipt without spending a writer revision.
 
+## Waiting for placement locks
+
+A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the profile lock and the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish. A placement sync pass itself does not wait: on acquisition contention it still stops and records `skipped (busy)` as described above.
+
 ## Pending peer purge
 
 When placement sync verifies a fenced remote purge announcement published by another machine, it refuses with a pending peer purge before publishing or importing, and `amem doctor --json` reports the verified state in `peerPurge`. An announcement sync cannot verify is reported there as advertised; preview it with `amem purge remote --peer --out <file>`. Sync never cuts local rows itself. Preview and confirm the peer cut and then the successor rebind with the commands in [docs/purge.md](purge.md#confirm-a-peer-cut-and-rebind-to-the-successor); ordinary sync resumes against the successor refs after the rebind.

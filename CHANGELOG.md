@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Library sync can opt into a home-wide recent-success skip. Placement acquisition contention records `skipped (busy)`, and failed operations carry a category. Refs #806.
 - Sync compatibility with N-1 (0.53.0): the cadence stamp keeps its format and the library fields are additive. A busy row uses the existing `cancelled` state with an optional `skipped` marker. The 0.53.0 status reader lists it as cancelled without counting it as malformed.
 - Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. N-1 (0.53.0) reads the same receipt and placement formats, including after a receipt is removed. Refs #807.
+- Sync placement checkpoint, realm admission, writer renewal and the sync-run checkpoint wait up to 120 seconds for busy placement locks, retrying the whole lock set every 1 to 3 seconds and holding nothing between attempts, instead of refusing on the first miss. The busy refusal text is unchanged. N-1 (0.53.0) compatibility: no lock file path, `sync.lock` content or `mutation-lock.db` change and no new marker file, so N-1 writers interleave with a waiting command as before. Refs #805.
 
 ## 0.53.0
 

@@ -3,6 +3,8 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, read
 import { join } from "node:path";
 import { realPath } from "./platform.ts";
 
+/** withProfileLock's contention error; internal (not re-exported by the package root), matched by the bounded placement fence (#805). */
+export const PROFILE_LOCK_CONTENDED_MESSAGE = "profile lock held by a live or unknown owner";
 const messages={
   shards:"An interrupted or still-running shard migration retains profile.lock; wait for it to finish or run amem migrate --shards --resume.",
   prune:"An interrupted or still-running public-prune view migration retains profile.lock; wait for it to finish or run amem migrate --public-prune-view --resume.",

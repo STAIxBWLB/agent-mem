@@ -319,7 +319,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
-        ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!) } : {}),
+        ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
     if (result.skipped === "busy" && !opts.progress) {
       const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
