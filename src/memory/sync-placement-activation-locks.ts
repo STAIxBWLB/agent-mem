@@ -3,7 +3,8 @@ import { PURGE_PUBLICATION_BLOCK_FILE, purgePending } from "./purge-intent.ts";
 /** Shared person-migration fences. No serialized value grants ownership. */
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { PROFILE_LOCK_CONTENDED_MESSAGE, withProfileLock, writeProfileJSON } from "./generation.ts";
+import { withProfileLock, writeProfileJSON } from "./generation.ts";
+import { PROFILE_LOCK_CONTENDED_MESSAGE } from "./profile-lock-diagnostic.ts";
 import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { generationSyncLock } from "./generation-sync.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";

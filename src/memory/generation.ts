@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { canonicalPath, processLiveness, processSignature, realPath } from "./platform.ts";
 import { shardDir, userShardDir } from "./shard.ts";
 import { readPublicPruneInputSetChain } from "./public-prune-input-chain.ts";
-import { profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
+import { PROFILE_LOCK_CONTENDED_MESSAGE, profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
 
 export interface BoundProfile {
   kind: "shared-v1" | "generation";
@@ -38,7 +38,6 @@ export type ProfileSelector = { schema: "agent-mem.profile/v1"; kind: "shared-v1
 export interface GenerationDescriptor { schema: "agent-mem.generation/v1"; generation: string; legacySchema: "agent-hub.memory/v1" }
 export interface GenerationSeal { schema: "agent-mem.generation-seal/v1"; generation: string; descriptorHash: string; sourceDigest: string }
 export const PROFILE_LOCK_TIMEOUT_MS = 3000;
-export const PROFILE_LOCK_CONTENDED_MESSAGE = "profile lock held by a live or unknown owner";
 export const LOCAL_METADATA_MAX_BYTES = 262_144;
 export const validGeneration = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 export function canonicalJSON(value: unknown): string {
