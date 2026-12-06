@@ -3,7 +3,7 @@ import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { hashJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { exportReadOnlyProjectJsonl, READ_ONLY_PROJECT_EXPORT_SCHEMA } from "../src/memory/project-export.ts";
 import { applyPrune, planPrune } from "../src/memory/prune.ts";
@@ -12,7 +12,7 @@ import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
-import { MemoryStore, openShardStore, type NoteEntry, type NoteInput } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry, type NoteInput } from "../src/memory/store.ts";
 
 const project = "github.com/fixture/readonly-export", alias = "github.com/fixture/alias", other = "github.com/fixture/other";
 const session = "07654321abcdef00";
@@ -137,9 +137,10 @@ test("cold, pending WAL and stale inputs emit only an incomplete trailer without
     expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "stale" } });
     expect(tree(base)).toEqual(beforeStale);
     truncateSync(segment, 17 * 1024 * 1024);
-    const beforeBound = tree(base);
-    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "bounds" } });
-    expect(tree(base)).toEqual(beforeBound);
+    const largeStale = tree(base);
+    // A large incomplete source is stale for the same reason as its smaller form.
+    expect(decode(await exportReadOnlyProjectJsonl(base, project, allow))).toMatchObject({ rows: [], trailer: { incomplete: true, reason: "stale" } });
+    expect(tree(base)).toEqual(largeStale);
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
 
@@ -162,3 +163,86 @@ test("a placement home exports only verified current indexes, including its user
     expect(tree(f.base)).toEqual(broken);
   } finally { f.close(); }
 }, 30_000);
+
+
+test("#779: expired history above the old source and row limits does not consume export bounds", async () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-export-large-history-"))), base = join(root, "memory");
+  try {
+    const legacy = new MemoryStore({ memoryDir: base, deferPromotions: true });
+    const live = legacy.note(note("Current decision after historical retention"));
+    legacy.close();
+    await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+    const store = openShardStore({ memoryDir: base, project, deferPromotions: true });
+    const machine = store.machine.id, file = join(store.dir, "local", `${machine}.jsonl`);
+    try {
+      for (let start = 0; start <= 20_000; start += 1000) {
+        const rows = Array.from({ length: Math.min(1000, 20_001 - start) }, (_, index) => {
+          const body = { ...note(`Synthetic expired note ${start + index} ${"x".repeat(640)}`, { tier: "short", expires: "2020-02-01T00:00:00.000Z" }),
+            schema: MEMORY_SCHEMA, machine, at: "2020-01-01T00:00:00.000Z" };
+          return canonicalJSON({ ...body, id: entryId(body) });
+        });
+        appendFileSync(file, rows.join("\n") + "\n");
+      }
+      store.refresh();
+    } finally { store.close(); }
+    expect(lstatSync(file).size).toBeGreaterThan(16 * 1024 * 1024);
+    const before = tree(base), result = decode(await exportReadOnlyProjectJsonl(base, project, allow));
+    expect(result.trailer).toMatchObject({ incomplete: false, exported: 1, withheld: 0 });
+    expect(result.rows.map(row => row.id)).toEqual([live]);
+    expect(tree(base)).toEqual(before);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 60000);
+
+test("#779: after pages join to legacy output and since has an inclusive authored-time boundary", async () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-export-pages-"))), base = join(root, "memory");
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = base;
+  const since = "2026-01-02T00:00:00.000Z";
+  try {
+    const add = (at: string, text: string) => {
+      const store = new MemoryStore({ memoryDir: base, now: () => Date.parse(at), deferPromotions: true });
+      try { return store.note(note(text)); } finally { store.close(); }
+    };
+    add("2026-01-01T00:00:00.000Z", "Older public fixture");
+    const boundary = add(since, "At the authored boundary");
+    const later = add("2026-01-03T00:00:00.000Z", "After the authored boundary");
+    const denied = add(since, "Machine-only policy fixture");
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ piiPatterns: ["Machine-only policy fixture"] }));
+    await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+    const ctx = { cwd: root, env: {} }, before = tree(base);
+    const single = decode(await exportReadOnlyProjectJsonl(base, project, allow));
+    expect(single.trailer.next).toBeUndefined();
+    expect(single.trailer.withheld).toBe(1);
+    expect(single.rows.some(row => row.id === denied)).toBe(false);
+    const all: string[] = [];
+    let after: string | undefined, withheld = 0;
+    do {
+      const output = await runCli([...args, "--limit", "1", ...(after ? ["--after", after] : [])], ctx);
+      const page = decode(output);
+      expect(page.trailer.incomplete).toBe(false);
+      expect(page.rows).toHaveLength(1);
+      all.push(page.rows[0]!.id);
+      withheld += page.trailer.withheld;
+      after = page.trailer.next;
+      if (after) expect(after).toBe(page.rows[0]!.id);
+    } while (after && all.length < 5);
+    expect(all).toEqual(single.rows.map(row => row.id).sort());
+    expect(withheld).toBe(1);
+    const high = decode(await runCli([...args, "--since", since, "--after", "0".repeat(32)], ctx));
+    expect(high.rows.map(row => row.id)).toEqual([boundary, later].sort());
+    expect(high.trailer.next).toBeUndefined();
+    const afterPrivate = decode(await runCli([...args, "--after", denied, "--since", since], ctx));
+    expect(afterPrivate.rows.map(row => row.id)).toEqual([boundary, later].sort().filter(id => id > denied));
+    const stream: string[] = [];
+    expect(await runCli([...args, "--limit", "2"], { ...ctx, async writeProjectExportLine(line) { stream.push(line); } })).toBe("");
+    expect(decode(stream.join("")).rows.map(row => row.id)).toEqual(all.slice(0, 2));
+    expect(tree(base)).toEqual(before);
+    const writer = openShardStore({ memoryDir: base, project, deferPromotions: true });
+    try { writer.forget(all[0]!, "person", project); } finally { writer.close(); }
+    const resumed = decode(await runCli([...args, "--after", all[0]!], ctx));
+    expect(resumed.rows.map(row => row.id)).toEqual(all.slice(1));
+    await expect(runCli([...args, "--after", "bad"], ctx)).rejects.toThrow("full lowercase entry ID");
+  } finally {
+    if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 30000);

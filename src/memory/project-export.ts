@@ -9,6 +9,7 @@ import { readProjectCuratedNotes, type ProjectExportReason } from "./read-curate
 import { realPath } from "./platform.ts";
 import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
+import type { NoteEntry } from "./store.ts";
 import { looksSecret } from "./screen.ts";
 import { aliasedKeys, shardDir } from "./shard.ts";
 import { WorkListStore } from "./work-lists.ts";
@@ -41,6 +42,9 @@ const PAGE = 500;
 interface CaptureRowRaw { id: number; at: string; project: string; agent: string; event: string; tool: string | null; paths: string; status: string | null; excerpt: string }
 
 export const READ_ONLY_PROJECT_EXPORT_SCHEMA = "agent-mem.project-read-only-export/v1";
+export const READ_ONLY_PROJECT_EXPORT_MAX_ROWS = 20_000;
+const READ_ONLY_PROJECT_EXPORT_MAX_BYTES = 16 * 1024 * 1024, DEFAULT_PROJECT_EXPORT_PAGE = 500;
+
 export interface ReadOnlyProjectExportTrailer {
   schema: typeof READ_ONLY_PROJECT_EXPORT_SCHEMA;
   type: "trailer";
@@ -48,36 +52,56 @@ export interface ReadOnlyProjectExportTrailer {
   exported: number;
   withheld: number;
   reason?: ProjectExportReason;
+  next?: string;
 }
 
-/** Emit authored project entries to stdout without opening a writable curated store or a destination file. */
-export async function exportReadOnlyProjectJsonl(home: string, project: string, policy: MemoryPolicy): Promise<string> {
-  const snapshot = readProjectCuratedNotes(home, project);
-  const floor = bindHostPolicyFloor(home, policy);
-  if (snapshot.incomplete) return JSON.stringify({
-    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: true, reason: snapshot.reason, exported: 0, withheld: 0,
-  } satisfies ReadOnlyProjectExportTrailer) + "\n";
+interface ReadOnlyProjectPage { after?: string; since?: string; limit?: number }
+
+/** Certify a bounded page before the CLI writes any line. Historical and withheld rows never consume the page payload allowance. */
+export async function readOnlyProjectExportLines(home: string, project: string, policy: MemoryPolicy, page: ReadOnlyProjectPage = {}): Promise<string[]> {
+  const paged = page.after !== undefined || page.since !== undefined || page.limit !== undefined;
+  const limit = page.limit ?? (paged ? DEFAULT_PROJECT_EXPORT_PAGE : READ_ONLY_PROJECT_EXPORT_MAX_ROWS);
+  const snapshot = readProjectCuratedNotes(home, project), floor = bindHostPolicyFloor(home, policy);
+  const trailer = (exported: number, withheld: number, reason?: ProjectExportReason, next?: string): string => JSON.stringify({
+    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: reason !== undefined, exported, withheld,
+    ...(reason ? { reason } : {}), ...(next ? { next } : {}),
+  } satisfies ReadOnlyProjectExportTrailer);
+  if (snapshot.incomplete) return [trailer(0, 0, snapshot.reason)];
   const rows: string[] = [];
-  let withheld = 0;
+  let bytes = 0, withheld = 0, withheldAtLast = 0, last: string | undefined, next: string | undefined;
   const allowed = async (note: unknown) => !looksSecret(JSON.stringify(note)) && await floor.screen(note);
-  for (const note of snapshot.notes) {
-    const source = snapshot.promotionSources?.get(note.id);
-    if (source && !await allowed(source)) { withheld++; continue; }
-    if (!await allowed(note)) { withheld++; continue; }
-    const value = {
-      ...note,
-      entryId: note.id,
-      contentHash: hashJSON(note),
-      machineId: note.machine,
-    };
-    rows.push(JSON.stringify(value));
-  }
-  const trailer: ReadOnlyProjectExportTrailer = {
-    schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: false, exported: rows.length, withheld,
-  };
+  const entries = snapshot.exportNotes.entries(page.after ?? "", page.since ?? "")[Symbol.iterator]();
+  try {
+    for (;;) {
+      let candidate: IteratorResult<{ note: NoteEntry; source?: NoteEntry }>;
+      try { candidate = entries.next(); } catch { return [trailer(0, 0, "unprovable")]; }
+      if (candidate.done) break;
+      const { note, source } = candidate.value;
+      if (source && !await allowed(source) || !await allowed(note)) { withheld++; continue; }
+      const line = JSON.stringify({ ...note, entryId: note.id, contentHash: hashJSON(note), machineId: note.machine });
+      const size = Buffer.byteLength(line) + 1;
+      if (rows.length >= limit || bytes + size > READ_ONLY_PROJECT_EXPORT_MAX_BYTES) {
+        if (!paged || !last) return [trailer(0, 0, "bounds")];
+        next = last;
+        // Denied rows looked at after this cursor belong to the next page.
+        withheld = withheldAtLast;
+        break;
+      }
+      rows.push(line);
+      bytes += size;
+      last = note.id;
+      withheldAtLast = withheld;
+    }
+  } finally { entries.return?.(); }
+  try { snapshot.exportNotes.assertCurrent(); } catch { return [trailer(0, 0, "unprovable")]; }
   floor.assertCurrent();
-  rows.push(JSON.stringify(trailer));
-  return rows.map(row => row + "\n").join("");
+  rows.push(trailer(rows.length, withheld, undefined, next));
+  return rows;
+}
+
+/** Preserve the unpaged string contract for in-process callers. */
+export async function exportReadOnlyProjectJsonl(home: string, project: string, policy: MemoryPolicy): Promise<string> {
+  return (await readOnlyProjectExportLines(home, project, policy)).join("\n") + "\n";
 }
 
 function destination(base: string, to: string): string {
