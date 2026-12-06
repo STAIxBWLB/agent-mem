@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- `amem skills status [--workspace <dir>] [--json]` reports per host and skill directory the owner (suite link, setup copy, export copy, modified, foreign, absent), version and its source, a symlinked skill root and the one repair that fits; read-only. Suite links are inferred from the link target. Refs #822.
+
 ### Fixed
 
 - The `amem-status` skill reads the skill version from the linked package when agent-suite owns the install, instead of reporting a missing marker as unavailable, and names the owner's repair command. Refs #819.

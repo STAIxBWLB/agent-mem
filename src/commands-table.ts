@@ -57,7 +57,9 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       "--root": path("Register this absolute install root", "Such as <install>/releases/<version>/, resolved to its real path, instead of the running one."),
       "--adopt-current": flag("With --apply: adopt the current wiring", "Keeps a stale setup receipt aside (its entries were replaced at another install root) and adopts the current wiring, which --undo restores.") },
     args: [{ name: "target", values: setupTargets }] },
-  skills: { group: "setup", description: "Export or remove packaged skills", commands: {
+  skills: { group: "setup", description: "Inspect, export or remove packaged skills", commands: {
+    status: { description: "Show who owns each installed amem skill per host", details: "Read-only: writes nothing, spawns nothing and uses no network. Reports owner (suite-link, setup-copy, export-copy, modified, foreign, absent), version and its source, a symlinked skill root, and the one repair that fits. Suite links are inferred from the link target; agent-suite receipts are not read.",
+      examples: ["amem skills status", "amem skills status --json", "amem skills status --workspace ~/proj"], options: { ...json("the skill rows"), "--workspace": path("Workspace whose .agents/skills is the agy project scope", "Defaults to the current directory only when it holds .agents/.") } },
     remove: { description: "Remove amem skills from one host's skill root", details: "Previews unless --apply. Removes only directories whose amem marker verifies; modified or foreign directories stay. Never touches host configuration, hooks, MCP entries or setup receipts.",
       examples: ["amem skills remove claude", "amem skills remove claude --apply"], options: { ...json("the skill rows"), "--apply": flag("Remove the verified skill directories") }, args: [{ name: "host", values: ["claude", "codex", "kimi", "qwen"] }], mutates: true },
     export: { description: "Export self-contained skills", examples: ["amem skills export ./skills"], options: json("the export receipt"), args: [{ name: "dir", path: true }], mutates: true } } },

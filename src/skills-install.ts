@@ -70,6 +70,11 @@ function marker(dir: string): Marker | undefined {
     return m as Marker;
   } catch { return undefined; }
 }
+export function verifiedSkillMarker(dir: string): { version: string } | "modified" | undefined {
+  const m = marker(dir);
+  if (!m) return undefined;
+  try { return digest(tree(dir, true)) === m.sha256 ? { version: m.version } : "modified"; } catch { return "modified"; }
+}
 function owned(dir: string): Marker | undefined {
   const m = marker(dir);
   if (!m || digest(tree(dir, true)) !== m.sha256) return undefined;

@@ -307,4 +307,17 @@ General memory candidates are separate from curated evidence. `amem review accep
 
 `amem skills export <dir> [--json]` exports self-contained skills to a directory without foreign entries. A symlinked destination directory is followed and the report identifies the link and resolved target; dangling links, non-directory targets, and links into the memory home or packaged skill source are refused. Each skill includes the shared adapter and an ownership marker. The command preserves foreign or modified skills and reports each action; it exits 1 if an action is refused, foreign or modified and no skill was installed or replaced. Setup previews and installs skills for Claude, Codex, Kimi and Qwen; see [setup](setup.md).
 
+`amem skills status [--workspace <dir>] [--json]` reports, per host and skill directory, who owns each installed amem skill (#822). It is read-only: it writes nothing, spawns nothing and uses no network. Hosts are Claude, Codex, Kimi and Qwen (the setup skill roots) plus agy in user scope (`~/.gemini/antigravity-cli/skills`) and project scope (`<workspace>/.agents/skills`). The workspace is `--workspace`, otherwise the current directory when it holds `.agents/`; with neither, the project rows report `root: null` and name `--workspace`. JSON (`amem.skills-status/v1`) has `packageVersion`, `workspace` and one row per host, scope and skill with `owner`, `ownerEvidence`, `version`, `versionSource`, `linkedRoot` and `repair`:
+
+| owner | meaning | evidence | repair |
+| --- | --- | --- | --- |
+| `suite-link` | symlink resolving into `<suite home>/pkgs/amem/` | `inferred`: agent-suite receipts are not read | `asuite sync --tools amem --hosts <host> --apply` (agy adds `--workspace`) on a version mismatch |
+| `setup-copy` | verified marker copy in a setup skill root | `marker` | on a version mismatch, `amem setup <host> --apply`, or the asuite sync when agent-suite owns the host's MCP entry |
+| `export-copy` | verified marker copy in an agy root | `marker` | none |
+| `modified` | marker present, files differ | `marker` | none; inspect by hand |
+| `foreign` | anything else, including other symlinks | `none` | none |
+| `absent` | no directory | `none` | in a setup root, `amem setup <host> --apply` or the asuite sync when suite-bound; none for agy |
+
+`linkedRoot` names the first symlinked skill root or ancestor, which `asuite sync` skips. An agent-marked run screens the report with the configured policy.
+
 `amem skills remove claude|codex|kimi|qwen [--apply] [--json]` removes only amem's verified skill directories from that host's skill root, without touching host configuration, hooks, MCP entries or setup receipts (#751). It previews unless `--apply`; `--json` prints setup's skill rows. It exits 1 when any directory is refused, modified or foreign. Other hosts are refused before any filesystem access.
