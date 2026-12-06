@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- On a sync-placement home, `amem doctor` reports the index check as not applicable, because opening the placement index rebuilds it, instead of naming an `amem rebuild` that left the result unchanged. Refs #815.
+
 ## 0.54.0
 
 ### Added
