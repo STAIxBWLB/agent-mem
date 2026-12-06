@@ -38,6 +38,7 @@ export type ProfileSelector = { schema: "agent-mem.profile/v1"; kind: "shared-v1
 export interface GenerationDescriptor { schema: "agent-mem.generation/v1"; generation: string; legacySchema: "agent-hub.memory/v1" }
 export interface GenerationSeal { schema: "agent-mem.generation-seal/v1"; generation: string; descriptorHash: string; sourceDigest: string }
 export const PROFILE_LOCK_TIMEOUT_MS = 3000;
+export const PROFILE_LOCK_CONTENDED_MESSAGE = "profile lock held by a live or unknown owner";
 export const LOCAL_METADATA_MAX_BYTES = 262_144;
 export const validGeneration = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 export function canonicalJSON(value: unknown): string {
@@ -185,12 +186,14 @@ export function writeProfileJSON(path: string, value: unknown): void {
   try { writeFileSync(fd, serialized); fsyncSync(fd); } finally { closeSync(fd); }
   renameSync(temporary, path); fsyncDirectory(dirname(path));
 }
-export async function withProfileLock<T>(memoryDir: string, work: () => T | Promise<T>): Promise<T> {
+/** `deadline` only shortens the wait; `signal` ends it before `work` runs. Both raise the unchanged contention error. */
+export async function withProfileLock<T>(memoryDir: string, work: () => T | Promise<T>, options: { deadline?: number; signal?: AbortSignal } = {}): Promise<T> {
   const signature = processSignature(process.pid);
   if (!signature) throw new Error("cannot establish profile lock ownership");
   const file = join(memoryDir, "profile.lock"), owner = canonicalJSON({ pid: process.pid, signature, token: randomBytes(16).toString("hex") });
-  const deadline = Date.now() + PROFILE_LOCK_TIMEOUT_MS;
+  const deadline = Math.min(options.deadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
   for (;;) {
+    if (options.signal?.aborted) throw new Error(PROFILE_LOCK_CONTENDED_MESSAGE);
     let acquired = false;
     const fence = readerAdmissionDatabase(memoryDir);
     let fenced = false;
@@ -220,11 +223,12 @@ export async function withProfileLock<T>(memoryDir: string, work: () => T | Prom
       fence.close();
     }
     if (!acquired) {
-      if (Date.now() >= deadline) throw new Error("profile lock held by a live or unknown owner");
+      if (Date.now() >= deadline) throw new Error(PROFILE_LOCK_CONTENDED_MESSAGE);
       await new Promise(resolve => setTimeout(resolve, Math.min(25, Math.max(1, deadline - Date.now()))));
       continue;
     }
     try {
+      if (options.signal?.aborted) throw new Error(PROFILE_LOCK_CONTENDED_MESSAGE);
       const result = work();
       // A synchronous publisher must release its lock before a queued sync reader can block this event loop.
       if (result !== null && (typeof result === "object" || typeof result === "function") && typeof (result as PromiseLike<T>).then === "function") return await result;

@@ -3,8 +3,8 @@ import { PURGE_PUBLICATION_BLOCK_FILE, purgePending } from "./purge-intent.ts";
 /** Shared person-migration fences. No serialized value grants ownership. */
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { withProfileLock, writeProfileJSON } from "./generation.ts";
-import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { PROFILE_LOCK_CONTENDED_MESSAGE, withProfileLock, writeProfileJSON } from "./generation.ts";
+import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { generationSyncLock } from "./generation-sync.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";
 import { createPlacementActivationOwner } from "./sync-placement-activation-proof.ts";
@@ -24,9 +24,12 @@ export class PlacementInventoryFenceError extends Error {
   }
 }
 type FenceWork<T> = (mutation: MutationHandle, owner: ReturnType<typeof createPlacementActivationOwner>) => Promise<T>;
-async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery, entered?: { work: boolean }): Promise<T> {
+type FenceBounds = { entered: { work: boolean }; deadline: number; signal?: AbortSignal };
+async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery, bounds?: FenceBounds): Promise<T> {
   const fail = (cause: "readers" | "busy"): never => { throw new PlacementInventoryFenceError(cause, surface); };
-  return withProfileLock(home,async()=>{
+  // #805: a bounded caller's lock waits end at its deadline, and an abort ends them before work runs.
+  const remaining = () => bounds ? Math.max(0, Math.min(MUTATION_BUSY_TIMEOUT_MS, Math.floor(bounds.deadline - Date.now()))) : MUTATION_BUSY_TIMEOUT_MS;
+  const run = () => withProfileLock(home,async()=>{
     const releases:(()=>void)[]=[];
     try {
       const recovery = recover?.();
@@ -34,13 +37,19 @@ async function withFences<T>(home: string, directories: readonly string[], work:
       const dirs=[...new Set([home,...directories,...transports])].sort();let mutation:MutationHandle|undefined;
       for(const dir of dirs){
         if(surface === undefined){try{assertNoLiveReaders(dir,{includeShards:true});}catch{fail("readers");}}
-        const handle=acquireMutation(dir, home, recovery);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
+        if(bounds?.signal?.aborted)fail("busy");
+        const handle=acquireMutation(dir, home, recovery, remaining());if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
       }
       if(!mutation)fail("busy");
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}
-      const owner=createPlacementActivationOwner(home,mutation!);if(entered)entered.work=true;return await work(mutation!,owner);
+      if(bounds && (bounds.signal?.aborted || Date.now() > bounds.deadline))fail("busy");
+      const owner=createPlacementActivationOwner(home,mutation!);if(bounds)bounds.entered.work=true;return await work(mutation!,owner);
     }finally{for(const release of releases.reverse())release();}
-  });
+  }, bounds ? { deadline: bounds.deadline, ...(bounds.signal ? { signal: bounds.signal } : {}) } : {});
+  if (!bounds) return run();
+  // #805: profile-lock contention before work is the same busy as a held placement lock, with the surface's next step.
+  try { return await run(); }
+  catch (error) { if (!bounds.entered.work && error instanceof Error && error.message === PROFILE_LOCK_CONTENDED_MESSAGE) fail("busy"); throw error; }
 }
 /** Initial activation changes the markers that readers bind to when opening a store. */
 export function withPlacementActivationFences<T>(home: string, directories: readonly string[], work: FenceWork<T>): Promise<T> {
@@ -57,11 +66,14 @@ export function withPurgePlacementFences<T>(home: string, directories: readonly 
 export const PLACEMENT_FENCE_WAIT_MS = 120_000;
 export const PLACEMENT_FENCE_RETRY_MIN_MS = 1_000;
 export const PLACEMENT_FENCE_RETRY_MAX_MS = 3_000;
+let fenceWaitMisses = 0;
 let fenceWait = { waitMs: PLACEMENT_FENCE_WAIT_MS, minMs: PLACEMENT_FENCE_RETRY_MIN_MS, maxMs: PLACEMENT_FENCE_RETRY_MAX_MS };
 /** Tests shorten the wait; `reset` restores the constants. */
 export const placementFenceWaitForTest = {
   set(next: { waitMs: number; minMs: number; maxMs: number }): void { fenceWait = next; },
-  reset(): void { fenceWait = { waitMs: PLACEMENT_FENCE_WAIT_MS, minMs: PLACEMENT_FENCE_RETRY_MIN_MS, maxMs: PLACEMENT_FENCE_RETRY_MAX_MS }; },
+  /** Busy acquisitions that were retried since the last reset. */
+  misses(): number { return fenceWaitMisses; },
+  reset(): void { fenceWaitMisses = 0; fenceWait = { waitMs: PLACEMENT_FENCE_WAIT_MS, minMs: PLACEMENT_FENCE_RETRY_MIN_MS, maxMs: PLACEMENT_FENCE_RETRY_MAX_MS }; },
 };
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise(resolve => {
@@ -82,12 +94,13 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 export async function withPlacementMutationFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, options: { surface: PlacementMutationSurface; signal?: AbortSignal }): Promise<T> {
   const deadline = Date.now() + fenceWait.waitMs;
   for (;;) {
-    const entered = { work: false };
-    try { return await withFences(home, directories, work, options.surface, undefined, entered); }
+    const bounds: FenceBounds = { entered: { work: false }, deadline, ...(options.signal ? { signal: options.signal } : {}) };
+    try { return await withFences(home, directories, work, options.surface, undefined, bounds); }
     catch (error) {
-      if (entered.work || !(error instanceof PlacementInventoryFenceError) || error.causeClass !== "busy") throw error;
+      if (bounds.entered.work || !(error instanceof PlacementInventoryFenceError) || error.causeClass !== "busy") throw error;
       const pause = fenceWait.minMs + Math.random() * Math.max(0, fenceWait.maxMs - fenceWait.minMs);
-      if (options.signal?.aborted || Date.now() + pause > deadline) throw error;
+      if (options.signal?.aborted || Date.now() + pause >= deadline) throw error;
+      fenceWaitMisses++;
       await sleep(pause, options.signal);
       if (options.signal?.aborted) throw error;
     }

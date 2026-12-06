@@ -101,7 +101,7 @@ After every writer is upgraded to 0.36.0 or later, an explicit `home` floor of 0
 
 ## Waiting for placement locks
 
-A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish.
+A checkpoint confirm, resume or abandon, a realm admission and a writer renewal wait up to 120 seconds for the profile lock and the placement locks that a running placement sync, admission or renewal holds. Each attempt takes all the locks or none. Between attempts, spaced 1 to 3 seconds apart, the command holds no lock, so readers and syncs keep running. A sync-run checkpoint (`syncPlacement.checkpointOnBound`) waits the same way and stops when the sync is stopped. When the locks stay busy past the deadline, the command refuses with the same busy message as before and writes nothing. Initial activation and purge recovery do not wait. A long run of back-to-back syncs can still hold the locks for the whole wait; rerun the command after they finish.
 
 ## Pending peer purge
 

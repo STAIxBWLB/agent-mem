@@ -22,7 +22,7 @@ import { readPlacementRuntimeMarkers } from "../src/memory/sync-placement-guard.
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { createPlacementRecord } from "../src/memory/sync-placement-journal-format.ts";
-import { canonicalJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, withProfileLock } from "../src/memory/generation.ts";
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // #578 Q1+Q3: the checkpoint fences placement writers only; live curated readers no longer block it.
@@ -199,4 +199,59 @@ test("#805: an abort ends the wait, a busy thrown by work is not retried, and ac
   let calls = 0;
   const thrown = await withPlacementMutationFences(f.base, [], async () => { calls++; throw new PlacementInventoryFenceError("busy", "admit"); }, { surface: "admit" }).catch(caught => caught);
   expect(thrown).toBeInstanceOf(PlacementInventoryFenceError); expect(calls).toBe(1);
+}, 240_000);
+
+/** Holds the home profile lock from this process until `release` is called. */
+async function holdProfile(home: string) {
+  let release!: () => void, held!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; }), taken = new Promise<void>(resolve => { held = resolve; });
+  const done = withProfileLock(home, async () => { held(); await gate; });
+  await taken;
+  return async () => { release(); await done; };
+}
+
+test("#805: profile-lock contention is a retried busy: a released profile lock lets the checkpoint fence run, a held one gives the surface refusal", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 10_000, minMs: 100, maxMs: 300 });
+  // The fence alone: the confirm's pre-fence headroom read takes the profile lock on its own terms.
+  const release = await holdProfile(f.base);
+  setTimeout(() => { void release(); }, 4_000); // longer than one 3 s profile-lock wait
+  expect(await withPlacementMutationFences(f.base, [], async () => "ran", { surface: "checkpoint" })).toBe("ran");
+  expect(placementFenceWaitForTest.misses()).toBeGreaterThan(0);
+  placementFenceWaitForTest.set({ waitMs: 500, minMs: 50, maxMs: 100 });
+  const again = await holdProfile(f.base);
+  try {
+    let entered = false;
+    const begun = performance.now();
+    const error = await withPlacementMutationFences(f.base, [], async () => { entered = true; }, { surface: "checkpoint" }).catch(caught => caught);
+    expect((error as Error).message).toBe(PLACEMENT_CHECKPOINT_BUSY_MESSAGE);
+    expect(entered).toBe(false);
+    // The 3 s profile-lock wait is cut to the remaining deadline.
+    expect(performance.now() - begun).toBeLessThan(2_000);
+  } finally { await again(); }
+}, 240_000);
+
+test("#805: the deadline and an abort bound a mutation or profile acquisition already in progress", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 500, minMs: 50, maxMs: 100 });
+  const held = acquireMutation(f.base, f.base); expect(held).toBeTruthy();
+  try {
+    const begun = performance.now();
+    const error = await withPlacementMutationFences(f.base, [], async () => "ran", { surface: "renewal" }).catch(caught => caught);
+    expect((error as PlacementInventoryFenceError).causeClass).toBe("busy");
+    expect((error as Error).message).toContain("Sync placement writer renewal is busy");
+    // A single mutation acquisition would otherwise wait MUTATION_BUSY_TIMEOUT_MS (3 s).
+    expect(performance.now() - begun).toBeLessThan(2_000);
+  } finally { held!(); }
+  placementFenceWaitForTest.set({ waitMs: 60_000, minMs: 50, maxMs: 100 });
+  const release = await holdProfile(f.base);
+  try {
+    const stop = new AbortController(); setTimeout(() => stop.abort(), 200);
+    let entered = false;
+    const begun = performance.now();
+    const error = await withPlacementMutationFences(f.base, [], async () => { entered = true; }, { surface: "admit", signal: stop.signal }).catch(caught => caught);
+    expect((error as PlacementInventoryFenceError).causeClass).toBe("busy");
+    expect(entered).toBe(false);
+    expect(performance.now() - begun).toBeLessThan(2_000);
+  } finally { await release(); }
 }, 240_000);
