@@ -1,4 +1,4 @@
-import { recordSyncAttempt, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
+import { recordSyncAttempt, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
 import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
@@ -257,6 +257,7 @@ export interface SyncOptions {
   /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
   ifRecentOkWithinMs?: number;
   [syncStopCause]?: () => StopCause | undefined;
+  [syncCliWriterRefused]?: () => boolean;
   [syncTransportAttempt]?: () => void;
   /** Fresh compatibility facts for an already activated v3 profile; never activates a legacy profile or bypasses policy. */
   placementAttestation?: PlacementCapturePort["attest"];
@@ -327,7 +328,8 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
       || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";
-    if (attempted && remoteOutcome && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
+    const cliWriterRefused = !result.ok && opts[syncCliWriterRefused]?.() === true;
+    if ((attempted && remoteOutcome || cliWriterRefused) && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
       recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
     return result;
   }

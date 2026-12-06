@@ -129,6 +129,7 @@ export function syncSucceededRecently(home: string, windowMs: number | undefined
 
 /** Internal ports for cadence accounting through the raw CLI or the placement transport. */
 export const syncStopCause = Symbol("sync stop cause");
+export const syncCliWriterRefused = Symbol("CLI sync writer refused");
 export const syncTransportAttempt = Symbol("sync transport attempt");
 
 /**

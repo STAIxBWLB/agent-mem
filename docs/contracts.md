@@ -1236,7 +1236,7 @@ Interrupted remote operations use the standard `--admit <project> --resume` or p
 
 ### Host sync cadence
 
-`SyncOptions.ifRecentOkWithinMs?: number` is an optional positive finite interval in milliseconds. Omission or zero disables it. The check reads the existing home-wide `sync-state.json` before writer proof or placement locks. Future or unreadable timestamps provide no evidence of recent success. Real sync attempts update the same stamp for CLI and library calls. Recent-success skips, contention skips and library preflight refusals leave it alone. The CLI retains its backoff for a typed placement writer-verification refusal before it opens a store.
+`SyncOptions.ifRecentOkWithinMs?: number` is an optional positive finite interval in milliseconds. Omission or zero disables it. The check reads the existing home-wide `sync-state.json` before writer proof or placement locks. Future or unreadable timestamps provide no evidence of recent success. Real sync attempts update the same stamp for CLI and library calls. Recent-success skips, contention skips and library preflight refusals leave it alone. The CLI retains its backoff for a typed placement writer-verification refusal during admission or later attestation.
 
 `SyncResult.skipped?: "recent-success" | "busy"` reports a successful zero-work skip with `ok: true`, `pushed: false` and `entries: 0`. If contention stops a later placement batch, the result keeps the earlier batches' `pushed`, `entries` and realm outcomes. Remaining realms use `not-run`. The failure cause enum is unchanged. The 0.53.0 CLI skips the new busy status row as unreadable and continues returning the other rows. A 0.53.0 host checking only `ok` sees a successful result.
 
