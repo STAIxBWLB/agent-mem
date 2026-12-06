@@ -79,20 +79,26 @@ export function suiteWriterReceipt(root: string, version: string, env: SetupEnvi
   } catch { return undefined; }
 }
 
-export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher = false): string | undefined {
+function suiteAmemBinding(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher: boolean) {
   const executable = isAbsolute(shim) ? resolvedPath(shim)
     : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
-  if (!executable || basename(dirname(executable)) !== "bin") return undefined;
-  if (requireManagedLauncher) {
-    if (suiteLauncherStore(executable) === undefined) return undefined;
-  }
+  if (!executable || basename(dirname(executable)) !== "bin") return;
+  if (requireManagedLauncher && suiteLauncherStore(executable) === undefined) return;
   // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
   // Use a suite-published layout version or resolver file when that layout changes.
-  const current = resolvedPath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
-  if (!current) return undefined;
-  if (installVersion(current) !== null) return current;
-  const npmRoot = resolvedPath(join(current, "node_modules", "@staix", "agent-mem"));
-  return npmRoot && installVersion(npmRoot) !== null ? npmRoot : undefined;
+  const current = join(dirname(dirname(executable)), "pkgs", "amem", "current");
+  for (const path of [current, join(current, "node_modules", "@staix", "agent-mem")]) {
+    const root = resolvedPath(path);
+    if (root && installVersion(root) !== null) return { root, entry: join(path, "bin", "amem.js") };
+  }
+}
+
+export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher = false): string | undefined {
+  return suiteAmemBinding(shim, env, installVersion, requireManagedLauncher)?.root;
+}
+
+export function suiteAmemCurrentEntry(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null): string | undefined {
+  return suiteAmemBinding(shim, env, installVersion, false)?.entry;
 }
 
 export function suiteHookEntry(actual: string, expected: string): boolean {

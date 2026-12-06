@@ -337,6 +337,10 @@ function markedSetupApplyError(parsed: ReturnType<typeof parseCommand>, error: u
     cause = "setup_busy"; next = "Wait for the active setup to finish, then rerun setup preview."; partial = false;
   } else if (/^setup configuration changed (?:while reading|before removal|before publication|during preparation)$/.test(text)) {
     cause = "setup_configuration_changed"; next = "Wait for other configuration writers to finish, then rerun setup preview.";
+  } else if (text === "agent-suite manages MCP and skills, but its active amem install could not be verified. Run amem doctor to inspect it") {
+    cause = "setup_suite_install_unverified"; next = "Run amem doctor to inspect the agent-suite install."; partial = false;
+  } else if (/^agent-suite manages MCP and skills; run amem setup [a-z]+ --apply to update the setup receipt before undo$/.test(text)) {
+    cause = "setup_suite_receipt_legacy"; next = `Run amem setup ${target} --apply to update the suite-managed receipt before undo.`; partial = false;
   } else if (/^setup (?:configuration (?:must be an object|does not parse as a JSON object|does not parse as TOML|unavailable or oversized)|hook (?:groups|handlers) must be arrays|TOML unavailable or unsupported; no configuration changed)$/.test(text)) {
     cause = "setup_configuration_unavailable"; next = "Review the configuration's supported format and size, then rerun setup preview."; partial = false;
   } else if (["EACCES", "EPERM", "EROFS"].includes(code)) {
