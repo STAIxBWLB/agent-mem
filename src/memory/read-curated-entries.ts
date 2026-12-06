@@ -432,11 +432,13 @@ function exportStamp(file: string): string {
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
-function exportOwnFiles(dir: string): string[] {
+function exportOwnFiles(dir: string, allowMissing = false): string[] {
   const reader = new SegmentReader(Infinity, { maxRows: PROJECT_EXPORT_MAX_FILES });
   return ["log", "local"].flatMap(folder => {
     const path = join(dir, folder);
-    if (!lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) throw unprovableExport;
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat && allowMissing) return [path];
+    if (!stat?.isDirectory()) throw unprovableExport;
     return [path, ...reader.listFiles(path).filter(name => name.endsWith(".jsonl")).map(name => join(path, name))];
   });
 }
@@ -471,11 +473,26 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
   if (indexed.size) throw staleExport;
 }
 
-/** An export may not copy a WAL or open a live store. Certify the combined immutable snapshot before returning any body. */
+type ProjectCurrentViews = { views: View[]; incomplete: false } | { views: []; incomplete: true; reason: ProjectExportReason };
+type ProjectSnapshot = ProjectCuratedNotes & { views: View[] };
+
 export function readProjectCuratedNotes(base: string, key: string): ProjectCuratedNotes {
+  const snapshot = readProjectSnapshot(base, key);
+  return snapshot.incomplete ? { notes: [], incomplete: true, reason: snapshot.reason }
+    : { notes: snapshot.notes, promotionSources: snapshot.promotionSources, incomplete: false };
+}
+
+export function readProjectCurrentViews(base: string, key: string, ids: readonly string[]): ProjectCurrentViews {
+  const snapshot = readProjectSnapshot(base, key, ids);
+  return snapshot.incomplete ? { views: [], incomplete: true, reason: snapshot.reason }
+    : { views: snapshot.views, incomplete: false };
+}
+
+/** Certify a combined immutable project snapshot without opening a writable store or copying a WAL. */
+function readProjectSnapshot(base: string, key: string, showIds?: readonly string[]): ProjectSnapshot {
   assertNoPendingPurge(base);
   assertFormatFloor(base, "curated");
-  const incomplete = (reason: ProjectExportReason): ProjectCuratedNotes => ({ notes: [], incomplete: true, reason });
+  const incomplete = (reason: ProjectExportReason): ProjectSnapshot => ({ notes: [], views: [], incomplete: true, reason });
   try {
     const guards = new Map<string, string>();
     const pin = (file: string) => {
@@ -486,13 +503,13 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
     for (const file of ["profile.json", "shards.json", "machine.json"]) pin(join(base, file));
     pin(formatsPath(base)); pin(aliasLogPath(base)); pin(lifecyclePath(base));
     const project = resolveAlias(base, key.trim()), stateOf = lifecycleResolver(base);
-    if (!project || project.length > 400 || stateOf(project) === "forgotten") return incomplete("unprovable");
+    if (!project || project.length > 400 || (showIds ? stateOf(project) !== "active" : stateOf(project) === "forgotten")) return incomplete("unprovable");
     const keys = [project, ...aliasedKeys(base, project)].filter(candidate => stateOf(candidate) !== "forgotten");
     if (keys.length > MAX_SHARDS) return incomplete("bounds");
     const resolveSources = (): BoundProfile[] => {
       if (!existsSync(join(base, "shards.json"))) {
         const profile = resolveProfile(base);
-        return profile.kind === "generation" ? [profile] : [];
+        return profile.kind === "generation" || showIds && existsSync(join(base, "machine.json")) ? [profile] : [];
       }
       readShardedSelection(base);
       const hasGeneration = (dir: string) => {
@@ -510,9 +527,9 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
     };
     const profiles = resolveSources();
     if (!profiles.length) return incomplete(existsSync(join(base, "machine.json")) ? "unprovable" : "cold");
-    const ownFiles = profiles.map(profile => exportOwnFiles(profile.dir));
+    const ownFiles = profiles.map(profile => exportOwnFiles(profile.dir, profile.kind === "shared-v1"));
     const rows = new Map<string, EntryMetadata>(), ops = new Map<string, IndexedOp>(), realms = new Map<string, IndexedRealm>();
-    const bodies = new Map<string, NoteEntry>(), pruned = new Set<string>(), held = new Set<string>();
+    const bodies = new Map<string, NoteEntry>(), selected = new Map<string, EntryMetadata>(), pruned = new Set<string>(), held = new Set<string>();
     const budget = { bytes: FRESHNESS_HASH_BYTES, limited: false };
     let bodyBytes = 0;
     const bounded = <T>(values: T[]): T[] => {
@@ -542,8 +559,8 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
       const db = openIndex(file);
       if (!db) return incomplete("unprovable");
       try {
-        if (!indexFresh(db, { dir: profile.dir, generation: true, foreign: !!profile.foreignPruneFormat }, budget)) return incomplete(budget.limited ? "bounds" : "stale");
-        verifyExportLegacy(db, profile, budget, pin);
+        if (!indexFresh(db, { dir: profile.dir, generation: profile.kind === "generation", foreign: !!profile.foreignPruneFormat }, budget)) return incomplete(budget.limited ? "bounds" : "stale");
+        if (profile.kind === "generation") verifyExportLegacy(db, profile, budget, pin);
         if (profile.foreignPruneFormat) {
           if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return incomplete("unprovable");
           const view = readPublicPruneView(profile.home, profile.pruneInputSetHash, profile.generation);
@@ -554,8 +571,8 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
         const localRows = bounded(db.query("SELECT id, at, tier, kind, task, expires, supersedes, promoted_from FROM entries LIMIT ?")
           .all(PROJECT_EXPORT_MAX_ROWS + 1) as EntryMetadata[]);
         const localOps = bounded(db.query("SELECT id, op, at, target, by FROM ops LIMIT ?").all(PROJECT_EXPORT_MAX_ROWS + 1) as IndexedOp[]);
-        const localRealms = new Map(bounded(db.query("SELECT id, own, legacy FROM generation_rows LIMIT ?")
-          .all(PROJECT_EXPORT_MAX_ROWS + 1) as IndexedRealm[]).map(row => [row.id, row]));
+        const localRealms = new Map(profile.kind === "generation" ? bounded(db.query("SELECT id, own, legacy FROM generation_rows LIMIT ?")
+          .all(PROJECT_EXPORT_MAX_ROWS + 1) as IndexedRealm[]).map(row => [row.id, row]) : []);
         for (const [id, realm] of localRealms) {
           const previous = realms.get(id);
           realms.set(id, { id, own: realm.own || previous?.own || 0, legacy: realm.legacy || previous?.legacy || 0 });
@@ -563,10 +580,18 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
         }
         for (const row of localRows) put(rows, row.id!, row);
         for (const op of localOps) put(ops, op.id, op);
-        for (const { id } of bounded(db.query("SELECT id FROM generation_targets LIMIT ?").all(PROJECT_EXPORT_MAX_ROWS + 1) as { id: string }[])) pruned.add(id);
+        if (profile.kind === "generation") for (const { id } of bounded(db.query("SELECT id FROM generation_targets LIMIT ?").all(PROJECT_EXPORT_MAX_ROWS + 1) as { id: string }[])) pruned.add(id);
         if (pruned.size > PROJECT_EXPORT_MAX_ROWS) return incomplete("bounds");
-        const settled = new Set(localOps.filter(op => op.op === "settle" && localRealms.get(op.id)?.own).map(op => op.target));
-        for (const row of db.query("SELECT e.id, g.line FROM entries e LEFT JOIN generation_rows g ON e.id = g.id WHERE e.project IN (SELECT value FROM json_each(?))")
+        const owns = (id: string) => profile.kind === "shared-v1" || localRealms.get(id)?.own === 1;
+        const settled = new Set(localOps.filter(op => op.op === "settle" && owns(op.id)).map(op => op.target));
+        if (showIds) {
+          const matches = db.query(`SELECT * FROM entries WHERE id IN (SELECT value FROM json_each(?))
+            AND (project IN (SELECT value FROM json_each(?)) OR scope = 'shared')`).all(JSON.stringify(showIds), JSON.stringify(keys)) as EntryMetadata[];
+          for (const row of matches) {
+            put(selected, row.id!, row);
+            if (row.task && owns(row.id!) && settled.has(row.task)) held.add(row.id!);
+          }
+        } else for (const row of db.query("SELECT e.id, g.line FROM entries e LEFT JOIN generation_rows g ON e.id = g.id WHERE e.project IN (SELECT value FROM json_each(?))")
           .iterate(JSON.stringify(keys)) as Iterable<{ id: string; line: string | null }>) {
           if (typeof row.line !== "string") return incomplete("unprovable");
           if ((bodyBytes += Buffer.byteLength(row.line)) > PROJECT_EXPORT_MAX_BODY_BYTES) return incomplete("bounds");
@@ -582,16 +607,32 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
     assertNoPendingPurge(base);
     assertFormatFloor(base, "curated");
     if (canonicalJSON(resolveSources()) !== canonicalJSON(profiles)
-      || profiles.some((profile, index) => canonicalJSON(exportOwnFiles(profile.dir)) !== canonicalJSON(ownFiles[index]))
+      || profiles.some((profile, index) => canonicalJSON(exportOwnFiles(profile.dir, profile.kind === "shared-v1")) !== canonicalJSON(ownFiles[index]))
       || [...guards].some(([file, stamp]) => exportStamp(file) !== stamp)) return incomplete("unprovable");
     const now = Date.now(), input = { now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS,
-      rows: [...rows.values()], ops: [...ops.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id)), realms, pruned };
+      rows: [...rows.values()], ops: [...ops.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id)),
+      ...(profiles[0]?.kind === "shared-v1" ? {} : { realms }), pruned };
     const live = (state: ReturnType<typeof foldLiveState>, row: EntryMetadata) => {
       const id = row.id!, expires = state.expiry(row);
       return !pruned.has(id) && !state.forgotten.has(id) && !(row.promoted_from && state.forgotten.has(row.promoted_from))
         && !state.promoted.has(id) && !state.superseded.has(id) && !(expires && Date.parse(expires) <= now);
     };
     const before = foldLiveState(input), promotionSources = new Map<string, NoteEntry>();
+    if (showIds) {
+      const views: View[] = [];
+      for (const row of selected.values()) {
+        const id = row.id!;
+        if (!live(before, row)) continue;
+        const expiresAt = before.expiry(row), tier = (before.demoted.has(id) ? "short" : row.tier) as View["tier"], kind = row.kind as View["kind"];
+        // Do not return the held revision if an ordinary refreshing writer would replace it.
+        if (held.has(id) && row.tier === "short" && tier === "short" && expiresAt === null && PROMOTED_KINDS.includes(kind)) continue;
+        views.push({ id, at: row.at!, machine: row.machine!, project: keys.includes(row.project!) ? project : row.project!,
+          scope: row.scope as View["scope"], tier, kind, peer: row.peer!, title: row.title ?? null, text: row.text!,
+          task: row.task ?? null, about: JSON.parse(row.about!), source: row.source!, supersededBy: null,
+          supersedes: before.supersedes.get(id) ?? [], promotedFrom: row.promoted_from ?? null, expiresAt, local: row.tier === "short" });
+      }
+      return { notes: [], views, promotionSources, incomplete: false };
+    }
     for (const note of [...bodies.values()]) {
       const row = rows.get(note.id);
       if (!row) return incomplete("unprovable");
@@ -609,7 +650,7 @@ export function readProjectCuratedNotes(base: string, key: string): ProjectCurat
     }
     const after = promotionSources.size ? foldLiveState({ ...input, rows: [...rows.values()] }) : before;
     return { notes: [...bodies.values()].filter(note => live(after, rows.get(note.id)!))
-      .sort((a, b) => a.id.localeCompare(b.id)), promotionSources, incomplete: false };
+      .sort((a, b) => a.id.localeCompare(b.id)), views: [], promotionSources, incomplete: false };
   } catch (error) {
     if (error === boundedExport || error instanceof SegmentReadBudgetError) return incomplete("bounds");
     return incomplete(error === staleExport ? "stale" : "unprovable");

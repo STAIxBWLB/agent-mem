@@ -357,6 +357,7 @@ function markedReadOnly(parsed: ReturnType<typeof parseCommand>): boolean {
     && !(parsed.path[0] === "project" && parsed.path[1] === "export");
 }
 
+class ReadOnlyShowRefusal extends Error {}
 class ReadPolicyWithheld extends Error {
   constructor() { super("Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy."); }
 }
@@ -432,7 +433,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     }
     // Data-free errors (decided before any store or file is opened) keep their own message.
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
-    if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous)) throw error;
+    if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
     if (remotePurge) throw remotePurge;
@@ -679,6 +680,36 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ...(options["--adopt-current"] === true ? { adoptCurrent: true } : {}),
       ...(context.setupConfirm ? { confirm: context.setupConfirm } : {}), json: options["--json"] === true, style: outputStyle(context, options), columns: reportWidth(context), verbose: options["--verbose"] === true,
     });
+  }
+  if (parsed.path[0] === "show" && options["--read-only"] === true) {
+    const ids = parsed.positionals.map(id => id.replace(/^mem:/, ""));
+    if (options["--json"] !== true || options["--history"] !== undefined || options["--as-of"] !== undefined
+      || ids.length < 1 || ids.length > 128 || ids.some(id => !/^[a-f0-9]{32}$/.test(id)))
+      throw new CommandUsageError("usage: amem show <full-entry-id>... --json --read-only (1 to 128 IDs, without history flags)");
+    const base = memoryHome(), cwd = context.cwd ?? process.cwd();
+    const refusePurge = () => new ReadOnlyShowRefusal("Read-only show refused [cause: pending-purge]. Run amem purge --resume before retrying.");
+    if (purgePending(base)) throw refusePurge();
+    assertFormatFloor(base, "curated");
+    const project = resolveAlias(base, memoryProjectKey(cwd));
+    const { readProjectCurrentViews } = require("./memory/read-curated-entries.ts") as typeof import("./memory/read-curated-entries.ts");
+    let snapshot;
+    try { snapshot = readProjectCurrentViews(base, project, ids); }
+    catch (error) { if (purgePending(base)) throw refusePurge(); throw error; }
+    if (purgePending(base)) throw refusePurge();
+    if (snapshot.incomplete) {
+      const next = snapshot.reason === "pending-wal" ? "Let the writers close and retry amem show --json --read-only."
+        : snapshot.reason === "stale" || snapshot.reason === "cold" ? "Run amem list --limit 1 to refresh the index, then retry."
+          : "Run amem doctor to check the home before retrying.";
+      throw new ReadOnlyShowRefusal(`Read-only show refused [cause: ${snapshot.reason}]. ${next}`);
+    }
+    const policy = identity.actor === "agent" ? configuredPolicy(base, cwd) : undefined;
+    const views = new Map(snapshot.views.map(view => [view.id, view]));
+    return JSON.stringify(ids.map(id => {
+      const view = views.get(id);
+      if (!view || policy && (view.project !== project || !policy.screenStandalone(view)))
+        return { id, found: false, cause: "absent-or-withheld" };
+      return { id, found: true, revision: candidateTargetRevision(view), view };
+    }), null, 2);
   }
   if (identity.actor === "agent") {
     const read = await agentCliRead(parsed, argv, { ...context, columns: reportWidth(context) ?? 80, style: options["--json"] === true ? PLAIN : outputStyle(context, options) });

@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Read current note views and exact review-import revisions with `amem show --json --read-only`. Refs #791.
+
 ## 0.52.0
 
 ### Added

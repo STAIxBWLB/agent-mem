@@ -8,7 +8,7 @@
 - `kind` is `note`, `consolidate`, `supersedes` or `contradicts`. `text` is required except for `contradicts` and is bounded to 4,000 UTF-8 bytes.
 - `producer` has `provider`, `model` and `version` (nonempty strings up to 128 bytes), `promptSha256` (64 lowercase hex digits), and `createdAt` (canonical UTC timestamp with milliseconds).
 - `sourceRefs` has at most 16 objects with `kind` (up to 32 bytes), `id` (up to 256 bytes) and `sha256` (64 lowercase hex digits). This is producer provenance.
-- `targets` contains distinct `{id, revision}` objects, 32 lowercase hex digits for the entry ID and 64 for the revision. The revision is SHA-256 of the canonical current view from `amem show <entry-id> --json`. Remove the display-only `topic` field, sort the `about` and `supersedes` arrays, then serialize compact JSON with object keys in sorted order. This matches `candidateTargetRevision` and includes lifecycle state. Use zero targets for `note`, one for `supersedes` and two to eight for `consolidate` or `contradicts`.
+- `targets` contains distinct `{id, revision}` objects, 32 lowercase hex digits for the entry ID and 64 for the revision. Use the `revision` from [read-only show](#read-only-review-target-revisions-791), which runs `candidateTargetRevision` on the current view and includes lifecycle state. Use zero targets for `note`, one for `supersedes` and two to eight for `consolidate` or `contradicts`.
 
 The JSON receipt reports `imported`, `duplicate`, `withheld` and a `refused` object of counts (`invalid`, `target-unavailable`, `target-stale`, `private-replacement-target`, `shared-replacement-target`, `pii-tier`, `unknown-tier`, `queue-full`). It contains no proposal content. Correct invalid input or submit a new ID with fresh target revisions for unavailable or stale targets. Only public and private tiers are admitted. Review the current configured policy before resubmitting withheld input. Batch-level encoding, I/O or size failures refuse before queueing rows.
 
@@ -147,6 +147,14 @@ On host API v1, check `typeof readCuratedEntries === "function"` on the package 
 - **Gates.** A pending purge and the `curated` format floor refuse before any store file is opened, as for a writable open. A split home resolves its active selection, shard descriptors, aliases and lifecycle through the read-only helpers; a never-opened home returns an empty map.
 - **Scope.** Ids carry no project, so a split home searches the user shard and every active project shard (archived ones with `includeArchived`; forgotten never). A shared-v1 home filters rows by their project's lifecycle the same way. `View.project` is the row's own key.
 - **Liveness and screening.** Liveness is the store's own fold (`foldLiveState` in `src/memory/live-state.ts`, which `MemoryStore` uses too): forgotten, superseded, pruned, expired and promoted-away rows are absent, and a returned view equals `MemoryStore.get` for the same id. The memory home's configured deny paths, PII patterns and secret screen apply before the caller's `policy.screen` (#780). A declined id is absent like a missing one. The host callback only receives rows the machine policy admits.
+
+### Read-only review target revisions (#791)
+
+`amem show <full-entry-id>... --json --read-only` reads the current project's immutable curated snapshot and returns an ordered JSON array. Each hit has `{id, found: true, revision, view}`. Its `revision` uses the exact `candidateTargetRevision` consumed by `amem review import`, and `view` omits the display-only `topic` field. A missing or withheld ID has `{id, found: false, cause: "absent-or-withheld"}`. A held note that an ordinary refresh could promote is also absent. The command does not create or return a projected promotion.
+
+Use 1 to 128 full lowercase 32-character IDs, optionally prefixed by `mem:`. The command accepts no history or as-of flags. Person and marked sessions retain their normal project visibility. Marked reads screen each returned view against the configured policy before including its revision.
+
+The read does not copy a WAL, refresh an index, take a write lock, prune, promote or migrate. A pending WAL, pending purge or unprovable snapshot refuses the whole call with a cause and next step and emits no partial results. A stale or cold index can be refreshed by an ordinary `amem list --limit 1` before retrying.
 
 ## Generation-only vault links
 

@@ -86,6 +86,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
   { path: "alias list", mode: "alias history", outcome: "refused", detail: "alias metadata outside MCP" },
   { path: "list", mode: "--history/--as-of/filters beyond MCP", outcome: "refused", detail: "only the MCP timeline argument subset is exposed" },
   { path: "search", mode: "--history/--as-of/--all-projects/--include-archived/--filter and local kind/peer/machine/tier filters", outcome: "refused", detail: "history and out-of-contract read flags exceed MCP search" },
+  { path: "show", mode: "exact IDs with --json --read-only", outcome: "admin-screened", detail: "read immutable current views and screen each before returning its revision" },
   { path: "show", mode: "--history/--as-of", outcome: "refused", detail: "history reads exceed MCP show" },
   { path: "graph", mode: "--history/--as-of", outcome: "refused", detail: "history reads exceed MCP graph" },
   { path: "vault-candidates", mode: "--all-projects/--project", outcome: "refused", detail: "cross-project candidate reads exceed MCP" },
