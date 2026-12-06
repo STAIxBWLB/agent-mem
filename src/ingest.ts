@@ -435,6 +435,8 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (tour.anchor !== fingerprint || tour.offset >= candidates.length) { tour.offset = 0; tour.scope = "unknown"; }
     tour.anchor = fingerprint; tour.protocol = "rotation-v1"; tour.cutoff = since ?? "";
     // #778: with no shard there is no rotation to resume, so the tour starts at the newest source (the session that just ended), keeping id order.
+    // ponytail: a shardless call persists no tour, so it restarts at the same source each call; when the maxFiles sources from there admit and
+    // attribute nothing (foreign or unfinished), later own sources wait for a newer own session. Persist a shardless tour if that bites.
     const newest = shardless ? candidates.reduce((best, item, index) => item.mtime > candidates[best]!.mtime ? index : best, 0) : -1;
     const nextIndex = newest >= 0 ? newest : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
