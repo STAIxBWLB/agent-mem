@@ -7,6 +7,10 @@ description: Diagnose amem installation, capture, storage and sync health in a r
 
 Read `references/amem-adapter.md`; when running from a checkout or plugin source, fall back to `../_shared/amem-adapter.md`.
 
-- Compare `amem --version` with the installed `.amem-skill.json` version and inspect `which -a amem` for PATH collisions. Report missing markers or commands as unavailable, not healthy.
+- Compare `amem --version` with the installed skill version and inspect `which -a amem` for PATH collisions. Classify each installed `amem-status` skill directory by its owner:
+  - **asuite link**: a symlink whose resolved path lies under the `skills/` directory of an `@staix/agent-mem` package. Its version is `version` in that package's `package.json`, two levels above `skills/<name>`; report "linked by asuite". A missing marker is expected here. If that version differs from `amem --version`, another `amem` precedes it on PATH or asuite has not synced: name `asuite sync --tools amem --apply` or the PATH fix, never `amem setup <host> --apply`.
+  - **marker copy**: a real directory with `.amem-skill.json`; compare its version as before and repair with `amem setup <host> --apply`. If the host's MCP entry is suite-managed, the copy predates the handover: name `amem skills remove <host> --apply`, then `asuite sync --tools amem --apply`.
+  - **unknown**: neither case applies (a foreign directory, an unreadable marker or package). Report the version as unknown with the reason, not healthy.
+  - Report missing commands as unavailable, not healthy.
 - Run `amem status --json`, `amem doctor --json`, `amem capacity --json` and `amem sync --status --json`. Summarize resolved home, generation and shard migration, pending candidates and expiry warnings, capture freshness and drops, brief token cost, index comparison, reader leases, policy, setup drift and placement writer verification when present. Report unavailable checks and errors explicitly.
 - Group findings by urgency and provide at most one highest-priority repair command at the end. Do not execute a repair in this skill.

@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- The `amem-status` skill reads the skill version from the linked package when agent-suite owns the install, instead of reporting a missing marker as unavailable, and names the owner's repair command. Refs #819.
 - On a sync-placement home, `amem doctor` reports the index check as not applicable, because opening the placement index rebuilds it, instead of naming an `amem rebuild` that left the result unchanged. Refs #815.
 - `amem doctor` checks stale path references only for the bound project and its aliases, avoiding false reports for shared notes from other projects. Refs #814.
 - Setup preserves agent-suite MCP shims and skills, uses the stable `current` entry for hooks, and can update pre-suite receipts. Setup preview JSON reports `actions[].suiteManaged.hooksCurrent`. Refs #818.
