@@ -7,7 +7,8 @@ import { projectState } from "./lifecycle.ts";
 import { hashJSON } from "./generation.ts";
 import { readProjectCuratedNotes, type ProjectExportReason } from "./read-curated-entries.ts";
 import { realPath } from "./platform.ts";
-import { createStandalonePolicy, type MemoryPolicy } from "./policy.ts";
+import { bindHostPolicyFloor } from "./host-policy-floor.ts";
+import type { MemoryPolicy } from "./policy.ts";
 import { looksSecret } from "./screen.ts";
 import { aliasedKeys, shardDir } from "./shard.ts";
 import { WorkListStore } from "./work-lists.ts";
@@ -52,12 +53,13 @@ export interface ReadOnlyProjectExportTrailer {
 /** Emit authored project entries to stdout without opening a writable curated store or a destination file. */
 export async function exportReadOnlyProjectJsonl(home: string, project: string, policy: MemoryPolicy): Promise<string> {
   const snapshot = readProjectCuratedNotes(home, project);
+  const floor = bindHostPolicyFloor(home, policy);
   if (snapshot.incomplete) return JSON.stringify({
     schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: true, reason: snapshot.reason, exported: 0, withheld: 0,
   } satisfies ReadOnlyProjectExportTrailer) + "\n";
   const rows: string[] = [];
   let withheld = 0;
-  const allowed = async (note: unknown) => !looksSecret(JSON.stringify(note)) && await policy.screen(note);
+  const allowed = async (note: unknown) => !looksSecret(JSON.stringify(note)) && await floor.screen(note);
   for (const note of snapshot.notes) {
     const source = snapshot.promotionSources?.get(note.id);
     if (source && !await allowed(source)) { withheld++; continue; }
@@ -73,6 +75,7 @@ export async function exportReadOnlyProjectJsonl(home: string, project: string, 
   const trailer: ReadOnlyProjectExportTrailer = {
     schema: READ_ONLY_PROJECT_EXPORT_SCHEMA, type: "trailer", incomplete: false, exported: rows.length, withheld,
   };
+  floor.assertCurrent();
   rows.push(JSON.stringify(trailer));
   return rows.map(row => row + "\n").join("");
 }
@@ -112,7 +115,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
   const project = requireShard(base, key), format = opts.format ?? "json";
   if (!["json", "jsonl", "markdown"].includes(format)) throw new Error("export format must be json, jsonl or markdown");
   if (projectState(base, project) === "forgotten") throw new Error(`project ${project} is forgotten: it cannot be exported`);
-  const file = destination(base, opts.to), policy = opts.policy ?? createStandalonePolicy();
+  const file = destination(base, opts.to), policy = bindHostPolicyFloor(base, opts.policy);
   exportHooks.afterCheck?.(file);
   const allowed = async (value: unknown): Promise<boolean> => !looksSecret(JSON.stringify(value)) && await policy.screen(value);
   const counts: ExportCounts = { capture: 0, curated: 0, goals: 0, workLists: 0 };
@@ -187,6 +190,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
       stores.push({ close: () => work.close() });
       for (const list of await work.read(undefined, true)) { emit(list); counts.workLists++; }
     }
+    policy.assertCurrent();
     if (format === "json") out(`],"counts":${JSON.stringify(counts)},"withheld":${withheld}}\n`);
     else if (format === "jsonl") out(`${JSON.stringify({ schema: EXPORT_SCHEMA, project, type: "counts", counts, withheld })}\n`);
     else out(`\n## Counts\n\n${JSON.stringify({ counts, withheld })}\n`);

@@ -1,3 +1,4 @@
+import { bindHostPolicyFloor, HostPolicyFloorError } from "./host-policy-floor.ts";
 import { captureSearch } from "./search-fts.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
@@ -73,8 +74,10 @@ export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPol
     validateVaultSelection({ ...opts, project: opts.project ?? shards[0]!.key });
     assertCuratedCatalogReadable(base);
   }
+  const floor = bindHostPolicyFloor(base);
   const projects: VaultCandidatesAll["projects"] = [], skipped: NonNullable<VaultCandidatesAll["skipped"]> = [];
   for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
+    floor.assertCurrent();
     try {
       const store = openCuratedForRead(base, shard.key);
       if (!store) continue;
@@ -82,9 +85,11 @@ export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPol
       try { candidates = await vaultCandidates(store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); }
       finally { store.close(); }
       if (candidates.length) projects.push({ project: shard.key, candidates });
-    } catch {
+    } catch (error) {
+      if (error instanceof HostPolicyFloorError) throw error;
       skipped.push({ project: shard.key, cause: "curated-unavailable", remedy: "Open this project and run amem doctor." });
     }
   }
+  floor.assertCurrent();
   return { crossedProjects: opts.project === undefined, projects, ...(skipped.length ? { skipped } : {}) };
 }

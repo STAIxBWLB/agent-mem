@@ -382,3 +382,30 @@ test("AC4: importing a default export restores the same curated notes as importi
   expect(restored[0]!.length).toBe(1);
   expect(restored[0]).toEqual(restored[1]!);
 });
+
+
+test("#780: the bundle and cross-project vault listing enforce the same machine policy floor", async () => {
+  const { dir, base } = home(), project = "github.com/o/floored";
+  const good = note(dir, project, "Portable public lesson");
+  const denied = note(dir, project, "The implementation at restricted/fixture.ts");
+  const config = join(base, "amem.config.json"), bare = createStandalonePolicy();
+  writeFileSync(config, JSON.stringify({ denyPaths: ["restricted"] }));
+  const file = out(dir, "floored.json");
+  const result = await exportProject(base, project, { to: file, policy: bare });
+  expect(result.withheld).toBe(1);
+  const text = readFileSync(file, "utf8");
+  expect(text).toContain(good);
+  expect(text).not.toContain(denied);
+  expect((await vaultCandidatesAll(base, { policy: bare })).projects.flatMap(group => group.candidates.map(row => row.id))).toEqual([good]);
+  const changed = out(dir, "changed.json"), host = { async screen() {
+    writeFileSync(config, JSON.stringify({ piiPatterns: ["portable public lesson"] }));
+    return true;
+  } };
+  await expect(exportProject(base, project, { to: changed, policy: host })).rejects.toThrow("home-policy-changed");
+  expect(existsSync(changed)).toBe(false);
+  writeFileSync(config, "invalid JSON");
+  const invalid = out(dir, "invalid.json");
+  await expect(exportProject(base, project, { to: invalid, policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+  await expect(vaultCandidatesAll(base, { policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+  expect(existsSync(invalid)).toBe(false);
+});

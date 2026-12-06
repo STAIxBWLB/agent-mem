@@ -6,6 +6,8 @@ import { runCli } from "../src/cli.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
+import { exportReadOnlyProjectJsonl } from "../src/memory/project-export.ts";
+import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { READ_CURATED_COPY_MAX_BYTES, estimateCuratedFreshness, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFreshnessHook } from "../src/memory/read-curated-entries.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -341,4 +343,35 @@ test("#680 review: a write that lands between the immutable read and its recheck
   } finally { setReadCuratedAfterReadHook(undefined); writer.close(); }
   // Undisturbed, the same lookup is complete.
   expect((await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).incomplete).toBe(false);
+});
+
+
+test("#780: lookup and stdout export apply the configured floor before the caller", async () => {
+  const f = await fixture(true), store = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+  const denied = store.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract", peer: "person",
+    source: "person", about: ["path:restricted/fixture.ts"], text: "Unexportable fixture content" });
+  store.close();
+  const config = join(f.base, "amem.config.json"), ids = [denied, f.ids.live!];
+  writeFileSync(config, JSON.stringify({ denyPaths: ["restricted"] }));
+  const before = tree(f.base), bare = createStandalonePolicy();
+  const point = await readCuratedEntries(f.base, ids, { policy: bare });
+  expect(point.incomplete).toBe(false);
+  expect([...point.entries.keys()]).toEqual([f.ids.live!]);
+  const exported = await exportReadOnlyProjectJsonl(f.base, f.project, bare);
+  expect(exported).not.toContain(denied);
+  expect(exported).not.toContain("Unexportable fixture content");
+  expect(exported).toContain(f.ids.live!);
+  const seen: string[] = [], narrow = { async screen(row: unknown) {
+    const id = (row as { id: string }).id;
+    seen.push(id);
+    return id !== f.ids.live!;
+  } };
+  expect((await readCuratedEntries(f.base, ids, { policy: narrow })).entries.size).toBe(0);
+  expect(await exportReadOnlyProjectJsonl(f.base, f.project, narrow)).not.toContain(f.ids.live!);
+  expect(seen).toContain(f.ids.live!);
+  expect(seen).not.toContain(denied);
+  expect(tree(f.base)).toEqual(before);
+  writeFileSync(config, "not JSON");
+  await expect(readCuratedEntries(f.base, ids, { policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+  await expect(exportReadOnlyProjectJsonl(f.base, f.project, bare)).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
 });
