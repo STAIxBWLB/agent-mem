@@ -13,6 +13,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Apply the configured memory-home privacy policy before host callbacks for vault candidates, curated lookups and project exports. Refs #780.
 - List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.
 - Give each curated lookup source its own freshness budget so earlier shards cannot exhaust the proof for later ones. Doctor reports the largest source estimate. Refs #776.
+- Ingest no longer creates a capture shard for a working directory it admits nothing from; `amem gc --empty-shards` previews and, with `--confirm`, retires empty, idle, capture-only local-key shards, and `amem doctor` counts them. Refs #778, task 564.
 
 ## 0.51.0
 

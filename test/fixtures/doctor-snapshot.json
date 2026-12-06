@@ -133,7 +133,8 @@
             "rows": "number"
           }
         },
-        "status": "attention"
+        "status": "attention",
+        "emptyShards": "number"
       },
       "curatedLookup": {
         "limitBytes": "number",
@@ -357,7 +358,8 @@
             "rows": "number"
           }
         },
-        "status": "ok"
+        "status": "ok",
+        "emptyShards": "number"
       },
       "curatedLookup": {
         "limitBytes": "number",
