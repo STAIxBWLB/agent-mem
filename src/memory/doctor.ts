@@ -1,3 +1,4 @@
+import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
 import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
 import { estimateCuratedFreshness } from "./read-curated-entries.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
@@ -478,7 +479,6 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
   const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
-  const { readSetupWriterLaunchers } = await import("../setup-writer-roots.ts");
   const { shellQuote } = await import("./sync-placement-writer-listing.ts");
   let retireReceipts: { target: string; preview: string; confirm: string }[] = [];
   try {

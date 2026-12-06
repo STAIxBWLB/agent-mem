@@ -51,7 +51,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
     options: { ...json("the setup plan or receipt list"), "--list": flag("List agy receipt workspaces and repair commands", "Use only with the agy target."),
       "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
-      "--retire-receipt": flag("Preview retirement of a stale receipt after agent-suite takeover"),
+      "--retire-receipt": flag("Preview retiring a stale receipt (suite takeover)"),
       "--confirm": flag("Remove the verified stale receipt", "Use with --retire-receipt."),
       "--verbose": flag("Show static notes and history lines (human output only)"),
       "--root": path("Register this absolute install root", "Such as <install>/releases/<version>/, resolved to its real path, instead of the running one."),
