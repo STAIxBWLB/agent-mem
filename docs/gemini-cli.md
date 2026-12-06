@@ -43,4 +43,4 @@ Sessions are JSONL at `<home>/.gemini/tmp/<project-id>/chats/session-<time>-<id8
 - **Keyed by session and message id (D4).** A rewrite of the same message adds no row; there is no retraction of a row captured before a later rewind.
 - **Records.** Gemini message records carry no completion marker, so an `amem:` Record line in an answer is refused as `finality-unavailable` and never staged.
 - **Privacy.** Every message and tool call passes the configured standalone policy (secrets, PII, private spans, deny paths) before the shard write; thoughts are not captured and tool arguments are withheld like other hosts.
-- **Cost.** A warm pass compares a per-file stat stamp with a private cursor under the capture shard and reads nothing; measured 2026-11-28 on a live home, p95 39 ms in process over 20 passes.
+- **Cost.** A warm pass compares a per-file stat stamp with a private cursor under the capture shard and reads nothing; measured 2026-11-28 on a live home, p95 39 ms in process over 20 passes. Until a project's first admitted row there is no capture shard and no cursor, so each pass rereads the same bounded sessions (#778).
