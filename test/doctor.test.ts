@@ -625,7 +625,8 @@ test("#453: doctor checks a valid placement home through a private snapshot with
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
     for (const name of ["duplicates", "stale", "brief"]) expect(["ok", "attention"], `${name}: ${JSON.stringify(report.sections[name])}`).toContain(report.sections[name].status);
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
@@ -640,7 +641,8 @@ test("#448: doctor checks an admitted realm through its private snapshot without
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
     for (const name of ["duplicates", "stale", "brief"]) expect(["ok", "attention", "skipped"], `${name}: ${JSON.stringify(report.sections[name])}`).toContain(report.sections[name].status);
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
@@ -657,7 +659,8 @@ test("#453: doctor does not report a divergent live placement index as healthy",
   const before = tree(f.home), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
