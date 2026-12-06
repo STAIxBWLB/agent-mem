@@ -25,10 +25,24 @@ export class PlacementInventoryFenceError extends Error {
 }
 type FenceWork<T> = (mutation: MutationHandle, owner: ReturnType<typeof createPlacementActivationOwner>) => Promise<T>;
 type FenceBounds = { entered: { work: boolean }; deadline: number; signal?: AbortSignal };
+const turn = () => new Promise<void>(resolve => setTimeout(resolve, 1));
+/** Each SQLite wait blocks the event loop, so a bounded caller probes in steps of at most this many ms. */
+const MUTATION_PROBE_STEP_MS = 25;
+/**
+ * #805: take one mutation lock in short synchronous probes with an event-loop turn between them, so the deadline and an
+ * abort signal (including timer-driven ones) end the wait. Undefined means busy.
+ */
+async function steppedMutation(dir: string, home: string, recovery: PurgeRecovery | undefined, bounds: FenceBounds): Promise<MutationHandle | undefined> {
+  for (;;) {
+    if (bounds.signal?.aborted) return undefined;
+    const left = Math.floor(bounds.deadline - Date.now());
+    const handle = acquireMutation(dir, home, recovery, Math.max(0, Math.min(MUTATION_PROBE_STEP_MS, MUTATION_BUSY_TIMEOUT_MS, left)));
+    if (handle || left <= 0) return handle;
+    await turn();
+  }
+}
 async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery, bounds?: FenceBounds): Promise<T> {
   const fail = (cause: "readers" | "busy"): never => { throw new PlacementInventoryFenceError(cause, surface); };
-  // #805: a bounded caller's lock waits end at its deadline, and an abort ends them before work runs.
-  const remaining = () => bounds ? Math.max(0, Math.min(MUTATION_BUSY_TIMEOUT_MS, Math.floor(bounds.deadline - Date.now()))) : MUTATION_BUSY_TIMEOUT_MS;
   const run = () => withProfileLock(home,async()=>{
     const releases:(()=>void)[]=[];
     try {
@@ -37,12 +51,12 @@ async function withFences<T>(home: string, directories: readonly string[], work:
       const dirs=[...new Set([home,...directories,...transports])].sort();let mutation:MutationHandle|undefined;
       for(const dir of dirs){
         if(surface === undefined){try{assertNoLiveReaders(dir,{includeShards:true});}catch{fail("readers");}}
-        if(bounds?.signal?.aborted)fail("busy");
-        const handle=acquireMutation(dir, home, recovery, remaining());if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
+        const handle=bounds?await steppedMutation(dir, home, recovery, bounds):acquireMutation(dir, home, recovery);if(!handle)fail("busy");releases.push(handle!);if(dir===home)mutation=handle!;
       }
       if(!mutation)fail("busy");
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}
-      if(bounds && (bounds.signal?.aborted || Date.now() > bounds.deadline))fail("busy");
+      // A timer (deadline or AbortSignal.timeout) cannot fire inside a synchronous SQLite wait; give it one turn before work.
+      if(bounds){await turn();if(bounds.signal?.aborted || Date.now() > bounds.deadline)fail("busy");}
       const owner=createPlacementActivationOwner(home,mutation!);if(bounds)bounds.entered.work=true;return await work(mutation!,owner);
     }finally{for(const release of releases.reverse())release();}
   }, bounds ? { deadline: bounds.deadline, ...(bounds.signal ? { signal: bounds.signal } : {}) } : {});

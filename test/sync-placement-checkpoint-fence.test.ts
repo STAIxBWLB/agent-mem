@@ -255,3 +255,20 @@ test("#805: the deadline and an abort bound a mutation or profile acquisition al
     expect(performance.now() - begun).toBeLessThan(2_000);
   } finally { await release(); }
 }, 240_000);
+
+test("#805: a timer abort fires while another process holds mutation-lock.db, and work never runs", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 60_000, minMs: 50, maxMs: 100 });
+  const script = `const { Database } = require("bun:sqlite"); const db = new Database(${JSON.stringify(join(f.base, "mutation-lock.db"))});
+db.run("BEGIN IMMEDIATE"); console.log("held"); Bun.sleepSync(800); db.run("ROLLBACK"); db.close();`;
+  const child = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe" });
+  const reader = child.stdout.getReader(); await reader.read(); reader.releaseLock();
+  let entered = false;
+  const begun = performance.now();
+  const error = await withPlacementMutationFences(f.base, [], async () => { entered = true; }, { surface: "checkpoint", signal: AbortSignal.timeout(100) }).catch(caught => caught);
+  const elapsed = performance.now() - begun;
+  await child.exited;
+  expect(entered).toBe(false);
+  expect((error as Error).message).toBe(PLACEMENT_CHECKPOINT_BUSY_MESSAGE);
+  expect(elapsed).toBeLessThan(600);
+}, 240_000);
