@@ -171,7 +171,7 @@ export function syncStatusReportText(status: SyncStatusReport, now: number, s: S
     for (const op of status.operations) {
       // An interrupted operation renders as the running snapshot it was; the owner is gone, so it is never a success.
       const line = renderSyncProgress(op.state === "interrupted" ? { ...op, state: "running" } : op, now).replace(/^amem sync: /, "");
-      const marker = op.state === "interrupted" ? "warn" : op.state === "running" ? "pending" : op.state === "succeeded" ? "ok" : op.state === "cancelled" ? "absent" : "fail";
+      const marker = op.state === "interrupted" ? "warn" : op.state === "running" ? "pending" : op.state === "succeeded" ? "ok" : op.state === "cancelled" || op.state === "skipped" ? "absent" : "fail";
       report.bullet(marker, `${op.operationId}: ${op.state === "interrupted" ? `interrupted in ${line.replace(/; last work progress .*$/, "")}; owner gone ${Math.round(op.lastAliveAgoMs / 1000)}s ago; not a successful sync`
         : op.state === "running" ? `${line}; last alive ${Math.round(op.lastAliveAgoMs / 1000)}s ago` : line}`);
       if (op.writerRefusal) report.note(writerRefusalText(op.writerRefusal));

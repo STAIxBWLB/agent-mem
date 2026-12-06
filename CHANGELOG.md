@@ -4,6 +4,9 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+- Library sync can opt into a home-wide recent-success skip. Placement acquisition contention records `skipped (busy)`, and failed operations carry a category. Refs #806.
+- Sync compatibility with N-1 (0.53.0): the cadence stamp keeps its format and the library fields are additive. The 0.53.0 status reader ignores skipped rows and still lists the other operations.
+
 ## 0.53.0
 
 ### Added

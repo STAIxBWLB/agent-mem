@@ -1,3 +1,4 @@
+import { syncTransportAttempt } from "./sync-cadence.ts";
 import { placementRuntimeRefusal } from "./sync-placement-guard.ts";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -28,7 +29,7 @@ function ownRepository(dir: string): boolean {
   if (!stat.isDirectory() || stat.isSymbolicLink() || existsSync(join(path, "commondir")) || existsSync(join(path, "objects", "info", "alternates"))) fail("generation sync requires its separate repository");
   return true;
 }
-function lockSync(dir: string): (() => void) | undefined {
+function lockSync(dir: string, onContention?: () => never): (() => void) | undefined {
   const signature = processSignature(process.pid);
   if (!signature) return undefined;
   const file = join(dir, "sync.lock"), value = canonicalJSON({ pid: process.pid, signature, token: randomBytes(16).toString("hex") });
@@ -36,13 +37,19 @@ function lockSync(dir: string): (() => void) | undefined {
   for (let attempt = 0; attempt < 2; attempt++) {
     let fd: number;
     try { fd = openSync(file, "wx", 0o600); }
-    catch {
+    catch (error) {
+      let liveOwner = false;
       try {
         if (!regular(file)) continue;
         const prior = readFileSync(file, "utf8"), owner = JSON.parse(prior) as { pid?: unknown; signature?: unknown };
-        if (typeof owner.signature !== "string" || !owner.signature || processLiveness(owner.pid, owner.signature) !== "gone" || readFileSync(file, "utf8") !== prior) return undefined;
-        rmSync(file); continue;
+        if (typeof owner.signature !== "string" || !owner.signature) return undefined;
+        const live = processLiveness(owner.pid, owner.signature);
+        if (readFileSync(file, "utf8") !== prior) return undefined;
+        if (live === "gone") { rmSync(file); continue; }
+        liveOwner = live === "live" && (error as NodeJS.ErrnoException).code === "EEXIST";
       } catch { return undefined; }
+      if (liveOwner) onContention?.();
+      return undefined;
     }
     try { writeFileSync(fd, value); } finally { closeSync(fd); }
     return () => { if (regular(file) && readFileSync(file, "utf8") === value) rmSync(file); };
@@ -51,7 +58,9 @@ function lockSync(dir: string): (() => void) | undefined {
 }
 
 /** Shared by isolated generation and shard transports; callers hold the directory's mutation lock first. */
-export { lockSync as generationSyncLock };
+export const generationSyncLock: (dir: string) => (() => void) | undefined = lockSync;
+/** Placement callers distinguish a proven live owner from an unavailable lock. */
+export { lockSync as generationSyncLockWithContention };
 
 function validatePublic(bytes: string, generation: string, path: string, checkPrune?: (row: PruneRow) => void): void {
   if (!bytes) return;
@@ -175,6 +184,7 @@ export async function syncGenerationMemory(store: MemoryStore, opts: SyncOptions
     const pushURLs = (await required(["remote", "get-url", "--push", "--all", "origin"], "generation push destination unavailable")).split("\n").filter(Boolean);
     if (fetchURLs.length !== 1 || fetchURLs[0] !== url || pushURLs.length !== 1 || pushURLs[0] !== url) fail("generation sync refuses differing or multiple remote destinations");
     const remoteTip = async (branch: string): Promise<string | undefined> => {
+      opts[syncTransportAttempt]?.();
       const listed = await git(["ls-remote", "--exit-code", "--heads", "origin", branch]);
       if (listed.code === 2) return undefined;
       if (listed.code !== 0) return fail(opts.signal?.aborted ? "stopped" : "generation remote lookup failed");

@@ -155,3 +155,28 @@ test("#613: a full inventory plus writer refusal fits 4 KiB, and an oversized up
   expect(() => sink(oversized)).toThrow("sync status exceeds its byte bound");
   expect(readFileSync(file)).toEqual(before);
 });
+
+test("#806: failed status always names a category and the 0.53.0 CLI ignores a skipped row", () => {
+  const dir = home();
+  const failed = new SyncProgress({ sink: syncProgressSidecar(dir) });
+  failed.finish("failed", "unavailable");
+  const skip = new SyncProgress({ sink: syncProgressSidecar(dir) });
+  skip.finish("skipped", "busy");
+  const current = readSyncStatus(dir);
+  expect(current.operations).toContainEqual(expect.objectContaining({ operationId: failed.operationId, state: "failed", category: "other" }));
+  expect(current.operations).toContainEqual(expect.objectContaining({ operationId: skip.operationId, state: "skipped", cause: "busy" }));
+  expect(renderSyncStatus(current)).toContain("skipped (busy)");
+
+  const runStatus = (entry: string, ...options: string[]) => Bun.spawnSync([process.execPath, join(import.meta.dir, entry), "sync", "--status", ...options], {
+    cwd: dir, env: { PATH: process.env.PATH, HOME: dir, AMEM_HOME: dir }, stdout: "pipe", stderr: "pipe",
+  });
+  const newCli = runStatus("../bin/amem.js");
+  expect(newCli.exitCode, newCli.stderr.toString()).toBe(0);
+  expect(newCli.stdout.toString()).toContain("skipped (busy)");
+  const old = runStatus("../node_modules/@staix/agent-mem-v0530/bin/amem.js", "--json");
+  expect(old.exitCode, old.stderr.toString()).toBe(0);
+  expect(JSON.parse(old.stdout.toString())).toMatchObject({
+    operations: [{ operationId: failed.operationId, state: "failed", category: "other" }],
+    malformed: 1,
+  });
+});

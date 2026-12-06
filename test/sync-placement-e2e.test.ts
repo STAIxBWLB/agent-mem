@@ -1,7 +1,11 @@
+import { generationSyncLock } from "../src/memory/generation-sync.ts";
+import { acquireMutation } from "../src/memory/mutation.ts";
+import { readSyncStatus } from "../src/memory/sync-progress.ts";
+import { readSyncState, SYNC_STATE_FILE } from "../src/memory/sync-cadence.ts";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { applyPrune, inspectSyncPlacement, planPrune, syncMemory, type SyncPlacementInspection } from "../src/index.ts";
+import { applyPrune, inspectSyncPlacement, planPrune, openShardStore, syncMemory, type SyncPlacementInspection } from "../src/index.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { inspectionDecisions, inspectionGit, inspectionNote, createPlacementInspectionFixture,
   type PlacementInspectionFixture } from "./fakes/sync-placement-inspection.ts";
@@ -129,3 +133,47 @@ test("stage 5: prepared v2 to fixture v3, filtered publication, inspection, seco
     expect(inspectionGit(source.remote, "cat-file", "blob", oid)).not.toContain("NEVER_PUBLIC_STAGE5_");
   }
 }, 120_000);
+
+test("#806: library cadence is home-wide and contended placement passes report busy without stamping", async () => {
+  const f = await createPlacementInspectionFixture(); homes.push(f);
+  const state = join(f.home, SYNC_STATE_FILE);
+  const localRefusal = await syncMemory(f.store, { ...f.opts(), visibility: async () => "public" });
+  expect(localRefusal.ok).toBe(false);
+  expect(existsSync(state)).toBe(false);
+
+  const failure = await syncMemory(f.store, f.opts(join(f.root, "no-such-remote.git")));
+  expect(failure.ok).toBe(false);
+  expect(readSyncState(f.home)).toMatchObject({ failures: 1, lastOkAt: null });
+  const success = await syncMemory(f.store, f.opts());
+  expect(success.ok, JSON.stringify(success)).toBe(true);
+  const stamp = readFileSync(state);
+  expect(readSyncState(f.home)).toMatchObject({ failures: 0, lastOkAt: expect.any(String) });
+
+  const other = openShardStore({ memoryDir: f.home, user: true, deferPromotions: true });
+  try {
+    const held = acquireMutation(f.home, f.home);
+    if (!held) throw Error("fixture could not hold the home mutation lock");
+    try {
+      let proofCalls = 0;
+      const recent = await syncMemory(other, {
+        ...f.opts(), ifRecentOkWithinMs: 60_000, placementAttestation: () => { proofCalls++; return f.opts().placementAttestation!(); },
+      });
+      expect(recent).toEqual({ ok: true, pushed: false, entries: 0, skipped: "recent-success" });
+      expect(proofCalls).toBe(0);
+      expect(readSyncStatus(f.home).operations).toHaveLength(0);
+
+      const busy = await syncMemory(other, f.opts());
+      expect(busy).toMatchObject({ ok: true, pushed: false, entries: 0, skipped: "busy" });
+      expect(busy.failure).toBeUndefined();
+      expect(readFileSync(state)).toEqual(stamp);
+      expect(readSyncStatus(f.home).operations).toEqual([expect.objectContaining({ state: "skipped", cause: "busy" })]);
+    } finally { held(); }
+
+    const lockDir = join(f.home, "shard-sync-placement"), releaseSync = generationSyncLock(lockDir);
+    if (!releaseSync) throw Error("fixture could not hold the placement transport lock");
+    try {
+      expect(await syncMemory(other, f.opts())).toMatchObject({ ok: true, skipped: "busy" });
+      expect(readFileSync(state)).toEqual(stamp);
+    } finally { releaseSync(); }
+  } finally { other.close(); }
+}, 60_000);

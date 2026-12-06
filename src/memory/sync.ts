@@ -1,3 +1,4 @@
+import { recordSyncAttempt, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
 import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
@@ -33,6 +34,8 @@ export type Visibility = "public" | "private" | "unknown";
 export const SYNC_FAILURE_CAUSES = ["bound", "refusal", "unknown-outcome", "writer-renewal", "remote", "stopped", "unavailable", "checkpoint-pending", "checkpoint-refused"] as const;
 export type SyncFailureCause = typeof SYNC_FAILURE_CAUSES[number];
 export interface SyncResult { ok: boolean; pushed: boolean; entries: number; warning?: string; error?: string;
+  /** A successful zero-work skip, or a busy stop after earlier placement batches. */
+  skipped?: "recent-success" | "busy";
   /** #462: set on every failed placement sync; absent on success and on the legacy transports. */
   failure?: { cause: SyncFailureCause; category?: PlacementRefusalCategory };
   /** #450: per-realm outcomes of a whole-inventory placement sync, in run order (`user` or the full realm key hash). */
@@ -251,6 +254,10 @@ function lock(dir: string): (() => void) | undefined {
 }
 
 export interface SyncOptions {
+  /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
+  ifRecentOkWithinMs?: number;
+  [syncStopCause]?: () => StopCause | undefined;
+  [syncTransportAttempt]?: () => void;
   /** Fresh compatibility facts for an already activated v3 profile; never activates a legacy profile or bypasses policy. */
   placementAttestation?: PlacementCapturePort["attest"];
   /** #418: advisory placement-sync progress reporter; never authority, and a failing sink cannot fail the sync. */
@@ -292,23 +299,46 @@ function missingSyncRemote(store: MemoryStore): string | undefined {
 
 export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Promise<SyncResult> {
   assertFormatFloor(store.profile.home, "sync");
-  const rebind = successorBindingForHome(store.profile.home, store.profile);
+  const home = store.profile.home;
+  if (!opts.signal?.aborted && syncSucceededRecently(home, opts.ifRecentOkWithinMs))
+    return { ok: true, pushed: false, entries: 0, skipped: "recent-success" };
+  const rebind = successorBindingForHome(home, store.profile);
   const placementRefusal = (rebind ? undefined : purgePublicationRefusal(store.profile.home)) ?? placementRuntimeRefusal(store.profile.home, store.profile);
   if (placementRefusal) return { ok: false, pushed: false, entries: 0, error: placementRefusal };
+  let attempted = false;
+  const transportOptions: SyncOptions = { ...opts, [syncTransportAttempt]: () => { if (!opts.signal?.aborted) attempted = true; } };
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
     const [{ syncPlacementInventory }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
-    const home = store.profile.home, held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
+    const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
-    return syncPlacementInventory(home, opts, {
+    const result = await syncPlacementInventory(home, transportOptions, {
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!) } : {}),
     });
+    if (result.skipped === "busy" && !opts.progress) {
+      const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
+      new SyncProgress({ sink: syncProgressSidecar(home) }).finish("skipped", "busy");
+    }
+    const stop = opts[syncStopCause]?.();
+    const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
+      || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";
+    if (attempted && remoteOutcome && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
+      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+    return result;
   }
+  const result = await syncLegacyMemory(store, transportOptions);
+  const stop = opts[syncStopCause]?.();
+  if (attempted && (result.ok || (!opts.signal?.aborted || stop === "deadline") && syncOutcome(result.error ?? "sync failed", stop) !== "local"))
+    recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+  return result;
+}
+
+async function syncLegacyMemory(store: MemoryStore, opts: SyncOptions): Promise<SyncResult> {
   if (opts.signal?.aborted) return { ok: false, pushed: false, entries: 0, error: "stopped" };
   if (!opts.remote) {
     try {
@@ -387,6 +417,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       if (commit.code !== 0) return fail(`commit failed: ${commit.err.slice(0, 200)}`);
     }
     const pull = async (): Promise<string | undefined> => {
+      opts[syncTransportAttempt]?.();
       const fetch = await git(dir, ["fetch", "-q", "origin"], opts.signal);
       if (fetch.code !== 0) return `fetch failed: ${fetch.err.slice(0, 200)}`;
       if ((await git(dir, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"], opts.signal)).code !== 0) return undefined; // an empty remote

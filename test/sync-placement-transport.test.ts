@@ -1018,9 +1018,17 @@ test("#426: a writer-install change refuses as category writer-pin", async () =>
     placementAttestation: () => { const value = f.port.attest(); return changed ? { ...value, writers: value.writers.map(writer => ({ ...writer, pin: "3".repeat(64) })) } : value; } }; });
   expect(result.placementPublication?.refusal?.category).toBe("writer-pin"); expect(result.error).toContain("upgrade it to the pinned version"); expect(final.category).toBe("writer-pin");
 }, 120_000);
-test("#426: a held home mutation refuses as category lock", async () => {
-  const { result, final } = await refusal((f, remote) => f.opts(remote), f => { const held = acquireMutation(f.home, f.home); if (!held) throw Error("synthetic lock unavailable"); return held; });
-  expect(result.placementPublication?.refusal?.category).toBe("lock"); expect(final.category).toBe("lock");
+test("#806: a lock error during work stays a failure, even with the lock category", async () => {
+  const materialize = await import("../src/memory/sync-placement-materialize.ts");
+  const spy = spyOn(materialize, "materializePlacementRows").mockImplementation(async () => {
+    throw Object.assign(new Error("synthetic runtime contention"), { code: "SQLITE_BUSY" });
+  });
+  try {
+    const { result, final } = await refusal((f, remote) => f.opts(remote));
+    expect(result.skipped).toBeUndefined();
+    expect(result.placementPublication?.refusal?.category).toBe("lock");
+    expect(final).toEqual({ state: "failed", category: "lock" });
+  } finally { spy.mockRestore(); }
 }, 120_000);
 test("#426: an unknown error keeps the generic message with category other and its phase", async () => {
   const materialize = await import("../src/memory/sync-placement-materialize.ts");

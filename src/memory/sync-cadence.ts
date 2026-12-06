@@ -120,6 +120,17 @@ export function usableState(state: SyncState, now: number): SyncState {
   return future(state.lastOkAt) ? { ...state, lastOkAt: null } : state;
 }
 
+/** Library-only opt-in. Invalid windows and future clock stamps are treated as no recent success. */
+export function syncSucceededRecently(home: string, windowMs: number | undefined, now = Date.now()): boolean {
+  if (windowMs === undefined || !Number.isFinite(windowMs) || windowMs <= 0) return false;
+  const { lastOkAt } = usableState(readSyncState(home), now);
+  return lastOkAt !== null && now - Date.parse(lastOkAt) < windowMs;
+}
+
+/** Internal ports for cadence accounting through the raw CLI or the placement transport. */
+export const syncStopCause = Symbol("sync stop cause");
+export const syncTransportAttempt = Symbol("sync transport attempt");
+
 /**
  * What a finished sync means for the schedule. `ok` clears the backoff. `local` is a refusal that the schedule cannot fix and that no remote ever saw, or a run its person ended (another sync or
  * mutation holds the lock, no remote is configured, the configured policy declines a note, the remote is public, a usage error): it is not stamped, so it neither

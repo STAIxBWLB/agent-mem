@@ -1,3 +1,4 @@
+import { syncTransportAttempt } from "./sync-cadence.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
 import type { ShardSyncRealm } from "./shard-sync-format.ts";
 import { readSuccessorRebind, retainedRebindHead, successorBindingForHome, successorRefFor, type SuccessorRebindPlan } from "./purge-rebind.ts";
@@ -9,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, rmSync, writeSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON, hashJSON, readSelector } from "./generation.ts";
-import { generationSyncLock } from "./generation-sync.ts";
+import { generationSyncLock, generationSyncLockWithContention } from "./generation-sync.ts";
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
 import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
@@ -71,6 +72,9 @@ const oid = (v: unknown): v is string => typeof v === "string" && v.length === 4
 const sameRealm = (a: PlacementRealm, b: PlacementRealm) => canonicalJSON(a) === canonicalJSON(b);
 const physical = (target: Target): PlacementRealm => target.realm.scope === "user" ? { scope: "user" } : { scope: "project", keyHash: digest(target.realm.key) };
 function refuse(category: PlacementRefusalCategory = "other"): never { throw new PlacementSyncRefusal(category); }
+class PlacementLockBusy extends Error {}
+function placementLockBusy(): never { throw new PlacementLockBusy(); }
+
 class LocalKeyOptInRefusal extends Error {}
 function remoteRefusal(error: unknown, fallback: RemoteRealmCause = "other"): never {
   if (error instanceof RemoteRealmRefusal) throw error;
@@ -390,10 +394,10 @@ class PlacementTransport {
     if (!this.rebind && existing && await this.required(["remote", "get-url", "origin"]) === this.url)
       await this.inspectPeerPurge(await this.advertisement());
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
-    const transport = acquireMutation(this.root, this.home); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
-    const sync = generationSyncLock(this.root); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
+    const transport = acquireMutation(this.root, this.home, undefined, placementLockBusy); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
+    const sync = generationSyncLockWithContention(this.root, placementLockBusy); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
     for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
-      const handle = acquireMutation(dir, this.home); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
+      const handle = acquireMutation(dir, this.home, undefined, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
     // #450: each explicitly selected realm tracks and republishes its own curated cache.
@@ -436,7 +440,10 @@ class PlacementTransport {
     const shared = placementAdvertisement(this.opts);
     const cached = this.cachedAdvertisement ?? shared?.get(this.url);
     if (cached) return cached;
-    const result = await this.call(() => generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "--", this.url, ...(this.rebind && !qualifiedPurgeEnabled() ? [`refs/heads/amem-next/${this.rebind.successorGeneration}/*`] : ["refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"])]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES));
+    const result = await this.call(() => {
+      this.opts[syncTransportAttempt]?.();
+      return generationSyncGitBytes(this.root, this.args(["ls-remote", "--refs", "--", this.url, ...(this.rebind && !qualifiedPurgeEnabled() ? [`refs/heads/amem-next/${this.rebind.successorGeneration}/*`] : ["refs/heads/amem/u", "refs/heads/amem/p/*", "refs/heads/amem-purge/*", "refs/heads/amem-next/*"])]), this.opts.signal, undefined, REMOTE_REALM_ADVERTISEMENT_BYTES);
+    });
     if (result.code !== 0) refuse("remote");
     let text: string; try { text = new TextDecoder("utf-8", { fatal: true }).decode(result.out); } catch { return refuse("remote"); }
     const refs = new Map<string, string>();
@@ -842,7 +849,8 @@ class PlacementTransport {
     let result:SyncResult;
     try{result=await this.execute();}finally{if(!placementStorageCacheScope(this.opts))releasePlacementStorageCaches();} // #420 memos live for one sync only; #656: an inventory run releases them itself
     // Success is reported only from the real receipt; a failed or stopped run can never leave a successful status.
-    if(result.ok)this.progress?.finish("succeeded");
+    if(result.skipped === "busy")this.progress?.finish("skipped","busy");
+    else if(result.ok)this.progress?.finish("succeeded");
     else if(this.opts.signal?.aborted)this.progress?.finish("cancelled","cancelled");
     else this.progress?.finish("failed",this.bound?"bound":result.placementPublication?.outcome==="unknown"?"unknown-outcome":"unavailable",this.bound?"size-bound":this.refusal);
     return result;
@@ -945,6 +953,9 @@ class PlacementTransport {
       this.factual=true;return await this.finish(material);
     }catch(error){
       try { this.testOnlyError?.(error); } catch { /* Test observers never alter production results. */ }
+      // This call has not entered publication, even when an older attempt is retained for recovery.
+      if (error instanceof PlacementLockBusy && !this.opts.signal?.aborted)
+        return { ok: true, pushed: false, entries: 0, skipped: "busy" };
       if (error instanceof PendingPeerPurgeRefusal || error instanceof ReintroducedPurgeRow) { this.failureCause = "remote"; return this.result(false, "not-needed", error.message); }
       // #288 step 3: a started checkpoint pauses every placement effect with its own cause and next step.
       if(this.epochHash&&placementCheckpointPending(this.home,this.epochHash)){this.failureCause="checkpoint-pending";return this.result(false,this.attemptHash?"unknown":"not-needed",PLACEMENT_CHECKPOINT_PENDING_MESSAGE);}
@@ -966,7 +977,7 @@ class PlacementTransport {
       if (error && typeof error === "object" && !types.isProxy(error) && error instanceof PlacementRealmRefusal && error.origin === "remote") { this.failureCause = "remote"; return this.result(false, "not-needed", error.message); }
       if (error instanceof LocalKeyOptInRefusal) { this.failureCause = "unavailable"; return this.result(false, "not-needed", error.message); }
       // #426: name the failing check by a fixed category and the phase; never the error's own text, which may carry a path.
-      this.refusal=placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other";
+      this.refusal=error instanceof PlacementLockBusy ? "lock" : placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other";
       return this.result(false,"not-needed",placementRefusalMessage(this.refusal,this.phaseNow));
     }finally{
       let ownedCache=true;try{this.metadata();}catch{ownedCache=false;}

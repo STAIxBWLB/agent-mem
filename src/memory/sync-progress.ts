@@ -16,8 +16,8 @@ export const SYNC_PROGRESS_SCHEMA = "agent-mem.sync-progress/v1", SYNC_PROGRESS_
 const MAX_OPERATIONS = 8, MAX_BYTES = 4096, MAX_NAMES = 64;
 const PHASES = ["writer-verification", "remote-verification", "source-capture", "policy-evaluation", "dependency-decisions", "artifact-construction",
   "publication-plan", "journal", "publication", "acknowledgment", "import", "receipt"] as const;
-const UNITS = ["rows", "records", "objects"] as const, STATES = ["running", "succeeded", "failed", "cancelled", "interrupted"] as const;
-const CAUSES = ["bound", "unknown-outcome", "unavailable", "cancelled"] as const;
+const UNITS = ["rows", "records", "objects"] as const, STATES = ["running", "succeeded", "failed", "cancelled", "interrupted", "skipped"] as const;
+const CAUSES = ["bound", "unknown-outcome", "unavailable", "cancelled", "busy"] as const;
 export type SyncProgressPhase = typeof PHASES[number];
 export type SyncProgressUnit = typeof UNITS[number];
 export type SyncProgressState = typeof STATES[number];
@@ -71,7 +71,7 @@ export class SyncProgress {
   private state: SyncProgressState = "running"; private cause?: SyncProgressCause; private category?: PlacementRefusalCategory; private work: number; private aliveAt: number;
   private readonly proofs = { complete: 0, fence: 0 };
   private inventoryCounts?: SyncProgressInventory; private finishDeferred = false;
-  private pendingTerminal?: { state: "failed" | "cancelled"; cause?: SyncProgressCause; category?: PlacementRefusalCategory };
+  private pendingTerminal?: { state: "failed" | "cancelled" | "skipped"; cause?: SyncProgressCause; category?: PlacementRefusalCategory };
   constructor(options: SyncProgressOptions) {
     this.sink = options.sink; this.intervalMs = Math.max(0, options.intervalMs ?? SYNC_PROGRESS_INTERVAL_MS);
     this.now = options.now ?? Date.now; this.mono = options.mono ?? (() => performance.now());
@@ -127,7 +127,7 @@ export class SyncProgress {
       return;
     }
     this.state = state; this.cause = state === "succeeded" ? undefined : cause;
-    this.category = state === "failed" && category && (PLACEMENT_REFUSAL_CATEGORIES as readonly string[]).includes(category) ? category : undefined; this.aliveAt = this.now();
+    this.category = state === "failed" ? category && PLACEMENT_REFUSAL_CATEGORIES.includes(category) ? category : "other" : undefined; this.aliveAt = this.now();
     if (state === "succeeded") this.work = this.aliveAt; this.emit(true);
   }
 }
@@ -190,7 +190,7 @@ function validate(value: unknown, operationId: string): { snapshot: SyncStatusSn
     ...(inventory ? { inventory: { publications: inventory.publications as number, completed: inventory.completed as number, realms: inventory.realms as number,
       ...(Array.isArray(inventory.outcomes) ? { outcomes: (inventory.outcomes as { realm: string; outcome: SyncRealmOutcome }[]).map(item => ({ realm: item.realm, outcome: item.outcome })) } : {}),
       ...(inventory.truncated === true ? { truncated: true } : {}) } } : {}),
-    ...(v.cause !== undefined ? { cause: v.cause as SyncProgressCause } : {}), ...(v.category !== undefined ? { category: v.category as PlacementRefusalCategory } : {}),
+    ...(v.cause !== undefined ? { cause: v.cause as SyncProgressCause } : {}), ...(v.state === "failed" ? { category: (v.category as PlacementRefusalCategory | undefined) ?? (v.writerRefusal ? "writer-pin" : "other") } : v.category !== undefined ? { category: v.category as PlacementRefusalCategory } : {}),
     ...(v.writerRefusal !== undefined ? { writerRefusal: v.writerRefusal as PlacementWriterRefusal } : {}) };
   return { snapshot, owner: { pid: owner.pid as number, ...(typeof owner.signature === "string" ? { signature: owner.signature } : {}) } };
 }
