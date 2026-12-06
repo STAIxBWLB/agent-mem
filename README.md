@@ -36,7 +36,7 @@ From a checkout, install development dependencies with `bun install` and run `bu
 
 | Area | Commands | Details |
 | --- | --- | --- |
-| Setup and hooks | `amem setup <client> [--apply\|--undo]`, `amem ingest <client>`, `amem completion <shell>` | [docs/setup.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/setup.md) |
+| Setup and hooks | `amem setup <client> [--apply\|--undo\|--retire-receipt]`, `amem ingest <client>`, `amem completion <shell>` | [docs/setup.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/setup.md) |
 | Notes and review | `amem note add`, `amem review list\|accept\|reject\|walk\|decide\|targets`, `amem decay --propose`, `amem consolidate` | [docs/cli.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/cli.md), [docs/recall.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/recall.md) |
 | Read and search | `amem list`, `amem search`, `amem show`, `amem graph`, `amem brief`, `amem eval` | [docs/cli.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/cli.md), [docs/recall.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/recall.md) |
 | Health | `amem status`, `amem doctor`, `amem capacity`, `amem projects`, `amem usage`, `amem gc` | [docs/cli.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/cli.md) |
