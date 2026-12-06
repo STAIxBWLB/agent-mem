@@ -1,3 +1,4 @@
+import { retiredIndexLines } from "./retired-index-text.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
 import { Report } from "@staix/cli-output";
 import type { CatalogProject } from "./catalog.ts";
@@ -200,6 +201,7 @@ export function usageReportText(report_: UsageReport, s: Style = PLAIN, opts: Re
   report.section("Totals").kv([["Capture", `${t.captureRows} rows, ${humanBytes(t.captureBytes)}`],
     ["Curated", t.curatedEntries === null ? report_.curatedSplit ? "unavailable" : "unavailable until amem migrate --shards" : `${t.curatedEntries} entries`],
     ["Disk", humanBytes(t.diskBytes)]]);
+  for (const line of retiredIndexLines(report_.retiredIndexes)) report.note(line);
   if (report_.largest.length) {
     report.section("Largest", String(report_.largest.length));
     report.table(["Key", "Disk", "Capture"], report_.largest.map(p => [`${p.key}${p.state === "active" ? "" : ` (${p.state})`}`, humanBytes(p.diskBytes), `${p.captureRows} rows`]), 0);

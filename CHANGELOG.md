@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Preview and reclaim derived indexes whose readers are excluded by the recorded format floor and N-1 window. Usage and doctor report eligible bytes. Refs #781.
 - Build a bounded, screened handoff brief from a caller checkpoint and captured session decisions and tool paths for session rotation. Refs #796.
 - Page read-only project JSONL exports by entry ID, with an inclusive authored-time filter and live-only payload bounds. Refs #779.
 - Read current note views and exact review-import revisions with `amem show --json --read-only`. Refs #791.

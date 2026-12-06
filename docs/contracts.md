@@ -631,6 +631,33 @@ Released decoders 0.14.0 through 0.17.0 accept only the closed `agent-mem.hook-c
 
 - **Host review intake (#773).** `amem review import` requires a `candidates` floor of at least 0.51.0 before it creates or writes a host proposal table. Older purge previews scan only the legacy table. Upgrade the writers and run `amem formats raise candidates 0.51.0 --confirm`. The command checks the writer inventory before recording the floor. Existing host proposals can be reviewed normally by a reader admitted under that floor.
 
+#### Reclaiming retired derived indexes (#781)
+
+`amem gc` previews eligible index files and their total bytes. `amem gc --confirm`
+rechecks the format floor and file identities before removing them.
+`amem usage` and `amem doctor` report eligible file counts and bytes.
+Cleanup requires an applicable home or curated format floor at or above
+the first release that stopped opening a file. It also keeps caches needed
+by the preceding minor release line (N-1) and by the current reader.
+An absent or unproved floor leaves the derived files in place.
+
+| Derived file | First release that no longer opens it |
+| --- | --- |
+| `index.db`, `index-v2.db` (index version 3) | 0.25.0 (`c4e4cb22`) |
+| `index-v4.db`, `index-v2-i4.db` | 0.29.0 (`18bda6bc`) |
+| `index-v5.db`, `index-v2-i5.db` | 0.39.0 (`f1314218`) |
+| `search.db` (independent FTS cache) | 0.42.0 (`4b2da87002dbdb2ae4bf0166b5faf7688e456fd3`) |
+
+Cleanup checks the home root, user and descriptor-bound project shards,
+and verified generation directories. It recognizes the listed index names
+and their SQLite WAL, shared-memory and journal files. An unfamiliar
+sidecar keeps its entire family in place. Other caches and authoritative
+files, including logs, segments, machine identity, sync lock and format
+records, are outside this cleanup. If the report names a missing floor,
+preview the suggested `amem formats raise` command and check which reader
+versions it would exclude before confirming a floor raise.
+
+
 ### Session and subagent attribution in capture (#173)
 
 Source fields, from the Claude Code hooks reference (common input fields) and a real payload recorded 2026-10-31 with Claude Code 2.1.316 (`claude -p` with an Explore subagent, PreToolUse and SessionStart hooks):

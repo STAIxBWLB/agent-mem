@@ -1,15 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { CAPTURE_EVICT_BATCH_ROWS, CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, writeCaptureConfig } from "../src/memory/capture.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { readCatalog, rebuildCatalog, scanCatalog } from "../src/memory/catalog.ts";
-import { shardDir, shardMachineDir } from "../src/memory/shard.ts";
+import { ensureShardDescriptor, shardDir, shardMachineDir } from "../src/memory/shard.ts";
 import { machineId } from "../src/memory/store.ts";
+import { formatsPath } from "../src/memory/formats.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
+import { PURGE_INTENT_FILE } from "../src/memory/purge-intent.ts";
+import { collectRetiredIndexes, planRetiredIndexes, retiredIndexEligible } from "../src/memory/retired-indexes.ts";
+import { gcText } from "../src/memory/gc-text.ts";
 import { planGc, runGc } from "../src/memory/gc.ts";
 import { usageReport, usageText } from "../src/memory/usage.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
+import { runCli } from "../src/cli.ts";
 
 // #15 T5 / D3: `amem usage` and `amem gc`. gc applies each shard's own retention and cap through the capture store's bounded evict(); it never opens a
 // curated store or a work list, so those can neither be evicted nor rewritten (AC5 of #13, D7 of #15).
@@ -204,4 +210,100 @@ test("readCatalog reports the live lifecycle state: an op after the catalog was 
   expect(readCatalog({ home: dir }).find(p => p.key === "github.com/o/a")!.state).toBe("archived");   // the cached row said active
   appendLifecycle(base, { op: "forget", key: "github.com/o/a", actor: "person", machine: "m1" });
   expect(readCatalog({ home: dir }).find(p => p.key === "github.com/o/a")!.state).toBe("forgotten");
+});
+
+function floor(base: string, minReader: string): void {
+  writeFileSync(formatsPath(base), JSON.stringify([{ surface: "curated", minReader, since: "2026-12-01" }]));
+}
+
+test("gc previews retired derived indexes by filename and bytes and removes only eligible families on confirm", () => {
+  const { base } = home(), key = "github.com/fixture/project";
+  ensureShardDescriptor(base, key);
+  const shard = shardDir(base, key);
+  floor(base, "0.30.0");
+  const retired = [join(base, indexFileName(false, 3)), join(shard, indexFileName(true, 3)),
+    join(shard, indexFileName(false, 4)), join(shard, indexFileName(true, 4) + "-wal"),
+    join(shard, indexFileName(true, 4) + "-shm"), join(shard, indexFileName(true, 4) + "-journal")];
+  const kept = [join(base, "search.db"), join(base, indexFileName(true, 5)), join(shard, indexFileName(false)),
+    join(shard, indexFileName(false, 7)), join(base, "sync.lock"), join(base, "machine.json")];
+  for (const path of [...retired, ...kept]) writeFileSync(path, "fixture");
+  const log = join(shard, "log"); mkdirSync(log); writeFileSync(join(log, "entry.jsonl"), "unchanged");
+  const snapshot = () => [...walk(base)].sort().map(([path, bytes]) => [path, bytes, lstatSync(path, { bigint: true }).mtimeNs]);
+  const before = snapshot();
+  const gc = runGc(base, { dryRun: true });
+  const paths = retired.map(path => relative(base, path)).sort();
+  expect(gc.retiredIndexes?.paths.slice().sort()).toEqual(paths);
+  expect(gc.retiredIndexes?.bytes).toBe(42);
+  expect(gcText(gc)).toContain("42 bytes");
+  expect(usageReport(base).retiredIndexes).toMatchObject({ files: 6, bytes: 42, notices: [] });
+  expect(usageText(usageReport(base))).toContain("amem gc");
+  expect(snapshot()).toEqual(before);
+  expect(runGc(base).retiredIndexes?.paths.slice().sort()).toEqual(paths);
+  expect(retired.some(existsSync)).toBe(false);
+  for (const path of kept) expect(readFileSync(path, "utf8")).toBe("fixture");
+  expect(readFileSync(join(log, "entry.jsonl"), "utf8")).toBe("unchanged");
+  expect(JSON.parse(readFileSync(formatsPath(base), "utf8"))[0].minReader).toBe("0.30.0");
+  floor(base, "0.42.0");
+  expect(runGc(base).retiredIndexes?.paths.sort()).toEqual([indexFileName(true, 5), "search.db"].sort());
+});
+
+test("index cleanup refuses an unproved floor, pending purge, changed files or unexpected sidecars", () => {
+  const { base } = home();
+  mkdirSync(base);
+  const name = indexFileName(false, 3), retired = join(base, name);
+  writeFileSync(retired, "index");
+  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("missing-floor");
+  writeFileSync(formatsPath(base), "invalid");
+  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
+  floor(base, "999.0.0");
+  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unproved-floor");
+  floor(base, "0.30.0");
+  const plan = planRetiredIndexes(base);
+  const barrier = join(base, PURGE_INTENT_FILE);
+  writeFileSync(barrier, "{}");
+  expect(collectRetiredIndexes(plan, true).notices[0]?.cause).toBe("pending-purge");
+  rmSync(barrier);
+  const sidecar = retired + "-other"; writeFileSync(sidecar, "unsupported");
+  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("unexpected-sidecar");
+  expect(existsSync(sidecar)).toBe(true);
+  rmSync(sidecar);
+  writeFileSync(retired, "changed");
+  expect(collectRetiredIndexes(plan, true).notices[0]?.cause).toBe("changed-or-unreadable");
+  expect(readFileSync(retired, "utf8")).toBe("changed");
+  rmSync(retired);
+  const current = join(base, indexFileName(false)); writeFileSync(current, "current");
+  symlinkSync(current, retired);
+  expect(runGc(base).retiredIndexes?.notices[0]?.cause).toBe("path-unavailable");
+  expect(lstatSync(retired).isSymbolicLink()).toBe(true);
+  expect(readFileSync(current, "utf8")).toBe("current");
+});
+
+
+test("the N-1 guard keeps files retired in the current minor even after a format floor raise", () => {
+  expect(retiredIndexEligible("0.42.0", { floor: "0.42.3", currentMinor: "0.42.0" })).toBe(false);
+  expect(retiredIndexEligible("0.42.0", { floor: "0.41.9", currentMinor: "0.43.0" })).toBe(false);
+  expect(retiredIndexEligible("0.42.0", { floor: "0.42.0", currentMinor: "0.43.0" })).toBe(true);
+});
+
+test("CLI gc previews by default, usage and doctor tally bytes, and --confirm reclaims the index", async () => {
+  const { dir, base } = home();
+  mkdirSync(base);
+  floor(base, "0.30.0");
+  const name = indexFileName(false, 3), path = join(base, name);
+  writeFileSync(path, "retired cache");
+  const old = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = base;
+  const cli = (args: string[]) => runCli(args, { cwd: dir, env: {}, stdinTTY: false });
+  try {
+    expect(JSON.parse(await cli(["gc", "--json"])).retiredIndexes).toMatchObject({ paths: [name], bytes: 13 });
+    expect(existsSync(path)).toBe(true);
+    expect(JSON.parse(await cli(["usage", "--json"])).retiredIndexes).toMatchObject({ files: 1, bytes: 13 });
+    expect(JSON.parse(await cli(["doctor", "--json"])).sections.retiredIndexes).toMatchObject({ files: 1, bytes: 13 });
+    expect(await cli(["doctor"])).toContain("13 bytes");
+    expect(JSON.parse(await cli(["gc", "--confirm", "--json"])).retiredIndexes).toMatchObject({ paths: [name], bytes: 13 });
+    expect(existsSync(path)).toBe(false);
+  } finally {
+    if (old === undefined) delete process.env.AMEM_HOME;
+    else process.env.AMEM_HOME = old;
+  }
 });
