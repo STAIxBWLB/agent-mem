@@ -500,6 +500,6 @@ test("#657: a typed writer-context refusal returned by --json keeps the deadline
       state: "failed", category: "writer-pin", phase: "writer-verification",
       writerRefusal: { rootCategory: "setup receipt", causeClass: "missing" },
     })]);
-    expect(readSyncState(memory).lastAttemptAt).toBeNull();
+    expect(readSyncState(memory)).toMatchObject({ lastAttemptAt: expect.any(String), lastOkAt: null, failures: 1 });
   } finally { for (const spy of spies) spy.mockRestore(); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 });

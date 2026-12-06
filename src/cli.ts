@@ -89,7 +89,7 @@ import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
 import { asciiMarkers, errorLine, errorSpans, EXIT, markerCell, paint, Report, resolveColor, streamEnv } from "@staix/cli-output";
 import { style, facts, label, memoryRecordText, memoryScoresText, memoryTableText, PLAIN, singleLine, wordedKey, type Style } from "./memory/style.ts";
-import { endLikeSignal, nextSyncAt, readSyncState, remoteConfigured, syncDue, stopSignal, syncStopCause, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
+import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncStopCause, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 export interface CliOutputReceipt { project: string; ids: readonly string[]; rendered(): boolean }
@@ -2112,6 +2112,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   finally {
     // A run that never reached the transport's receipt (an early refusal) must not stay "running".
     progress?.finish("failed", "unavailable", writerRefusal ? "writer-pin" : undefined);
+    // #551: a CLI writer-context refusal has always backed off, including when JSON returns it before opening a store.
+    const stoppedBy = stop?.cause();
+    if (writerRefusal && !placementWriters && stoppedBy !== "person")
+      recordSyncAttempt(syncHome, false, Date.now(), stoppedBy === "deadline");
     stop?.dispose();
     // A run its person ended ends like that signal (130, 143, 129, 131), as `amem doctor` does, also when `--json` reports it as a result instead of an error: the caller decides when.
     const ended = stop?.cause() === "person" ? stop.signalName() : undefined;
