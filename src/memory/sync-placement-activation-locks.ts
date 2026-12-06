@@ -26,20 +26,16 @@ export class PlacementInventoryFenceError extends Error {
 type FenceWork<T> = (mutation: MutationHandle, owner: ReturnType<typeof createPlacementActivationOwner>) => Promise<T>;
 type FenceBounds = { entered: { work: boolean }; deadline: number; signal?: AbortSignal };
 const turn = () => new Promise<void>(resolve => setTimeout(resolve, 1));
-/** Each SQLite wait blocks the event loop, so a bounded caller probes in steps of at most this many ms. */
+/** Each SQLite wait blocks the event loop, so a bounded attempt probes each mutation lock for at most this many ms. */
 const MUTATION_PROBE_STEP_MS = 25;
 /**
- * #805: take one mutation lock in short synchronous probes with an event-loop turn between them, so the deadline and an
- * abort signal (including timer-driven ones) end the wait. Undefined means busy.
+ * #805: one short synchronous probe for a mutation lock. A miss is busy, so the attempt leaves `withFences` and releases the
+ * profile lock and every lock taken so far; the caller's jittered sleep yields to timers before the whole set is retried.
  */
 async function steppedMutation(dir: string, home: string, recovery: PurgeRecovery | undefined, bounds: FenceBounds): Promise<MutationHandle | undefined> {
-  for (;;) {
-    if (bounds.signal?.aborted) return undefined;
-    const left = Math.floor(bounds.deadline - Date.now());
-    const handle = acquireMutation(dir, home, recovery, Math.max(0, Math.min(MUTATION_PROBE_STEP_MS, MUTATION_BUSY_TIMEOUT_MS, left)));
-    if (handle || left <= 0) return handle;
-    await turn();
-  }
+  if (bounds.signal?.aborted) return undefined;
+  const left = Math.floor(bounds.deadline - Date.now());
+  return acquireMutation(dir, home, recovery, Math.max(0, Math.min(MUTATION_PROBE_STEP_MS, MUTATION_BUSY_TIMEOUT_MS, left)));
 }
 async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery, bounds?: FenceBounds): Promise<T> {
   const fail = (cause: "readers" | "busy"): never => { throw new PlacementInventoryFenceError(cause, surface); };

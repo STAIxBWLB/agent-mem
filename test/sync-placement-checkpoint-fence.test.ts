@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -271,4 +271,25 @@ db.run("BEGIN IMMEDIATE"); console.log("held"); Bun.sleepSync(800); db.run("ROLL
   expect(entered).toBe(false);
   expect((error as Error).message).toBe(PLACEMENT_CHECKPOINT_BUSY_MESSAGE);
   expect(elapsed).toBeLessThan(600);
+}, 240_000);
+
+test("#805: a later mutation miss unwinds the attempt: the profile and earlier locks are free during the outer wait", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 10_000, minMs: 300, maxMs: 400 });
+  // Fence directories are taken in sorted order, so this one comes after the home.
+  const later = join(f.base, "zz-later"); mkdirSync(later, { mode: 0o700 });
+  const held = acquireMutation(later, f.base); expect(held).toBeTruthy();
+  const probes: string[] = [];
+  const timer = setTimeout(async () => {
+    probes.push(`misses ${placementFenceWaitForTest.misses() > 0}`);
+    const mutation = acquireMutation(f.base, f.base, undefined, 0); probes.push(mutation ? "home mutation" : "home mutation busy"); mutation?.();
+    try { await withProfileLock(f.base, () => undefined, { deadline: Date.now() }); probes.push("profile"); } catch { probes.push("profile busy"); }
+    held!();
+  }, 1_500);
+  const begun = performance.now();
+  try {
+    expect(await withPlacementMutationFences(f.base, [later], async () => "ran", { surface: "checkpoint" })).toBe("ran");
+  } finally { clearTimeout(timer); }
+  expect(probes).toEqual(["misses true", "home mutation", "profile"]);
+  expect(performance.now() - begun).toBeGreaterThanOrEqual(1_500);
 }, 240_000);
