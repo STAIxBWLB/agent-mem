@@ -1,3 +1,5 @@
+import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
+import { isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
 import { installSkills, skillRoot, type SkillInstallReport } from "./skills-install.ts";
 import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
@@ -12,13 +14,13 @@ import { JCODE_CAPTURE_EVENTS, putJcodeHooks } from "./setup-jcode.ts";
 const jcodeHookCommand = (bun: string, entry: string) => `${quote(bun)} --smol ${quote(entry)} hook jcode`;
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, types } from "node:util";
 import { HOOK_EVENTS } from "./hook-contract.ts";
-import { decodeReceipt, JOURNAL_MAX, readSetupWriterLaunchers, readSetupWriterRoots, setupReceiptRemedy, SetupWriterRootsError, SETUP_TARGETS, type Receipt, type SetupTarget } from "./setup-writer-roots.ts";
+import { decodeReceipt, JOURNAL_MAX, receiptLauncher, receiptStamp, recordedInstallAbsent, readSetupWriterLaunchers, readSetupWriterRoots, setupReceiptRemedy, SetupWriterRootsError, SETUP_TARGETS, type Receipt, type SetupTarget } from "./setup-writer-roots.ts";
 export { readSetupWriterRoots, setupReceiptRemedy, SetupWriterRootsError, SETUP_TARGETS, type SetupTarget };
 import { readEffectiveSyncPlacementWriters } from "./memory/sync-placement-effective-writers.ts";
 import { placementMarkerState } from "./memory/sync-placement-guard.ts";
@@ -248,9 +250,9 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
 }
 function intent(c: ReturnType<typeof context>, target: SetupTarget): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
-function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false): Receipt | undefined {
+function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
-  const value = decodeReceipt(record(JSON.parse(Buffer.from(raw.bytes, "base64").toString("utf8"))), target, c.paths[target].length);
+  const value = decodeReceipt(record(JSON.parse(Buffer.from(raw.bytes, "base64").toString("utf8"))), target, c.paths[target].length, strict);
   if (requireRuntime && value.intent !== intent(c, target)) throw Error("setup receipt does not match this installation");
   for (let i = 0; i < value.changes.length; i++) {
     const change = value.changes[i]!, currentPath = c.paths[target][i], legacyRedirect = c.redirects.some(row => row.target === target && row.from === change.path && row.to === currentPath);
@@ -755,6 +757,67 @@ function withSetupLock<T>(options: SetupContext, run: () => T): T {
   try { writeFileSync(fd, token); fsyncSync(fd); return run(); }
   finally { closeSync(fd); if (read(file).bytes === Buffer.from(token).toString("base64")) rmSync(file); }
 }
+export function retireSetupReceipt(target: SetupTarget, options: Omit<SetupContext, "confirm"> & { confirm?: boolean } = {}): {
+  target: SetupTarget; state: "eligible" | "retired" | "absent"; confirmCommand?: string;
+} {
+  const { confirm, ...setupOptions } = options;
+  const workspace = target === "agy" ? workspaceBinding(setupOptions) : undefined;
+  const c = context(setupOptions, workspace), file = journal(c, target), home = dirname(c.state);
+  const retry = `run amem setup ${target} --retire-receipt again`;
+  const stamp = (path: string, kind: "directory" | "file") => {
+    const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return undefined;
+    if (stat.uid !== BigInt(process.getuid?.() ?? -1) || (stat.mode & 0o077n) !== 0n
+      || (kind === "directory" ? !stat.isDirectory() : !stat.isFile() || stat.nlink !== 1n))
+      throw Error(`the ${target} receipt path is unsafe. Run amem doctor to inspect ownership and permissions`);
+    return kind === "directory" ? `${stat.dev}:${stat.ino}` : receiptStamp(stat);
+  };
+  const inspect = () => {
+    const homeStamp = stamp(home, "directory"), directory = stamp(c.state, "directory");
+    if (!homeStamp || !directory) return;
+    const identity = stamp(file, "file");
+    if (!identity) return;
+    let value: Receipt | undefined;
+    let runtime: ReturnType<typeof receiptLauncher>;
+    try {
+      value = receipt(c, target, false, true);
+      runtime = value?.phase === "applied" ? receiptLauncher(value) : undefined;
+    } catch {
+      throw Error(`the ${target} setup receipt cannot be verified. Run amem doctor to inspect it`);
+    }
+    if (!value || !runtime) throw Error(`the ${target} setup receipt lacks an applied launcher. Run amem doctor to inspect it`);
+    if (!recordedInstallAbsent(runtime.entry))
+      throw Error(`the ${target} receipt's recorded install is still present or its absence cannot be verified. Run amem doctor to inspect it`);
+    const suiteRoot = resolveSuiteWriterRoot(value, basename(file), runtime.entry, c.env, { remaining: 32 * 1024 * 1024 });
+    if (!suiteRoot) throw Error(`the ${target} MCP and hook wiring does not all resolve to agent-suite. Run amem doctor to inspect it`);
+    const marker = placementMarkerState(home);
+    if (marker === "unverified" || marker === "placement" && !isAdmittedSuitePlacementWriter(home, suiteRoot, c.env))
+      throw Error(`the ${target} agent-suite writer cannot be verified for this placement home. Run amem doctor to inspect it`);
+    workspace?.assertCurrent();
+    if (stamp(home, "directory") !== homeStamp || stamp(c.state, "directory") !== directory || stamp(file, "file") !== identity
+      || !recordedInstallAbsent(runtime.entry))
+      throw Error(`the ${target} setup receipt or recorded install changed. Please ${retry}`);
+    return { homeStamp, directory, identity, suiteRoot, entry: runtime.entry };
+  };
+  const preview = inspect();
+  if (!preview) return { target, state: "absent" };
+  if (!confirm) return { target, state: "eligible", confirmCommand: `amem setup ${target} --retire-receipt --confirm` };
+  return withSetupLock(setupOptions, () => {
+    const current = inspect();
+    if (!isDeepStrictEqual(preview, current)) throw Error(`the ${target} setup receipt or suite wiring changed. Please ${retry}`);
+    const fd = openSync(c.state, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      const dir = fstatSync(fd, { bigint: true });
+      if (`${dir.dev}:${dir.ino}` !== preview.directory || stamp(c.state, "directory") !== preview.directory
+        || stamp(file, "file") !== preview.identity || !recordedInstallAbsent(preview.entry))
+        throw Error(`the ${target} setup receipt or recorded install changed. Please ${retry}`);
+      unlinkSync(file);
+      fsyncSync(fd);
+    } finally { closeSync(fd); }
+    return { target, state: "retired" };
+  });
+}
+
 export function applySetup(plan: SetupPlan, options: SetupContext = {}): SetupApplyResult {
   if (plan.targets.includes("jcode")) assertJcodeHome(options.env ?? process.env);
   if (plan.targets.includes("agy")) contextForPlan(plan, options);

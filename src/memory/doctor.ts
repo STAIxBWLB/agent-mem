@@ -1,3 +1,4 @@
+import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
 import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
 import { estimateCuratedFreshness } from "./read-curated-entries.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
@@ -477,20 +478,32 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
-  const { placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { shellQuote } = await import("./sync-placement-writer-listing.ts");
+  let retireReceipts: { target: string; preview: string; confirm: string }[] = [];
+  try {
+    retireReceipts = readSetupWriterLaunchers(options.home, { reportStale: true }).flatMap(row => {
+      if (!row.staleReceipt || !isAdmittedSuitePlacementWriter(options.home, row.root)) return [];
+      const cwd = row.staleReceipt.workspace ? `cd ${shellQuote(row.staleReceipt.workspace)} && ` : "";
+      const preview = `${cwd}AMEM_HOME=${shellQuote(options.home)} amem setup ${row.target} --retire-receipt`;
+      return [{ target: row.target, preview, confirm: `${preview} --confirm` }];
+    });
+  } catch { /* Writer verification reports an unavailable receipt inventory. */ }
+  const advice = retireReceipts.length ? { retireReceipts } : {};
   const result = placementWriterVerification(options.home, fileURLToPath(new URL("../../", import.meta.url)));
-  if (result.refusal) return { status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
-  if (result.unverified) return { status: "unavailable", reason: result.unverified };
+  if (result.refusal) return { ...advice, status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
+  if (result.unverified) return { ...advice, status: "unavailable", reason: result.unverified };
   if (options.writerDiscovery) {
     // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
     const { listPlacementWriters, omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
     let liveOutside: string[] = [];
     try { const listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
-      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root)); } catch { /* discovery proves nothing */ }
-    if (liveOutside.length) return { status: "attention", writers: result.writers, liveOutside,
+      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
+        .filter(root => !isAdmittedSuitePlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
+    if (liveOutside.length) return { ...advice, status: "attention", writers: result.writers, liveOutside,
       reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
   }
-  return { status: "ok", writers: result.writers };
+  return { ...advice, status: "ok", writers: result.writers };
 }
 
 function policySection(options: DoctorOptions): Section {

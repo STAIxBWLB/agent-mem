@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+- Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. N-1 (0.53.0) reads the same receipt and placement formats, including after a receipt is removed. Refs #807.
+
 ### Fixed
 
 - Sync placement checkpoint, realm admission, writer renewal and the sync-run checkpoint wait up to 120 seconds for busy placement locks, retrying the whole lock set every 1 to 3 seconds and holding nothing between attempts, instead of refusing on the first miss. The busy refusal text is unchanged. Refs #805.
@@ -35,6 +37,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **CLI.** New are `amem show <full-id>... --json --read-only` and the opt-in paging flags `--limit`, `--after` and `--since` on `amem project export <key> --format jsonl --read-only`; a paged trailer adds an optional `next` cursor only while more live, policy-admitted notes remain, and the final page omits it. Without paging flags the read-only export keeps its output, and its `bounds` remedy now names the paged form. Plain `amem gc` adds a retired-index preview, and `amem gc --confirm` also reclaims the eligible files. Setup labels for Gemini, OpenCode and Antigravity changed wording only.
 - **Sync and doctor.** Sync is unchanged. `amem doctor --json` and `amem usage --json` add a `retiredIndexes` section with eligible file counts, bytes and notices. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
 - **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
+
+- Admit verified agent-suite writer installs at or above the applicable format floors without a placement writer revision per upgrade. Migration dry-run prints the exact apply command for a complete renewal candidate. The 0.52.x CLI and hosts still require exact roots and can read the same placement storage. Refs #804.
 
 ## 0.52.0
 

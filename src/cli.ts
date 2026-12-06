@@ -636,6 +636,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return [`amem skills export: ${report.root}${report.linkedFrom ? ` (linked from ${report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)].join("\n");
   }
   if (parsed.path[0] === "setup") {
+    if (options["--retire-receipt"] === true) {
+      const { retireSetupReceipt, SETUP_TARGETS } = await import("./setup.ts");
+      const target = SETUP_TARGETS.find(item => item === parsed.positionals[0])!;
+      const result = retireSetupReceipt(target, { env: context.env, cwd: context.cwd, confirm: options["--confirm"] === true });
+      if (options["--json"] === true) return JSON.stringify(result, null, 2);
+      if (result.state === "eligible") return `The ${target} setup receipt names a removed install and agent-suite wiring is verified.\nTo retire it, run ${result.confirmCommand}`;
+      return result.state === "retired" ? `Retired the ${target} setup receipt.` : `No ${target} setup receipt found.`;
+    }
     if (options["--refresh"] === true) {
       const { refreshAgyWorkspaces, agyRefreshText, setupMemoryHome } = await import("./setup.ts");
       const mode = options["--apply"] === true ? "apply" : "preview", env = context.env ?? process.env;
@@ -916,6 +924,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const { activateSyncPlacement } = await import("./memory/sync-placement-activation.ts");
       const result = await activateSyncPlacement({ memoryDir:memoryHome(),mode:options["--abandon"]?"abandon":mode as "dry-run"|"apply"|"resume",
         writerRoots:repeated(argv,"--writer-root"),ownRoot:fileURLToPath(new URL("..",import.meta.url)),
+        ...(mode === "dry-run" ? { writerDiscovery: placementDiscovery(context) } : {}),
         authorize:()=>true });
       // #732: warn (never refuse) when --writer-root omits a root a running process loads.
       const writerRoots = repeated(argv,"--writer-root"), listingModule = writerRoots.length && (mode === "dry-run" || mode === "apply") && !options["--abandon"] ? await import("./memory/sync-placement-writer-listing.ts") : undefined;
@@ -927,7 +936,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const writerBound = (result as { writers?: { refusal?: { cause?: unknown }; message?: unknown } }).writers;
       const boundLine = writerBound?.refusal?.cause === "bound" && typeof writerBound.message === "string" ? `${writerBound.message}\n` : "";
       const liveLine = listingModule && omittedLive.length ? `${listingModule.omittedLiveRootsText(omittedLive)}\n` : "";
-      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(result,null,2)}`;
+      const { applyCommand, ...receipt } = result as Record<string, unknown>;
+      const applyLine = typeof applyCommand === "string" ? `\n${applyCommand}\n` : "";
+      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(receipt,null,2)}${applyLine}`;
     }
     const common = { memoryDir: memoryHome(), ...(options["--generation"] ? { generation: String(options["--generation"]) } : {}), authorizedPerson: true, tty: true };
     if (options["--public-prune-view"] === true) {

@@ -1,5 +1,6 @@
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { realPath } from "./memory/platform.ts";
 import type { SetupEnvironment } from "./setup-paths.ts";
 import type { ConfigImage } from "./setup-owned.ts";
@@ -41,14 +42,49 @@ export const resolvedPath = (path: string): string | undefined => {
   try { return realPath(path); } catch { return undefined; }
 };
 
+function suiteLauncherStore(executable: string): string | undefined {
+  // The direct CLI can select a store from its environment. The managed launcher belongs to its own store.
+  if (basename(executable) !== ".asuite-launcher" || basename(dirname(executable)) !== "bin"
+    || !lstatSync(executable, { throwIfNoEntry: false })?.isFile()) return undefined;
+  try { accessSync(executable, constants.X_OK); } catch { return undefined; }
+  return dirname(dirname(executable));
+}
+
+/** Read suite-owned installation evidence for the exact measured package, including nested release bundles. */
+export function suiteWriterReceipt(root: string, version: string, env: SetupEnvironment): string | undefined {
+  try {
+    const configured = env.AGENT_SUITE_HOME?.trim() || join(env.AGENTHUB_HOME?.trim() || join(homedir(), ".agenthub"), "suite");
+    if (!isAbsolute(configured)) return;
+    const store = realPath(configured), info = lstatSync(store);
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) return;
+    const launcher = join(store, "bin", ".asuite-launcher");
+    const launcherInfo = lstatSync(launcher);
+    if (realPath(launcher) !== launcher || suiteLauncherStore(launcher) !== store
+      || launcherInfo.uid !== info.uid || (launcherInfo.mode & 0o022) !== 0) return;
+    const [pkgs, tool, release, ...packagePath] = relative(store, root).split(sep);
+    if (pkgs !== "pkgs" || !tool || !/^[a-z0-9][a-z0-9_-]*$/.test(tool)
+      || !release || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(release)
+      || packagePath.slice(-3).join("/") !== "node_modules/@staix/agent-mem" || realPath(root) !== root) return;
+    const install = join(store, "pkgs", tool, release);
+    if (realPath(install) !== install) return;
+    const receiptPath = join(install, ".suite.json"), receiptInfo = lstatSync(receiptPath);
+    if (receiptInfo.uid !== info.uid || (receiptInfo.mode & 0o022) !== 0) return;
+    const image = readSuiteConfigImage(receiptPath, 1024 * 1024);
+    if (typeof image === "string" || image.bytes === null) return;
+    const receipt: unknown = JSON.parse(Buffer.from(image.bytes, "base64").toString("utf8"));
+    if (!plain(receipt) || receipt.version !== release || typeof receipt.source !== "string" || !receipt.source
+      || typeof receipt.tree_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(receipt.tree_sha256)
+      || !plain(receipt.resolved_versions) || receipt.resolved_versions[packagePath.join("/")] !== version) return;
+    return image.bytes;
+  } catch { return undefined; }
+}
+
 export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher = false): string | undefined {
   const executable = isAbsolute(shim) ? resolvedPath(shim)
     : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
   if (!executable || basename(dirname(executable)) !== "bin") return undefined;
   if (requireManagedLauncher) {
-    // Only the suite launcher ties the shim to its own store. The direct CLI can select a store from its environment.
-    if (basename(executable) !== ".asuite-launcher" || !lstatSync(executable, { throwIfNoEntry: false })?.isFile()) return undefined;
-    try { accessSync(executable, constants.X_OK); } catch { return undefined; }
+    if (suiteLauncherStore(executable) === undefined) return undefined;
   }
   // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
   // Use a suite-published layout version or resolver file when that layout changes.
