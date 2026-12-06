@@ -4,6 +4,7 @@ import { types } from "node:util";
 import { realPath } from "./memory/platform.ts";
 import { mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
+import { suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 
 /**
@@ -149,6 +150,8 @@ function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly
         suite.push({ receipt: value, name: file.name, entry: runtime.entry, root: suiteRoot });
         continue;
       }
+      // The compatibility image is not evidence that the live suite-owned hooks follow the shim.
+      if (!recordedOnly && suiteReceiptRuntime(target, value.changes[0]!)) fail("unavailable");
       // #520: only a positively identified ENOENT/ENOTDIR for the recorded root names its setup target; a non-directory,
       // a permission error and every other unreadable state stay anonymous.
       let root: string;

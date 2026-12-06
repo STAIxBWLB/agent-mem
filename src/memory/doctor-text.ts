@@ -134,11 +134,19 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const entries = Object.entries(report.sections) as [keyof DoctorReport["sections"], Section & { hint?: string; reason?: string }][];
   const count = (status: SectionStatus) => entries.filter(([, section]) => section.status === status).length;
   const findings: Finding[] = [];
+  const retireReceipts = report.sections.writers?.retireReceipts;
+  const retiring = new Set(Array.isArray(retireReceipts) ? retireReceipts.map(row => row.target) : []);
   for (const [name, item] of entries) {
     if (name === "writers" && item.status === "attention") findings.push(writerFinding(item));
     if (name === "writers" && Array.isArray(item.retireReceipts))
       for (const row of item.retireReceipts as { target: string; preview: string; confirm: string }[])
         findings.push({ text: `the ${row.target} setup receipt names a removed install and agent-suite wiring is verified`, next: [row.preview, row.confirm] });
+    if (name === "setup" && Array.isArray(item.suiteApplyTargets)) {
+      for (const target of item.suiteApplyTargets) {
+        if (!retiring.has(target)) findings.push({ text: `${target}: update agent-suite capture hooks or their setup receipt`,
+          next: [`amem setup ${target}`, `amem setup ${target} --apply`] });
+      }
+    }
     // #659: a stale acon plugin manifest is refreshed by its own setup command.
     if (name === "setup" && Array.isArray(item.entries) && (item.entries as { target?: unknown; kind?: unknown }[]).some(entry => entry.target === "console" && entry.kind === "drift"))
       findings.push({ text: "the acon console plugin manifest is stale", next: ["amem setup console --apply"] });

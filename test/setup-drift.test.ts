@@ -383,7 +383,7 @@ async function suiteDoctor(f: ReturnType<typeof fixture>) {
     openCurated: base => new MemoryStore({ memoryDir: base, deferPromotions: true }) });
 }
 
-test("doctor accepts a suite shim and current hooks that resolve to the receipted install", async () => {
+test("doctor accepts aligned suite wiring and names the pre-suite receipt update", async () => {
   for (const bare of [false, true]) {
     const { f } = suiteFixture(bare);
     const cwd = join(f.root, "repo");
@@ -402,11 +402,13 @@ test("doctor accepts a suite shim and current hooks that resolve to the receipte
     } finally {
       for (const [key, value] of Object.entries(prior)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
-    expect(JSON.parse(output).sections.setup).toMatchObject({ status: "ok", entries: [] });
+    expect(JSON.parse(output).sections.setup).toMatchObject({ status: "attention", entries: [
+      expect.objectContaining({ entry: "receipt", kind: "review-needed", reason: expect.stringContaining("amem setup claude --apply") }),
+    ] });
   }
 });
 
-test("a suite upgrade reports both the shim and current hook mismatches without a standalone repair", async () => {
+test("a suite upgrade reports both mismatches and names the suite-aware receipt update", async () => {
   const { f, config, current, install } = suiteFixture();
   install("0.46.0");
   rmSync(current);
@@ -417,10 +419,10 @@ test("a suite upgrade reports both the shim and current hook mismatches without 
     expect.objectContaining({ entry: "hooks.SessionStart", kind: "drift", reason: expect.stringContaining("agent-suite manages MCP") }),
   ]) });
   const { doctorText } = await import("../src/memory/doctor-text.ts");
-  expect(doctorText(report)).not.toContain("amem setup claude --apply");
+  expect(doctorText(report)).toContain("amem setup claude --apply");
   rmSync(dirname(dirname(f.entry)), { recursive: true });
   report = await suiteDoctor(f);
-  expect(doctorText(report)).not.toContain("amem setup claude --apply");
+  expect(doctorText(report)).toContain("amem setup claude --apply");
 
   put(config.settingsPath, config.settings);
   rmSync(join(f.memory, "setup", "claude.json"));

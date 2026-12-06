@@ -7,7 +7,7 @@ import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-wri
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
-import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry } from "./setup-suite-wiring.ts";
+import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
 import { HOOK_EVENTS } from "./hook-contract.ts";
 import { realPath } from "./memory/platform.ts";
@@ -32,6 +32,7 @@ export interface SetupDriftReport {
   entries: SetupDriftEntry[];
   reason?: string;
   suiteManagedTargets?: SetupTarget[];
+  suiteApplyTargets?: SetupTarget[];
 }
 
 interface ReceiptChange { key: string; path: string; before: ConfigImage; after: ConfigImage }
@@ -250,7 +251,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
   try { resolved = resolveSetupPaths(env, undefined, root); }
   catch { return { status: "unavailable", checked: 0, entries: [], reason: "setup paths could not be resolved" }; }
   const entries: SetupDriftEntry[] = [], budget = { remaining: READ_BYTES };
-  const suiteManagedTargets: SetupTarget[] = [];
+  const suiteManagedTargets: SetupTarget[] = [], suiteApplyTargets: SetupTarget[] = [];
   let checked = 0, unavailable = false, anyReceipt = false;
   for (const target of Object.keys(resolved.paths) as SetupTarget[]) {
     const expectedPaths = resolved.paths[target];
@@ -293,10 +294,15 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
     if (!options.inspectUnreceipted) inspectMcp();
     // #520: flag a missing recorded install while keeping doctor independent of placement writer selection.
     // The entry names the target and receipt phase only: the recorded path, version and command text are never diagnostics.
+    const activeSuiteRoot = shim ? suiteAmemRoot(shim, env, installVersion) : undefined;
+    const suiteApply = `agent-suite manages MCP; run amem setup ${target} --apply to update the setup receipt and hooks`;
+    let suiteOwned = false;
+    try { suiteOwned = !!suiteReceiptRuntime(target, receipt.changes[0]!); } catch { /* Diagnosed at the MCP comparison. */ }
     const install = installMissing(target, receipt.changes[0]!.after);
     if (install) {
       const finding = installEntry(target, "setup receipt", install);
-      if (shim) finding.reason = "agent-suite manages MCP; the applied setup receipt install could not be verified; review the receipt and agent-suite installation";
+      if (shim) finding.reason = activeSuiteRoot ? suiteApply
+        : "agent-suite manages MCP; its active amem install could not be verified";
       entries.push(finding);
       if (install === "unavailable") unavailable = true;
     }
@@ -319,18 +325,19 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           const expected = mcpRecord(target, change.after);
           if (expected === undefined) throw Error("receipt has no MCP registration");
           if (shim) {
-            const active = suiteAmemRoot(shim, env, installVersion);
             const recorded = receiptEntry && resolvedPath(dirname(dirname(receiptEntry)));
-            if (!active) {
+            if (!activeSuiteRoot) {
               entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install could not be verified", "unavailable"));
               unavailable = true;
-            } else if (active !== recorded) {
-              entries.push(entry(target, change.path, name, "agent-suite manages MCP; its active amem install differs from the setup receipt; review the active install with agent-suite", "drift"));
+            } else if (activeSuiteRoot !== recorded) {
+              entries.push(entry(target, change.path, name, `agent-suite manages MCP; its active amem install differs from the setup receipt; run amem setup ${target} --apply to update the receipt and hooks`, "drift"));
+            } else if (!suiteOwned) {
+              entries.push(entry(target, receiptPath, "receipt", suiteApply, "review-needed"));
             }
           } else if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
         } catch { entries.push(entry(target, change.path, name, "managed MCP registration could not be checked", "unavailable")); unavailable = true; }
       }
-      const hookDrift = shim ? "managed hook is missing or changed; agent-suite manages MCP, so review the hook and agent-suite installation" : "managed hook is missing or changed";
+      const hookDrift = shim ? `managed hook is missing or changed; agent-suite manages MCP; run amem setup ${target} --apply to update the hooks` : "managed hook is missing or changed";
       const hasHookSurface = (target === "qwen" || target === "gemini") && change.key === `${target}:0` || target === "claude" && change.key === `${target}:1` || target === "codex" && change.key === `${target}:1` || target === "kimi" && change.key === `${target}:1`;
       if (hasHookSurface) {
         try {
@@ -370,6 +377,8 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
         } catch { entries.push(entry(target, configPath, "hooks.state", "Codex hook trust could not be checked safely", "unavailable")); unavailable = true; }
       }
     }
+    if (activeSuiteRoot && (!suiteOwned || entries.some(row => row.target === target && row.kind === "drift")))
+      suiteApplyTargets.push(target);
   }
   // #520: placement sync reads every `agy-<hash>.json` under setup/, so another workspace's receipt whose install is gone
   // blocks it too. Only that receipt and its launcher root are read; the other workspace's native files are never opened.
@@ -401,5 +410,5 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
   if (typeof plugin === "object") { if (plugin.kind === "unavailable") unavailable = true; entries.push(plugin); }
   const status: SetupDriftStatus = entries.some(value => value.kind === "drift" || value.kind === "review-needed") ? "attention"
     : unavailable ? "unavailable" : anyReceipt ? "ok" : "skipped";
-  return { status, checked, entries, ...(suiteManagedTargets.length ? { suiteManagedTargets } : {}), ...(!anyReceipt && !entries.length ? { reason: "no applied setup receipts found" } : {}) };
+  return { status, checked, entries, ...(suiteManagedTargets.length ? { suiteManagedTargets } : {}), ...(suiteApplyTargets.length ? { suiteApplyTargets } : {}), ...(!anyReceipt && !entries.length ? { reason: "no applied setup receipts found" } : {}) };
 }

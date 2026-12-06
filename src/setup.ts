@@ -1,3 +1,5 @@
+import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
+import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
 import { isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
 import { installSkills, skillRoot, type SkillInstallReport } from "./skills-install.ts";
@@ -5,11 +7,11 @@ import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
 import { configuredPolicy } from "./memory/config.ts";
 import { SETUP_CONFIG_BYTES, updateTomlArray } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, type ConfigImage } from "./setup-owned.ts";
+import { amemCaptureCommand, amemCaptureHooks, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { opencodeServer } from "./setup-opencode.ts";
 import { assertGeminiHome, assertGeminiRuntime, GEMINI_REMOVE, geminiAddCommand } from "./setup-gemini.ts";
 import { resolveSetupPaths, opencodeConfigRoot } from "./setup-paths.ts";
-import { JCODE_CAPTURE_EVENTS, putJcodeHooks } from "./setup-jcode.ts";
+import { JCODE_CAPTURE_EVENTS, jcodeHookCommands, putJcodeHooks } from "./setup-jcode.ts";
 /** jcode parses hook command lines shell-style and runs them directly (no shell), so single quotes group each path. */
 const jcodeHookCommand = (bun: string, entry: string) => `${quote(bun)} --smol ${quote(entry)} hook jcode`;
 import { spawnSync } from "node:child_process";
@@ -61,7 +63,7 @@ export type SetupSkillResult = { target: SetupTarget; report?: SkillInstallRepor
 export interface SetupPlan {
   skills?: SetupSkillResult[];
   targets: SetupTarget[]; mode: "preview" | "apply" | "undo"; root?: InstallRoot;
-  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string }[];
+  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string; suiteManaged?: { hooksCurrent: boolean; receiptUpdate?: true } }[];
   notes: string[];
   /** #551, additive: the placement-inventory warning, repeated on the apply receipt so `--apply` shows it too. */
   placementWriter?: string;
@@ -167,7 +169,7 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
   let geminiHook: boolean | undefined;
   return { env, home, paths, legacyPaths, redirects, bun, entry, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
     /** #647 D2: the SessionEnd hook carries transcript_path from Gemini CLI 0.67.0; older versions get MCP only. Probed once, lazily. */
-    get geminiHook(): boolean {
+    geminiHook(): boolean {
       if (geminiHook === undefined) geminiHook = geminiHookSupported(options.geminiVersion !== undefined ? options.geminiVersion : options.native ? null : probeGeminiVersion(env));
       return geminiHook;
     } };
@@ -248,7 +250,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -264,7 +266,7 @@ function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRunt
   return value;
 }
 function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): PlannedHook[] {
-  if (target === "gemini") return c.geminiHook ? [{ event: "SessionEnd", command: `${quote(c.bun)} --smol ${quote(c.entry)} ingest gemini --hook-input --json`, timeout: GEMINI_HOOK_TIMEOUT_MS }] : [];
+  if (target === "gemini") return c.geminiHook() ? [{ event: "SessionEnd", command: `${quote(c.bun)} --smol ${quote(c.entry)} ingest gemini --hook-input --json`, timeout: GEMINI_HOOK_TIMEOUT_MS }] : [];
   if (target === "jcode") return JCODE_CAPTURE_EVENTS.map(event => ({ event, command: jcodeHookCommand(c.bun, c.entry), timeout: 1 }));
   if (target === "opencode" || target === "agy") return [];
   const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
@@ -309,6 +311,21 @@ function placementWriterInventoryNote(root: string, home: string, repairing = fa
   // #551 AC2: the suggested argument is shell-quoted, so a root with a space, a quote or a shell metacharacter stays one argument.
   return `WARNING: this install root is outside the active placement writer inventory, so placement sync stops in writer verification once setup registers it. Renew the inventory with the person while sessions keep running. Run amem migrate --sync-placement --dry-run --writer-root ${quote(canonical)}, adding --writer-root for every other install root, then use --apply with the same roots. If the live window needs compaction, save the preview with amem migrate --sync-placement --checkpoint --writer-root ${quote(canonical)} --out checkpoint-plan.json, adding the same other roots, and confirm with amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json. Rerun setup after renewal. Setup writes no inventory entry and never refuses on this alone.`;
 }
+function suiteBinding(c: ReturnType<typeof context>, target: SetupTarget, image = read(c.paths[target][0]!)) {
+  // Preserve the setup format refusals when this ownership probe runs before ordinary planning.
+  if (target === "codex") toml(Buffer.from(image.bytes ?? "", "base64").toString("utf8"));
+  else if (target !== "agy" && target !== "jcode") json(image);
+  const shim = suiteAmemShim(mcpRecord(target, image), target);
+  if (!shim) return;
+  try {
+    const entry = suiteAmemCurrentEntry(shim, { ...c.env, PATH: c.env.PATH ?? process.env.PATH }, installVersion);
+    return { shim, entry: entry && lstatSync(entry, { throwIfNoEntry: false })?.isFile() ? entry : undefined };
+  } catch { return { shim, entry: undefined }; }
+}
+
+// refusal-by-design: world-action The active shim must resolve to an installed package before setup can plan safe hook commands.
+const UNVERIFIED_SUITE = "agent-suite manages MCP and skills, but its active amem install could not be verified. Run amem doctor to inspect it";
+
 export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", options: SetupContext = {}): SetupPlan {
   if (target !== "all" && !SETUP_TARGETS.includes(target as SetupTarget)) throw Error("usage: amem setup claude|codex|kimi|pi|qwen|jcode|opencode|gemini|agy|all [--apply|--undo]");
   const targets: SetupTarget[] = target === "all" ? [...SETUP_ALL_TARGETS] : [target as SetupTarget];
@@ -318,6 +335,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   if (targets.includes("opencode") && (target === "opencode" || available(c, "opencode", options))) assertOpencodeLayout(c, mode);
   if (targets.includes("gemini") && (target === "gemini" || available(c, "gemini", options))) assertGeminiHome(c.env);
   if (mode !== "undo" && targets.includes("gemini")) assertGeminiRuntime(c.bun, c.entry);
+  const suite = new Map(targets.map(target => [target, suiteBinding(c, target)]));
   const pluginNotes: string[] = [];
   for (const row of c.redirects.filter(row => targets.includes(row.target))) {
     pluginNotes.push(`${row.target}: ${row.from} -> ${row.to}. ${row.reason}; start a new Orca session to receive the change.`);
@@ -339,16 +357,33 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
     pluginNotes.push(`Antigravity MCP is pinned to this repository only: ${c.workspace.root}. Restart the CLI/IDE and use one workspace; no global or plugin definitions are replaced, and same-name definitions elsewhere are unsupported. Native capture is unavailable; no hooks are installed. Only strict JSON is supported; JSONC is refused. Native TUI/IDE presence and live behavior are unverified; availability means this direct configuration operation is supported.`);
     if (!c.workspace.ignored) pluginNotes.push("WARNING: .agents/mcp_config.json is not Git-ignored; it contains absolute local paths. Setup will refuse it if it becomes tracked.");
   }
-  if (c.root) pluginNotes.push(`Registers the install root ${c.root.path} (amem ${c.root.version}) for hooks and MCP; current registrations change only on --apply.`);
+  if (c.root && targets.some(target => !suite.get(target))) pluginNotes.push(`Registers the install root ${c.root.path} (amem ${c.root.version}) for hooks and MCP; current registrations change only on --apply.`);
   // #551: the root this plan registers may not be in the home's active placement inventory, which stops sync in writer verification.
   let repairing = false;
   try { repairing = mode !== "undo" ? readSetupWriterLaunchers(dirname(c.state), { recordedOnly: true }).some(row => row.state === "missing" && targets.includes(row.target)) : false; } catch { repairing = false; }
-  const placementWriter = placementWriterInventoryNote(c.root?.path ?? fileURLToPath(new URL("..", import.meta.url)), dirname(c.state), repairing);
+  const placementWriter = targets.some(target => !suite.get(target) && available(c, target, options))
+    ? placementWriterInventoryNote(c.root?.path ?? fileURLToPath(new URL("..", import.meta.url)), dirname(c.state), repairing)
+    : undefined;
   if (placementWriter) pluginNotes.push(placementWriter);
   if (target === "all") pluginNotes.push("Antigravity is repository-scoped and excluded from all; run amem setup agy explicitly inside its repository.");
   if (targets.includes("jcode")) pluginNotes.push("Launch Jcode with JCODE_DISABLE_CLAUDE_MCP=1 and without a same-name project override: imported Claude stdio entries can replace this private amem binding with a shared daemon-cwd server. Use a new workspace-bound session when changing projects.");
-  const skills = mode === "undo" ? [] : skillResults(c, targets.filter(target => available(c, target, options)), "preview", mode);
+  const skills = mode === "undo" ? [] : skillResults(c, targets.filter(target => !suite.get(target) && available(c, target, options)), "preview", mode);
   return { targets, mode, ...(skills.length ? { skills } : {}), ...(c.root ? { root: c.root } : {}), ...(placementWriter ? { placementWriter } : {}), actions: targets.map(target => {
+    const managed = suite.get(target);
+    if (managed) {
+      const files = c.paths[target], availableClient = available(c, target, options);
+      const hooks = managed.entry && mode !== "undo" ? plannedHooks({ ...c, entry: managed.entry }, target) : [];
+      const prepared = managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
+      const hooksCurrent = !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
+      const state = !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
+        : hooksCurrent ? "current (agent-suite manages MCP and skills)" : "hook changes needed (agent-suite manages MCP and skills)";
+      const receiptUpdate = !!prepared && !prepared.unchanged;
+      if (receiptUpdate) pluginNotes.push(`${target}: apply records the suite-managed wiring in the setup receipt.`);
+      return { target, available: availableClient, files, receipt: journal(c, target), ...(target === "agy" ? { cwd: c.workspace!.root } : {}),
+        registration: null, lifecycle: mode === "undo" ? "restore setup-owned hooks" : lifecycle(target, hooks),
+        hooks: hooksCurrent ? [] : hooks,
+        mcpChange: "unchanged" as const, commands: [], state, suiteManaged: { hooksCurrent, ...(receiptUpdate ? { receiptUpdate: true as const } : {}) } };
+    }
     const receipted = receipt(c, target, false), files = mode === "undo" && receipted ? receipted.changes.map(change => change.path) : c.paths[target];
     for (const file of files) read(file);
     const stale = mode !== "undo" && !!receipted && staleReceipt(target, receipted);
@@ -522,28 +557,36 @@ function setReceiptAside(file: string): void {
   if (lstatSync(aside, { throwIfNoEntry: false })) throw Error("setup is busy; retry after the active setup exits");
   renameSync(file, aside); const parent = openSync(dirname(file), constants.O_RDONLY); try { fsyncSync(parent); } finally { closeSync(parent); }
 }
-interface Prepared { value: Receipt; expected: Image[]; unchanged: boolean; setAside?: string }
+interface Prepared { value: Receipt; expected: Image[]; publish: Image[]; unchanged: boolean; setAside?: string }
 function restoreChange(value: Receipt, change: Change, index: number, live: Image): Image {
+  const suiteOwnsMcp = index === 0 && !!suiteReceiptRuntime(value.target, value.changes[0]!);
+  const restore = (before: Image, after: Image, current: Image) =>
+    restoreOwned(value.target, index, before, after, current, suiteOwnsMcp);
   const start = value.phase === "prepared" && change.start && !sameImage(change.start, change.before) ? change.start : undefined;
   if (start) {
     const newest = managedAfter(value.target, index, change.before, change.after, live), previous = managedAfter(value.target, index, change.before, start, live);
-    if (newest && previous) return restoreOwned(value.target, index, change.before, start, restoreOwned(value.target, index, change.before, change.after, live));
-    if (previous) return restoreOwned(value.target, index, change.before, start, live);
-    if (newest) return restoreOwned(value.target, index, change.before, change.after, live);
+    if (newest && previous) return restore(change.before, start, restore(change.before, change.after, live));
+    if (previous) return restore(change.before, start, live);
+    if (newest) return restore(change.before, change.after, live);
   }
-  return restoreOwned(value.target, index, change.before, change.after, live);
+  return restore(change.before, change.after, live);
 }
-function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: SetupContext): Prepared {
+function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: SetupContext, suiteEntry?: string): Prepared {
+  if (suiteEntry) c = { ...c, entry: suiteEntry };
   if (target === "jcode") assertJcodeRuntime(c);
   if (target === "opencode") assertOpencodeLayout(c, "apply");
   if (target === "gemini") assertGeminiHome(c.env);
-  let prior = receipt(c, target, false), setAside: string | undefined;
+  const recorded = receipt(c, target, false);
+  let prior = recorded && !!suiteReceiptRuntime(target, recorded.changes[0]!) === !!suiteEntry ? recorded : undefined;
+  let setAside: string | undefined;
   if (prior && staleReceipt(target, prior)) {
     if (!options.adoptCurrent) throw Error(STALE_RECEIPT);
     // Adopt the live wiring through the receipt-less path (#238); the receipt is set aside only when this target publishes.
     setAside = journal(c, target); prior = undefined;
   }
   const expected = c.paths[target].map(path => read(path));
+  const binding = suiteBinding(c, target, expected[0]);
+  if (!!suiteEntry !== !!binding || suiteEntry && binding?.entry !== suiteEntry) throw Error("setup configuration changed during preparation");
   // Only a same-file before-image can restore a target. A newly authoritative personal source owns its current bytes.
   // Mapped per current path: a pre-#203 jcode receipt covers mcp.json only, so config.toml starts from its live image.
   const restored = c.paths[target].map((path, index) => { const change = prior?.changes[index];
@@ -553,19 +596,41 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
   const surface = HOOK_SURFACE[target], currentCapture = plannedHooks(c, target)[0]?.command ?? "";
   // The restored baseline can carry an orphan back from the prior receipt's before-image: retire strays from both images (#512).
   const strays = surface === undefined ? [] : [...new Set([...strayCaptures(target, expected[surface]!, currentCapture), ...strayCaptures(target, restored[surface]!, currentCapture)].map(row => row.command))];
-  if (!strays.length && prior?.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => managedAfter(target, index, change.before, change.after, expected[index]!))) return { value: prior, expected, unchanged: true };
+  if (!suiteEntry && !strays.length && prior?.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => managedAfter(target, index, change.before, change.after, expected[index]!))) return { value: prior, expected, publish: expected, unchanged: true };
   const changes: Change[] = c.paths[target].map((path, i) => ({ key: `${target}:${i}`, path, before: restored[i]!, after: restored[i]!, start: expected[i]! }));
-  const previousMcp = prior?.changes[0];
+  const previousMcp = (suiteEntry ? recorded : prior)?.changes[0];
   const previous = previousRuntimes(target, [expected[0]!, ...(previousMcp && previousMcp.path === c.paths[target][0] ? [previousMcp.before, previousMcp.after, ...(previousMcp.start ? [previousMcp.start] : [])] : [])], c.bun, c.entry);
+  if (suiteEntry && (target === "claude" || target === "jcode")) {
+    const hooks = [expected[1]!, restored[1]!].flatMap(image =>
+      target === "jcode" ? jcodeHookCommands(image) : setupHookCommands(target, image));
+    for (const { event, command } of hooks) {
+      const args = setupCommandTokens(command);
+      const bun = args?.[0], entry = args?.[2];
+      if (args && bun && entry && isAbsolute(bun) && isAbsolute(entry) && entry.endsWith("/@staix/agent-mem/bin/amem.js")
+        && entry !== c.entry && args.length === 5 && args[1] === "--smol" && args[3] === "hook"
+        && (target === "jcode" ? args[4] === "jcode" : args[4] === event && (HOOK_EVENTS as readonly string[]).includes(event))
+        && !previous.some(row => row.bun === bun && row.entry === entry)) previous.push({ bun, entry });
+    }
+  }
   const oldLaunches = previous.map(runtime => `${quote(runtime.bun)} --smol ${quote(runtime.entry)}`);
-  const staging = mkdtempSync(join(realPath(tmpdir()), "amem-setup-"));
+  let staging: string | undefined;
   try {
-    const { env, staged } = stagingEnvironment(c, target, options, staging);
-    for (let i = 0; i < changes.length; i++) if (expected[i]!.bytes !== null) write(staged.paths[target][i]!, expected[i]!);
-    const argv = command(target, c.bun, c.entry);
-    if (argv && prior?.intent === intent(c, target)) {
+    const argv = suiteEntry ? null : command(target, c.bun, c.entry);
+    if (suiteEntry) {
+      // Suite owns MCP, including when a hook shares this file. Only reapply hook edits to the live record.
+      if (target === "qwen" || target === "gemini") {
+        const liveMcp = mcpRecord(target, expected[0]!);
+        if (!isDeepStrictEqual(mcpRecord(target, changes[0]!.before), liveMcp))
+          changes[0]!.before = putMcpRecord(target, changes[0]!.before, liveMcp);
+        changes[0]!.after = changes[0]!.before;
+      } else changes[0]!.after = changes[0]!.before = expected[0]!;
+    }
+    else if (argv && prior?.intent === intent(c, target)) {
       changes[0]!.after = putMcpRecord(target, changes[0]!.before, mcpRecord(target, prior.changes[0]!.after));
     } else if (argv) {
+      staging = mkdtempSync(join(realPath(tmpdir()), "amem-setup-"));
+      const { env, staged } = stagingEnvironment(c, target, options, staging);
+      for (let i = 0; i < changes.length; i++) if (expected[i]!.bytes !== null) write(staged.paths[target][i]!, expected[i]!);
       if (!options.native) verifyNativeMcp(target, env, staging);
       const text = expected[0]!.bytes === null ? "" : Buffer.from(expected[0]!.bytes!, "base64").toString("utf8");
       const document = target === "codex" ? toml(text) : json(expected[0]!);
@@ -612,7 +677,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     } else if (target === "jcode") {
       // Shared native pools use the daemon cwd; amem must bind the calling session's project.
       changes[0]!.after = putMcpRecord(target, changes[0]!.before, { command: c.bun, args: ["--smol", c.entry, "mcp"], shared: false });
-      changes[1]!.after = putJcodeHooks(changes[1]!.before, jcodeHookCommand(c.bun, c.entry), previous.map(runtime => jcodeHookCommand(runtime.bun, runtime.entry)));
+
     } else if (target === "opencode") {
       // `opencode mcp add` is interactive for local servers and has no remove; edit the owned entry directly.
       changes[0]!.after = putMcpRecord(target, changes[0]!.before, opencodeServer(c.bun, c.entry));
@@ -621,13 +686,14 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       servers.amem = { command: c.bun, args: ["--smol", c.entry, "mcp"] }; document.mcpServers = servers;
       changes[0]!.after = objectImage(document, changes[0]!.before);
     }
+    if (target === "jcode") changes[1]!.after = putJcodeHooks(changes[1]!.before, jcodeHookCommand(c.bun, c.entry), previous.map(runtime => jcodeHookCommand(runtime.bun, runtime.entry)));
     const capture = (kind: string) => `${quote(c.bun)} --smol ${quote(c.entry)} ingest ${kind} --json`;
     if (target === "claude") changes[1]!.after = hookDocument(changes[1]!.before, HOOK_EVENTS, event => `${quote(c.bun)} --smol ${quote(c.entry)} hook ${event}`, 1, event => oldLaunches.map(launch => `${launch} hook ${event}`));
     if (target === "codex") changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
     // Qwen's user MCP and hooks share settings.json: publish and journal one combined image.
     if (target === "qwen") changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
     // #647: Gemini's MCP entry and SessionEnd hook share settings.json, like Qwen; one combined image is journaled.
-    if (target === "gemini" && c.geminiHook) changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => plannedHooks(c, "gemini")[0]!.command, GEMINI_HOOK_TIMEOUT_MS,
+    if (target === "gemini" && c.geminiHook()) changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => plannedHooks(c, "gemini")[0]!.command, GEMINI_HOOK_TIMEOUT_MS,
       () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
     if (target === "kimi") {
       const old = changes[1]!.before.bytes === null ? "" : Buffer.from(changes[1]!.before.bytes!, "base64").toString("utf8");
@@ -654,10 +720,32 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         && !strays.length) throw Error("Pi amem-session extension already exists and is not this setup's file; inspect it, move your changes to another extension file or remove it, then rerun setup");
       changes[1]!.after = image(content, changes[1]!.before.mode);
     }
+    if (suiteEntry) {
+      for (const [i, change] of changes.entries()) {
+        const live = expected[i]!;
+        if (sameImage(change.after, live)) continue;
+        const parse = target === "kimi" && i === 1 || target === "jcode" && i === 1
+          ? (value: Image) => toml(Buffer.from(value.bytes ?? "", "base64").toString("utf8")) : json;
+        if (target !== "pi" && change.after.bytes !== null && live.bytes !== null && isDeepStrictEqual(parse(change.after), parse(live))) change.after = live;
+      }
+    }
+    if (suiteEntry && prior?.phase === "applied" && prior.intent === intent(c, target)
+      && changes.every((change, i) => sameImage(change.after, expected[i]!)))
+      return { value: prior, expected, publish: expected, unchanged: true };
+    const publish = changes.map(change => change.after);
+    if (suiteEntry) {
+      // The strict placement receipt reader expects a generated launcher in after. Keep that
+      // compatibility image separate from the live bytes, which keep the suite shim.
+      const launcher = target === "opencode" ? opencodeServer(c.bun, suiteEntry)
+        : { command: c.bun, args: ["--smol", suiteEntry, "mcp"] };
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, launcher);
+    }
+    if (publish.some(after => after.bytes !== null && Buffer.from(after.bytes, "base64").byteLength > MAX))
+      throw Error("planned setup configuration exceeds the size bound; no configuration published");
     // Never publish an image that this installer's own read/undo boundary cannot reopen.
     if (changes.some(change => change.after.bytes !== null && Buffer.from(change.after.bytes, "base64").byteLength > MAX)) throw Error("planned setup configuration exceeds the size bound; no configuration published");
-    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, unchanged: false, ...(setAside ? { setAside } : {}) };
-  } finally { rmSync(staging, { recursive: true, force: true }); }
+    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
+  } finally { if (staging) rmSync(staging, { recursive: true, force: true }); }
 }
 function save(c: ReturnType<typeof context>, value: Receipt): void { write(journal(c, value.target), image(JSON.stringify(value) + "\n")); }
 function available(c: ReturnType<typeof context>, target: SetupTarget, options: SetupContext): boolean { return target === "agy" || !!options.native || Bun.which(target, { PATH: c.env.PATH ?? process.env.PATH }) !== null; }
@@ -711,7 +799,18 @@ function publishGuard(c: ReturnType<typeof context>, target: SetupTarget, option
 function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyResult {
   const c = contextForPlan(plan, options), skipped: { target: SetupTarget; reason: string }[] = [];
   const targets = plan.targets.filter(target => { if (available(c, target, options)) return true; if (plan.targets.length === 1) throw Error(`${target} CLI is not installed`); skipped.push({ target, reason: "CLI not installed" }); return false; });
-  const prepared = targets.map(target => prepare(c, target, options));
+  const managed = new Set<SetupTarget>();
+  const prepared = targets.map(target => {
+    const live = suiteBinding(c, target);
+    const planned = plan.actions.find(action => action.target === target)?.suiteManaged;
+    if (!!live !== !!planned) throw Error("setup configuration changed during preparation");
+    if (!live) return prepare(c, target, options);
+    if (!live.entry) throw Error(UNVERIFIED_SUITE);
+    managed.add(target);
+    const item = prepare(c, target, options, live.entry);
+    if (!isDeepStrictEqual(suiteBinding(c, target, item.expected[0]), live)) throw Error("setup configuration changed during preparation");
+    return item;
+  });
   for (const item of prepared) if (!item.unchanged) for (let i = 0; i < item.value.changes.length; i++) if (!sameImage(read(item.value.changes[i]!.path), item.expected[i]!)) throw Error("setup configuration changed during preparation");
   const applied: SetupTarget[] = [], unchanged: SetupTarget[] = [];
   for (const item of prepared) {
@@ -721,19 +820,28 @@ function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyR
     if (item.setAside) setReceiptAside(item.setAside);
     save(c, value);
     prepareCreatedDirectory(c, value);
-    for (let i = 0; i < value.changes.length; i++) { const change = value.changes[i]!; if (!sameImage(item.expected[i]!, change.after)) write(change.path, change.after, item.expected[i]!, publishGuard(c, value.target, options)); }
+    for (let i = 0; i < value.changes.length; i++) { const change = value.changes[i]!; if (!sameImage(item.expected[i]!, item.publish[i]!)) write(change.path, item.publish[i]!, item.expected[i]!, publishGuard(c, value.target, options)); }
     value.phase = "applied"; save(c, value); applied.push(value.target);
   }
-  const skills = skillResults(c, targets, "apply", "apply", plan.skills);
+  const skills = skillResults(c, targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "apply", "apply", plan.skills);
   return { applied, unchanged, ...(skills.length ? { skills } : {}), ...(skipped.length ? { skipped } : {}) };
 }
 /** Byte-exact for untouched files, otherwise remove/restore only this installer's owned entries. */
 function undoUnlocked(plan: SetupPlan, options: SetupContext = {}): { restored: SetupTarget[]; skills?: SetupSkillResult[] } {
-  const c = contextForPlan(plan, options), receipts = plan.targets.map(target => receipt(c, target, false)).filter((value): value is Receipt => !!value);
+  const c = contextForPlan(plan, options);
+  const managed = new Set(plan.targets.filter(target => suiteBinding(c, target)));
+  const receipts = plan.targets.map(target => receipt(c, target, false)).filter((value): value is Receipt => !!value);
+  for (const value of receipts) {
+    const suiteOwned = !!suiteReceiptRuntime(value.target, value.changes[0]!);
+    if (managed.has(value.target) && !suiteOwned) {
+      throw Error(`agent-suite manages MCP and skills; run amem setup ${value.target} --apply to update the setup receipt before undo`);
+    }
+    if (suiteOwned) managed.add(value.target);
+  }
   const pending = receipts.map(value => ({ value, files: value.changes.map((change, index) => { const expected = read(change.path); return { change, expected, restored: restoreChange(value, change, index, expected) }; }) }));
   for (const item of pending) for (const file of item.files) if (!sameImage(read(file.change.path), file.expected)) throw Error("setup configuration changed during undo preparation");
   for (const item of pending) { if (item.value.target === "agy") c.workspace!.assertCurrent(); for (const file of item.files) if (!sameImage(file.expected, file.restored)) write(file.change.path, file.restored, file.expected, publishGuard(c, item.value.target, options)); removeCreatedDirectory(c, item.value); rmSync(journal(c, item.value.target)); }
-  const skills = skillResults(c, plan.targets, "undo");
+  const skills = skillResults(c, plan.targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "undo");
   return { restored: receipts.map(value => value.target), ...(skills.length ? { skills } : {}) };
 }
 
@@ -895,7 +1003,7 @@ function setupWriterCommands(plan: SetupPlan): string[] {
 
 function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style, options: SetupRenderOptions = {}): string {
   const report = new Report(options.columns, s.ascii, { keepTokensWhole: true });
-  const verb = plan.mode, changed = new Set(result && "applied" in result ? result.applied : result && "restored" in result ? result.restored : plan.actions.filter(action => action.mcpChange !== "unchanged").map(action => action.target));
+  const verb = plan.mode, changed = new Set(result && "applied" in result ? result.applied : result && "restored" in result ? result.restored : plan.actions.filter(action => action.mcpChange !== "unchanged" || action.suiteManaged?.receiptUpdate).map(action => action.target));
   const skipped = new Map<SetupTarget, string>(result && "skipped" in result ? result.skipped?.map(row => [row.target, row.reason]) : !result && plan.mode !== "undo" ? plan.actions.filter(action => !action.available).map(action => [action.target, "CLI not installed"]) : []);
   const skills = result?.skills ?? plan.skills ?? [], warnings = plan.notes.filter(note => (note.startsWith("WARNING:") || note.includes("detected:") || note.includes("version-specific") && changed.size > 0) && note !== plan.placementWriter);
   let warningCount = 0;
@@ -915,9 +1023,10 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
   for (const action of plan.actions) {
     report.section(action.target);
     const reason = skipped.get(action.target) ?? (!result && plan.mode !== "undo" && !action.available ? "CLI not installed" : undefined);
-    const state = reason ? `skipped: ${reason}` : plan.mode === "undo" && action.mcpChange === "unchanged" ? "no setup receipt; nothing to restore" : result ? changed.has(action.target) ? plan.mode === "undo" ? "restored" : "applied" : "unchanged" : action.mcpChange === "unchanged" ? "unchanged" : `${action.mcpChange}: ${action.state}`;
+    const state = reason ? `skipped: ${reason}` : action.suiteManaged ? "unchanged (agent-suite managed)" : plan.mode === "undo" && action.mcpChange === "unchanged" ? "no setup receipt; nothing to restore" : result ? changed.has(action.target) ? plan.mode === "undo" ? "restored" : "applied" : "unchanged" : action.mcpChange === "unchanged" ? "unchanged" : `${action.mcpChange}: ${action.state}`;
     const rows: [string, string][] = [["MCP", state]];
     if (!reason) {
+      if (action.suiteManaged) rows.push(["Setup", action.state]);
       if (action.version) rows.push(["Version", `${action.version.output === null ? "unknown" : action.version.verified && action.version.matches === null ? `unrecognised (${action.version.output})` : action.version.output}; ${action.version.verified ? `verified ${action.version.verified}` : "unverified"}`]);
       if (plan.root) rows.push(["Install", setupDisplay(`${plan.root.path} (amem ${plan.root.version})`, options.columns)]);
       if (action.files.length) rows.push(["Files", action.files.map(file => setupDisplay(file, options.columns)).join(", ")]);

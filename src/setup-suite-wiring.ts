@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { realPath } from "./memory/platform.ts";
 import type { SetupEnvironment } from "./setup-paths.ts";
-import type { ConfigImage } from "./setup-owned.ts";
+import { mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
 import type { SetupTarget } from "./setup-writer-roots.ts";
 
 const plain = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
@@ -79,20 +79,33 @@ export function suiteWriterReceipt(root: string, version: string, env: SetupEnvi
   } catch { return undefined; }
 }
 
-export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher = false): string | undefined {
+function suiteAmemBinding(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher: boolean) {
   const executable = isAbsolute(shim) ? resolvedPath(shim)
     : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);
-  if (!executable || basename(dirname(executable)) !== "bin") return undefined;
-  if (requireManagedLauncher) {
-    if (suiteLauncherStore(executable) === undefined) return undefined;
-  }
+  if (!executable || basename(dirname(executable)) !== "bin") return;
+  if (requireManagedLauncher && suiteLauncherStore(executable) === undefined) return;
   // ponytail: follows the on-disk shim and current layout (STAIxBWLB/agent-suite#1).
   // Use a suite-published layout version or resolver file when that layout changes.
-  const current = resolvedPath(join(dirname(dirname(executable)), "pkgs", "amem", "current"));
-  if (!current) return undefined;
-  if (installVersion(current) !== null) return current;
-  const npmRoot = resolvedPath(join(current, "node_modules", "@staix", "agent-mem"));
-  return npmRoot && installVersion(npmRoot) !== null ? npmRoot : undefined;
+  const current = join(dirname(dirname(executable)), "pkgs", "amem", "current");
+  for (const path of [current, join(current, "node_modules", "@staix", "agent-mem")]) {
+    const root = resolvedPath(path);
+    if (root && installVersion(root) !== null) return { root, entry: join(path, "bin", "amem.js") };
+  }
+}
+
+export function suiteAmemRoot(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher = false): string | undefined {
+  return suiteAmemBinding(shim, env, installVersion, requireManagedLauncher)?.root;
+}
+
+export function suiteAmemCurrentEntry(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null): string | undefined {
+  return suiteAmemBinding(shim, env, installVersion, false)?.entry;
+}
+
+/** The saved launcher is for receipt readers. A shim in the before-image identifies suite ownership. */
+export function suiteReceiptRuntime(target: SetupTarget, change: { before: ConfigImage; after: ConfigImage }) {
+  if (!suiteAmemShim(mcpRecord(target, change.before), target)) return;
+  const runtime = mcpLauncher(mcpRecord(target, change.after), target);
+  if (runtime?.entry.includes("/pkgs/amem/current/") && runtime.entry.endsWith("/bin/amem.js")) return runtime;
 }
 
 export function suiteHookEntry(actual: string, expected: string): boolean {

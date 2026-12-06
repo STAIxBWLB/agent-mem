@@ -154,7 +154,15 @@ function restoreMcpOwned(target: string, before: ConfigImage, after: ConfigImage
   return result;
 }
 /** Exact restore when untouched; otherwise reverse only this receipt's managed entry/rows. */
-export function restoreOwned(target: string, index: number, before: ConfigImage, after: ConfigImage, current: ConfigImage): ConfigImage {
+export function restoreOwned(target: string, index: number, before: ConfigImage, after: ConfigImage, current: ConfigImage, suiteOwnedMcp = false): ConfigImage {
+  if (suiteOwnedMcp && index === 0) {
+    if (target === "qwen" || target === "gemini") {
+      if (sameImage(before, after)) return current;
+      if (sameImage(current, after) && isDeepStrictEqual(mcpRecord(target, before), mcpRecord(target, after))) return before;
+      return restoreJsonHooks(before, after, current, target === "qwen");
+    }
+    return current;
+  }
   if (target === "agy" && index === 0) return restoreAgyMcp(before, after, current);
   if (target === "opencode" && index === 0) return restoreOpencodeMcp(before, after, current);
   if (target === "jcode" && index === 0) return restoreJcodeMcp(before, after, current);
