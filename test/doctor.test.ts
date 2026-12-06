@@ -3,7 +3,7 @@ import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { preparePublicPruneInput, persistPublicPruneInput } from "../src/memory/public-prune-inputs.ts";
 import { readSelector } from "../src/memory/generation.ts";
-import { resolveShardProfile } from "../src/memory/shard.ts";
+import { appendAlias, resolveShardProfile } from "../src/memory/shard.ts";
 import { publicPruneGraph } from "./fixtures/public-prune-graph.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -168,6 +168,22 @@ test("doctor reports notes with identical text as duplicates, a note about a del
   const stale = await doctor(r);
   expect(stale.sections.stale).toMatchObject({ status: "attention", missingReferences: 1, hint: expect.stringContaining("own shell") });
   expect(stale.sections.index).toMatchObject({ status: "ok" });
+});
+
+test("doctor checks stale paths only for the bound project and its aliases", async () => {
+  const r = rig();
+  const alias = "example.test/old-project";
+  const localId = r.note("bound project note", { about: ["path:missing.ts", "path:gone.ts"] });
+  const aliasId = r.note("aliased project note", { project: alias, about: ["path:old.ts"] });
+  r.note("foreign shared note", { project: "example.test/foreign", scope: "shared", about: ["path:foreign.ts"] });
+  writeFileSync(join(r.cwd, "present.ts"), "");
+  r.note("bound project note with an existing path", { about: ["path:present.ts", "path:absent.ts"] });
+  appendAlias(r.memory, { alias, key: r.project, actor: "person", machine: "fixture" });
+
+  const report = await doctor(r);
+  expect(report.sections.duplicates.notes).toBe(4);
+  expect(report.sections.stale).toMatchObject({ status: "attention", checked: 3, missingReferences: 2 });
+  expect([...report.sections.stale.examples].sort()).toEqual([localId.slice(0, 8), aliasId.slice(0, 8)].sort());
 });
 
 test("doctor detects an index that differs from a rebuild of the logs", async () => {
