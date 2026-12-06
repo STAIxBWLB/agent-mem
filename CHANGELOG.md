@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.52.0
+
 ### Added
 
 - Export screened, finished-session capture as read-only JSONL for projects enabled in local configuration. Refs #772.
@@ -14,6 +16,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.
 - Give each curated lookup source its own freshness budget so earlier shards cannot exhaust the proof for later ones. Doctor reports the largest source estimate. Refs #776.
 - Ingest no longer creates a capture shard for a working directory it admits nothing from; `amem gc --empty-shards` previews and, with `--confirm`, retires empty, idle, capture-only local-key shards, and `amem doctor` counts them. Refs #778, task 564.
+
+### Compatibility with N-1 (0.51.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. Ingest may keep cursors for a project that has no capture shard yet under `<home>/ingest-pending/`, and `amem gc --empty-shards --confirm` moves retired shards to `<home>/retired-shards/`. Both sit outside `projects/`, and 0.51.0 ignores them. A 0.51.0 ingest does not read pending cursors, so it may reread a source; row receipts deduplicate the rows. A shard that 0.51.0 recreates during the grace period stays in place: the sweep deletes an empty, proven tombstone without touching it, and reports `conflict` only when a tombstone that gained data or lost its proof cannot be restored because the path exists again.
+- **Configuration.** The machine `amem.config.json` accepts a new `captureExportProjects` list. 0.51.0 and older refuse a configuration file that contains it (`unknown key`), so leave it unset while an older amem shares the machine. Vault candidates, curated lookups and project exports now apply the memory-home policy before the host callback, and they refuse with a message naming `amem doctor` when that configuration is unreadable or changes during the read.
+- **Host API.** The host API version, runtime exports and function signatures are unchanged. The exported `VaultCandidatesAll` type adds an optional `skipped` member (project, cause, remedy), set when a project's curated data is unavailable.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. Tool inputs and result shapes are unchanged; `amem_vault_candidates` now pages its scan, so a large shard lists its live durable candidates instead of exceeding the scan budget.
+- **CLI.** New are `amem capture export <project> --session <hash> --format jsonl --read-only` and `amem gc --empty-shards [--confirm]`. `amem vault-candidates --all-projects --json` (and `--project <key> --json`) adds the same optional `skipped` list and is otherwise unchanged. Plain `amem gc` is unchanged.
+- **Sync and doctor.** Sync is unchanged. `amem doctor --json` adds `capture.emptyShards` and a `curatedLookup` section with the largest source's freshness estimate. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
 
 ## 0.51.0
 
