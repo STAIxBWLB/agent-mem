@@ -186,7 +186,13 @@ test("#805: the sync-run checkpoint inherits the bounded fence wait from syncMem
   // The failed publication has released its locks; a competing holder takes the sync lock before the checkpoint fences.
   hooks.beforeCheckpoint = () => {
     held = generationSyncLock(f.base); expect(held).toBeTruthy();
-    setTimeout(() => { missesAtRelease = placementFenceWaitForTest.misses(); held!(); held = undefined; }, 1_000);
+    // Release only after a counted busy miss (deterministic), with a bounded fallback well inside the 10 s wait.
+    const started = Date.now();
+    const poll = setInterval(() => {
+      const misses = placementFenceWaitForTest.misses();
+      if (misses === 0 && Date.now() - started < 8_000) return;
+      clearInterval(poll); missesAtRelease = misses; held!(); held = undefined;
+    }, 20);
   };
   try {
     const result = await f.sync({ placementCheckpoint: true });
