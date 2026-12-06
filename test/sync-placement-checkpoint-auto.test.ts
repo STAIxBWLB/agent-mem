@@ -1,3 +1,5 @@
+import { generationSyncLock } from "../src/memory/generation-sync.ts";
+import { placementFenceWaitForTest } from "../src/memory/sync-placement-activation-locks.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -173,3 +175,16 @@ test("#578 Q2: hooks, amem mcp and capture never pass placementCheckpoint", () =
   const cli = readFileSync(join(src, "cli.ts"), "utf8");
   expect(cli.match(/placementCheckpoint\s*:\s*true/g)?.length).toBe(1);
 });
+
+test("#805: the sync-run checkpoint inherits the bounded fence wait", async () => {
+  const f = await fixture();
+  f.fill(254); f.optIn(true);
+  placementFenceWaitForTest.set({ waitMs: 10_000, minMs: 100, maxMs: 300 });
+  const attest = () => activePlacementWriterContext(f.base, activationOwnRoot).attest();
+  const held = generationSyncLock(f.base); expect(held).toBeTruthy();
+  const timer = setTimeout(() => held!(), 1_000);
+  try {
+    expect(await person.checkpointOnBound(f.base, attest, activationOwnRoot)).toMatchObject({ ok: true, window: 1 });
+  } finally { clearTimeout(timer); placementFenceWaitForTest.reset(); }
+  expect(f.window()).toBe(1);
+}, 300_000);

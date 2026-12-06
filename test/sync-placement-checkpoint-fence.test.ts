@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -11,7 +11,8 @@ import { readPlacementJournal, releasePlacementStorageCaches } from "../src/memo
 import { PLACEMENT_CHECKPOINT_PENDING_MESSAGE } from "../src/memory/sync-placement-checkpoint-storage.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
-import { PLACEMENT_CHECKPOINT_BUSY_MESSAGE, PlacementInventoryFenceError } from "../src/memory/sync-placement-activation-locks.ts";
+import { PLACEMENT_CHECKPOINT_BUSY_MESSAGE, PlacementInventoryFenceError, placementFenceWaitForTest, withPlacementActivationFences, withPlacementMutationFences } from "../src/memory/sync-placement-activation-locks.ts";
+import { generationSyncLock } from "../src/memory/generation-sync.ts";
 import { createInspectionRemote } from "./fakes/sync-placement-inspection.ts";
 import { runCli } from "../src/cli.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
@@ -26,7 +27,7 @@ const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 
 // #578 Q1+Q3: the checkpoint fences placement writers only; live curated readers no longer block it.
 const cleanup: (() => void)[] = [];
-afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); });
+afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); placementFenceWaitForTest.reset(); });
 async function fixture() {
   const f = await placementActivationFixture(); cleanup.push(f.close);
   await activateSyncPlacement(f.options("apply"));
@@ -93,6 +94,7 @@ test("#578: a reader that starts while the checkpoint holds the profile lock is 
 test("#578: the checkpoint busy refusal names its own next step, and a marked CLI prints it instead of the masked line", async () => {
   const f = await fixture(); expect((await f.sync()).ok).toBe(true);
   const preview = await previewPlacementCheckpoint(f.base, f.opts);
+  placementFenceWaitForTest.set({ waitMs: 300, minMs: 50, maxMs: 100 });
   const held = acquireMutation(f.base, f.base); expect(held).toBeTruthy();
   try {
     const error = await confirmPlacementCheckpoint(f.base, preview, f.opts).catch(caught => caught);
@@ -137,4 +139,64 @@ test("#578: the confirm on a 254-object live window, with a live reader, reports
     expect(await confirmPlacementCheckpoint(f.base, preview, f.opts)).toMatchObject({ window: 1, renewed: true });
     console.log(JSON.stringify({ diagnostic: "checkpoint-fence-hold/v1", liveObjects: 254, confirmMs: Math.round(performance.now() - begun) }));
   } finally { reader.close(); }
+}, 240_000);
+
+const files = (dir: string) => readdirSync(dir, { recursive: true }).map(String).sort();
+test("#805: a checkpoint waits for a sync lock released before the deadline and commits without a second command", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 10_000, minMs: 100, maxMs: 300 });
+  const preview = await previewPlacementCheckpoint(f.base, f.opts);
+  const held = generationSyncLock(f.base); expect(held).toBeTruthy();
+  const probes: string[] = [];
+  const timer = setTimeout(() => {
+    // Between attempts the waiting checkpoint holds nothing: a reader admits, another mutation and sync lock are free.
+    try { registerReaderLease(f.base, { busyTimeoutMs: 0 })(); probes.push("reader"); } catch (error) { probes.push(`reader: ${error}`); }
+    const mutation = acquireMutation(f.base, f.base); probes.push(mutation ? "mutation" : "mutation busy"); mutation?.();
+    for (const name of ["shard-sync", "shard-sync-placement"]) {
+      const dir = join(f.base, name); if (!existsSync(dir)) continue;
+      const sync = generationSyncLock(dir); probes.push(sync ? "sync" : `sync busy ${name}`); sync?.();
+    }
+    held!();
+  }, 1_200);
+  try {
+    expect(await confirmPlacementCheckpoint(f.base, preview, f.opts)).toMatchObject({ window: 1, renewed: true });
+  } finally { clearTimeout(timer); }
+  expect(probes.slice(0, 2)).toEqual(["reader", "mutation"]);
+  expect(probes.slice(2).every(probe => probe === "sync")).toBe(true);
+}, 240_000);
+
+test("#805: a lock held past the deadline gives the unchanged busy refusal and writes nothing", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 800, minMs: 100, maxMs: 200 });
+  const preview = await previewPlacementCheckpoint(f.base, f.opts);
+  const before = files(join(f.base, "sync-placement"));
+  const held = generationSyncLock(f.base); expect(held).toBeTruthy();
+  const begun = performance.now();
+  try {
+    const error = await confirmPlacementCheckpoint(f.base, preview, f.opts).catch(caught => caught);
+    expect((error as Error).message).toBe(PLACEMENT_CHECKPOINT_BUSY_MESSAGE);
+  } finally { held!(); }
+  expect(performance.now() - begun).toBeGreaterThanOrEqual(500);
+  releasePlacementStorageCaches();
+  expect(files(join(f.base, "sync-placement"))).toEqual(before);
+}, 240_000);
+
+test("#805: an abort ends the wait, a busy thrown by work is not retried, and activation still refuses on the first miss", async () => {
+  const f = await fixture(); expect((await f.sync()).ok).toBe(true);
+  placementFenceWaitForTest.set({ waitMs: 60_000, minMs: 100, maxMs: 200 });
+  const held = generationSyncLock(f.base); expect(held).toBeTruthy();
+  try {
+    const stop = new AbortController(); setTimeout(() => stop.abort(), 300);
+    const begun = performance.now();
+    const aborted = await withPlacementMutationFences(f.base, [], async () => "ran", { surface: "checkpoint", signal: stop.signal }).catch(caught => caught);
+    expect((aborted as PlacementInventoryFenceError).causeClass).toBe("busy");
+    expect(performance.now() - begun).toBeLessThan(5_000);
+    const activation = performance.now();
+    const refused = await withPlacementActivationFences(f.base, [], async () => "ran").catch(caught => caught);
+    expect(refused).toBeInstanceOf(PlacementInventoryFenceError);
+    expect(performance.now() - activation).toBeLessThan(5_000);
+  } finally { held!(); }
+  let calls = 0;
+  const thrown = await withPlacementMutationFences(f.base, [], async () => { calls++; throw new PlacementInventoryFenceError("busy", "admit"); }, { surface: "admit" }).catch(caught => caught);
+  expect(thrown).toBeInstanceOf(PlacementInventoryFenceError); expect(calls).toBe(1);
 }, 240_000);

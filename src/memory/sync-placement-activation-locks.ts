@@ -24,7 +24,7 @@ export class PlacementInventoryFenceError extends Error {
   }
 }
 type FenceWork<T> = (mutation: MutationHandle, owner: ReturnType<typeof createPlacementActivationOwner>) => Promise<T>;
-async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery): Promise<T> {
+async function withFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, surface?: PlacementMutationSurface, recover?: () => PurgeRecovery, entered?: { work: boolean }): Promise<T> {
   const fail = (cause: "readers" | "busy"): never => { throw new PlacementInventoryFenceError(cause, surface); };
   return withProfileLock(home,async()=>{
     const releases:(()=>void)[]=[];
@@ -38,7 +38,7 @@ async function withFences<T>(home: string, directories: readonly string[], work:
       }
       if(!mutation)fail("busy");
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}
-      const owner=createPlacementActivationOwner(home,mutation!);return await work(mutation!,owner);
+      const owner=createPlacementActivationOwner(home,mutation!);if(entered)entered.work=true;return await work(mutation!,owner);
     }finally{for(const release of releases.reverse())release();}
   });
 }
@@ -53,12 +53,49 @@ export function withPurgePlacementFences<T>(home: string, directories: readonly 
 }
 
 /** Active placement mutations leave store bindings intact. The profile lock still blocks new readers. */
-export function withPlacementMutationFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, options: { surface: PlacementMutationSurface }): Promise<T> {
-  return withFences(home, directories, work, options.surface);
+/** #805: how long a checkpoint, admission or renewal waits for busy placement locks, and the jittered spacing between attempts. */
+export const PLACEMENT_FENCE_WAIT_MS = 120_000;
+export const PLACEMENT_FENCE_RETRY_MIN_MS = 1_000;
+export const PLACEMENT_FENCE_RETRY_MAX_MS = 3_000;
+let fenceWait = { waitMs: PLACEMENT_FENCE_WAIT_MS, minMs: PLACEMENT_FENCE_RETRY_MIN_MS, maxMs: PLACEMENT_FENCE_RETRY_MAX_MS };
+/** Tests shorten the wait; `reset` restores the constants. */
+export const placementFenceWaitForTest = {
+  set(next: { waitMs: number; minMs: number; maxMs: number }): void { fenceWait = next; },
+  reset(): void { fenceWait = { waitMs: PLACEMENT_FENCE_WAIT_MS, minMs: PLACEMENT_FENCE_RETRY_MIN_MS, maxMs: PLACEMENT_FENCE_RETRY_MAX_MS }; },
+};
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener("abort", done); resolve(); };
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", done, { once: true });
+  });
+}
+/**
+ * #805: each attempt is one whole `withFences` call, whose `finally` releases every mutation and sync lock it took and whose
+ * profile lock is released before the catch below runs, so nothing is held across the sleep. Only a `busy` raised while taking
+ * the locks retries; an error thrown by `work`, a `readers` refusal or an aborted `signal` ends the wait. After the deadline the
+ * last busy refusal (the unchanged surface text) is thrown.
+ * ponytail: no intent marker makes new placement syncs yield, so back-to-back syncs that keep the locks taken for the whole
+ * deadline still end in the busy refusal. Upgrade path: a short-lived intent file under the home naming pid and a random token,
+ * ignored once that pid is dead or the file is older than the deadline, that placement syncs check before taking their locks.
+ */
+export async function withPlacementMutationFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, options: { surface: PlacementMutationSurface; signal?: AbortSignal }): Promise<T> {
+  const deadline = Date.now() + fenceWait.waitMs;
+  for (;;) {
+    const entered = { work: false };
+    try { return await withFences(home, directories, work, options.surface, undefined, entered); }
+    catch (error) {
+      if (entered.work || !(error instanceof PlacementInventoryFenceError) || error.causeClass !== "busy") throw error;
+      const pause = fenceWait.minMs + Math.random() * Math.max(0, fenceWait.maxMs - fenceWait.minMs);
+      if (options.signal?.aborted || Date.now() + pause > deadline) throw error;
+      await sleep(pause, options.signal);
+      if (options.signal?.aborted) throw error;
+    }
+  }
 }
 
-export function withPlacementCheckpointFences<T>(home: string, directories: readonly string[], work: FenceWork<T>): Promise<T> {
-  return withPlacementMutationFences(home, directories, work, { surface: "checkpoint" });
+export function withPlacementCheckpointFences<T>(home: string, directories: readonly string[], work: FenceWork<T>, signal?: AbortSignal): Promise<T> {
+  return withPlacementMutationFences(home, directories, work, { surface: "checkpoint", ...(signal ? { signal } : {}) });
 }
 
 

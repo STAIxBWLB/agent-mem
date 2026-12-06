@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { placementFenceWaitForTest } from "../src/memory/sync-placement-activation-locks.ts";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
@@ -24,7 +25,7 @@ import { REALM_INTENT_PREFIX } from "../src/memory/sync-placement-realm-pending.
 import { syncMemory } from "../src/memory/sync.ts";
 import { bareRemote, closeInventoryFixtures, digest, expectedRefs, installSyntheticRealm, inventoryFixture, note, refsOf } from "./fakes/sync-placement-inventory.ts";
 
-afterEach(closeInventoryFixtures);
+afterEach(() => { closeInventoryFixtures(); placementFenceWaitForTest.reset(); });
 const git = (dir: string, ...args: string[]) => { const result = memoryGitSync(["-C", dir, ...args], { encoding: "utf8" }); if (result.status !== 0) throw Error(`git ${args[0]} failed`); return result.stdout.trim(); };
 /** A sync holds its own store open; a later migration fence needs it closed again. */
 const syncing = (home: string) => async (options: SyncOptions) => {
@@ -72,6 +73,8 @@ test("#658: local admission resolves cwd and commits while existing readers stay
 }, 60_000);
 
 test("#658: both placement lock conflicts report the admission retry", async () => {
+  // #805: the admission waits for busy locks; a short wait keeps the held-lock refusal fast.
+  placementFenceWaitForTest.set({ waitMs: 300, minMs: 50, maxMs: 100 });
   const f = await inventoryFixture(1, undefined, true);
   for (const lock of [generationSyncLock, acquireMutation]) {
     const release = lock(f.home, f.home);

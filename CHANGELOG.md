@@ -4,6 +4,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- Sync placement checkpoint, realm admission, writer renewal and the sync-run checkpoint wait up to 120 seconds for busy placement locks, retrying the whole lock set every 1 to 3 seconds and holding nothing between attempts, instead of refusing on the first miss. The busy refusal text is unchanged. Refs #805.
+
+### Compatibility with N-1 (0.53.0)
+
+- **Storage and formats.** Unchanged: no lock file path, `sync.lock` content or `mutation-lock.db` change, and no new marker file. N-1 writers interleave with a waiting command as before.
+- **Configuration, host API and MCP.** Unchanged.
+
 ## 0.53.0
 
 ### Added
