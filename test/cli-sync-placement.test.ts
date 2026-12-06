@@ -360,7 +360,7 @@ test("#551 AC1: a running-CLI refusal reaches both surfaces, and any other failu
   const generic = readSyncStatus(f.base).operations[0];
   expect(generic).toMatchObject({ state: "failed", cause: "unavailable", phase: "writer-verification" });
   expect(generic).not.toHaveProperty("writerRefusal");
-  expect(generic).not.toHaveProperty("category");
+  expect(generic?.category).toBe("other");
   const laterDoctor = run(f, ["doctor"]);
   expect(laterDoctor.exitCode).toBe(0);
   expect(laterDoctor.stdout.toString()).not.toContain("last failure: writer renewal needed");

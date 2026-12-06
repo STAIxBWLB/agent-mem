@@ -1,3 +1,4 @@
+import { syncTransportAttempt } from "./sync-cadence.ts";
 import { ShardSyncApplications, ShardSyncApplicationError } from "./shard-sync-applications.ts";
 import { ShardHistoryAuditor, ShardHistoryError, shardHistoryRefusal } from "./shard-sync-history.ts";
 import { validatePlacementProfile, type PlacementProfile } from "./sync-placement-format.ts";
@@ -619,6 +620,7 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
         const local = await git(["rev-parse", "--verify", "--quiet", ref]);
         if (local.code === 0) { if (!OID.test(local.out)) refuse("shard sync cached ref invalid"); target.local = local.out; await history(local.out, target); }
         else if (local.code !== 1) refuse("shard sync cached ref unavailable");
+        opts[syncTransportAttempt]?.();
         const advertised = await git(["ls-remote", "--symref", "--exit-code", "--refs", "origin", ref]); check();
         if (advertised.code === 2) { if (target.local) refuse(`${shardSyncLabel(target.realm)}: previously synced remote ref disappeared`); target.remote = undefined; continue; }
         const fields = advertised.out.split("\t");
