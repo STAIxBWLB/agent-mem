@@ -1189,6 +1189,13 @@
       "calls": [],
       "constructors": []
     },
+    "buildHandoffBrief": {
+      "type": "(options: HandoffBriefOptions) => BriefResult",
+      "calls": [
+        "(options: HandoffBriefOptions): BriefResult"
+      ],
+      "constructors": []
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],
@@ -2401,6 +2408,82 @@
         },
         "incomplete": {
           "type": "boolean",
+          "calls": [],
+          "constructors": []
+        }
+      }
+    },
+    "HandoffBriefOptions": {
+      "type": "HandoffBriefOptions",
+      "calls": [],
+      "constructors": [],
+      "members": {
+        "allowed": {
+          "type": "() => boolean",
+          "calls": [
+            "(): boolean"
+          ],
+          "constructors": []
+        },
+        "base": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "checkpoint": {
+          "type": "HandoffCheckpoint",
+          "calls": [],
+          "constructors": []
+        },
+        "cwd": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "project": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "session": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        }
+      }
+    },
+    "HandoffCheckpoint": {
+      "type": "HandoffCheckpoint",
+      "calls": [],
+      "constructors": [],
+      "members": {
+        "captureThrough": {
+          "type": "number | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "decisions": {
+          "type": "readonly string[] | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "files": {
+          "type": "readonly { path: string; commit: string; }[]",
+          "calls": [],
+          "constructors": []
+        },
+        "nextStep": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "openQuestions": {
+          "type": "readonly string[]",
+          "calls": [],
+          "constructors": []
+        },
+        "task": {
+          "type": "{ id: string; title: string; acceptanceCriteria: readonly string[]; }",
           "calls": [],
           "constructors": []
         }
@@ -11132,6 +11215,484 @@
           "incomplete": {
             "type": "boolean",
             "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "handoff-brief.ts:HandoffBriefOptions": {
+        "type": "HandoffBriefOptions",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "base": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "cwd": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "project": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "session": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "allowed": {
+            "type": "() => boolean",
+            "calls": [
+              "(): boolean"
+            ],
+            "constructors": []
+          },
+          "checkpoint": {
+            "type": "HandoffCheckpoint",
+            "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "handoff-brief.ts:HandoffCheckpoint": {
+        "type": "HandoffCheckpoint",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "task": {
+            "type": "{ id: string; title: string; acceptanceCriteria: readonly string[]; }",
+            "calls": [],
+            "constructors": []
+          },
+          "decisions": {
+            "type": "readonly string[] | undefined",
+            "calls": [],
+            "constructors": []
+          },
+          "files": {
+            "type": "readonly { path: string; commit: string; }[]",
+            "calls": [],
+            "constructors": []
+          },
+          "openQuestions": {
+            "type": "readonly string[]",
+            "calls": [],
+            "constructors": []
+          },
+          "nextStep": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "captureThrough": {
+            "type": "number | undefined",
+            "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "brief-result.ts:BriefResult": {
+        "type": "BriefResult",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "context": {
+            "type": "string",
+            "calls": [],
+            "constructors": []
+          },
+          "tokens": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "partial": {
+            "type": "boolean",
+            "calls": [],
+            "constructors": []
+          },
+          "coverage": {
+            "type": "{ curated: Coverage; work: Coverage; capture: Coverage; repo?: Coverage | undefined; }",
+            "calls": [],
+            "constructors": []
+          }
+        }
+      },
+      "brief-result.ts:Coverage": {
+        "type": "\"unavailable\" | \"complete\" | \"partial\"",
+        "calls": [],
+        "constructors": [],
+        "members": {
+          "toString": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "charAt": {
+            "type": "(pos: number) => string",
+            "calls": [
+              "(pos: number): string"
+            ],
+            "constructors": []
+          },
+          "charCodeAt": {
+            "type": "(index: number) => number",
+            "calls": [
+              "(index: number): number"
+            ],
+            "constructors": []
+          },
+          "concat": {
+            "type": "(...strings: string[]) => string",
+            "calls": [
+              "(...strings: string[]): string"
+            ],
+            "constructors": []
+          },
+          "indexOf": {
+            "type": "(searchString: string, position?: number | undefined) => number",
+            "calls": [
+              "(searchString: string, position?: number | undefined): number"
+            ],
+            "constructors": []
+          },
+          "lastIndexOf": {
+            "type": "(searchString: string, position?: number | undefined) => number",
+            "calls": [
+              "(searchString: string, position?: number | undefined): number"
+            ],
+            "constructors": []
+          },
+          "localeCompare": {
+            "type": "{ (that: string): number; (that: string, locales?: string | string[] | undefined, options?: CollatorOptions | undefined): number; (that: string, locales?: LocalesArgument, options?: CollatorOptions | undefined): number; }",
+            "calls": [
+              "(that: string): number",
+              "(that: string, locales?: string | string[] | undefined, options?: CollatorOptions | undefined): number",
+              "(that: string, locales?: string | Locale | readonly (string | Locale)[] | undefined, options?: CollatorOptions | undefined): number"
+            ],
+            "constructors": []
+          },
+          "match": {
+            "type": "{ (regexp: string | RegExp): RegExpMatchArray | null; (matcher: { [Symbol.match](string: string): RegExpMatchArray | null; }): RegExpMatchArray | null; }",
+            "calls": [
+              "(regexp: string | RegExp): RegExpMatchArray | null",
+              "(matcher: { [Symbol.match](string: string): RegExpMatchArray | null; }): RegExpMatchArray | null"
+            ],
+            "constructors": []
+          },
+          "replace": {
+            "type": "{ (searchValue: string | RegExp, replaceValue: string): string; (searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string; (searchValue: { [Symbol.replace](string: string, replaceValue: string): string; }, replaceValue: string): string; (searchValue: { [Symbol.replace](string: string, replacer: (substring: string, ...args: any[]) => string): string; }, replacer: (substring: string, ...args: any[]) => string): string; }",
+            "calls": [
+              "(searchValue: string | RegExp, replaceValue: string): string",
+              "(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string",
+              "(searchValue: { [Symbol.replace](string: string, replaceValue: string): string; }, replaceValue: string): string",
+              "(searchValue: { [Symbol.replace](string: string, replacer: (substring: string, ...args: any[]) => string): string; }, replacer: (substring: string, ...args: any[]) => string): string"
+            ],
+            "constructors": []
+          },
+          "search": {
+            "type": "{ (regexp: string | RegExp): number; (searcher: { [Symbol.search](string: string): number; }): number; }",
+            "calls": [
+              "(regexp: string | RegExp): number",
+              "(searcher: { [Symbol.search](string: string): number; }): number"
+            ],
+            "constructors": []
+          },
+          "slice": {
+            "type": "(start?: number | undefined, end?: number | undefined) => string",
+            "calls": [
+              "(start?: number | undefined, end?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "split": {
+            "type": "{ (separator: string | RegExp, limit?: number | undefined): string[]; (splitter: { [Symbol.split](string: string, limit?: number | undefined): string[]; }, limit?: number | undefined): string[]; }",
+            "calls": [
+              "(separator: string | RegExp, limit?: number | undefined): string[]",
+              "(splitter: { [Symbol.split](string: string, limit?: number | undefined): string[]; }, limit?: number | undefined): string[]"
+            ],
+            "constructors": []
+          },
+          "substring": {
+            "type": "(start: number, end?: number | undefined) => string",
+            "calls": [
+              "(start: number, end?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "toLowerCase": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "toLocaleLowerCase": {
+            "type": "{ (locales?: string | string[] | undefined): string; (locales?: LocalesArgument): string; }",
+            "calls": [
+              "(locales?: string | string[] | undefined): string",
+              "(locales?: string | Locale | readonly (string | Locale)[] | undefined): string"
+            ],
+            "constructors": []
+          },
+          "toUpperCase": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "toLocaleUpperCase": {
+            "type": "{ (locales?: string | string[] | undefined): string; (locales?: LocalesArgument): string; }",
+            "calls": [
+              "(locales?: string | string[] | undefined): string",
+              "(locales?: string | Locale | readonly (string | Locale)[] | undefined): string"
+            ],
+            "constructors": []
+          },
+          "trim": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "length": {
+            "type": "number",
+            "calls": [],
+            "constructors": []
+          },
+          "substr": {
+            "type": "(from: number, length?: number | undefined) => string",
+            "calls": [
+              "(from: number, length?: number | undefined): string"
+            ],
+            "constructors": []
+          },
+          "valueOf": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "codePointAt": {
+            "type": "(pos: number) => number | undefined",
+            "calls": [
+              "(pos: number): number | undefined"
+            ],
+            "constructors": []
+          },
+          "includes": {
+            "type": "(searchString: string, position?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, position?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "endsWith": {
+            "type": "(searchString: string, endPosition?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, endPosition?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "normalize": {
+            "type": "{ (form: \"NFC\" | \"NFD\" | \"NFKC\" | \"NFKD\"): string; (form?: string | undefined): string; }",
+            "calls": [
+              "(form: \"NFC\" | \"NFD\" | \"NFKC\" | \"NFKD\"): string",
+              "(form?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "repeat": {
+            "type": "(count: number) => string",
+            "calls": [
+              "(count: number): string"
+            ],
+            "constructors": []
+          },
+          "startsWith": {
+            "type": "(searchString: string, position?: number | undefined) => boolean",
+            "calls": [
+              "(searchString: string, position?: number | undefined): boolean"
+            ],
+            "constructors": []
+          },
+          "anchor": {
+            "type": "(name: string) => string",
+            "calls": [
+              "(name: string): string"
+            ],
+            "constructors": []
+          },
+          "big": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "blink": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "bold": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "fixed": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "fontcolor": {
+            "type": "(color: string) => string",
+            "calls": [
+              "(color: string): string"
+            ],
+            "constructors": []
+          },
+          "fontsize": {
+            "type": "{ (size: number): string; (size: string): string; }",
+            "calls": [
+              "(size: number): string",
+              "(size: string): string"
+            ],
+            "constructors": []
+          },
+          "italics": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "link": {
+            "type": "(url: string) => string",
+            "calls": [
+              "(url: string): string"
+            ],
+            "constructors": []
+          },
+          "small": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "strike": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "sub": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "sup": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "padStart": {
+            "type": "(maxLength: number, fillString?: string | undefined) => string",
+            "calls": [
+              "(maxLength: number, fillString?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "padEnd": {
+            "type": "(maxLength: number, fillString?: string | undefined) => string",
+            "calls": [
+              "(maxLength: number, fillString?: string | undefined): string"
+            ],
+            "constructors": []
+          },
+          "trimEnd": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimStart": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimLeft": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "trimRight": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
+            "constructors": []
+          },
+          "matchAll": {
+            "type": "(regexp: RegExp) => RegExpStringIterator<RegExpExecArray>",
+            "calls": [
+              "(regexp: RegExp): RegExpStringIterator<RegExpExecArray>"
+            ],
+            "constructors": []
+          },
+          "replaceAll": {
+            "type": "{ (searchValue: string | RegExp, replaceValue: string): string; (searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string; }",
+            "calls": [
+              "(searchValue: string | RegExp, replaceValue: string): string",
+              "(searchValue: string | RegExp, replacer: (substring: string, ...args: any[]) => string): string"
+            ],
+            "constructors": []
+          },
+          "at": {
+            "type": "(index: number) => string | undefined",
+            "calls": [
+              "(index: number): string | undefined"
+            ],
+            "constructors": []
+          },
+          "isWellFormed": {
+            "type": "() => boolean",
+            "calls": [
+              "(): boolean"
+            ],
+            "constructors": []
+          },
+          "toWellFormed": {
+            "type": "() => string",
+            "calls": [
+              "(): string"
+            ],
             "constructors": []
           }
         }
