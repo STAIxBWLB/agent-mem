@@ -63,24 +63,43 @@ export class SetupWriterRootsError extends Error {
     this.name = "SetupWriterRootsError";
   }
 }
+export function receiptLauncher(value: Receipt) {
+  const runtime = mcpLauncher(mcpRecord(value.target, value.changes[0]!.after), value.target);
+  if (!runtime || runtime.bun.includes("\0") || runtime.entry.length > 4096 || runtime.entry.includes("\0")
+    || !["/bin/amem.js", "/src/cli.ts"].some(suffix => runtime.entry.endsWith(suffix))
+    || value.target === "opencode" && [runtime.bun, runtime.entry].some(part => /\{(?:env|file):/.test(part))) return;
+  return runtime;
+}
+
+/** Only positive absence of the recorded path authorizes retirement. */
+export function recordedInstallAbsent(entry: string): boolean {
+  try { lstatSync(dirname(dirname(entry))); }
+  catch (error) { return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""); }
+  return false;
+}
+
+export function receiptStamp(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(",");
+}
+
 /** Required roots from applied receipts and verified agent-suite wiring. */
 export function readSetupWriterRoots(home: string): string[] {
   return [...new Set(setupWriterLaunchers(home, false).map(row => row.root))].sort();
 }
 /** One applied receipt's launcher install: its target, root, and whether the install still exists (#639). */
-export interface SetupWriterLauncher { target: SetupTarget; root: string; state: "present" | "missing"; suiteManaged?: true }
+export interface SetupWriterLauncher { target: SetupTarget; root: string; state: "present" | "missing"; suiteManaged?: true; staleReceipt?: { workspace?: string } }
 /**
  * #639: the same bounded, stamp-checked walk for the read-only writer listing. A launcher root positively absent
  * (ENOENT/ENOTDIR) is reported as missing with its recorded path instead of refusing; every other refusal is unchanged.
  */
-export function readSetupWriterLaunchers(home: string, options: { recordedOnly?: boolean } = {}): SetupWriterLauncher[] {
-  return setupWriterLaunchers(home, true, options.recordedOnly);
+export function readSetupWriterLaunchers(home: string, options: { recordedOnly?: boolean; reportStale?: boolean } = {}): SetupWriterLauncher[] {
+  return setupWriterLaunchers(home, true, options.recordedOnly, options.reportStale);
 }
-function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly = false): SetupWriterLauncher[] {
+function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly = false, reportStale = false): SetupWriterLauncher[] {
   function fail(category: SetupWriterRootsError["category"], target?: SetupTarget): never { throw new SetupWriterRootsError(category, target); }
   try {
     const owned = (stat: BigIntStats) => { if (stat.isSymbolicLink() || stat.uid !== BigInt(process.getuid?.() ?? -1) || (stat.mode & 0o077n) !== 0n) fail("unsafe"); };
-    const stamp = (stat: BigIntStats) => JSON.stringify([stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
+    const stamp = receiptStamp;
     const base = lstatSync(home, { bigint: true, throwIfNoEntry: false }); if (!base) return []; owned(base); if (!base.isDirectory()) fail("unsafe");
     const directory = join(home, "setup"), initial = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     if (!initial) return [];
@@ -119,12 +138,14 @@ function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly
       let value: Receipt;
       try { value = decodeReceipt(record(JSON.parse(text)), target, counts[target], true); } catch { return fail("unsupported"); }
       if (value.phase !== "applied") fail("pending");
-      const runtime = mcpLauncher(mcpRecord(target, value.changes[0]!.after), target);
-      if (!runtime || runtime.bun.includes("\0") || runtime.entry.length > 4096 || runtime.entry.includes("\0") || !["/bin/amem.js", "/src/cli.ts"].some(suffix => runtime.entry.endsWith(suffix))
-        || target === "opencode" && [runtime.bun, runtime.entry].some(value => /\{(?:env|file):/.test(value))) fail("unsupported");
+      const runtime = receiptLauncher(value);
+      if (!runtime) return fail("unsupported");
       const suiteRoot = recordedOnly ? undefined : resolveSuiteWriterRoot(value, file.name, runtime.entry, process.env, budget);
       if (suiteRoot) {
-        rows.push({ target, root: suiteRoot, state: "present", suiteManaged: true });
+        const staleReceipt = reportStale && recordedInstallAbsent(runtime.entry)
+          ? target === "agy" ? { workspace: dirname(dirname(value.changes[0]!.path)) } : {}
+          : undefined;
+        rows.push({ target, root: suiteRoot, state: "present", suiteManaged: true, ...(staleReceipt && { staleReceipt }) });
         suite.push({ receipt: value, name: file.name, entry: runtime.entry, root: suiteRoot });
         continue;
       }

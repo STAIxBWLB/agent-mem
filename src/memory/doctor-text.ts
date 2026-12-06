@@ -136,6 +136,9 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const findings: Finding[] = [];
   for (const [name, item] of entries) {
     if (name === "writers" && item.status === "attention") findings.push(writerFinding(item));
+    if (name === "writers" && Array.isArray(item.retireReceipts))
+      for (const row of item.retireReceipts as { target: string; preview: string; confirm: string }[])
+        findings.push({ text: `the ${row.target} setup receipt names a removed install and agent-suite wiring is verified`, next: [row.preview, row.confirm] });
     // #659: a stale acon plugin manifest is refreshed by its own setup command.
     if (name === "setup" && Array.isArray(item.entries) && (item.entries as { target?: unknown; kind?: unknown }[]).some(entry => entry.target === "console" && entry.kind === "drift"))
       findings.push({ text: "the acon console plugin manifest is stale", next: ["amem setup console --apply"] });

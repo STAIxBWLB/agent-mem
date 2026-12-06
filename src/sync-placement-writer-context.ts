@@ -190,18 +190,18 @@ function measurementRefusal(error:unknown,roots:readonly string[],needed:ReturnT
     detail?.bound?{...detail.bound,...(detail.rootIndex===undefined?{}:{rootIndex:detail.rootIndex})}:undefined);
 }
 /** Admission is local proof. It never adds a writer to the sealed inventory. */
-export function isAdmittedSuitePlacementWriter(home: string, root: string): boolean {
+export function isAdmittedSuitePlacementWriter(home: string, root: string, env = process.env): boolean {
   try {
     const floor = requirePlacementHomeFloor(home);
     const floors = readFormatFloors(home) ?? [];
     const version = installVersion(root);
     if (version === null || floors.some(row => ["home", "curated", "sync"].includes(row.surface)
       && formatVersionBelow(version, row.minReader))) return false;
-    const receipt = suiteWriterReceipt(root, version, process.env);
+    const receipt = suiteWriterReceipt(root, version, env);
     if (!receipt) return false;
     const current = measureSyncPlacementWriters([root]).roots[0]!;
     return current.root === root && current.version === version
-      && suiteWriterReceipt(root, version, process.env) === receipt
+      && suiteWriterReceipt(root, version, env) === receipt
       && requirePlacementHomeFloor(home) === floor;
   } catch { return false; }
 }

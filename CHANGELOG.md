@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+- Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. N-1 (0.53.0) reads the same receipt and placement formats, including after a receipt is removed. Refs #807.
+
 ## 0.53.0
 
 ### Added

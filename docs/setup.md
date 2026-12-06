@@ -48,6 +48,12 @@ Capture hooks left by a removed install (#512): `amem setup codex|qwen|kimi|pi` 
 
 For Antigravity, run `amem setup agy --list` to see receipt workspaces, their current or stale state, and the commands to run from each repository. Run the printed apply or undo command for every stale workspace, or run `amem setup agy --refresh` to preview and `amem setup agy --refresh --apply` to refresh every receipted workspace in one run (#659). Refresh touches only workspaces that already have a receipt, reports a deleted repository with its restore-then-undo step, keeps going past one workspace's refusal, and exits 1 when any workspace was refused. The listing also supports `--json` and reads only receipts and launcher roots. A stale receipt is one whose recorded install is known to be missing. If the listing cannot safely resolve a receipt, it reports that the list is incomplete.
 
+## Retire a stale setup receipt
+
+When agent-suite has taken over a native target and the old install directory has been removed, run `amem setup <target> --retire-receipt` to preview retirement. Run the same command with `--confirm` to remove that target's receipt. For Antigravity (`agy`), run both commands from the receipted Git workspace. On a placement home, `amem doctor` prints both commands for each eligible receipt.
+
+Retirement requires the live amem MCP entry and its hooks to resolve to one agent-suite install. On a placement home the replacement also has to meet the active writer floors. Confirmation rechecks the receipt, wiring, and removed install. It removes only the receipt, so the live MCP configuration, hooks, and skills stay in place. The receipt's undo history is removed with it.
+
 ## Shell completion
 
 Generate completion for `zsh`, `bash`, or `fish` with `amem completion <shell>`. Generation prints a script to stdout; it does not install files or edit shell configuration. The following commands configure shell completion.

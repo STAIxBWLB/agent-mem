@@ -636,6 +636,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return [`amem skills export: ${report.root}${report.linkedFrom ? ` (linked from ${report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)].join("\n");
   }
   if (parsed.path[0] === "setup") {
+    if (options["--retire-receipt"] === true) {
+      const { retireSetupReceipt, SETUP_TARGETS } = await import("./setup.ts");
+      const target = SETUP_TARGETS.find(item => item === parsed.positionals[0])!;
+      const result = retireSetupReceipt(target, { env: context.env, cwd: context.cwd, confirm: options["--confirm"] === true });
+      if (options["--json"] === true) return JSON.stringify(result, null, 2);
+      if (result.state === "eligible") return `The ${target} setup receipt names a removed install and agent-suite wiring is verified.\nTo retire it, run ${result.confirmCommand}`;
+      return result.state === "retired" ? `Retired the ${target} setup receipt.` : `No ${target} setup receipt found.`;
+    }
     if (options["--refresh"] === true) {
       const { refreshAgyWorkspaces, agyRefreshText, setupMemoryHome } = await import("./setup.ts");
       const mode = options["--apply"] === true ? "apply" : "preview", env = context.env ?? process.env;
