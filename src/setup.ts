@@ -312,7 +312,9 @@ function placementWriterInventoryNote(root: string, home: string, repairing = fa
   return `WARNING: this install root is outside the active placement writer inventory, so placement sync stops in writer verification once setup registers it. Renew the inventory with the person while sessions keep running. Run amem migrate --sync-placement --dry-run --writer-root ${quote(canonical)}, adding --writer-root for every other install root, then use --apply with the same roots. If the live window needs compaction, save the preview with amem migrate --sync-placement --checkpoint --writer-root ${quote(canonical)} --out checkpoint-plan.json, adding the same other roots, and confirm with amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json. Rerun setup after renewal. Setup writes no inventory entry and never refuses on this alone.`;
 }
 function suiteBinding(c: ReturnType<typeof context>, target: SetupTarget, image = read(c.paths[target][0]!)) {
-  if (target === "opencode") json(image); // Preserve the normal setup format refusal before parsing the owned record.
+  // Preserve the setup format refusals when this ownership probe runs before ordinary planning.
+  if (target === "codex") toml(Buffer.from(image.bytes ?? "", "base64").toString("utf8"));
+  else if (target !== "agy" && target !== "jcode") json(image);
   const shim = suiteAmemShim(mcpRecord(target, image), target);
   if (!shim) return;
   try {
