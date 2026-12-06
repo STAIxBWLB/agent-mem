@@ -13,7 +13,7 @@ import { canonicalJSON, hashJSON, readSelector } from "./generation.ts";
 import { generationSyncLock, generationSyncLockWithContention } from "./generation-sync.ts";
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
-import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { isLocalKey, localKeyOptInMessage, PlacementRealmRefusal, resolveShardProfile } from "./shard.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { outboundPolicyEvaluator, rowScreenIdentity } from "./sync-screen.ts";
@@ -394,10 +394,10 @@ class PlacementTransport {
     if (!this.rebind && existing && await this.required(["remote", "get-url", "origin"]) === this.url)
       await this.inspectPeerPurge(await this.advertisement());
     if (!existsSync(this.root)) mkdirSync(this.root, { mode: 0o700 });
-    const transport = acquireMutation(this.root, this.home, undefined, placementLockBusy); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
+    const transport = acquireMutation(this.root, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!transport) refuse("lock"); this.rootMutation=transport; this.releases.push(transport);
     const sync = generationSyncLockWithContention(this.root, placementLockBusy); if (!sync) refuse("lock"); this.releases.push(sync); this.syncLockHeld=true;
     for (const dir of [...new Set([this.home, ...this.targets.map(target => target.store.dir)])].sort()) {
-      const handle = acquireMutation(dir, this.home, undefined, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
+      const handle = acquireMutation(dir, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
     // #450: each explicitly selected realm tracks and republishes its own curated cache.
