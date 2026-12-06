@@ -35,11 +35,11 @@ class IncompleteCapture extends Error {
 }
 const incomplete = (reason: Reason, cause?: SessionOpenCause): never => { throw new IncompleteCapture(reason, cause); };
 
-function stamp(path: string): string {
+function stamp(path: string, identityOnly = false): string {
   const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
   if (!stat) return "absent";
   if (stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) return incomplete("unprovable");
-  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  return (identityOnly ? [stat.dev, stat.ino, stat.mode, stat.nlink] : [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs]).join(":");
 }
 
 function emptySpool(path: string, pin: (path: string) => void, allowed: ReadonlySet<string>): void {
@@ -75,16 +75,18 @@ function result(rows: string[], withheld: number, reason?: Reason, cause?: Sessi
   return { incomplete: reason !== undefined, jsonl: [...rows, JSON.stringify(trailer)].join("\n") };
 }
 
-function visitCaptureSession(base: string, key: string, session: string, pin: (path: string) => void,
-  visit: (row: CaptureExportRow, paths: string[], machineId: string) => void, through = Number.MAX_SAFE_INTEGER): number {
+function visitCaptureSession(base: string, key: string, session: string, pin: (path: string, identityOnly?: boolean) => void,
+  visit: (row: CaptureExportRow, paths: string[], machineId: string) => void, through?: number): number {
+  const live = through !== undefined;
   pin(join(base, "machine.json"));
   const machine = readProfileJSON(join(base, "machine.json"), 4096) as { id?: string } | undefined;
   if (!machine) return incomplete("absent");
   if (typeof machine.id !== "string" || !SESSION.test(machine.id)) return incomplete("unprovable");
+  const machineId = machine.id;
   const projects = join(base, "projects"), hash = shardKeyHash(key), shard = join(projects, hash);
-  const machines = join(shard, "machine"), dir = join(machines, machine.id);
+  const machines = join(shard, "machine"), dir = join(machines, machineId);
   for (const path of [projects, shard, machines, dir]) {
-    pin(path);
+    pin(path, live);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return incomplete("absent");
     if (!stat.isDirectory()) return incomplete("unprovable");
@@ -92,44 +94,57 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
   pin(join(shard, "project.json"));
   if (readShardDescriptor(base, hash)?.key !== key) return incomplete("unprovable");
   const file = join(dir, "capture.db");
-  pin(file);
+  pin(file, live);
   const dbStat = lstatSync(file, { throwIfNoEntry: false });
   if (!dbStat) return incomplete("absent");
   if (!dbStat.isFile() || dbStat.nlink !== 1) return incomplete("unprovable");
   if (dbStat.size > MAX_DATABASE_BYTES) return incomplete("bounds");
-  for (const suffix of ["-wal", "-journal"]) {
-    const sidecar = file + suffix;
-    pin(sidecar);
-    const stat = lstatSync(sidecar, { throwIfNoEntry: false });
-    if (stat && (!stat.isFile() || stat.size > 0 || suffix === "-journal")) return incomplete("pending-wal");
-  }
-  // A pending capture can still supply activity after the last terminal row. The global queue is checked without opening any payload.
-  const hookSpool = join(base, "hook-spool");
-  emptySpool(hookSpool, pin, new Set([".writing", ".capacity", ".maintenance", ".quarantine"]));
-  for (const path of [join(hookSpool, ".writing"), join(hookSpool, ".capacity"), join(dir, "spool")])
-    emptySpool(path, pin, path === join(dir, "spool") ? new Set([".writing"]) : new Set());
-  emptySpool(join(dir, "spool", ".writing"), pin, new Set());
-  for (const name of ["spool.jsonl", "spool.jsonl.draining"]) {
-    const path = join(dir, name);
-    pin(path);
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (stat && (!stat.isFile() || stat.size !== 0)) return incomplete("stale");
+  if (live) {
+    // SQLite reads committed WAL frames as part of the snapshot. Its coordination sidecars can change while peers append.
+    for (const suffix of ["-wal", "-shm", "-journal"]) {
+      const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.nlink !== 1)) return incomplete("unprovable");
+      if (stat && (stat.size > MAX_DATABASE_BYTES || suffix === "-wal" && dbStat.size + stat.size > MAX_DATABASE_BYTES))
+        return incomplete("bounds");
+    }
+  } else {
+    for (const suffix of ["-wal", "-journal"]) {
+      const sidecar = file + suffix;
+      pin(sidecar);
+      const stat = lstatSync(sidecar, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.size > 0 || suffix === "-journal")) return incomplete("pending-wal");
+    }
+    // A pending capture can still supply activity after the last terminal row. The global queue is checked without opening any payload.
+    const hookSpool = join(base, "hook-spool");
+    emptySpool(hookSpool, pin, new Set([".writing", ".capacity", ".maintenance", ".quarantine"]));
+    for (const path of [join(hookSpool, ".writing"), join(hookSpool, ".capacity"), join(dir, "spool")])
+      emptySpool(path, pin, path === join(dir, "spool") ? new Set([".writing"]) : new Set());
+    emptySpool(join(dir, "spool", ".writing"), pin, new Set());
+    for (const name of ["spool.jsonl", "spool.jsonl.draining"]) {
+      const path = join(dir, name);
+      pin(path);
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (stat && (!stat.isFile() || stat.size !== 0)) return incomplete("stale");
+    }
   }
 
   // ponytail: older capture databases have no session index. Bound the native scan by database size and cap retained rows and output.
-  const db = new Database(`${pathToFileURL(file).href}?immutable=1`,
+  const db = new Database(pathToFileURL(file).href + (live ? "?mode=ro" : "?immutable=1"),
     constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
-  let count = 0;
   try {
-    const query = db.query(`SELECT id, project, at, agent, event, tool,
-      CASE WHEN length(CAST(paths AS BLOB)) <= 80000 THEN paths END AS paths,
-      status, excerpt, session, subagent FROM rows WHERE session = ? AND id <= ? ORDER BY id LIMIT ?`);
-    for (const row of query.iterate(session, through, MAX_ROWS + 1) as Iterable<CaptureExportRow>) {
-      if (++count > MAX_ROWS) return incomplete("bounds");
-      visit(row, checkedPaths(row, key, session), machine.id);
-    }
+    const read = () => {
+      let count = 0;
+      const query = db.query(`SELECT id, project, at, agent, event, tool,
+        CASE WHEN length(CAST(paths AS BLOB)) <= 80000 THEN paths END AS paths,
+        status, excerpt, session, subagent FROM rows WHERE session = ? AND id <= ? ORDER BY id LIMIT ?`);
+      for (const row of query.iterate(session, through ?? Number.MAX_SAFE_INTEGER, MAX_ROWS + 1) as Iterable<CaptureExportRow>) {
+        if (++count > MAX_ROWS) return incomplete("bounds");
+        visit(row, checkedPaths(row, key, session), machineId);
+      }
+      return count;
+    };
+    return live ? db.transaction(read)() : read();
   } finally { db.close(); }
-  return count;
 }
 
 /** Internal read port for a caller that already proved its project and privacy binding. */
@@ -139,8 +154,10 @@ export function readCaptureSessionSnapshot(base: string, project: string, sessio
     assertFormatFloor(base, "capture");
     if (!SESSION.test(session) || through !== undefined && (!Number.isSafeInteger(through) || through < 1)) return false;
     base = realPath(base);
-    const pins = new Map<string, string>();
-    const pin = (path: string): void => { if (!pins.has(path)) pins.set(path, stamp(path)); };
+    const pins = new Map<string, { before: string; identityOnly: boolean }>();
+    const pin = (path: string, identityOnly = false): void => {
+      if (!pins.has(path)) pins.set(path, { before: stamp(path, identityOnly), identityOnly });
+    };
     for (const path of [formatsPath(base), aliasLogPath(base), lifecyclePath(base)]) pin(path);
     if (resolveAlias(base, project) !== project || projectState(base, project) !== "active") return false;
     let agent: string | undefined;
@@ -150,7 +167,7 @@ export function readCaptureSessionSnapshot(base: string, project: string, sessio
       visit(row, paths);
     }, through);
     assertNoPendingPurge(base);
-    return count > 0 && [...pins].every(([path, before]) => stamp(path) === before);
+    return count > 0 && [...pins].every(([path, { before, identityOnly }]) => stamp(path, identityOnly) === before);
   } catch { return false; }
 }
 

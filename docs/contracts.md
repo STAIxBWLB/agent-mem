@@ -1367,17 +1367,25 @@ verify commit IDs against Git. A captured file path comes from a main-session
 tool event. If the caller supplies a commit for that path, the caller pair
 takes precedence. The brief adds no time or random fields.
 
-The builder reads only immutable capture and applies the configured home
-policy, including repository narrowing, to captured and caller-supplied
-fields. It strips private spans and omits denied values. Missing capture, an
-unproved snapshot, or more than 1,000 capture rows through the checkpoint
-produces `coverage.capture = "unavailable"`. The work coverage describes the
-checkpoint, and curated coverage is always unavailable. Trimming or withholding
-content marks the corresponding section partial. The budget is at most 4,096
-serialized UTF-8 bytes including the header, counted as one token per byte.
-Configured `briefBytes` can only lower it. A budget too small for the envelope
-yields the empty unavailable result. The builder makes no changes to the home
-and performs no model or network calls.
+The builder applies the configured home policy, including repository narrowing,
+to captured and caller-supplied fields. It strips private spans and omits
+denied values. With `captureThrough`, a single read-only SQLite transaction
+includes committed WAL rows through that ID, even while other sessions write.
+Queued captures receive IDs when committed and fall beyond the sealed cut.
+SQLite can create or update its `capture.db-shm` coordination file for this
+read. The builder changes no capture rows, WAL frames, or other home data.
+Without a cursor, the builder requires an immutable snapshot with no pending
+WAL frames or queued capture. Finished-session JSONL export still requires
+that strict proof.
+
+Missing capture, an unproved snapshot, or more than 1,000 capture rows in
+scope produces `coverage.capture = "unavailable"`. The work coverage describes
+the checkpoint, and curated coverage is always unavailable. Trimming or
+withholding content marks the corresponding section partial. The budget is
+at most 4,096 serialized UTF-8 bytes including the header, counted as one
+token per byte. Configured `briefBytes` can only lower it. A budget too small
+for the envelope yields the empty unavailable result. The builder performs
+no model or network calls.
 
 For manual replay, use a disposable project with a sanitized session that
 records a decision and touches known files. Save the task and checkpoint

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, lstatSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildHandoffBrief, sessionStartBrief, type HandoffCheckpoint } from "../src/index.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -13,10 +13,10 @@ const checkpoint: HandoffCheckpoint = {
   openQuestions: ["Does an empty file need a separate case?"], nextStep: "Add a fixture for a skipped record",
 };
 
-function snapshot(root: string): unknown {
-  return readdirSync(root).sort().map(name => {
+function snapshot(root: string, omitSharedMemory = false): unknown {
+  return readdirSync(root).filter(name => !omitSharedMemory || name !== "capture.db-shm").sort().map(name => {
     const path = join(root, name), stat = lstatSync(path, { bigint: true });
-    return [name, stat.mtimeNs, stat.ctimeNs, stat.mode, stat.isDirectory() ? snapshot(path) : readFileSync(path)];
+    return [name, stat.mtimeNs, stat.ctimeNs, stat.mode, stat.isDirectory() ? snapshot(path, omitSharedMemory) : readFileSync(path)];
   });
 }
 
@@ -37,10 +37,10 @@ test("sanitized rotation replay recovers task, last pre-cut decision and paths o
     store.close();
 
     const options = { ...f, session, allowed: () => true, checkpoint: { ...checkpoint, captureThrough } };
-    const before = snapshot(f.base);
+    const before = snapshot(f.base, true);
     const brief = buildHandoffBrief(options);
     expect(brief).toEqual(buildHandoffBrief(options));
-    expect(snapshot(f.base)).toEqual(before);
+    expect(snapshot(f.base, true)).toEqual(before);
     expect(brief.tokens).toBe(Buffer.byteLength(brief.context));
     expect(brief.tokens).toBeLessThanOrEqual(4096);
     expect(brief.coverage.capture).toBe("complete");
@@ -61,6 +61,34 @@ test("sanitized rotation replay recovers task, last pre-cut decision and paths o
     expect(brief.context).not.toContain("After the rotation boundary");
     expect(brief.context).not.toContain("src/other.ts");
   } finally { f.close(); }
+});
+
+test("a sealed capture cut reads committed WAL rows with another session writing", () => {
+  const f = hookFixture(), store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const peer = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    const row = { project: f.project, agent: "claude", session, paths: [] };
+    store.append({ ...row, event: "Record", excerpt: "amem: decision | - | Keep this decision at rotation" });
+    const captureThrough = store.briefCommitId;
+    peer.append({ ...row, session: "b0123456789abcde", event: "PostToolUse", paths: ["src/other.ts"], excerpt: "Other session activity" });
+    store.append({ ...row, event: "Record", excerpt: "amem: decision | - | After the cut" });
+    expect(lstatSync(join(store.dir, "capture.db-wal")).size).toBeGreaterThan(0);
+    mkdirSync(join(f.base, "hook-spool"), { recursive: true });
+    writeFileSync(join(f.base, "hook-spool", "pending"), "Pending capture fixture");
+
+    const options = { ...f, session, allowed: () => true };
+    const before = snapshot(f.base, true);
+    const brief = buildHandoffBrief({ ...options, checkpoint: { ...checkpoint, captureThrough } });
+    expect(brief.coverage.capture).toBe("complete");
+    expect(brief.context).toContain("Keep this decision at rotation");
+    expect(brief.context).not.toMatch(/After the cut|src\/other.ts/);
+    expect(buildHandoffBrief({ ...options, checkpoint }).coverage.capture).toBe("unavailable");
+    expect(snapshot(f.base, true)).toEqual(before);
+  } finally {
+    peer.close();
+    store.close();
+    f.close();
+  }
 });
 
 test("cold capture is unavailable and configured screening and the byte ceiling apply to caller fields", () => {
