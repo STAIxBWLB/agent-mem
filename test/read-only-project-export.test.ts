@@ -178,7 +178,7 @@ test("#779: expired history above the old source and row limits does not consume
       for (let start = 0; start <= 20_000; start += 1000) {
         const rows = Array.from({ length: Math.min(1000, 20_001 - start) }, (_, index) => {
           const body = { ...note(`Synthetic expired note ${start + index} ${"x".repeat(640)}`, { tier: "short", expires: "2020-02-01T00:00:00.000Z" }),
-            schema: MEMORY_SCHEMA, machine, at: "2020-01-01T00:00:00.000Z" };
+            schema: MEMORY_SCHEMA, machine, at: "2020-01-01T00:00:00.000Z" } as const;
           return canonicalJSON({ ...body, id: entryId(body) });
         });
         appendFileSync(file, rows.join("\n") + "\n");
