@@ -622,6 +622,16 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   } else if (parsed.path[0] === "migrate" && (options["--writer-root"] !== undefined||options["--abandon"]!==undefined||options["--admit"]!==undefined||options["--list-remote"]!==undefined||options["--from-remote"]!==undefined||options["--checkpoint"]!==undefined||options["--plan"]!==undefined||options["--out"]!==undefined||options["--discovered-writers"]!==undefined)) {
     throw new AgentUsageError("--writer-root, --abandon, --admit, --list-remote, --from-remote, --checkpoint, --plan, --out and --discovered-writers apply only to --sync-placement; run amem migrate --sync-placement --dry-run to review the inventory.");
   }
+  if (parsed.path[0] === "skills" && parsed.path[1] === "status") {
+    if (parsed.positionals.length !== 0) throw new CommandUsageError("usage: amem skills status [--workspace <dir>] [--json]");
+    const { skillsStatus } = await import("./skills-status.ts");
+    const workspace = typeof options["--workspace"] === "string" ? options["--workspace"] : undefined;
+    const report = skillsStatus({ cwd: context.cwd ?? process.cwd(), env: context.env ?? process.env, ...(workspace !== undefined ? { workspace } : {}) });
+    assertAgentAdministrative(report, configuredPolicy(memoryHome(), context.cwd ?? process.cwd()));
+    if (options["--json"] === true) return JSON.stringify(report, null, 2);
+    const { skillsStatusText } = await import("./skills-status-text.ts");
+    return skillsStatusText(report);
+  }
   if (parsed.path[0] === "skills" && parsed.path[1] === "remove") {
     if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills remove claude|codex|kimi|qwen [--apply] [--json]");
     const { removeSkills } = await import("./setup.ts");

@@ -323,6 +323,16 @@ function suiteBinding(c: ReturnType<typeof context>, target: SetupTarget, image 
   } catch { return { shim, entry: undefined }; }
 }
 
+/** #822: read-only probe for `amem skills status`; true when the host's MCP entry is agent-suite's amem shim. Any read or parse failure reads as not bound. */
+export function skillHostSuiteBound(target: SetupTarget, env: NodeJS.ProcessEnv = process.env): boolean {
+  try {
+    const home = realPath(resolve(env.HOME?.trim() || homedir())), file = resolveSetupPaths(env, home).paths[target][0];
+    if (!file) return false;
+    const image = read(file);
+    return image.bytes !== null && suiteAmemShim(mcpRecord(target, image), target) !== undefined;
+  } catch { return false; }
+}
+
 // refusal-by-design: world-action The active shim must resolve to an installed package before setup can plan safe hook commands.
 const UNVERIFIED_SUITE = "agent-suite manages MCP and skills, but its active amem install could not be verified. Run amem doctor to inspect it";
 

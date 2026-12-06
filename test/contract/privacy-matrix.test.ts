@@ -49,6 +49,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
   { path: "hook", mode: "context-only event", outcome: "capture", detail: "unchanged fail-open capture hook" },
   { path: "ingest", mode: "native transcript capture", outcome: "capture", detail: "unchanged capture-only intake" },
 
+  { path: "skills status", mode: "read-only skill ownership rows", outcome: "admin-screened", detail: "person handler; whole report screened by assertAgentAdministrative" },
   { path: "setup", mode: "preview; --apply/--undo", outcome: "admin-screened", detail: "screen complete setup receipt; flags retain explicit behavior" },
   { path: "migrate", mode: "default/--dry-run preview; --apply/--resume/--deactivate", outcome: "admin-screened", detail: "screen receipt; apply remains explicit" },
   { path: "purge", mode: "sealed local preview", outcome: "admin-screened", detail: "screen exact IDs, hashes and location categories; never print matcher bytes or open writable stores" },
