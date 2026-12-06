@@ -153,7 +153,8 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       examples: ["amem project keep-separate", "amem project keep-separate --confirm"],
       options: { ...json("the keep-separate preview or receipt"), "--confirm": flag("Record the choice after the preview") }, mutates: "confirm" },
   } },
-  show: { group: "read", description: "Show a note", examples: ["amem show abcdef12", "amem show abcdef12 --history"], options: { ...json("the note"), ...history }, args: [{ name: "id" }] },
+  show: { group: "read", description: "Show a note", examples: ["amem show abcdef12", "amem show <full-id> --json --read-only"], options: { ...json("the note"), ...history,
+    "--read-only": flag("Read current views and revisions without writing") }, args: [{ name: "id", variadic: true }] },
   graph: { group: "read", description: "Show the graph around a note or node", examples: ["amem graph abcdef12", "amem graph abcdef12 --hops 2"],
     options: { ...json("the graph"), ...history, "--hops": { description: "Graph depth", value: ["1", "2"] } }, args: [{ name: "id-or-node" }] },
   suggestions: { group: "review", description: "List pending suggestions", examples: ["amem suggestions --json"], options: json("the suggestions") },
@@ -374,7 +375,8 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (definition.defaultCommand && definition.commands) {
     const name = definition.defaultCommand; definition = { ...definition, ...definition.commands[name]!, commands: undefined }; path.push(name);
   }
-  if (positionals.length > (definition.args?.length ?? 0) && !definition.args?.at(-1)?.variadic) throw new CommandUsageError(`too many arguments for ${path.join(" ")}`);
+  if (positionals.length > (definition.args?.length ?? 0) && (!definition.args?.at(-1)?.variadic || path[0] === "show" && options["--read-only"] !== true))
+    throw new CommandUsageError(`too many arguments for ${path.join(" ")}`);
   for (let i = 0; i < positionals.length; i++) {
     const argument = definition.args?.[i];
     if (argument?.values && !argument.values.includes(positionals[i]!)) throw new CommandUsageError(`${argument.name} takes ${argument.values.join(" or ")}`);
