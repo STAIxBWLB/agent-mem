@@ -51,15 +51,19 @@ test("#822: setup copies, stale copies, modified, foreign and absent dirs get th
 });
 
 test("#822: a link into a suite package is an inferred suite-link; other links are foreign; a linked root is reported", () => {
-  const f = fixture(), pkg = join(f.base, "suite", "pkgs", "amem", "1.0.0"), skills = join(pkg, "skills");
+  const f = fixture(), pkg = join(f.env.AGENTHUB_HOME, "suite", "pkgs", "amem", "1.0.0"), skills = join(pkg, "skills");
   mkdirSync(join(skills, SKILL_NAMES[0]), { recursive: true }); writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.0.9" }));
   const root = join(f.home, ".claude", "skills"); mkdirSync(root, { recursive: true });
   symlinkSync(join(skills, SKILL_NAMES[0]), join(root, SKILL_NAMES[0]));
   symlinkSync(f.work, join(root, SKILL_NAMES[1]));
+  const decoy = join(f.base, "elsewhere", "pkgs", "amem", "1.0.0", "skills", SKILL_NAMES[2]); mkdirSync(decoy, { recursive: true });
+  writeFileSync(join(f.base, "elsewhere", "pkgs", "amem", "1.0.0", "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.0.9" }));
+  symlinkSync(decoy, join(root, SKILL_NAMES[2]));
   const real = join(f.base, "real-codex"); mkdirSync(real); symlinkSync(real, join(f.home, ".codex"));
   const report = skillsStatus({ cwd: f.work, env: f.env });
   expect(row(report, "claude", "user", SKILL_NAMES[0])).toMatchObject({ owner: "suite-link", ownerEvidence: "inferred", version: "0.0.9", versionSource: "package.json", repair: "asuite sync --tools amem --hosts claude --apply" });
   expect(row(report, "claude", "user", SKILL_NAMES[1])).toMatchObject({ owner: "foreign", repair: null });
+  expect(row(report, "claude", "user", SKILL_NAMES[2])).toMatchObject({ owner: "foreign", ownerEvidence: "none", repair: null });
   expect(row(report, "codex", "user").linkedRoot).toEqual({ path: join(f.home, ".codex"), target: real });
   expect(row(report, "codex", "user").note).toContain("symlink");
 });
@@ -70,6 +74,7 @@ test("#822: agy user and project scopes; export copies there name no repair; the
   let report = skillsStatus({ cwd: f.work, env: f.env });
   expect(row(report, "agy", "user")).toMatchObject({ owner: "export-copy", ownerEvidence: "marker", version: "0.0.1", repair: null });
   expect(row(report, "agy", "project")).toMatchObject({ root: null, owner: "absent", repair: null, note: expect.stringContaining("--workspace") });
+  expect(row(skillsStatus({ cwd: f.work, env: f.env, workspace: "missing-dir" }), "agy", "project").note).toBe("the given --workspace missing-dir does not resolve to a directory");
   mkdirSync(join(f.work, ".agents"));
   report = skillsStatus({ cwd: f.work, env: f.env });
   expect(report.workspace).toBe(f.work);
@@ -77,7 +82,7 @@ test("#822: agy user and project scopes; export copies there name no repair; the
   const other = join(f.base, "other"); exportSkills(join(other, ".agents", "skills"), { env: f.env });
   report = skillsStatus({ cwd: f.home, env: f.env, workspace: other });
   expect(row(report, "agy", "project")).toMatchObject({ owner: "export-copy", repair: null });
-  const pkg = join(f.base, "suite", "pkgs", "amem", "1.0.0"); mkdirSync(join(pkg, "skills", SKILL_NAMES[1]), { recursive: true });
+  const pkg = join(f.env.AGENTHUB_HOME, "suite", "pkgs", "amem", "1.0.0"); mkdirSync(join(pkg, "skills", SKILL_NAMES[1]), { recursive: true });
   writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.0.9" }));
   rmSync(join(other, ".agents", "skills", SKILL_NAMES[1]), { recursive: true }); symlinkSync(join(pkg, "skills", SKILL_NAMES[1]), join(other, ".agents", "skills", SKILL_NAMES[1]));
   report = skillsStatus({ cwd: f.home, env: f.env, workspace: other });

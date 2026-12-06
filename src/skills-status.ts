@@ -51,6 +51,10 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   const env = options.env ?? process.env, home = realPath(resolve(env.HOME?.trim() || homedir()));
   const packageVersion = packageVersionOf(options.packageRoot ?? defaultPackageRoot) ?? "unknown";
   const workspace = workspaceOf(options.cwd, options.workspace);
+  const configuredSuite = env.AGENT_SUITE_HOME?.trim() || join(env.AGENTHUB_HOME?.trim() || join(home, ".agenthub"), "suite");
+  let suitePkgs: string | undefined;
+  try { suitePkgs = join(realPath(resolve(configuredSuite)), "pkgs", "amem") + sep; } catch { suitePkgs = undefined; }
+  const noWorkspace = options.workspace !== undefined ? `the given --workspace ${options.workspace} does not resolve to a directory` : "no workspace: pass --workspace <dir> to check the agy project scope";
   const rows: SkillStatusRow[] = [];
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
@@ -62,7 +66,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
     const linkedRoot = r.root ? linkedAncestor(r.root) : null;
     for (const name of SKILL_NAMES) {
       const base = { host: r.host, scope: r.scope, root: r.root, linkedRoot, name };
-      if (!r.root) { rows.push({ ...base, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: "no workspace: pass --workspace <dir> to check the agy project scope" }); continue; }
+      if (!r.root) { rows.push({ ...base, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: noWorkspace }); continue; }
       const path = join(r.root, name), stat = lstat(path);
       const linkNote = linkedRoot ? { note: "the skill root or an ancestor is a symlink, which asuite sync skips" } : {};
       if (!stat) {
@@ -74,7 +78,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
         let target: string | undefined; try { target = realPath(path); } catch { target = undefined; }
         // ponytail: suite ownership is inferred from the link target alone because agent-suite publishes no skill receipt contract (its receipts use a private key and schema).
         // Upgrade path: a documented agent-suite skill receipt contract, filed as an agent-suite spec issue, lets this row report receipt evidence instead.
-        if (target && target.includes(`${sep}pkgs${sep}amem${sep}`)) {
+        if (target && suitePkgs && target.startsWith(suitePkgs)) {
           const version = packageVersionOf(target);
           rows.push({ ...base, owner: "suite-link", ownerEvidence: "inferred", version, versionSource: version ? "package.json" : null,
             repair: version !== packageVersion ? r.sync : null,

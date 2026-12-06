@@ -311,7 +311,7 @@ General memory candidates are separate from curated evidence. `amem review accep
 
 | owner | meaning | evidence | repair |
 | --- | --- | --- | --- |
-| `suite-link` | symlink resolving into `<suite home>/pkgs/amem/` | `inferred`: agent-suite receipts are not read | `asuite sync --tools amem --hosts <host> --apply` (agy adds `--workspace`) on a version mismatch |
+| `suite-link` | symlink resolving into `<suite home>/pkgs/amem/` (suite home: `AGENT_SUITE_HOME`, else `<AGENTHUB_HOME or ~/.agenthub>/suite`) | `inferred`: agent-suite receipts are not read | `asuite sync --tools amem --hosts <host> --apply` (agy adds `--workspace`) on a version mismatch |
 | `setup-copy` | verified marker copy in a setup skill root | `marker` | on a version mismatch, `amem setup <host> --apply`, or the asuite sync when agent-suite owns the host's MCP entry |
 | `export-copy` | verified marker copy in an agy root | `marker` | none |
 | `modified` | marker present, files differ | `marker` | none; inspect by hand |
