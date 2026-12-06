@@ -536,7 +536,7 @@ function cadenceSection(options: DoctorOptions): Section {
   for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" && cli !== "opencode" && cli !== "agy" ? (cli === "claude" ? "hooks" : "session end") : "manual";
   const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home), options.now), next = nextSyncAt(state);
   const latest = readSyncStatus(options.home, options.now).operations
-    .filter(op => op.state !== "running" && op.state !== "interrupted" && op.state !== "skipped" && op.lastAliveUnixMs <= options.now)
+    .filter(op => op.state !== "running" && op.state !== "interrupted" && op.skipped === undefined && op.lastAliveUnixMs <= options.now)
     .sort((a, b) => b.lastAliveUnixMs - a.lastAliveUnixMs)[0];
   const lastOk = state.lastOkAt === null ? -Infinity : Date.parse(state.lastOkAt);
   const writerRefusal = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest.writerRefusal : undefined;

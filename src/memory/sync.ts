@@ -323,7 +323,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     });
     if (result.skipped === "busy" && !opts.progress) {
       const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
-      new SyncProgress({ sink: syncProgressSidecar(home) }).finish("skipped", "busy");
+      new SyncProgress({ sink: syncProgressSidecar(home) }).skipBusy();
     }
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"

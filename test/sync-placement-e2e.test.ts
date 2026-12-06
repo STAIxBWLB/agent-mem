@@ -166,7 +166,7 @@ test("#806: library cadence is home-wide and contended placement passes report b
       expect(busy).toMatchObject({ ok: true, pushed: false, entries: 0, skipped: "busy" });
       expect(busy.failure).toBeUndefined();
       expect(readFileSync(state)).toEqual(stamp);
-      expect(readSyncStatus(f.home).operations).toEqual([expect.objectContaining({ state: "skipped", cause: "busy" })]);
+      expect(readSyncStatus(f.home).operations).toEqual([expect.objectContaining({ state: "cancelled", skipped: "busy" })]);
     } finally { held(); }
 
     const lockDir = join(f.home, "shard-sync-placement"), releaseSync = generationSyncLock(lockDir);

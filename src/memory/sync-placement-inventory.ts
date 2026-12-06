@@ -185,7 +185,7 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   }
   if (stopped) report(completed);
   progress?.deferFinish(false);
-  if (stopped?.skipped) progress?.finish("skipped", "busy");
+  if (stopped?.skipped) progress?.skipBusy();
   else if (stopped) progress?.finish(opts.signal?.aborted ? "cancelled" : "failed", opts.signal?.aborted ? "cancelled" : "unavailable");
   else progress?.finish("succeeded");
   const totals = sum(results), last = stopped ?? results.at(-1);

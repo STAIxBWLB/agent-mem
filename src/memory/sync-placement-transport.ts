@@ -849,7 +849,7 @@ class PlacementTransport {
     let result:SyncResult;
     try{result=await this.execute();}finally{if(!placementStorageCacheScope(this.opts))releasePlacementStorageCaches();} // #420 memos live for one sync only; #656: an inventory run releases them itself
     // Success is reported only from the real receipt; a failed or stopped run can never leave a successful status.
-    if(result.skipped === "busy")this.progress?.finish("skipped","busy");
+    if(result.skipped === "busy")this.progress?.skipBusy();
     else if(result.ok)this.progress?.finish("succeeded");
     else if(this.opts.signal?.aborted)this.progress?.finish("cancelled","cancelled");
     else this.progress?.finish("failed",this.bound?"bound":result.placementPublication?.outcome==="unknown"?"unknown-outcome":"unavailable",this.bound?"size-bound":this.refusal);
