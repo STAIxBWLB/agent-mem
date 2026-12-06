@@ -4,9 +4,23 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.54.0
+
+### Added
+
+- Admit verified agent-suite writer installs at or above the applicable format floors without a placement writer revision per upgrade. Migration dry-run prints the exact apply command for a complete renewal candidate. Refs #804.
+- Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. Refs #807.
 - Library sync can opt into a home-wide recent-success skip. Placement acquisition contention records `skipped (busy)`, and failed operations carry a category. Refs #806.
-- Sync compatibility with N-1 (0.53.0): the cadence stamp keeps its format and the library fields are additive. A busy row uses the existing `cancelled` state with an optional `skipped` marker. The 0.53.0 status reader lists it as cancelled without counting it as malformed.
-- Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. N-1 (0.53.0) reads the same receipt and placement formats, including after a receipt is removed. Refs #807.
+
+### Compatibility with N-1 (0.53.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate, setup receipt and placement data keep their formats; 0.53.0 reads them, including after a receipt is retired. Suite admission is local proof only: no suite proof enters the placement locator, revisions or journal.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1 and existing exports and signatures are unchanged. Added optional members: `SyncOptions.ifRecentOkWithinMs`, `SyncResult.skipped` (`"recent-success" | "busy"`, with `ok: true`) and `SyncProgressSnapshot.skipped` (`"busy"`). The `failure.cause` set is unchanged, so a 0.53.0 host checking only `ok` sees a successful zero-work result.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New are `amem setup <native target> --retire-receipt [--confirm] [--json]` and an optional `applyCommand` in the `amem migrate --sync-placement --dry-run --json` receipt. Other commands keep their output; `amem sync` without the new library option behaves as in 0.53.0.
+- **Sync and doctor.** A busy status row uses the existing `cancelled` state with an optional `skipped` marker; the 0.53.0 status reader lists it as cancelled without counting it as malformed. Every failed row now names a category. CLI and library syncs stamp the same `sync-state.json`, only for real attempts. The 0.53.0 CLI and hosts keep exact-root writer eligibility and do not admit an unlisted suite install. `amem doctor --json` may add `retireReceipts` to the writer section.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6, matching agent-hub 0.54.0. agent-hub passes the new sync option in its own follow-up (agent-hub#1979).
 
 ## 0.53.0
 
@@ -30,8 +44,6 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - **CLI.** New are `amem show <full-id>... --json --read-only` and the opt-in paging flags `--limit`, `--after` and `--since` on `amem project export <key> --format jsonl --read-only`; a paged trailer adds an optional `next` cursor only while more live, policy-admitted notes remain, and the final page omits it. Without paging flags the read-only export keeps its output, and its `bounds` remedy now names the paged form. Plain `amem gc` adds a retired-index preview, and `amem gc --confirm` also reclaims the eligible files. Setup labels for Gemini, OpenCode and Antigravity changed wording only.
 - **Sync and doctor.** Sync is unchanged. `amem doctor --json` and `amem usage --json` add a `retiredIndexes` section with eligible file counts, bytes and notices. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
 - **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
-
-- Admit verified agent-suite writer installs at or above the applicable format floors without a placement writer revision per upgrade. Migration dry-run prints the exact apply command for a complete renewal candidate. The 0.52.x CLI and hosts still require exact roots and can read the same placement storage. Refs #804.
 
 ## 0.52.0
 
