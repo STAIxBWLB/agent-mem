@@ -77,7 +77,7 @@ function result(rows: string[], withheld: number, reason?: Reason, cause?: Sessi
 
 function visitCaptureSession(base: string, key: string, session: string, pin: (path: string, identityOnly?: boolean) => void,
   visit: (row: CaptureExportRow, paths: string[], machineId: string) => void, through?: number): number {
-  const live = through !== undefined;
+  const bounded = through !== undefined;
   pin(join(base, "machine.json"));
   const machine = readProfileJSON(join(base, "machine.json"), 4096) as { id?: string } | undefined;
   if (!machine) return incomplete("absent");
@@ -86,7 +86,7 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
   const projects = join(base, "projects"), hash = shardKeyHash(key), shard = join(projects, hash);
   const machines = join(shard, "machine"), dir = join(machines, machineId);
   for (const path of [projects, shard, machines, dir]) {
-    pin(path, live);
+    pin(path, bounded);
     const stat = lstatSync(path, { throwIfNoEntry: false });
     if (!stat) return incomplete("absent");
     if (!stat.isDirectory()) return incomplete("unprovable");
@@ -94,6 +94,8 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
   pin(join(shard, "project.json"));
   if (readShardDescriptor(base, hash)?.key !== key) return incomplete("unprovable");
   const file = join(dir, "capture.db");
+  // A non-immutable SQLite open can create a WAL on Linux, even in read-only mode.
+  const live = bounded && lstatSync(file + "-wal", { throwIfNoEntry: false }) !== undefined;
   pin(file, live);
   const dbStat = lstatSync(file, { throwIfNoEntry: false });
   if (!dbStat) return incomplete("absent");
@@ -114,6 +116,8 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
       const stat = lstatSync(sidecar, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.size > 0 || suffix === "-journal")) return incomplete("pending-wal");
     }
+  }
+  if (!bounded) {
     // A pending capture can still supply activity after the last terminal row. The global queue is checked without opening any payload.
     const hookSpool = join(base, "hook-spool");
     emptySpool(hookSpool, pin, new Set([".writing", ".capacity", ".maintenance", ".quarantine"]));

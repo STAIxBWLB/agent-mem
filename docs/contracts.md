@@ -1369,8 +1369,10 @@ takes precedence. The brief adds no time or random fields.
 
 The builder applies the configured home policy, including repository narrowing,
 to captured and caller-supplied fields. It strips private spans and omits
-denied values. With `captureThrough`, a single read-only SQLite transaction
+denied values. With `captureThrough` and a WAL file, a read-only SQLite transaction
 includes committed WAL rows through that ID, even while other sessions write.
+If no WAL file exists, the builder reads the database immutably and checks
+that its snapshot stays stable.
 Queued captures receive IDs when committed and fall beyond the sealed cut.
 SQLite can create or update its `capture.db-shm` coordination file for this
 read. The builder changes no capture rows, WAL frames, or other home data.

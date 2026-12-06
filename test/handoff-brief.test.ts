@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildHandoffBrief, sessionStartBrief, type HandoffCheckpoint } from "../src/index.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -34,13 +34,20 @@ test("sanitized rotation replay recovers task, last pre-cut decision and paths o
     const captureThrough = store.briefCommitId;
     append("Record", "amem: decision | - | After the rotation boundary");
     append("PostToolUse", "Different session", ["src/other.ts"], "b0123456789abcde");
+    const wal = join(store.dir, "capture.db-wal");
     store.close();
+    // Some SQLite builds retain an empty WAL. Explicitly exercise the no-WAL branch.
+    if (existsSync(wal)) {
+      expect(lstatSync(wal).size).toBe(0);
+      rmSync(wal);
+    }
 
     const options = { ...f, session, allowed: () => true, checkpoint: { ...checkpoint, captureThrough } };
-    const before = snapshot(f.base, true);
+    const before = snapshot(f.base);
     const brief = buildHandoffBrief(options);
     expect(brief).toEqual(buildHandoffBrief(options));
-    expect(snapshot(f.base, true)).toEqual(before);
+    expect(snapshot(f.base)).toEqual(before);
+    expect(existsSync(wal)).toBe(false);
     expect(brief.tokens).toBe(Buffer.byteLength(brief.context));
     expect(brief.tokens).toBeLessThanOrEqual(4096);
     expect(brief.coverage.capture).toBe("complete");
