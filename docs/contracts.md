@@ -1326,3 +1326,72 @@ No log line is written or rewritten. Preview and `--json` print shard hashes, co
 ## Capture hooks of a removed install (#512)
 
 One matcher (`amemCaptureCommand` in `src/setup-owned.ts`) decides amem ownership of a capture hook for Codex, Qwen, Kimi and Pi; there is no per-CLI matcher. Setup apply leaves exactly one capture entry per target and never reorders or rewrites other hooks; undo is the receipt's byte restore. A Pi extension is amem-owned only when byte-identical to setup's output. The drift check names target, file and event, never command text. User procedure: [setup](setup.md#setup--plugin).
+
+## Handoff brief for session rotation (#796)
+
+Hosts import `buildHandoffBrief(options)` from the package root. Pass the bound
+memory home as `base`, the project's working directory as `cwd`, its key as
+`project`, and the prior session's 16-character lowercase capture hash as
+`session`. The host supplies a synchronous `allowed()` predicate for its
+private-turn decision. A denied host decision, an archived or forgotten project,
+or a mismatched working directory yields the same empty unavailable result as
+`sessionStartBrief` before checkpoint or capture content is read.
+
+The caller supplies `checkpoint` with these fields:
+
+- `task` has `id`, `title` and an `acceptanceCriteria` array of strings.
+- `decisions` is an optional array of strings.
+- `files` is an array of `{path, commit}` pairs with repository-relative paths
+  and full lowercase Git object IDs.
+- `openQuestions` is an array of strings and `nextStep` is a string.
+- Optional `captureThrough` is the inclusive positive capture row ID at the
+  rotation point. Omit it to read the currently provable session snapshot.
+
+The return type is the existing `BriefResult` (`context`, `tokens`, `partial`,
+`coverage`). The context starts with the usual untrusted-memory coverage header,
+followed by one JSON line. The JSON has a `schema` value of
+`agent-mem.handoff-brief/v1` and fixed section order:
+
+| Field | Contents |
+| --- | --- |
+| `task` | `source`, screened `id` and `title`, and `acceptanceCriteria` text entries |
+| `decisions` | Text entries from canonical decision Records, latest first, followed by distinct caller decisions |
+| `files` | Distinct paths in lexicographic order, with a commit only when supplied by the caller |
+| `openQuestions` | Caller text entries |
+| `nextStep` | Caller text entry, or null if withheld |
+
+Text entries carry `text` and `source`. Files carry `path`, `source` and
+optionally `commit`. Each source is `capture` or `caller-supplied`. The brief
+labels the checkpoint as caller-supplied and does not attest its claims or
+verify commit IDs against Git. A captured file path comes from a main-session
+tool event. If the caller supplies a commit for that path, the caller pair
+takes precedence. The brief adds no time or random fields.
+
+The builder applies the configured home policy, including repository narrowing,
+to captured and caller-supplied fields. It strips private spans and omits
+denied values. With `captureThrough` and a WAL file, a read-only SQLite transaction
+includes committed WAL rows through that ID, even while other sessions write.
+If no WAL file exists, the builder reads the database immutably and checks
+that its snapshot stays stable.
+Queued captures receive IDs when committed and fall beyond the sealed cut.
+SQLite can create or update its `capture.db-shm` coordination file for this
+read. The builder changes no capture rows, WAL frames, or other home data.
+Without a cursor, the builder requires an immutable snapshot with no pending
+WAL frames or queued capture. Finished-session JSONL export still requires
+that strict proof.
+
+Missing capture, an unproved snapshot, or more than 1,000 capture rows in
+scope produces `coverage.capture = "unavailable"`. The work coverage describes
+the checkpoint, and curated coverage is always unavailable. Trimming or
+withholding content marks the corresponding section partial. The budget is
+at most 4,096 serialized UTF-8 bytes including the header, counted as one
+token per byte. Configured `briefBytes` can only lower it. A budget too small
+for the envelope yields the empty unavailable result. The builder performs
+no model or network calls.
+
+For manual replay, use a disposable project with a sanitized session that
+records a decision and touches known files. Save the task and checkpoint
+with the capture row ID, rotate into a fresh session, and give its first turn
+only the generated brief. Check that the first turn identifies the task, the
+last recorded decision and the touched files. The automated fixture runs the
+same check with a stub first turn and requires recall of at least 0.9.

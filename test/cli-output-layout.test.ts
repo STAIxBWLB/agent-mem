@@ -15,11 +15,11 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 test("index runtime exports and host API match main 7cb641fc", async () => {
   const api = await import("../src/index.ts"), names = Object.keys(api).sort();
-  // #680 adds these root exports on purpose; the rest must still match main 7cb641fc.
-  const added = ["READ_CURATED_MAX_IDS", "readCuratedEntries"];
+  // #680 and #796 add these root exports. The rest must still match main 7cb641fc.
+  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries"];
   expect(added.every(name => names.includes(name))).toBe(true);
   const base = names.filter(name => !added.includes(name));
-  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(371); expect(base).toHaveLength(369);
+  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(372); expect(base).toHaveLength(369);
   expect(createHash("sha256").update(JSON.stringify(base)).digest("hex")).toBe("9a984261120a3c938c0ea2ee95dcce31e68111afd55fe375634d3ec5f9fc95f0");
 });
 
