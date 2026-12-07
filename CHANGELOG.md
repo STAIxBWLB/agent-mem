@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- The `amem-status` skill again refuses to run or name `amem skills remove` for a row whose skill root or an ancestor under HOME is a symlink; the rule was dropped in #820. Refs #822.
+- The `amem-status` skill again refuses to run or name `amem skills remove` for a row whose skill root or one of its ancestors is a symlink; the rule was dropped in #820. Refs #822.
 
 ## 0.55.0
 
