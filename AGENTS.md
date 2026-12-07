@@ -9,7 +9,7 @@
 
 ## Conventions and structure
 
-- Keep exactly two pinned runtime dependencies, `@staix/cli-output` (0.1.5) and `@staix/mcp-stdio` (1.1.0). `src/` imports only these packages, Node built-ins, `bun:sqlite`, and relative files within `src/`. Keep both packages off write paths, including transitive imports. Keep CLI formatting in `*-text.ts` presentation modules and MCP transport in the stdio adapter. Run the boundary check after changes.
+- Keep exactly two pinned runtime dependencies, `@staix/cli-output` (0.1.6) and `@staix/mcp-stdio` (1.2.1). `src/` imports only these packages, Node built-ins, `bun:sqlite`, and relative files within `src/`. Keep both packages off write paths, including transitive imports. Keep CLI formatting in `*-text.ts` presentation modules and MCP transport in the stdio adapter. Run the boundary check after changes.
 - Keep TypeScript strict with `noUncheckedIndexedAccess` and explicit `.ts` relative import extensions.
 - Put library exports in `src/index.ts`, person-facing argument and identity checks in `src/cli.ts`, and portable memory implementation in `src/memory/`.
 - Add a `ponytail:` comment naming the ceiling and upgrade path for deliberate shortcuts.
@@ -44,14 +44,15 @@
 - Count N-1 by minor line: use the latest published plain patch of the preceding minor in the same major; at minor 0, use the highest plain release of the preceding major. State `Compatibility with N-1 (<version>)` per surface only in minor-release CHANGELOG entries. Patch releases keep their minor line's N-1 and add no N-1 line; ship a minor release if that compatibility cannot be kept. Preserve past entries.
 - In `CHANGELOG.md`, use `#N` only for agent-mem issues and PRs, `agent-hub#N` for agent-hub issues and PRs, and `task N` (without `#`) for board tasks.
 - Publish only through the `v*` tag workflow. Before tagging, write the version's `## <version>` section in `CHANGELOG.md`. Before publication, require the release workflow's successful identical-tree `check` proof with both OS gates. Keep the version, main ancestry, CHANGELOG, manifest, typecheck, boundary and pack gates. Manual release dispatch is proof-only and must never publish. Do not move a release tag while its run is active. Read `docs/contracts.md` §Release gate reuse when changing this workflow or investigating a reuse refusal.
-- Before tagging, run `bun scripts/check-docs.ts --require-fresh` (the tag workflow refuses stale stamps). Recheck each stale document against the current `origin/main` commit and set its `verifiedAgainst` in `docs/verified.json` to that commit, never a branch commit, in a PR merged before the tag.
+- Before tagging, run `bun run check:docs --require-fresh` (the tag workflow refuses stale stamps). Recheck each stale document against the current `origin/main` commit and set its `verifiedAgainst` in `docs/verified.json` to that commit, never a branch commit, in a PR merged before the tag.
 - After the release, read back the published version with a cache-busting registry request (not `npm view`) and read back the Release body.
 
 ## Storage invariants
 
 - Preserve `agent-hub.memory/v1` inside the entryId hash, canonical JSON, full-prefix hashing, kinds, scopes and ops.
-- Preserve segment, `machine.json` and `sync.lock` paths.
-- Never rewrite a log line. Express every change as a new entry.
+- Preserve segment, `machine.json` and `sync.lock` paths. Only a person-confirmed purge cut may retire the replaced generation's segments, and only after the successor is active and verified. Preserve the machine identity and sync lock across the cut.
+- Never edit, truncate or reorder a committed log line. Express changes as new entries. A person-confirmed purge expresses removal by copying surviving lines byte-for-byte and in order into a replacement generation that omits the verified removal set.
+- A purge requires person approval, takes full entry IDs, writes only IDs and row hashes for selected rows, rebuilds derived databases from the replacement data, reports each unreached location, and tells the person to rotate or revoke the leaked credential.
 - Keep `index.db` derived only from rows; incremental indexing must equal a full rebuild. Retain the golden regression.
 - Name the curated index file only through `indexFileName` in `src/memory/index-file.ts`; when the index tables change, bump `INDEX_VERSION` there and never rename a released file in place (#199).
 - Write `formats.json` only through `amem formats raise` (`src/memory/formats-raise.ts`): a preview, then one appended record under `--confirm`, refused while any known writer is below the floor. No other code writes the file or raises a floor implicitly (`docs/contracts.md` §Versions on one machine).
@@ -68,7 +69,7 @@
 
 - For the extraction contract (2026-10-16, recheck when changing storage or host integration), preserve schema/hash/path compatibility with existing agent-hub stores; do not rename the schema to match this package.
 - Before recording vault links, require every host sharing the memory home to run a P2 vault-link-capable version (0.4.0 or later), either exact-pinned or through a bounded range with a lower bound of at least 0.4.0 and a host API check at load; recheck support when changing a host pin or range. See `docs/contracts.md` §Generation-only vault links for the host import path and compatibility checks.
-- Never write `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves` or `resolved` directly before an issue reference (`#N`, `owner/repo#N`) in a PR title, body or commit message unless that PR should close the issue, negations included: GitHub reads `close #15` inside "Does not close #15" as a closing keyword. Write "stays open" or "Refs #N". Observed 2026-10-24: PR #36 closed the shard design issue (#15) while T3 was open. agent-hub's `closing-refs` workflow checks its own PRs; this repository relies on the rule.
+- Never write `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves` or `resolved` directly before an issue reference (`#N`, `owner/repo#N`) in a PR title, body or commit message unless that PR should close the issue, negations included: GitHub reads `close #15` inside "Does not close #15" as a closing keyword. Write "stays open" or "Refs #N". Observed 2026-10-24: PR #36 closed the shard design issue (#15) while T3 was open. The pinned `closing-refs` workflow checks this repository's PRs.
 - A staged board task (such as step-1 measurement or diagnosis followed by implementation) spans turns: report the step result and keep the task `in_progress`; never call `hub_task_decline` because work remains for a later turn (observed 2026-11-17: declining a multi-step task excluded the owner and stalled the task; recheck when changing hub task-decline or turn-handoff rules).
 - Treat a change to the runtime dependencies, including the `@staix/cli-output` pin, as a host-facing change. Keep the pin at the exact version agent-hub and vault-mem pin, and when it moves, hand both a raise to the same version by `hub_task_handoff` in the same release cycle (observed 2026-11-24: 0.37.0's first dependency made agent-hub 0.46.0's recovery package refuse the installed agent-mem, so `ahub upgrade` failed, agent-hub#1664; recheck when agent-hub#1664 ships).
 

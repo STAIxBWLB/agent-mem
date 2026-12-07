@@ -25,6 +25,7 @@ import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScore
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, searchFileName } from "./search-fts.ts";
 import { assertCuratedShardPaths, ensureShardDescriptor, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
+import { SESSION_KEY } from "./capture-input.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { assertSharedV1Op } from "./ops-contract.ts";
 import { generationDescriptor, generationDir, fsyncDirectory, canonicalJSON, hashJSON, readProfileJSON, resolveProfile, writeProfileJSON, readSelector, type BoundProfile, type ProfileInput, validateVaultLinkRow, vaultLinkId, type VaultLink, type VaultLinkRow, rebindPublicPruneProfile } from "./generation.ts";
@@ -71,6 +72,8 @@ export interface NoteEntry {
   project: string; scope: Scope; tier: Tier; kind: Kind; peer: string; title?: string; text: string;
   /** The board task it was saved against: `<project>#<id>@<created ms>`, unique across `ahub reset --all`. */
   task?: string;
+  /** Pseudonymous writer-session key, when the writer context supplies one. */
+  session?: string;
   about: Node[];
   supersedes?: string; promotedFrom?: string;
   source: "hub" | "person" | "claude-mem";
@@ -98,6 +101,18 @@ export const SUGGESTED = ["contradicts", "same_topic"] as const;
 export type Suggested = (typeof SUGGESTED)[number];
 export interface Suggestion { id: string; at: string; from: string; to: string; rel: Suggested; status: "suggested" | "confirmed" | "rejected" }
 export type NoteInput = Omit<NoteEntry, "schema" | "id" | "at" | "machine">;
+
+/** The shared append-time normalization for authored note bodies. */
+function normalizeNoteInput(entry: NoteInput): NoteInput {
+  return { ...entry, text: stripPrivateSpans(entry.text).slice(0, MAX_TEXT),
+    ...(entry.title ? { title: stripPrivateSpans(entry.title).slice(0, MAX_TITLE) } : {}) };
+}
+
+function assertNoteSession(session: unknown): void {
+  if (session === undefined || typeof session === "string" && SESSION_KEY.test(session)) return;
+  // refusal-by-design: world-action the library caller must supply a session key or omit it.
+  throw new Error("Invalid note session key. Pass captureSessionKey(writerSessionId) or omit the session if it is unknown.");
+}
 export type OpInput = Omit<OpEntry, "schema" | "id" | "at" | "machine">;
 export type GoalInput = Omit<GoalEntry, "schema" | "id" | "at" | "machine">;
 
@@ -168,6 +183,25 @@ export interface View {
   /** Written as short-term, so it lives in this machine's local segment and never syncs. */
   local: boolean;
 }
+
+/** Build the exact authored body written by promotion, without appending it. */
+function promotedNoteBody(authored: NoteEntry,
+  view: Pick<View, "scope" | "kind" | "peer" | "title" | "text" | "task" | "about" | "source">,
+  project: string): NoteInput {
+  return { op: "note", project, scope: view.scope, tier: "long", kind: view.kind, peer: view.peer,
+    ...(view.title ? { title: view.title } : {}), text: view.text,
+    ...(view.task ? { task: view.task } : {}), ...(authored.session === undefined ? {} : { session: authored.session }),
+    about: view.about, promotedFrom: authored.id, source: view.source as NoteEntry["source"] };
+}
+
+/** A read-only projection of the row the store would append if it promoted this view. */
+export function projectedPromotedNote(authored: NoteEntry,
+  view: Pick<View, "at" | "machine" | "scope" | "kind" | "peer" | "title" | "text" | "task" | "about" | "source">,
+  project: string): NoteEntry {
+  const body: Omit<NoteEntry, "id"> = { schema: MEMORY_SCHEMA, at: view.at, machine: view.machine, ...normalizeNoteInput(promotedNoteBody(authored, view, project)) };
+  return { ...body, id: entryId(body) };
+}
+
 export interface VaultEntry { view: View; /** Full authored hash in generation profiles; empty for read-only shared-v1. */ rowHash: string }
 export interface RecallStateOptions { person?: boolean; asOf?: string; history?: boolean; maxRows?: number; maxBytes?: number }
 export interface RecallRelation { from: string; to: string; at: string; kind: "supersede" | "promote" }
@@ -227,6 +261,7 @@ export interface StoreOptions { home?: string; memoryDir?: string; ttlMs?: numbe
 }
 
 const MIGRATION_BOOTSTRAP = Symbol("migration index bootstrap");
+const rebuildSearchForBootstrap = new WeakSet<MemoryStore>();
 interface BootstrapBinding { token: typeof MIGRATION_BOOTSTRAP; profile: BoundProfile; limits?: readonly LegacyCheckpoint[]; commit?: string; authoring?: boolean; userOverlay?: MemoryStore; aliasStores?: MemoryStore[] }
 // Defer publication until the outermost source fence in this process has released.
 const curatedDepth = new Map<string, number>();
@@ -366,16 +401,18 @@ export class MemoryStore {
   vaultEntries(project: string): VaultEntry[] {
     if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
     this.withDeferredPromotions(() => this.ensureFresh());
-    const scanLimit = 5000;
-    const own = this.db.query("SELECT id FROM entries WHERE project IN (SELECT value FROM json_each(?)) LIMIT ?").all(JSON.stringify(this.scopeKeys(project)), scanLimit + 1) as { id: string }[];
-    if (own.length > scanLimit) throw new Error("vault scan budget exceeded; refine the store before retrying");
-    const overlay = new Map([...(this.userOverlay?.vaultEntries(project) ?? []), ...this.aliasStores.flatMap(store => store.vaultEntries(store.profile.shardKey!))].map(entry => [entry.view.id, entry.rowHash]));
-    if (new Set([...own.map(row => row.id), ...overlay.keys()]).size > scanLimit) throw new Error("vault scan budget exceeded; refine the store before retrying");
-    const authored = this.generationIndex?.vaultWitnesses(own.map(row => row.id));
-    return this.views(false, { project }).filter(view => view.project === project).map(view => {
-      // A shared-v1 read cannot record links and needs no authored witness or new index field.
-      const rowHash = this.generationIndex ? authored?.get(view.id) ?? overlay.get(view.id) : "";
-      if (rowHash === undefined) throw new Error("authored vault entry witness unavailable");
+    const views = this.views(false, { project, tier: "long", vaultOnly: true }).filter(view => view.project === project);
+    const witnesses = new Map<string, string>();
+    if (this.generationIndex) {
+      const ids = views.map(view => view.id);
+      for (const store of this.readStores()) {
+        for (const [id, hash] of store.generationIndex?.vaultWitnesses(ids) ?? []) if (!witnesses.has(id)) witnesses.set(id, hash);
+      }
+    }
+    return views.map(view => {
+      // A shared-v1 read cannot record links and needs no authored witness.
+      const rowHash = this.generationIndex ? witnesses.get(view.id) : "";
+      if (rowHash === undefined) throw new Error("Authored vault entry witness unavailable. Run amem rebuild and retry amem vault-candidates.");
       return { view, rowHash };
     });
   }
@@ -703,6 +740,7 @@ export class MemoryStore {
 
   /** Serialize current-store writers, screen one normalized body, and expose a one-shot append of that body. */
   withAcceptedNote<T>(note: NoteInput, work: (append: () => string) => T): T {
+    assertNoteSession(note.session);
     if (this.userOverlay && note.scope === "shared") return this.userOverlay.withAcceptedNote(note, work);
     try { return this.withMutation(() => {
       // Ordinary writes may defer indexing, but accepting an exact target revision must have a current index.
@@ -738,7 +776,7 @@ export class MemoryStore {
   /** Append one entry to this machine's long-term (synced) or local segment and index it. Returns its id. */
   private append(entry: NoteInput | OpInput | GoalInput, local: boolean, at = new Date(this.now()).toISOString(), machine = this.machine.id): string {
     // `<private>` spans are never stored, whoever writes (note, goal, promotion): dropped before the cap, the hash and the log line.
-    const capped = entry.op === "note" ? { ...entry, text: stripPrivateSpans(entry.text).slice(0, MAX_TEXT), ...(entry.title ? { title: stripPrivateSpans(entry.title).slice(0, MAX_TITLE) } : {}) }
+    const capped = entry.op === "note" ? normalizeNoteInput(entry)
       : entry.op === "goal" ? stripPrivateDeep(entry) : entry;
     const body = { schema: MEMORY_SCHEMA, at, machine, ...capped } as Omit<Entry, "id">;
     return this.appendBody(body, local);
@@ -794,7 +832,14 @@ export class MemoryStore {
   /** A note: short-term ones stay on this machine, long-term ones go to the synced log. The caller has screened it. */
   // A short-term note on a task that was settled already gets its own deadline: the task's has passed or is close.
   // `ownClock`: a note asked for short-term on purpose expires on its own clock, open task or not, and is never promoted.
-  note(n: NoteInput, ownClock = false): string { return this.append(n.tier === "short" && !n.expires && (ownClock || !n.task || this.settled(n.task)) ? { ...n, expires: this.until() } : n, n.tier === "short"); }
+  note(n: Omit<NoteInput, "session">, options: boolean | { ownClock?: boolean; session?: string } = false): string {
+    const ownClock = typeof options === "boolean" ? options : options.ownClock;
+    const session = typeof options === "boolean" ? undefined : options.session;
+    assertNoteSession(session);
+    const { session: _ignored, ...input } = n as NoteInput;
+    const note: NoteInput = { ...input, ...(session === undefined ? {} : { session }) };
+    return this.append(note.tier === "short" && !note.expires && (ownClock || !note.task || this.settled(note.task)) ? { ...note, expires: this.until() } : note, note.tier === "short");
+  }
 
   /** The already-opened owner of an imported row, shared by preflight and append. */
   private importOwner(n: NoteInput): MemoryStore {
@@ -818,6 +863,7 @@ export class MemoryStore {
    * the same id, so a second import writes nothing. Returns the id and whether it was new.
    */
   importNote(n: NoteInput, at: string, identity: { machine?: string; expectedId?: string } = {}): { id: string; added: boolean } {
+    assertNoteSession(n.session);
     const owner = this.importOwner(n);
     if (owner !== this) return owner.importNote(n, at, identity);
     assertSharedV1Op(n.op);
@@ -945,8 +991,11 @@ export class MemoryStore {
     // ponytail: the check and the append are not one step across processes: a person forgetting or replacing this entry
     // at the very moment another process promotes it can leave the copy current on other machines. A per-machine lock
     // around local mutations (like sync's) would close it.
-    return this.append({ op: "note", project: this.rawProject(v), scope: v.scope, tier: "long", kind: v.kind, peer: v.peer, ...(v.title ? { title: v.title } : {}), text: v.text,
-      ...(v.task ? { task: v.task } : {}), about: v.about, promotedFrom: v.id, source: v.source as NoteEntry["source"] }, false,
+    const authored = this.generationIndex
+      ? this.generationIndex.authoredNote(v.id)
+      : legacyEntries(readLegacySnapshot(this.dir)).find(row => row.op === "note" && row.id === v.id);
+    if (!authored || authored.op !== "note") throw new Error("Promotion source note is unavailable in the authored log. Run amem rebuild and retry promotion.");
+    return this.append(promotedNoteBody(authored, v, this.rawProject(v)), false,
       // Dated as its source, from its source's machine and with its fields, whoever promotes and wherever: two processes or
       // two machines promoting the same entry write one id, which the index keeps once.
       v.at, v.machine);
@@ -1104,7 +1153,11 @@ export class MemoryStore {
   rebuild(): void {
     this.curatedRelations = undefined; this.curatedRelationsVersion = undefined;
     this.searchIndex.reset();
-    if (this.generationIndex) { this.generationIndex.rebuild(); return; }
+    if (this.generationIndex) {
+      this.generationIndex.rebuild();
+      if (rebuildSearchForBootstrap.has(this)) this.syncSearchIndex();
+      return;
+    }
     // One transaction: no reader sees the index empty, and no other process commits an offset in between.
     this.rebuildingSearch = true;
     try {
@@ -1134,6 +1187,7 @@ export class MemoryStore {
     if (entryId(rest) !== id) { this.log(`memory segment ${segment}: an entry whose id does not match its content was skipped`); return; }
     if (e.op === "note") {
       if (!KINDS.includes(e.kind) || typeof e.text !== "string" || !Array.isArray(e.about) || !str(e.project, 400) || !str(e.peer, 64)
+        || e.session !== undefined && (typeof e.session !== "string" || !SESSION_KEY.test(e.session))
         || !opt(e.title) || !opt(e.task) || !opt(e.supersedes) || !opt(e.promotedFrom) || !opt(e.expires) || (typeof e.expires === "string" && Number.isNaN(Date.parse(e.expires))) || !opt(e.source) || !["project", "shared"].includes(e.scope as string) || !["short", "long"].includes(e.tier as string)) { this.log(`memory segment ${segment}: a malformed entry was skipped`); return; }
       const inserted = this.db.query(`INSERT OR IGNORE INTO entries (id, at, machine, project, scope, tier, kind, peer, title, text, task, about, supersedes, promoted_from, source, expires)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(id, e.at, e.machine, e.project, e.scope === "shared" ? "shared" : "project", e.tier === "long" ? "long" : "short",
@@ -1203,14 +1257,14 @@ export class MemoryStore {
    * prune. Lifecycle relations still fold globally; SQL selects full rows before View/JSON materialization.
    * ponytail: lifecycle metadata is still scanned on every read; measure before adding a revision cache.
    */
-  private views(expired = false, selection?: Filter & { ids?: string[] }, expiredOnly = false): View[] {
+  private views(expired = false, selection?: Filter & { ids?: string[]; vaultOnly?: true }, expiredOnly = false): View[] {
     // Metadata, ops and candidate bodies must describe one WAL snapshot, even if another process indexes a copy.
     const read = () => this.viewRows(expired, selection, expiredOnly);
     const nest = (stores: MemoryStore[]): View[] => stores.length ? stores[0]!.db.transaction(() => nest(stores.slice(1))).deferred() : read();
     return nest(this.readStores());
   }
 
-  private viewRows(expired: boolean, selection: (Filter & { ids?: string[] }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection): View[] {
+  private viewRows(expired: boolean, selection: (Filter & { ids?: string[]; vaultOnly?: true }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection): View[] {
     const now = projection?.now ?? this.now(), selecting = selection !== undefined || expiredOnly;
     const pruned = projection?.pruned ?? (this.generationIndex ? new Set((this.readRows("SELECT id FROM generation_targets") as { id: string }[]).map(row => row.id)) : undefined);
     if (!projection && this.generationIndex) this.generationIndex.pruned = new Set((this.db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id));
@@ -1241,10 +1295,12 @@ export class MemoryStore {
         if (selection.project) {
           // The exact-key form is unchanged unless a reconciled read widens it (#27).
           const keys = this.scopeKeys(selection.project);
-          if (keys.length === 1) { where.push("(project = ? OR scope = 'shared')"); bind.push(selection.project); }
+          if (selection.vaultOnly) { where.push("project IN (SELECT value FROM json_each(?))"); bind.push(JSON.stringify(keys)); }
+          else if (keys.length === 1) { where.push("(project = ? OR scope = 'shared')"); bind.push(selection.project); }
           else { where.push("(project IN (SELECT value FROM json_each(?)) OR scope = 'shared')"); bind.push(JSON.stringify(keys)); }
         }
         if (selection.ids) ids(selection.ids, false);
+        if (selection.vaultOnly) where.push("expires IS NULL AND kind IN ('decision', 'finding', 'contract', 'fail')");
         if (selection.tier) {
           if (demoted.size) { where.push("CASE WHEN id IN (SELECT value FROM json_each(?)) THEN 'short' ELSE tier END = ?"); bind.push(JSON.stringify([...demoted.keys()]), selection.tier); }
           else { where.push("tier = ?"); bind.push(selection.tier); }
@@ -1942,10 +1998,11 @@ export class MemoryStore {
 }
 
 /** Migration builds only its generation-owned index over exact captured source prefixes. */
-export function buildGenerationIndex(profile: BoundProfile, sources: readonly LegacyCheckpoint[], legacyCommit?: string): void {
+export function buildGenerationIndex(profile: BoundProfile, sources: readonly LegacyCheckpoint[], legacyCommit?: string, options?: { rebuildSearch?: boolean }): void {
   const store = new MemoryStore({ deferPromotions: true }, { token: MIGRATION_BOOTSTRAP, profile, limits: sources, ...(legacyCommit ? { commit: legacyCommit } : {}) });
+  if (options?.rebuildSearch) rebuildSearchForBootstrap.add(store);
   try { const before = store.derivedTables(); store.rebuild(); if (!isDeepStrictEqual(before, store.derivedTables())) throw new Error("generation rebuild differs from incremental index"); }
-  finally { store.close(); }
+  finally { rebuildSearchForBootstrap.delete(store); store.close(); }
 }
 
 /** Trusted activation bootstrap; caller holds profile + realm mutation fences. */

@@ -5,6 +5,7 @@ import { join } from "node:path";
 export const PURGE_INTENT_FILE = "purge-intent.json";
 export const PURGE_PUBLICATION_BLOCK_FILE = "purge-publication-block.json";
 export const PURGE_PENDING = "A local purge is pending; keep the home closed and use amem doctor to check status.";
+export const PURGE_REMOTE_MOVE = "Freeze writes to the old remote. Verify the sanitized successor covers every published realm. Seed a new positively private remote from the verified successor only. Rebind each participating home after preview and confirmation, then retire access to the old remote. The old remote, its refs and retained copies are unreached. Rotate or revoke the leaked credential.";
 export const PURGE_PUBLICATION_BLOCKED = "Publication is blocked after a local purge; see docs/purge-design.md, First implementation: local purge and manual remote move.";
 
 function barrierPresent(home: string, file: string): boolean {

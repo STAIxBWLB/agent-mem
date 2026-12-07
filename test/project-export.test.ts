@@ -3,11 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { appendAlias, ensureShardDescriptor, shardMachineDir } from "../src/memory/shard.ts";
+import { appendAlias, ensureShardDescriptor, shardDir, shardMachineDir } from "../src/memory/shard.ts";
 import { appendLifecycle, projectState } from "../src/memory/lifecycle.ts";
 import { exportHooks, exportProject, EXPORT_SCHEMA } from "../src/memory/project-export.ts";
 import { searchAllProjects, vaultCandidatesAll } from "../src/memory/cross-project.ts";
 import { MemoryStore, machineId } from "../src/memory/store.ts";
+import { runCli } from "../src/cli.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
 import { Database } from "bun:sqlite";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
@@ -170,6 +172,7 @@ test("vault candidates list per project and across projects, grouped by project,
   note(dir, "github.com/o/a", "task #12 completed and merged", "finding");
   const all = await vaultCandidatesAll(base, { policy: createStandalonePolicy() });
   expect(all.crossedProjects).toBe(true);
+  expect(Object.keys(all)).toEqual(["crossedProjects", "projects"]);
   expect(all.projects.map(p => p.project)).toEqual(["github.com/o/a", "github.com/o/b"]);
   expect(all.projects[0]!.candidates.map(c => c.id)).toEqual([a]);       // the status-like finding is not durable
   expect(all.projects[1]!.candidates.map(c => c.id)).toEqual([b]);
@@ -181,6 +184,39 @@ test("vault candidates list per project and across projects, grouped by project,
   expect((await vaultCandidatesAll(base, { policy: hostile })).projects.flatMap(p => p.candidates.map(c => c.id))).toEqual([b]);
   // amem never writes the vault: no vault file or link row appears anywhere under the home
   expect([...walk(base)].some(([p]) => /vault/i.test(p))).toBe(false);
+});
+
+test("vault candidates report an unavailable shard while keeping other projects", async () => {
+  const { dir, base } = home(), good = "github.com/o/good", bad = "github.com/o/unavailable";
+  const id = note(dir, good, "Good durable decision");
+  note(dir, bad, "Unverified note must stay hidden");
+  await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+  const cause = "fixture-only invalid generation contents";
+  writeFileSync(join(shardDir(base, bad), "generation.json"), cause);
+  const prior = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = base;
+  try {
+    const invoke = (...args: string[]) => runCli(["vault-candidates", "--all-projects", ...args], { env: {}, cwd: dir });
+    const expected = { project: bad, cause: "curated-unavailable", remedy: "Open this project and run amem doctor." };
+    const result = JSON.parse(await invoke("--json"));
+    expect(result.skipped).toEqual([expected]);
+    expect(result.projects.map((group: { project: string }) => group.project)).toEqual([good]);
+    expect(result.projects[0].candidates.map((row: { id: string }) => row.id)).toEqual([id]);
+    expect(JSON.stringify(result)).not.toContain(cause);
+    const terminal = await invoke();
+    expect(terminal).toContain(good);
+    expect(terminal).toContain(bad);
+    expect(terminal).toContain("amem doctor");
+    expect(terminal).not.toContain(cause);
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ piiPatterns: [bad] }));
+    await expect(runCli(["vault-candidates", "--all-projects", "--json"], { env: { CODEX_THREAD_ID: "fixture" }, cwd: dir }))
+      .rejects.toThrow("policy_withheld");
+    await expect(vaultCandidatesAll(base, { policy: createStandalonePolicy(), limit: 201 })).rejects.toThrow("invalid startup-bound vault selection");
+    writeFileSync(join(base, "shards.json"), "invalid catalog marker");
+    await expect(vaultCandidatesAll(base, { policy: createStandalonePolicy() })).rejects.toThrow();
+  } finally {
+    if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior;
+  }
 });
 
 test("vault candidates skip archived and forgotten projects and honor the limit per project", async () => {
@@ -345,4 +381,31 @@ test("AC4: importing a default export restores the same curated notes as importi
   }
   expect(restored[0]!.length).toBe(1);
   expect(restored[0]).toEqual(restored[1]!);
+});
+
+
+test("#780: the bundle and cross-project vault listing enforce the same machine policy floor", async () => {
+  const { dir, base } = home(), project = "github.com/o/floored";
+  const good = note(dir, project, "Portable public lesson");
+  const denied = note(dir, project, "The implementation at restricted/fixture.ts");
+  const config = join(base, "amem.config.json"), bare = createStandalonePolicy();
+  writeFileSync(config, JSON.stringify({ denyPaths: ["restricted"] }));
+  const file = out(dir, "floored.json");
+  const result = await exportProject(base, project, { to: file, policy: bare });
+  expect(result.withheld).toBe(1);
+  const text = readFileSync(file, "utf8");
+  expect(text).toContain(good);
+  expect(text).not.toContain(denied);
+  expect((await vaultCandidatesAll(base, { policy: bare })).projects.flatMap(group => group.candidates.map(row => row.id))).toEqual([good]);
+  const changed = out(dir, "changed.json"), host = { async screen() {
+    writeFileSync(config, JSON.stringify({ piiPatterns: ["portable public lesson"] }));
+    return true;
+  } };
+  await expect(exportProject(base, project, { to: changed, policy: host })).rejects.toThrow("home-policy-changed");
+  expect(existsSync(changed)).toBe(false);
+  writeFileSync(config, "invalid JSON");
+  const invalid = out(dir, "invalid.json");
+  await expect(exportProject(base, project, { to: invalid, policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+  await expect(vaultCandidatesAll(base, { policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
+  expect(existsSync(invalid)).toBe(false);
 });

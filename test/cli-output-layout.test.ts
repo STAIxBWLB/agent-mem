@@ -15,11 +15,11 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 
 test("index runtime exports and host API match main 7cb641fc", async () => {
   const api = await import("../src/index.ts"), names = Object.keys(api).sort();
-  // #680 adds these root exports on purpose; the rest must still match main 7cb641fc.
-  const added = ["READ_CURATED_MAX_IDS", "readCuratedEntries"];
+  // #680 and #796 add these root exports. The rest must still match main 7cb641fc.
+  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries"];
   expect(added.every(name => names.includes(name))).toBe(true);
   const base = names.filter(name => !added.includes(name));
-  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(371); expect(base).toHaveLength(369);
+  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(372); expect(base).toHaveLength(369);
   expect(createHash("sha256").update(JSON.stringify(base)).digest("hex")).toBe("9a984261120a3c938c0ea2ee95dcce31e68111afd55fe375634d3ec5f9fc95f0");
 });
 
@@ -114,5 +114,12 @@ console.log(JSON.stringify(results));
   const results = JSON.parse(child.stdout.toString()) as { name: string; current: string }[];
   expect(results.map(row => row.name)).toEqual(["amem_search", "amem_evidence", "amem_show", "amem_timeline", "amem_brief", "amem_graph", "amem_work_state_read", "amem_work_state_write", "amem_remember", "amem_correct", "amem_vault_candidates", "amem_capacity"]);
   const golden = JSON.parse(readFileSync(join(import.meta.dir, "fixtures", "cli-output-main-7cb641fc", "mcp.json"), "utf8")) as Record<string, string>;
-  for (const result of results) expect(result.current, result.name).toBe(golden[result.name]!);
+  for (const result of results) {
+    if (result.name === "amem_capacity") {
+      const report = JSON.parse(result.current);
+      const { reasons, ...legacyProposal } = report.proposal;
+      expect(reasons).toEqual({ disk: ["retention-ceiling", "disk-share-cap"], performance: [], performanceOnlyCuts: [] });
+      expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(golden[result.name]!);
+    } else expect(result.current, result.name).toBe(golden[result.name]!);
+  }
 }, 70_000);

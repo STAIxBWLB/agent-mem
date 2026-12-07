@@ -17,6 +17,7 @@ export interface ShardHistory {
 }
 export interface ShardHistoryAuditorOptions {
   realm: ShardSyncRealm; generation: string; placement: boolean; publicPrune?: boolean;
+  ref?: string;
   /** Complete successful Git output only. The port rechecks receiving bindings around every await. */
   git(args: string[]): Promise<string>;
   /** Caller acquisition bounds and validates objects. Audit also retains identity/newline/bound checks. */
@@ -90,7 +91,7 @@ export class ShardHistoryAuditor {
   readonly #roots = new Map<string, string>();
   #running = false;
   constructor(options: ShardHistoryAuditorOptions) {
-    this.#ref = shardSyncRef(options.realm);
+    this.#ref = options.ref ?? shardSyncRef(options.realm);
     if (!validGeneration(options.generation) || typeof options.placement !== "boolean" || options.publicPrune !== undefined && typeof options.publicPrune !== "boolean") fail();
     this.#options = { ...options, realm: structuredClone(options.realm), publicPrune: options.publicPrune ?? options.placement };
   }

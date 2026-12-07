@@ -11,6 +11,9 @@ import type { StandalonePolicyOptions } from "../src/memory/policy.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { topicOf } from "../src/memory/topic.ts";
 
+// mcp-stdio 1.2.0: failureText receives the calling session's context; amem's mapper ignores it.
+const SESSION = { sessionId: "test", cwd: process.cwd(), env: {} };
+
 const cleanup: Array<() => void> = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function fixture() {
@@ -100,7 +103,7 @@ test("#580: the advertised topic schema stays bounded", () => {
 test("#580 AC4: the MCP transport shows the allowed topic form instead of the generic refusal", async () => {
   const { mcpServeOptions } = await import("../src/mcp.ts");
   const { InvalidTopic } = await import("../src/memory/candidates.ts");
-  const text = mcpServeOptions({ tools: {} as never }).failureText!(new InvalidTopic("x"));
+  const text = mcpServeOptions({ tools: {} as never }).failureText!(new InvalidTopic("x"), SESSION);
   expect(text).toContain("[a-z0-9][a-z0-9/-]{0,63}");
 });
 
@@ -117,5 +120,5 @@ test("#580: eight matches are all listed; a ninth refuses with guidance instead 
   expect(f.sidecar.list({ project: f.project })).toHaveLength(before);
   const { mcpServeOptions } = await import("../src/mcp.ts");
   const { TopicOverfull } = await import("../src/memory/candidates.ts");
-  expect(mcpServeOptions({ tools: {} as never }).failureText!(new TopicOverfull())).toContain("amem consolidate");
+  expect(mcpServeOptions({ tools: {} as never }).failureText!(new TopicOverfull(), SESSION)).toContain("amem consolidate");
 });

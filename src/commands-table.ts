@@ -48,14 +48,20 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     options: { ...json("the queued candidates"), "--project": text("This project's key", "Another project is refused; run from its directory.") } },
   setup: { group: "setup", description: "Preview or apply MCP setup and capture hooks",
     details: "Covers native coding CLIs, or the acon console plugin manifest (console). Apply and undo use explicit flags.",
-    examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup agy --refresh --apply"],
+    examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
     options: { ...json("the setup plan or receipt list"), "--list": flag("List agy receipt workspaces and repair commands", "Use only with the agy target."),
-      "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration"),
+      "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
+      "--retire-receipt": flag("Preview retiring a stale receipt (suite takeover)"),
+      "--confirm": flag("Remove the verified stale receipt", "Use with --retire-receipt."),
       "--verbose": flag("Show static notes and history lines (human output only)"),
       "--root": path("Register this absolute install root", "Such as <install>/releases/<version>/, resolved to its real path, instead of the running one."),
       "--adopt-current": flag("With --apply: adopt the current wiring", "Keeps a stale setup receipt aside (its entries were replaced at another install root) and adopts the current wiring, which --undo restores.") },
     args: [{ name: "target", values: setupTargets }] },
-  skills: { group: "setup", description: "Export packaged skills to a directory", commands: {
+  skills: { group: "setup", description: "Inspect, export or remove packaged skills", commands: {
+    status: { description: "Show who owns each installed amem skill per host", details: "Read-only: writes nothing, spawns nothing and uses no network. Reports owner (suite-link, setup-copy, export-copy, modified, foreign, absent), version and its source, a symlinked skill root, and the one repair that fits. Suite links are inferred from the link target; agent-suite receipts are not read.",
+      examples: ["amem skills status", "amem skills status --json", "amem skills status --workspace ~/proj"], options: { ...json("the skill rows"), "--workspace": path("Workspace whose .agents/skills is the agy project scope", "Defaults to the current directory only when it holds .agents/.") } },
+    remove: { description: "Remove amem skills from one host's skill root", details: "Previews unless --apply. Removes only directories whose amem marker verifies; modified or foreign directories stay. Never touches host configuration, hooks, MCP entries or setup receipts.",
+      examples: ["amem skills remove claude", "amem skills remove claude --apply"], options: { ...json("the skill rows"), "--apply": flag("Remove the verified skill directories") }, args: [{ name: "host", values: ["claude", "codex", "kimi", "qwen"] }], mutates: true },
     export: { description: "Export self-contained skills", examples: ["amem skills export ./skills"], options: json("the export receipt"), args: [{ name: "dir", path: true }], mutates: true } } },
   mcp: { group: "setup", description: "Run the project-bound MCP stdio server", options: { "--skills": flag("Serve the bundled skills over MCP") }, examples: ["amem mcp --skills"] },
   manifest: { group: "setup", description: "Describe this install, its MCP tools and commands", details: "Package name, version, MCP server and tools (read-only ones marked), and the command list.",
@@ -120,12 +126,25 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   } },
   gc: { group: "maintenance", description: "Apply each shard's retention and cap in batches", details: "Previews without --confirm.",
     examples: ["amem gc", "amem gc --confirm --batches 10"], mutates: "confirm",
-    options: { ...json("the gc result"), "--confirm": flag("Evict now; without it, preview only"), "--batches": number("Evict windows per shard (1..1000, default 1)") } },
+    options: { ...json("the gc result"), "--confirm": flag("Evict now; without it, preview only"), "--batches": number("Evict windows per shard (1..1000, default 1)"),
+      "--empty-shards": flag("Retire empty, idle, capture-only local-key shards instead", "Previews without --confirm; prints shard hashes, counts and bytes only.") } },
+  capture: { group: "read", description: "Read machine-local session capture", commands: {
+    export: { description: "Export one finished capture session as JSONL",
+      examples: ["amem capture export <project> --session <hash> --format jsonl --read-only"],
+      options: { "--session": text("Capture session hash (16 lowercase hex digits)"),
+        "--format": { description: "Portable output format", value: ["jsonl"] }, "--read-only": flag("Write JSONL only to stdout") },
+      args: [{ name: "project" }] },
+  } },
   project: { group: "maintenance", description: "Export, import, archive or forget one project", options: json("the project receipt"), commands: {
     export: { description: "Write one project's memory to a new export file",
       details: "Curated notes, goals and work lists, as JSON, JSONL or Markdown; capture only with --include-capture. Never overwrites.",
-      examples: ["amem project export repo@1234abcd --to ./repo.json", "amem project export repo@1234abcd --to ./repo.json --include-capture"],
-      options: { ...json("the export receipt"), "--to": path("Destination file, outside the memory home"), "--include-capture": flag("Also export capture rows, screened"), "--format": { description: "Portable format (default json)", value: ["json", "jsonl", "markdown"] }, ...policy },
+      examples: ["amem project export repo@1234abcd --to ./repo.json", "amem project export repo@1234abcd --format jsonl --read-only"],
+      options: { ...json("the export receipt"), "--to": path("Destination file, outside the memory home"), "--include-capture": flag("Also export capture rows, screened"),
+        "--format": { description: "Portable format (default json)", value: ["json", "jsonl", "markdown"] },
+        "--read-only": flag("Stream live curated entries to stdout"),
+        "--limit": number("Maximum notes per read-only page (1..20000)"),
+        "--after": text("Resume a read-only page after a full entry ID"),
+        "--since": date("Include notes authored at or after this time"), ...policy },
       args: [{ name: "key" }] },
     import: { description: "Preview or re-import notes from a JSONL export", details: "Keeps the original entry ids.",
       examples: ["amem project import repo@1234abcd --from ./repo.jsonl", "amem project import repo@1234abcd --from ./repo.jsonl --confirm"],
@@ -141,7 +160,8 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       examples: ["amem project keep-separate", "amem project keep-separate --confirm"],
       options: { ...json("the keep-separate preview or receipt"), "--confirm": flag("Record the choice after the preview") }, mutates: "confirm" },
   } },
-  show: { group: "read", description: "Show a note", examples: ["amem show abcdef12", "amem show abcdef12 --history"], options: { ...json("the note"), ...history }, args: [{ name: "id" }] },
+  show: { group: "read", description: "Show a note", examples: ["amem show abcdef12", "amem show <full-id> --json --read-only"], options: { ...json("the note"), ...history,
+    "--read-only": flag("Read current views and revisions without writing") }, args: [{ name: "id", variadic: true }] },
   graph: { group: "read", description: "Show the graph around a note or node", examples: ["amem graph abcdef12", "amem graph abcdef12 --hops 2"],
     options: { ...json("the graph"), ...history, "--hops": { description: "Graph depth", value: ["1", "2"] } }, args: [{ name: "id-or-node" }] },
   suggestions: { group: "review", description: "List pending suggestions", examples: ["amem suggestions --json"], options: json("the suggestions") },
@@ -208,6 +228,11 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     take: { description: "Take a goal lease", examples: ["amem goal take abcdef12", "amem goal take abcdef12 --force"], options: { "--force": flag("Override the prior lease") }, args: [{ name: "id" }], mutates: true },
   } },
   review: { group: "review", description: "Review machine-local memory candidates", options: json("the candidates"), defaultCommand: "list", commands: {
+    import: { description: "Queue host model proposals from JSONL", options: json("the import receipt"),
+      examples: ["amem review import proposals.jsonl --json", "amem review import - --json"],
+      args: [{ name: "file|-" }], mutates: true },
+    show: { description: "Show one review candidate", options: json("the candidate"),
+      examples: ["amem review show <full-candidate-id>"], args: [{ name: "full-candidate-id" }] },
     targets: { description: "List notes to re-check, in priority order", examples: ["amem review targets --limit 10"],
       options: { ...json("the targets"), "--project": text("Current project or alias"), "--limit": number("Maximum targets (1..500, default 50)") } },
     list: { description: "List review candidates", examples: ["amem review list --status all", "amem review list --kind fail --json"], options: { ...json("the candidates"),
@@ -263,9 +288,22 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   doctor: { group: "read", description: "Check this project's memory health, read-only",
     details: "Duplicates and stale notes, pending candidates, capture freshness per CLI, the brief's token cost, index equals rebuild, reader leases, the policy in effect, and ingest and sync cadence.",
     examples: ["amem doctor", "amem doctor --json"], options: { ...json("the doctor report"), "--verbose": flag("Show static notes and history lines (human output only)") } },
-  purge: { group: "maintenance", description: "Preview a local purge of an exact curated entry", args: [{ name: "id" }],
-    examples: ["amem purge <id>", "amem purge <id> --match-file matcher.txt"],
-    options: { ...json("the sealed purge preview"), "--match-file": path("Private file with literal capture and candidate text") } },
+  purge: { group: "maintenance", description: "Preview or confirm a local purge of an exact curated entry", args: [{ name: "id" }], mutates: "confirm",
+    examples: ["amem purge <id> --out purge-plan.json", "amem purge --confirm --plan purge-plan.json", "amem purge --resume"],
+    options: { ...json("the sealed purge preview or receipt"), "--match-file": path("Private matcher for capture and candidate text"),
+      "--out": path("Save the sealed purge preview to a new private file"),
+      "--plan": path("Read the sealed local purge preview"),
+      "--confirm": flag("Apply the exact sealed local purge preview"),
+      "--resume": flag("Recover an interrupted local purge"),
+      "--print-handle-helper": flag("Print the Linux helper and sudoers entry"),
+      "--accept-unproven-handles": flag("Accept incomplete Linux handle proof") }, commands: {
+    remote: { group: "maintenance", description: "Preview or confirm a fenced remote purge", args: [], mutates: "confirm",
+      examples: ["amem purge remote --out remote-purge.json", "amem purge remote --confirm --plan remote-purge.json"],
+      options: { ...json("the sealed remote plan or receipt"), "--peer": flag("Preview or confirm the pending peer cut"),
+        "--rebind": flag("Preview or confirm the verified successor rebind"),
+        "--delete": flag("Preview or confirm fenced predecessor head deletion"), "--app-descriptor": path("Private isolated deletion App descriptor"), "--out": path("Save the verified private remote preview"),
+        "--plan": path("Read the reviewed remote purge preview"), "--confirm": flag("Publish the exact reviewed successor") } },
+  } },
   prune: { group: "maintenance", description: "Plan or apply exact-entry expiry in a generation", examples: ["amem prune --dry-run --cutoff 2026-01-01", "amem prune --apply --plan plan.json"], mutates: true,
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),
@@ -327,7 +365,7 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
         if (Array.isArray(option.value) && !option.value.includes(value)) throw new CommandUsageError(`${token} takes ${option.value.join(" or ")}`);
         options[token] = value;
       } else options[token] = true;
-    } else if (definition.commands) {
+    } else if (definition.commands && (Object.hasOwn(definition.commands, token) || !definition.args?.length)) {
       const child: CommandDefinition | undefined = Object.hasOwn(definition.commands, token) ? definition.commands[token] : undefined;
       if (!child) throw new CommandUsageError(`unknown command ${[...path, token].join(" ")}`);
       commandIndexes.add(i);
@@ -344,10 +382,18 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (definition.defaultCommand && definition.commands) {
     const name = definition.defaultCommand; definition = { ...definition, ...definition.commands[name]!, commands: undefined }; path.push(name);
   }
-  if (positionals.length > (definition.args?.length ?? 0) && !definition.args?.at(-1)?.variadic) throw new CommandUsageError(`too many arguments for ${path.join(" ")}`);
+  if (positionals.length > (definition.args?.length ?? 0) && (!definition.args?.at(-1)?.variadic || path[0] === "show" && options["--read-only"] !== true))
+    throw new CommandUsageError(`too many arguments for ${path.join(" ")}`);
   for (let i = 0; i < positionals.length; i++) {
     const argument = definition.args?.[i];
     if (argument?.values && !argument.values.includes(positionals[i]!)) throw new CommandUsageError(`${argument.name} takes ${argument.values.join(" or ")}`);
+  }
+  if (path[0] === "setup" && options["--help"] !== true) {
+    if (options["--retire-receipt"] === true && (positionals.length !== 1 || ["all", "console"].includes(positionals[0]!)
+      || ["--apply", "--undo", "--list", "--refresh", "--root", "--adopt-current", "--verbose"].some(flag => options[flag] !== undefined)))
+      throw new CommandUsageError("usage: amem setup <native target> --retire-receipt [--confirm] [--json]");
+    if (options["--confirm"] === true && options["--retire-receipt"] !== true)
+      throw new CommandUsageError("setup --confirm requires --retire-receipt. Run amem help setup for usage.");
   }
   if (path[0] === "setup" && options["--list"] === true && options["--help"] !== true
     && (positionals[0] !== "agy" || ["--apply", "--undo", "--root", "--adopt-current", "--verbose"].some(flag => options[flag] !== undefined))) {

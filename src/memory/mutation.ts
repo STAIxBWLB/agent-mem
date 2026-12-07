@@ -1,3 +1,4 @@
+import type { PurgeRecovery } from "./purge-generation.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, lstatSync } from "node:fs";
@@ -26,14 +27,26 @@ export function assertMutationHandle(handle: MutationHandle, dir: string): void 
     || realPath(dir) !== state.dir || stat.dev !== state.dev || stat.ino !== state.ino) throw new Error("mutation handle unavailable or directory changed");
 }
 /** Sync holds a separate connection across awaits; an unrelated call cannot bypass it. */
-export function acquireMutation(dir: string, memoryHome: string): MutationHandle | undefined {
+/** `busyTimeoutMs` only shortens the wait for a held lock (0..MUTATION_BUSY_TIMEOUT_MS). */
+export function acquireMutation(dir: string, memoryHome: string, recovery?: PurgeRecovery, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS, onContention?: () => never): MutationHandle | undefined {
+  const admit = () => {
+    if (recovery === undefined) assertNoPendingPurge(memoryHome);
+    else (require("./purge-generation.ts") as typeof import("./purge-generation.ts")).assertPurgeRecovery(recovery, memoryHome);
+  };
   const stat = lstatSync(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("mutation directory unavailable");
   const canonical = realPath(dir);
-  assertNoPendingPurge(memoryHome);
-  const db = mutationDatabase(canonical);
+  admit();
+  const db = mutationDatabase(canonical, busyTimeoutMs);
   try { db.run("BEGIN IMMEDIATE"); }
-  catch { db.close(); return undefined; }
+  catch (error) {
+    db.close();
+    if (onContention) {
+      if ((error as { code?: string }).code === "SQLITE_BUSY") onContention();
+      throw error;
+    }
+    return undefined;
+  }
   const release = (() => {
     const state = mutations.get(release)!;
     if (!state.active) return;
@@ -41,7 +54,7 @@ export function acquireMutation(dir: string, memoryHome: string): MutationHandle
     try { db.run("ROLLBACK"); } finally { db.close(); }
   }) as MutationHandle;
   mutations.set(release, { dir: canonical, dev: stat.dev, ino: stat.ino, db, active: true });
-  try { assertMutationHandle(release, dir); assertNoPendingPurge(memoryHome); } catch (error) { release(); throw error; }
+  try { assertMutationHandle(release, dir); admit(); } catch (error) { release(); throw error; }
   return release;
 }
 

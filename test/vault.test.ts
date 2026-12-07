@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
+import { canonicalJSON } from "../src/memory/generation.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
@@ -90,4 +91,63 @@ test("vault links retain their exact target through curated shard migration", as
   expect(await vaultCandidates(shard, { project, policy })).toEqual([]);
   const incremental = shard.derivedTables(); shard.rebuild(); expect(shard.derivedTables()).toEqual(incremental);
   expect(shard.vaultLinks(project)[0]?.target).toBe(id);
+});
+
+
+test("vault scan and exact link ignore more than 5000 short entries in a generation shard", async () => {
+  const f = fixture(), legacy = open(f.memoryDir), live = add(legacy, { kind: "contract" });
+  const machine = legacy.machine.id, at = new Date().toISOString(), expires = new Date(Date.now() + 86400_000).toISOString();
+  legacy.close(); handles.splice(handles.indexOf(legacy), 1);
+  const history = Array.from({ length: 5001 }, (_, index) => {
+    const body = { schema: MEMORY_SCHEMA, op: "note", machine, at, project, scope: "project", tier: "short", kind: "finding",
+      source: "person", peer: "person", text: `Synthetic short note ${index}`, about: [], expires } as const;
+    return canonicalJSON({ ...body, id: entryId(body) });
+  });
+  await migrate({ memoryDir: f.memoryDir, mode: "apply", generation: "e".repeat(32), authorizedPerson: true, tty: true });
+  await migrateShards({ memoryDir: f.memoryDir, mode: "apply", authorizedPerson: true, tty: true });
+  const shard = openShardStore({ memoryDir: f.memoryDir, project, deferPromotions: true }); handles.push(shard);
+  appendFileSync(join(shard.dir, "local", `${machine}.jsonl`), history.join("\n") + "\n");
+  expect(shard.list({ project, tier: "short", limit: 6000 })).toHaveLength(5001);
+  expect((await vaultCandidates(shard, { project, policy })).map(row => row.id)).toEqual([live]);
+  const [entry] = shard.vaultEntries(project);
+  expect(entry?.rowHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(() => shard.recordVaultLink(live, "notes/fixture.md", project, "f".repeat(64))).toThrow("exact vault entry changed");
+  expect(shard.vaultLinks(project)).toEqual([]);
+  const id = await recordVaultLink(shard, live, "notes/fixture.md", { project, policy });
+  expect(shard.vaultLinks(project)).toEqual([expect.objectContaining({ id, rowHash: entry!.rowHash, target: live })]);
+  expect(await vaultCandidates(shard, { project, policy })).toEqual([]);
+  const links = Array.from({ length: 129 }, (_, index) => {
+    const row = { schema: "agent-mem.vault-link/v1", op: "vault_link", generation: shard.profile.generation!,
+      at, machine, actor: "person", placement: "local", target: live, rowHash: entry!.rowHash, project, path: `notes/fixture-${index}.md` } as const;
+    return { ...row, id: vaultLinkId(row) };
+  });
+  appendFileSync(join(shard.dir, "local", `${machine}.jsonl`), links.map(canonicalJSON).join("\n") + "\n");
+  const pagedLinks = shard.vaultLinks(project);
+  expect(pagedLinks).toHaveLength(130);
+  expect(pagedLinks.filter(row => row.at === at).map(row => row.id)).toEqual(links.map(row => row.id).sort());
+}, 20000);
+
+
+test("#780: machine deny paths and PII filter vault candidates before the caller", async () => {
+  const f = fixture(), store = open(f.memoryDir);
+  const visible = add(store, { text: "A portable contract", about: [] });
+  const deniedPath = add(store, { text: "Path-hidden lesson", about: ["path:restricted/a.ts"] });
+  const deniedText = add(store, { text: "Local canary phrase", about: [] });
+  const settings = join(f.memoryDir, "amem.config.json");
+  writeFileSync(settings, JSON.stringify({ denyPaths: ["restricted"], piiPatterns: ["canary phrase"] }));
+  expect((await vaultCandidates(store, { project, policy: createStandalonePolicy() })).map(row => row.id)).toEqual([visible]);
+  const seen: string[] = [];
+  expect(await vaultCandidates(store, { project, policy: createStandalonePolicy({ host: { async screen(value) {
+    seen.push((value as { id: string }).id);
+    return false;
+  } } }) })).toEqual([]);
+  expect(seen).toEqual([visible]);
+  expect(seen).not.toContain(deniedPath);
+  expect(seen).not.toContain(deniedText);
+  await expect(vaultCandidates(store, { project, policy: { async screen() {
+    writeFileSync(settings, JSON.stringify({ piiPatterns: ["portable contract"] }));
+    return true;
+  } } })).rejects.toThrow("home-policy-changed");
+  writeFileSync(settings, "invalid JSON");
+  await expect(vaultCandidates(store, { project, policy: createStandalonePolicy() })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
 });

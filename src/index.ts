@@ -1,5 +1,14 @@
 export { HOST_API_VERSION, HOST_API_MIN } from "./memory/platform.ts";
-export * from "./memory/store.ts";
+export {
+  MEMORY_SCHEMA, MEMORY_DB_BUSY_TIMEOUT_MS, KINDS, PROMOTED_KINDS, DEFAULT_TTL_MS, UNSETTLED_MS,
+  GOAL_STATES, DEFAULT_LEASE_MS, SUGGESTED, entryId, looksSecret, extractNodes, taskKey, machineId,
+  setMachineLabel, MemoryStore, buildGenerationIndex, buildPublicPruneIndex, openShardStore, summarizeRawExpiry,
+  type Machine, type SearchScoreDetails, type Kind, type Tier, type Scope, type Node, type NoteEntry, type OpEntry,
+  type GoalEntry, type Entry, type GoalState, type Suggested, type Suggestion, type NoteInput, type OpInput,
+  type GoalInput, type Extract, type View, type VaultEntry, type RecallStateOptions, type RecallRelation,
+  type RetainedRecallState, type GoalView, type Filter, type SearchFilter, type SearchHit, type SearchResult,
+  type Graph, type PromotionScreen, type StoreOptions,
+} from "./memory/store.ts";
 // #431 / agent-hub#1522: hosts that run amem on an agent's behalf attribute its writes to that agent.
 export { withCliAttribution, cliAttribution, noteDisplayActor, type CliAttribution } from "./memory/cli-attribution.ts";
 export type { ScoreFactors } from "./memory/search-score.ts";
@@ -14,7 +23,7 @@ export * from "./memory/lifecycle.ts";
 export * from "./memory/usage.ts";
 export * from "./memory/gc.ts";
 export { gcText } from "./memory/gc-text.ts";
-export * from "./memory/project-export.ts";
+export { EXPORT_SCHEMA, exportHooks, exportProject, type ProjectExportFormat, type ExportCounts, type ExportResult } from "./memory/project-export.ts";
 export * from "./memory/project-import.ts";
 export * from "./memory/external-import.ts";
 export * from "./memory/cross-project.ts";
@@ -102,3 +111,4 @@ export { groupByTask, taskGroupKey } from "./memory/task-group.ts";
 export { SKILL_NAMES, installSkills, exportSkills, skillRoot, type SkillAction, type SkillInstallReport } from "./skills-install.ts";
 // #680: read-only curated lookup by id for read-only hosts; its presence is the capability signal.
 export { readCuratedEntries, READ_CURATED_MAX_IDS, type ReadCuratedEntriesOptions, type ReadCuratedEntriesResult } from "./memory/read-curated-entries.ts";
+export { buildHandoffBrief, type HandoffBriefOptions, type HandoffCheckpoint } from "./handoff-brief.ts";

@@ -3,6 +3,8 @@ import { dirname, isAbsolute, join } from "node:path";
 import { types } from "node:util";
 import { realPath } from "./memory/platform.ts";
 import { mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
+import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
+import { suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
 
 /**
@@ -62,24 +64,43 @@ export class SetupWriterRootsError extends Error {
     this.name = "SetupWriterRootsError";
   }
 }
-/** Current managed MCP AFTER images only. Native configuration paths and historical BEFORE/START images are never opened. */
+export function receiptLauncher(value: Receipt) {
+  const runtime = mcpLauncher(mcpRecord(value.target, value.changes[0]!.after), value.target);
+  if (!runtime || runtime.bun.includes("\0") || runtime.entry.length > 4096 || runtime.entry.includes("\0")
+    || !["/bin/amem.js", "/src/cli.ts"].some(suffix => runtime.entry.endsWith(suffix))
+    || value.target === "opencode" && [runtime.bun, runtime.entry].some(part => /\{(?:env|file):/.test(part))) return;
+  return runtime;
+}
+
+/** Only positive absence of the recorded path authorizes retirement. */
+export function recordedInstallAbsent(entry: string): boolean {
+  try { lstatSync(dirname(dirname(entry))); }
+  catch (error) { return ["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? ""); }
+  return false;
+}
+
+export function receiptStamp(stat: BigIntStats): string {
+  return [stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].join(",");
+}
+
+/** Required roots from applied receipts and verified agent-suite wiring. */
 export function readSetupWriterRoots(home: string): string[] {
   return [...new Set(setupWriterLaunchers(home, false).map(row => row.root))].sort();
 }
 /** One applied receipt's launcher install: its target, root, and whether the install still exists (#639). */
-export interface SetupWriterLauncher { target: SetupTarget; root: string; state: "present" | "missing" }
+export interface SetupWriterLauncher { target: SetupTarget; root: string; state: "present" | "missing"; suiteManaged?: true; staleReceipt?: { workspace?: string } }
 /**
  * #639: the same bounded, stamp-checked walk for the read-only writer listing. A launcher root positively absent
  * (ENOENT/ENOTDIR) is reported as missing with its recorded path instead of refusing; every other refusal is unchanged.
  */
-export function readSetupWriterLaunchers(home: string): SetupWriterLauncher[] {
-  return setupWriterLaunchers(home, true);
+export function readSetupWriterLaunchers(home: string, options: { recordedOnly?: boolean; reportStale?: boolean } = {}): SetupWriterLauncher[] {
+  return setupWriterLaunchers(home, true, options.recordedOnly, options.reportStale);
 }
-function setupWriterLaunchers(home: string, reportMissing: boolean): SetupWriterLauncher[] {
+function setupWriterLaunchers(home: string, reportMissing: boolean, recordedOnly = false, reportStale = false): SetupWriterLauncher[] {
   function fail(category: SetupWriterRootsError["category"], target?: SetupTarget): never { throw new SetupWriterRootsError(category, target); }
   try {
     const owned = (stat: BigIntStats) => { if (stat.isSymbolicLink() || stat.uid !== BigInt(process.getuid?.() ?? -1) || (stat.mode & 0o077n) !== 0n) fail("unsafe"); };
-    const stamp = (stat: BigIntStats) => JSON.stringify([stat.dev, stat.ino, stat.uid, stat.mode, stat.nlink, stat.size, stat.mtimeNs, stat.ctimeNs].map(String));
+    const stamp = receiptStamp;
     const base = lstatSync(home, { bigint: true, throwIfNoEntry: false }); if (!base) return []; owned(base); if (!base.isDirectory()) fail("unsafe");
     const directory = join(home, "setup"), initial = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
     if (!initial) return [];
@@ -98,6 +119,10 @@ function setupWriterLaunchers(home: string, reportMissing: boolean): SetupWriter
       totalBytes += Number(stat.size); files.push({ name: entry.name, stat });
     } } finally { iterator.closeSync(); }
     const rows: SetupWriterLauncher[] = [], launchers: { entry: string; root: string }[] = [];
+    const suite: { receipt: Receipt; name: string; entry: string; root: string }[] = [];
+    // ponytail: match the doctor live-config ceiling per pass. Use a bounded wiring inventory before widening.
+    const liveBudget = () => ({ remaining: 32 * 1024 * 1024 });
+    const budget = liveBudget();
     for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
       const target = (file.name.startsWith("agy-") && /^agy-[a-f0-9]{64}\.json$/.test(file.name) ? "agy" : file.name.slice(0, -5)) as SetupTarget;
       if (!SETUP_TARGETS.includes(target) || target === "agy" && !/^agy-[a-f0-9]{64}\.json$/.test(file.name)) fail("unsupported");
@@ -114,9 +139,19 @@ function setupWriterLaunchers(home: string, reportMissing: boolean): SetupWriter
       let value: Receipt;
       try { value = decodeReceipt(record(JSON.parse(text)), target, counts[target], true); } catch { return fail("unsupported"); }
       if (value.phase !== "applied") fail("pending");
-      const runtime = mcpLauncher(mcpRecord(target, value.changes[0]!.after), target);
-      if (!runtime || runtime.bun.includes("\0") || runtime.entry.length > 4096 || runtime.entry.includes("\0") || !["/bin/amem.js", "/src/cli.ts"].some(suffix => runtime.entry.endsWith(suffix))
-        || target === "opencode" && [runtime.bun, runtime.entry].some(value => /\{(?:env|file):/.test(value))) fail("unsupported");
+      const runtime = receiptLauncher(value);
+      if (!runtime) return fail("unsupported");
+      const suiteRoot = recordedOnly ? undefined : resolveSuiteWriterRoot(value, file.name, runtime.entry, process.env, budget);
+      if (suiteRoot) {
+        const staleReceipt = reportStale && recordedInstallAbsent(runtime.entry)
+          ? target === "agy" ? { workspace: dirname(dirname(value.changes[0]!.path)) } : {}
+          : undefined;
+        rows.push({ target, root: suiteRoot, state: "present", suiteManaged: true, ...(staleReceipt && { staleReceipt }) });
+        suite.push({ receipt: value, name: file.name, entry: runtime.entry, root: suiteRoot });
+        continue;
+      }
+      // The compatibility image is not evidence that the live suite-owned hooks follow the shim.
+      if (!recordedOnly && suiteReceiptRuntime(target, value.changes[0]!)) fail("unavailable");
       // #520: only a positively identified ENOENT/ENOTDIR for the recorded root names its setup target; a non-directory,
       // a permission error and every other unreadable state stay anonymous.
       let root: string;
@@ -130,6 +165,8 @@ function setupWriterLaunchers(home: string, reportMissing: boolean): SetupWriter
       if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) fail("unavailable");
       rows.push({ target, root, state: "present" }); launchers.push({ entry: runtime.entry, root });
     }
+    const recheck = liveBudget();
+    for (const row of suite) if (resolveSuiteWriterRoot(row.receipt, row.name, row.entry, process.env, recheck) !== row.root) fail("changed");
     const finalHome = lstatSync(home, { bigint: true }); owned(finalHome);
     if (!finalHome.isDirectory() || stamp(lstatSync(directory, { bigint: true })) !== stamp(initial) || finalHome.dev !== base.dev || finalHome.ino !== base.ino) fail("changed");
     const finalNames: string[] = [], finalDirectory = opendirSync(directory);

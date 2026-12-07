@@ -4,7 +4,250 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Fixed
+
+- The `amem-status` skill again refuses to run or name `amem skills remove` for a row whose skill root or one of its ancestors is a symlink; the rule was dropped in #820. Refs #822.
+
+### Changed
+
+- Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`); shipped in 0.45.0 and unlisted there. The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
+
+## 0.55.0
+
 ### Added
+
+- `amem skills status [--workspace <dir>] [--json]` reports per host and skill directory the owner (suite link, setup copy, export copy, modified, foreign, absent), version and its source, a symlinked skill root and the one repair that fits; read-only. Suite links are inferred from the link target. Refs #822.
+
+### Fixed
+
+- The `amem-status` skill reads the skill version from the linked package when agent-suite owns the install, instead of reporting a missing marker as unavailable, and names the owner's repair command. Refs #819.
+- On a sync-placement home, `amem doctor` reports the index check as not applicable, because opening the placement index rebuilds it, instead of naming an `amem rebuild` that left the result unchanged. Refs #815.
+- `amem doctor` checks stale path references only for the bound project and its aliases, avoiding false reports for shared notes from other projects. Refs #814.
+- Setup preserves agent-suite MCP shims and skills, uses the stable `current` entry for hooks, and can update pre-suite receipts. Setup preview JSON reports `actions[].suiteManaged.hooksCurrent`. Refs #818.
+
+### Compatibility with N-1 (0.54.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and placement data keep their formats. A suite-aware setup receipt keeps the 0.54.0 receipt schema; 0.54.0 decodes it and resolves its writer root through the agent-suite shim as before.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1; no export is added or removed.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New is the read-only `amem skills status [--workspace <dir>] [--json]` (schema `amem.skills-status/v1`). Setup preview JSON adds the optional `actions[].suiteManaged` (`hooksCurrent`, optional `receiptUpdate`). 0.54.0 setup does not recognize agent-suite wiring, so its `--apply` on a suite-managed host still replaces the shim (#818); run setup there with 0.55.0.
+- **Sync and doctor.** Sync is unchanged. `amem doctor` counts stale path references only for the bound project, reports the placement index check as not applicable, and may add `suiteApplyTargets` to the setup drift section. Suite-managed drift rows now name `amem setup <target> --apply`.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6, matching agent-hub.
+
+## 0.54.0
+
+### Added
+
+- Admit verified agent-suite writer installs at or above the applicable format floors without a placement writer revision per upgrade. Migration dry-run prints the exact apply command for a complete renewal candidate. Refs #804.
+- Preview and confirm retirement of a native setup receipt after its old install is removed and agent-suite wiring is verified. Doctor prints the target-specific commands for placement homes. Refs #807.
+- Library sync can opt into a home-wide recent-success skip. Placement acquisition contention records `skipped (busy)`, and failed operations carry a category. Refs #806.
+
+### Fixed
+
+- Sync placement checkpoint, realm admission, writer renewal and the sync-run checkpoint wait up to 120 seconds for busy placement locks, retrying the whole lock set every 1 to 3 seconds and holding nothing between attempts, instead of refusing on the first miss. The busy refusal text is unchanged; a placement sync pass itself still does not wait. Refs #805.
+
+### Compatibility with N-1 (0.53.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate, setup receipt and placement data keep their formats; 0.53.0 reads them, including after a receipt is retired. Suite admission is local proof only: no suite proof enters the placement locator, revisions or journal.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1, no export is removed and existing calls work unchanged. `withProfileLock` gains an optional third argument `{ deadline?, signal? }` (#805). Added optional members: `SyncOptions.ifRecentOkWithinMs`, `SyncResult.skipped` (`"recent-success" | "busy"`, with `ok: true`) and `SyncProgressSnapshot.skipped` (`"busy"`). The `failure.cause` set is unchanged, so a 0.53.0 host checking only `ok` sees a successful zero-work result.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New are `amem setup <native target> --retire-receipt [--confirm] [--json]` and an optional `applyCommand` in the `amem migrate --sync-placement --dry-run --json` receipt. `amem sync` keeps its schedule and options, but a placement pass that meets another pass's lock during acquisition now reports `sync skipped: another placement pass holds a lock` and succeeds instead of failing with category `lock`; a lock error later in the pass still fails.
+- **Sync and doctor.** A busy status row uses the existing `cancelled` state with an optional `skipped` marker; the 0.53.0 status reader lists it as cancelled without counting it as malformed. Every failed row now names a category. CLI and library syncs stamp the same `sync-state.json` for real transport attempts; a typed CLI placement writer-verification refusal still stamps the failure backoff, as in 0.53.0. Recent-success skips, busy skips and local refusals leave the stamp alone. The 0.53.0 CLI and hosts keep exact-root writer eligibility and do not admit an unlisted suite install. `amem doctor --json` may add `retireReceipts` to the writer section. The bounded fence wait adds no lock file path, `sync.lock` content, `mutation-lock.db` change or marker file, so 0.53.0 writers interleave with a waiting command as before; a 0.53.0 command still refuses on its first miss.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6, matching agent-hub 0.54.0. agent-hub passes the new sync option in its own follow-up (agent-hub#1979).
+
+## 0.53.0
+
+### Added
+
+- Preview and reclaim derived indexes whose readers are excluded by the recorded format floor and N-1 window. Usage and doctor report eligible bytes. Refs #781.
+- Build a bounded, screened handoff brief from a caller checkpoint and captured session decisions and tool paths for session rotation. Refs #796.
+- Page read-only project JSONL exports by entry ID, with an inclusive authored-time filter and live-only payload bounds. Refs #779.
+- Read current note views and exact review-import revisions with `amem show --json --read-only`. Refs #791.
+
+### Fixed
+
+- Setup derives the Gemini capture label from the hooks it plans, names the manual ingest command for older Gemini versions, OpenCode and Antigravity, and the README quick start lists the Gemini SessionEnd hook. Refs #783.
+
+### Compatibility with N-1 (0.52.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. Of the index files, `amem gc --confirm` removes only those no release since 0.42.0 opens, and only when a recorded home or curated format floor already excludes their readers; the files 0.52.0 and this release open stay in place. With no recorded floor no index file is removed and the report names the `amem formats raise` command to preview; a recorded floor below a file's retirement release keeps that file without a notice. The same command still applies capture expiry and cap eviction to active and archived shards, as in 0.52.0, so read the whole `amem gc` preview before confirming.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1 and existing exports and signatures are unchanged. The package root adds `buildHandoffBrief` with its `HandoffBriefOptions` and `HandoffCheckpoint` types; it returns the existing `BriefResult`.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New are `amem show <full-id>... --json --read-only` and the opt-in paging flags `--limit`, `--after` and `--since` on `amem project export <key> --format jsonl --read-only`; a paged trailer adds an optional `next` cursor only while more live, policy-admitted notes remain, and the final page omits it. Without paging flags the read-only export keeps its output, and its `bounds` remedy now names the paged form. Plain `amem gc` adds a retired-index preview, and `amem gc --confirm` also reclaims the eligible files. Setup labels for Gemini, OpenCode and Antigravity changed wording only.
+- **Sync and doctor.** Sync is unchanged. `amem doctor --json` and `amem usage --json` add a `retiredIndexes` section with eligible file counts, bytes and notices. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
+
+## 0.52.0
+
+### Added
+
+- Export screened, finished-session capture as read-only JSONL for projects enabled in local configuration. Refs #772.
+
+### Fixed
+
+- Apply the configured memory-home privacy policy before host callbacks for vault candidates, curated lookups and project exports. Refs #780.
+- List live durable vault candidates in large shards and report unreadable projects while returning candidates from the rest. Refs #777.
+- Give each curated lookup source its own freshness budget so earlier shards cannot exhaust the proof for later ones. Doctor reports the largest source estimate. Refs #776.
+- Ingest no longer creates a capture shard for a working directory it admits nothing from; `amem gc --empty-shards` previews and, with `--confirm`, retires empty, idle, capture-only local-key shards, and `amem doctor` counts them. Refs #778, task 564.
+
+### Compatibility with N-1 (0.51.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and sync data keep their formats. Ingest may keep cursors for a project that has no capture shard yet under `<home>/ingest-pending/`, and `amem gc --empty-shards --confirm` moves retired shards to `<home>/retired-shards/`. Both sit outside `projects/`, and 0.51.0 ignores them. A 0.51.0 ingest does not read pending cursors, so it may reread a source; row receipts deduplicate the rows. A shard that 0.51.0 recreates during the grace period stays in place: the sweep deletes an empty, proven tombstone without touching it, and reports `conflict` only when a tombstone that gained data or lost its proof cannot be restored because the path exists again.
+- **Configuration.** The machine `amem.config.json` accepts a new `captureExportProjects` list. 0.51.0 and older refuse a configuration file that contains it (`unknown key`), so leave it unset while an older amem shares the machine. Vault candidates, curated lookups and project exports now apply the memory-home policy before the host callback, and they refuse with a message naming `amem doctor` when that configuration is unreadable or changes during the read.
+- **Host API.** The host API version, runtime exports and function signatures are unchanged. The exported `VaultCandidatesAll` type adds an optional `skipped` member (project, cause, remedy), set when a project's curated data is unavailable.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. Tool inputs and result shapes are unchanged; `amem_vault_candidates` now pages its scan, so a large shard lists its live durable candidates instead of exceeding the scan budget.
+- **CLI.** New are `amem capture export <project> --session <hash> --format jsonl --read-only` and `amem gc --empty-shards [--confirm]`. `amem vault-candidates --all-projects --json` (and `--project <key> --json`) adds the same optional `skipped` list and is otherwise unchanged. Plain `amem gc` is unchanged.
+- **Sync and doctor.** Sync is unchanged. `amem doctor --json` adds `capture.emptyShards` and a `curatedLookup` section with the largest source's freshness estimate. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release includes agent-hub#1949.
+
+## 0.51.0
+
+### Added
+
+- Queue bounded host model proposals through `amem review import`, with exact target checks, counted privacy refusals and local-only private acceptance. Refs #773.
+
+### Changed
+
+- `amem manifest --json` now lists `skills` as package-relative `skills/<name>` path strings, the shape agent-suite and vault-mem use. The `{name, path}` objects that 0.49.0 and 0.50.0 printed made `asuite install amem` fail with `invalid type: map, expected a string`. A consumer of the object form reads each entry as the path string instead. Refs #751.
+
+### Compatibility with N-1 (0.50.0)
+
+- **Storage and formats.** No index version change. Curated, capture and sync data keep their formats, and an accepted host proposal is an ordinary v1 note: a public one is long-term, a private one is short-term and machine-local. `amem review import` refuses until `formats.json` records a `candidates` floor of at least 0.51.0 (`amem formats raise candidates 0.51.0 --confirm`). Only then does it add the `model_review_candidates` and `model_review_seen` tables to `candidates.db`. 0.50.0 ignores those tables, but its purge preview scans only the legacy candidate table, so once the floor is recorded 0.50.0 and older refuse the candidates surface. Without the floor, `candidates.db` is unchanged.
+- **Configuration.** Unchanged from 0.50.0.
+- **Host API.** The host API version, runtime exports and types are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. No MCP tool reads or lists host proposals.
+- **CLI.** New commands are `amem review import <file|->` and `amem review show <full-candidate-id>`. `amem review list`, `walk`, `decide`, `accept` and `reject` also cover host proposals, and `review list --json` mixes legacy candidate objects with host proposal objects (`input.privacyTier`, `input.producer`). With no host proposals queued, the output is the same as 0.50.0. `amem manifest --json` prints `skills` as `skills/<name>` strings instead of the `{name, path}` objects of 0.49.0 and 0.50.0. Other manifest fields keep their shape, and `commands` adds no top-level command.
+- **Sync and doctor.** Behavior is unchanged from 0.50.0. Host proposals are never synced. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6. agent-hub 0.53.0 still pins 0.1.5 and refuses this agent-mem until an agent-hub release pins 0.1.6 (agent-hub#1949).
+
+## 0.50.0
+
+### Added
+
+- Let consolidation optionally ask an adec shadow question about a Record's existing kind, and label the answer after review. The shadow starts off and never selects the recorded kind. Refs #760.
+
+### Changed
+
+- Pin the shared CLI output package `@staix/cli-output` to 0.1.6. The TypeScript output behavior is unchanged.
+
+### Compatibility with N-1 (0.49.0)
+
+- **Storage and formats.** No index version change and no format floor is raised. Curated, capture, candidate and sync data are unchanged, and with `decide.recordKind` off (the default) consolidation writes the same bytes as 0.49.0. With the shadow on, amem keeps a private `.record-kind-shadow/` directory in the memory home holding candidate-to-decision ids and the last run's counts; 0.49.0 ignores it.
+- **Configuration.** `amem.config.json` accepts a new machine-only `decide` key. 0.49.0 refuses a configuration file with keys it does not know, so a home whose config sets `decide` is refused by 0.49.0 and older installs (and by hosts that bundle them) until they are upgraded. Leave `decide` unset while any such install shares the home.
+- **Host API.** The host API version and runtime exports are unchanged. `ConsolidationOptions` gains an optional `recordKindShadow` observer and the package root adds the `RecordKindShadowObserver` type.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. No MCP path calls adec.
+- **CLI.** `amem consolidate` and the review commands behave as in 0.49.0 unless `decide.recordKind` is `shadow`. Then consolidation sends permitted Record text to the configured loopback adec, and review accept, reject, decide and walk add a counted note (`shadowLabelFailed` in JSON) when a label fails. `amem status` text adds a `record kind shadow` line (`off` by default). `amem status --json` adds a `recordKindShadow` object only when `decide.recordKind` is set or a shadow run was recorded; otherwise the JSON shape is unchanged.
+- **Sync and doctor.** Behavior is unchanged from 0.49.0. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin moves from 0.1.5 to 0.1.6, so agent-hub 0.52.0, which pins 0.1.5, refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.6.
+
+## 0.49.0
+
+### Added
+
+- `amem skills remove <host>` removes only amem's verified skill directories (preview by default, `--apply` to remove) and never touches host configuration, hooks, MCP entries or setup receipts; `amem manifest --json` lists the packaged skills under `skills`; `setup --undo` help names it for the skills-only hand-over to agent-suite. Refs #751, task 556.
+- Add stdout-only read-only JSONL export of live curated project notes with session metadata for non-JavaScript hosts. Incomplete index snapshots produce a trailer without note rows. Refs #761 (task 554).
+- On Linux, confirmed purge plans with `--match-file` now rebuild and replace capture and candidate databases. They use the optional root-owned sudo helper or a per-run `--accept-unproven-handles` acknowledgement. Refs #748.
+- Linux matcher proof adds optional handle evidence to saved plans and purge receipts. Older strict readers reject the new fields before any purge effect and leave pending recovery state intact. macOS and curated-only receipt bytes stay unchanged. Refs #748.
+
+### Changed
+
+- Development and release tooling uses `@staix/repo-tools` 0.1.0 (exact dev pin): `bun run check:docs` replaces `scripts/check-docs.ts`, and a closing-reference check pinned by full commit SHA runs on pull requests. The release verifies the tag in a read-only job after both OS gates. The OIDC publish job runs no repository script and publishes with `--ignore-scripts`. Refs #764 (task 558).
+
+### Compatibility with N-1 (0.48.0)
+
+- **Storage and formats.** No index version change and no format floor is raised. Curated, capture, candidate and sync data are unchanged. Linux `--match-file` purge plans and receipts may carry the new optional handle evidence; 0.48.0's strict readers refuse such a plan or receipt before any purge effect and leave pending recovery state intact. macOS and curated-only plans and receipts keep their 0.48.0 bytes.
+- **Host API.** The library exports (runtime and types) and the host API version are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New: `amem skills remove <host>` (preview by default, `--apply`), `amem project export <key> --format jsonl --read-only` (stdout only, with a completeness trailer), and `--print-handle-helper` and `--accept-unproven-handles` on `amem purge`. On Linux, `--match-file` purges that 0.48.0 refused are now confirmed with the root-owned helper or a per-run `--accept-unproven-handles`. `amem manifest --json` adds a `skills` list of `{name, path}` entries; the existing fields keep their shape, `version` reads 0.49.0, and `commands` lists the same top-level commands. Existing commands keep their 0.48.0 behavior.
+- **Sync and doctor.** Sync and doctor behavior is unchanged from 0.48.0. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5 and no runtime dependency changed, so agent-hub pin compatibility is the same as for 0.48.0. `@staix/repo-tools` is a development dependency only and is not in the package.
+
+## 0.48.0
+
+### Added
+
+- Confirm and resume a local curated purge on a placement home. The cut stages byte-preserving survivors and fresh indexes, retains compatible holds, and blocks ordinary publication pending a manual move. Refs #189.
+- On macOS, confirmed purge plans with `--match-file` rebuild affected capture and candidate databases from survivors, then replace the verified SQLite files under the purge barrier. Refs #189.
+- Preview and confirm fenced remote purge publication on GitHub. Stage verified survivor snapshots on successor refs and publish a create-once binding with a text-free announcement. Ordinary sync stays blocked pending a separate rebind. Refs #747.
+- Purge receipt compatibility: newer readers accept older local receipts. An older strict receipt reader refuses the added predecessor fields before performing recovery or modifying data. No format floor is raised. Refs #747.
+- Report verified pending remote purges in sync and doctor, with explicit peer cut and successor rebind commands. Ordinary sync uses successor refs only after a reviewed rebind. Refs #747.
+- Rebind compatibility: older binaries ignore the new rebind record and continue to refuse ordinary publication on the retained block, with no data effects. No format floor is raised. Refs #747.
+- Preview and confirm exact fenced GitHub predecessor ref deletion with an isolated App. Peers can verify a pending purge after predecessor refs disappear. Refs #747.
+- Enable generation-qualified remote purges for rebound homes. Sync discovers original, successor and purge announcement refs and checks for pending peer cuts. Chained rebinds use epoch-specific files. Older binaries retain the original publication barrier. Refs #747 and #753.
+
+### Docs
+
+- `docs/contracts.md` states the decided placement-sync event-loop bound (about 1.1 to 1.3 s on the 4,000-row fixture) and the atomic units that set it. Refs #462.
+
+### Fixed
+
+- Placement writer listing, renewal and checkpoints use the active agent-suite install for a setup target once its MCP shim and all amem hooks can be verified at that root. Mixed or unresolved wiring keeps the recorded root required. Refs #743.
+
+### Compatibility with N-1 (0.47.0)
+
+- **Storage and formats.** No index version change, and no command raises a format floor implicitly. A home that never runs a purge is unchanged. Confirming a local purge requires the person to raise the curated and sync reader floors with `amem formats raise` first (plus capture and candidates for a `--match-file` cut), after which 0.47.0 is refused by those floors. Purge receipts, rebind records and peer purge status are new files that 0.47.0 does not read.
+- **Host API.** The library exports and host API version are unchanged.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** `amem purge <id>` and its `--match-file` preview keep their 0.47.0 output, but now refuse when a surviving generation-bound prune or `vault_link` row lies outside the removal set, where 0.47.0 returned the preview. New: `--out`, `--plan`, `--confirm` and `--resume` on `amem purge`, and the `amem purge remote` command with `--peer`, `--rebind` and `--delete`. Matcher cleanup is confirmed only on macOS; other platforms refuse the matcher plan before any write and point to the manual cleanup.
+- **Sync and doctor.** Placement sync now also lists `amem-purge/*` and `amem-next/*` refs and refuses with a pending peer purge when a validated announcement is advertised. 0.47.0 does not read announcements: until the fenced predecessor refs are deleted it keeps fetching and importing them, including the purged rows, and only refuses with its ordinary missing-ref refusal after a cached predecessor ref disappears. Upgrade every peer to 0.48.0 before relying on an announcement as a cutoff, or treat 0.47.0 peers as unreached. `amem doctor --json` adds an optional `peerPurge` object. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, unchanged from 0.47.0, so agent-hub pin compatibility is the same as for 0.47.0.
+
+## 0.47.0
+
+### Fixed
+
+- `amem mcp` starts and serves capture when the bound project's realm is outside the active placement inventory. Search and timeline return screened capture and repository hits with a `curatedUnavailable` message that names the refusal class and remedy; tools that need curated memory, including `amem_remember`, return the placement refusal as a tool error. Refs #734.
+
+- `amem doctor` flags a writer root that a running library host (agent-hub, vault-mem) loads but the active placement inventory leaves out, a `migrate --sync-placement` renewal warns when `--writer-root` omits such a live root, and `--writers` prints the renewal commands only when the inventory differs from the suggested roots (#732).
+
+- Doctor recognizes agent-suite MCP shims and `current`-linked hooks that resolve to the receipted install. Drift after a suite upgrade directs the operator to agent-suite. Refs #731.
+
+- A final Stop or SessionEnd hook whose 60 ms scan window expires now keeps staging the summary lines of its bounded tail until the unchanged hard deadline, instead of leaving them for a later hook (#215). The continuation still stops at the hard deadline, a full spool or a genuine Record line, and its final replay stays bounded; anything left over is picked up by the next scan as before (task 526).
+
+### Changed
+
+- Hook processes load less code. `src/memory/shard.ts` and `src/memory/sync-placement-guard.ts` now load the sync-placement active-binding and realm-inventory modules and the search index module only when a call needs them, so a capture hook no longer parses them. This cuts the eager import closure of `src/hooks.ts` from 67 modules (736 KB) to 41 (405 KB). On a placement-v3 home a Stop hook also skips them, and the realm chain loads only when a command runs the curated preflight. `bun scripts/check-boundary.ts` now refuses growth of that closure past `scripts/hook-closure.allow.json` and names each new static module and its importer. Refs #729 (task 531).
+
+- Capacity proposals separate disk and performance reasons and identify cuts driven solely by performance. The retention adjustment uses the accepted 320 MB live MCP search process peak threshold. Refs #733. Refs #565.
+
+### Compatibility with N-1 (0.46.0)
+
+- **Storage and formats.** No on-disk format, index version or format-floor change.
+- **Host API.** The host API version is unchanged. `McpOptions` gains an optional `failureText` callback that turns a handler error into the tool error text; hosts that omit it keep the 0.46.0 behavior.
+- **MCP.** The same 12 tools are available and the `@staix/mcp-stdio` pin stays at 1.2.1. Startup, search and timeline differ only in a project outside the placement inventory: 0.46.0 exits at startup there, while 0.47.0 serves capture, adds `curatedUnavailable` to search, and returns timeline as an object with `entries` and `curatedUnavailable` instead of an array. `amem_capacity` returns the new capacity report in every project (see Capacity).
+- **Capacity.** `amem capacity --json` and the `amem_capacity` MCP tool add `proposal.reasons` with disk, performance and performance-only-cut lists. The R3 search-memory term now halves retention only above 320 MB instead of 200 MB, so a home measured between those values gets no retention cut from it that 0.46.0 would have proposed.
+- **Doctor and sync placement.** Doctor no longer suggests standalone `amem setup` for targets that agent-suite wires and directs suite-upgrade drift to agent-suite. On a placement-activated home the `writers` section can report `attention` with `liveOutside` after a verified inventory. A renewal whose `--writer-root` list omits a live library-host root adds a warning line and a JSON `warnings` entry (`live-writer-root-omitted`). `--writers` prints no renewal when the inventory already matches, and its `--json` adds `inventoryMatches`. Upgrading changes the attested package bytes and version, so an active placement home renews its writer inventory as described in [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home).
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so agent-hub 0.51.0 still refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5.
+
+## 0.46.0
+
+### Added
+
+- Curated notes can carry a pseudonymous writer-session key through sync and portable JSONL. Existing notes stay unchanged. Agent-mem 0.45.0 reads these notes in storage but its project importer skips rows with the new key. Refs #722.
+
+### Changed
+
+- Writer measurement bounds files, bytes and namespace entries per root instead of across the whole inventory, so many ordinary installs fit; pins and writer IDs are unchanged. A writer bound refusal names its kind, observed count, limit and the root's position (never a path) with a next step, in human and `--json` output, and the renewal dry-run returns that cause instead of an empty, all-unverified preview. `amem migrate --sync-placement --writers` classifies roots as required, live, unproven or present-only, leaves superseded unused roots out, prints per-root totals and the plain renewal commands before the checkpoint command. Refs #702.
+
+- Pin `@staix/mcp-stdio` to 1.2.1. It adds a Unix-socket transport and per-session handler context that `amem mcp` does not use, and fixes a case-insensitive socket alias; the stdio transport and its recorded transcripts are unchanged.
+
+### Compatibility with N-1 (0.45.0)
+
+- **Storage and formats.** Notes can carry the optional `session` key. It is part of the authored entry ID, and existing rows are never rewritten. There is no on-disk format, index version or format-floor change. 0.45.0 reads and indexes rows that carry `session` and ignores the key. Its `amem project import` skips JSONL notes that carry the key, so import those exports with 0.46.0. Promoting a session-bearing short note with 0.45.0 drops `session` from the long-term copy, which can then get a different authored ID; promote those notes with 0.46.0.
+- **Host API.** The changes are additive and the host API version is unchanged. `MemoryStore.note` keeps the boolean second argument and also accepts `{ ownClock, session }`. `NoteInput` gains an optional `session`. `PlacementWriterContextError` and `SyncPlacementWriterError` gain an optional `bound`.
+- **Sync placement writers.** Bounds are now per root. The pin and writer-ID algorithm and the attestation format are unchanged, but upgrading changes the hashed package and plugin bytes and the attested version, so an active home must follow [Upgrade and renew on an active home](docs/sync.md#upgrade-and-renew-on-an-active-home) to renew its writer inventory. An inventory that 0.45.0 accepts is still accepted. An inventory that 0.45.0 refused only because of the summed total can now pass, but a 0.45.0 CLI that measures the same home still applies the aggregate bound. `--writers --json` keeps `amem.placement-writers/v1` and adds `roots`, `limits` and `renewal`. A bound refusal adds `kind`, `limit`, `observed` and, for a per-root bound, `rootIndex`.
+- **MCP.** The same 12 tools are available. The exact `@staix/mcp-stdio` pin moves from 1.1.0 to 1.2.1. The stdio transport and its recorded transcripts are unchanged.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.5, so the 0.45.0 restriction still applies: agent-hub 0.51.0 refuses this agent-mem. Use an agent-hub release that pins cli-output 0.1.5. Agent-hub recovery accepts any exact mcp-stdio pin.
+- **CLI output.** Defaults are unchanged. `amem migrate --sync-placement --writers` adds class, evidence and per-root size to each root row, and prints the renewal commands before the checkpoint command.
+
+## 0.45.0
+
+### Added
+
+- `amem manifest --json` names `instructionBlock`, the package-relative path of the agents instruction block (`instructions/amem-agents.md`) that installers such as `asuite blocks` read. The text is the memory block `dot` wrote before, without markers; the package now owns its wording. Refs #719.
 
 - Opt in to serving the five bundled skills and their supporting files with `amem mcp --skills`. Setup continues to register the server without the flag. Refs #700.
 
@@ -12,11 +255,22 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Each packaged skill (`skills/amem-*/`) now ships `references/amem-adapter.md`, a byte copy of `skills/_shared/amem-adapter.md`, so a skill directory linked straight from the installed package reaches the adapter without a `..` path. The installer accepts only a copy equal to `_shared`, and its installed files and marker are unchanged. `amem mcp --skills` serves the same bytes without its `extra` adapter entry. The boundary check and a test fail on drift. Refs #709.
 
-- Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`). The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
-
 - Placement sync reuses the current inventory scan for synchronous journal reservation checks and calculates reserved names from a read-only frontier. Write-boundary token checks remain in place. Refs #462 (task 510).
 
 - Placement sync reuses a validated live-window publication read (v2 roots included, without archived decision references) for one exact journal inventory token instead of decoding the plan again on every check, and a batch append reads its publication once for the whole batch. Every read still takes the inventory, and a changed stamp, a refusal or the end of the sync drops the memo. No file format, record or refusal change. Refs #462 (task 504).
+
+### Fixed
+
+- Pin `@staix/cli-output` to 0.1.5 so terminal output removes a stray ESC and the complete following character, including characters outside the Basic Multilingual Plane. Refs STAIxBWLB/cli-output#44.
+
+### Compatibility with N-1 (0.44.1)
+
+- **Agent-hub.** Agent-hub 0.51.0 refuses this agent-mem because its recovery check requires matching cli-output pins, as it did when agent-mem 0.42.0 raised that pin. Use an agent-hub release that pins cli-output 0.1.5.
+- **MCP.** The same 12 tools are available. Serving bundled skills requires `amem mcp --skills`. The exact `@staix/mcp-stdio` pin is 1.1.0.
+- **CLI output.** The stray ESC fix preserves well-formed Unicode. Output defaults stay the same.
+- **Skills and setup.** Each packaged skill carries `references/amem-adapter.md`, a byte copy of the shared adapter in `_shared` (#709), so a skill directory linked from the package is self-contained. `amem setup` installs the same files and `.amem-skill.json` marker as 0.44.1.
+- **Manifest.** The manifest adds `instructionBlock`. The 0.44.1 manifest has no such field, so `asuite blocks` returns no amem block for that release.
+- **Storage and formats.** No on-disk format, index version or format-floor change.
 
 ## 0.44.1
 

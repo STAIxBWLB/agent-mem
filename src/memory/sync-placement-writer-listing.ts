@@ -5,7 +5,8 @@
  * the present roots and the saving-preview command built from them.
  */
 import { realPath } from "./platform.ts";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure, SYNC_PLACEMENT_WRITER_LIMITS, type SyncPlacementWriterBound } from "./sync-placement-writers.ts";
 import { embeddedAmemRoot, installAbsent, installVersion, runningAmemRoots } from "./formats-raise.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { readSetupWriterLaunchers, type SetupTarget } from "../setup-writer-roots.ts";
@@ -22,6 +23,18 @@ export interface PlacementWriterListing {
   /** #660, additive: amem roots loaded by a live process (`pid`) or behind ahub/vmem on PATH (`host` is the entry script). */
   runningHosts?: { pid?: number; root: string; version: string | null; host?: string }[];
   suggestedRoots: string[];
+  /** #732, additive: the present inventory roots equal suggestedRoots as a set (a missing inventory root or an unlisted suggestion is false). */
+  inventoryMatches?: boolean;
+  /**
+   * #702, additive: every candidate root with its class and evidence, suggested roots first in `--writer-root` order. An over-bound
+   * root carries `bound` here, so a refusal's measured position never has to be matched against this order. required: the running CLI or a setup receipt; live: a process or a PATH entry
+   * uses it; present-only: nothing uses it and a newer install of the same host supersedes it; unproven: nothing proved in use,
+   * nothing supersedes it, so it stays suggested for the person to review. Measured per-root totals sit against the per-root bounds.
+   */
+  roots?: PlacementWriterRootRow[];
+  limits?: { files: number; bytes: number; entries: number };
+  /** Plain renewal first; the checkpoint is for a full window (#702 AC3). */
+  renewal?: { dryRun: string; apply: string };
   command: string;
   note: string;
 }
@@ -29,6 +42,28 @@ export interface PlacementWriterListing {
 /** POSIX single-quote shell quoting: the printed command is pasted into a shell as is. */
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+export type PlacementWriterRootClass = "required" | "live" | "present-only" | "unproven";
+export interface PlacementWriterRootRow {
+  root: string; version: string | null; class: PlacementWriterRootClass; evidence: string[]; suggested: boolean;
+  files?: number; bytes?: number; entries?: number; bound?: SyncPlacementWriterBound;
+}
+export function placementWriterRenewalCommands(roots: readonly string[], home?: string): { dryRun: string; apply: string } {
+  const flags = roots.map(root => `--writer-root ${shellQuote(root)}`).join(" ");
+  const prefix = home === undefined ? "" : `AMEM_HOME=${shellQuote(home)} `;
+  return { dryRun: `${prefix}amem migrate --sync-placement --dry-run ${flags}`, apply: `${prefix}amem migrate --sync-placement --apply ${flags}` };
+}
+/** The same host's installs differ only in version-like path segments (releases/0.46.0, amem@0.44.1). */
+function hostFamily(root: string): string { return root.split("/").map(part => part.replace(/\d+\.\d+\.\d+[^/]*/g, "*")).join("/"); }
+function newer(a: string, b: string): boolean {
+  const x = a.split(".").map(Number), y = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  return false;
+}
+/** One root's measured totals, or the bound it exceeds; any other refusal leaves the totals out. */
+function measuredSize(root: string): Pick<PlacementWriterRootRow, "files" | "bytes" | "entries" | "bound"> {
+  try { const size = measureSyncPlacementWriters([root]).sizes?.[0]; return size ? { files: size.files, bytes: size.bytes, entries: size.entries } : {}; }
+  catch (error) { const bound = extractSyncPlacementWriterFailure(error)?.bound; return bound ? { bound } : {}; }
 }
 export function placementWriterCommand(roots: readonly string[]): string {
   const flags = roots.map(root => `--writer-root ${shellQuote(root)}`).join(" ");
@@ -53,11 +88,28 @@ function discoverHosts(own: string, discovery: PlacementWriterDiscovery): NonNul
       let script: string; try { script = realPath(join(dir, name)); } catch { continue; }
       const root = embeddedAmemRoot(script, discovery.embedded); if (root) add(root, { host: script });
     }
+    // #702: an amem CLI on PATH resolving to <root>/bin/amem.js keeps that root live.
+    let amem: string | undefined; try { amem = realPath(join(dir, "amem")); } catch { /* not on this PATH entry */ }
+    if (amem && basename(amem) === "amem.js" && basename(dirname(amem)) === "bin" && installVersion(dirname(dirname(amem))) !== null) add(dirname(dirname(amem)), { host: amem });
   }
   return out;
 }
 
-export function listPlacementWriters(home: string, ownRoot: string, discovery: PlacementWriterDiscovery = {}): PlacementWriterListing {
+/**
+ * #732: roots a live process (a pid, never a PATH entry alone) loads that `named` leaves out. Every root is compared
+ * canonically; a named root that no longer resolves is kept as written.
+ */
+export function omittedLiveRoots(listing: Pick<PlacementWriterListing, "runningHosts">, named: readonly string[]): string[] {
+  const canonical = new Set(named.map(root => { try { return realPath(root); } catch { return root; } }));
+  return [...new Set((listing.runningHosts ?? []).filter(row => row.pid !== undefined && row.version !== null && !installAbsent(row.root) && !canonical.has(row.root)).map(row => row.root))].sort();
+}
+
+/** #732: the receipt line naming each live root a renewal's --writer-root list omits. */
+export function omittedLiveRootsText(roots: readonly string[]): string {
+  return roots.map(root => `warning: a running process loads writer root ${root}, which --writer-root omits; check amem migrate --sync-placement --writers`).join("\n");
+}
+
+export function listPlacementWriters(home: string, ownRoot: string, discovery: PlacementWriterDiscovery = {}, options: { measure?: boolean } = {}): PlacementWriterListing {
   const inventory = (readEffectiveSyncPlacementWriters(home).roots ?? []).map(root => {
     const state = installAbsent(root) ? "missing" as const : "present" as const;
     return { root, version: state === "present" ? installVersion(root) : null, state };
@@ -68,8 +120,31 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   const present = new Set<string>([own]);
   for (const row of [...inventory, ...receipts]) if (row.state === "present") present.add(realPath(row.root));
   for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) present.add(row.root);
-  const suggestedRoots = [...present].sort();
-  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running, receipts, runningHosts, suggestedRoots, command: placementWriterCommand(suggestedRoots), note: PLACEMENT_WRITERS_NOTE };
+  // #702 AC3: classify each present candidate by its evidence; only a superseded root with no use is left out of the suggestion.
+  const evidence = new Map<string, { class: PlacementWriterRootClass; evidence: string[] }>();
+  const note = (root: string, cls: PlacementWriterRootClass, why: string) => {
+    const row = evidence.get(root), rank = { required: 0, live: 1, unproven: 2, "present-only": 3 } as const;
+    if (!row) { evidence.set(root, { class: cls, evidence: [why] }); return; }
+    row.evidence.push(why); if (rank[cls] < rank[row.class]) row.class = cls;
+  };
+  note(own, "required", "running CLI");
+  for (const row of receipts) if (row.state === "present") note(realPath(row.root), "required", row.suiteManaged ? `agent-suite wiring ${row.target}` : `setup receipt ${row.target}`);
+  for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) note(row.root, "live", row.pid !== undefined ? `process ${row.pid}` : `PATH ${row.host ?? ""}`.trim());
+  const versions = new Map<string, string | null>([...present].map(root => [root, installVersion(root)]));
+  for (const root of present) if (!evidence.has(root)) {
+    const version = versions.get(root) ?? null, family = hostFamily(root);
+    const newerInUse = version !== null && [...evidence].some(([other, row]) => row.class !== "present-only" && row.class !== "unproven" && hostFamily(other) === family && versions.get(other) && newer(versions.get(other)!, version));
+    note(root, newerInUse ? "present-only" : "unproven", newerInUse ? "superseded by a newer install of the same host in use" : "in the inventory; no process, PATH entry or receipt found");
+  }
+  const suggestedRoots = [...present].filter(root => evidence.get(root)?.class !== "present-only").sort();
+  const order = [...suggestedRoots, ...[...present].filter(root => !suggestedRoots.includes(root)).sort()];
+  const roots: PlacementWriterRootRow[] = order.map(root => ({ root, version: versions.get(root) ?? null, class: evidence.get(root)!.class, evidence: evidence.get(root)!.evidence,
+    suggested: suggestedRoots.includes(root), ...(options.measure === false ? {} : measuredSize(root)) }));
+  const presentInventory = new Set(inventory.filter(row => row.state === "present").map(row => realPath(row.root)));
+  const inventoryMatches = inventory.every(row => row.state === "present") && presentInventory.size === suggestedRoots.length && suggestedRoots.every(root => presentInventory.has(root));
+  const limits = { files: SYNC_PLACEMENT_WRITER_LIMITS.files, bytes: SYNC_PLACEMENT_WRITER_LIMITS.bytes, entries: SYNC_PLACEMENT_WRITER_LIMITS["namespace-entries"] };
+  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running, receipts: receipts.map(({ target, root, state }) => ({ target, root, state })), runningHosts, suggestedRoots, inventoryMatches, roots, limits, renewal: placementWriterRenewalCommands(suggestedRoots),
+    command: placementWriterCommand(suggestedRoots), note: PLACEMENT_WRITERS_NOTE };
 }
 
 export function placementWritersText(listing: PlacementWriterListing): string {
@@ -84,7 +159,21 @@ export function placementWritersText(listing: PlacementWriterListing): string {
   for (const row of listing.runningHosts ?? []) lines.push(`  ${row.version ?? "unknown"} ${row.root}${row.pid !== undefined ? ` (pid ${row.pid})` : " (on PATH)"}`);
   if (!listing.runningHosts?.length) lines.push("  (none found)");
   lines.push("roots to declare:");
-  for (const root of listing.suggestedRoots) lines.push(`  ${root}`);
-  lines.push(`next: ${listing.command}`, `note: ${listing.note}`);
+  if (listing.roots && listing.limits) {
+    // #702: [n] is the position in the printed --writer-root list; an over-bound root is marked here by path, since a sync's
+    // refusal counts positions in the stored inventory, which can differ.
+    const limits = listing.limits;
+    listing.roots.forEach((row, index) => {
+      const size = row.bound ? `exceeds its ${row.bound.kind} bound (observed ${row.bound.observed}, limit ${row.bound.limit})`
+        : row.files !== undefined ? `files ${row.files}/${limits.files}, bytes ${row.bytes}/${limits.bytes}, entries ${row.entries}/${limits.entries}` : "not measured";
+      lines.push(`  ${row.suggested ? `[${index}]` : "[--]"} ${row.class} ${row.version ?? "unknown"} ${row.root} (${row.evidence.join("; ")}; ${size})`);
+    });
+    const omitted = listing.roots.filter(row => !row.suggested);
+    if (omitted.length) lines.push(`left out (${omitted.length}): present-only roots superseded by a newer install in use; check no process still runs from them before dropping them for good`);
+  } else for (const root of listing.suggestedRoots) lines.push(`  ${root}`);
+  if (listing.inventoryMatches) lines.push("the inventory already matches these roots; no renewal is needed");
+  else if (listing.renewal) lines.push(`renew: ${listing.renewal.dryRun}`, `then: ${listing.renewal.apply}`, `if the live window is full: ${listing.command}`);
+  else lines.push(`next: ${listing.command}`);
+  lines.push(`note: ${listing.note}`);
   return lines.join("\n");
 }

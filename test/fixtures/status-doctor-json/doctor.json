@@ -103,7 +103,8 @@
           "machineLastCaptureAt": null,
           "machineRows": 0
         }
-      }
+      },
+      "emptyShards": 0
     },
     "brief": {
       "status": "ok",
@@ -168,6 +169,22 @@
       "window": "recent metrics tail",
       "total": 0,
       "counts": {}
+    },
+    "curatedLookup": {
+      "status": "ok",
+      "requiredBytes": 0,
+      "limitBytes": 16777216
+    },
+    "retiredIndexes": {
+      "status": "ok",
+      "files": 0,
+      "bytes": 0,
+      "notices": [
+        {
+          "cause": "missing-floor",
+          "next": "amem formats raise curated 0.25.0"
+        }
+      ]
     },
     "spool": {
       "active": {

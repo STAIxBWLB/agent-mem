@@ -181,7 +181,7 @@ test("#612 AC2 CLI: `amem sync --json` over 20 realms in 10 publications finishe
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 900_000);
 
-test("#612 a run refused before admission (remote visibility or a held sync lock) leaves the slot untouched", async () => {
+test("#612 a remote visibility refusal or a held-sync-lock skip leaves the slot untouched", async () => {
   const f = await inventoryFixture(1), remote = bareRemote();
   await run(f, remote); await run(f, remote);
   const [name] = cacheFiles(f.home), path = join(f.home, PLACEMENT_NOOP_CACHE_DIR, name!), before = readFileSync(path, "utf8");
@@ -190,7 +190,8 @@ test("#612 a run refused before admission (remote visibility or a held sync lock
   const release = generationSyncLock(join(f.home, "shard-sync-placement")); if (!release) throw Error("fixture lock unavailable");
   try {
     const contended = await syncMemory(f.entry(), f.opts(remote));
-    expect(contended.ok).toBe(false); expect(readFileSync(path, "utf8")).toBe(before);
+    expect(contended).toMatchObject({ ok: true, skipped: "busy", pushed: false, entries: 0 });
+    expect(readFileSync(path, "utf8")).toBe(before);
   } finally { release(); }
   expect((await run(f, remote)).phases.has("policy-evaluation")).toBe(false); // the untouched slot still hits
 }, 300_000);

@@ -215,7 +215,7 @@ test('real aggregate CLI fails missing decision and malformed needs and succeeds
   }
 });
 
-test('workflow retains required names, conservative job conditions and install-free light checks', async () => {
+test('workflow retains required names and installs docs tools only for light checks', async () => {
   const workflow = Bun.YAML.parse(await Bun.file(new URL('../.github/workflows/check.yml', import.meta.url)).text()) as {
     on: Record<string, unknown>; jobs: Record<string, { name?: string; needs?: string | string[]; if?: string;
       'runs-on': string; 'timeout-minutes': number; strategy?: { matrix: { os: string[] } };
@@ -256,7 +256,7 @@ test('workflow retains required names, conservative job conditions and install-f
     expect(step?.['continue-on-error']).toBe(true);
   }
   for (const command of ['bun x tsc --noEmit', 'bun scripts/check-boundary.ts', 'bun scripts/readme-facts.ts',
-    'bun scripts/check-docs.ts', 'npm pack --dry-run', 'bun scripts/smoke-installed-package.ts', 'test/previous-release.test.ts']) {
+    'bun run check:docs', 'npm pack --dry-run', 'bun scripts/smoke-installed-package.ts', 'test/previous-release.test.ts']) {
     const step = measure!.steps.find(item => item.run?.includes(command));
     expect(step).toBeDefined();
     expect(step?.['continue-on-error']).not.toBe(true);
@@ -267,11 +267,13 @@ test('workflow retains required names, conservative job conditions and install-f
   expect(check!.needs).toEqual(['decision', 'test', 'test-macos', 'measure', 'measure-macos']);
   expect(check!.if).toBe('always()');
   expect(check!.steps.find(step => step.run === 'bun scripts/ci-scope.ts aggregate')?.env).toEqual({ CI_NEEDS: '${{ toJSON(needs) }}', CI_OS: '${{ matrix.os }}' });
-  for (const command of ['bun scripts/check-docs.ts', 'bun scripts/readme-facts.ts']) {
+  for (const command of ['bun run check:docs', 'bun scripts/readme-facts.ts']) {
     expect(check!.steps.find(step => step.run === command)?.if).toBe("needs.decision.outputs.run_full == 'false'");
   }
   expect(check!.steps.some(step => step.run?.includes('--unshallow origin'))).toBe(true);
-  expect(JSON.stringify(check!.steps)).not.toContain('bun install');
+  const lightInstall = check!.steps.filter(step => step.run?.includes('bun install'));
+  expect(lightInstall).toHaveLength(1);
+  expect(lightInstall[0]).toMatchObject({ run: 'bun install --frozen-lockfile', if: "needs.decision.outputs.run_full == 'false'" });
   const bunPin = measure!.steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))!.uses;
   expect(decision!.steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))?.uses).toBe(bunPin);
   expect(check!.steps.find(step => step.uses?.startsWith('oven-sh/setup-bun@'))?.uses).toBe(bunPin);

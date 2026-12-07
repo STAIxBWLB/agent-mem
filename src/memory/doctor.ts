@@ -1,3 +1,9 @@
+import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
+import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
+import { estimateCuratedFreshness } from "./read-curated-entries.ts";
+import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
+import { currentSuccessorBinding } from "./purge-rebind.ts";
+import { PEER_PURGE_NEXT, REBIND_PURGE_NEXT, readPeerPurgeStatus, type PeerPurgeStatus } from "./purge-peer.ts";
 import { placementMarkerState, placementRuntimeRefusal, withDoctorPlacementScratch } from "./sync-placement-guard.ts";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { indexFileName } from "./index-file.ts";
@@ -14,6 +20,7 @@ import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-ro
 import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
+import { countEmptyShards } from "./empty-shards.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, withGitTimeout } from "./platform.ts";
@@ -52,6 +59,8 @@ export const LIST_ALL = 100_000;
 const MAX_IDS = 10;
 
 export interface DoctorOptions {
+  /** #732: process-table and PATH discovery for live library-host writers; without it doctor reports no live roots. */
+  writerDiscovery?: import("./sync-placement-writer-listing.ts").PlacementWriterDiscovery;
   home: string; homeSource: string; cwd: string; project: string; aliases: readonly string[]; now: number;
   /** Test seam for setup path resolution; the CLI uses the process environment. */
   env?: Readonly<Record<string, string | undefined>>;
@@ -67,10 +76,14 @@ export interface DoctorReport {
   status: SectionStatus;
   home: { path: string; source: string };
   project: string;
+  peerPurge?: PeerPurgeStatus & { next?: string[] };
   sections: {
     duplicates: Section; stale: Section; candidates: Section; capture: Section; brief: Section; index: Section; readers: Section; policy: Section; cadence: Section;
     /** Added after v1 shipped (#132); additive, so the schema stays amem.doctor/v1. */
     drops: Section;
+    /** #776: stat-only upper bound on freshness work for the largest curated source. */
+    retiredIndexes?: Section<RetiredIndexReport>;
+    curatedLookup?: ReturnType<typeof estimateCuratedFreshness>;
     /** #217, additive: bounded read-only home-wide hook backlog inventory. */
     spool?: Section;
     /** #188, additive: present only when the project's curated logs hold forget or prune operations. Informational; status is always ok. */
@@ -293,8 +306,10 @@ function duplicatesAndStale(options: DoctorOptions, rows: View[], store: MemoryS
   let stale: Section;
   if (!root) stale = skipped("run doctor from inside this project's repository to check its path references");
   else {
-    const missing = rows.filter(row => { const paths = row.about.filter(node => node.startsWith("path:")).map(node => node.slice(5)); return paths.length > 0 && paths.every(path => !existsSync(join(root, path))); });
-    stale = { status: missing.length ? "attention" : "ok", checked: rows.length, missingReferences: missing.length, ...(missing.length ? { examples: ids(missing.map(row => row.id)), hint: "The person can inspect these examples with amem show <id> from their own shell." } : {}) };
+    const projectKeys = new Set([options.project, ...options.aliases]);
+    const projectRows = rows.filter(row => projectKeys.has(row.project));
+    const missing = projectRows.filter(row => { const paths = row.about.filter(node => node.startsWith("path:")).map(node => node.slice(5)); return paths.length > 0 && paths.every(path => !existsSync(join(root, path))); });
+    stale = { status: missing.length ? "attention" : "ok", checked: projectRows.length, missingReferences: missing.length, ...(missing.length ? { examples: ids(missing.map(row => row.id)), hint: "The person can inspect these examples with amem show <id> from their own shell." } : {}) };
   }
   return { duplicates, stale };
 }
@@ -302,7 +317,7 @@ function duplicatesAndStale(options: DoctorOptions, rows: View[], store: MemoryS
 /** The incremental index, as a reader would refresh it from the snapshot of the live one, against a full rebuild of the same logs. Both live in the scratch copy. */
 function indexSection(store: MemoryStore, layout: Layout, snapshotted: boolean): Section {
   if (layout !== "shared-v1") return skipped(store.profile.publicationFormat === "agent-mem.sync-placement/v1"
-    ? "the live placement index cannot be compared without rebuilding it on open; run amem rebuild to rebuild the index"
+    ? "not applicable to the placement layout: its live index is rebuilt from the logs when it is opened, so there is no incremental index to compare"
     : "a curated split or generation home builds and seals its index when it is created; amem rebuild repeats it");
   try {
     store.list({ limit: 1 });                         // brings the snapshot level with the logs, as the next reader would
@@ -365,7 +380,7 @@ export function captureHint(cli: Cli, registered: boolean, state: CaptureState, 
  * Both come from the same read-only aggregate in one walkShards pass; the machine-wide values are counts and times only, never another project's key, path or rows.
  * An other-shard database that is busy, missing rows table or unreadable makes the machine-wide state `unknown` (not `never`) and is not an error.
  */
-function captureSection(options: DoctorOptions): Section {
+function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
   const keys = [options.project, ...options.aliases];
   const here: Tally = new Map(), machine: Tally = new Map();
   // Machine-wide means this machine: only capture directories named by this home's machine.json count, read without creating it.
@@ -406,13 +421,16 @@ function captureSection(options: DoctorOptions): Section {
     const needs = unsafeRoots.length > 0 || (registered ? decided !== "fresh" : decided === "stale");
     if (needs) attention.push(cli);
     const unusedHere = state !== "fresh" && machineState === "fresh";
-    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
+    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && !suiteManagedTargets.has(cli) && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
     // #647 condition 2: an OpenCode store with uncheckpointed WAL frames is skipped by ingest; doctor names that state, never content.
     const source = cli === "opencode" ? hostIngestSource("opencode", env as NodeJS.ProcessEnv).state : undefined;
     clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(source === "wal_pending" ? { source: "wal pending: ingest waits until OpenCode checkpoints its database" } : {}), ...(hint ? { hint } : {}) };
   }
-  return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis };
+  // #778: a count only, never keys or paths; retirement is the person's `amem gc --empty-shards --confirm`.
+  const emptyShards = countEmptyShards(options.home, options.now);
+  return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis,
+    emptyShards, ...(emptyShards ? { emptyShardsHint: "amem gc --empty-shards previews their retirement" } : {}) };
 }
 
 /**
@@ -462,11 +480,32 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
-  const { placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { shellQuote } = await import("./sync-placement-writer-listing.ts");
+  let retireReceipts: { target: string; preview: string; confirm: string }[] = [];
+  try {
+    retireReceipts = readSetupWriterLaunchers(options.home, { reportStale: true }).flatMap(row => {
+      if (!row.staleReceipt || !isAdmittedSuitePlacementWriter(options.home, row.root)) return [];
+      const cwd = row.staleReceipt.workspace ? `cd ${shellQuote(row.staleReceipt.workspace)} && ` : "";
+      const preview = `${cwd}AMEM_HOME=${shellQuote(options.home)} amem setup ${row.target} --retire-receipt`;
+      return [{ target: row.target, preview, confirm: `${preview} --confirm` }];
+    });
+  } catch { /* Writer verification reports an unavailable receipt inventory. */ }
+  const advice = retireReceipts.length ? { retireReceipts } : {};
   const result = placementWriterVerification(options.home, fileURLToPath(new URL("../../", import.meta.url)));
-  if (result.refusal) return { status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
-  if (result.unverified) return { status: "unavailable", reason: result.unverified };
-  return { status: "ok", writers: result.writers };
+  if (result.refusal) return { ...advice, status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
+  if (result.unverified) return { ...advice, status: "unavailable", reason: result.unverified };
+  if (options.writerDiscovery) {
+    // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
+    const { listPlacementWriters, omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
+    let liveOutside: string[] = [];
+    try { const listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
+      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
+        .filter(root => !isAdmittedSuitePlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
+    if (liveOutside.length) return { ...advice, status: "attention", writers: result.writers, liveOutside,
+      reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
+  }
+  return { ...advice, status: "ok", writers: result.writers };
 }
 
 function policySection(options: DoctorOptions): Section {
@@ -511,7 +550,7 @@ function cadenceSection(options: DoctorOptions): Section {
   for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" && cli !== "opencode" && cli !== "agy" ? (cli === "claude" ? "hooks" : "session end") : "manual";
   const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home), options.now), next = nextSyncAt(state);
   const latest = readSyncStatus(options.home, options.now).operations
-    .filter(op => op.state !== "running" && op.state !== "interrupted" && op.lastAliveUnixMs <= options.now)
+    .filter(op => op.state !== "running" && op.state !== "interrupted" && op.skipped === undefined && op.lastAliveUnixMs <= options.now)
     .sort((a, b) => b.lastAliveUnixMs - a.lastAliveUnixMs)[0];
   const lastOk = state.lastOkAt === null ? -Infinity : Date.parse(state.lastOkAt);
   const writerRefusal = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest.writerRefusal : undefined;
@@ -640,14 +679,22 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
       : { status: summary.dueWithin7Days ? "attention" : "ok", ...summary, ...(summary.dueWithin7Days ? { hint: "run amem review walk" } : {}) };
   } catch (error) { candidates = unavailable(message(error)); }
   let setup: Section;
-  try { setup = { ...readSetupDrift({ home: options.home, ...(options.env ? { env: options.env } : {}), cwd: options.cwd }) }; }
+  let suiteManagedTargets: ReadonlySet<string> = new Set();
+  try {
+    const { suiteManagedTargets: managed, ...report } = readSetupDrift({ home: options.home, ...(options.env ? { env: options.env } : {}), cwd: options.cwd, inspectUnreceipted: true });
+    suiteManagedTargets = new Set(managed);
+    setup = report;
+  }
   catch { setup = unavailable("setup registrations could not be checked"); }
   let sections: DoctorReport["sections"];
   try {
     await tick();
     const writers = await writersSection(options);
-    sections = { duplicates, stale, candidates, capture: captureSection(options), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
+    sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
-  return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
+  const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);
+  return { schema: DOCTOR_SCHEMA, status: worst(Object.values(sections).map(section => section.status)),
+    ...(peerPurge ? { peerPurge: { ...peerPurge, ...(peerPurge.status === "pending" ? { next: [PEER_PURGE_NEXT, REBIND_PURGE_NEXT] } : peerPurge.status === "advertised" ? { next: ["Run amem purge remote --peer --out <file> to verify the advertised announcement."] } : {}) } } : {}), home: { path: options.home, source: options.homeSource }, project: options.project, sections };
 }

@@ -40,20 +40,21 @@ interface Hook { event: string; matcher: string; core: Record<string, unknown>; 
 // These are user-owned controls, not event groups; setup never enables or restores them.
 const qwenHookControls = new Set(["enabled", "disabled", "notifications"]);
 const matcher = (value: unknown) => value === undefined || value === "" || value === "*" ? "*" : String(value);
-function hook(event: string, group: Record<string, unknown>, value: unknown, strict = false): Hook | undefined {
-  const h = object(value);
+function hook(event: string, group: Record<string, unknown>, value: unknown, strict = false, normalizeCommand?: (command: string) => string): Hook | undefined {
+  const raw = object(value);
+  const h = normalizeCommand && typeof raw.command === "string" ? { ...raw, command: normalizeCommand(raw.command) } : raw;
   const core = h.type === "command" && !strict ? { type: h.type, command: h.command, ...(h.timeout !== undefined ? { timeout: h.timeout } : {}) }
     : Object.fromEntries(Object.entries(h).filter(([key]) => !["trusted_hash", "trustedHash"].includes(key)).sort(([a], [b]) => a.localeCompare(b)));
   const match = matcher(group.matcher);
   const groupCore = strict ? Object.fromEntries(Object.entries(group).filter(([key]) => !["matcher", "hooks"].includes(key)).sort(([a], [b]) => a.localeCompare(b))) : undefined;
   return { event, matcher: match, core, command: typeof h.command === "string" ? h.command : "", id: JSON.stringify([event, match, core, ...(strict ? [groupCore] : [])]) };
 }
-function hooks(doc: Record<string, unknown>, strict = false): Hook[] {
+function hooks(doc: Record<string, unknown>, strict = false, normalizeCommand?: (command: string) => string): Hook[] {
   const out: Hook[] = [];
   for (const [event, raw] of Object.entries(object(doc.hooks ?? {}))) {
     if (strict && qwenHookControls.has(event)) continue;
     if (!Array.isArray(raw)) throw Error("setup hook groups must be arrays");
-    for (const value of raw) { const group = object(value); if (!Array.isArray(group.hooks)) throw Error("setup hook handlers must be arrays"); for (const h of group.hooks) { const row = hook(event, group, h, strict); if (row) out.push(row); } }
+    for (const value of raw) { const group = object(value); if (!Array.isArray(group.hooks)) throw Error("setup hook handlers must be arrays"); for (const h of group.hooks) { const row = hook(event, group, h, strict, normalizeCommand); if (row) out.push(row); } }
   }
   return out;
 }
@@ -153,7 +154,15 @@ function restoreMcpOwned(target: string, before: ConfigImage, after: ConfigImage
   return result;
 }
 /** Exact restore when untouched; otherwise reverse only this receipt's managed entry/rows. */
-export function restoreOwned(target: string, index: number, before: ConfigImage, after: ConfigImage, current: ConfigImage): ConfigImage {
+export function restoreOwned(target: string, index: number, before: ConfigImage, after: ConfigImage, current: ConfigImage, suiteOwnedMcp = false): ConfigImage {
+  if (suiteOwnedMcp && index === 0) {
+    if (target === "qwen" || target === "gemini") {
+      if (sameImage(before, after)) return current;
+      if (sameImage(current, after) && isDeepStrictEqual(mcpRecord(target, before), mcpRecord(target, after))) return before;
+      return restoreJsonHooks(before, after, current, target === "qwen");
+    }
+    return current;
+  }
   if (target === "agy" && index === 0) return restoreAgyMcp(before, after, current);
   if (target === "opencode" && index === 0) return restoreOpencodeMcp(before, after, current);
   if (target === "jcode" && index === 0) return restoreJcodeMcp(before, after, current);
@@ -211,14 +220,15 @@ export function managedAfter(target: string, index: number, before: ConfigImage,
 
 /** Read-only receipt diagnostics; use the same hook identity rules as semantic undo. */
 export function managedHookEntries(target: string, before: ConfigImage, after: ConfigImage, current: ConfigImage,
-  expected: readonly { event: string; command: string }[]): { entry: string; present: boolean }[] {
+  expected: readonly { event: string; command: string }[], normalizeCommand?: (command: string) => string): { entry: string; present: boolean }[] {
   if (target === "kimi") {
-    const original = kimiHooks(before), installed = kimiHooks(after), live = kimiHooks(current);
+    const original = kimiHooks(before), installed = kimiHooks(after);
+    const live = new Set(kimiHooks(current).map(row => kimiKey(normalizeCommand && typeof row.command === "string" ? { ...row, command: normalizeCommand(row.command) } : row)));
     const ours = new Set(added(original, installed, kimiKey).map(kimiKey));
     return installed.filter(row => ours.has(kimiKey(row)) || expected.some(value => value.event === row.event && value.command === row.command))
-      .map(row => ({ entry: `hooks.${String(row.event)}`, present: live.some(value => kimiKey(value) === kimiKey(row)) }));
+      .map(row => ({ entry: `hooks.${String(row.event)}`, present: live.has(kimiKey(row)) }));
   }
-  const strict = target === "qwen", original = hooks(json(before), strict), installed = hooks(json(after), strict), live = hooks(json(current), strict);
+  const strict = target === "qwen", original = hooks(json(before), strict), installed = hooks(json(after), strict), live = hooks(json(current), strict, normalizeCommand);
   const ours = new Set(added(original, installed, row => row.id).map(row => row.id));
   return installed.filter(row => ours.has(row.id) || expected.some(value => value.event === row.event && value.command === row.command))
     .map(row => ({ entry: `hooks.${row.event}`, present: live.some(value => value.id === row.id) }));
@@ -229,7 +239,7 @@ export function managedHookEntries(target: string, before: ConfigImage, after: C
  * `<bun> --smol <...>/@staix/agent-mem/bin/amem.js ingest <target>[ --json]`, each path raw or single-quoted shell style.
  * Used for Codex hooks.json, Qwen settings.json, Kimi config.toml and the Pi extension launch.
  */
-export function amemCaptureCommand(command: string): { target: string; bun: string; entry: string } | undefined {
+export function setupCommandTokens(command: string): string[] | undefined {
   const tokens: string[] = [];
   let i = 0;
   while (i < command.length) {
@@ -244,6 +254,12 @@ export function amemCaptureCommand(command: string): { target: string; bun: stri
     }
     tokens.push(token);
   }
+  return tokens;
+}
+
+export function amemCaptureCommand(command: string): { target: string; bun: string; entry: string } | undefined {
+  const tokens = setupCommandTokens(command);
+  if (!tokens) return undefined;
   // #647: Gemini's form reads its SessionEnd stdin: `ingest gemini --hook-input --json`.
   if (tokens[4] === "gemini" && tokens[5] === "--hook-input") tokens.splice(5, 1);
   const [bun, smol, entry, verb, target, json, ...rest] = tokens;
@@ -275,8 +291,21 @@ export function mcpLauncher(value: unknown, target?: string): { bun: string; ent
 /** Every amem capture hook of `target` in a hook surface image, with its event, in file order (#512). */
 export function amemCaptureHooks(target: string, image: ConfigImage): { event: string; command: string }[] {
   if (target === "pi") { const command = piExtensionCommand(image); return command ? [{ event: "session_shutdown", command }] : []; }
-  const rows = target === "kimi" ? kimiHooks(image).map(row => ({ event: String(row.event), command: typeof row.command === "string" ? row.command : "" }))
-    : hooks(json(image), target === "qwen").map(row => ({ event: row.event, command: row.command }));
+  const rows = setupHookCommands(target, image);
   // Only the event setup manages: a matching command under another event is not touched by apply, so it is neither removed nor diagnosed.
   return rows.filter(row => row.event === "SessionEnd" && amemCaptureCommand(row.command)?.target === target);
+}
+
+
+/** Command hooks across all events in a setup-managed JSON or Kimi TOML surface. */
+export function setupHookCommands(target: string, image: ConfigImage): { event: string; command: string }[] {
+  return target === "kimi" ? kimiHooks(image).map(row => ({ event: String(row.event), command: typeof row.command === "string" ? row.command : "" }))
+    : hooks(json(image), target === "qwen").map(row => ({ event: row.event, command: row.command }));
+}
+
+
+/** Codex also supports native hooks in config.toml alongside hooks.json. */
+export function codexInlineHookCommands(image: ConfigImage): { event: string; command: string }[] {
+  const { state: _trust, ...events } = object(toml(image).hooks ?? {});
+  return hooks({ hooks: events }).map(row => ({ event: row.event, command: row.command }));
 }

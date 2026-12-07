@@ -3,7 +3,7 @@ import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { preparePublicPruneInput, persistPublicPruneInput } from "../src/memory/public-prune-inputs.ts";
 import { readSelector } from "../src/memory/generation.ts";
-import { resolveShardProfile } from "../src/memory/shard.ts";
+import { appendAlias, resolveShardProfile } from "../src/memory/shard.ts";
 import { publicPruneGraph } from "./fixtures/public-prune-graph.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -168,6 +168,22 @@ test("doctor reports notes with identical text as duplicates, a note about a del
   const stale = await doctor(r);
   expect(stale.sections.stale).toMatchObject({ status: "attention", missingReferences: 1, hint: expect.stringContaining("own shell") });
   expect(stale.sections.index).toMatchObject({ status: "ok" });
+});
+
+test("doctor checks stale paths only for the bound project and its aliases", async () => {
+  const r = rig();
+  const alias = "example.test/old-project";
+  const localId = r.note("bound project note", { about: ["path:missing.ts", "path:gone.ts"] });
+  const aliasId = r.note("aliased project note", { project: alias, about: ["path:old.ts"] });
+  r.note("foreign shared note", { project: "example.test/foreign", scope: "shared", about: ["path:foreign.ts"] });
+  writeFileSync(join(r.cwd, "present.ts"), "");
+  r.note("bound project note with an existing path", { about: ["path:present.ts", "path:absent.ts"] });
+  appendAlias(r.memory, { alias, key: r.project, actor: "person", machine: "fixture" });
+
+  const report = await doctor(r);
+  expect(report.sections.duplicates.notes).toBe(4);
+  expect(report.sections.stale).toMatchObject({ status: "attention", checked: 3, missingReferences: 2 });
+  expect([...report.sections.stale.examples].sort()).toEqual([localId.slice(0, 8), aliasId.slice(0, 8)].sort());
 });
 
 test("doctor detects an index that differs from a rebuild of the logs", async () => {
@@ -625,7 +641,8 @@ test("#453: doctor checks a valid placement home through a private snapshot with
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
     for (const name of ["duplicates", "stale", "brief"]) expect(["ok", "attention"], `${name}: ${JSON.stringify(report.sections[name])}`).toContain(report.sections[name].status);
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
@@ -640,7 +657,8 @@ test("#448: doctor checks an admitted realm through its private snapshot without
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
     for (const name of ["duplicates", "stale", "brief"]) expect(["ok", "attention", "skipped"], `${name}: ${JSON.stringify(report.sections[name])}`).toContain(report.sections[name].status);
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
@@ -657,7 +675,8 @@ test("#453: doctor does not report a divergent live placement index as healthy",
   const before = tree(f.home), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
   try {
     const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
-    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("amem rebuild") });
+    expect(report.sections.index).toMatchObject({ status: "skipped", reason: expect.stringContaining("not applicable to the placement layout") });
+    expect(String(report.sections.index.reason).includes("amem rebuild")).toBe(false); expect(report.sections.index.hint).toBeUndefined();
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);

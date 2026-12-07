@@ -70,6 +70,11 @@ function marker(dir: string): Marker | undefined {
     return m as Marker;
   } catch { return undefined; }
 }
+export function verifiedSkillMarker(dir: string): { version: string } | "modified" | undefined {
+  const m = marker(dir);
+  if (!m) return undefined;
+  try { return digest(tree(dir, true)) === m.sha256 ? { version: m.version } : "modified"; } catch { return "modified"; }
+}
 function owned(dir: string): Marker | undefined {
   const m = marker(dir);
   if (!m || digest(tree(dir, true)) !== m.sha256) return undefined;
@@ -132,7 +137,8 @@ function leftovers(root: string, name: string): string[] {
   if (!exists(root)) return [];
   return readdirSync(root).filter(x => x.startsWith(`.amem-skill-${name}-`)).map(x => join(root, x));
 }
-export function installSkills(root: string, mode: "preview" | "apply" | "undo", packageRoot = defaultRoot, packageVersion?: string, retryCommand = "amem setup --apply", env: SetupEnvironment = process.env, expectedBinding?: RootBinding): SkillInstallReport {
+/** `undo-preview` (#751) runs every undo check and reports what undo would remove, without renaming or removing anything. */
+export function installSkills(root: string, mode: "preview" | "apply" | "undo" | "undo-preview", packageRoot = defaultRoot, packageVersion?: string, retryCommand = "amem setup --apply", env: SetupEnvironment = process.env, expectedBinding?: RootBinding): SkillInstallReport {
   root = resolve(root);
   const actions: SkillAction[] = [];
   const requested = root;
@@ -152,7 +158,7 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo", 
     if (!st.isDirectory() || st.isSymbolicLink() || identity && (st.dev !== identity.dev || st.ino !== identity.ino)) throw new Error(`Skill root ${root} changed; inspect it and rerun ${retryCommand}`);
   };
   let version = packageVersion;
-  if (mode !== "undo" && version === undefined) { try { version = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version; if (typeof version !== "string") throw new Error("invalid version"); } catch (e) { rootError = `${message(e)}; check the package and rerun ${retryCommand}`; } }
+  if (mode !== "undo" && mode !== "undo-preview" && version === undefined) { try { version = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version; if (typeof version !== "string") throw new Error("invalid version"); } catch (e) { rootError = `${message(e)}; check the package and rerun ${retryCommand}`; } }
   for (const name of SKILL_NAMES) {
     const path = join(root, name);
     const action = (change: SkillAction["change"], reason?: string) => actions.push({ name, path, change, ...(reason ? { reason: change === "foreign" || change === "modified" ? `${reason} at ${path}; keep it, or move it aside and rerun ${retryCommand}` : reason } : {}) });
@@ -165,7 +171,7 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo", 
         const stages = pending.filter(p => basename(p).startsWith(`.amem-skill-${name}-stage-`));
         const verified = pending.every(p => { try { return !!owned(p); } catch { return false; } });
         if (!verified || backups.length > 1 || stages.length > 1 || backups.length + stages.length !== pending.length) { action("refused", `Unverified or ambiguous interrupted swap: ${pending.join(", ")}; inspect and remove the leftovers if no longer needed, then rerun ${retryCommand}`); continue; }
-        if (mode === "preview") { action("refused", `Interrupted swap requires recovery; run ${retryCommand}`); continue; }
+        if (mode === "preview" || mode === "undo-preview") { action("refused", `Interrupted swap requires recovery; run ${retryCommand}`); continue; }
         checkRoot();
         if (!exists(path) && backups.length === 1) renameSync(backups[0]!, path);
         if (exists(path) && !owned(path)) { action("refused", `Interrupted swap destination ${path} is not verified; keep it, or move it aside and rerun ${retryCommand}`); continue; }
@@ -179,9 +185,10 @@ export function installSkills(root: string, mode: "preview" | "apply" | "undo", 
         if (!(old = marker(path))) { action("foreign", "Skill directory lacks a valid amem ownership marker"); continue; }
         try { if (!owned(path)) { action("modified", "Owned skill changed; preserve it"); continue; } } catch (error) { action("modified", error instanceof SkillTreeError ? `Owned skill contains unsafe files (${error.message})` : "Owned skill contains unsafe or changed files"); continue; }
       }
-      if (mode === "undo") {
+      if (mode === "undo" || mode === "undo-preview") {
         if (!old) { action("absent"); continue; }
         if (!matches(path, old)) { action("modified", "Skill changed before removal"); continue; }
+        if (mode === "undo-preview") { action("remove"); continue; }
         const backup = join(root, `.amem-skill-${name}-backup-${randomUUID()}`);
         checkRoot(); renameSync(path, backup);
         if (!matches(backup, old)) { renameSync(backup, path); action("modified", "Skill changed before removal"); continue; }

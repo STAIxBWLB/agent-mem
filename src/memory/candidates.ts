@@ -215,6 +215,7 @@ export function withPendingCandidates<T>(memoryDir: string, run: (reader: Pendin
   if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("pending candidates unavailable");
   const db = new Database(file, { readonly: true }); let closed = false;
   try {
+    assertNoPendingPurge(memoryDir);
     const shown = hasShownColumn(db), origins = hasColumn(db, "origin"), now = Date.now();
     const live = (scope: boolean) => `WITH raw AS (SELECT rowid AS candidate_rowid, id, project, kind, payload, at, status, note_id, ${shown ? "shown_at" : "NULL AS shown_at"}, ${origins ? "origin" : "NULL AS origin"} FROM candidates${scope ? " WHERE project IN (SELECT value FROM json_each(?))" : ""}),
       live AS (SELECT * FROM raw WHERE NOT (${CANDIDATE_EXPIRED_SQL})),
@@ -287,6 +288,7 @@ export class CandidateStore {
     mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
     this.path = join(this.dir, "candidates.db");
     this.db = new Database(this.path, { create: true });
+    try { assertNoPendingPurge(this.dir); } catch (error) { this.db.close(); throw error; }
     this.db.run(`PRAGMA busy_timeout = ${CANDIDATE_DB_BUSY_TIMEOUT_MS}`);
     // A warm read must not manufacture a revision; every extra permission bit still gets stripped.
     if ((lstatSync(this.path).mode & 0o7777) !== 0o600) chmodSync(this.path, 0o600);
@@ -493,6 +495,7 @@ export class CandidateStore {
         : `Approach: ${oneLine(data.approach)}\nSymptom: ${oneLine(data.symptom)}\nCause: ${oneLine(data.cause)}\nEvidence: ${data.evidenceRefs.map(oneLine).join(", ")}\nRetry when: ${oneLine(data.retryWhen)}`;
       const note: NoteInput = { op: "note", ...(data.kind === "memory" && data.title ? { title: data.title } : {}), project: data.kind === "correction" ? target!.project : context.project,
         scope: data.kind === "correction" ? target!.scope : "project",
+        ...(candidate.origin?.session === undefined ? {} : { session: candidate.origin.session }),
         // A demoted synced target is logically short, but replacing it locally would narrow its reach (X04).
         tier: data.kind === "correction" && target!.local ? "short" : "long",
         kind: data.kind === "fail" ? "fail" : data.noteKind ?? (target?.kind === "contract" || target?.kind === "fail" || target?.kind === "preference" ? target.kind : "decision"), peer: attributionPeer(context.actor), source: "person",

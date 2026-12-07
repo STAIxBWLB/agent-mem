@@ -1,10 +1,23 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { appendRepoLine, REPO_SCHEMA, repoEntryId, type RepoLine } from "../src/memory/repo-scope.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { createPlacementInspectionFixture, inspectionGit } from "./fakes/sync-placement-inspection.ts";
 import { CONFIG_FILE } from "../src/memory/config.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+
+function isolatedMcpEnv(home: string, memory: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, AMEM_HOME: memory };
+  for (const key of ["AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"]) delete env[key];
+  return env;
+}
 
 // Exercise the installed JS entry point under an agent marker; MCP surface is unchanged and ordinary CLI uses the same privacy ceiling.
 test("MCP surface stays stable while marked CLI reads are screened and writes retain peer attribution", async () => {
@@ -15,7 +28,8 @@ test("MCP surface stays stable while marked CLI reads are screened and writes re
   store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", peer: "person", text: "MCP-CLI private marker", about: [], source: "person" });
   store.close();
   writeFileSync(join(memory, CONFIG_FILE), JSON.stringify({ piiPatterns: ["MCP-CLI private marker"] }));
-  const env = { ...process.env, HOME: root, AMEM_HOME: memory, CODEX_THREAD_ID: "fixture-agent" };
+  const unmarkedEnv = isolatedMcpEnv(root, memory);
+  const env = { ...unmarkedEnv, CODEX_THREAD_ID: "fixture-agent" };
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"], { cwd: root, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const timer = setTimeout(() => child.kill(), 5000);
   try {
@@ -43,8 +57,6 @@ test("MCP surface stays stable while marked CLI reads are screened and writes re
     const history = Bun.spawnSync([process.execPath, bin, "list", "--history"], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
     expect(history.exitCode).toBe(0); expect(history.stdout.toString()).toContain("retained memory as of"); // #431: history runs the person handler
 
-    const unmarkedEnv: NodeJS.ProcessEnv = { ...env };
-    for (const key of ["AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"]) delete unmarkedEnv[key];
     const unmarked = Bun.spawnSync([process.execPath, bin, "list", "--json"], { cwd: root, env: unmarkedEnv, stdout: "pipe", stderr: "pipe" });
     expect(unmarked.exitCode).toBe(0); expect(unmarked.stdout.toString()).toContain("MCP-CLI private marker");
 
@@ -59,3 +71,91 @@ test("MCP surface stays stable while marked CLI reads are screened and writes re
     expect(review.exitCode).toBe(0); expect(review.stdout.toString()).toMatch(/^[a-f0-9]{64}  memory  pending  /m); // #431: review list runs for agents
   } finally { clearTimeout(timer); if (child.exitCode === null) { child.kill(); await child.exited; } rmSync(root, { recursive: true, force: true }); }
 });
+
+test("#734: stdio serves screened capture outside the placement inventory and keeps its guards", async () => {
+  const fixture = await createPlacementInspectionFixture();
+  const cwd = join(fixture.root, "capture-only");
+  let stop: (() => Promise<void>) | undefined;
+  try {
+    mkdirSync(cwd);
+    inspectionGit(cwd, "init", "-q");
+    inspectionGit(cwd, "remote", "add", "origin", "https://example.test/placement/capture-only.git");
+    const project = memoryProjectKey(cwd);
+    const repoNote: Omit<RepoLine, "id"> = { schema: REPO_SCHEMA, op: "note", actor: "person", at: new Date().toISOString(),
+      kind: "decision", text: "placement capture repository fixture", about: [] };
+    appendRepoLine(cwd, { ...repoNote, id: repoEntryId(repoNote) });
+    const capture = new CaptureStore({ memoryDir: fixture.home, project, cwd });
+    try {
+      capture.append({ project, agent: "test", event: "tool", excerpt: "placement capture public fixture" });
+      capture.append({ project, agent: "test", event: "tool", excerpt: "placement capture NEVER_PUBLIC_fixture" });
+    } finally { capture.close(); }
+    expect(() => createMemoryMcp({ cwd, base: fixture.home })).toThrow("class=capture-only");
+
+    const env = isolatedMcpEnv(fixture.root, fixture.home);
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"], {
+      cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    const lines = createInterface({ input: Readable.from(child.stdout) });
+    const replies = lines[Symbol.asyncIterator](), stderr = new Response(child.stderr).text();
+    const timer = setTimeout(() => child.kill(), 10_000);
+    stop = async () => {
+      clearTimeout(timer);
+      lines.close();
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    };
+    const send = (frame: Record<string, unknown>) => child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\n");
+    let id = 0;
+    const request = async (method: string, params?: Record<string, unknown>) => {
+      send({ id: ++id, method, params });
+      const next = await replies.next();
+      if (next.done) throw Error("MCP stream ended before replying: " + await stderr);
+      const reply = JSON.parse(next.value);
+      expect(reply.id).toBe(id);
+      return reply.result;
+    };
+    const call = (name: string, args: Record<string, unknown>) => request("tools/call", { name, arguments: args });
+    const checkRefusal = (message: string) => {
+      expect(message).toContain("class=capture-only");
+      expect(message).toContain("--admit <project> --dry-run");
+    };
+    expect((await request("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "placement-fixture", version: "1" } })).serverInfo.name).toBe("amem");
+    send({ method: "notifications/initialized" });
+    expect((await request("tools/list")).tools).toHaveLength(12);
+
+    const search = await call("amem_search", { query: "placement capture" });
+    expect(search.isError).toBeUndefined();
+    const found = JSON.parse(search.content[0].text);
+    checkRefusal(found.curatedUnavailable);
+    expect(found.hits).toHaveLength(2);
+    const captured = found.hits.find((row: { source: string }) => row.source === "capture");
+    expect(captured).toMatchObject({ capture: { excerpt: "placement capture public fixture" } });
+    expect(found.hits).toContainEqual(expect.objectContaining({ source: "repo", view: expect.objectContaining({ text: repoNote.text }) }));
+    const captureId = "capture:" + captured.capture.id;
+
+    const graph = await call("amem_graph", { start: "mem:" + "a".repeat(32) });
+    expect(graph.isError).toBe(true);
+    checkRefusal(graph.content[0].text);
+    const proposal = await call("amem_remember", { text: "placement candidate fixture" });
+    expect(proposal.isError).toBe(true);
+    checkRefusal(proposal.content[0].text);
+
+    const timeline = await call("amem_timeline", { id: captureId });
+    expect(timeline.isError).toBeUndefined();
+    const window = JSON.parse(timeline.content[0].text);
+    checkRefusal(window.curatedUnavailable);
+    expect(window.entries).toContainEqual(expect.objectContaining({ source: "capture", capture: expect.objectContaining({ excerpt: "placement capture public fixture" }) }));
+    expect(JSON.stringify(window.entries)).not.toContain("NEVER_PUBLIC_fixture");
+    expect(window.entries).toContainEqual(expect.objectContaining({ source: "repo", view: expect.objectContaining({ text: repoNote.text }) }));
+    const show = await call("amem_show", { id: captureId });
+    expect(JSON.parse(show.content[0].text)).toMatchObject({ source: "capture", capture: { excerpt: "placement capture public fixture" } });
+
+    appendLifecycle(fixture.home, { op: "archive", key: project, actor: "person", machine: "fixture" });
+    const guarded = await call("amem_search", { query: "placement capture" });
+    expect(guarded.isError).toBe(true);
+    expect(guarded.content[0].text).toBe("Memory operation unavailable or refused; no partial result is shown.");
+    child.stdin.end();
+    expect(await child.exited).toBe(0);
+    expect(await stderr).toBe("");
+  } finally { await stop?.(); fixture.close(); }
+}, 20_000);

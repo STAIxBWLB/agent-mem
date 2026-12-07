@@ -17,10 +17,20 @@ export const CONFIG_FILE = "amem.config.json";
 export const REPO_CONFIG_DIR = ".amem";
 export const REPO_CONFIG_FILE = "config";
 const MAX_CONFIG_BYTES = 64 * 1024;
-const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement"] as const;
+const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement", "decide", "captureExportProjects"] as const;
 const REPO_KEYS = ["denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "records"] as const;
 
+export interface RecordKindShadowSettings { recordKind?: "off" | "shadow"; endpoint?: string }
+
+/** Machine-only adec origin. DNS, credentials, paths, queries and fragments are outside this contract. */
+export function isRecordKindLoopback(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const match = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/.exec(value);
+  return match !== null && match[0] === value && Number(match[1]) <= 65535;
+}
+
 export interface AmemConfig {
+  decide?: RecordKindShadowSettings;
   review?: { recheck_days?: number; unused_rendered?: number; unused_days?: number };
   /** Static SessionStart record instruction; absent means enabled. Repository false only narrows. */
   records?: boolean;
@@ -36,6 +46,8 @@ export interface AmemConfig {
   capturePaths?: number;
   /** The capture tier's own R6 bounds. Machine file only (a repository cannot widen the machine's disk use). */
   capture: { capMb?: number; retentionDays?: number };
+  /** Explicit machine-only project allowlist for portable session capture export. */
+  captureExportProjects?: string[];
   /** Exact non-GitHub remote URLs the person attests are private (#420). A statement, not a check. Machine file only. */
   privateRemotes?: string[];
   /** #578 Q2 (owner choice c): opt-in for a sync-run placement checkpoint at the journal-objects bound. Machine file only; absent means off. */
@@ -84,6 +96,18 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
   const out: Partial<AmemConfig> & { capture?: AmemConfig["capture"] } = {
     denyPaths: listOf(body.denyPaths, "denyPaths", label), piiPatterns: listOf(body.piiPatterns, "piiPatterns", label),
   };
+  if (Object.hasOwn(body, "decide")) {
+    const value = body.decide;
+    if (!value || typeof value !== "object" || Array.isArray(value)
+      || Object.keys(value).some(key => key !== "recordKind" && key !== "endpoint"))
+      return fail(label, "decide takes only recordKind and endpoint");
+    const { recordKind, endpoint } = value as Record<string, unknown>;
+    if (recordKind !== undefined && recordKind !== "off" && recordKind !== "shadow")
+      return fail(label, "decide.recordKind must be off or shadow");
+    if (endpoint !== undefined && !isRecordKindLoopback(endpoint))
+      return fail(label, "decide.endpoint must be an HTTP origin at 127.0.0.1 or [::1] with an explicit port");
+    out.decide = { ...(recordKind === undefined ? {} : { recordKind }), ...(endpoint === undefined ? {} : { endpoint }) };
+  }
   if (Object.hasOwn(body, "records")) {
     if (typeof body.records !== "boolean") return fail(label, "records is not a boolean");
     out.records = body.records;
@@ -105,6 +129,8 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
     for (const url of remotes) if (/^\s*(?:[a-z][a-z0-9+.-]*:\/\/)?(?:[^@/]*@)?github\.com(?:[:/]|$)/i.test(url) || /\/\/[^/@]*:[^/@]*@/.test(url)) return fail(label, "privateRemotes lists a GitHub URL or a URL with a password; GitHub visibility is asked of GitHub, and credentials never belong in this file");
     out.privateRemotes = remotes;
   }
+  if (body.captureExportProjects !== undefined)
+    out.captureExportProjects = listOf(body.captureExportProjects, "captureExportProjects", label);
   if (body.capture !== undefined) {
     const capture = body.capture;
     if (!capture || typeof capture !== "object" || Array.isArray(capture) || Object.keys(capture).some(key => !["capMb", "retentionDays"].includes(key))) return fail(label, "capture takes only capMb and retentionDays");
@@ -184,6 +210,8 @@ export function loadAmemConfig(base: string, repoRoot?: string): LoadedConfig {
   if (denyPaths.length > 64) fail(machinePath, "denyPaths and the repository's denyPaths name more than 64 entries together");
   if (piiPatterns.length > 64) fail(machinePath, "piiPatterns and the repository's piiPatterns name more than 64 entries together");
   const config: AmemConfig = { denyPaths, piiPatterns, capture: { ...(machine?.capture ?? {}) } };
+  if (machine?.captureExportProjects !== undefined) config.captureExportProjects = machine.captureExportProjects;
+  if (machine?.decide !== undefined) config.decide = { ...machine.decide };
   if (machine?.review !== undefined) config.review = { ...machine.review };
   if (machine?.home !== undefined) config.home = machine.home;
   if (machine?.privateRemotes?.length) config.privateRemotes = machine.privateRemotes;
@@ -217,7 +245,7 @@ export function configuredPolicy(base: string, cwd?: string, options: Standalone
  * or any change reads and parses the files again. Keyed by those paths, so test homes never share an entry.
  * ponytail: same-size in-place rewrites within one stat tick are not seen (profile-marker-cache ceiling); upgrade is a content hash.
  */
-export function policyVersionReader(resolveHome: () => string, cwd: string): () => string {
+export function policyVersionReader(resolveHome: () => string, cwd?: string): () => string {
   let memo: { key: string; value: string } | undefined;
   const stamp = (file: string): string | undefined => {
     try { const s = lstatSync(file, { bigint: true, throwIfNoEntry: false }); return s ? [s.dev, s.ino, s.mode, s.size, s.mtimeNs, s.ctimeNs].map(String).join(":") : "absent"; }
@@ -228,7 +256,7 @@ export function policyVersionReader(resolveHome: () => string, cwd: string): () 
     return machine === undefined || repo === undefined ? undefined : JSON.stringify([home, root ?? null, machine, repo]);
   };
   return () => {
-    const home = resolveHome(), root = repoConfigRoot(cwd), before = key(home, root);
+    const home = resolveHome(), root = cwd === undefined ? undefined : repoConfigRoot(cwd), before = key(home, root);
     if (before !== undefined && memo?.key === before) return memo.value;
     memo = undefined;
     const value = JSON.stringify(configuredPolicyOptions(home, cwd));

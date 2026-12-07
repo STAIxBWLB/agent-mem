@@ -81,18 +81,24 @@ test("package configured policy hides and refuses home, repository and host-decl
   await migrate({ memoryDir: base, mode: "apply", generation, authorizedPerson: true, tty: true });
   const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
   try {
-    const hidden = [
+    const homeDenied = [
       note(store, "Durable HOME-ONLY-CONFIG-MARKER finding"),
       note(store, "Durable home path finding", ["path:home-restricted/fixture.ts"]),
+    ];
+    const callerDenied = [
       note(store, "Durable REPO-ONLY-CONFIG-MARKER finding"),
       note(store, "Durable repository path finding", ["path:repo-restricted/fixture.ts"]),
       note(store, "Durable HOST-ONLY-POLICY-MARKER finding"),
     ];
     const control = note(store, "Ordinary public storage boundaries remain stable.");
-    expect((await vaultCandidates(store, { project, policy })).map(row => row.id).sort()).toEqual([...hidden, control].sort());
+    expect((await vaultCandidates(store, { project, policy })).map(row => row.id).sort()).toEqual([...callerDenied, control].sort());
+    for (const id of homeDenied) {
+      await expect(recordVaultLink(store, id, path, { project, policy })).rejects.toThrow("invalid vault link or unavailable exact entry");
+    }
+    expect(store.vaultLinks(project)).toEqual([]);
     const configured = configuredPolicy(base, repoRoot, { host: { screen: async value => !JSON.stringify(value).includes("HOST-ONLY-POLICY-MARKER") } });
     expect((await vaultCandidates(store, { project, policy: configured })).map(row => row.id)).toEqual([control]);
-    for (const id of hidden) {
+    for (const id of [...homeDenied, ...callerDenied]) {
       await expect(recordVaultLink(store, id, path, { project, policy: configured })).rejects.toThrow("invalid vault link or unavailable exact entry");
       expect(store.vaultLinks(project)).toEqual([]);
     }
@@ -100,7 +106,7 @@ test("package configured policy hides and refuses home, repository and host-decl
     expect(link).toMatch(/^[a-f0-9]{32}$/);
     expect(store.vaultLinks(project).map(row => row.target)).toEqual([control]);
     expect(await vaultCandidates(store, { project, policy: configured })).toEqual([]);
-    expect((await vaultCandidates(store, { project, policy })).map(row => row.id).sort()).toEqual(hidden.sort());
+    expect((await vaultCandidates(store, { project, policy })).map(row => row.id).sort()).toEqual(callerDenied.sort());
   } finally { store.close(); }
 });
 

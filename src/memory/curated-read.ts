@@ -1,8 +1,17 @@
+import { assertFormatFloor } from "./formats.ts";
+import { readSelector } from "./generation.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { MemoryStore, machineId, openShardStore } from "./store.ts";
 import { aliasedKeys, readShardedSelection, resolveAlias, shardDir, shardKeyHash, readShardDescriptor } from "./shard.ts";
+
+/** Validate home-wide curated admission before a caller isolates individual shard failures. */
+export function assertCuratedCatalogReadable(base: string): void {
+  assertFormatFloor(base, "curated");
+  if (existsSync(join(base, "shards.json"))) readShardedSelection(base);
+  else readSelector(base);
+}
 
 /**
  * Opens the curated store that holds one project's notes, without initializing anything (#15 T5 reads, never creates):

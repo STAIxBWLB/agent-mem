@@ -111,7 +111,7 @@ test("amem mcp keeps answering from its own code after its install root is remov
 });
 
 // Lazy edges confined to CLI/hook paths. Shared helpers can also load transitively at MCP startup.
-const CLI_ONLY = ["skills-install.ts", "memory/purge-plan.ts", "memory/review-targets.ts", "memory/formats-raise.ts", "memory/sync-placement-effective-writers.ts", "memory/sync-placement-writer-listing.ts", "brief-capture.ts", "memory/sync-progress.ts", "hooks.ts", "hook-transcript.ts", "hook-jcode-journal.ts", "hook-spool-replay.ts", "ingest.ts", "ingest-hosts.ts", "setup.ts", "setup-console.ts", "session-brief.ts", "memory/decay-review.ts", "memory/goal-promotion.ts", "memory/eval.ts", "memory/eval-audit.ts", "memory/eval-audit-text.ts", "memory/sync-placement-activation.ts", "memory/sync-placement-realm-admission.ts", "memory/sync-placement-remote-admission.ts", "memory/sync-placement-remote-stage.ts", "memory/sync-placement-transport.ts", "memory/sync-placement-inventory.ts", "memory/sync-placement-checkpoint-person.ts", "memory/sync-placement-journal-storage.ts", "sync-placement-writer-context.ts", "memory/sync-placement-activation-locks.ts", "memory/sync-placement-opt-in.ts"];
+const CLI_ONLY = ["memory/read-curated-entries.ts", "memory/capture-export.ts", "memory/empty-shards.ts", "memory/review-import.ts", "memory/record-kind-shadow.ts", "skills-install.ts", "skills-status.ts", "skills-status-text.ts", "memory/purge-plan.ts", "memory/purge-handle-helper.ts", "memory/purge-generation.ts", "memory/purge-remote-format.ts", "memory/purge-remote-configured.ts", "memory/purge-remote-delete.ts", "memory/purge-remote.ts", "memory/purge-peer-configured.ts", "memory/purge-peer-cut.ts", "memory/purge-rebind-configured.ts", "memory/review-targets.ts", "memory/formats-raise.ts", "memory/sync-placement-effective-writers.ts", "memory/sync-placement-writer-listing.ts", "brief-capture.ts", "memory/sync-progress.ts", "hooks.ts", "hook-transcript.ts", "hook-jcode-journal.ts", "hook-spool-replay.ts", "ingest.ts", "ingest-hosts.ts", "setup.ts", "setup-console.ts", "session-brief.ts", "memory/decay-review.ts", "memory/goal-promotion.ts", "memory/eval.ts", "memory/eval-audit.ts", "memory/eval-audit-text.ts", "memory/sync-placement-activation.ts", "memory/sync-placement-realm-admission.ts", "memory/sync-placement-remote-admission.ts", "memory/sync-placement-remote-stage.ts", "memory/sync-placement-transport.ts", "memory/sync-placement-inventory.ts", "memory/sync-placement-checkpoint-person.ts", "memory/sync-placement-journal-storage.ts", "sync-placement-writer-context.ts", "memory/sync-placement-activation-locks.ts", "memory/sync-placement-opt-in.ts"];
 test("every lazy import under src/ is preloaded by amem mcp or named CLI-only", () => {
   const src = join(PACKAGE, "src"), found = new Set<string>();
   const walk = (dir: string) => { for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -125,4 +125,20 @@ test("every lazy import under src/ is preloaded by amem mcp or named CLI-only", 
   expect([...found].filter(module => !covered.has(module)).sort()).toEqual([]);
   const cli = readFileSync(join(src, "cli.ts"), "utf8"), preload = /const preloadMcp = \(\) => Promise\.all\(\[(.*)\]\);/.exec(cli)?.[1] ?? "";
   expect([...preload.matchAll(/import\("([^"]+)"\)/g)].map(match => match[1])).toEqual([...MCP_PRELOAD]);
+});
+
+
+test("only explicit CLI command branches can load the record-kind shadow transport", () => {
+  const src = join(PACKAGE, "src");
+  expect(MCP_PRELOAD.some(path => path.includes("record-kind-shadow"))).toBe(false);
+  const files = new Bun.Glob("**/*.ts");
+  const seen: string[] = [];
+  for (const file of files.scanSync({ cwd: src })) {
+    const source = readFileSync(join(src, file), "utf8");
+    const imports = source.split("\n").filter(line => /["'][^"']*record-kind-shadow\.ts["']/.test(line));
+    if (!imports.length) continue;
+    seen.push(file);
+    for (const line of imports) expect(line).toContain('await import("./memory/record-kind-shadow.ts")');
+  }
+  expect(seen).toEqual(["cli.ts"]);
 });

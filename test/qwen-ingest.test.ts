@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ingestTranscript } from "../src/ingest.ts";
@@ -153,6 +153,11 @@ test("Qwen discovery rotates bounded files, skips directory links and reports mi
   env("QWEN_RUNTIME_DIR", runtime); env("QWEN_HOME", join(f.root, "unused-home")); mkdirSync(chats, { recursive: true });
   writeFileSync(join(chats, "partial.jsonl"), JSON.stringify(message(f.cwd, "unfinished")));
   for (const name of ["one", "two"]) writeFileSync(join(chats, `${name}.jsonl`), line(message(f.cwd, name)));
+  // A shardless tour starts at the newest source. Pin mtimes as a coarse-clock filesystem would: the complete sources tie and the unfinished one
+  // is older, so the first call admits a row instead of restarting at the unfinished source every call.
+  const now = new Date(Math.floor(Date.now() / 1000) * 1000), old = new Date(now.getTime() - 60_000);
+  for (const name of ["one", "two"]) utimesSync(join(chats, `${name}.jsonl`), now, now);
+  utimesSync(join(chats, "partial.jsonl"), old, old);
   symlinkSync(f.root, join(runtime, "projects", "linked-project"));
   const otherProject = join(runtime, "projects", "linked-chats"); mkdirSync(otherProject); symlinkSync(f.root, join(otherProject, "chats"));
   for (let i = 0; i < 5; i++) await ingestTranscript("qwen", { cwd: f.cwd, base: f.base, maxFiles: 1 });

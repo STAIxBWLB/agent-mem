@@ -3,6 +3,10 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { HOOK_EVENTS } from "../src/hook-contract.ts";
+import { resolveSuiteWriterRoot } from "../src/setup-suite-writer-root.ts";
+import { decodeReceipt, receiptLauncher } from "../src/setup-writer-roots.ts";
+import { readSetupDrift } from "../src/setup-drift.ts";
 import { runCli, type CliContext } from "../src/cli.ts";
 import { COMMANDS, parseCommand } from "../src/commands-table.ts";
 import { realPath } from "../src/memory/platform.ts";
@@ -32,11 +36,18 @@ function fixture() {
 test("setup command table, parser and actual help expose the same targets and apply/undo/list options", async () => {
   const f = fixture(), before = snapshot(f.root), help = await runCli(["setup", "--help"], f.context);
   expect(help).toContain("amem setup <target> [options]"); expect(help).toContain("\n  --apply "); expect(help).toContain("\n  --undo "); expect(help).toContain("\n  --list "); expect(help).toContain("amem setup agy --list");
-  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--json", "--list", "--refresh", "--root", "--undo", "--verbose"]);
+  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
   for (const target of targets) expect(parseCommand(["setup", target])).toMatchObject({ path: ["setup"], positionals: [target] });
   expect(parseCommand(["setup", "agy", "--list", "--json"]).options).toMatchObject({ "--list": true, "--json": true });
   for (const args of [["--list"], ["codex", "--list"], ["agy", "--list", "--apply"], ["agy", "--list", "--undo"], ["agy", "--list", "--root", f.root]]) {
     expect(() => parseCommand(["setup", ...args])).toThrow("usage: amem setup agy --list");
+  }
+  expect(help).toContain("--retire-receipt");
+  expect(help).toContain("--confirm");
+  expect(parseCommand(["setup", "codex", "--retire-receipt", "--confirm"]).options).toMatchObject({ "--retire-receipt": true, "--confirm": true });
+  for (const args of [["--retire-receipt"], ["all", "--retire-receipt"], ["console", "--retire-receipt"], ["codex", "--confirm"],
+    ["codex", "--retire-receipt", "--apply"], ["agy", "--retire-receipt", "--refresh"]]) {
+    expect(() => parseCommand(["setup", ...args])).toThrow("--retire-receipt");
   }
   expect(f.calls()).toEqual([]); expect(snapshot(f.root)).toEqual(before);
 });
@@ -56,6 +67,85 @@ test("default setup CLI previews every target with no commands, home writes or c
   }
   expect(f.calls()).toEqual([]); expect(snapshot(f.root)).toEqual(before); expect(existsSync(f.env.AMEM_HOME!)).toBe(false);
 });
+test("setup keeps suite MCP and skills across a version switch and rewrites a pre-suite receipt", async () => {
+  const f = fixture(), suite = join(f.root, "suite"), installs = join(suite, "pkgs", "amem");
+  const rootFor = (version: string) => join(installs, version, "node_modules", "@staix", "agent-mem");
+  for (const version of ["0.54.0", "0.55.0"]) {
+    put(join(rootFor(version), "package.json"), JSON.stringify({ name: "@staix/agent-mem", version }));
+    put(join(rootFor(version), "bin", "amem.js"), "");
+    put(join(rootFor(version), "skills", "amem", "SKILL.md"), version);
+  }
+  const current = join(installs, "current"), entry = join(rootFor("current"), "bin", "amem.js");
+  symlinkSync("0.54.0", current);
+  const launcher = join(suite, "bin", "asuite");
+  put(join(suite, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", 0o700);
+  symlinkSync(".asuite-launcher", launcher);
+  const mcpFile = join(f.home, ".claude.json"), hooksFile = join(f.home, ".claude", "settings.json");
+  const skill = join(f.home, ".claude", "skills", "amem");
+  const command = (runtime: string, event: string) => `'${join(f.root, "bin", "bun")}' --smol '${runtime}' hook ${event}`;
+  const hookDocument = (runtime: string) => JSON.stringify({ hooks: Object.fromEntries(HOOK_EVENTS.map(event =>
+    [event, [{ hooks: [{ type: "command", command: command(runtime, event), timeout: 1 }] }]])) });
+  expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], f.context)).applied).toEqual(["claude"]);
+  const calls = f.calls();
+  rmSync(skill, { recursive: true, force: true });
+  mkdirSync(dirname(skill), { recursive: true });
+  symlinkSync(join(rootFor("current"), "skills", "amem"), skill);
+  const shim = JSON.stringify({ mcpServers: { amem: { command: launcher, args: ["mcp-shim", "amem"] } } });
+  put(mcpFile, shim);
+  put(hooksFile, hookDocument(entry));
+  const preview = async () => JSON.parse(await runCli(["setup", "claude", "--json"], f.context));
+  const expectCurrent = async () => {
+    const plan = await preview();
+    expect(plan.actions[0]).toMatchObject({ state: "current (agent-suite manages MCP and skills)",
+      suiteManaged: { hooksCurrent: true }, mcpChange: "unchanged", commands: [], hooks: [] });
+    expect(plan.skills).toBeUndefined();
+  };
+  await expectCurrent();
+  expect((await preview()).actions[0].suiteManaged.receiptUpdate).toBe(true);
+  expect(await runCli(["setup", "claude"], f.context)).toContain("agent-suite manages MCP and skills");
+  expect(readSetupDrift({ home: f.env.AMEM_HOME!, env: f.env }).entries.some(row => row.reason.includes("run amem setup claude --apply"))).toBe(true);
+  expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], f.context)).applied).toEqual(["claude"]);
+  const receipt = join(f.env.AMEM_HOME!, "setup", "claude.json");
+  const recorded = readFileSync(receipt, "utf8");
+  const recordedReceipt = JSON.parse(recorded);
+  const legacyReceiptKeys = ["version", "target", "intent", "phase", "changes", "createdDirectory"];
+  expect(Object.keys(recordedReceipt).every(key => legacyReceiptKeys.includes(key))).toBe(true);
+  expect(receiptLauncher(decodeReceipt(recordedReceipt, "claude", 2, true))?.entry).toBe(entry);
+  const writerRoot = () => resolveSuiteWriterRoot(recordedReceipt, "claude.json", entry, f.env, { remaining: 1024 * 1024 });
+  expect(writerRoot()).toBe(rootFor("0.54.0"));
+  expect(readFileSync(mcpFile, "utf8")).toBe(shim);
+  expect(readFileSync(hooksFile, "utf8")).toBe(hookDocument(entry));
+
+  rmSync(current); symlinkSync("0.55.0", current);
+  expect(writerRoot()).toBe(rootFor("0.55.0"));
+  await expectCurrent();
+  expect(readSetupDrift({ home: f.env.AMEM_HOME!, env: f.env }).entries).toEqual([]);
+  expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], f.context)).unchanged).toEqual(["claude"]);
+  expect(readFileSync(receipt, "utf8")).toBe(recorded);
+  expect((await preview()).actions[0].suiteManaged.receiptUpdate).toBeUndefined();
+
+  put(hooksFile, hookDocument(join(rootFor("0.54.0"), "bin", "amem.js")));
+  expect((await preview()).actions[0]).toMatchObject({ suiteManaged: { hooksCurrent: false }, mcpChange: "unchanged" });
+  expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], f.context)).applied).toEqual(["claude"]);
+  await expectCurrent();
+  const repaired = JSON.parse(readFileSync(hooksFile, "utf8"));
+  for (const event of HOOK_EVENTS) expect(repaired.hooks[event]).toEqual([{ hooks: [{ type: "command", command: command(entry, event), timeout: 1 }] }]);
+
+  const updatedShim = JSON.stringify({ mcpServers: { amem: { command: launcher, args: ["mcp-shim", "amem"], env: { X: "keep" } } } });
+  put(mcpFile, updatedShim);
+  await runCli(["setup", "claude", "--undo", "--json"], f.context);
+  expect(readFileSync(mcpFile, "utf8")).toBe(updatedShim);
+  expect(lstatSync(skill).isSymbolicLink()).toBe(true);
+  expect(readFileSync(join(skill, "SKILL.md"), "utf8")).toBe("0.55.0");
+  expect(f.calls()).toEqual(calls);
+
+  rmSync(current);
+  expect((await preview()).actions[0]).toMatchObject({ suiteManaged: { hooksCurrent: false }, mcpChange: "unchanged", commands: [] });
+  await expect(runCli(["setup", "claude", "--apply", "--json"], f.context)).rejects.toThrow("Run amem doctor");
+  expect(readFileSync(mcpFile, "utf8")).toBe(updatedShim);
+  expect(f.calls()).toEqual(calls);
+});
+
 test("setup verbose changes only the human report and retains exact JSON bytes", async () => {
   const f = fixture();
   const ordinary = await runCli(["setup", "claude", "--json"], f.context);

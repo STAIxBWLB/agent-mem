@@ -1,3 +1,5 @@
+import { retiredIndexLines } from "./retired-index-text.ts";
+import type { RetiredIndexReport } from "./retired-indexes.ts";
 import { CLIS, type DoctorReport, type Section, type SectionStatus } from "./doctor.ts";
 import { humanBytes, relativeTime, singleLine, wordedFacts, wordedKey, PLAIN, type Style } from "./style.ts";
 import { validPlacementWriterRefusal } from "./sync-placement-refusal-category.ts";
@@ -11,6 +13,8 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   index: "index equals rebuild", readers: "reader leases", policy: "policy in effect", cadence: "ingest and sync cadence", drops: "recent capture drops",
   writers: "placement writers",
   spool: "pending hook spool",
+  retiredIndexes: "retired index files",
+  curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
   masked: "forgotten or pruned entries (informational)",
   transition: "project key transition",
@@ -58,6 +62,8 @@ export function hintFinding(name: string, hint: string, section: Record<string, 
 }
 /** #590 C6: a writer refusal is one finding; each command it names is one `→` line. The fixed refusal text stays in `--json`. */
 export function writerFinding(section: Record<string, unknown>): Finding {
+  if (Array.isArray(section.liveOutside) && section.cause === undefined)
+    return { text: `a running process loads writer roots outside the active inventory: ${section.liveOutside.join(", ")}`, next: ["amem migrate --sync-placement --writers"] };
   const reason = String(section.reason ?? "");
   // #624: the checkpoint renewal comes first. Its saving preview is a subshell, so the finding names the bare checkpoint command; the reason keeps the saving form.
   const commands = reason.includes("amem setup agy --list") ? ["amem setup agy --refresh", "amem setup agy --list"] : [...reason.matchAll(/amem (?:migrate --sync-placement --(?:checkpoint|dry-run|resume|abandon)|formats raise home [0-9.]+|setup [a-z]+ --(?:apply|undo))/g)].map(match => match[0]);
@@ -68,6 +74,10 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 }
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
+  if (name === "retiredIndexes") return retiredIndexLines(detail as unknown as RetiredIndexReport);
+  if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
+    ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
+    : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
   if (name === "capture" && detail.clis && typeof detail.clis === "object") {
     return Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
       `${cli} hook ${row.hook}${row.setup ? ` (${row.setup})` : ""}, capture ${row.capture}${row.lastCaptureAt ? ` ${relativeTime(String(row.lastCaptureAt), now)}` : ""}, ${row.rows} rows; machine-wide ${row.machineCapture ?? "unknown"}${row.machineLastCaptureAt ? ` ${relativeTime(String(row.machineLastCaptureAt), now)}` : ""}${row.note ? `, ${row.note}` : ""}`);
@@ -124,8 +134,19 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const entries = Object.entries(report.sections) as [keyof DoctorReport["sections"], Section & { hint?: string; reason?: string }][];
   const count = (status: SectionStatus) => entries.filter(([, section]) => section.status === status).length;
   const findings: Finding[] = [];
+  const retireReceipts = report.sections.writers?.retireReceipts;
+  const retiring = new Set(Array.isArray(retireReceipts) ? retireReceipts.map(row => row.target) : []);
   for (const [name, item] of entries) {
     if (name === "writers" && item.status === "attention") findings.push(writerFinding(item));
+    if (name === "writers" && Array.isArray(item.retireReceipts))
+      for (const row of item.retireReceipts as { target: string; preview: string; confirm: string }[])
+        findings.push({ text: `the ${row.target} setup receipt names a removed install and agent-suite wiring is verified`, next: [row.preview, row.confirm] });
+    if (name === "setup" && Array.isArray(item.suiteApplyTargets)) {
+      for (const target of item.suiteApplyTargets) {
+        if (!retiring.has(target)) findings.push({ text: `${target}: update agent-suite capture hooks or their setup receipt`,
+          next: [`amem setup ${target}`, `amem setup ${target} --apply`] });
+      }
+    }
     // #659: a stale acon plugin manifest is refreshed by its own setup command.
     if (name === "setup" && Array.isArray(item.entries) && (item.entries as { target?: unknown; kind?: unknown }[]).some(entry => entry.target === "console" && entry.kind === "drift"))
       findings.push({ text: "the acon console plugin manifest is stale", next: ["amem setup console --apply"] });
@@ -135,14 +156,17 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   }
   const out = reportFrame(s, "doctor", report.status === "skipped" ? "ok" : STATE_WORD[report.status], opts, report.home);
   out.note(`project ${report.project}`);
+  if (report.peerPurge?.status === "pending") findings.push({ text: `pending remote purge for ${report.peerPurge.entries} entries across ${report.peerPurge.realms} realms`, next: report.peerPurge.next ?? [] });
+  else if (report.peerPurge?.status === "advertised") findings.push({ text: "remote purge announcement advertised, unverified", next: report.peerPurge.next ?? [] });
+  else if (report.peerPurge) out.note(report.peerPurge.status === "none" ? "remote purge: none in the last sync advertisement" : "remote purge: unknown until next sync");
   attention(out, findings);
   out.section("Checks", String(entries.length));
   const order: Record<SectionStatus, number> = { attention: 0, unavailable: 1, skipped: 2, ok: 3 };
   entries.sort((a, b) => order[a[1].status] - order[b[1].status]);
   const rows = entries.flatMap(([name, section]) => {
     const { status, hint: _hint, reason, ...detail } = section;
-    const facts = name === "writers" && status === "attention" ? [] : sectionFact(name, detail, now);
-    const writerRefusal = name === "writers" && status === "attention";
+    const writerRefusal = name === "writers" && status === "attention" && section.cause !== undefined;
+    const facts = writerRefusal ? [] : sectionFact(name, detail, now);
     const fact = writerRefusal ? `${section.cause} (${section.category} category); see Attention`
       : [...facts, ...(reason ? [singleLine(reason)] : [])].join("; ") || (status === "ok" ? "nothing to report" : SECTION_TITLE[name]);
     return [{ state: status, name, fact }];

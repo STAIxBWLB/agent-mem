@@ -1,7 +1,8 @@
 import { PURGE_PENDING, purgePending } from "./purge-intent.ts";
 import { metadataReader, sameMetadataStamp } from "./profile-marker-cache.ts";
-import { provePlacementShards, readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
-import { readEffectiveRealmInventory, type EffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
+import type { ActivePlacementBinding } from "./sync-placement-active.ts";
+import type { EffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
+import { lazyModule } from "./lazy-module.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { tmpdir } from "node:os";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -16,6 +17,9 @@ import { legacyShardMarkerShape } from "./shard.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_PROFILE_SCHEMA, PLACEMENT_SHARDS_SCHEMA } from "./sync-placement-format.ts";
 import { PLACEMENT_ACTIVATION_INTENT } from "./sync-placement-activation-path.ts";
 import { profileLockRefusal, rememberProfileLockError } from "./profile-lock-diagnostic.ts";
+// #729: loaded only for a placement-v3 home, so a plain hook capture does not parse the realm chain.
+const placementActive = lazyModule(() => require("./sync-placement-active.ts") as typeof import("./sync-placement-active.ts"));
+const realmEffective = lazyModule(() => require("./sync-placement-realm-effective.ts") as typeof import("./sync-placement-realm-effective.ts"));
 
 // The capability can only name the fresh scratch home made below, never a caller-supplied directory.
 const doctorContext = new AsyncLocalStorage<{ home: string; dev: bigint; ino: bigint; realHome: string; binding?: ActivePlacementBinding }>();
@@ -30,7 +34,7 @@ export async function withDoctorPlacementScratch<T>(realHome: string, adopt: (di
     try {
       if (!placementRuntimeRefusal(realHome)) {
         const markers = readPlacementRuntimeMarkers(realHome);
-        if (schema(markers.profile) === PLACEMENT_PROFILE_SCHEMA) binding = readActivePlacementBinding(realHome, markers.profile, markers.shards);
+        if (schema(markers.profile) === PLACEMENT_PROFILE_SCHEMA) binding = placementActive().readActivePlacementBinding(realHome, markers.profile, markers.shards);
       }
     } catch { /* A changed real binding leaves scratch unadmitted; doctor reports its real-home refusal. */ }
     return await doctorContext.run({ home, dev: stat.dev, ino: stat.ino, realHome, binding }, () => run(scratch));
@@ -46,7 +50,7 @@ export function doctorScratchBinding(home: string): ActivePlacementBinding | und
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== context.dev || stat.ino !== context.ino) return undefined;
     const real = readPlacementRuntimeMarkers(context.realHome), copy = readPlacementRuntimeMarkers(home);
     if (placementRuntimeRefusal(context.realHome) || canonicalJSON(real) !== canonicalJSON(copy)) return undefined;
-    return readActivePlacementBinding(context.realHome, real.profile, real.shards);
+    return placementActive().readActivePlacementBinding(context.realHome, real.profile, real.shards);
   } catch { return undefined; }
 }
 
@@ -54,7 +58,7 @@ export function doctorScratchBinding(home: string): ActivePlacementBinding | und
 export function doctorScratchInventory(home: string): EffectiveRealmInventory | undefined {
   const binding = doctorScratchBinding(home), context = doctorContext.getStore();
   if (!binding || !context) return undefined;
-  const inventory = readEffectiveRealmInventory(context.realHome, binding);
+  const inventory = realmEffective().readEffectiveRealmInventory(context.realHome, binding);
   if (!doctorScratchBinding(home)) return undefined;
   inventory.assertCurrent();
   return inventory;
@@ -139,7 +143,7 @@ function plainMarker(value: unknown): boolean {
 export function placementMarkerRefusal(profile: unknown, shards: unknown): string | undefined {
   if (!plainMarker(profile) || !plainMarker(shards)) return PLACEMENT_MARKER_REFUSAL;
   if (schema(profile) === PLACEMENT_PROFILE_SCHEMA || schema(shards) === PLACEMENT_SHARDS_SCHEMA) {
-    try { provePlacementShards(shards, profile); }
+    try { placementActive().provePlacementShards(shards, profile); }
     catch { return PLACEMENT_MARKER_REFUSAL; }
     return PLACEMENT_STAGE1_REFUSAL;
   }
@@ -162,7 +166,7 @@ function selectorRefusal(home:string):string|undefined {
   if (schema(profile) !== PLACEMENT_PROFILE_SCHEMA && schema(shards) !== PLACEMENT_SHARDS_SCHEMA) return pending ? PLACEMENT_ACTIVATION_PENDING : fenced ? PLACEMENT_MARKER_REFUSAL : undefined;
   const refusal = placementMarkerRefusal(profile, shards);
   if (refusal !== PLACEMENT_STAGE1_REFUSAL) return pending ? PLACEMENT_ACTIVATION_PENDING : refusal;
-  try { return readActivePlacementBinding(home, profile, shards) ? undefined : pending ? PLACEMENT_ACTIVATION_PENDING : refusal; } catch { return PLACEMENT_MARKER_REFUSAL; }
+  try { return placementActive().readActivePlacementBinding(home, profile, shards) ? undefined : pending ? PLACEMENT_ACTIVATION_PENDING : refusal; } catch { return PLACEMENT_MARKER_REFUSAL; }
 }
 function placementActivationPending(home: string): boolean {
   return lstatSync(join(home,PLACEMENT_ACTIVATION_INTENT),{throwIfNoEntry:false}) !== undefined;
@@ -181,7 +185,7 @@ export function placementRuntimeRefusal(home: string, bound?: Pick<BoundProfile,
   try { const fenced = placementFencePresent(home), pending = placementActivationPending(home), markers = runtimeMarkers(home);
     const refusal = placementMarkerRefusal(markers.profile, markers.shards);
     if (refusal === PLACEMENT_STAGE1_REFUSAL) {
-      const active=readActivePlacementBinding(home,markers.profile,markers.shards);
+      const active=placementActive().readActivePlacementBinding(home,markers.profile,markers.shards);
       if(!active)return pending ? PLACEMENT_ACTIVATION_PENDING : refusal;
       if(bound && (bound.kind!=="generation"||bound.sharded!==true||bound.generation!==active.profile.generation||bound.publicationFormat!==active.profile.publicationFormat||bound.placementHead!==active.profile.placementHead)) return PLACEMENT_MARKER_REFUSAL;
       return undefined;

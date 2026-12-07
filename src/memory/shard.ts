@@ -1,15 +1,18 @@
-import { provePlacementShards, readActivePlacementBinding } from "./sync-placement-active.ts";
-import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
 import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertNoPublicPruneIntent, readPublicPruneView } from "./public-prune-view.ts";
 import { indexFileName } from "./index-file.ts";
-import { searchFileName } from "./search-fts.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, opendirSync, readFileSync, rmSync, writeFileSync, type Dir } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON, generationDescriptor, hashJSON, readProfileJSON, readSelector, validGeneration, PROFILE_LOCK_TIMEOUT_MS, type BoundProfile, type GenerationSeal } from "./generation.ts";
 import { SHARD_SCHEMA, resolveAlias } from "./aliases.ts";
 import { profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
+import { lazyModule } from "./lazy-module.ts";
+// #729: loaded on the paths that need them, so a plain hook capture keeps these modules out of its eager import closure.
+// A placement-v3 home still loads the realm chain through the curated preflight.
+const placementActive = lazyModule(() => require("./sync-placement-active.ts") as typeof import("./sync-placement-active.ts"));
+const realmEffective = lazyModule(() => require("./sync-placement-realm-effective.ts") as typeof import("./sync-placement-realm-effective.ts"));
+const searchFts = lazyModule(() => require("./search-fts.ts") as typeof import("./search-fts.ts"));
 
 /**
  * #15 T1: the per-project shard layout under the user home. One shard per project key at `projects/<key-hash>/`;
@@ -123,7 +126,7 @@ function readShardMarker(path: string): Record<string, unknown> | undefined {
 function shardJournal(memoryDir: string): ShardedJournal {
   const value = readShardMarker(join(memoryDir, "shards.json"));
   if (value?.schema === "agent-mem.shards/v3") {
-    return provePlacementShards(value, readShardMarker(join(memoryDir, "profile.json"))).shards as unknown as ShardedJournal;
+    return placementActive().provePlacementShards(value, readShardMarker(join(memoryDir, "profile.json"))).shards as unknown as ShardedJournal;
   }
   if (!value || (value.schema !== SHARDED_SCHEMA && value.schema !== SHARDED_V2_SCHEMA) || !validGeneration(value.generation) || value.phase !== "active" || typeof value.selectorRevision !== "string") throw new Error("no active curated shard migration");
   if (value.schema === SHARDED_V2_SCHEMA && Object.keys(value).some(key => !(SHARDED_V2_FIELDS as readonly string[]).includes(key))) throw new Error("unsupported curated shard view");
@@ -209,7 +212,7 @@ export function assertCuratedShardLayout(memoryDir: string, opts: { project?: st
   check(dir, true);
   for (const folder of ["log", "local", "legacy", "legacy/log", "legacy/local", "legacy-main", "legacy-main/log", "legacy-main/local"]) check(join(dir, folder), true);
   for (const name of ["project.json", "generation.json", "generation-seal.json", "migration-sources.json", "machine.json", "legacy/machine.json", "legacy-main/machine.json", "prune-translations.jsonl"]) check(join(dir, name), false);
-  for (const database of new Set(["index.db", "index-v2.db", indexFileName(false), indexFileName(true), "search.db", searchFileName(), "mutation-lock.db"])) for (const suffix of ["", "-wal", "-shm", "-journal"]) check(join(dir, database + suffix), false);
+  for (const database of new Set(["index.db", "index-v2.db", indexFileName(false), indexFileName(true), "search.db", searchFts().searchFileName(), "mutation-lock.db"])) for (const suffix of ["", "-wal", "-shm", "-journal"]) check(join(dir, database + suffix), false);
 }
 /** Fixed curated paths cannot redirect writes into legacy inputs or another shard.
  * ponytail: same-user concurrent parent replacement needs descriptor-relative opens; fixed preflight does not claim that fence.
@@ -220,10 +223,10 @@ export function assertCuratedShardPaths(memoryDir: string, opts: { project?: str
   let recheckInventory: (() => void) | undefined;
   if (selector?.schema === "agent-mem.profile/v3") {
     const scratch = doctorScratchBinding(memoryDir);
-    const active = scratch ?? readActivePlacementBinding(memoryDir, selector, readShardMarker(join(memoryDir, "shards.json")));
+    const active = scratch ?? placementActive().readActivePlacementBinding(memoryDir, selector, readShardMarker(join(memoryDir, "shards.json")));
     const keyHash = opts.user ? undefined : createHash("sha256").update(opts.project!).digest("hex");
     // An appended same-epoch extension is part of the inventory a curated write may open (#448); a realm it does not name stays refused.
-    const inventory = scratch ? doctorScratchInventory(memoryDir) : active ? readEffectiveRealmInventory(memoryDir, active) : undefined;
+    const inventory = scratch ? doctorScratchInventory(memoryDir) : active ? realmEffective().readEffectiveRealmInventory(memoryDir, active) : undefined;
     if (!inventory?.realms.some(realm => opts.user ? realm.scope === "user" : realm.scope === "project" && realm.keyHash === keyHash))
       throw new PlacementRealmRefusal(opts.user ? "user" : "project", keyHash, origin, opts.user ? undefined : placementRealmGap(memoryDir, opts.project!, inventoryView(inventory)));
     inventory.assertCurrent();
@@ -233,7 +236,7 @@ export function assertCuratedShardPaths(memoryDir: string, opts: { project?: str
   recheckInventory?.();
 }
 
-type RealmInventory = ReturnType<typeof readEffectiveRealmInventory>;
+type RealmInventory = import("./sync-placement-realm-effective.ts").EffectiveRealmInventory;
 
 function inventoryView(inventory: RealmInventory | undefined): PlacementRealmView | undefined {
   return inventory
@@ -255,8 +258,8 @@ export function placementRealmView(base: string): PlacementRealmView | undefined
   // No fallback to `none` here: a malformed v3 home is unproved, not ungated.
   try {
     const scratch = doctorScratchBinding(base);
-    const active = scratch ?? readActivePlacementBinding(base, selector, readShardMarker(join(base, "shards.json")));
-    return inventoryView(scratch ? doctorScratchInventory(base) : active ? readEffectiveRealmInventory(base, active) : undefined);
+    const active = scratch ?? placementActive().readActivePlacementBinding(base, selector, readShardMarker(join(base, "shards.json")));
+    return inventoryView(scratch ? doctorScratchInventory(base) : active ? realmEffective().readEffectiveRealmInventory(base, active) : undefined);
   } catch { return undefined; }
 }
 

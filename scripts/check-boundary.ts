@@ -5,11 +5,12 @@ import ts from "typescript";
 import { SKILL_NAMES } from "../src/skills-install.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { dependencyReach } from "./boundary-graph.ts";
+import { hookClosureFailures, hookEagerClosure, type HookClosureAllow } from "./hook-closure.ts";
 
 const root = realPath(resolve(import.meta.dir, "../src"));
 const failures: string[] = [];
 const manifest = JSON.parse(readFileSync(resolve(root, "../package.json"), "utf8")) as { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string>; peerDependencies?: Record<string, string> };
-const runtimeDependencies = { "@staix/cli-output": "0.1.5", "@staix/mcp-stdio": "1.1.0" };
+const runtimeDependencies = { "@staix/cli-output": "0.1.6", "@staix/mcp-stdio": "1.2.1" };
 const declared = manifest.dependencies ?? {};
 if (Object.keys(declared).length !== Object.keys(runtimeDependencies).length
   || Object.entries(runtimeDependencies).some(([name, version]) => declared[name] !== version)
@@ -90,6 +91,8 @@ for (const name of SKILL_NAMES) {
 }
 const reach = dependencyReach(root);
 failures.push(...reach.failures);
+// #729: hook RSS tracks the eager import closure of src/hooks.ts; keep it within the recorded allowance.
+failures.push(...hookClosureFailures(hookEagerClosure(resolve(root, "..")), JSON.parse(readFileSync(resolve(root, "../scripts/hook-closure.allow.json"), "utf8")) as HookClosureAllow));
 if (failures.length) {
   console.error(failures.join("\n"));
   process.exitCode = 1;

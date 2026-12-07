@@ -1,3 +1,4 @@
+import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { createHash } from "node:crypto";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -8,7 +9,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, cpSync, 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
+import { formatVersionBelow, PREFERENCE_MIN_READER } from "../src/memory/formats.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { installRuntimeFixtures } from "./fakes/runtime-dependencies.ts";
 import { drainHookCaptures, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
@@ -25,6 +26,8 @@ import { activePlacementWriterContext } from "../src/sync-placement-writer-conte
 import { syncMemory } from "../src/memory/sync.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
+import { writePurgeState } from "../src/memory/purge-generation.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { openShardStore } from "../src/memory/store.ts";
@@ -83,13 +86,38 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     return child.stdout.toString().trim();
   };
 
+  test("older candidate readers ignore host-only private rows", () => {
+    const f = fixture();
+    new CandidateStore({ memoryDir: f.base }).close();
+    const id = seedPrivateModelReviewRow(f.base, f.project, "private host fixture");
+    const load = `import { CandidateStore } from ${JSON.stringify(prev("src/memory/candidates.ts"))};`;
+    const read = `
+      const queue = new CandidateStore({ memoryDir: ${JSON.stringify(f.base)} });
+      try { console.log(JSON.stringify({ list: queue.list({ project: ${JSON.stringify(f.project)}, status: "all" }), get: queue.get(${JSON.stringify(id)}, ${JSON.stringify(f.project)}) ?? null })); }
+      finally { queue.close(); }
+    `;
+    expect(JSON.parse(run(f, load + read))).toEqual({ list: [], get: null });
+    const { version } = JSON.parse(readFileSync(join(root!, "package.json"), "utf8")) as { version: string };
+    if (formatVersionBelow(version, "0.51.0")) {
+      writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "candidates", minReader: "0.51.0", since: "2026-12-05" }]));
+      expect(run(f, `${load}try { ${read} } catch (error) { console.log(error.code); }`)).toBe("format_floor");
+    }
+  });
+
   test("purge prerequisites stop N-1 before reader or writer admission", async () => {
     const runner = fixture(), active = await createPlacementInspectionFixture();
     clean.push(active.close);
     writeFileSync(join(active.home, "formats.json"), canonicalJSON([{ surface: "home", minReader: currentVersion, since: "2026-11-29" }]) + "\n", { mode: 0o600 });
     // Releases with the intent barrier refuse on its presence before checking the format floor.
     const hasPurgeBarrier = existsSync(resolve(root!, "src/memory/purge-intent.ts"));
-    writeFileSync(join(active.home, "purge-intent.json"), "{}", { mode: 0o600 });
+    const directories = active.capture().directories;
+    active.store.close();
+    await withPlacementActivationFences(active.home, directories, async (_mutation, owner) => {
+      writePurgeState(active.home, {
+        source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64), writerRevision: "d".repeat(64), journal: "e".repeat(64) },
+        successor: { generation: "f".repeat(32) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
+      }, owner);
+    });
     const before = active.snapshot();
     const result = JSON.parse(run(runner, `
 const { openShardStore } = await import(${JSON.stringify(prev("src/memory/store.ts"))});
@@ -104,11 +132,20 @@ for (const operation of ["read", "write"]) {
   } catch (error) { outcomes.push(store ? "late refusal" : error.code ?? error.message); }
   finally { store?.close(); }
 }
+const { CaptureStore } = await import(${JSON.stringify(prev("src/memory/capture.ts"))});
+const { CandidateStore } = await import(${JSON.stringify(prev("src/memory/candidates.ts"))});
+for (const open of [
+  () => new CaptureStore({ memoryDir: ${JSON.stringify(active.home)}, project: ${JSON.stringify(active.project)} }),
+  () => new CandidateStore({ memoryDir: ${JSON.stringify(active.home)} }),
+]) {
+  try { open().close(); outcomes.push("admitted"); }
+  catch (error) { outcomes.push(error.code ?? error.message); }
+}
 console.log(JSON.stringify(outcomes));`));
     if (hasPurgeBarrier) {
-      expect(result).toEqual([expect.stringContaining("A local purge is pending"), expect.stringContaining("A local purge is pending")]);
+      expect(result).toEqual(Array.from({ length: 4 }, () => expect.stringContaining("A local purge is pending")));
     } else {
-      expect(result).toEqual(["format_floor", "format_floor"]);
+      expect(result).toEqual(Array(4).fill("format_floor"));
     }
     expect(active.snapshot()).toEqual(before);
   }, 30_000);

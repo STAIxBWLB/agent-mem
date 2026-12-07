@@ -1,3 +1,5 @@
+import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
+import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { parseRecordLines } from "./hook-record.ts";
 import { assertFormatFloor } from "./memory/formats.ts";
@@ -39,7 +41,7 @@ import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead } from "./memory/curated-read.ts";
-import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
@@ -64,7 +66,7 @@ import { runGc } from "./memory/gc.ts";
 import { gcText } from "./memory/gc-text.ts";
 import { usageReport, usageText } from "./memory/usage.ts";
 import * as reports from "./memory/report-text.ts";
-import { exportProject, type ProjectExportFormat } from "./memory/project-export.ts";
+import { exportProject, exportReadOnlyProjectJsonl, readOnlyProjectExportLines, READ_ONLY_PROJECT_EXPORT_MAX_ROWS, type ProjectExportFormat } from "./memory/project-export.ts";
 import { importProject } from "./memory/project-import.ts";
 import { importExternalMemory, type ExternalMemorySource } from "./memory/external-import.ts";
 import { forgetNearby } from "./memory/forget-nearby.ts";
@@ -81,13 +83,13 @@ import { markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
 import { listAgyReceiptLocations } from "./setup-drift.ts";
-import { PURGE_INTENT_FILE, purgePending } from "./memory/purge-intent.ts";
+import { PURGE_INTENT_FILE, PURGE_REMOTE_MOVE, purgePending, purgePublicationRefusal } from "./memory/purge-intent.ts";
 import { doctorReport } from "./memory/doctor.ts";
 import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
 import { asciiMarkers, errorLine, errorSpans, EXIT, markerCell, paint, Report, resolveColor, streamEnv } from "@staix/cli-output";
 import { style, facts, label, memoryRecordText, memoryScoresText, memoryTableText, PLAIN, singleLine, wordedKey, type Style } from "./memory/style.ts";
-import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncOutcome, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
+import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncCliWriterRefused, syncStopCause, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
 
 const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 export interface CliOutputReceipt { project: string; ids: readonly string[]; rendered(): boolean }
@@ -95,6 +97,7 @@ export interface CliContext {
   /** Prepared output metadata only. Invoke rendered only after the output writer succeeds. */
   onOutputReady?: (receipt: CliOutputReceipt) => void;
   onExitCode?: (code: number) => void;
+  writeProjectExportLine?: (line: string) => Promise<void>;
   cwd?: string; env?: Readonly<Record<string, string | undefined>>; stdinTTY?: boolean;
   /** Narrow seam for deterministic fixtures standing in for `gh` (#15 T4): the CLI always uses the native remote visibility check. */
   visibility?: (url: string) => Promise<Visibility>;
@@ -284,9 +287,16 @@ class CliPartialApplyError extends Error {
  * `amem manifest`: what this install serves, read by installers (dotfiles#320) without a compiled list. A tool is a plain name, or
  * `{ name, readOnly: true }` when its MCP annotation says it changes nothing. No memory data, so it needs no home.
  */
+/** #719: package-relative path of the agents instruction block, UTF-8, at most 1 MiB, without installer markers. */
+export const INSTRUCTION_BLOCK = "instructions/amem-agents.md";
 export function manifest() {
   return { name: "@staix/agent-mem", version: VERSION,
     mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
+    // #719: the package owns the agents instruction block; installers (asuite blocks) read this package-relative file and add their own markers.
+    instructionBlock: INSTRUCTION_BLOCK,
+    // #751: packaged skills as package-relative directory strings, the shape asuite and vmem's manifest use (agent-suite#69).
+    // ponytail: literal list keeps skills-install.ts out of the eager CLI import closure; test/skills-remove.test.ts pins it to SKILL_NAMES.
+    skills: ["amem-ops", "amem-recall", "amem-remember", "amem-review", "amem-status"].map(name => `skills/${name}`),
     commands: Object.keys(COMMANDS) };
 }
 
@@ -327,6 +337,10 @@ function markedSetupApplyError(parsed: ReturnType<typeof parseCommand>, error: u
     cause = "setup_busy"; next = "Wait for the active setup to finish, then rerun setup preview."; partial = false;
   } else if (/^setup configuration changed (?:while reading|before removal|before publication|during preparation)$/.test(text)) {
     cause = "setup_configuration_changed"; next = "Wait for other configuration writers to finish, then rerun setup preview.";
+  } else if (text === "agent-suite manages MCP and skills, but its active amem install could not be verified. Run amem doctor to inspect it") {
+    cause = "setup_suite_install_unverified"; next = "Run amem doctor to inspect the agent-suite install."; partial = false;
+  } else if (/^agent-suite manages MCP and skills; run amem setup [a-z]+ --apply to update the setup receipt before undo$/.test(text)) {
+    cause = "setup_suite_receipt_legacy"; next = `Run amem setup ${target} --apply to update the suite-managed receipt before undo.`; partial = false;
   } else if (/^setup (?:configuration (?:must be an object|does not parse as a JSON object|does not parse as TOML|unavailable or oversized)|hook (?:groups|handlers) must be arrays|TOML unavailable or unsupported; no configuration changed)$/.test(text)) {
     cause = "setup_configuration_unavailable"; next = "Review the configuration's supported format and size, then rerun setup preview."; partial = false;
   } else if (["EACCES", "EPERM", "EROFS"].includes(code)) {
@@ -348,6 +362,7 @@ function markedReadOnly(parsed: ReturnType<typeof parseCommand>): boolean {
     && !(parsed.path[0] === "project" && parsed.path[1] === "export");
 }
 
+class ReadOnlyShowRefusal extends Error {}
 class ReadPolicyWithheld extends Error {
   constructor() { super("Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy."); }
 }
@@ -355,7 +370,7 @@ class ReadPolicyWithheld extends Error {
 /** Human-only receipts; host handlers and every JSON response retain their existing bytes. */
 function receiptText(output: string, parsed: ReturnType<typeof parseCommand>, context: CliContext): string {
   const command = parsed.path.join(" ");
-  const receipts = new Set(["note", "note add", "confirm", "reject", "promote", "demote", "forget", "supersede", "rebuild", "dedupe", "consolidate", "review accept", "review reject", "review decide", "project export", "project import", "project archive", "project unarchive", "project forget", "alias add", "alias remove", "goal new", "goal state", "goal done", "goal take", "import claude-mem", "import claude-auto", "import codex", "repo attributes"]);
+  const receipts = new Set(["review import", "note", "note add", "confirm", "reject", "promote", "demote", "forget", "supersede", "rebuild", "dedupe", "consolidate", "review accept", "review reject", "review decide", "project export", "project import", "project archive", "project unarchive", "project forget", "alias add", "alias remove", "goal new", "goal state", "goal done", "goal take", "import claude-mem", "import claude-auto", "import codex", "repo attributes"]);
   if (!receipts.has(command) || !output || command === "import claude-mem" || output === "Operation completed; receipt withheld by policy. Run amem status to inspect state." || output === "Operation did not complete; receipt withheld by policy. Inspect state before retrying." || command === "promote" && parsed.options["--to"] === "repo") return output;
   const preview = /^preview\b/i.test(output) || command === "review decide" && parsed.options["--confirm"] !== true || command === "dedupe" && parsed.options["--apply"] !== true;
   const s = outputStyle(context, parsed.options), lines = (command === "alias add" && !s.ascii ? output.replace(" -> ", " → ") : output).split("\n"), out = new Report(reportWidth(context) ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
@@ -395,7 +410,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
         let receipt: unknown = output;
         // Import receipts contain fixed counters named `pii`; they are not row privacy flags.
         // Screen the complete rendered receipt, including every key and value, as text.
-        if (!(parsed.path[0] === "import" && parsed.path[1] === "claude-mem")) {
+        if (!(parsed.path[0] === "import" && parsed.path[1] === "claude-mem" || parsed.path[0] === "review" && parsed.path[1] === "import")) {
           try { receipt = JSON.parse(output); } catch { /* human receipts remain strings */ }
         }
         try { assertAgentAdministrative(receipt, configuredPolicy(parsed.path[0] === "setup" ? memoryHome({ ...process.env, ...env }) : memoryHome(), context.cwd ?? process.cwd())); }
@@ -423,8 +438,10 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     }
     // Data-free errors (decided before any store or file is opened) keep their own message.
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
-    if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous)) throw error;
+    if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
+    const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
+    if (remotePurge) throw remotePurge;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
     if (marked && error instanceof Error && error.message === PLACEMENT_CHECKPOINT_PENDING_MESSAGE) throw new Error(PLACEMENT_CHECKPOINT_PENDING_MESSAGE);
     // #326: the audit score refusal is a fixed cause-class string that names no matched value.
@@ -470,6 +487,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     try {
       const parsed = parseCommand(argv);
       if (parsed.options["--help"] === true || argv.includes("--help")) return output;
+      if (parsed.path[0] === "project" && parsed.path[1] === "export" && parsed.options["--read-only"] === true) return output;
       if (parsed.options["--json"] === true) return JSON.stringify(JSON.parse(output), null, 2);
       // #590: status and doctor wrap through the Report builder at the same width, so a continuation aligns under its value.
       const rendered = receiptText(output, parsed, context);
@@ -484,9 +502,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
  * then hits the module cache, so an install replaced in place under a running server never mixes two versions in one process.
  * `test/coexistence.test.ts` fails when a new lazy import is neither listed here nor named there as CLI-only.
  */
-export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts"] as const;
+export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
 // The boundary check admits only literal specifiers, so the list above is spelled out again here; the test compares the two.
-const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts")]);
+const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
@@ -501,9 +519,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const originSession = captureSessionKey(env.AMEM_ORIGIN_SESSION), originPeer = env.AGENTHUB_PEER_ID?.trim() || undefined;
     const constructDone = observeMcpPhase(base, peaks, "construct");
     let memory: ReturnType<typeof createMemoryMcp>;
-    try { memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base, peaks, boundSearchResults: true,
+    try { memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base, peaks, boundSearchResults: true, allowUnadmittedProject: true,
       ...(originSession || originPeer ? { origin: () => ({ ...(originSession ? { session: originSession } : {}), ...(originPeer ? { peer: originPeer } : {}) }) } : {}) }); } finally { constructDone(); }
-    await serveMcp({ tools: memory.tools, close: memory.close, onEmitted: memory.onEmitted, version: VERSION, skills: parsed.options["--skills"] === true });
+    await serveMcp({ tools: memory.tools, close: memory.close, onEmitted: memory.onEmitted, version: VERSION, skills: parsed.options["--skills"] === true,
+      failureText: error => error instanceof PlacementRealmRefusal ? error.message : undefined });
     return "";
   }
   if (argv[0] === "hook" && !argv.includes("--help")) {
@@ -603,6 +622,24 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   } else if (parsed.path[0] === "migrate" && (options["--writer-root"] !== undefined||options["--abandon"]!==undefined||options["--admit"]!==undefined||options["--list-remote"]!==undefined||options["--from-remote"]!==undefined||options["--checkpoint"]!==undefined||options["--plan"]!==undefined||options["--out"]!==undefined||options["--discovered-writers"]!==undefined)) {
     throw new AgentUsageError("--writer-root, --abandon, --admit, --list-remote, --from-remote, --checkpoint, --plan, --out and --discovered-writers apply only to --sync-placement; run amem migrate --sync-placement --dry-run to review the inventory.");
   }
+  if (parsed.path[0] === "skills" && parsed.path[1] === "status") {
+    if (parsed.positionals.length !== 0) throw new CommandUsageError("usage: amem skills status [--workspace <dir>] [--json]");
+    const { skillsStatus } = await import("./skills-status.ts");
+    const workspace = typeof options["--workspace"] === "string" ? options["--workspace"] : undefined;
+    const report = skillsStatus({ cwd: context.cwd ?? process.cwd(), env: context.env ?? process.env, ...(workspace !== undefined ? { workspace } : {}) });
+    assertAgentAdministrative(report, configuredPolicy(memoryHome(), context.cwd ?? process.cwd()));
+    if (options["--json"] === true) return JSON.stringify(report, null, 2);
+    const { skillsStatusText } = await import("./skills-status-text.ts");
+    return skillsStatusText(report);
+  }
+  if (parsed.path[0] === "skills" && parsed.path[1] === "remove") {
+    if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills remove claude|codex|kimi|qwen [--apply] [--json]");
+    const { removeSkills } = await import("./setup.ts");
+    const rows = removeSkills(parsed.positionals[0]!, options["--apply"] === true, { env: context.env ?? process.env });
+    if (rows.some(row => row.refused || row.report?.actions.some(a => ["refused", "foreign", "modified"].includes(a.change)))) context.onExitCode?.(1);
+    if (options["--json"] === true) return JSON.stringify(rows, null, 2);
+    return rows.flatMap(row => row.report ? [`amem skills remove ${row.target}${options["--apply"] === true ? "" : " (preview; rerun with --apply to remove)"}: ${row.report.root}${row.report.linkedFrom ? ` (linked from ${row.report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...row.report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)] : [`amem skills remove ${row.target}: refused / ${row.reason}`]).join("\n");
+  }
   if (parsed.path[0] === "skills" && parsed.path[1] === "export") {
     if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills export <dir> [--json]");
     const { exportSkills } = await import("./skills-install.ts");
@@ -613,6 +650,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return [`amem skills export: ${report.root}${report.linkedFrom ? ` (linked from ${report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)].join("\n");
   }
   if (parsed.path[0] === "setup") {
+    if (options["--retire-receipt"] === true) {
+      const { retireSetupReceipt, SETUP_TARGETS } = await import("./setup.ts");
+      const target = SETUP_TARGETS.find(item => item === parsed.positionals[0])!;
+      const result = retireSetupReceipt(target, { env: context.env, cwd: context.cwd, confirm: options["--confirm"] === true });
+      if (options["--json"] === true) return JSON.stringify(result, null, 2);
+      if (result.state === "eligible") return `The ${target} setup receipt names a removed install and agent-suite wiring is verified.\nTo retire it, run ${result.confirmCommand}`;
+      return result.state === "retired" ? `Retired the ${target} setup receipt.` : `No ${target} setup receipt found.`;
+    }
     if (options["--refresh"] === true) {
       const { refreshAgyWorkspaces, agyRefreshText, setupMemoryHome } = await import("./setup.ts");
       const mode = options["--apply"] === true ? "apply" : "preview", env = context.env ?? process.env;
@@ -658,6 +703,36 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ...(options["--adopt-current"] === true ? { adoptCurrent: true } : {}),
       ...(context.setupConfirm ? { confirm: context.setupConfirm } : {}), json: options["--json"] === true, style: outputStyle(context, options), columns: reportWidth(context), verbose: options["--verbose"] === true,
     });
+  }
+  if (parsed.path[0] === "show" && options["--read-only"] === true) {
+    const ids = parsed.positionals.map(id => id.replace(/^mem:/, ""));
+    if (options["--json"] !== true || options["--history"] !== undefined || options["--as-of"] !== undefined
+      || ids.length < 1 || ids.length > 128 || ids.some(id => !/^[a-f0-9]{32}$/.test(id)))
+      throw new CommandUsageError("usage: amem show <full-entry-id>... --json --read-only (1 to 128 IDs, without history flags)");
+    const base = memoryHome(), cwd = context.cwd ?? process.cwd();
+    const refusePurge = () => new ReadOnlyShowRefusal("Read-only show refused [cause: pending-purge]. Run amem purge --resume before retrying.");
+    if (purgePending(base)) throw refusePurge();
+    assertFormatFloor(base, "curated");
+    const project = resolveAlias(base, memoryProjectKey(cwd));
+    const { readProjectCurrentViews } = require("./memory/read-curated-entries.ts") as typeof import("./memory/read-curated-entries.ts");
+    let snapshot;
+    try { snapshot = readProjectCurrentViews(base, project, ids); }
+    catch (error) { if (purgePending(base)) throw refusePurge(); throw error; }
+    if (purgePending(base)) throw refusePurge();
+    if (snapshot.incomplete) {
+      const next = snapshot.reason === "pending-wal" ? "Let the writers close and retry amem show --json --read-only."
+        : snapshot.reason === "stale" || snapshot.reason === "cold" ? "Run amem list --limit 1 to refresh the index, then retry."
+          : "Run amem doctor to check the home before retrying.";
+      throw new ReadOnlyShowRefusal(`Read-only show refused [cause: ${snapshot.reason}]. ${next}`);
+    }
+    const policy = identity.actor === "agent" ? configuredPolicy(base, cwd) : undefined;
+    const views = new Map(snapshot.views.map(view => [view.id, view]));
+    return JSON.stringify(ids.map(id => {
+      const view = views.get(id);
+      if (!view || policy && (view.project !== project || !policy.screenStandalone(view)))
+        return { id, found: false, cause: "absent-or-withheld" };
+      return { id, found: true, revision: candidateTargetRevision(view), view };
+    }), null, 2);
   }
   if (identity.actor === "agent") {
     const read = await agentCliRead(parsed, argv, { ...context, columns: reportWidth(context) ?? 80, style: options["--json"] === true ? PLAIN : outputStyle(context, options) });
@@ -720,7 +795,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
       const readRecords = recordWindow(base, project, policyCwd);
       const origin = { peer: identity.peer, at: new Date().toISOString(), ...(captureSessionKey((context.env ?? process.env).AMEM_ORIGIN_SESSION) ? { session: captureSessionKey((context.env ?? process.env).AMEM_ORIGIN_SESSION)! } : {}) };
-      const report = await proposeConsolidation(store, candidates, { project, actor, origin, policy: policyOf, policyVersion: policyKey, assertCurrent, ...(readRecords ? { records: readRecords } : {}) });
+      const decide = readRecords && loadAmemConfig(base).config.decide;
+      const shadow = decide && decide.recordKind === "shadow"
+        ? (await import("./memory/record-kind-shadow.ts")).recordKindShadow(base, decide) : undefined;
+      const shadowSettings = shadow && JSON.stringify(decide);
+      const report = await proposeConsolidation(store, candidates, { project, actor, origin, policy: policyOf, policyVersion: policyKey,
+        assertCurrent, ...(readRecords ? { records: readRecords } : {}),
+        ...(shadow ? { recordKindShadow: {
+          async observe(candidateId, record) {
+            if (JSON.stringify(loadAmemConfig(base).config.decide) === shadowSettings) await shadow.observe(candidateId, record);
+          },
+          finish: () => shadow.finish(),
+        } } : {}) });
       return options["--json"] ? JSON.stringify(report, null, 2) : `${report.candidates.length} consolidation candidates queued for amem review; no curated notes changed${report.records ? `; ${report.records.queued} of ${report.records.found} Record(s)${report.records.truncated ? " in the newest 32" : ""}` : ""}${report.alreadyReviewed ? `; ${report.alreadyReviewed} already reviewed` : ""}${report.truncated ? "; scan truncated" : ""}${report.oversized ? `; ${report.oversized} proposals too large` : ""}${report.localExcluded ? `; ${report.localExcluded} local sources excluded` : ""}`;
     } finally { candidates?.close(); store.close(); }
   }
@@ -786,12 +872,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             return JSON.stringify({ ok: false, refusal: { cause: error.causeClass }, message: error.message }, null, 2);
           }
           if (options["--json"] === true) {
-            const { placementWriterRefusalDetail, placementWriterRefusalText } = await import("./sync-placement-writer-context.ts");
+            const { placementWriterRefusalDetail, placementWriterRefusalText, placementWriterBound } = await import("./sync-placement-writer-context.ts");
             const refusal = placementWriterRefusalDetail(error);
             const message = refusal && placementWriterRefusalText(error);
             if (refusal && message) {
               context.onExitCode?.(1);
-              return JSON.stringify({ ok: false, refusal: { category: refusal.rootCategory, cause: refusal.causeClass }, message }, null, 2);
+              // #702: a writer measurement bound keeps its kind, limit, observed count and root position, like the shard-history bound.
+              const bound = placementWriterBound(error);
+              return JSON.stringify({ ok: false, refusal: bound ? { category: refusal.rootCategory, cause: "bound", ...bound } : { category: refusal.rootCategory, cause: refusal.causeClass }, message }, null, 2);
             }
           }
           throw error;
@@ -850,10 +938,21 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const { activateSyncPlacement } = await import("./memory/sync-placement-activation.ts");
       const result = await activateSyncPlacement({ memoryDir:memoryHome(),mode:options["--abandon"]?"abandon":mode as "dry-run"|"apply"|"resume",
         writerRoots:repeated(argv,"--writer-root"),ownRoot:fileURLToPath(new URL("..",import.meta.url)),
+        ...(mode === "dry-run" ? { writerDiscovery: placementDiscovery(context) } : {}),
         authorize:()=>true });
-      if (options["--json"] === true) return JSON.stringify(result,null,2);
+      // #732: warn (never refuse) when --writer-root omits a root a running process loads.
+      const writerRoots = repeated(argv,"--writer-root"), listingModule = writerRoots.length && (mode === "dry-run" || mode === "apply") && !options["--abandon"] ? await import("./memory/sync-placement-writer-listing.ts") : undefined;
+      let omittedLive: string[] = [];
+      if (listingModule) try { omittedLive = listingModule.omittedLiveRoots(listingModule.listPlacementWriters(memoryHome(), fileURLToPath(new URL("..",import.meta.url)), placementDiscovery(context), { measure: false }), writerRoots); } catch { /* discovery proves nothing */ }
+      if (options["--json"] === true) return JSON.stringify(omittedLive.length ? { ...result, warnings: omittedLive.map(root => ({ kind: "live-writer-root-omitted", root })) } : result,null,2);
       // Metadata only: the source reader and locator are never serialized into this receipt.
-      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${JSON.stringify(result,null,2)}`;
+      // #702 AC2: a writer measurement bound is named in the human headline before the full result.
+      const writerBound = (result as { writers?: { refusal?: { cause?: unknown }; message?: unknown } }).writers;
+      const boundLine = writerBound?.refusal?.cause === "bound" && typeof writerBound.message === "string" ? `${writerBound.message}\n` : "";
+      const liveLine = listingModule && omittedLive.length ? `${listingModule.omittedLiveRootsText(omittedLive)}\n` : "";
+      const { applyCommand, ...receipt } = result as Record<string, unknown>;
+      const applyLine = typeof applyCommand === "string" ? `\n${applyCommand}\n` : "";
+      return `sync placement: ${result.mode}; ${result.active?"active":"inactive"}; home-wide, forward-only (no deactivate)\n${boundLine}${liveLine}${JSON.stringify(receipt,null,2)}${applyLine}`;
     }
     const common = { memoryDir: memoryHome(), ...(options["--generation"] ? { generation: String(options["--generation"]) } : {}), authorizedPerson: true, tty: true };
     if (options["--public-prune-view"] === true) {
@@ -878,7 +977,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F1: say where the memory lives and which configuration is in effect. The migration fields keep their names and shape; `home` and `config` are added.
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
+    const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const status = { home: { path: where.home, source: where.source },
+      ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
@@ -890,7 +991,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })() };
-    return options["--json"] ? JSON.stringify(status, null, 2) : statusText(status as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
+    return options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
     const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots } = await import("./memory/formats-raise.ts");
@@ -946,19 +1047,136 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     // F15: one read-only report; see src/memory/doctor.ts for exactly what "read-only" covers.
     const where = resolveMemoryHome();
     if (purgePending(where.home)) {
-      const purge = { status: "pending", file: PURGE_INTENT_FILE,
+      const { readPurgeState } = await import("./memory/purge-generation.ts");
+      let phase: "prepared" | undefined;
+      try { phase = readPurgeState(where.home)?.phase; } catch { /* Unreadable evidence still blocks admission. */ }
+      const purge = { status: "pending", file: PURGE_INTENT_FILE, ...(phase ? { phase } : {}),
         next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
       return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
     }
+    const remoteMove = !currentSuccessorBinding(where.home) && purgePublicationRefusal(where.home)
+      ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
+      : undefined;
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
-      openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }) });
-    return options["--json"] ? JSON.stringify(report, null, 2) : doctorText(report, outputStyle(context, options), reportOptions(context, options));
+      openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
+    if (options["--json"]) return JSON.stringify(remoteMove ? { ...report, purge: remoteMove } : report, null, 2);
+    const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
+    return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
+  }
+  if (parsed.path.join(" ") === "purge remote") {
+    if (options["--delete"] || options["--app-descriptor"] !== undefined) {
+      const out = options["--out"], saved = options["--plan"], descriptor = options["--app-descriptor"], confirm = options["--confirm"] === true;
+      if (!options["--delete"] || options["--peer"] || options["--rebind"] || typeof descriptor !== "string"
+        || (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined))
+        throw new Error("Remote deletion options are incomplete or conflicting; use amem purge remote --delete --app-descriptor --out to preview, then --delete --app-descriptor --confirm --plan.");
+      const home = memoryHome(), env = context.env ?? process.env, cwd = context.cwd ?? process.cwd();
+      const { canonicalPurgeBytes, REMOTE_PURGE_MAX_BYTES } = await import("./memory/purge-remote-format.ts");
+      const { previewPredecessorDeletion, confirmPredecessorDeletion, decodeRemoteDeletionPlan } = await import("./memory/purge-remote-delete.ts");
+      if (confirm) {
+        let bytes: Buffer;
+        try { bytes = Buffer.from(readPrunePlanFile(resolve(cwd, String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
+        catch { throw new Error("The saved remote deletion plan is unreadable; run amem purge remote --delete --out with a new file."); }
+        administrative(decodeRemoteDeletionPlan(bytes));
+        return JSON.stringify(await confirmPredecessorDeletion(home, bytes, descriptor, { env }), null, 2);
+      }
+      const plan = administrative(await previewPredecessorDeletion(home, descriptor, { env }));
+      const destination = resolve(cwd, String(out));
+      administrative({ destination, plan });
+      writePrivatePlan(destination, canonicalPurgeBytes(plan).toString("utf8"), "purge");
+      return JSON.stringify(plan, null, 2);
+    }
+
+    if (options["--peer"] || options["--rebind"]) {
+      const peer = options["--peer"] === true, rebind = options["--rebind"] === true;
+      const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;
+      if (peer === rebind || (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined))
+        throw new Error("Use amem purge remote --peer --out or amem purge remote --rebind --out to preview, then confirm the exact saved plan with --confirm --plan.");
+      const home = memoryHome(), ownRoot = fileURLToPath(new URL("..", import.meta.url)), env = context.env ?? process.env;
+      const { readConfiguredPendingPurge } = await import("./memory/purge-peer-configured.ts");
+      const { confirmConfiguredPeerPurge, previewPeerPurge, previewPeerPurgeChain } = await import("./memory/purge-peer-cut.ts");
+      const { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } = await import("./memory/purge-rebind-configured.ts");
+      const { REMOTE_PURGE_MAX_BYTES, canonicalPurgeBytes } = await import("./memory/purge-remote-format.ts");
+      const read = () => readConfiguredPendingPurge(home, env);
+      if (confirm) {
+        let bytes: Buffer;
+        try { bytes = Buffer.from(readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
+        catch { throw new Error("The saved peer purge or rebind plan is unreadable; run amem purge remote --peer --out or amem purge remote --rebind --out with a new file."); }
+        administrative(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+        const done = peer ? await confirmConfiguredPeerPurge(home, bytes, read)
+          : await confirmConfiguredSuccessorRebind(home, ownRoot, bytes, read);
+        return JSON.stringify(done, null, 2);
+      }
+      const peerProof = peer ? await read() : undefined;
+      const plan = administrative(peerProof ? peerProof.chain && peerProof.chain.length > 1
+        ? previewPeerPurgeChain(home, peerProof.chain) : previewPeerPurge(home, peerProof.pending)
+        : await previewConfiguredSuccessorRebind(home, ownRoot, read));
+      const path = resolve(context.cwd ?? process.cwd(), String(out));
+      administrative({ destination: path, plan });
+      writePrivatePlan(path, canonicalPurgeBytes(plan).toString("utf8"), "purge");
+      return JSON.stringify(plan, null, 2);
+    }
+    const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;
+    if (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined)
+      throw new Error("Use amem purge remote --out <file> to preview, or amem purge remote --confirm --plan <file> to publish the reviewed plan.");
+    const { readFinishedRemotePurge } = await import("./memory/purge-generation.ts");
+    const { REMOTE_PURGE_MAX_BYTES, canonicalPurgeBytes, decodeRemotePurgePlan } = await import("./memory/purge-remote-format.ts");
+    const { confirmConfiguredRemotePurge, configuredRemotePurgePort } = await import("./memory/purge-remote-configured.ts");
+    const { previewRemotePurge } = await import("./memory/purge-remote.ts");
+    const home = memoryHome(), ownRoot = fileURLToPath(new URL("..", import.meta.url)), env = context.env ?? process.env;
+    const readFinished = () => readFinishedRemotePurge(home);
+    // Verify the local predecessor before inspecting remote credentials, including the old-receipt remedy.
+    readFinished();
+    if (confirm) {
+      let bytes: Buffer;
+      try { bytes = Buffer.from(readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, REMOTE_PURGE_MAX_BYTES)); }
+      catch { throw new Error("The saved remote purge plan is unreadable or too large; run amem purge remote --out with a new file."); }
+      administrative(decodeRemotePurgePlan(bytes));
+      return JSON.stringify(await confirmConfiguredRemotePurge(home, ownRoot, env, bytes, readFinished), null, 2);
+    }
+    const plan = administrative(await previewRemotePurge(configuredRemotePurgePort(home, ownRoot, env, readFinished)));
+    const destination = resolve(context.cwd ?? process.cwd(), String(out));
+    administrative({ destination, plan });
+    writePrivatePlan(destination, canonicalPurgeBytes(plan).toString("utf8"), "purge");
+    return JSON.stringify(plan, null, 2);
   }
   if (sub === "purge") {
-    const { planPurge } = await import("./memory/purge-plan.ts");
+    const acceptUnprovenHandles = options["--accept-unproven-handles"] === true;
+    if (options["--print-handle-helper"]) {
+      if (parsed.positionals.length || Object.keys(options).some(option => option !== "--print-handle-helper"))
+        throw new Error("Handle helper output takes no other purge arguments; run amem purge --print-handle-helper.");
+      const instructions = (await import("./memory/purge-handle-helper.ts")).renderPurgeHandleHelperInstructions();
+      if (!instructions) throw new Error(/* refusal-by-design: operator-knowledge sudoers principal needs manual review. */ "The local username cannot be used in the helper sudoers entry; consult docs/purge.md for manual cleanup.");
+      return instructions;
+    }
+
+    const { assertPurgeMatcherPlatform, decodePurgePlan, planPurge, PURGE_PLAN_MAX_BYTES } = await import("./memory/purge-plan.ts");
     const matchFile = options["--match-file"];
-    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "", ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}) }));
+    const confirm = options["--confirm"] === true, resume = options["--resume"] === true, saved = options["--plan"];
+    if (confirm || resume || saved !== undefined) {
+      if (confirm === resume || confirm !== (typeof saved === "string") || parsed.positionals.length || matchFile || options["--out"])
+        throw new Error("Use amem purge --confirm --plan <file> for a saved preview, or amem purge --resume to recover a pending cut.");
+      const { applyPurge, resumePurge } = await import("./memory/purge-generation.ts");
+      if (resume) return JSON.stringify(await resumePurge(memoryHome(), { acceptUnprovenHandles }), null, 2);
+      let bytes: string;
+      try { bytes = readPrunePlanFile(resolve(context.cwd ?? process.cwd(), String(saved)), undefined, PURGE_PLAN_MAX_BYTES); }
+      catch { throw new Error("The saved purge plan is unreadable or too large; run amem purge <full-entry-id> and a new --out file."); }
+      const confirmed = administrative(decodePurgePlan(bytes));
+      return JSON.stringify(await applyPurge(memoryHome(), confirmed, { acceptUnprovenHandles }), null, 2);
+    }
+    const out = options["--out"];
+    const savingMatcher = typeof matchFile === "string" && typeof out === "string";
+    if (savingMatcher) assertPurgeMatcherPlatform();
+    if (acceptUnprovenHandles && !savingMatcher)
+      throw new Error("Handle acknowledgement requires a matcher plan or pending cut; use amem purge --match-file --out, amem purge --confirm --plan, or amem purge --resume.");
+    const plan = administrative(planPurge(memoryHome(), { entryId: parsed.positionals[0] ?? "",
+      ...(typeof matchFile === "string" ? { matchFile: resolve(context.cwd ?? process.cwd(), matchFile) } : {}),
+      ...(savingMatcher ? { savedHandleProof: { acceptUnprovenHandles } } : {}) }));
+    if (typeof out === "string") {
+      const destination = resolve(context.cwd ?? process.cwd(), out);
+      administrative({ destination, plan });
+      writePrivatePlan(destination, JSON.stringify(plan, null, 2) + "\n", "purge");
+    }
     return JSON.stringify(plan, null, 2);
   }
   if (sub === "prune") {
@@ -1086,12 +1304,67 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       } finally { store.close(); }
     }
     const id = parsed.positionals[0];
-    if (sub !== "list" && sub !== "walk" && (!id || !/^[a-f0-9]{64}$/.test(id))) throw new Error(`review ${sub} requires a full 64-character candidate id`);
+    if (sub !== "import" && sub !== "list" && sub !== "walk" && (!id || !/^[a-f0-9]{64}$/.test(id))) throw new Error(`review ${sub} requires a full 64-character candidate id`);
     if (sub === "walk" && !(context.stdinTTY ?? process.stdin.isTTY)) throw Error("review walk requires a terminal on stdin; stdout must be a terminal too");
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
+    const { ModelReviewStore, assertReviewImportFloor, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
+    if (sub === "import") assertReviewImportFloor(memoryHome());
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
     let overlapStore: MemoryStore | undefined;
+    let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
+    const recordKindLabelFailure = async (candidateId: string, outcome: "accepted" | "rejected"): Promise<number> => {
+      try {
+        const settings = loadAmemConfig(candidates.dir).config.decide;
+        if (settings?.recordKind !== "shadow") return 0;
+        const { postRecordKindLabel } = await import("./memory/record-kind-shadow.ts");
+        return await postRecordKindLabel(candidates.dir, settings, candidateId, outcome) === false ? 1 : 0;
+      } catch { return 1; }
+    };
+    const shadowLabelNote = (failed: number) => failed
+      ? `\n${failed} record-kind shadow ${failed === 1 ? "label" : "labels"} failed. Check that adec is running at decide.endpoint. Run amem status for the last run.`
+      : "";
+    const reviewReceipt = (receipt: object, text: string, failed: number) => options["--json"]
+      ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
+      : text + shadowLabelNote(failed);
     try {
+      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import");
+      const withHostTargets = async <T>(run: (bound: import("./memory/review-import.ts").ReviewImportContext) => T | Promise<T>): Promise<T> => {
+        const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
+        try { return await run({ store, project, screen: value => policyOf().screenStandalone(value), assertCurrent: commandBinding(store.profile.home, project) }); }
+        finally { store.close(); }
+      };
+      if (sub === "import") {
+        const receipt = await withHostTargets(bound => importReviewProposals(reviewImportInput(id!, context.stdin), bound, queue));
+        return options["--json"] ? JSON.stringify(receipt) : [
+          `Imported ${receipt.imported}, duplicate ${receipt.duplicate}, withheld ${receipt.withheld}.`,
+          ...Object.entries(receipt.refused).filter(([, count]) => count > 0).map(([reason, count]) => `  ${reason}  ${count}`),
+          "Run amem review list to inspect queued proposals.",
+        ].join("\n");
+      }
+      const hostPermitted = (candidate: import("./memory/review-import.ts").ModelReviewCandidate) =>
+        actor !== "agent" || policyOf().screenStandalone(candidate);
+      const acceptHost = (candidate: import("./memory/review-import.ts").ModelReviewCandidate, edit?: string) =>
+        withHostTargets(bound => queue.accept(candidate, bound, actor, actor === "agent" && identity.peer === "person" ? "agent" : identity.peer, edit));
+      const selectedHost = id ? queue.get(id, project) : undefined;
+      if (selectedHost) {
+        if (!hostPermitted(selectedHost)) throw new ReadPolicyWithheld();
+        const checked = commandBinding(candidates.dir, project); checked();
+        const decision = parsed.positionals[1];
+        if (sub === "show" || sub === "decide" && options["--confirm"] !== true) {
+          const result = { ...selectedHost, ...(sub === "decide" ? { decision, next: `amem review decide ${id} ${decision} --confirm` } : {}) };
+          return options["--json"] ? JSON.stringify(result, null, 2) : terminalSafe(JSON.stringify(result, null, 2));
+        }
+        if (sub === "decide" && decision === "defer") return reviewReceipt({ candidateId: id, status: selectedHost.status }, `deferred candidate ${id}`, 0);
+        if (sub === "reject" || sub === "decide" && decision === "reject") {
+          queue.reject(selectedHost, project);
+          return reviewReceipt({ candidateId: id, status: "rejected" }, `rejected candidate ${id}`, 0);
+        }
+        if (sub === "accept" || sub === "decide" && decision === "accept") {
+          if (options["--kind"] !== undefined) throw Error("Host candidates use their recorded proposal kind. Run amem review accept without --kind.");
+          const noteId = await acceptHost(selectedHost);
+          return reviewReceipt({ candidateId: id, noteId }, `accepted candidate ${id} as note ${noteId}`, 0);
+        }
+      }
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
         overlapStore ??= openCuratedForRead(memoryHome(), project);
@@ -1156,6 +1429,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           });
         } catch { return "unavailable" as const; } finally { capture?.close(); }
       };
+      if (sub === "show") {
+        const candidate = candidates.get(id!, project);
+        if (!candidate || !candidatePermitted(candidate)) throw Error("Candidate unavailable. Run amem review list to find its full ID.");
+        return options["--json"] ? JSON.stringify(candidate, null, 2) : terminalSafe(body(candidate));
+      }
       if (sub === "decide") {
         // #431 AC5: what `review walk` gives a person, one candidate at a time and without a terminal. The preview prints the
         // candidate and its overlaps and stamps it shown (the caller read it); --confirm then applies exactly the named decision.
@@ -1180,7 +1458,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (decision === "defer") return options["--json"] ? JSON.stringify({ candidateId: candidate.id, status: "pending", decision }, null, 2) : `deferred candidate ${candidate.id}; it stays pending`;
         if (decision === "reject") {
           candidates.reject(candidate.id, { project, actor, verdict: "public" });
-          return options["--json"] ? JSON.stringify({ candidateId: candidate.id, status: "rejected" }, null, 2) : `rejected candidate ${candidate.id}`;
+          const failed = await recordKindLabelFailure(candidate.id, "rejected");
+          return reviewReceipt({ candidateId: candidate.id, status: "rejected" }, `rejected candidate ${candidate.id}`, failed);
         }
         candidates.close(); overlapStore?.close(); overlapStore = undefined;
         return runCli(["review", "accept", candidate.id, "--kind", candidate.input.kind, ...(options["--json"] === true ? ["--json"] : [])], context);
@@ -1196,10 +1475,40 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         const ask = context.prompt ?? ((question: string) => prompt(question)), scope = [project, ...aliases], base = realPath(candidates.dir), assertWalkCurrent = commandBinding(candidates.dir, project);
         // Oldest first: those are the ones nearest their expiry (`list` is newest first).
         const rows = candidates.list({ project, status: "pending", ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}) }).reverse().filter(candidatePermitted);
-        if (!rows.length) return "no candidates pending";
+        const hostRows = options["--kind"] ? [] : queue.list(project, "pending", 500).reverse().filter(hostPermitted);
+        if (!rows.length && !hostRows.length) return "no candidates pending";
         const done = { accepted: 0, edited: 0, rejected: 0, skipped: 0, failed: 0 };
         const lines = { push: (...texts: string[]) => { for (const text of texts) write(text); return 0; } };
-        const step = async (args: string[]) => { try { await runCli(args, context); return true; } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false; } };
+        let shadowLabelFailed = 0;
+        const step = async (args: string[]) => {
+          try {
+            const result = await runCli(args, context);
+            try {
+              if ((JSON.parse(result) as { shadowLabelFailed?: number }).shadowLabelFailed === 1) shadowLabelFailed++;
+            } catch { /* A withheld receipt does not undo the review. */ }
+            return true;
+          } catch (error) {
+            lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false;
+          }
+        };
+        for (const candidate of hostRows) {
+          assertWalkCurrent();
+          if (!hostPermitted(candidate)) throw new ReadPolicyWithheld();
+          lines.push(`${candidate.id}  ${candidate.input.kind}  ${candidate.input.privacyTier}`, `  ${terminalSafe(candidate.input.text ?? "Contradicts")}`,
+            ...candidate.input.targets.map(target => `  target mem:${target.id}`));
+          const answer = ((await ask("[a]ccept [e]dit [r]eject [s]kip [q]uit: ")) ?? "q").trim().toLowerCase()[0];
+          assertWalkCurrent();
+          if (answer === "q") return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`;
+          try {
+            if (answer === "a") { await acceptHost(candidate); done.accepted++; }
+            else if (answer === "r") { queue.reject(candidate, project); done.rejected++; }
+            else if (answer === "e") {
+              const edit = context.edit ?? ((initial: string) => runEditor(context.env ?? process.env, initial));
+              const edited = await edit(candidate.input.text ?? ""); assertWalkCurrent();
+              await acceptHost(candidate, edited); done.edited++;
+            } else done.skipped++;
+          } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
+        }
         for (const [index, candidate] of rows.entries()) {
           assertWalkCurrent();
           if (!candidatePermitted(candidate)) throw Error("Memory operation unavailable or refused; no partial result is shown.");
@@ -1211,7 +1520,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           assertWalkCurrent();
           if (answer === "q") break;
           if (answer === "a") { if (await step(["review", "accept", candidate.id, ...(candidate.input.kind === "memory" ? ["--kind", "memory"] : []), "--json"])) done.accepted++; }
-          else if (answer === "r") { if (await step(["review", "reject", candidate.id])) done.rejected++; }
+          else if (answer === "r") { if (await step(["review", "reject", candidate.id, "--json"])) done.rejected++; }
           else if (answer === "e") {
             const input = candidate.input;
             if (input.kind !== "memory" && input.kind !== "fail") { lines.push("  edit is for memory and fail candidates; accept, reject or skip this one"); done.failed++; continue; }
@@ -1222,18 +1531,24 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             try {
               const edited = await edit(first); assertWalkCurrent(); const standalone = policyOf(), store = curatedStore(project, { deferPromotions: true, screen: note => standalone.screenStandalone(note) ? "promote" : "keep" });
               // A fail candidate, and a general memory candidate proposed as a fail note, are both written as a structured fail note from the labelled body the person edited.
-              const asFail = input.kind === "fail" || input.noteKind === "fail";
-              try { noteAdd(store, project, asFail ? { kind: "fail", tier: "long", scope: "project", fail: parseFailTemplate(edited), ...(input.kind === "memory" && input.title ? { title: input.title } : {}) } : { kind: input.kind === "memory" ? input.noteKind ?? "finding" : "finding", tier: "long", scope: "project", text: edited, ...(input.kind === "memory" && input.title ? { title: input.title } : {}) }, standalone); }
+              const editedKind = input.kind === "fail" ? "fail" : input.noteKind ?? "finding";
+              try { noteAdd(store, project, editedKind === "fail" ? { kind: "fail", tier: "long", scope: "project", fail: parseFailTemplate(edited), ...(input.kind === "memory" && input.title ? { title: input.title } : {}) } : { kind: editedKind, tier: "long", scope: "project", text: edited, ...(input.kind === "memory" && input.title ? { title: input.title } : {}) }, standalone); }
               finally { store.close(); }
               candidates.reject(candidate.id, { project, actor, verdict: "public" }); done.edited++;
+              shadowLabelFailed += await recordKindLabelFailure(candidate.id, "accepted");
             } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
           } else done.skipped++;
         }
-        return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`;
+        return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`
+          + shadowLabelNote(shadowLabelFailed);
       }
       if (sub === "list") {
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
           ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
+        const limit = Number(options["--limit"] ?? 500);
+        const hosts = options["--kind"] ? [] : queue.list(project, String(options["--status"] ?? "waiting"), limit).filter(hostPermitted);
+        const combine = <T extends { createdAt: string }>(legacy: T[], additions: typeof hosts) =>
+          [...legacy, ...additions].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
         // AC4, "shown" means the person read the candidate's content, and the list cannot know that: it prints an id, a kind and a date (no content), it is run by scripts and cron, and
         // `--json` may be piped to a program. So `review list` stamps nothing, exactly like the hook; only `review walk`, which prints each candidate before it asks, does.
         if (options["--json"]) {
@@ -1248,13 +1563,16 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           const hinted = rows.map((candidate, index) => ({ ...candidate, overlaps: overlaps[index]! }));
           assertCurrent(); sourceCurrent?.();
           if (JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)) !== revision) throw Error("overlap policy changed");
-          return JSON.stringify(hinted, null, 2);
+          return JSON.stringify(combine(hinted, hosts), null, 2);
         }
-        return rows.length ? rows.map(candidate => `${candidate.id}  ${candidate.input.kind}  ${candidate.status}  ${candidate.createdAt}  ${originLine(candidate.origin, candidate.originKnown)}`).join("\n") : "no candidates waiting for review";
+        const lines = combine(rows.map(candidate => ({ createdAt: candidate.createdAt,
+          display: `${candidate.id}  ${candidate.input.kind}  ${candidate.status}  ${candidate.createdAt}  ${originLine(candidate.origin, candidate.originKnown)}` })), hosts);
+        return lines.length ? lines.map(row => "display" in row ? row.display : `${row.id}  ${row.input.kind}  ${row.status}  ${row.createdAt}  model-derived  ${row.input.privacyTier}`).join("\n") : "no candidates waiting for review";
       }
       if (sub === "reject") {
         candidates.reject(id!, { project, actor, verdict: "public" });
-        return options["--json"] ? JSON.stringify({ candidateId: id, status: "rejected" }, null, 2) : `rejected candidate ${id}`;
+        const failed = await recordKindLabelFailure(id!, "rejected");
+        return reviewReceipt({ candidateId: id, status: "rejected" }, `rejected candidate ${id}`, failed);
       }
       const candidate = candidates.get(id!, project);
       if (!candidate) throw new Error("candidate unavailable");
@@ -1278,14 +1596,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             return unusedInjectionTargets(store, project, readReviewSnapshot(store.profile.home, [project, ...aliases]), { now: store.readNow(), days: settings?.unused_days ?? REVIEW_DEFAULTS.unused_days, threshold: settings?.unused_rendered ?? REVIEW_DEFAULTS.unused_rendered, aliases, id: view.id, screen: row => policyOf().screenStandalone(row) }).some(entry => entry.target.id === view.id);
           },
         });
-        return options["--json"] ? JSON.stringify(result, null, 2) : `accepted candidate ${id} as ${candidate.input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`;
+        const input = candidate.input;
+        const isRecord = (input.kind === "fail" || input.kind === "memory") && input.record !== undefined;
+        const failed = isRecord ? await recordKindLabelFailure(id!, "accepted") : 0;
+        return reviewReceipt(result, `accepted candidate ${id} as ${input.kind === "promotion" ? "promoted" : "ordinary"} note ${result.noteId}`, failed);
       } finally { store.close(); }
-    } finally { overlapStore?.close(); candidates.close(); }
+    } finally { overlapStore?.close(); hostQueue?.close(); candidates.close(); }
   }
   if (sub === "vault-candidates" && (options["--all-projects"] === true || options["--project"] !== undefined)) {
     if (options["--all-projects"] === true && options["--project"] !== undefined) throw new Error("choose either --all-projects or --project <key>, not both");
     const result = await vaultCandidatesAll(memoryHome(), { policy: policyOf(), ...(options["--project"] !== undefined ? { project: resolveAlias(memoryHome(), String(options["--project"])) } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
-    return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+    if (result.skipped) administrative(result.skipped);
+    return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
   }
   if (sub === "vault-candidates") {
     const project = boundProject(), store = curatedStore(project, { deferPromotions: true });
@@ -1416,11 +1738,27 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true });
     return options["--json"] ? JSON.stringify(report, null, 2) : screenedReadPair(usageText(report), reports.usageReportText(report, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
   }
+  if (sub === "gc" && options["--empty-shards"] === true) {
+    // #778: preview by default; --confirm removes only shards re-proven empty and idle under their capture lock.
+    if (options["--batches"] !== undefined) throw new CommandUsageError("--batches does not apply to amem gc --empty-shards; run amem gc --empty-shards [--confirm]");
+    const { retireEmptyShards } = await import("./memory/empty-shards.ts");
+    if (actor === "agent") administrative(retireEmptyShards(memoryHome()));
+    const result = retireEmptyShards(memoryHome(), { confirm: options["--confirm"] === true });
+    if (options["--json"]) return JSON.stringify(result, null, 2);
+    const bytes = (rows: { bytes: number }[]) => rows.reduce((total, row) => total + row.bytes, 0);
+    const lines = result.dryRun
+      ? [`preview (nothing removed; add --confirm): ${result.candidates.length} empty shards idle over ${result.idleHours} h, ${bytes(result.candidates)} bytes`]
+      : [`retired ${result.retired.length} empty shards (${bytes(result.retired)} bytes; deleted by a later --confirm once still empty), deleted ${result.removed.length} earlier retired shards (${bytes(result.removed)} bytes)`];
+    for (const row of result.dryRun ? result.candidates : result.retired) lines.push(`  ${row.hash} ${row.bytes} bytes`);
+    for (const row of result.skipped) lines.push(`  kept ${row.hash}: ${row.reason}`);
+    if (result.dryRun && result.candidates.length) lines.push("next: amem gc --empty-shards --confirm");
+    return lines.join("\n");
+  }
   if (sub === "gc") {
     // A preview reads; only explicit --confirm evicts, after the administrative preflight.
     const batches = options["--batches"] === undefined ? undefined : Number(options["--batches"]);
-    if (actor === "agent") administrative(runGc(memoryHome(), { dryRun: true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) }));
-    const result = runGc(memoryHome(), { dryRun: options["--confirm"] !== true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) });
+    if (actor === "agent") administrative(runGc(memoryHome(), { retiredIndexes: true, dryRun: true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) }));
+    const result = runGc(memoryHome(), { retiredIndexes: true, dryRun: options["--confirm"] !== true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) });
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedLegacy(`${result.dryRun ? "preview (nothing evicted; add --confirm):\n" : ""}${gcText(result)}`, gcText(result, { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), next: `amem gc --confirm${batches === undefined ? "" : ` --batches ${batches}`}` }));
   }
   if (sub === "import" && ["claude-auto", "codex"].includes(parsed.path[1] ?? "")) {
@@ -1446,10 +1784,46 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return options["--json"] ? JSON.stringify({ kept: { previousKey: line.prev, key: line.key, at: line.at }, file: rootsLogPath(home) }, null, 2)
       : `kept ${line.key} apart from ${line.prev} for this directory; the notice stops. To join them later: ${transition.aliasCommand}`;
   }
+  if (sub === "capture") {
+    const session = options["--session"];
+    if (typeof session !== "string" || !/^[0-9a-f]{16}$/.test(session) || options["--format"] !== "jsonl" || options["--read-only"] !== true)
+      throw new CommandUsageError("usage: amem capture export <project> --session <hash> --format jsonl --read-only");
+    const { CaptureExportRefusal, exportCaptureSession } = require("./memory/capture-export.ts") as typeof import("./memory/capture-export.ts");
+    try {
+      const result = exportCaptureSession(parsed.positionals[0]!, session, { base: memoryHome(), cwd: policyCwd });
+      if (result.incomplete) context.onExitCode?.(EXIT.fail);
+      return result.jsonl;
+    } catch (error) {
+      if (actor === "agent" && error instanceof CaptureExportRefusal) throw new AgentUsageError(error.message);
+      throw error;
+    }
+  }
   if (sub === "project") {
     const op = parsed.path[1]!, [requested] = parsed.positionals;
     if (!requested) throw new Error(`usage: amem project ${op} <key>`);
     if (op === "export") {
+      const cursor = options["--after"], since = options["--since"], limit = options["--limit"];
+      const paged = cursor !== undefined || since !== undefined || limit !== undefined;
+      if (options["--read-only"] === true) {
+        if (options["--format"] !== "jsonl" || options["--to"] !== undefined || options["--include-capture"] === true || options["--json"] === true)
+          throw new Error("Read-only export emits JSONL on stdout; use amem project export <key> --format jsonl --read-only.");
+        if (!paged) return await exportReadOnlyProjectJsonl(memoryHome(), requested, policyOf());
+        if (cursor !== undefined && (typeof cursor !== "string" || !/^[a-f0-9]{32}$/.test(cursor)))
+          throw new CommandUsageError("Use a full lowercase entry ID with amem project export --after.");
+        if (since !== undefined && (typeof since !== "string" || !/^\d{4}-\d{2}-\d{2}T/.test(since) || !Number.isFinite(Date.parse(since))))
+          throw new CommandUsageError("Use an ISO timestamp with amem project export --since.");
+        if (limit !== undefined && (typeof limit !== "string" || !/^[1-9][0-9]*$/.test(limit) || Number(limit) > READ_ONLY_PROJECT_EXPORT_MAX_ROWS))
+          throw new CommandUsageError("Use a limit from 1 to 20000 with amem project export --limit.");
+        const lines = await readOnlyProjectExportLines(memoryHome(), requested, policyOf(), {
+          ...(typeof cursor === "string" ? { after: cursor } : {}),
+          ...(typeof since === "string" ? { since: new Date(since).toISOString() } : {}),
+          ...(typeof limit === "string" ? { limit: Number(limit) } : {}),
+        });
+        if (!context.writeProjectExportLine) return lines.join("\n") + "\n";
+        for (const line of lines) await context.writeProjectExportLine(line + "\n");
+        return "";
+      }
+      if (paged) throw new CommandUsageError("Paging requires amem project export <key> --format jsonl --read-only.");
       if (typeof options["--to"] !== "string") throw new Error("usage: amem project export <key> --to <file>");
       const format = (options["--format"] ?? "json") as ProjectExportFormat;
       // The bundle leaves the home, so it is screened by the configured policy (secrets, personal data, the configured patterns and deny paths).
@@ -1691,8 +2065,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         : `sync not due until ${next === null ? "now" : new Date(next).toISOString()}${state.failures ? ` (${state.failures} failure${state.failures === 1 ? "" : "s"} in a row: the wait doubles up to a day; --force skips it)` : ""}`;
     }
   }
-  // Only a real attempt is stamped: a local refusal (lock held, no remote, policy, usage) is not, and a future stamp is no history (src/memory/sync-cadence.ts).
-  const stampSync = (error: string | undefined, cause?: StopCause) => { if (syncOutcome(error, cause) !== "local") recordSyncAttempt(syncHome, error === undefined, Date.now(), cause === "deadline"); };
   // #657: a run the --if-due deadline stopped says so, and names the command that runs without one.
   const deadlineNote = (text: string, cause?: StopCause) => cause === "deadline" && !text.includes("--if-due stopped")
     ? `${text} sync --if-due stopped at its ${Math.round((context.syncDeadlineMs ?? SYNC_IF_DUE_DEADLINE_MS) / 1000)} s deadline; run amem sync to finish without one.` : text;
@@ -1730,7 +2102,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         // masked line; a human run keeps the refusal's fixed text and exit 1, and every other refusal keeps its own path.
         const refusal = placementWriterRefusalText(error);
         if (refusal === undefined || !options["--json"]) throw error;
-        stampSync(refusal, stop?.cause());
         // #657: a deadline that already fired during setup keeps its note after the fixed refusal text.
         return JSON.stringify({ ok: false, pushed: false, entries: 0, failure: { cause: "refusal" }, error: deadlineNote(refusal, stop?.cause()) }, null, 2);
       }
@@ -1750,20 +2121,23 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     }
     output = await withRepoRows(await rawMemoryCommand(memoryArgs, cwd, { person: true, rankedSearch: !legacySearch, ...(identity.actor === "agent" ? { screenGraph: true } : {}), ...(explainSearch ? { explainSearch: true } : {}), ...(options["--json"] !== true ? { [CLI_MEMORY_RENDER]: { render: { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), ...(context.now ? { now: context.now() } : {}) }, ...(actor === "agent" ? { renderLegacy: (legacy: string, formatted: string) => { priorRead = legacy; return sub === "sync" ? screenedReceipt(legacy, formatted) : screenedReadPair(legacy, formatted); } } : {}) } } : {}), project: boundProject(), open: sub === "sync" && placementWriters ? () => openShardStore({ memoryDir: syncHome, user: true, deferPromotions: true }) : open, readable: notes => identity.actor === "person" ? notes : notes.filter(view => view.project === boundProject() && policyOf().screenStandalone(view)), stale: createRecallStalenessProbe({ cwd: recallRoot ?? cwd, rootConfirmed, policy: () => configured }), outputReady: notes => outputReady(notes.map(view => view.id)), importPolicy: () => text => configured.declinesPersonal(text),
       // #578 Q2: the CLI sync (also --if-due) is eligible; the home opt-in still decides whether a checkpoint can run.
-      sync: { ...(attestPlacement ? { placementAttestation: attestPlacement, placementCheckpoint: true } : {}), ...(progress ? { progress } : {}), screen: deterministicRowScreen(configuredPolicyOptions(memoryHome(), policyCwd)), policyVersion: policyVersionReader(memoryHome, policyCwd), ...(stop ? { signal: stop.signal } : {}) },   // the repository-narrowed policy binds what sync publishes too
+      sync: { ...(attestPlacement ? { placementAttestation: attestPlacement, placementCheckpoint: true, [syncCliWriterRefused]: () => writerRefusal !== undefined } : {}), ...(progress ? { progress } : {}), screen: deterministicRowScreen(configuredPolicyOptions(memoryHome(), policyCwd)), policyVersion: policyVersionReader(memoryHome, policyCwd), ...(stop ? { signal: stop.signal, [syncStopCause]: stop.cause } : {}) },   // the repository-narrowed policy binds what sync publishes too
       onBridgeStatus: status => { receipt.bridgeStatus = status; },
       // #188: ids-only listing of nearby machine-local rows; policy-refused rows are neither listed nor counted.
       forgetNearby: note => forgetNearby({ base: memoryHome(), project: note.project, text: note.text, title: note.title, screen: value => configured.screenStandalone(value) }) }));
   } catch (error) {
-    if (sub === "sync") progress?.finish(stop?.cause() ? "cancelled" : "failed", stop?.cause() ? "cancelled" : "unavailable");
-    if (sub === "sync") stampSync((error as Error).message, stop?.cause());
+    if (sub === "sync") progress?.finish(stop?.cause() ? "cancelled" : "failed", stop?.cause() ? "cancelled" : "unavailable", writerRefusal ? "writer-pin" : undefined);
     const failure = sub === "sync" && placementWriters?.lastRefusal ? (await import("./sync-placement-writer-context.ts")).placementSyncFailure(placementWriters.lastRefusal, error) : error;
     if (sub === "sync" && failure instanceof Error && stop?.cause() === "deadline") withSyncDeadline(failure, deadlineNote("", "deadline").trim());
     throw failure;
   }
   finally {
     // A run that never reached the transport's receipt (an early refusal) must not stay "running".
-    progress?.finish("failed", "unavailable");
+    progress?.finish("failed", "unavailable", writerRefusal ? "writer-pin" : undefined);
+    // #551: a CLI writer-context refusal has always backed off, including when JSON returns it before opening a store.
+    const stoppedBy = stop?.cause();
+    if (writerRefusal && !placementWriters && stoppedBy !== "person")
+      recordSyncAttempt(syncHome, false, Date.now(), stoppedBy === "deadline");
     stop?.dispose();
     // A run its person ended ends like that signal (130, 143, 129, 131), as `amem doctor` does, also when `--json` reports it as a result instead of an error: the caller decides when.
     const ended = stop?.cause() === "person" ? stop.signalName() : undefined;
@@ -1781,7 +2155,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (placementWriters?.lastRefusal || stop?.cause() === "deadline") output = JSON.stringify(result,null,2);
       }
     } catch { /* not a sync result */ } }
-    stampSync(failure, stop?.cause());
   }
   if (captureImport) {
     const policy = configured, db = options["--db"] ? { db: String(options["--db"]) } : {}, limit = options["--limit"] ? { limit: Number(options["--limit"]) } : {}, restart = options["--restart"] === true;
@@ -1808,11 +2181,15 @@ export function markedDeadline(error: unknown): string | undefined {
   const note: unknown = Object.getOwnPropertyDescriptor(error, "syncDeadlineNote")?.value;
   return typeof note === "string" && /^sync --if-due stopped at its \d{1,6} s deadline; run amem sync to finish without one\.$/.test(note) ? note : undefined;
 }
-/** #660: the checkpoint preview saved for its confirm step: a new private file, never an existing path or a link, synced before return. */
-function writePrivatePlan(file: string, text: string): void {
+/** Save a preview to a new private file and sync it before returning. */
+function writePrivatePlan(file: string, text: string, kind: "checkpoint" | "purge" = "checkpoint"): void {
   let fd: number;
   try { fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
-  catch (error) { throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`); }
+  catch (error) {
+    const cause = (error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created";
+    if (kind === "purge") throw new Error(`The purge plan was not saved: ${cause}; choose a new --out file and rerun amem purge.`);
+    throw new Error(`The checkpoint plan was not saved: ${(error as NodeJS.ErrnoException).code === "EEXIST" ? "the --out path already exists" : "the --out path cannot be created"}; choose a new --out file and preview again.`);
+  }
   try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
 }
 const shellQuoteArg = (value: string) => /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
@@ -1901,7 +2278,7 @@ export async function writeCliOutput(text: string, output: Writable = process.st
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   let personStop: string | undefined;
   try {
-    const receipts: CliOutputReceipt[] = [], output = await runCli(argv, { onOutputReady: receipt => receipts.push(receipt), onPersonStop: name => { personStop ??= name; }, onExitCode: code => { process.exitCode = code; } });
+    const receipts: CliOutputReceipt[] = [], output = await runCli(argv, { onOutputReady: receipt => receipts.push(receipt), onPersonStop: name => { personStop ??= name; }, onExitCode: code => { process.exitCode = code; }, writeProjectExportLine: line => writeCliOutput(line) });
     if (output) { await writeCliOutput(output + "\n"); for (const receipt of receipts) { try { receipt.rendered(); } catch { /* telemetry stays optional */ } } }
   } catch (error) {
     let prefix = "";

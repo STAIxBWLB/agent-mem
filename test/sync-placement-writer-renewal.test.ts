@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
@@ -232,3 +232,89 @@ test("unpublished staging preserves ordinary reads but names the explicit cleanu
   expect(await activateSyncPlacement(f.options("abandon"))).toMatchObject({abandoned:true});
   expect(readPlacementJournal(f.base,f.epoch).records).toHaveLength(0);
 },60_000);
+
+test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of an empty, all-unverified preview", async () => {
+  const f=await fixture();floor(f.base);
+  const big=install(f.root,"oversized writer");for(let i=0;i<4100;i++)writeFileSync(join(big,"src",`file-${i}.ts`),"",{mode:0o644});
+  const before=inspectionFilesystemSnapshot(f.base);
+  const preview=await activateSyncPlacement({...f.options("dry-run"),writerRoots:[activationOwnRoot,f.extra,big]}) as {writers:Record<string,unknown>};
+  expect(preview.writers).toMatchObject({complete:false,refusal:{category:"declared writer",cause:"bound",kind:"files",limit:4096,observed:4097,rootIndex:2},differences:[]});
+  expect(String(preview.writers.message)).toContain("measured position 2");expect(String(preview.writers.message)).toContain("files bound (observed 4097, limit 4096)");
+  expect(String(preview.writers.message)).toContain("amem migrate --sync-placement --dry-run");expect(String(preview.writers.message)).not.toContain(big);
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+  // Human output names the bound on the line after the headline, before the full result.
+  const prior = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  try {
+    const text = await runCli(["migrate","--sync-placement","--dry-run","--writer-root",activationOwnRoot,"--writer-root",f.extra,"--writer-root",big], { cwd: f.root, env: {} });
+    expect(text.split("\n")[1]).toContain("the writer root at measured position 2 (counting from 0 in the measured --writer-root list or stored inventory; amem migrate --sync-placement --writers marks the over-bound root by path) exceeds its files bound (observed 4097, limit 4096)");
+  } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+});
+
+
+test("#804: suite upgrades keep the sealed writer revision and refuse unproven or below-floor installs", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const home = join(f.root, "suite");
+  mkdirSync(home, { mode: 0o700 });
+  mkdirSync(join(home, "bin"));
+  writeFileSync(join(home, "bin", ".asuite-launcher"), "#!/bin/sh\n", { mode: 0o755 });
+  const previousMemory = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previousMemory === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previousMemory; });
+  const previousHome = process.env.AGENT_SUITE_HOME;
+  process.env.AGENT_SUITE_HOME = home;
+  cleanup.push(() => { if (previousHome === undefined) delete process.env.AGENT_SUITE_HOME; else process.env.AGENT_SUITE_HOME = previousHome; });
+  const suiteWriter = (slot: string, version: string) => {
+    const host = join(home, "pkgs", "arev", slot);
+    const parent = join(host, "node_modules", "@staix");
+    mkdirSync(parent, { recursive: true });
+    const root = install(parent, "agent-mem");
+    writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version }));
+    writeFileSync(join(host, ".suite.json"), JSON.stringify({ source: "@staix/agent-review", version: slot,
+      tree_sha256: "a".repeat(64), resolved_versions: { "node_modules/@staix/agent-mem": version } }));
+    return { root, receipt: join(host, ".suite.json") };
+  };
+  const first = suiteWriter("1.0.0", "0.22.0");
+  const newer = suiteWriter("1.0.1", "0.23.0");
+  const older = suiteWriter("1.0.2", "0.21.0");
+  const outside = install(f.root, "outside");
+  const doctor = async (root: string) => JSON.parse(await runCli(["doctor", "--json"], {
+    cwd: f.root, env: { PATH: "" }, processTable: () => `4242 bun ${join(root, "bin/amem.js")} sync`,
+  })).sections.writers;
+  expect(await doctor(newer.root)).toMatchObject({ status: "ok" });
+  expect(await doctor(older.root)).toMatchObject({ status: "attention", liveOutside: [older.root] });
+  const before = await activateSyncPlacement({ ...f.options("dry-run"), writerRoots: [] }) as Record<string, unknown>;
+  const store = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+  try {
+    const remote = createInspectionRemote(f.root);
+    for (const root of [first.root, newer.root]) {
+      const context = activePlacementWriterContext(f.base, root);
+      expect(context.measurement.roots.map(row => row.root)).not.toContain(root);
+      const result = await syncMemory(store, { remote, visibility: async () => "private", placementAttestation: context.attest });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+    }
+    for (const root of [older.root, outside]) {
+      expect(() => activePlacementWriterContext(f.base, root)).toThrow("running CLI");
+    }
+    const suitePreview = await activateSyncPlacement({ ...f.options("dry-run"), ownRoot: newer.root, writerRoots: [] });
+    expect(suitePreview).not.toHaveProperty("applyCommand");
+    const stale = activePlacementWriterContext(f.base, newer.root);
+    unlinkSync(newer.receipt);
+    expect(() => stale.attest()).toThrow("running CLI");
+    const after = await activateSyncPlacement({ ...f.options("dry-run"), writerRoots: [] });
+    expect(after).toMatchObject({ sequence: before.sequence, revisionHash: before.revisionHash, remainingRevisions: before.remainingRevisions });
+  } finally { store.close(); }
+});
+
+test("#804: dry-run supplies a quote-safe exact renewal command and spends no revision", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const additional = install(f.root, "next writer's install");
+  const preview = await activateSyncPlacement({ ...f.options("dry-run"), ownRoot: additional, writerRoots: [] }) as Record<string, unknown>;
+  expect(preview.applyCommand).toContain("AMEM_HOME=");
+  expect(preview.applyCommand).toContain("next writer'\\''s install");
+  expect(preview).toMatchObject({ sequence: 0, remainingRevisions: 64 });
+  const applied = await activateSyncPlacement({ ...f.options("apply"), writerRoots: [activationOwnRoot, f.extra, additional] });
+  expect(applied).toMatchObject({ sequence: 1, remainingRevisions: 63 });
+});

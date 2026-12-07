@@ -348,3 +348,93 @@ for (const version of [1, 2]) test(`doctor reads setup receipt v${version} witho
   expect(result.entries.filter(entry => entry.entry === "receipt")).toHaveLength(0);
   expect(result.checked).toBeGreaterThan(0); expect(readFileSync(file)).toEqual(before);
 });
+
+function suiteFixture(bareShim = false) {
+  const f = fixture();
+  const suite = join(f.userHome, ".agenthub", "suite");
+  const pkgs = join(suite, "pkgs", "amem");
+  const bin = join(suite, "bin");
+  const shim = join(bin, "asuite");
+  put(join(bin, ".asuite-launcher"), "#!/bin/sh\nexit 99\n", 0o700);
+  symlinkSync(".asuite-launcher", shim);
+  const suffix = join("node_modules", "@staix", "agent-mem");
+  const install = (version: string) => {
+    const root = join(pkgs, version, suffix);
+    put(join(root, "package.json"), json({ name: "@staix/agent-mem", version }));
+    const entry = join(root, "bin", "amem.js");
+    put(entry, "// suite fixture\n");
+    return entry;
+  };
+  const entry = install("0.45.0");
+  put(f.bun, "#!/bin/sh\nexit 99\n", 0o700);
+  const owned = { ...f, entry, env: { ...f.env, PATH: bin } };
+  const config = appliedClaude(owned);
+  const current = join(pkgs, "current");
+  symlinkSync("0.45.0", current);
+  put(config.mcpPath, json({ mcpServers: { amem: { command: bareShim ? "asuite" : shim, args: ["mcp-shim", "amem"] } } }));
+  put(config.settingsPath, config.settings.replaceAll(entry, join(current, suffix, "bin", "amem.js")));
+  return { f: owned, config, current, install };
+}
+
+async function suiteDoctor(f: ReturnType<typeof fixture>) {
+  const cwd = join(f.root, "repo");
+  mkdirSync(cwd, { recursive: true });
+  return doctorReport({ home: f.memory, homeSource: "test", cwd, project: "suite-fixture", aliases: [], now: Date.now(), env: f.env,
+    openCurated: base => new MemoryStore({ memoryDir: base, deferPromotions: true }) });
+}
+
+test("doctor accepts aligned suite wiring and names the pre-suite receipt update", async () => {
+  for (const bare of [false, true]) {
+    const { f } = suiteFixture(bare);
+    const cwd = join(f.root, "repo");
+    mkdirSync(cwd);
+    const { runCli } = await import("../src/cli.ts");
+    const hub = realPath(join(f.userHome, ".agenthub"));
+    const prior = { AGENTHUB_HOME: process.env.AGENTHUB_HOME, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR, AMEM_HOME: process.env.AMEM_HOME, HOME: process.env.HOME, PATH: process.env.PATH };
+    let output: string;
+    try {
+      delete process.env.CLAUDE_CONFIG_DIR;
+      process.env.AGENTHUB_HOME = hub;
+      process.env.AMEM_HOME = f.memory;
+      process.env.HOME = f.userHome;
+      process.env.PATH = f.env.PATH + ":" + (prior.PATH ?? "");
+      output = await runCli(["doctor", "--json"], { cwd, env: { ...f.env, AGENTHUB_HOME: hub }, stdinTTY: false });
+    } finally {
+      for (const [key, value] of Object.entries(prior)) if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    expect(JSON.parse(output).sections.setup).toMatchObject({ status: "attention", entries: [
+      expect.objectContaining({ entry: "receipt", kind: "review-needed", reason: expect.stringContaining("amem setup claude --apply") }),
+    ] });
+  }
+});
+
+test("a suite upgrade reports both mismatches and names the suite-aware receipt update", async () => {
+  const { f, config, current, install } = suiteFixture();
+  install("0.46.0");
+  rmSync(current);
+  symlinkSync("0.46.0", current);
+  let report = await suiteDoctor(f);
+  expect(report.sections.setup).toMatchObject({ status: "attention", entries: expect.arrayContaining([
+    expect.objectContaining({ entry: "mcpServers.amem", kind: "drift", reason: expect.stringContaining("agent-suite manages MCP") }),
+    expect.objectContaining({ entry: "hooks.SessionStart", kind: "drift", reason: expect.stringContaining("agent-suite manages MCP") }),
+  ]) });
+  const { doctorText } = await import("../src/memory/doctor-text.ts");
+  expect(doctorText(report)).toContain("amem setup claude --apply");
+  rmSync(dirname(dirname(f.entry)), { recursive: true });
+  report = await suiteDoctor(f);
+  expect(doctorText(report)).toContain("amem setup claude --apply");
+
+  put(config.settingsPath, config.settings);
+  rmSync(join(f.memory, "setup", "claude.json"));
+  report = await suiteDoctor(f);
+  expect(doctorText(report)).not.toContain("amem setup claude --apply");
+});
+
+test("an unresolved suite shim is unavailable and keeps its ownership", () => {
+  const { f, config, current } = suiteFixture();
+  put(config.settingsPath, config.settings);
+  rmSync(current);
+  expect(inspect(f)).toMatchObject({ status: "unavailable", entries: [
+    expect.objectContaining({ entry: "mcpServers.amem", kind: "unavailable", reason: expect.stringContaining("agent-suite manages MCP") }),
+  ] });
+});

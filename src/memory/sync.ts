@@ -1,3 +1,5 @@
+import { recordSyncAttempt, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
+import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
 import { placementRuntimeRefusal } from "./sync-placement-guard.ts";
@@ -32,6 +34,8 @@ export type Visibility = "public" | "private" | "unknown";
 export const SYNC_FAILURE_CAUSES = ["bound", "refusal", "unknown-outcome", "writer-renewal", "remote", "stopped", "unavailable", "checkpoint-pending", "checkpoint-refused"] as const;
 export type SyncFailureCause = typeof SYNC_FAILURE_CAUSES[number];
 export interface SyncResult { ok: boolean; pushed: boolean; entries: number; warning?: string; error?: string;
+  /** A successful zero-work skip, or a busy stop after earlier placement batches. */
+  skipped?: "recent-success" | "busy";
   /** #462: set on every failed placement sync; absent on success and on the legacy transports. */
   failure?: { cause: SyncFailureCause; category?: PlacementRefusalCategory };
   /** #450: per-realm outcomes of a whole-inventory placement sync, in run order (`user` or the full realm key hash). */
@@ -99,8 +103,10 @@ export { git as syncGit };
 
 /** Shared hardening for text history queries and bounded binary object reads. */
 function spawnGenerationGit(dir: string, args: string[], group: boolean) {
+  const env = memoryGitEnv(process.env, { repositoryIsolation: true });
+  delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
   // The shell receives only positional arguments; its umask is child-local.
-  return Bun.spawn(["/bin/sh", "-c", 'umask 077; exec "$@"', "amem-git", ...memoryGitArgv(["-C", dir, ...args], { credentials: true })], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env: memoryGitEnv(process.env, { repositoryIsolation: true }), ...(group ? { detached: true } : {}) });
+  return Bun.spawn(["/bin/sh", "-c", 'umask 077; exec "$@"', "amem-git", ...memoryGitArgv(["-C", dir, ...args], { credentials: true })], { stdout: "pipe", stderr: "pipe", stdin: "ignore", env, ...(group ? { detached: true } : {}) });
 }
 
 /** Generation-only process isolation; shared-v1 above retains its pre-P9 spawn and environment contract. */
@@ -216,6 +222,7 @@ export async function remoteVisibility(url: string): Promise<Visibility> {
     // GH_HOST (and the enterprise token variables) would send `gh repo view` to a different server: pin it, so the answer is about github.com's repository.
     const env: Record<string, string | undefined> = { ...process.env, GH_HOST: "github.com" };
     delete env.GH_ENTERPRISE_TOKEN; delete env.GITHUB_ENTERPRISE_TOKEN;
+    delete env.GH_TOKEN; delete env.GITHUB_TOKEN;
     const p = Bun.spawn(["gh", "repo", "view", repo, "--json", "visibility", "--jq", ".visibility"], { stdout: "pipe", stderr: "ignore", stdin: "ignore", env: env as Record<string, string> });
     const timer = setTimeout(() => p.kill("SIGKILL"), 15_000);
     const [code, out] = await Promise.all([p.exited, new Response(p.stdout).text()]);
@@ -247,6 +254,11 @@ function lock(dir: string): (() => void) | undefined {
 }
 
 export interface SyncOptions {
+  /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
+  ifRecentOkWithinMs?: number;
+  [syncStopCause]?: () => StopCause | undefined;
+  [syncCliWriterRefused]?: () => boolean;
+  [syncTransportAttempt]?: () => void;
   /** Fresh compatibility facts for an already activated v3 profile; never activates a legacy profile or bypasses policy. */
   placementAttestation?: PlacementCapturePort["attest"];
   /** #418: advisory placement-sync progress reporter; never authority, and a failing sink cannot fail the sync. */
@@ -288,22 +300,47 @@ function missingSyncRemote(store: MemoryStore): string | undefined {
 
 export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Promise<SyncResult> {
   assertFormatFloor(store.profile.home, "sync");
-  const placementRefusal = purgePublicationRefusal(store.profile.home) ?? placementRuntimeRefusal(store.profile.home, store.profile);
+  const home = store.profile.home;
+  if (!opts.signal?.aborted && syncSucceededRecently(home, opts.ifRecentOkWithinMs))
+    return { ok: true, pushed: false, entries: 0, skipped: "recent-success" };
+  const rebind = successorBindingForHome(home, store.profile);
+  const placementRefusal = (rebind ? undefined : purgePublicationRefusal(store.profile.home)) ?? placementRuntimeRefusal(store.profile.home, store.profile);
   if (placementRefusal) return { ok: false, pushed: false, entries: 0, error: placementRefusal };
+  let attempted = false;
+  const transportOptions: SyncOptions = { ...opts, [syncTransportAttempt]: () => { if (!opts.signal?.aborted) attempted = true; } };
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
     const [{ syncPlacementInventory }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
-    const home = store.profile.home, held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
+    const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
-    return syncPlacementInventory(home, opts, {
+    const result = await syncPlacementInventory(home, transportOptions, {
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
-      ...(opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
-        ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!) } : {}),
+      ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
+        ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
+    if (result.skipped === "busy" && !opts.progress) {
+      const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
+      new SyncProgress({ sink: syncProgressSidecar(home) }).skipBusy();
+    }
+    const stop = opts[syncStopCause]?.();
+    const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
+      || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";
+    const cliWriterRefused = !result.ok && opts[syncCliWriterRefused]?.() === true;
+    if ((attempted && remoteOutcome || cliWriterRefused) && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
+      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+    return result;
   }
+  const result = await syncLegacyMemory(store, transportOptions);
+  const stop = opts[syncStopCause]?.();
+  if (attempted && (result.ok || (!opts.signal?.aborted || stop === "deadline") && syncOutcome(result.error ?? "sync failed", stop) !== "local"))
+    recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+  return result;
+}
+
+async function syncLegacyMemory(store: MemoryStore, opts: SyncOptions): Promise<SyncResult> {
   if (opts.signal?.aborted) return { ok: false, pushed: false, entries: 0, error: "stopped" };
   if (!opts.remote) {
     try {
@@ -382,6 +419,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       if (commit.code !== 0) return fail(`commit failed: ${commit.err.slice(0, 200)}`);
     }
     const pull = async (): Promise<string | undefined> => {
+      opts[syncTransportAttempt]?.();
       const fetch = await git(dir, ["fetch", "-q", "origin"], opts.signal);
       if (fetch.code !== 0) return `fetch failed: ${fetch.err.slice(0, 200)}`;
       if ((await git(dir, ["rev-parse", "--verify", "-q", "refs/remotes/origin/main"], opts.signal)).code !== 0) return undefined; // an empty remote

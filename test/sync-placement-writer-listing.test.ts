@@ -1,15 +1,23 @@
-import { afterEach, expect, test } from "bun:test";
+import { openShardStore } from "../src/memory/store.ts";
+import { syncMemory } from "../src/memory/sync.ts";
+import { createInspectionRemote, inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
-import { confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
-import { listPlacementWriters, placementWriterCommand, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
+import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure } from "../src/memory/sync-placement-writers.ts";
+import { checkpointOnBound, confirmPlacementCheckpoint, previewPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint-person.ts";
+import { listPlacementWriters, placementWriterCommand, placementWritersText, PLACEMENT_WRITERS_NOTE, shellQuote } from "../src/memory/sync-placement-writer-listing.ts";
 import { runCli } from "../src/cli.ts";
 import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
+
+import { activePlacementWriterContext, initialPlacementWriterContext } from "../src/sync-placement-writer-context.ts";
+import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
+import { resolveSetupPaths } from "../src/setup-paths.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); releasePlacementStorageCaches(); });
@@ -76,11 +84,11 @@ test("#639 AC3/AC4: CLI JSON is versioned, marked sessions pass the policy scree
   try {
     const plain = JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" }));
     expect(plain.schema).toBe("amem.placement-writers/v1");
-    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "command", "note"]);
+    expect(Object.keys(plain)).toEqual(["schema", "inventory", "running", "receipts", "runningHosts", "suggestedRoots", "inventoryMatches", "roots", "limits", "renewal", "command", "note"]);
     const marked = await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
     expect(JSON.parse(marked)).toEqual(plain);
     const text = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: { CODEX_THREAD_ID: "t" }, stdinTTY: false, processTable: () => "" });
-    expect(text).toContain("roots to declare:"); expect(text).toContain(`next: ${plain.command}`);
+    expect(text).toContain("roots to declare:"); expect(text).toContain(`if the live window is full: ${plain.command}`); expect(text).toContain(`renew: ${plain.renewal.dryRun}`);
     for (const argv of [["migrate", "--writers"], ["migrate", "--sync-placement", "--writers", "--checkpoint"], ["migrate", "--sync-placement", "--writers", "--apply"]])
       await expect(runCli(argv, { cwd: f.root, env: {}, stdinTTY: false })).rejects.toThrow("usage: amem migrate --sync-placement --writers [--json]");
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
@@ -203,3 +211,276 @@ test("#660 AC1: formats raise counts no removed install, and still refuses a pre
     expect(freed.absent.map((w: { root: string }) => w.root)).toEqual([bundle]); expect(freed.below).toEqual([]); expect(freed.ready).toBe(true);
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 }, 300_000);
+
+test("#702 AC3: roots are classified by evidence, a superseded unused root is left out, and renewal precedes the checkpoint", async () => {
+  const { f, own, kept, running, hosted } = await scene();
+  // A superseded copy of the hosted bundle: same host layout, older version, nothing uses it.
+  const hostParent = join(f.root, "host-releases"), oldHost = writer(join(hostParent, "0.39.0", "pkg"), "0.39.0"), newHost = writer(join(hostParent, "0.40.0", "pkg"), "0.40.0");
+  const pathDir = join(f.root, "path-bin"); mkdirSync(pathDir); symlinkSync(join(newHost, "bin", "amem.js"), join(pathDir, "amem"));
+  const three = { writerRoots: [own, kept, oldHost, hosted], ownRoot: activationOwnRoot };
+  expect(await confirmPlacementCheckpoint(f.base, await previewPlacementCheckpoint(f.base, three), three)).toMatchObject({ renewed: true });
+  const listing = listPlacementWriters(f.base, running, { path: pathDir });
+  const row = (root: string) => listing.roots!.find(value => value.root === root)!;
+  expect(row(running)).toMatchObject({ class: "required", evidence: ["running CLI"], suggested: true });
+  expect(row(hosted)).toMatchObject({ class: "required", evidence: ["setup receipt qwen"], suggested: true });
+  expect(row(newHost)).toMatchObject({ class: "live", suggested: true }); expect(row(newHost).evidence[0]).toStartWith("PATH ");
+  expect(row(oldHost)).toMatchObject({ class: "present-only", suggested: false });
+  expect(row(kept)).toMatchObject({ class: "unproven", suggested: true });
+  expect(listing.suggestedRoots).not.toContain(oldHost);
+  // Suggested roots come first in --writer-root order, so a refusal's rootIndex is the row's position.
+  expect(listing.roots!.slice(0, listing.suggestedRoots.length).map(value => value.root)).toEqual(listing.suggestedRoots);
+  for (const value of listing.roots!) { expect(value.files).toBeGreaterThan(0); expect(value.files!).toBeLessThanOrEqual(listing.limits!.files); }
+  expect(listing.renewal!.dryRun).toStartWith("amem migrate --sync-placement --dry-run --writer-root ");
+  const text = placementWritersText(listing), renew = text.indexOf("renew: amem migrate --sync-placement --dry-run"), checkpoint = text.indexOf("--checkpoint");
+  expect(renew).toBeGreaterThan(0); expect(checkpoint).toBeGreaterThan(renew);
+  expect(text).toContain("[--] present-only 0.39.0"); expect(text).toContain("[0] ");
+});
+
+test("#702: a refusal's measured position need not match the listing order, so the listing marks the over-bound root by path", async () => {
+  const { f, own, kept, running, hosted } = await scene();
+  const big = writer(join(f.root, "aaa oversized"), "0.40.0");
+  for (let i = 0; i < 4100; i++) writeFileSync(join(big, "src", `file-${i}.ts`), "", { mode: 0o644 });
+  const pathDir = join(f.root, "path-bin"); mkdirSync(pathDir); symlinkSync(join(big, "bin", "amem.js"), join(pathDir, "amem"));
+  // A sync measures the stored order; here the oversized root is third.
+  let refusal: unknown; try { measureSyncPlacementWriters([kept, own, big]); } catch (error) { refusal = error; }
+  const failure = extractSyncPlacementWriterFailure(refusal)!;
+  expect(failure).toMatchObject({ code: "bound", rootIndex: 2, bound: { kind: "files", limit: 4096 } });
+  expect((refusal as Error).message).toContain("measured position 2"); expect((refusal as Error).message).not.toContain("its position in amem migrate");
+  expect((refusal as Error).message).not.toContain(big);
+  const listing = listPlacementWriters(f.base, running, { path: pathDir });
+  const index = listing.roots!.findIndex(row => row.root === big);
+  expect(index).not.toBe(2); // the orders diverge
+  expect(listing.roots![index]).toMatchObject({ class: "live", bound: { kind: "files", limit: 4096, observed: 4097 } });
+  expect(listing.roots!.filter(row => row.bound).map(row => row.root)).toEqual([big]);
+  expect(placementWritersText(listing)).toContain(`${big} (PATH`);
+  expect(placementWritersText(listing)).toContain("exceeds its files bound (observed 4097, limit 4096)");
+  void hosted;
+});
+
+/** #732: a placement home whose inventory holds only the activating install, plus a live host bundle and a PATH-only bundle. */
+async function liveScene() {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  await activateSyncPlacement(f.options("apply"));
+  const live = join(f.root, "live-host"), onPath = join(f.root, "path host"), bin = join(f.root, "bin");
+  const liveRoot = writer(join(live, "node_modules", "@staix", "agent-mem"), "0.41.0"), pathRoot = writer(join(onPath, "node_modules", "@staix", "agent-mem"), "0.41.0");
+  mkdirSync(join(live, "dist"), { recursive: true }); writeFileSync(join(live, "dist", "ahub.js"), "// host\n");
+  mkdirSync(join(onPath, "dist"), { recursive: true }); writeFileSync(join(onPath, "dist", "vmem.js"), "// host\n");
+  mkdirSync(bin); symlinkSync(join(onPath, "dist", "vmem.js"), join(bin, "vmem"));
+  const table = `4242 /usr/local/bin/bun ${join(live, "dist", "ahub.js")} daemon\n`;
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; });
+  return { f, liveRoot, pathRoot, bin, table };
+}
+
+test("#732 AC1: doctor names a live library-host root outside the active inventory; a PATH-only host stays ok", async () => {
+  const { f, liveRoot, bin, table } = await liveScene();
+  const doctor = (processTable: string, PATH = "") => runCli(["doctor", "--json"], { cwd: f.root, env: { PATH }, stdinTTY: false, processTable: () => processTable }).then(JSON.parse);
+  const live = (await doctor(table)).sections.writers;
+  expect(live).toMatchObject({ status: "attention", liveOutside: [liveRoot] });
+  expect(String(live.reason)).toContain(liveRoot);
+  const { writerFinding } = await import("../src/memory/doctor-text.ts");
+  expect(writerFinding(live)).toEqual({ text: `a running process loads writer roots outside the active inventory: ${liveRoot}`, next: ["amem migrate --sync-placement --writers"] });
+  const human = await runCli(["doctor"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  expect(human).toContain(liveRoot);
+  expect((await doctor("", bin)).sections.writers).toMatchObject({ status: "ok" });
+  expect((await doctor("", bin)).sections.writers.liveOutside).toBeUndefined();
+}, 300_000);
+
+test("#732 AC2: a renewal whose --writer-root omits a live root warns in the receipt and JSON, and still runs", async () => {
+  const { f, liveRoot, table } = await liveScene();
+  const own = realPath(activationOwnRoot);
+  const run = (...argv: string[]) => runCli(["migrate", "--sync-placement", "--dry-run", "--writer-root", own, ...argv], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  const text = await run();
+  expect(text).toContain(`warning: a running process loads writer root ${liveRoot}, which --writer-root omits`);
+  const json = JSON.parse(await run("--json"));
+  expect(json.warnings).toEqual([{ kind: "live-writer-root-omitted", root: liveRoot }]);
+  expect(json.mode).toBe("dry-run");
+  const named = JSON.parse(await run("--writer-root", liveRoot, "--json"));
+  expect(named.warnings).toBeUndefined();
+}, 300_000);
+
+test("#732 AC3: --writers prints the renewal only when the inventory differs from the suggested roots", async () => {
+  const { f, liveRoot, table } = await liveScene();
+  const differs = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => table });
+  expect(differs).toContain("renew:"); expect(differs).toContain(liveRoot);
+  const matches = await runCli(["migrate", "--sync-placement", "--writers"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" });
+  expect(matches).toContain("the inventory already matches these roots; no renewal is needed");
+  expect(matches).not.toContain("renew:"); expect(matches).not.toContain("next:");
+  expect(JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], { cwd: f.root, env: {}, stdinTTY: false, processTable: () => "" })).inventoryMatches).toBe(true);
+}, 300_000);
+
+async function suiteWiring(target: "qwen" | "pi" | "jcode" | "codex" = "qwen") {
+  const f = await placementActivationFixture();
+  cleanup.push(f.close);
+  const userHome = join(realPath(f.root), "native-home"), suite = join(userHome, "suite");
+  mkdirSync(userHome);
+  for (const [key, value] of Object.entries({ AMEM_HOME: f.base, HOME: userHome, AGENT_SUITE_HOME: suite, QWEN_HOME: "", PI_CODING_AGENT_DIR: "", CODEX_HOME: join(userHome, ".codex"), JCODE_HOME: join(userHome, ".jcode") })) {
+    const old = process.env[key];
+    cleanup.push(() => { if (old === undefined) delete process.env[key]; else process.env[key] = old; });
+    process.env[key] = value;
+  }
+  const paths = resolveSetupPaths().paths[target];
+  mkdirSync(suite, { mode: 0o700 });
+  const pkgs = join(suite, "pkgs", "amem");
+  const rootA = writer(join(userHome, "retired"), "0.45.0");
+  const rootB = writer(join(pkgs, "0.47.0", "node_modules", "@staix", "agent-mem"), "0.47.0");
+  writeFileSync(join(pkgs, "0.47.0", ".suite.json"), JSON.stringify({ source: "@staix/agent-mem", version: "0.47.0",
+    tree_sha256: "a".repeat(64), resolved_versions: { "node_modules/@staix/agent-mem": "0.47.0" } }), { mode: 0o600 });
+  const pointer = join(pkgs, "current"), shim = join(suite, "bin", "asuite");
+  mkdirSync(join(suite, "bin"), { recursive: true });
+  writeFileSync(join(suite, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  symlinkSync(".asuite-launcher", shim);
+  symlinkSync("0.47.0", pointer);
+  const bun = "/fixture/bin/bun", entryA = join(rootA, "bin", "amem.js");
+  const suiteEntry = join(pointer, "node_modules", "@staix", "agent-mem", "bin", "amem.js");
+  const mcp = (suiteManaged: boolean) => ({ command: suiteManaged ? shim : bun, args: suiteManaged ? ["mcp-shim", "amem"] : ["--smol", entryA, "mcp"] });
+  const hook = (entry: string) => `'${bun}' --smol '${entry}' ${target === "jcode" ? "hook jcode" : `ingest ${target} --json`}`;
+  const config = (suiteManaged: boolean, entry: string, extra?: string): string[] => {
+    if (target === "pi") return [
+      JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) } }),
+      `// amem setup managed session-end ingest; fixture\nspawnSync(${JSON.stringify(bun)}, ['--smol', ${JSON.stringify(entry)}, 'ingest', 'pi']);\n`,
+    ];
+    if (target === "codex") return [
+      Bun.TOML.stringify({ mcp_servers: { amem: mcp(suiteManaged) }, hooks: {
+        Interrupt: [{ hooks: [{ type: "mcp_tool", server: "fixture", tool: "interrupt" }] }],
+        SessionStart: [{ hooks: [{ type: "command", command: "/fixture/bin/session-start" },
+          ...(extra ? [{ type: "command", command: extra }] : [])] }],
+      } }),
+      JSON.stringify({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command: hook(entry) }] }] } }),
+    ];
+    if (target === "jcode") return [
+      JSON.stringify({ servers: { amem: mcp(suiteManaged) } }),
+      Bun.TOML.stringify({ hooks: { pre_tool_transform_timeout_ms: 500, pre_tool_timeout_ms: 5000, post_tool_feedback_timeout_ms: 10000,
+        post_tool: ["/fixture/bin/observer", hook(entry), ...(extra ? [extra] : [])], turn_end: hook(entry) } }),
+    ];
+    const commands = [hook(entry), ...(extra ? [extra] : [])];
+    return [JSON.stringify({ mcpServers: { amem: mcp(suiteManaged) }, hooks: { SessionEnd: [{ hooks: commands.map(command => ({ type: "command", command })) }] } })];
+  };
+  const recorded = config(false, entryA), image = (bytes: string | null) => ({ mode: 0o600, bytes: bytes === null ? null : Buffer.from(bytes).toString("base64") });
+  const receiptFile = join(f.base, "setup", `${target}.json`);
+  mkdirSync(join(f.base, "setup"), { mode: 0o700 });
+  const receiptBytes = JSON.stringify({ version: 2, target, intent: "a".repeat(64), phase: "applied",
+    changes: paths.map((path, index) => ({ path, key: `${target}:${index}`, before: image(null), after: image(recorded[index]!) })) });
+  writeFileSync(receiptFile, receiptBytes, { mode: 0o600 });
+  const live = (usesShim: boolean, hookEntry = suiteEntry, extra?: string) => {
+    const configs = config(usesShim, hookEntry, extra);
+    paths.forEach((path, index) => {
+      mkdirSync(join(path, ".."), { recursive: true });
+      writeFileSync(path, configs[index]!, { mode: 0o600 });
+    });
+  };
+  live(true);
+  const own = realPath(activationOwnRoot);
+  await activateSyncPlacement({ ...f.options("apply"), writerRoots: [own, rootB] });
+  const list = () => listPlacementWriters(f.base, own, { table: () => "", path: "" }, { measure: false });
+  return { f, rootA, rootB, own, entryA, suiteEntry, pointer, receiptFile, receiptBytes, live, hook, list };
+}
+
+test("#743: listing, placement verification and checkpoint use the same suite writer", async () => {
+  const { f, rootA, rootB, own, receiptFile, receiptBytes, list } = await suiteWiring();
+  const roots = [own, rootB].sort();
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.30.0", since: "2026-11-19" }]), { mode: 0o600 });
+  const listing = JSON.parse(await runCli(["migrate", "--sync-placement", "--writers", "--json"], {
+    cwd: f.root, env: { AMEM_HOME: f.base, PATH: "" }, stdinTTY: false, processTable: () => "",
+  })) as ReturnType<typeof list>;
+  expect(listing.suggestedRoots).toEqual(roots);
+  expect(listing.roots).toContainEqual(expect.objectContaining({ root: rootB, class: "required", evidence: ["agent-suite wiring qwen"] }));
+  expect(listing.roots?.find(row => row.root === rootA)?.class).not.toBe("required");
+  expect(() => initialPlacementWriterContext(f.base, [own, rootA], own)).toThrow("setup receipt category");
+  const active = activePlacementWriterContext(f.base, own);
+  expect(active.measurement.roots.map(row => row.root)).toEqual(roots);
+  expect(await checkpointOnBound(f.base, active.attest, own)).toMatchObject({ ok: true, window: 1 });
+  expect(readFileSync(receiptFile, "utf8")).toBe(receiptBytes);
+  rmSync(rootA, { recursive: true });
+  expect(list().suggestedRoots).toEqual(roots);
+  expect(initialPlacementWriterContext(f.base, roots, own).measurement.roots.map(row => row.root)).toEqual(roots);
+}, 30_000);
+
+test("#807: retire only a proven stale suite receipt and sync without renewing the inventory", async () => {
+  const { f, rootA, own, entryA, live, receiptFile, receiptBytes } = await suiteWiring();
+  const cli = (args: string[]) => runCli(args, { cwd: f.root, env: process.env, stdinTTY: false, processTable: () => "" });
+  const retire = ["setup", "qwen", "--retire-receipt"];
+  const homeFloor = [{ surface: "home", minReader: "0.30.0", since: "2026-11-19" }];
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify(homeFloor), { mode: 0o600 });
+  await expect(cli([...retire, "--confirm"])).rejects.toThrow("recorded install is still present");
+  rmSync(rootA, { recursive: true });
+  live(true, entryA);
+  await expect(cli([...retire, "--confirm"])).rejects.toThrow("MCP and hook wiring");
+  expect(readFileSync(receiptFile, "utf8")).toBe(receiptBytes);
+  expect(() => activePlacementWriterContext(f.base, own)).toThrow("the qwen setup receipt names an amem install that no longer exists");
+  live(true);
+  const before = inspectionFilesystemSnapshot(f.base), nativeConfig = resolveSetupPaths().paths.qwen[0]!;
+  const configBytes = readFileSync(nativeConfig);
+  const doctor = JSON.parse(await cli(["doctor", "--json"])).sections.writers;
+  const preview = `AMEM_HOME=${shellQuote(f.base)} amem setup qwen --retire-receipt`;
+  expect(doctor.retireReceipts).toEqual([{ target: "qwen", preview, confirm: `${preview} --confirm` }]);
+  expect(await cli(["doctor"])).toContain(`${preview} --confirm`);
+  expect(JSON.parse(await cli([...retire, "--json"]))).toMatchObject({ target: "qwen", state: "eligible" });
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+  const inventory = activePlacementWriterContext(f.base, own).measurement;
+  expect(JSON.parse(await cli([...retire, "--confirm", "--json"]))).toEqual({ target: "qwen", state: "retired" });
+  expect(existsSync(receiptFile)).toBe(false);
+  expect(readFileSync(nativeConfig)).toEqual(configBytes);
+  const writers = activePlacementWriterContext(f.base, own);
+  expect(writers.measurement).toEqual(inventory);
+  const remote = createInspectionRemote(f.root), store = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+  try {
+    const result = await syncMemory(store, { remote, visibility: async () => "private", placementAttestation: writers.attest });
+    expect(result.ok, JSON.stringify(result)).toBe(true);
+  } finally { store.close(); }
+}, 60_000);
+
+test("#743: direct, mixed and unresolved wiring keeps the receipt root required", async () => {
+  const { f, rootA, rootB, own, entryA, suiteEntry, pointer, live, hook, list } = await suiteWiring();
+  const required = () => [own, rootA].sort();
+  live(false, entryA);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true, entryA);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true, suiteEntry, hook(entryA));
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  live(true);
+  rmSync(pointer);
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual(required());
+  expect(initialPlacementWriterContext(f.base, required(), own).measurement.roots.map(row => row.root)).toEqual(required());
+  expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow("setup receipt category");
+  rmSync(rootA, { recursive: true });
+  expect(list().receipts).toEqual([{ target: "qwen", root: rootA, state: "missing" }]);
+  expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow("the qwen setup receipt names an amem install that no longer exists");
+});
+
+for (const target of ["pi", "jcode"] as const) {
+  test(`#743: ${target}'s hook surface must follow the MCP shim`, async () => {
+    const { rootA, rootB, own, entryA, live, list } = await suiteWiring(target);
+    expect(list().suggestedRoots).toEqual([own, rootB].sort());
+    live(true, entryA);
+    expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
+  });
+}
+
+test("#743: wiring changed during measurement refuses in the changed category", async () => {
+  const { f, rootB, own, entryA, live } = await suiteWiring();
+  const measure = writerMeasurement.measureSyncPlacementWriters;
+  const spy = spyOn(writerMeasurement, "measureSyncPlacementWriters").mockImplementation(roots => {
+    const result = measure(roots);
+    live(true, entryA);
+    return result;
+  });
+  try {
+    expect(() => initialPlacementWriterContext(f.base, [own, rootB], own)).toThrow(expect.objectContaining({
+      category: "setup receipt", causeClass: "changed",
+    }));
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+
+test("#743: Codex ignores unrelated inline hooks and verifies inline amem commands", async () => {
+  const { rootA, rootB, own, entryA, suiteEntry, live, hook, list } = await suiteWiring("codex");
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(suiteEntry));
+  expect(list().suggestedRoots).toEqual([own, rootB].sort());
+  live(true, suiteEntry, hook(entryA));
+  expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
+});

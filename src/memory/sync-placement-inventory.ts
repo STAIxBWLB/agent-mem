@@ -176,20 +176,21 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     }
     results.push(result);
     // #657: a batch stopped before any attempt existed did not run; "not-run" keeps the sidecar readable by N-1 status readers.
-    const outcome: PlacementRealmOutcome = result.ok ? result.placementPublication?.outcome ?? "not-needed" : result.placementPublication?.outcome === "unknown" ? "unknown"
+    const outcome: PlacementRealmOutcome = result.skipped ? "not-run" : result.ok ? result.placementPublication?.outcome ?? "not-needed" : result.placementPublication?.outcome === "unknown" ? "unknown"
       : result.failure?.cause === "stopped" ? "not-run" : "failed";
     for (const realm of batch) realms.push({ realm: label(realm), outcome, publication: index + 1 });
-    if (!result.ok) stopped = result;
+    if (!result.ok || result.skipped) stopped = result;
     else completed++;
     report(completed);
   }
   if (stopped) report(completed);
   progress?.deferFinish(false);
-  if (stopped) progress?.finish(opts.signal?.aborted ? "cancelled" : "failed", opts.signal?.aborted ? "cancelled" : "unavailable");
+  if (stopped?.skipped) progress?.skipBusy();
+  else if (stopped) progress?.finish(opts.signal?.aborted ? "cancelled" : "failed", opts.signal?.aborted ? "cancelled" : "unavailable");
   else progress?.finish("succeeded");
   const totals = sum(results), last = stopped ?? results.at(-1);
   const base: SyncResult = last ? { ...last } : { ok: true, pushed: false, entries: 0 };
-  return { ...base, ok: !stopped, pushed: totals.pushed, entries: totals.entries, ...(checkpoint ? { checkpoint } : {}),
+  return { ...base, ok: stopped?.ok ?? true, pushed: totals.pushed, entries: totals.entries, ...(checkpoint ? { checkpoint } : {}),
     ...(base.placementPublication ? { placementPublication: { ...base.placementPublication, exported: totals.exported, withheld: totals.withheld } } : {}),
     ...(stopped?.error !== undefined ? { error: stopped.error } : {}), ...(held.length ? { warning: [base.warning, ...held.map(realm => localKeyOptInMessage(realm.key))].filter(Boolean).join(" ") } : {}), placementRealms: realms };
 }

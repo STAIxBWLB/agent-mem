@@ -26,6 +26,11 @@ function commands(value: unknown): string[] {
   if (Array.isArray(value) && value.every(item => typeof item === "string")) return value as string[];
   throw Error("Jcode hook commands must be a string or an array of strings");
 }
+export function jcodeHookCommands(image: ConfigImage): { event: string; command: string }[] {
+  const hooks = hooksTable(tomlText(image)) ?? {};
+  return Object.entries(hooks).flatMap(([event, value]) =>
+    typeof value === "string" || Array.isArray(value) ? commands(value).map(command => ({ event, command })) : []);
+}
 /** Adds `command` to each capture event, keeping any existing user command ahead of it (array form). */
 export function putJcodeHooks(before: ConfigImage, command: string, previous: readonly string[] = []): ConfigImage {
   let text = tomlText(before);
@@ -48,9 +53,9 @@ function ownedCommands(before: ConfigImage, after: ConfigImage): Map<string, str
 export function jcodeRetiresOriginalHook(before: ConfigImage, after: ConfigImage): boolean {
   return [...ownedCommands(after, before).values()].some(commands => commands.length > 0);
 }
-export function jcodeHooksManaged(before: ConfigImage, after: ConfigImage, current: ConfigImage): boolean {
+export function jcodeHooksManaged(before: ConfigImage, after: ConfigImage, current: ConfigImage, normalizeCommand?: (command: string) => string): boolean {
   try { const hooks = hooksTable(tomlText(current)) ?? {}; const original = hooksTable(tomlText(before)) ?? {}, installed = hooksTable(tomlText(after)) ?? {};
-    return [...ownedCommands(before, after)].every(([event, owned]) => owned.every(item => commands(hooks[event]).includes(item))
+    return [...ownedCommands(before, after)].every(([event, owned]) => owned.every(item => commands(hooks[event]).some(command => (normalizeCommand?.(command) ?? command) === item))
       && commands(original[event]).filter(item => !commands(installed[event]).includes(item)).every(item => !commands(hooks[event]).includes(item))); }
   catch { return false; }
 }

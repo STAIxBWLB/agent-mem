@@ -37,6 +37,8 @@ export interface McpOptions {
   close?: () => void | Promise<void>;
   version?: string;
   skills?: boolean;
+  /** Caller may format a recognized, bounded domain refusal. */
+  failureText?: (error: unknown) => string | undefined;
   /** Host-only observation after a successful tool response reaches the write callback. Never implies delivery or citation. */
   onEmitted?: (tool: McpToolName, requestId: string | number, value: unknown) => void | Promise<void>;
 }
@@ -49,6 +51,8 @@ export function mcpServeOptions(options: McpOptions): ServeOptions {
     ...(options.skills ? { skills: { dir: fileURLToPath(new URL("../skills/", import.meta.url)) } } : {}),
     limits: { frameBytes: MCP_FRAME_BYTES, resultBytes: MCP_RESULT_BYTES },
     failureText(error) {
+      const domainFailure = options.failureText?.(error);
+      if (domainFailure !== undefined) return domainFailure;
       const full = typeof error === "object" && error !== null && (error as { code?: unknown }).code === "candidate_queue_full";
       if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "invalid_topic") return "Invalid topic: use 1-64 characters of a-z, 0-9, / and -, starting with a letter or digit ([a-z0-9][a-z0-9/-]{0,63}).";
       if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "topic_overfull") return "More than 8 live notes carry this topic, so no candidate was queued. Ask the person to run amem consolidate, or use a more specific topic.";
