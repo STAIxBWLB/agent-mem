@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.55.0
 
 ### Added
 
@@ -14,6 +14,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - On a sync-placement home, `amem doctor` reports the index check as not applicable, because opening the placement index rebuilds it, instead of naming an `amem rebuild` that left the result unchanged. Refs #815.
 - `amem doctor` checks stale path references only for the bound project and its aliases, avoiding false reports for shared notes from other projects. Refs #814.
 - Setup preserves agent-suite MCP shims and skills, uses the stable `current` entry for hooks, and can update pre-suite receipts. Setup preview JSON reports `actions[].suiteManaged.hooksCurrent`. Refs #818.
+
+### Compatibility with N-1 (0.54.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and placement data keep their formats. A suite-aware setup receipt keeps the 0.54.0 receipt schema; 0.54.0 decodes it and resolves its writer root through the agent-suite shim as before.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1; no export is added or removed.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** New is the read-only `amem skills status [--workspace <dir>] [--json]` (schema `amem.skills-status/v1`). Setup preview JSON adds the optional `actions[].suiteManaged` (`hooksCurrent`, optional `receiptUpdate`). 0.54.0 setup does not recognize agent-suite wiring, so its `--apply` on a suite-managed host still replaces the shim (#818); run setup there with 0.55.0.
+- **Sync and doctor.** Sync is unchanged. `amem doctor` counts stale path references only for the bound project, reports the placement index check as not applicable, and may add `suiteApplyTargets` to the setup drift section. Suite-managed drift rows now name `amem setup <target> --apply`.
+- **Agent-hub.** The `@staix/cli-output` pin stays at 0.1.6, matching agent-hub.
 
 ## 0.54.0
 
