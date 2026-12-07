@@ -18,7 +18,8 @@
 
 ## Scope and sessions
 
-- Develop amem from this repository's own hub; coordinate a change agent-hub consumes from an agent-hub session (`../agent-hub`). Publish that change first; the hub then raises its exact pin in its own PR.
+- Develop amem from this repository's own hub. Coordinate changes that agent-hub consumes from an agent-hub session (`../agent-hub`).
+- Release agent-mem first, then vault-mem and agent-review, then agent-hub. On the next install, vault-mem, agent-review, and agent-hub resolve the newest agent-mem in their ranges (`>=0.33.0 <1.0.0`, `>=0.40.0 <1.0.0`, and `>=0.50.0 <1.0.0`, respectively). Preserve the root and `./platform` exports they import across agent-mem minor releases. Raise a consumer's dependency floor in its own PR only after the required agent-mem release is published. Observed 2026-12-07: the four tools ship on separate cycles and are installed together with `asuite update`.
 - Keep amem usable without agent-hub and without claude-mem: never import agent-hub code or call the claude-mem worker. Host behavior (privacy policy, inference) enters only through the library API. Plan and budgets: #13.
 - Never add a resident process (daemon, watcher, launchd agent) or a model or network call on the capture path. Add no embeddings or vector index until #13 AC4 evidence and an owner decision allow them, and then only opt-in and computed on demand (none in #13 P1-P5). The #13 resource budgets are acceptance criteria. Observed 2026-10-17: claude-mem's Chroma held 4.0 GB RSS for 11 h and blocked heavy-job admission.
 
