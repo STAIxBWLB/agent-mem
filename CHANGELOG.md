@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - The `amem-status` skill again refuses to run or name `amem skills remove` for a row whose skill root or one of its ancestors is a symlink; the rule was dropped in #820. Refs #822.
 
+### Changed
+
+- Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`); shipped in 0.45.0 and unlisted there. The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
+
 ## 0.55.0
 
 ### Added
