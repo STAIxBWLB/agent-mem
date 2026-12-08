@@ -33,6 +33,32 @@ Human setup reports group each target's MCP, hook and skill changes and end with
 
 Claude receives its seven bounded hooks; Jcode receives `post_tool` and `turn_end` capture hooks. Codex, Kimi, Qwen and Gemini CLI 0.67.0 or later receive SessionEnd ingest. Pi receives a session_shutdown extension. [Codex's native `/hooks` review](https://learn.chatgpt.com/docs/hooks) remains a pending person step: setup never grants or bypasses hook trust. Native registration requires a CLI exposing `mcp` administration (Claude, Codex, Pi, Qwen and Gemini are checked through their help before any registration command); current Kimi Code uses its documented config files. `setup all` skips and reports missing CLIs; an individual missing target refuses. Setup does not download tools or start a resident worker.
 
+## MCP session attribution
+
+Direct Claude setup supplies `AMEM_ORIGIN_HOST=claude` to its stdio server.
+The server hashes the session ID Claude supplied at launch. An explicit
+`AMEM_ORIGIN_SESSION` takes precedence. Reconnect the MCP server after
+`/clear` so a retained child does not keep using its previous session ID.
+Apply again to refresh a direct Claude receipt from before this change.
+Agent-suite-managed entries keep their shim and do not receive this marker
+from amem setup.
+
+| Setup target | Session available to setup's MCP server |
+| --- | --- |
+| Claude | `CLAUDE_CODE_SESSION_ID` in the stdio child at launch. [Claude Code environment](https://code.claude.com/docs/en/env-vars) |
+| Codex | Session IDs are available in shell/tool children. Local MCP startup has no confirmed thread ID. [Codex stdio request](https://github.com/openai/codex/issues/19937) |
+| Kimi | Setup registers a static stdio command. SessionEnd capture runs separately with transcript context. |
+| Pi | The shutdown extension sees session context. Native stdio registration has no verified session ID. |
+| Qwen | The SessionEnd hook knows the session. Setup's user-scope stdio registration has no verified session ID. |
+| Jcode | `JCODE_HOOK_SESSION_ID` is a hook variable. Private stdio binding supplies the workspace. [Jcode contract](jcode.md) |
+| OpenCode | Local MCP launch supplies an instance directory and configured environment. [OpenCode contract](opencode.md) |
+| Gemini CLI | The hook receives `session_id`. Stdio configuration supplies configured environment variables. [MCP settings](https://geminicli.com/docs/tools/mcp-server/), [hook payload](https://geminicli.com/docs/hooks/reference/) |
+| Antigravity | Workspace setup binds the directory. The client can reuse a running server across sessions. [Antigravity contract](antigravity.md) |
+
+A host that already knows the session may supply `AMEM_ORIGIN_SESSION` to a
+per-session MCP child. Otherwise these registrations leave the origin session
+absent.
+
 To keep several releases side by side, install each under its own root (for example `<install>/releases/<version>/`) and register one with `amem setup <target> --root <abs path> --apply`. The root is resolved to its real path, so a `current` link registers the release it names, and replacing another install never changes what the registered hooks and MCP server load. `amem manifest --json` prints the version, the MCP tools (read-only ones as `{ name, readOnly: true }`) and the commands of an install. See [versions on one machine](contracts.md#versions-on-one-machine-199).
 
 For a Claude Code plugin installation instead of direct setup registration:

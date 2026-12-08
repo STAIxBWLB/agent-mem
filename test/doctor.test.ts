@@ -952,3 +952,29 @@ test("#520: a linked setup directory is reported, never enumerated", async () =>
   expect(section!.entries).toContainEqual(expect.objectContaining({ target: "agy", entry: "receipts", kind: "unavailable" }));
   expect(opened).not.toContain(join(r.memory, "setup")); expect(JSON.stringify(section!)).not.toContain(elsewhere);
 });
+
+test("#782: doctor counts recent authored notes by source without modifying the home", async () => {
+  const r = rig();
+  const record = (text: string, source: "hub" | "person" | "claude-mem", time: number, session?: string) => {
+    const store = new MemoryStore({ memoryDir: r.memory, now: () => time, deferPromotions: true });
+    try {
+      store.note({ op: "note", project: r.project, scope: "project", tier: "long", kind: "finding",
+        peer: "fixture", text, about: [], source }, { ...(session ? { session } : {}) });
+    } finally { store.close(); }
+  };
+  const now = Date.now(), day = 86_400_000, session = "1234567890abcdef";
+  record("Attributed hub note", "hub", now - day, session);
+  record("Sessionless hub note", "hub", now - day);
+  record("Sessionless person note", "person", now - day);
+  record("Older source excluded", "claude-mem", now - 31 * day, session);
+  const before = exact(r);
+  const report = await doctor(r);
+  expect(report.sections.sessionCoverage).toMatchObject({ status: "ok", windowDays: 30, bySource: [
+    { source: "hub", total: 2, withSession: 1, share: 0.5 },
+    { source: "person", total: 1, withSession: 0, share: 0 },
+  ] });
+  expect(JSON.stringify(report.sections.sessionCoverage)).not.toContain(session);
+  expect(await doctor(r, ["doctor"])).toContain("1/2 (50.0%)");
+  expect(exact(r)).toEqual(before);
+  expect(await doctor(r, ["status"])).toContain("Run amem doctor for note session coverage");
+});

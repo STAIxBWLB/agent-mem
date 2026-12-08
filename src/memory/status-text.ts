@@ -94,6 +94,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);
+  report.note("Run amem doctor for note session coverage");
   if (opts.verbose && status.deadLeasesRemoved?.length) report.note(`${status.deadLeasesRemoved.length} dead reader leases removed during the last migration`);
   return report.render(s.color).join("\n");
 }

@@ -72,6 +72,7 @@ test("#590: status golden at 80 columns, color off", () => {
     "  ⚠  warning  candidates:  203 pending, 202 never shown, oldest expires in 3 d",
     "  ✓  ok       layout:      shards active, generation abcdef01; no pending",
     "                           old-layout appends",
+    "   Run amem doctor for note session coverage",
   ].join("\n"));
   conforms(text);
 });

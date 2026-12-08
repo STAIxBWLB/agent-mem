@@ -16,6 +16,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   retiredIndexes: "retired index files",
   curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
+  sessionCoverage: "note session coverage",
   masked: "forgotten or pruned entries (informational)",
   transition: "project key transition",
 };
@@ -166,10 +167,15 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
   const rows = entries.flatMap(([name, section]) => {
     const { status, hint: _hint, reason, ...detail } = section;
     const writerRefusal = name === "writers" && status === "attention" && section.cause !== undefined;
-    const facts = writerRefusal ? [] : sectionFact(name, detail, now);
+    const coverage = report.sections.sessionCoverage;
+    const facts = name === "sessionCoverage" && coverage?.status === "ok"
+      ? coverage.bySource.length
+        ? coverage.bySource.map(row => `${row.source}: ${row.withSession}/${row.total} (${(100 * row.share).toFixed(1)}%) over ${coverage.windowDays} days`)
+        : [`no notes in the last ${coverage.windowDays} days`]
+      : writerRefusal ? [] : sectionFact(name, detail, now);
     const fact = writerRefusal ? `${section.cause} (${section.category} category); see Attention`
       : [...facts, ...(reason ? [singleLine(reason)] : [])].join("; ") || (status === "ok" ? "nothing to report" : SECTION_TITLE[name]);
-    return [{ state: status, name, fact }];
+    return [{ state: status, name: name === "sessionCoverage" ? "sessions" : name, fact }];
   });
   stateRows(out, rows, s);
   if (count("skipped")) { out.line(""); out.note(`${count("skipped")} skipped: nothing to check here`); }

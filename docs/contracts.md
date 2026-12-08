@@ -299,6 +299,19 @@ it, for example through `AMEM_ORIGIN_SESSION`. MCP tool arguments and note
 text cannot set the key. Transcript ingest still writes only capture rows,
 which already carry their own session keys.
 
+Direct Claude setup tags its per-session stdio child with
+`AMEM_ORIGIN_HOST=claude`. If `AMEM_ORIGIN_SESSION` is absent, that child uses
+`CLAUDE_CODE_SESSION_ID` from launch. Agent-suite owns its MCP shim and direct
+setup does not add the marker there. A shared or socket backend must never use
+its spawn environment for session attribution. The host must bind the origin
+to the caller's session.
+
+[Agent-server push](https://github.com/STAIxBWLB/agent-server#readme) publishes
+the opaque session key with the note and skips notes without one
+([hub tracking](https://github.com/STAIxBWLB/agent-hub/issues/1879)).
+The key is pseudonymous correlation data. The raw identifier stays out of
+storage and upload, and this behavior adds no note field.
+
 Person-written and legacy notes without known session context omit the field.
 Existing rows are not rewritten. Capture rows cannot reliably identify the
 writer of an older curated note, so there is no backfill. The field participates

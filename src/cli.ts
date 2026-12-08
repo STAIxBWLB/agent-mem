@@ -516,7 +516,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const preloadDone = observeMcpPhase(base, peaks, "preload");
     try { await preloadMcp(); } finally { preloadDone(); }
     // #323: a host that knows the proposing session passes it; the CLI keys it like capture does, so a candidate points at the same session rows.
-    const originSession = captureSessionKey(env.AMEM_ORIGIN_SESSION), originPeer = env.AGENTHUB_PEER_ID?.trim() || undefined;
+    const nativeSession = env.AMEM_ORIGIN_HOST === "claude" ? env.CLAUDE_CODE_SESSION_ID : undefined;
+    const originSession = captureSessionKey(env.AMEM_ORIGIN_SESSION ?? nativeSession), originPeer = env.AGENTHUB_PEER_ID?.trim() || undefined;
     const constructDone = observeMcpPhase(base, peaks, "construct");
     let memory: ReturnType<typeof createMemoryMcp>;
     try { memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base, peaks, boundSearchResults: true, allowUnadmittedProject: true,
