@@ -166,7 +166,8 @@ function seedOtherFiles(f: ReturnType<typeof fixture>) {
 }
 const mcp = (file: string, target: SetupTarget) => target === "codex" ? (Bun.TOML.parse(text(file)) as Record<string, any>).mcp_servers : target === "jcode" ? JSON.parse(text(file)).servers : target === "opencode" ? JSON.parse(text(file)).mcp : JSON.parse(text(file)).mcpServers;
 const expectedAmem = (f: { bun: string; entry: string }, target: SetupTarget) => target === "opencode" ? { type: "local", command: [f.bun, "--smol", f.entry, "mcp"], enabled: true }
-  : { command: f.bun, args: ["--smol", f.entry, "mcp"], ...(target === "jcode" ? { shared: false } : {}) };
+  : { command: f.bun, args: ["--smol", f.entry, "mcp"], ...(target === "jcode" ? { shared: false } : {}),
+    ...(target === "claude" ? { env: { AMEM_ORIGIN_HOST: "claude" } } : {}) };
 function rewrittenCodex(f: ReturnType<typeof fixture>, rewrite: (document: Record<string, any>) => string | void): NonNullable<SetupContext["native"]> {
   return (argv, env, cwd) => {
     f.options.native!(argv, env, cwd);
