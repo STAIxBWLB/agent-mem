@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased (0.57.0)
+## 0.57.0
 
 ### Added
 
@@ -18,7 +18,9 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - **Placement policy.** Settled homes use the new deny rules on the next sync. Finish in-flight placement work before upgrading or downgrading. Pending activation, admission and adoption require the policy they froze, and a pending publication cannot push under a stale policy proof. Refs #831.
 
-- **Purge witnesses.** Successor rows use the existing schemas and ID algorithms. The existing cut-version reader floors still control admission.
+- **Purge witnesses.** Successor rows use the existing schemas and ID algorithms. The existing cut-version reader floors still control admission. Refs #686.
+
+- **MCP.** Plain `amem mcp` keeps serving stdio, and the manifest gains `mcp.shared` and `mcp.env`; a host that ignores them keeps its per-session child. Helper processes run by MCP tools, over stdio as well as the socket, now use the fixed PATH `/usr/bin:/bin` and the session's HOME instead of the inherited environment, so `git` must exist at `/usr/bin/git` (on macOS, the Command Line Tools). Refs #716.
 
 ## 0.56.0
 
