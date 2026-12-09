@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
@@ -9,17 +9,19 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { amemReaderVersion } from "../src/memory/formats.ts";
-import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, hashJSON, validateVaultLinkRow } from "../src/memory/generation.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireMutation, assertMutationHandle } from "../src/memory/mutation.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
 import { applyPurge, resumePurge, readPurgeReplacement, readPurgeState, stagePurgeReplay, withPurgeRecovery, type PurgeRecovery } from "../src/memory/purge-generation.ts";
-import { purgeSurvivorSegments } from "../src/memory/purge-replay.ts";
+import { pruneId, validatePruneRow, type PruneRow } from "../src/memory/prune.ts";
+import { purgeSurvivorSegments, remintPurgeWitnesses } from "../src/memory/purge-replay.ts";
 import { openPurgeMatcher, previewPurgeMatches } from "../src/memory/purge-matcher.ts";
 import { decodePurgePlan, planPurge, revalidatePurgePlan } from "../src/memory/purge-plan.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { openShardStore } from "../src/memory/store.ts";
+import { syncMemory } from "../src/memory/sync.ts";
 import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
 import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
@@ -186,7 +188,7 @@ test("a saved purge plan revalidates under placement fences and refuses a new au
   } finally { f.close(); }
 }, 30_000);
 
-test("a surviving vault_link refuses preview and locked revalidation without changing the home", async () => {
+test("a surviving vault_link is allowed in a new preview and invalidates an older preview", async () => {
   const f = await createPlacementInspectionFixture();
   try {
     const entryId = f.ids.project!, survivorId = f.ids.declined!;
@@ -196,10 +198,10 @@ test("a surviving vault_link refuses preview and locked revalidation without cha
     const directories = f.capture().directories;
     f.store.close();
     const before = f.snapshot();
-    expect(() => planPurge(f.home, { entryId })).toThrow("generation-bound vault_link row");
+    expect(planPurge(f.home, { entryId }).remove.map(row => row.id)).toEqual([entryId]);
     expect(f.snapshot()).toEqual(before);
     await expect(withPlacementActivationFences(f.home, directories, async (_mutation, owner) =>
-      revalidatePurgePlan(f.home, approved, owner))).rejects.toThrow("generation-bound vault_link row");
+      revalidatePurgePlan(f.home, approved, owner))).rejects.toThrow("changed after preview");
     // Existing fences chmod their SQLite lock files and create temporary lock names.
     // Compare all bytes, modes, inode identities and path sets, ignoring only those fence timestamps.
     const fencedDirs = new Set(directories.map(dir => relative(f.root, dir)));
@@ -367,6 +369,107 @@ await resumePurge(${JSON.stringify(home)}, { checkpoint(point) {
     expect(() => lstatSync(join(home, `purge-stage-${current.profile.generation}`))).toThrow();
   } finally { f.close(); }
 }, 30_000);
+
+test("purge resumes a sealed stage with a re-minted multi-target prune and vault link", async () => {
+  const f = await placementActivationFixture();
+  try {
+    await activateSyncPlacement(f.options("apply"));
+    const home = f.base;
+    writeFileSync(join(home, "formats.json"), JSON.stringify(["curated", "sync"].map(surface => ({
+      surface, minReader: amemReaderVersion(), since: "2026-12-03",
+    }))), { mode: 0o600 });
+    const expires = "2025-01-02T00:00:00.000Z";
+    const store = openShardStore({ memoryDir: home, project: f.project, now: () => Date.parse("2025-01-01T00:00:00Z") });
+    const generation = store.profile.generation!, dir = store.dir;
+    const machine = JSON.parse(readFileSync(join(home, "machine.json"), "utf8")).id as string;
+    let ids: string[], vaultId: string;
+    try {
+      ids = ["one", "two"].map(label => store.note({ ...inspectionNote(`retained prune target ${label}`, f.project), expires }));
+      const link = store.vaultEntries(f.project).find(entry => entry.view.id === f.declined)!;
+      vaultId = store.recordVaultLink(f.declined, "notes/retained.md", f.project, link.rowHash);
+    } finally { store.close(); }
+    const sources = previewSyncPlacementSources(home);
+    const targets = ids.sort().map(id => {
+      const rowHash = [...sources.rows.values()].find(row => row.key.id === id)!.key.rowHash;
+      return { id, rowHash, expiredAt: expires, basis: { kind: "note" as const, id, rowHash } };
+    });
+    const body: Omit<PruneRow, "id"> = { schema: "agent-mem.prune/v1", op: "prune", generation, placement: "synced",
+      at: expires, cutoff: expires, actor: "person", machine, targets };
+    const prune = { ...body, id: pruneId(body) };
+    const log = join(dir, "log", `${machine}.jsonl`), before = readFileSync(log, "utf8");
+    appendFileSync(log, canonicalJSON(prune) + "\n");
+    const approved = planPurge(home, { entryId: f.allowed });
+    const verified = previewSyncPlacementSources(home);
+    const witness = [...verified.specialRows.values()].find(row => row.key.id === prune.id)!;
+    const invalidBody = { ...body, targets: [{ ...targets[0]!, id: vaultId }] };
+    const invalid = { ...invalidBody, id: pruneId(invalidBody) };
+    const invalidKey = { ...witness.key, id: invalid.id, rowHash: hashJSON(invalid) };
+    expect(() => remintPurgeWitnesses({ ...verified, specialRows: new Map([["invalid", { ...witness, row: invalid, key: invalidKey }]]) },
+      approved.remove, generation, "e".repeat(32))).toThrow("Purge replay could not verify");
+    expect(() => planPurge(home, { entryId: ids[0]! })).toThrow("lose an unrelated prune proof");
+    expect(planPurge(home, { entryId: f.declined }).remove.map(row => row.id)).toContain(vaultId);
+    await expect(applyPurge(home, approved, { checkpoint(at) {
+      if (at === "after-seal") throw Error("witness stage sealed");
+    } })).rejects.toThrow("witness stage sealed");
+    const successor = readPurgeState(home)!.successor.generation;
+    const stage = join(home, `purge-stage-${successor}`, join("projects", createHash("sha256").update(f.project).digest("hex").slice(0, 16), "log", `${machine}.jsonl`));
+    const replacement = readPurgeReplacement(home);
+    const stageLog = readFileSync(stage, "utf8");
+    const successorPrune = validatePruneRow(JSON.parse(stageLog.trimEnd().split("\n").at(-1)!), successor, "synced");
+    expect(successorPrune.id).not.toBe(prune.id);
+    expect(successorPrune).toEqual({ ...prune, generation: successor, id: successorPrune.id });
+    expect(() => validatePruneRow(prune, successor, "synced")).toThrow();
+    expect(stageLog.slice(0, stageLog.lastIndexOf(canonicalJSON(successorPrune)))).toBe(before.split("\n").filter(line => !line || JSON.parse(line).id !== f.allowed).join("\n"));
+    expect(await resumePurge(home)).toMatchObject({ epochHash: replacement.epochHash });
+    const current = openShardStore({ memoryDir: home, project: f.project });
+    try {
+      expect(readFileSync(join(current.dir, "log", `${machine}.jsonl`), "utf8")).toBe(stageLog);
+      expect(current.get(f.allowed)).toBeUndefined();
+      const legacyLink = [...verified.specialRows.values()].find(row => row.key.id === vaultId)!.row;
+      const link = current.vaultLinks(f.project).find(row => row.target === f.declined)!;
+      expect(link.id).not.toBe(vaultId);
+      expect(link).toMatchObject({ target: f.declined, path: "notes/retained.md" });
+      expect(() => validateVaultLinkRow(legacyLink, successor, "local")).toThrow();
+      const db = new Database(join(current.dir, indexFileName(true)), { readonly: true });
+      try { expect(db.query("SELECT id FROM generation_targets ORDER BY id").all()).toEqual(ids.map(id => ({ id }))); }
+      finally { db.close(); }
+    } finally { current.close(); }
+    const previousRoot = process.env.AMEM_PURGE_PREVIOUS_ROOT;
+    if (previousRoot) {
+      const previousVersion = JSON.parse(readFileSync(join(previousRoot, "package.json"), "utf8")).version;
+      expect(previousVersion).toBe("0.56.0");
+      const input = { memoryDir: home, project: f.project };
+      const query = "NEVER_PUBLIC_ACTIVATION_BODY";
+      const expected = openShardStore(input);
+      let baseline;
+      try {
+        baseline = {
+          links: expected.vaultLinks(f.project), recall: expected.search(query, { project: f.project }).hits.map(row => row.view?.id),
+          pruned: ids.map(id => expected.get(id)?.id ?? null),
+          sync: await syncMemory(expected, { remote: "file:///nonexistent-purge-fixture" }),
+        };
+        expect(baseline.recall).toContain(f.declined);
+        expect(baseline.pruned).toEqual([null, null]);
+        expect(baseline.sync.error).toContain("Publication is blocked after a local purge");
+      } finally { expected.close(); }
+      const child = Bun.spawnSync([process.execPath, "-e", `
+const { openShardStore } = await import(${JSON.stringify(join(previousRoot, "src/memory/store.ts"))});
+const { syncMemory } = await import(${JSON.stringify(join(previousRoot, "src/memory/sync.ts"))});
+const store = openShardStore(${JSON.stringify(input)});
+try {
+  console.log(JSON.stringify({
+    links: store.vaultLinks(${JSON.stringify(f.project)}),
+    recall: store.search(${JSON.stringify(query)}, { project: ${JSON.stringify(f.project)} }).hits.map(row => row.view?.id),
+    pruned: ${JSON.stringify(ids)}.map(id => store.get(id)?.id ?? null),
+    sync: await syncMemory(store, { remote: "file:///nonexistent-purge-fixture" }),
+  }));
+} finally { store.close(); }
+`], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(JSON.parse(child.stdout.toString())).toEqual(baseline);
+    }
+  } finally { f.close(); }
+}, 60_000);
 
 test("purge CLI confirms only the saved plan and publishes a local receipt", async () => {
   const f = await placementActivationFixture(), previous = process.env.AMEM_HOME;

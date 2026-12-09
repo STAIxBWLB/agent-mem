@@ -369,19 +369,21 @@ export function readPurgeReplacement(home: string): PurgeReplacementReceipt {
 function carryPurgeHolds(install: string, epochHash: string, receipt: ReturnType<typeof revalidatePurgePlan>,
   verified: ReturnType<typeof previewSyncPlacementSources>, states: readonly PlacementProjectedState[], options: Parameters<typeof appendPlacementEvent>[4]): void {
   const omitted = new Set(receipt.plan.remove.map(row => row.id));
-  const survivors = new Map([...verified.rows.values()].map(row => [placementKeyId(row.key), row]));
   let head = epochHash;
   for (const state of states) {
     if (!state.held || omitted.has(state.key.id)) continue;
-    const row = survivors.get(placementKeyId(state.key));
+    const predecessorKey = placementKeyId(state.key);
+    const successorKey = receipt.witnesses?.get(predecessorKey)?.key ?? state.key;
+    const key = placementKeyId(successorKey);
+    const row = verified.rows.get(key) ?? verified.specialRows.get(key);
     if (!row || row.sourcePlacement !== state.sourcePlacement) {
       /* refusal-by-design: operator-knowledge an unmapped hold needs a reviewed preservation proof. */
       throw new Error("Local purge cannot map a surviving hold to the successor; keep the home closed and review the hold with amem doctor.");
     }
     for (const reason of state.reasons) {
       const proof = hashJSON(["agent-mem.purge-hold/v1", receipt.plan.seal, epochHash, state.key, reason]);
-      const { record } = appendPlacementEvent(install, epochHash, { kind: "hold", reason, key: state.key,
-        sourcePlacement: state.sourcePlacement, requestId: proof, effectHash: proof }, head, options);
+      const { record } = appendPlacementEvent(install, epochHash, { kind: "hold", reason, key: row.key,
+        sourcePlacement: row.sourcePlacement, requestId: proof, effectHash: proof }, head, options);
       head = record.seal;
     }
   }
@@ -400,6 +402,8 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
   const install = join(root, "install");
   mkdirSync(install, { mode: 0o700 });
   const verification = previewSyncPlacementSources(root);
+  if (!current.witnesses || verification.specialRows.size !== current.witnesses.size
+    || [...current.witnesses.values()].some(witness => !verification.specialRows.has(placementKeyId(witness.key)))) return unavailable();
   const writerRoots = current.writers.roots;
   if (!writerRoots) return unavailable();
   const measured = measureSyncPlacementWriters(writerRoots);
@@ -477,7 +481,7 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   if (!reader) return unavailable();
   if (approved.sidecars) assertPurgeMatcherPlatform();
   assertPurgeFormatFloors(home, reader, approved.sidecars ? ["capture", "candidates"] : []);
-  const current = revalidatePurgePlan(home, approved, owner, announced);
+  const current = revalidatePurgePlan(home, approved, owner, announced, successor.generation);
   const states = rebuildPlacementProjection(current.journal.epoch, current.journal.records).states();
   if (states.some(state => state.attempts.some(attempt => attempt.status === "ambiguous"))) {
     throw new Error("Local purge found an unresolved publication outcome; run amem sync --status and reconcile it before retrying.");
