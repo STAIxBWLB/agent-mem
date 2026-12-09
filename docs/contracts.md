@@ -340,7 +340,8 @@ home. The listener does not forward arbitrary client or spawn environment.
 
 The backend retains up to 64 bound sessions. Idle stores are retired after
 one minute, checked once a minute, and active calls and emission callbacks
-retain their handles until completion. Reconnect after retirement. The optional
+retain their handles until completion. The next call on an open connection
+rebinds the store from that connection's session context. The optional
 `--idle-exit-ms` controls listener exit after all connections close; suite owns
 socket placement and startup coordination.
 

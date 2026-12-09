@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import ts from "typescript";
 import { manifest, runCli } from "../src/cli.ts";
-import { MCP_SESSION_ENV } from "../src/mcp-session.ts";
+import { MCP_SESSION_ENV, mcpSessionOptions } from "../src/mcp-session.ts";
+import { serveMcp } from "../src/mcp.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -157,3 +158,29 @@ process.cwd = () => { check("cwd"); return cwd(); };
     expect(await stderr).toBe("");
   }
 }, 20_000);
+
+test("a socket connection reopens its own store after idle retirement", async () => {
+  const root = realPath(mkdtempSync("/tmp/amem-idle-"));
+  const path = join(root, "s"), home = join(root, "memory");
+  inspectionGit(root, "init", "-q");
+  const version = manifest().version;
+  const server = serveMcp({
+    ...mcpSessionOptions({ version, skills: false, preload: async () => {}, storeIdleMs: 30 }),
+    socket: path, idleExitMs: 1000,
+  });
+  let connection: Awaited<ReturnType<typeof client>> | undefined;
+  try {
+    for (let attempt = 0; attempt < 200 && !existsSync(path); attempt++) await Bun.sleep(5);
+    connection = await client(path, root, { AMEM_HOME: home });
+    await expect(connection.call("amem_work_state_write", { list: "fixture", fields: { status: "active" } }))
+      .resolves.not.toHaveProperty("isError", true);
+    // Allow two sweep intervals plus scheduling slack before using the same connection.
+    await Bun.sleep(120);
+    const result = await connection.call("amem_work_state_read", { list: "fixture" });
+    expect(result.isError).toBeUndefined();
+    expect(result.content[0]!.text).toContain("active");
+  } finally {
+    connection?.close();
+    try { await server; } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});

@@ -31,7 +31,7 @@ function bindMcpSession(context: Pick<SessionContext, "cwd" | "env">) {
 }
 
 type Session = { context: SessionContext; bound: ReturnType<typeof bindMcpSession>; memory: MemoryMcp; busy: number; lastUsed: number };
-const idleMs = 60_000, maxSessions = 64;
+const maxSessions = 64;
 class SessionCapacityError extends Error {}
 function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
   session.busy++;
@@ -44,7 +44,7 @@ function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
 const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
   if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
-  if (error instanceof SessionCapacityError) return "MCP session expired or the backend is at capacity. Reconnect after an idle session closes.";
+  if (error instanceof SessionCapacityError) return "MCP backend is closing or at capacity. Retry when the backend is available.";
 };
 
 function construct(bound: ReturnType<typeof bindMcpSession>, peaks: ReturnType<typeof createPeakTracker>): MemoryMcp {
@@ -81,9 +81,10 @@ export async function stdioMcpSessionOptions(
 }
 
 export function mcpSessionOptions(options: {
-  version: string; skills: boolean; preload(): Promise<unknown>;
+  version: string; skills: boolean; preload(): Promise<unknown>; storeIdleMs?: number;
 }): ContextualMcpOptions {
-  const byContext = new WeakMap<SessionContext, Session | null>();
+  const idleMs = options.storeIdleMs ?? 60_000;
+  const byContext = new WeakMap<SessionContext, Session>();
   const active = new Set<Session>();
   const inFlight = new Set<Promise<unknown>>();
   let closing = false;
@@ -94,7 +95,7 @@ export function mcpSessionOptions(options: {
   };
   const retire = (entry: Session) => {
     active.delete(entry);
-    byContext.set(entry.context, null);
+    byContext.delete(entry.context);
     entry.bound.run(entry.memory.close);
   };
   // mcp-stdio 1.2.1 closes the listener, not individual application sessions. Keep a bounded idle pool.
@@ -110,7 +111,7 @@ export function mcpSessionOptions(options: {
     if (closing) throw new SessionCapacityError();
     const prior = byContext.get(context);
     if (prior) return prior;
-    if (prior === null || active.size >= maxSessions) throw new SessionCapacityError();
+    if (active.size >= maxSessions) throw new SessionCapacityError();
     const bound = bindMcpSession(context);
     const entry = bound.run(() => {
       recordStartup(bound.base);
