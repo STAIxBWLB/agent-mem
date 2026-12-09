@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.56.0
 
 ### Added
 
@@ -16,6 +16,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Direct Claude MCP setup records the native session at stdio launch when Claude supplies it. Legacy direct receipts show one setup drift. `amem setup claude --apply` updates the registration and keeps the capture hooks. Refs #782.
 - Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`); shipped in 0.45.0 and unlisted there. The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
+
+### Compatibility with N-1 (0.55.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated, capture, candidate and placement data keep their formats; notes written with a native Claude session carry it in the existing `session` field.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1; no export is added or removed.
+- **MCP.** The same 12 tools with unchanged inputs and result shapes; the `@staix/mcp-stdio` pin stays at 1.2.1. A direct Claude registration adds the static `AMEM_ORIGIN_HOST=claude` env marker; 0.55.0 ignores it.
+- **CLI.** `amem doctor --json` adds the `sessionCoverage` section (additive, schema `amem.doctor/v1` unchanged); `amem status` adds one pointer line. A direct Claude setup receipt applied by 0.56.0 carries a new intent, so 0.55.0 setup reports it as a runtime change and its `--apply` re-registers without the marker; run setup with 0.56.0.
+- **Sync and doctor.** Sync is unchanged; asrv push still skips sessionless notes. Doctor setup drift adds one row for a direct Claude registration without the marker.
 
 ## 0.55.0
 
