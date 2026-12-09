@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { openShardStore } from "../src/memory/store.ts";
-import { shardDir } from "../src/memory/shard.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
@@ -32,8 +31,16 @@ for (const stage of ["after-companion", "after-stage", "after-install", "after-i
         if (at === stage) throw Error("isolated crash seam");
       } })).rejects.toThrow();
       const oldMode = ["after-intent", "after-metadata", "after-proof", "after-append"].includes(stage) ? "resume" : "apply";
-      expect(await oldAdmission.applyRealmAdmission(b.home, target, { mode: oldMode })).toMatchObject({ state: "admitted" });
-      const extension = join(b.home, "placement-realm-extensions.jsonl"), before = readFileSync(extension);
+      const extension = join(b.home, "placement-realm-extensions.jsonl");
+      if (stage === "after-intent" || stage === "after-metadata" || stage === "after-proof") {
+        const prefix = existsSync(extension) ? readFileSync(extension) : null;
+        await expect(oldAdmission.applyRealmAdmission(b.home, target, { mode: oldMode })).rejects.toMatchObject({ causeClass: "changed" });
+        expect(existsSync(extension) ? readFileSync(extension) : null).toEqual(prefix);
+        expect(await remoteRealmAdmission(b.home, target, { mode: "resume", visibility: privateVisibility })).toMatchObject({ state: "admitted" });
+      } else {
+        expect(await oldAdmission.applyRealmAdmission(b.home, target, { mode: oldMode })).toMatchObject({ state: "admitted" });
+      }
+      const before = readFileSync(extension);
       const resumed = await remoteRealmAdmission(b.home, target, { mode: "resume", visibility: privateVisibility });
       expect(resumed).toMatchObject({ state: "already-admitted", nextStep: "amem sync" }); expect(readFileSync(extension)).toEqual(before);
       expect(readdirSync(b.home).filter(name => name.includes("placement-remote-adoption-")).length).toBe(0);

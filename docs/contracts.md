@@ -813,6 +813,14 @@ The [generation-neutral prune witness design](generation-neutral-prune-witness.m
 - **Fails closed.** A malformed `.amem/config` (an unknown key, a bad value, a link) makes `loadAmemConfig` throw, so `createMemoryMcp` refuses to start and a command run in that repository refuses with the file named; amem never serves unscreened because a policy file was unreadable. The cost is that a broken repository file disables amem there until it is fixed or removed.
 - **Ceilings.** The deny and PII lists are literal substrings, so a determined spelling (extra characters, another language) passes; they are a floor under the person's own care, not a classifier. Non-placement sync is all-or-nothing per machine segment (no per-row skip); active placement v3 uses the per-row policy and dependency checks described above. The repository file is trusted as the repository's owner's choice to narrow: a malicious repository can only make amem capture less, never more.
 
+### Placement policy changes across versions
+
+The placement policy hash includes the built-in `DENY_NAMES` and `DENY_SEGMENTS`, so future changes to either list also change the hash. Completed activation and admission records keep their historical proofs. A settled placement home uses the current policy on its next sync, with no re-admission or format floor change. A prior no-op cache entry cannot authorize this sync.
+
+Pending activation, realm admission and remote adoption require the policy hash frozen when the operation started. Complete pending work before switching versions. For a changed local admission, the refusal names `amem migrate --sync-placement --admit <project> --dry-run`. For remote adoption it names `amem migrate --sync-placement --admit <project> --from-remote --dry-run`. Use the originating build to resume the retained operation. To start over under current rules, use the documented abandon flow where available before applying a new preview. Once the append is committed, resume can clean up its receipts across the policy change.
+
+An interrupted publication with changed policy cannot attempt a push from an earlier policy proof. Recovery can still record an outcome supported by remote evidence, including a publication already proven to have landed.
+
 ## Screening conformance fixtures
 
 Vendor `test/fixtures/screening-v1/` from an exact published Git tag. These fixtures are part of the tagged source tree and are excluded from the npm tarball. The cases use UTF-8 JSON.
