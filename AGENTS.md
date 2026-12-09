@@ -52,7 +52,7 @@
 
 - Preserve `agent-hub.memory/v1` inside the entryId hash, canonical JSON, full-prefix hashing, kinds, scopes and ops.
 - Preserve segment, `machine.json` and `sync.lock` paths. Only a person-confirmed purge cut may retire the replaced generation's segments, and only after the successor is active and verified. Preserve the machine identity and sync lock across the cut.
-- Never edit, truncate or reorder a committed log line. Express changes as new entries. A person-confirmed purge expresses removal by copying surviving lines byte-for-byte and in order into a replacement generation that omits the verified removal set.
+- Never edit, truncate or reorder a committed log line. Express changes as new entries. A person-confirmed purge expresses removal by copying surviving lines byte-for-byte and in order into a replacement generation that omits the verified removal set. The only exception is a surviving native `prune` or `vault_link` witness, re-minted in its original position with only the successor generation and its derived ID changed.
 - A purge requires person approval, takes full entry IDs, writes only IDs and row hashes for selected rows, rebuilds derived databases from the replacement data, reports each unreached location, and tells the person to rotate or revoke the leaked credential.
 - Keep `index.db` derived only from rows; incremental indexing must equal a full rebuild. Retain the golden regression.
 - Name the curated index file only through `indexFileName` in `src/memory/index-file.ts`; when the index tables change, bump `INDEX_VERSION` there and never rename a released file in place (#199).

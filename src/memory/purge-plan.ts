@@ -2,7 +2,7 @@ import { platform } from "node:os";
 import { assertPurgeSidecarsClosed, decodePurgeHandleProof, type PurgeHandleOptions, type PurgeHandleProof } from "./purge-handles.ts";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
 export { assertPurgeMatcherPlatform } from "./purge-matcher.ts";
-import { purgeSurvivorSegments } from "./purge-replay.ts";
+import { purgeSurvivorSegments, remintPurgeWitnesses } from "./purge-replay.ts";
 import type { PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { validatePlacementBaseV2 } from "./sync-placement-format.ts";
 import { canonicalJSON, hashJSON } from "./generation.ts";
@@ -75,14 +75,6 @@ function closure(source: PlacementSourcePreview, entryId: string, announced?: re
   }
   // Without a replacement proof, dropping a multi-target witness could reveal an unrelated entry.
   if (prunes.some(prune => removed.has(prune.id) && prune.targets.some(target => !removed.has(target)))) return ambiguous();
-  // ponytail: survivor prune and vault_link IDs bind the predecessor generation. #189 can add a sealed
-  // predecessor witness once replay and placement source capture have a reviewed way to verify it.
-  for (const { row } of source.specialRows.values()) {
-    if (!removed.has(row.id)) throw new Error(
-      /* refusal-by-design: operator-knowledge a surviving generation-bound row needs a reviewed predecessor witness. */
-      `Purge would retain a generation-bound ${row.op} row; leave its generation in place and see docs/purge-design.md.`,
-    );
-  }
   return [...removed].filter(id => rows.has(id)).sort().map(id => ({ id, rowHash: rows.get(id)!.rowHash }));
 }
 
@@ -132,13 +124,15 @@ export function planPeerLocalPurge(home: string, announced: readonly PurgeRow[])
 }
 
 /** Re-read the approved curated closure while holding the placement activation owner capability. */
-export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[]) {
+export function revalidatePurgePlan(home: string, approved: PurgePreview, owner: PlacementActivationOwner, announced?: readonly PurgeRow[], successorGeneration?: string) {
   const segments: PlacementReplaySegment[] = [];
   const current = collectPurgeSources(previewOwnedSyncPlacementSources(home, owner, segment => segments.push(segment)), approved.entryId, undefined, announced);
   if (canonicalJSON(current.plan.source) !== canonicalJSON(approved.source) || canonicalJSON(current.plan.remove) !== canonicalJSON(approved.remove)) {
     throw new Error("Purge sources or placement evidence changed after preview; run amem purge <full-entry-id> to review the current plan.");
   }
-  return { ...current, survivors: purgeSurvivorSegments(segments, current.plan.remove) };
+  const witnesses = successorGeneration === undefined ? undefined
+    : remintPurgeWitnesses(current.source, current.plan.remove, current.plan.source.generation, successorGeneration);
+  return { ...current, witnesses, survivors: purgeSurvivorSegments(segments, current.plan.remove, witnesses) };
 }
 
 /** Decode only the closed, content-free preview envelope. A valid seal is integrity, not authorization. */

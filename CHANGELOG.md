@@ -8,9 +8,13 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Path screening denies the default agent-suite secrets store at `.agenthub/suite/secrets`. The screening fixtures cover the store and its `secrets-old` sibling. Refs #831.
 
+- Purge preserves verified native prune and vault-link witnesses by re-minting them under the successor generation. Refs #686.
+
 ### Compatibility with N-1 (0.56.0)
 
 - **Placement policy.** Settled homes use the new deny rules on the next sync. Finish in-flight placement work before upgrading or downgrading. Pending activation, admission and adoption require the policy they froze, and a pending publication cannot push under a stale policy proof. Refs #831.
+
+- **Purge witnesses.** Successor rows use the existing schemas and ID algorithms. The existing cut-version reader floors still control admission.
 
 ## 0.56.0
 
