@@ -32,6 +32,13 @@ Human output uses `@staix/cli-output` 0.1.6 for the shared color, marker and err
 
 Agent markers are honest-session identity context, not authentication. Marked `amem note add` writes use the existing peer field for attribution. An agent-marked session runs every amem command a person runs (#431): `doctor`, `project export`, history and as-of reads, `migrate --sync-placement` and the rest, with the same preview and `--confirm`/`--apply` steps; its reads keep the configured policy screen. Outbound publication (npm publish, release tags) still needs the person. Marked read failures use fixed, data-free cause classes: `read_failed` for a failed read, `policy_withheld` for an explicitly withheld result, and `unavailable` when an MCP refusal cannot distinguish the two. For a missing or hidden id, plain marked `show` returns `null`; `--history` and a valid `--as-of` use the same refusal for both. Unmarked reads retain their existing unscreened behavior. `amem mcp` remains scoped to its startup project and can write only candidate and work-list data, plus content-free read-call telemetry; hooks and ingest append capture only. Curated candidate acceptance and other CLI writes use the current configured policy. The CLI no longer has a general agent-marker refusal or stdin-TTY gate; use each command's explicit preview and `--confirm`/`--apply` flow where provided. `amem review walk` stays interactive and requires terminal input and output; `amem review decide <id> accept|reject|defer` is its non-interactive form: without `--confirm` it prints the candidate and its overlaps and marks it shown, and `--confirm` applies that one decision; `$EDITOR` opens only when a terminal is available.
 
+`amem mcp` serves stdio. To serve same-user local connections over a Unix socket,
+run `amem mcp --listen <absolute-socket> [--idle-exit-ms <milliseconds>]`. Each
+connection supplies its working directory and the environment keys listed by
+`amem manifest --json`. Its project, policy, attribution and memory home are
+bound independently. See [the shared MCP contract](contracts.md#shared-mcp-sessions-716).
+
+
 ## Configuration and privacy policy
 
 The configured privacy policy screens capture, MCP reads, the SessionStart brief, candidate acceptance, promotion, import, sync, repo promotion and vault-candidate selection. Agent-marked CLI memory reads use the same screened boundary as MCP: reads that fit an MCP read handler use it, and the rest run the person handler with the configured policy screen on their output. Unmarked CLI reads (`list`, `search`, `show`) retain their existing unscreened behavior. The policy combines the built-in secret and personal-data screen with your configured rules.

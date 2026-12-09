@@ -38,7 +38,7 @@ await serveMcp({
     maxRSS = Math.max(maxRSS, peakRssKB());
     return result;
   } },
-  onEmitted: async (...args) => { await memory.onEmitted(...args); maxRSS = Math.max(maxRSS, peakRssKB()); },
+  onEmitted: async (name, bytes, elapsedMs) => { await memory.onEmitted(name, bytes, elapsedMs); maxRSS = Math.max(maxRSS, peakRssKB()); },
   close: async () => {
     await memory.close();
     writeFileSync(report, JSON.stringify({ runtimeMode: "--smol", idleBytes, maxRSS, searches, timelines, workReads, briefReads, evidenceReads }), { mode: 0o600 });

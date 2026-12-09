@@ -1,4 +1,4 @@
-import type { ServeOptions } from "@staix/mcp-stdio";
+import type { ServeOptions, SessionContext } from "@staix/mcp-stdio";
 import { fileURLToPath } from "node:url";
 import type { Readable, Writable } from "node:stream";
 import { MCP_FRAME_BYTES, MCP_RESULT_BYTES } from "./mcp-bounds.ts";
@@ -42,7 +42,12 @@ export interface McpOptions {
   /** Host-only observation after a successful tool response reaches the write callback. Never implies delivery or citation. */
   onEmitted?: (tool: McpToolName, requestId: string | number, value: unknown) => void | Promise<void>;
 }
-export function mcpServeOptions(options: McpOptions): ServeOptions {
+export interface ContextualMcpOptions extends Omit<McpOptions, "tools" | "failureText" | "onEmitted"> {
+  tools: Record<McpToolName, (args: Record<string, unknown>, session: SessionContext) => unknown | Promise<unknown>>;
+  failureText?: (error: unknown, session: SessionContext) => string | undefined;
+  onEmitted?: (tool: McpToolName, requestId: string | number, value: unknown, session: SessionContext) => void | Promise<void>;
+}
+export function mcpServeOptions(options: ContextualMcpOptions): ServeOptions {
   return {
     name: "amem", version: options.version ?? "unreleased", tools: MCP_TOOLS, handlers: options.tools,
     ...(options.input ? { input: options.input } : {}),
@@ -50,8 +55,8 @@ export function mcpServeOptions(options: McpOptions): ServeOptions {
     // #709: each packaged skill carries references/amem-adapter.md itself, so no extra entry is needed (mcp-stdio refuses a colliding one).
     ...(options.skills ? { skills: { dir: fileURLToPath(new URL("../skills/", import.meta.url)) } } : {}),
     limits: { frameBytes: MCP_FRAME_BYTES, resultBytes: MCP_RESULT_BYTES },
-    failureText(error) {
-      const domainFailure = options.failureText?.(error);
+    failureText(error, session) {
+      const domainFailure = options.failureText?.(error, session);
       if (domainFailure !== undefined) return domainFailure;
       const full = typeof error === "object" && error !== null && (error as { code?: unknown }).code === "candidate_queue_full";
       if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "invalid_topic") return "Invalid topic: use 1-64 characters of a-z, 0-9, / and -, starting with a letter or digit ([a-z0-9][a-z0-9/-]{0,63}).";
@@ -61,7 +66,7 @@ export function mcpServeOptions(options: McpOptions): ServeOptions {
         : /* refusal-by-design: human-authority only a person may inspect the underlying refusal. */ "Memory operation unavailable or refused; no partial result is shown.";
     },
     // The core invokes the observer only for a successful tool from the supplied table.
-    ...(options.onEmitted ? { onEmitted: (name, id, value) => options.onEmitted!(name as McpToolName, id, value) } : {}),
+    ...(options.onEmitted ? { onEmitted: (name, id, value, session) => options.onEmitted!(name as McpToolName, id, value, session) } : {}),
   };
 }
 
@@ -71,10 +76,12 @@ export const writeConfirmed = async (output: Writable, text: string): Promise<vo
   await core.writeConfirmed(output, text);
 };
 
-export async function serveMcp(options: McpOptions): Promise<void> {
+export async function serveMcp(options: ContextualMcpOptions & { socket?: string; idleExitMs?: number }): Promise<void> {
   try {
-    const { serve } = await import("@staix/mcp-stdio");
-    await serve(mcpServeOptions(options));
+    const { listen, serve } = await import("@staix/mcp-stdio");
+    const adapter = mcpServeOptions(options);
+    if (options.socket === undefined) await serve(adapter);
+    else await listen({ ...adapter, socket: options.socket, ...(options.idleExitMs === undefined ? {} : { idleExitMs: options.idleExitMs }) });
   } finally {
     await options.close?.();
   }

@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased (0.57.0)
 
+### Added
+
+- `amem mcp --listen` serves multiple isolated MCP sessions over a Unix socket. The manifest advertises shared transport and the session environment allowlist. Refs #716.
+
 ### Changed
 
 - Path screening denies the default agent-suite secrets store at `.agenthub/suite/secrets`. The screening fixtures cover the store and its `secrets-old` sibling. Refs #831.

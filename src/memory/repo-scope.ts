@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { realPath, memoryGitEnv, memoryGitSync } from "./platform.ts";
+import { realPath, memoryGitEnv, memoryGitSync, memorySessionProcessOptions } from "./platform.ts";
 import { createStandalonePolicy, type MemoryPolicy, type StandalonePolicyOptions } from "./policy.ts";
 import { memoryProjectKey } from "./project.ts";
 import { mentionsPrivatePath, policyEntries } from "./path-glob.ts";
@@ -61,7 +61,7 @@ export const repoEntryId = (line: Omit<RepoLine, "id">): string => createHash("s
 /** The working-tree root of the repository that holds `cwd`, from git itself and never from a name or an entry. Bare or not a repository: undefined. */
 export function repoRoot(cwd: string): string | undefined {
   try {
-    const result = memoryGitSync(["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", env: memoryGitEnv(process.env, { repositoryIsolation: true }) });
+    const result = memoryGitSync(["-C", cwd, "rev-parse", "--show-toplevel"], { encoding: "utf8", env: memoryGitEnv(undefined, { repositoryIsolation: true }) });
     const top = result.status === 0 && typeof result.stdout === "string" ? result.stdout.trim() : "";
     if (!top || /[\r\n\0]/.test(top)) return undefined;
     return realPath(top);
@@ -208,7 +208,7 @@ export function repoLogNearby(cwd: string): boolean {
 /** `git check-ignore`: true when git would ignore the log, so the person is told before they wait for a file that never shows in `git status`. A tracked file is never reported (git shows its changes whatever a pattern says). */
 export function repoLogIgnored(root: string): boolean {
   try {
-    const result = memoryGitSync(["-C", root, "check-ignore", "-q", `${REPO_DIR}/${REPO_LOG}`], { encoding: "utf8", env: memoryGitEnv(process.env, { repositoryIsolation: true }) });
+    const result = memoryGitSync(["-C", root, "check-ignore", "-q", `${REPO_DIR}/${REPO_LOG}`], { encoding: "utf8", env: memoryGitEnv(undefined, { repositoryIsolation: true }) });
     return result.status === 0;
   } catch { return false; }
 }
@@ -280,7 +280,7 @@ const foldText = (text: string): string => text.normalize("NFKC").replace(/\p{De
 const HOME_PATH = [/\/users\/[^/\s"'`]+\//, /\/home\/[^/\s"'`]+\//, /\b[a-z]:\/users\/[^/\s"'`]+\//, /~\/\.(?:ssh|aws|gnupg|config|agenthub|maru|claude|codex|kube|docker|netrc)\b/, /\$\{?home\}?\//, /%(?:userprofile|homepath|appdata|localappdata)%/];
 /** A home directory or a credential location, in any text (folded first: `\Users\x\`, a width-folded or zero-width-split spelling, `$HOME/`, `%USERPROFILE%`). Refused when promoting and withheld when reading: a pull request can add such a line too. */
 export function namesPrivatePath(text: string): boolean {
-  const folded = foldText(text), home = foldText(homedir());
+  const folded = foldText(text), home = foldText(memorySessionProcessOptions().env?.HOME ?? homedir());
   return HOME_PATH.some(re => re.test(folded)) || (home.length > 3 && folded.includes(home));
 }
 const SAFE_NODE = /^(?:path|symbol|issue):/;
@@ -339,7 +339,7 @@ const redact = (url: string) => url.replace(/\/\/[^/@\s]*@/, "//");
 export async function repoVisibility(root: string, visibility?: (url: string) => Promise<Visibility>): Promise<RepoVisibility> {
   // ponytail: `sync.ts` drags in the store and the generation code; the brief and hooks import this module on their cold path, so only a promotion loads it. Upgrade: move `remoteVisibility` to a leaf.
   visibility ??= (await import("./sync.ts")).remoteVisibility;
-  const env = memoryGitEnv(process.env, { repositoryIsolation: true });
+  const env = memoryGitEnv(undefined, { repositoryIsolation: true });
   const git = (...args: string[]) => memoryGitSync(["-C", root, ...args], { encoding: "utf8", env });
   const listed = git("remote");
   if (listed.status !== 0) return { state: "unknown", remotes: [] };

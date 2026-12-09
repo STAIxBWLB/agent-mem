@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, opendirSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { memoryGitArgv, memoryGitEnv, realPath } from "./platform.ts";
+import { memoryGitArgv, memoryGitEnv, memorySessionProcessOptions, memorySubprocessEnv, realPath } from "./platform.ts";
 import { drainSteps } from "./sync-placement-yield.ts";
 import { canonicalJSON, fsyncDirectory, readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { OP_CONTRACTS } from "./ops-contract.ts";
@@ -353,7 +353,7 @@ function cacheDirectory(root: string, generation: string): string | undefined {
 }
 function cachedGit(cache: string, args: string[], allowMissing = false): Buffer | undefined {
   const argv = memoryGitArgv(["--git-dir", cache, ...args]);
-  const run = spawnSync(argv[0]!, argv.slice(1), { env: memoryGitEnv({ ...process.env, GIT_OPTIONAL_LOCKS: "0" }, { repositoryIsolation: true }), encoding: "buffer", timeout: 10_000, maxBuffer: 256 * 1024 * 1024 });
+  const run = spawnSync(argv[0]!, argv.slice(1), { ...memorySessionProcessOptions(), env: memoryGitEnv({ ...memorySubprocessEnv(), GIT_OPTIONAL_LOCKS: "0" }, { repositoryIsolation: true }), encoding: "buffer", timeout: 10_000, maxBuffer: 256 * 1024 * 1024 });
   if (run.error || run.signal || run.status !== 0) { if (allowMissing && !run.error && !run.signal && run.status === 1) return undefined; failure(); }
   return run.stdout;
 }

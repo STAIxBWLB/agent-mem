@@ -1,3 +1,4 @@
+import { memorySessionProcessOptions } from "./platform.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -28,7 +29,7 @@ import { captureShardGrowth, captureShardStats, readCaptureConfigFile, CAPTURE_D
 const p95 = (samples: number[]): number | null => samples.length ? [...samples].sort((a, b) => a - b)[Math.max(0, Math.ceil(samples.length * 0.95) - 1)]! : null;
 
 function diskReadings(path: string): { freeBytes: number; totalBytes: number } {
-  const df = spawnSync("df", ["-k", path], { encoding: "utf8" });
+  const df = spawnSync("df", ["-k", path], { ...memorySessionProcessOptions(), encoding: "utf8" });
   const line = df.stdout?.trim().split("\n").at(-1) ?? "";
   const fields = line.split(/\s+/);
   const total = Number(fields[1]), avail = Number(fields[3]);
@@ -39,7 +40,7 @@ function diskReadings(path: string): { freeBytes: number; totalBytes: number } {
 /** Best-effort memory pressure: macOS `memory_pressure`, Linux `/proc/pressure/memory`; null when neither answers. */
 function memoryPressure(): string | null {
   if (process.platform === "darwin") {
-    const r = spawnSync("/usr/bin/memory_pressure", [], { encoding: "utf8" });
+    const r = spawnSync("/usr/bin/memory_pressure", [], { ...memorySessionProcessOptions(), encoding: "utf8" });
     const free = /System-wide memory free percentage:\s*(\d+)%/.exec(r.stdout ?? "")?.[1];
     if (free !== undefined) return `free ${free}%`;
     const level = /The system has (?:memory pressure level )?(\w+)/.exec(r.stdout ?? "")?.[1];

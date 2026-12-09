@@ -49,7 +49,7 @@ function pathText(text: string, strict: boolean, empty = false): string {
 export function projectChain(cwd: string, options: ProjectIdentityOptions = {}): string[] {
   cwd = canonicalCwd(cwd, options.strictGitErrors);
   const strict = options.strictGitErrors === true && physicalGit(cwd);
-  const env = memoryGitEnv(process.env, options);
+  const env = memoryGitEnv(undefined, options);
   const git = (dir: string, arg: string) => pathText(checkedGit(["-C", dir, "rev-parse", arg], env, strict, options.gitRead).stdout?.trim() ?? "", strict, arg === "--show-superproject-working-tree");
   const top = git(cwd, "--show-toplevel");
   if (!top) return [basename(cwd)];
@@ -59,7 +59,7 @@ export function projectChain(cwd: string, options: ProjectIdentityOptions = {}):
 /** Internal callers that have already resolved the working root do not repeat its git lookup. */
 function projectChainAtRoot(top: string, options: ProjectIdentityOptions): string[] {
   const strict = options.strictGitErrors === true;
-  const env = memoryGitEnv(process.env, options);
+  const env = memoryGitEnv(undefined, options);
   const git = (dir: string, arg: string) => pathText(checkedGit(["-C", dir, "rev-parse", arg], env, strict, options.gitRead).stdout?.trim() ?? "", strict, true);
   // claude-mem's native identity for a worktree is [parent, parent/worktree].
   // The worktree's .git file points into <parent>/.git/worktrees/<name>; the
@@ -97,7 +97,7 @@ function projectChainAtRoot(top: string, options: ProjectIdentityOptions): strin
 export function memoryProjectKey(cwd: string, options: ProjectIdentityOptions = {}): string {
   cwd = canonicalCwd(cwd, options.strictGitErrors);
   const strict = options.strictGitErrors === true && physicalGit(cwd);
-  const env = memoryGitEnv(process.env, options);
+  const env = memoryGitEnv(undefined, options);
   const origin = checkedGit(["-C", cwd, "remote", "get-url", "origin"], env, strict, options.gitRead, [0, 2]);
   const url = origin.stdout?.trim() ?? "";
   if (strict && (origin.status === 0 ? !url || /[\r\n]/.test(url) : !!url)) unavailable();
