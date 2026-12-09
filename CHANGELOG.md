@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Changed
+
+- Path screening denies the default agent-suite secrets store at `.agenthub/suite/secrets`. The screening fixtures cover the store and its `secrets-old` sibling. Refs #831.
+
 ## 0.56.0
 
 ### Added

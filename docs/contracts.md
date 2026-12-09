@@ -822,6 +822,8 @@ Vendor `test/fixtures/screening-v1/` from an exact published Git tag. These fixt
 - `pii.json` is an array of `{text, patterns, match}`. `patterns` is an array of configured literals, possibly empty, and `match` is the expected boolean for the configured PII substring matcher. The inputs isolate configured matching from built-in PII and deny rules.
 - `manifest.json` has `version: 1`, a maintainer-only `rulesSha256` fingerprint of the selected live rule and matcher declarations, and `files` entries of `{path, sha256}`. Consumers verify the SHA-256 of each listed file's exact bytes and treat `rulesSha256` as opaque metadata.
 
+The default deny segments include `.agenthub/suite/secrets`. For a suite home relocated with `AGENT_SUITE_HOME`, add its secrets path to `local.deny`.
+
 Maintainers regenerate with `bun scripts/screening-fixtures.ts`. Run `bun scripts/screening-fixtures.ts --check` to verify that the files match the live rules and deterministic output.
 
 

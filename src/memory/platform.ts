@@ -60,7 +60,7 @@ export function ownedUnwritableDirectory(path: string): boolean {
 
 /** One denylist for core extraction, hub path guards, sandbox rules and capture. */
 // `.agenthub/archive` holds reset state directories, including task text and PII.
-export const DENY_SEGMENTS = [".maru/secrets", ".agenthub/state", ".agenthub/archive"];
+export const DENY_SEGMENTS = [".maru/secrets", ".agenthub/state", ".agenthub/archive", ".agenthub/suite/secrets"];
 /** Regex sources, matched against a file's basename. */
 export const DENY_NAMES = ["^\\.env", "\\.pem$", "\\.key$", "^id_rsa", "^id_ed25519", "^credentials(\\.|$)", "^auth\\.json$", "^\\.netrc$", "^\\.npmrc$", "^\\.pypirc$"];
 const denyNamePatterns = new Map(DENY_NAMES.map(source => [source, new RegExp(source)]));
