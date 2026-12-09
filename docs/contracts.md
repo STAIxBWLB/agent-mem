@@ -302,9 +302,9 @@ which already carry their own session keys.
 Direct Claude setup tags its per-session stdio child with
 `AMEM_ORIGIN_HOST=claude`. If `AMEM_ORIGIN_SESSION` is absent, that child uses
 `CLAUDE_CODE_SESSION_ID` from launch. Agent-suite owns its MCP shim and direct
-setup does not add the marker there. A shared or socket backend must never use
-its spawn environment for session attribution. The host must bind the origin
-to the caller's session.
+setup does not add the marker there. A socket backend takes these three keys
+and `AGENTHUB_PEER_ID` from the connection hello. Missing keys stay absent even
+when the backend inherited them at launch.
 
 [Agent-server push](https://github.com/STAIxBWLB/agent-server#readme) publishes
 the opaque session key with the note and skips notes without one
@@ -319,6 +319,31 @@ in the authored entry ID and survives sync and portable JSONL export/import.
 Agent-mem 0.45.0 can read the authored rows in storage but its strict
 `amem project import` skips JSONL notes carrying `session`. Use a reader
 with #722 support for that import.
+
+## Shared MCP sessions (#716)
+
+`amem mcp --listen <absolute-socket>` serves a separate MCP session per local
+connection. `manifest --json` declares `mcp.shared` and the complete session
+environment allowlist in `mcp.env`. The caller supplies its absolute working
+directory and selected environment in the transport hello. Plain `amem mcp`
+uses stdio and binds to the invocation's working directory and environment.
+
+Each socket session binds its memory home, checkout, project and attribution
+on its first tool call. The allowlist includes `AMEM_HOME`, `AGENTHUB_HOME`
+and `HOME`. Relative home overrides resolve against the session directory.
+When `HOME` is absent, the OS account directory supplies the default. Tools
+use the bound home's policy and the checkout's narrower repository policy.
+An unreadable or malformed policy refuses tool calls in that session and names
+the file. Indexes, candidates, work lists and read telemetry use the bound home.
+Helper processes run with a fixed system PATH and the session's directory and
+home. The listener does not forward arbitrary client or spawn environment.
+
+The backend retains up to 64 bound sessions. Idle stores are retired after
+one minute, checked once a minute, and active calls and emission callbacks
+retain their handles until completion. Reconnect after retirement. The optional
+`--idle-exit-ms` controls listener exit after all connections close; suite owns
+socket placement and startup coordination.
+
 
 ## MCP skills pilot
 

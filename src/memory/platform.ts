@@ -12,6 +12,21 @@ let processes: typeof import("node:child_process") | undefined;
 const childProcess = () => processes ??= require("node:child_process") as typeof import("node:child_process");
 import { createHash } from "node:crypto";
 
+type SessionPlatform = { cwd: string; home: string };
+let sessionPlatform: import("node:async_hooks").AsyncLocalStorage<SessionPlatform> | undefined;
+export function withMemorySessionPlatform<T>(scope: SessionPlatform, work: () => T): T {
+  sessionPlatform ??= new (require("node:async_hooks").AsyncLocalStorage)();
+  return sessionPlatform!.run(scope, work);
+}
+export function memorySubprocessEnv(): NodeJS.ProcessEnv {
+  const scope = sessionPlatform?.getStore();
+  return scope ? { HOME: scope.home, PATH: "/usr/bin:/bin", LC_ALL: "C" } : process.env;
+}
+export function memorySessionProcessOptions(): { cwd?: string; env?: NodeJS.ProcessEnv } {
+  const scope = sessionPlatform?.getStore();
+  return scope ? { cwd: scope.cwd, env: memorySubprocessEnv() } : {};
+}
+
 const canonical = (path: string): string => {
   const absolute = resolve(path);
   try {
@@ -45,7 +60,7 @@ export function realPath(path: string): string {
   // Keep the original spelling: resolve() would fold a `..` after a symlink by text. GNU realpath accepts a
   // dangling last component unless told -e; the BSD one on macOS refuses it by default.
   const argv = process.platform === "darwin" ? ["/bin/realpath", "--", path] : ["realpath", "-e", "--", path];
-  const r = childProcess().spawnSync(argv[0]!, argv.slice(1), { encoding: "utf8" });
+  const r = childProcess().spawnSync(argv[0]!, argv.slice(1), { ...memorySessionProcessOptions(), encoding: "utf8" });
   if (r.status !== 0 || !r.stdout.endsWith("\n")) throw error ?? new Error(`Cannot resolve existing path: ${path}`);
   return r.stdout.slice(0, -1);
 }
@@ -105,7 +120,7 @@ export const memoryGitArgv = (args: string[], opts: { credentials?: boolean } = 
   ["git", "--no-pager", ...SAFE_CONFIG.filter((c) => !opts.credentials || !CREDENTIAL_KEYS.has(c)).flatMap((c) => ["-c", c]), ...args];
 
 /** The caller's env plus the no-prompt switch; existing keys (childEnv, GIT_OPTIONAL_LOCKS=0) pass through. */
-export function memoryGitEnv(env: NodeJS.ProcessEnv = process.env, options: { repositoryIsolation?: boolean; readOnlyDiagnostic?: boolean } = {}): NodeJS.ProcessEnv {
+export function memoryGitEnv(env: NodeJS.ProcessEnv = memorySubprocessEnv(), options: { repositoryIsolation?: boolean; readOnlyDiagnostic?: boolean } = {}): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = { ...env, GIT_TERMINAL_PROMPT: "0" };
   if (options.readOnlyDiagnostic) {
     // Fixed diagnostic commands must not inherit tracing/test/config switches that can write or lazily fetch.
@@ -126,7 +141,7 @@ export function memoryGitSync(args: string[], options: SpawnSyncOptionsWithBuffe
 export function memoryGitSync(args: string[], options: SpawnSyncOptions): SpawnSyncReturns<string | Buffer> {
   const argv = memoryGitArgv(args);
   const timeout = gitTimeoutContext?.getStore();
-  return childProcess().spawnSync(argv[0]!, argv.slice(1), { ...(timeout !== undefined ? { timeout, killSignal: "SIGKILL" as const } : {}), ...options, env: memoryGitEnv(options.env ?? process.env) });
+  return childProcess().spawnSync(argv[0]!, argv.slice(1), { ...memorySessionProcessOptions(), ...(timeout !== undefined ? { timeout, killSignal: "SIGKILL" as const } : {}), ...options, env: memoryGitEnv(options.env ?? memorySubprocessEnv()) });
 }
 let gitTimeoutContext: import("node:async_hooks").AsyncLocalStorage<number> | undefined;
 /**
@@ -151,7 +166,7 @@ export async function withGitTimeout<T>(ms: number, work: () => Promise<T>): Pro
  */
 export function processSignature(pid: number): string | undefined {
   try {
-    const text = childProcess().execFileSync("ps", ["-p", String(pid), "-o", "lstart=,comm="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).trim();
+    const text = childProcess().execFileSync("ps", ["-p", String(pid), "-o", "lstart=,comm="], { encoding: "utf8", ...memorySessionProcessOptions(), env: { ...memorySubprocessEnv(), LC_ALL: "C", TZ: "UTC" } }).trim();
     return text ? createHash("sha256").update(text).digest("hex") : undefined;
   } catch { return undefined; }
 }
@@ -162,7 +177,7 @@ function processFieldAsync(pid: number, fields: string): Promise<string | undefi
   return new Promise(resolve => {
     try {
       childProcess().execFile("ps", ["-p", String(pid), "-o", fields], { encoding: "utf8", timeout: 500, killSignal: "SIGKILL", maxBuffer: 16 * 1024,
-        env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }, (error, text) => resolve(error ? undefined : text.trim() || undefined));
+        ...memorySessionProcessOptions(), env: { ...memorySubprocessEnv(), LC_ALL: "C", TZ: "UTC" } }, (error, text) => resolve(error ? undefined : text.trim() || undefined));
     } catch { resolve(undefined); }
   });
 }

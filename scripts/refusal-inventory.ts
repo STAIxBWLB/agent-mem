@@ -10,7 +10,7 @@ export interface BaselineEntry { file: string; message: string }
 export interface Refusal extends BaselineEntry { line: number; marked: boolean }
 export interface Finding extends BaselineEntry { line?: number; reason: string }
 
-const classes = new Set(["Error", "CommandUsageError", "AgentUsageError"]);
+const classes = new Set(["Error", "CommandUsageError", "AgentUsageError", "MemoryConfigError"]);
 const marker = /refusal-by-design: (?:operator-knowledge|world-action|human-authority) [^*\s]/;
 const definitions = new Map(completionDefinitions().map(row => [row.path.join(" "), row]));
 

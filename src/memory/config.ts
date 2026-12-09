@@ -56,7 +56,12 @@ export interface AmemConfig {
 export interface ConfigSource { machine: string | null; repo: string | null }
 export interface LoadedConfig { config: AmemConfig; source: ConfigSource }
 
-const fail = (file: string, why: string): never => { throw new Error(`${file}: ${why}; fix or remove it (an unreadable policy is never treated as no policy)`); };
+export class MemoryConfigError extends Error {
+  constructor(message: string, readonly file: string) {
+    super(message);
+  }
+}
+const fail = (file: string, why: string): never => { throw new MemoryConfigError(`${file}: ${why}; fix or remove it (an unreadable policy is never treated as no policy)`, file); };
 
 /** One bounded read through one descriptor: a link, a non-file or a growing file refuses, and a missing file is `undefined`. */
 function readPlain(path: string, label: string): unknown | undefined {

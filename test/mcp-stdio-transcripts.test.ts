@@ -21,27 +21,30 @@ const core: ServeOptions = {
   failureText: error => error instanceof ResultTooLarge ? "too large" : (error as { code?: string })?.code === "named" ? "named failure" : undefined,
 };
 
-for (const name of ["core", "agent-mem", "agent-mem-protocol"]) test(`published mcp-stdio ${name} transcript replays exactly`, async () => {
-  const base = name === "core" ? core : amem;
-  for (const item of load(name)) {
-    const [result] = await runTranscripts([item], {
-      ...base,
-      // Historical recordings carry their own schema snapshot. The current table is checked below.
-      tools: item.tools ?? base.tools,
-      handlers: item.handlerNames ? handlerTable(item.handlerNames) : base.handlers,
-      ...(item.frameBytes === undefined ? {} : { limits: { ...base.limits, frameBytes: item.frameBytes } }),
-    });
-    expect(result?.actual, item.id).toBe(result?.expected);
-  }
-});
+for (const transport of ["stdio", "socket"] as const) {
+  for (const name of ["core", "agent-mem", "agent-mem-protocol"]) test(`published mcp-stdio ${name} transcript replays exactly over ${transport}`, async () => {
+    const base = name === "core" ? core : amem;
+    for (const item of load(name)) {
+      const [result] = await runTranscripts([item], {
+        ...base,
+        // Historical recordings carry their own schema snapshot. The current table is checked below.
+        tools: item.tools ?? base.tools,
+        handlers: item.handlerNames ? handlerTable(item.handlerNames) : base.handlers,
+        ...(item.frameBytes === undefined ? {} : { limits: { ...base.limits, frameBytes: item.frameBytes } }),
+      }, transport);
+      expect(result?.actual, item.id).toBe(result?.expected);
+    }
+  });
 
-test("current amem schemas and stdio settings pass the package conformance cases for both eras", async () => {
-  for (const tool of MCP_TOOLS) expect(schemaError(tool.inputSchema), tool.name).toBeUndefined();
-  for (const options of [amem, mcpServeOptions({ tools: handlers, version: "fixture", skills: true })]) {
-    const results = await runConformance(options);
-    for (const result of results) expect(result.actual, result.id).toBe(result.expected);
-  }
-});
+  test(`current amem schemas pass package conformance over ${transport}`, async () => {
+    for (const tool of MCP_TOOLS) expect(schemaError(tool.inputSchema), tool.name).toBeUndefined();
+    for (const options of [amem, mcpServeOptions({ tools: handlers, version: "fixture", skills: true })]) {
+      const results = await runConformance(options, transport);
+      for (const result of results) expect(result.actual, result.id).toBe(result.expected);
+    }
+  });
+
+}
 
 test.each(["2025-06-18", "2025-11-25", "2026-07-28"])("amem handler failures and emission observations are stable in %s", async protocol => {
   const encode = (value: unknown) => JSON.stringify(value) + "\n";

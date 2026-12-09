@@ -1,0 +1,146 @@
+import type { SessionContext } from "@staix/mcp-stdio";
+import { userInfo } from "node:os";
+import { isAbsolute, resolve } from "node:path";
+import { captureSessionKey } from "./memory/capture-input.ts";
+import { MemoryConfigError } from "./memory/config.ts";
+import { resolveMemoryHome } from "./memory/home.ts";
+import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
+import { withMemorySessionPlatform } from "./memory/platform.ts";
+import { PlacementRealmRefusal } from "./memory/shard.ts";
+import { createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
+import { MCP_TOOLS, type ContextualMcpOptions, type McpOptions } from "./mcp.ts";
+
+export const MCP_SESSION_ENV = [
+  "AMEM_HOME", "AGENTHUB_HOME", "HOME", "AMEM_ORIGIN_SESSION",
+  "AMEM_ORIGIN_HOST", "CLAUDE_CODE_SESSION_ID", "AGENTHUB_PEER_ID",
+] as const;
+
+function bindMcpSession(context: Pick<SessionContext, "cwd" | "env">) {
+  const cwd = context.cwd;
+  if (!isAbsolute(cwd)) throw new Error(/* refusal-by-design: operator-knowledge the client must supply the working directory in its hello. */ "MCP session cwd must be absolute; reconnect from an absolute working directory.");
+  const env = Object.fromEntries(MCP_SESSION_ENV.map(key => [key, context.env[key]]));
+  const home = env.HOME?.trim() ? resolve(cwd, env.HOME.trim()) : userInfo().homedir;
+  const run = <T>(work: () => T) => withMemorySessionPlatform({ cwd, home }, work);
+  return run(() => {
+    const base = resolveMemoryHome(env, { cwd, home }).home;
+    const nativeSession = env.AMEM_ORIGIN_HOST === "claude" ? env.CLAUDE_CODE_SESSION_ID : undefined;
+    const session = captureSessionKey(env.AMEM_ORIGIN_SESSION ?? nativeSession);
+    const peer = env.AGENTHUB_PEER_ID?.trim() || undefined;
+    return { run, base, cwd, ...(session || peer ? { origin: () => ({ ...(session ? { session } : {}), ...(peer ? { peer } : {}) }) } : {}) };
+  });
+}
+
+type Session = { context: SessionContext; bound: ReturnType<typeof bindMcpSession>; memory: MemoryMcp; busy: number; lastUsed: number };
+const idleMs = 60_000, maxSessions = 64;
+class SessionCapacityError extends Error {}
+function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
+  session.busy++;
+  return session.bound.run(async () => {
+    try { return await work(); }
+    finally { session.lastUsed = performance.now(); session.busy--; }
+  });
+}
+
+const failureText: NonNullable<McpOptions["failureText"]> = error => {
+  if (error instanceof PlacementRealmRefusal) return error.message;
+  if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
+  if (error instanceof SessionCapacityError) return "MCP session expired or the backend is at capacity. Reconnect after an idle session closes.";
+};
+
+function construct(bound: ReturnType<typeof bindMcpSession>, peaks: ReturnType<typeof createPeakTracker>): MemoryMcp {
+  const { base, cwd, origin } = bound;
+  const finish = observeMcpPhase(base, peaks, "construct");
+  try { return createMemoryMcp({ cwd, base, peaks, origin, boundSearchResults: true, allowUnadmittedProject: true }); }
+  finally { finish(); }
+}
+
+function recordStartup(base: string): void {
+  try {
+    const peak = processPeakRssKB();
+    if (peak !== undefined) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: "startup", wallMs: performance.now(), rssMB: peak / 1024, peakRaised: true }]);
+  } catch { /* telemetry is optional */ }
+}
+
+export async function stdioMcpSessionOptions(
+  context: Pick<SessionContext, "cwd" | "env">,
+  options: { version: string; skills: boolean; preload(): Promise<unknown> },
+): Promise<McpOptions> {
+  const bound = bindMcpSession(context), peaks = createPeakTracker();
+  return bound.run(async () => {
+    recordStartup(bound.base);
+    const finish = observeMcpPhase(bound.base, peaks, "preload");
+    try { await options.preload(); } finally { finish(); }
+    const memory = construct(bound, peaks);
+    return {
+      version: options.version, skills: options.skills, failureText,
+      tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, (args: Record<string, unknown>) => bound.run(() => memory.tools[name](args))])) as McpOptions["tools"],
+      onEmitted: (name, id, value) => bound.run(() => memory.onEmitted(name, id, value)),
+      close: () => bound.run(memory.close),
+    };
+  });
+}
+
+export function mcpSessionOptions(options: {
+  version: string; skills: boolean; preload(): Promise<unknown>;
+}): ContextualMcpOptions {
+  const byContext = new WeakMap<SessionContext, Session | null>();
+  const active = new Set<Session>();
+  const inFlight = new Set<Promise<unknown>>();
+  let closing = false;
+  const run = async <T>(entry: Session, work: () => T | Promise<T>): Promise<T> => {
+    const task = use(entry, work);
+    inFlight.add(task);
+    try { return await task; } finally { inFlight.delete(task); }
+  };
+  const retire = (entry: Session) => {
+    active.delete(entry);
+    byContext.set(entry.context, null);
+    entry.bound.run(entry.memory.close);
+  };
+  // mcp-stdio 1.2.1 closes the listener, not individual application sessions. Keep a bounded idle pool.
+  const timer = setInterval(() => {
+    for (const entry of active) if (!entry.busy && performance.now() - entry.lastUsed >= idleMs) {
+      try { retire(entry); } catch { /* close attempts every resource before reporting failure */ }
+    }
+  }, idleMs).unref();
+  const peaks = createPeakTracker();
+  let preloaded: Promise<unknown> | undefined;
+  const get = async (context: SessionContext): Promise<Session> => {
+    await (preloaded ??= options.preload());
+    if (closing) throw new SessionCapacityError();
+    const prior = byContext.get(context);
+    if (prior) return prior;
+    if (prior === null || active.size >= maxSessions) throw new SessionCapacityError();
+    const bound = bindMcpSession(context);
+    const entry = bound.run(() => {
+      recordStartup(bound.base);
+      return { context, bound, memory: construct(bound, peaks), busy: 0, lastUsed: performance.now() };
+    });
+    byContext.set(context, entry);
+    active.add(entry);
+    return entry;
+  };
+  return {
+    version: options.version, skills: options.skills,
+    tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, async (args: Record<string, unknown>, context: SessionContext) => {
+      const entry = await get(context);
+      if (closing) throw new SessionCapacityError();
+      return run(entry, () => entry.memory.tools[name](args));
+    }])) as ContextualMcpOptions["tools"],
+    onEmitted(name, id, value, context) {
+      const entry = context && byContext.get(context);
+      if (!closing && entry && active.has(entry)) return run(entry, () => entry.memory.onEmitted(name, id, value));
+    },
+    failureText,
+    async close() {
+      closing = true;
+      clearInterval(timer);
+      await Promise.allSettled(inFlight);
+      let failure: unknown;
+      for (const entry of active) {
+        try { retire(entry); } catch (error) { failure ??= error; }
+      }
+      if (failure) throw failure;
+    },
+  };
+}

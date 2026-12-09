@@ -1,6 +1,5 @@
 import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
-import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { parseRecordLines } from "./hook-record.ts";
 import { assertFormatFloor } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
@@ -22,6 +21,7 @@ import { createMemoryMcp } from "./mcp-memory.ts";
 import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { PLACEMENT_CHECKPOINT_PENDING_MESSAGE } from "./memory/sync-placement-journal-format.ts";
 import { MCP_TOOLS, serveMcp, writeConfirmed } from "./mcp.ts";
+import { MCP_SESSION_ENV, mcpSessionOptions, stdioMcpSessionOptions } from "./mcp-session.ts";
 import { createStandalonePolicy } from "./memory/policy.ts";
 import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
@@ -41,7 +41,7 @@ import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead } from "./memory/curated-read.ts";
-import { aliasedKeys, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
@@ -291,7 +291,7 @@ class CliPartialApplyError extends Error {
 export const INSTRUCTION_BLOCK = "instructions/amem-agents.md";
 export function manifest() {
   return { name: "@staix/agent-mem", version: VERSION,
-    mcp: { server: "amem", skills: true, tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
+    mcp: { server: "amem", skills: true, shared: true, env: [...MCP_SESSION_ENV], tools: MCP_TOOLS.map(tool => tool.annotations.readOnlyHint ? { name: tool.name, readOnly: true as const } : tool.name) },
     // #719: the package owns the agents instruction block; installers (asuite blocks) read this package-relative file and add their own markers.
     instructionBlock: INSTRUCTION_BLOCK,
     // #751: packaged skills as package-relative directory strings, the shape asuite and vmem's manifest use (agent-suite#69).
@@ -508,22 +508,16 @@ const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./mem
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
-    const env = context.env ?? process.env, base = memoryHome(env), peaks = createPeakTracker();
-    try {
-      const peak = processPeakRssKB();
-      if (peak !== undefined) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: "startup", wallMs: performance.now(), rssMB: peak / 1024, peakRaised: true }]);
-    } catch { /* telemetry is optional */ }
-    const preloadDone = observeMcpPhase(base, peaks, "preload");
-    try { await preloadMcp(); } finally { preloadDone(); }
-    // #323: a host that knows the proposing session passes it; the CLI keys it like capture does, so a candidate points at the same session rows.
-    const nativeSession = env.AMEM_ORIGIN_HOST === "claude" ? env.CLAUDE_CODE_SESSION_ID : undefined;
-    const originSession = captureSessionKey(env.AMEM_ORIGIN_SESSION ?? nativeSession), originPeer = env.AGENTHUB_PEER_ID?.trim() || undefined;
-    const constructDone = observeMcpPhase(base, peaks, "construct");
-    let memory: ReturnType<typeof createMemoryMcp>;
-    try { memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base, peaks, boundSearchResults: true, allowUnadmittedProject: true,
-      ...(originSession || originPeer ? { origin: () => ({ ...(originSession ? { session: originSession } : {}), ...(originPeer ? { peer: originPeer } : {}) }) } : {}) }); } finally { constructDone(); }
-    await serveMcp({ tools: memory.tools, close: memory.close, onEmitted: memory.onEmitted, version: VERSION, skills: parsed.options["--skills"] === true,
-      failureText: error => error instanceof PlacementRealmRefusal ? error.message : undefined });
+    const socket = parsed.options["--listen"], idle = parsed.options["--idle-exit-ms"];
+    if (typeof socket === "string" && !isAbsolute(socket)) throw new Error("MCP socket path is relative. Run amem mcp --listen with an absolute socket path.");
+    if (idle !== undefined && socket === undefined) throw new Error("--idle-exit-ms requires a socket listener. Run amem mcp --listen with an absolute socket path, or omit --idle-exit-ms.");
+    const idleExitMs = idle === undefined ? undefined : Number(idle);
+    if (idleExitMs !== undefined && (!/^[0-9]+$/.test(String(idle)) || !Number.isSafeInteger(idleExitMs) || idleExitMs > 2_147_483_647)) {
+      throw new Error("MCP idle exit is outside the timer range. Run amem mcp --listen with --idle-exit-ms set to an integer from 0 to 2147483647.");
+    }
+    const server = { version: VERSION, skills: parsed.options["--skills"] === true, preload: preloadMcp };
+    if (typeof socket === "string") await serveMcp({ ...mcpSessionOptions(server), socket, ...(idleExitMs === undefined ? {} : { idleExitMs }) });
+    else await serveMcp(await stdioMcpSessionOptions({ cwd: context.cwd ?? process.cwd(), env: context.env ?? process.env }, server));
     return "";
   }
   if (argv[0] === "hook" && !argv.includes("--help")) {
