@@ -15,7 +15,6 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Changed
 
 - Direct Claude MCP setup records the native session at stdio launch when Claude supplies it. Legacy direct receipts show one setup drift. `amem setup claude --apply` updates the registration and keeps the capture hooks. Refs #782.
-
 - Placement sync preflight hashes each captured row object once while it merges local source rows (`PlacementTransport.preflight`); shipped in 0.45.0 and unlisted there. The cache holds only the object captured in that loop and is never kept across an await. Conflict refusals are unchanged. Refs #462 (task 510).
 
 ## 0.55.0

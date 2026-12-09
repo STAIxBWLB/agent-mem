@@ -11,7 +11,7 @@ const fixture: StatusView = { home: { path: "/fixture/memory", source: "fixture"
 
 test("main report golden: plain and semantic color", () => {
   const plain = statusText(fixture, style(false, true));
-  expect(plain).toBe(" amem status  ok\n  home /fixture/memory (fixture)\n\n> Memory\n  ok ok  policy:      machine none (defaults), repo none, 0 deny paths, 0 PII patterns\n  ok ok  candidates:  none pending\n  ok ok  layout:      single home; no pending old-layout appends");
+  expect(plain).toBe(" amem status  ok\n  home /fixture/memory (fixture)\n\n> Memory\n  ok ok  policy:      machine none (defaults), repo none, 0 deny paths, 0 PII patterns\n  ok ok  candidates:  none pending\n  ok ok  layout:      single home; no pending old-layout appends\n  Run amem doctor for note session coverage");
   const color = statusText(fixture, style(true, false));
   expect(color).toStartWith(`${ROLE_SGR.header} amem status${SGR_RESET}`);
   expect(color).toContain(`${ROLE_SGR.section}▸ Memory${SGR_RESET}`);
