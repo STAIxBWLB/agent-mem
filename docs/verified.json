@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "documents": {
     "README.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         "bin/",
@@ -30,7 +30,7 @@
       ]
     },
     "docs/purge.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "src/memory/forget-nearby.ts",
         "src/memory/commands.ts",
@@ -48,7 +48,7 @@
       ]
     },
     "docs/curated-shard-migration.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "src/memory/shard-migration.ts",
         "src/memory/migrate.ts",
@@ -64,7 +64,7 @@
       ]
     },
     "docs/jcode.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "src/hook-jcode.ts",
         "src/hooks.ts",
@@ -78,7 +78,7 @@
       ]
     },
     "docs/opencode.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "src/setup-opencode.ts",
         "src/setup.ts",
@@ -88,7 +88,7 @@
       ]
     },
     "docs/gemini-cli.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "src/setup-gemini.ts",
         "src/setup.ts",
@@ -114,7 +114,7 @@
       ]
     },
     "docs/setup.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
@@ -142,7 +142,7 @@
       ]
     },
     "docs/sync.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
@@ -156,7 +156,7 @@
       ]
     },
     "docs/development.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
@@ -170,7 +170,7 @@
       ]
     },
     "docs/recall.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
       "paths": [
         "package.json",
         ".bun-version",
