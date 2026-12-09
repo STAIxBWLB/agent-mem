@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
+import { CandidateStore } from "../src/memory/candidates.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { appendRepoLine, REPO_SCHEMA, repoEntryId, type RepoLine } from "../src/memory/repo-scope.ts";
@@ -159,3 +161,39 @@ test("#734: stdio serves screened capture outside the placement inventory and ke
     expect(await stderr).toBe("");
   } finally { await stop?.(); fixture.close(); }
 }, 20_000);
+
+test("#782: only a marked Claude MCP child uses the native session and explicit input wins", async () => {
+  const root = mkdtempSync(join(tmpdir(), "amem-mcp-origin-")), memory = join(root, "memory");
+  const native = "native-fixture-session", override = "explicit-fixture-session";
+  const cases = [
+    { text: "Native attribution", host: "claude", explicit: undefined, expected: native },
+    { text: "Explicit attribution", host: "claude", explicit: override, expected: override },
+    { text: "Inherited Claude environment", host: undefined, explicit: undefined, expected: undefined },
+    { text: "Invalid explicit session", host: "claude", explicit: "x".repeat(257), expected: undefined },
+  ];
+  try {
+    for (const { text, host, explicit } of cases) {
+      const input = [
+        { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "origin-test", version: "1" } } },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "amem_remember", arguments: { text } } },
+      ].map(frame => JSON.stringify(frame)).join("\n") + "\n";
+      const env = { ...isolatedMcpEnv(root, memory), CLAUDE_CODE_SESSION_ID: native,
+        AMEM_ORIGIN_HOST: host, AMEM_ORIGIN_SESSION: explicit };
+      const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"],
+        { cwd: root, env, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe", timeout: 5000 });
+      expect(child.exitCode).toBe(0);
+      const reply = JSON.parse(child.stdout.toString().trim().split("\n").at(-1)!);
+      expect(reply.result.isError).toBeUndefined();
+    }
+    const candidates = new CandidateStore({ memoryDir: memory });
+    try {
+      const rows = candidates.list({ project: memoryProjectKey(root) });
+      for (const { text, expected } of cases) {
+        const row = rows.find(candidate => candidate.input.kind === "memory" && candidate.input.text === text);
+        expect(row).toBeDefined();
+        expect(row?.origin?.session).toBe(captureSessionKey(expected));
+      }
+    } finally { candidates.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

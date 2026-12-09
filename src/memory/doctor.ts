@@ -28,7 +28,7 @@ import { endLikeSignal, STOP_SIGNALS } from "./sync-cadence.ts";
 import { boundRepoRoot } from "./repo-scope.ts";
 import { aliasedKeys, shardDir } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
-import type { MemoryStore, View } from "./store.ts";
+import type { MemoryStore, NoteEntry, View } from "./store.ts";
 import { nextSyncAt, readSyncState, remoteConfigured, syncDue, usableState } from "./sync-cadence.ts";
 import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
@@ -71,6 +71,34 @@ export interface DoctorOptions {
   /** Test seam: called with the scratch directory right after it is made, before anything else runs. The CLI never sets it. */
   afterScratch?: (dir: string) => void;
 }
+const SESSION_COVERAGE_DAYS = 30;
+type SessionSourceCoverage = { source: NoteEntry["source"]; total: number; withSession: number; share: number };
+type SessionCoverage = { since: string; windowDays: number } & (
+  { status: "ok"; bySource: SessionSourceCoverage[] } | { status: "unavailable"; reason: string }
+);
+
+function sessionCoverage(options: DoctorOptions, store: MemoryStore | undefined, copyFailed: string | undefined): SessionCoverage {
+  const from = options.now - SESSION_COVERAGE_DAYS * 86400_000;
+  const window = { since: new Date(from).toISOString(), windowDays: SESSION_COVERAGE_DAYS };
+  if (copyFailed) return { ...window, status: "unavailable", reason: copyFailed };
+  const counts = new Map<NoteEntry["source"], { total: number; withSession: number }>();
+  try {
+    for (const note of store?.portableNotes(options.project) ?? []) {
+      const at = Date.parse(note.at);
+      if (!(at >= from && at <= options.now)) continue;
+      const count = counts.get(note.source) ?? { total: 0, withSession: 0 };
+      count.total++;
+      if (note.session !== undefined) count.withSession++;
+      counts.set(note.source, count);
+    }
+  } catch {
+    return { ...window, status: "unavailable", reason: "authored notes could not be read from the snapshot" };
+  }
+  const bySource = [...counts].sort(([a], [b]) => a.localeCompare(b))
+    .map(([source, count]) => ({ source, ...count, share: count.withSession / count.total }));
+  return { ...window, status: "ok", bySource };
+}
+
 export interface DoctorReport {
   schema: typeof DOCTOR_SCHEMA;
   status: SectionStatus;
@@ -81,6 +109,7 @@ export interface DoctorReport {
     duplicates: Section; stale: Section; candidates: Section; capture: Section; brief: Section; index: Section; readers: Section; policy: Section; cadence: Section;
     /** Added after v1 shipped (#132); additive, so the schema stays amem.doctor/v1. */
     drops: Section;
+    sessionCoverage?: SessionCoverage;
     /** #776: stat-only upper bound on freshness work for the largest curated source. */
     retiredIndexes?: Section<RetiredIndexReport>;
     curatedLookup?: ReturnType<typeof estimateCuratedFreshness>;
@@ -691,7 +720,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     await tick();
     const writers = await writersSection(options);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);

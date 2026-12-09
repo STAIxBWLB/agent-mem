@@ -335,6 +335,8 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
               entries.push(entry(target, receiptPath, "receipt", suiteApply, "review-needed"));
             }
           } else if (!isDeepStrictEqual(expected, mcpRecord(target, current))) entries.push(entry(target, change.path, name, "managed MCP registration is missing or changed", "drift"));
+          else if (target === "claude" && plain(expected) && (!plain(expected.env) || expected.env.AMEM_ORIGIN_HOST !== "claude"))
+            entries.push(entry(target, change.path, name, "direct Claude MCP registration lacks session attribution; run amem setup claude --apply to update it", "drift"));
         } catch { entries.push(entry(target, change.path, name, "managed MCP registration could not be checked", "unavailable")); unavailable = true; }
       }
       const hookDrift = shim ? `managed hook is missing or changed; agent-suite manages MCP; run amem setup ${target} --apply to update the hooks` : "managed hook is missing or changed";

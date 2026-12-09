@@ -208,6 +208,11 @@ test("ordinary Claude/Codex setup plans and file bytes match the pre-redirect go
     expect(JSON.stringify(normalized, null, 2)).toBe(JSON.stringify(golden[`${target}-${custom ? "custom" : "default"}`].preview.plan, null, 2));
     applySetup(plan, r.options);
     const files = plan.actions[0]!.files.map(file => ({ file: r.normalize(file), bytes: r.normalize(r.text(file)) }));
+    if (target === "claude") {
+      const mcp = files[0]!;
+      expect(JSON.parse(mcp.bytes).mcpServers.amem.env).toEqual({ AMEM_ORIGIN_HOST: "claude" });
+      mcp.bytes = mcp.bytes.replace(',\n      "env": {\n        "AMEM_ORIGIN_HOST": "claude"\n      }', "");
+    }
     expect(files).toEqual(golden[`${target}-${custom ? "custom" : "default"}`].appliedFiles);
     undoSetup(planSetup(target, "undo", r.options), r.options);
     expect(plan.actions[0]!.files.every(file => !existsSync(file))).toBe(true);

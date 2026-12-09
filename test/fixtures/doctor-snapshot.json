@@ -186,6 +186,19 @@
         ],
         "status": "ok"
       },
+      "sessionCoverage": {
+        "bySource": [
+          {
+            "share": "number",
+            "source": "string",
+            "total": "number",
+            "withSession": "number"
+          }
+        ],
+        "since": "string",
+        "status": "ok",
+        "windowDays": "number"
+      },
       "setup": {
         "checked": "number",
         "entries": [
@@ -414,6 +427,12 @@
           }
         ],
         "status": "ok"
+      },
+      "sessionCoverage": {
+        "bySource": [],
+        "since": "string",
+        "status": "ok",
+        "windowDays": "number"
       },
       "setup": {
         "checked": "number",

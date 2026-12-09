@@ -226,6 +226,14 @@ Prune apply still requires a sealed JSON plan. Save `amem prune --dry-run --cuto
 
 `amem doctor` prints one read-only report of this project's memory: duplicate and stale notes, pending candidates, capture freshness and hook registration for each CLI, Qwen included (a CLI with no hook is `manual`; a registered Codex hook that never captured can point to the `/hooks` trust review, while an unsafe native-root symlink is reported with its remedy), the same CLI's capture across all projects on this machine (`machineCapture`, `machineLastCaptureAt`, `machineRows`: counts and times only, only this machine's capture directories, `unknown` when this machine's identity cannot be read, or when another project's capture database cannot be read and no fresh row is already known; attention follows this machine-wide state, and a CLI fresh elsewhere but absent here is reported as not used in this project), recent capture drops by reason (counts only, from the bounded metrics tail), the SessionStart brief's token cost, whether the index equals a rebuild of the logs (skipped as not applicable on a sync-placement home, because opening its index rebuilds it), reader leases and the policy in effect. `amem doctor --json` is a stable machine-readable form (`amem.doctor/v1`). It writes nothing into the memory home (every check runs on a temporary copy of the logs) and creates nothing in a home you never used.
 
+Doctor reports note session coverage by authored `source` over the previous
+30 days for the project's curated snapshot. `sections.sessionCoverage` has
+`since`, `windowDays`, and `status`. When readable, `bySource` lists each
+source with `total`, `withSession`, and `share` (a fraction from 0 to 1).
+An empty window yields an empty list. If the snapshot cannot be read, the
+section is `unavailable` with a reason. Human `amem status` points to doctor
+for the breakdown without reading the curated snapshot.
+
 For a target whose MCP is managed by agent-suite, the setup section points to `amem setup <target> --apply` when hooks or a pre-suite receipt need updating. Setup preview reports the suite-owned MCP and skill state, and apply updates the hook commands and receipt. See [setup](setup.md) for the JSON field and the separate preview for retiring a receipt whose old install is gone.
 
 The stale check tests path references only for notes belonging to the bound project and its aliases. It skips path checks for shared notes from other projects. The `checked` count includes only rows tested by the stale check.

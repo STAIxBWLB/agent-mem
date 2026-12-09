@@ -217,7 +217,7 @@ test("explicit CLI apply uses only fake native registration in staging and undo 
   expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], context))).toMatchObject({ applied: ["claude"], unchanged: [] });
   const calls = f.calls(); expect(calls).toHaveLength(1); expect(calls[0]?.argv.slice(0, 8)).toEqual(["claude", "mcp", "add", "--scope", "user", "--transport", "stdio", "amem"]); expect(calls[0]?.home).not.toBe(f.home); expect(calls[0]?.cwd).toBe(calls[0]?.home); expect(existsSync(calls[0]!.home)).toBe(false);
   const document = JSON.parse(readFileSync(config, "utf8")); expect(document.mcpServers.other).toEqual({ command: "keep" });
-  expect(document.mcpServers.amem).toEqual({ command: Bun.which("bun", { PATH: f.env.PATH }), args: ["--smol", fileURLToPath(new URL("../bin/amem.js", import.meta.url)), "mcp"] });
+  expect(document.mcpServers.amem).toEqual({ command: Bun.which("bun", { PATH: f.env.PATH }), args: ["--smol", fileURLToPath(new URL("../bin/amem.js", import.meta.url)), "mcp"], env: { AMEM_ORIGIN_HOST: "claude" } });
   const receipt = readFileSync(join(f.home, "memory", "setup", "claude.json"));
   expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], context))).toMatchObject({ applied: [], unchanged: ["claude"] }); expect(f.calls()).toHaveLength(1); expect(readFileSync(join(f.home, "memory", "setup", "claude.json"))).toEqual(receipt);
   expect(JSON.parse(await runCli(["setup", "claude", "--undo", "--json"], context))).toMatchObject({ restored: ["claude"] }); expect(readFileSync(config, "utf8")).toBe(original); expect(lstatSync(config).mode & 0o777).toBe(0o640); expect(existsSync(join(f.home, ".claude", "settings.json"))).toBe(false); expect(f.rules.map(file => readFileSync(file))).toEqual(rules); expect(f.calls()).toHaveLength(1);
@@ -385,4 +385,27 @@ test("a stale receipt names its cause, and --adopt-current (only with --apply) k
   for (const file of files) { const value = readFileSync(file, "utf8"); expect(value).toContain(entry); expect(value).not.toContain(other); }
   expect(JSON.parse(await runCli(["setup", "claude", "--undo", "--json"], f.context))).toMatchObject({ restored: ["claude"] });
   for (const file of files) { const value = readFileSync(file, "utf8"); expect(value).toContain(other); expect(value).not.toContain(entry); }
+});
+
+test("#782: Claude apply upgrades a direct receipt and preserves hooks through upgrade and undo", async () => {
+  const f = fixture(), config = join(f.home, ".claude.json");
+  const hooks = join(f.home, ".claude", "settings.json"), receipt = join(f.env.AMEM_HOME!, "setup", "claude.json");
+  await runCli(["setup", "claude", "--apply"], f.context);
+  const oldConfig = JSON.parse(readFileSync(config, "utf8"));
+  delete oldConfig.mcpServers.amem.env;
+  put(config, JSON.stringify(oldConfig), 0o600);
+  const oldReceipt = JSON.parse(readFileSync(receipt, "utf8"));
+  oldReceipt.intent = "a".repeat(64);
+  oldReceipt.changes[0].after.bytes = Buffer.from(JSON.stringify(oldConfig)).toString("base64");
+  put(receipt, JSON.stringify(oldReceipt), 0o600);
+  const beforeHooks = readFileSync(hooks);
+  expect(readSetupDrift({ home: f.env.AMEM_HOME!, env: f.env }).entries)
+    .toEqual([expect.objectContaining({ target: "claude", kind: "drift", entry: "mcpServers.amem", reason: expect.stringContaining("session attribution") })]);
+  expect(JSON.parse(await runCli(["setup", "claude", "--apply", "--json"], f.context))).toMatchObject({ applied: ["claude"] });
+  expect(readFileSync(hooks)).toEqual(beforeHooks);
+  expect(JSON.parse(readFileSync(config, "utf8")).mcpServers.amem.env).toEqual({ AMEM_ORIGIN_HOST: "claude" });
+  expect(readSetupDrift({ home: f.env.AMEM_HOME!, env: f.env }).entries).toEqual([]);
+  expect(JSON.parse(await runCli(["setup", "claude", "--undo", "--json"], f.context))).toMatchObject({ restored: ["claude"] });
+  expect(existsSync(config)).toBe(false);
+  expect(existsSync(hooks)).toBe(false);
 });

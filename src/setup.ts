@@ -250,7 +250,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -656,6 +656,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         installedServer = record(record(installed[target === "codex" ? "mcp_servers" : "mcpServers"]).amem);
       } catch { throw Error(`${target} native registration produced invalid configuration; no configuration published`); }
       if (installedServer.command !== c.bun || JSON.stringify(installedServer.args) !== JSON.stringify(["--smol", c.entry, "mcp"]) || installedServer.enabled === false) throw Error(`${target} native registration did not produce the planned amem server`);
+      if (target === "claude") installedServer.env = { AMEM_ORIGIN_HOST: "claude" };
       const serverKey = target === "codex" ? "mcp_servers" : "mcpServers";
       const withoutAmem = (value: Record<string, unknown>) => { const copy = { ...value }, servers = { ...record(value[serverKey] ?? {}) }; delete servers.amem; copy[serverKey] = servers; return copy; };
       const originalUnrelated = withoutAmem(document), installedUnrelated = withoutAmem(installed);
@@ -739,7 +740,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         if (target !== "pi" && change.after.bytes !== null && live.bytes !== null && isDeepStrictEqual(parse(change.after), parse(live))) change.after = live;
       }
     }
-    if (suiteEntry && prior?.phase === "applied" && prior.intent === intent(c, target)
+    if (suiteEntry && prior?.phase === "applied" && prior.intent === intent(c, target, true)
       && changes.every((change, i) => sameImage(change.after, expected[i]!)))
       return { value: prior, expected, publish: expected, unchanged: true };
     const publish = changes.map(change => change.after);
@@ -754,7 +755,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       throw Error("planned setup configuration exceeds the size bound; no configuration published");
     // Never publish an image that this installer's own read/undo boundary cannot reopen.
     if (changes.some(change => change.after.bytes !== null && Buffer.from(change.after.bytes, "base64").byteLength > MAX)) throw Error("planned setup configuration exceeds the size bound; no configuration published");
-    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
+    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target, !!suiteEntry), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
   } finally { if (staging) rmSync(staging, { recursive: true, force: true }); }
 }
 function save(c: ReturnType<typeof context>, value: Receipt): void { write(journal(c, value.target), image(JSON.stringify(value) + "\n")); }

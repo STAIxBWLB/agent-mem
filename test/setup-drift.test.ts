@@ -58,7 +58,7 @@ function receipt(f: ReturnType<typeof fixture>, target: SetupTarget, changes: { 
 }
 
 function claudePayload(f: ReturnType<typeof fixture>) {
-  const mcp = json({ mcpServers: { amem: { command: f.bun, args: ["--smol", f.entry, "mcp"] } } });
+  const mcp = json({ mcpServers: { amem: { command: f.bun, args: ["--smol", f.entry, "mcp"], env: { AMEM_ORIGIN_HOST: "claude" } } } });
   const launch = `${quote(f.bun)} --smol ${quote(f.entry)}`;
   const hooks = Object.fromEntries(HOOK_EVENTS.map(event => [event, [{ hooks: [{ type: "command", command: `${launch} hook ${event}`, timeout: 1 }] }] ]));
   const settings = json({ hooks });

@@ -28,6 +28,12 @@ for (const command of ["status", "doctor"] as const) {
     finally {
       for (const [key, value] of prior) if (value === undefined) delete process.env[key]; else process.env[key] = value;
     }
+    if (command === "doctor") {
+      const report = JSON.parse(text);
+      expect(report.sections.sessionCoverage).toEqual({ since: "<time>", windowDays: 30, status: "ok", bySource: [] });
+      delete report.sections.sessionCoverage;
+      text = JSON.stringify(report, null, 2);
+    }
     const file = join(GOLDEN, `${command}.json`);
     if (process.env.AMEM_WRITE_JSON_GOLDEN === "1" || !existsSync(file)) { if (process.env.AMEM_WRITE_JSON_GOLDEN !== "1") throw Error(`missing golden ${file}`); writeFileSync(file, text); }
     expect(text).toBe(readFileSync(file, "utf8"));
