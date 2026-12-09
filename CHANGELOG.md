@@ -2,6 +2,16 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased (0.57.0)
+
+### Changed
+
+- Path screening denies the default agent-suite secrets store at `.agenthub/suite/secrets`. The screening fixtures cover the store and its `secrets-old` sibling. Refs #831.
+
+### Compatibility with N-1 (0.56.0)
+
+- **Placement policy.** Settled homes use the new deny rules on the next sync. Finish in-flight placement work before upgrading or downgrading. Pending activation, admission and adoption require the policy they froze, and a pending publication cannot push under a stale policy proof. Refs #831.
+
 ## 0.56.0
 
 ### Added

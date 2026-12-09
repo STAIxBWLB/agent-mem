@@ -813,6 +813,14 @@ The [generation-neutral prune witness design](generation-neutral-prune-witness.m
 - **Fails closed.** A malformed `.amem/config` (an unknown key, a bad value, a link) makes `loadAmemConfig` throw, so `createMemoryMcp` refuses to start and a command run in that repository refuses with the file named; amem never serves unscreened because a policy file was unreadable. The cost is that a broken repository file disables amem there until it is fixed or removed.
 - **Ceilings.** The deny and PII lists are literal substrings, so a determined spelling (extra characters, another language) passes; they are a floor under the person's own care, not a classifier. Non-placement sync is all-or-nothing per machine segment (no per-row skip); active placement v3 uses the per-row policy and dependency checks described above. The repository file is trusted as the repository's owner's choice to narrow: a malicious repository can only make amem capture less, never more.
 
+### Placement policy changes across versions
+
+The placement policy hash includes the built-in `DENY_NAMES` and `DENY_SEGMENTS`, so future changes to either list also change the hash. Completed activation and admission records keep their historical proofs. A settled placement home uses the current policy on its next sync, with no re-admission or format floor change. A prior no-op cache entry cannot authorize this sync.
+
+Pending activation, realm admission and remote adoption require the policy hash frozen when the operation started. Complete pending work before switching versions. For a changed local admission, the refusal names `amem migrate --sync-placement --admit <project> --dry-run`. For remote adoption it names `amem migrate --sync-placement --admit <project> --from-remote --dry-run`. Use the originating build to resume the retained operation. To start over under current rules, use the documented abandon flow where available before applying a new preview. Once the append is committed, resume can clean up its receipts across the policy change.
+
+An interrupted publication with changed policy cannot attempt a push from an earlier policy proof. Recovery can still record an outcome supported by remote evidence, including a publication already proven to have landed.
+
 ## Screening conformance fixtures
 
 Vendor `test/fixtures/screening-v1/` from an exact published Git tag. These fixtures are part of the tagged source tree and are excluded from the npm tarball. The cases use UTF-8 JSON.
@@ -821,6 +829,8 @@ Vendor `test/fixtures/screening-v1/` from an exact published Git tag. These fixt
 - `deny-paths.json` is an array of `{path, extra, denied}`. Paths use `/` separators only. `extra` is an array of additional deny substrings, and `denied` is the expected boolean from `isDenied`.
 - `pii.json` is an array of `{text, patterns, match}`. `patterns` is an array of configured literals, possibly empty, and `match` is the expected boolean for the configured PII substring matcher. The inputs isolate configured matching from built-in PII and deny rules.
 - `manifest.json` has `version: 1`, a maintainer-only `rulesSha256` fingerprint of the selected live rule and matcher declarations, and `files` entries of `{path, sha256}`. Consumers verify the SHA-256 of each listed file's exact bytes and treat `rulesSha256` as opaque metadata.
+
+The default deny segments include `.agenthub/suite/secrets`. For a suite home relocated with `AGENT_SUITE_HOME`, add its secrets path to `local.deny`.
 
 Maintainers regenerate with `bun scripts/screening-fixtures.ts`. Run `bun scripts/screening-fixtures.ts --check` to verify that the files match the live rules and deterministic output.
 
