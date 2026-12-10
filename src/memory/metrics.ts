@@ -54,7 +54,17 @@ export interface RecordVariantMetric {
 }
 /** All marks are process-local performance.now() milliseconds since the process time origin. */
 export interface JcodeJournalTiming { scanStartMs?: number; scanEndMs?: number; workStartMs?: number; publishStartMs?: number; publishEndMs?: number; publishTotalMs?: number; workerSpawnStartMs?: number; workerSpawnEndMs?: number; cursorCloseStartMs?: number; cursorCloseEndMs?: number; metricSampleAtMs?: number }
-export interface TranscriptTiming { killAtMs?: number; reapAtMs?: number; metricSampleAtMs: number }
+export type TranscriptTailPhase = "workerAccounting" | "captureReturn" | "recordIdentity" | "stdinCancel" | "recordVariant" | "selfRss";
+export interface TranscriptTailSample { startAtMs: number; endAtMs: number; userCpuUs: number; systemCpuUs: number }
+export interface TranscriptTiming {
+  killAtMs?: number;
+  /** Legacy receipts only. The old mark did not imply that exit was observed. */
+  reapAtMs?: number;
+  boundedWaitReturnAtMs?: number;
+  workerExitObserved?: 0 | 1;
+  tail?: Partial<Record<TranscriptTailPhase, TranscriptTailSample>>;
+  metricSampleAtMs: number;
+}
 export type BriefPublicationFailureReason = "source_unavailable" | "binding_changed" | "frontier_changed" | "byte_bound" | "write_failed";
 
 export function recordBriefPublicationFailure(base: string, section: "curated" | "work", reason: BriefPublicationFailureReason): void {

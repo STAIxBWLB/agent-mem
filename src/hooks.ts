@@ -10,7 +10,7 @@ import { hookProcessSignature, type HookNativeUsage } from "./hook-native.ts";
 import { resolveAlias } from "./memory/aliases.ts";
 import { combineRssSources, countedRssSources, emptyRssSources, hookRssReading, rssSource, type HookRssSources } from "./hook-resources.ts";
 import { HookWorkerRss } from "./hook-rss-wire.ts";
-import { appendMetrics, briefObservation, captureDropSummary, type BriefObservation, type RecordVariantMetric, type JcodeJournalTiming } from "./memory/metrics.ts";
+import { appendMetrics, briefObservation, captureDropSummary, type BriefObservation, type RecordVariantMetric, type JcodeJournalTiming, type TranscriptTiming, type TranscriptTailPhase } from "./memory/metrics.ts";
 import { stageHookCapture, drainHookCaptures, hookCaptureScope, quarantineHookScope, HookSpoolFull, type HookAgent, type PendingHookCapture } from "./hook-spool.ts";
 import { jcodeHookCapture, jcodeJournalTarget } from "./hook-jcode.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -176,15 +176,30 @@ let lastDrain: { startMs: number; drained: number } | undefined;
 /** Hook start on the performance clock, set by the entry points, so a worker can report times relative to it. */
 let hookStartedAt = performance.now();
 let activeJcodeTiming: JcodeJournalTiming | undefined;
-let transcriptKillAtMs: number | undefined, transcriptReapAtMs: number | undefined;
-const monotonicMs = () => performance.now();
+type TranscriptObservation = { timing: TranscriptTiming; finishCaptureReturn?: () => void };
+
+function beginTranscriptPhase(observation: TranscriptObservation | undefined, phase: TranscriptTailPhase): (() => void) | undefined {
+  if (observation?.timing.boundedWaitReturnAtMs === undefined) return;
+  const startAtMs = performance.now(), cpu = process.cpuUsage();
+  return () => {
+    const endAtMs = performance.now(), { user, system } = process.cpuUsage(cpu);
+    // Omit out-of-range samples rather than recording a fabricated duration.
+    if (!Number.isFinite(startAtMs) || !Number.isFinite(endAtMs) || startAtMs < 0 || endAtMs < startAtMs || endAtMs > 10_000 ||
+        !Number.isSafeInteger(user) || user < 0 || user > 1_000_000_000 ||
+        !Number.isSafeInteger(system) || system < 0 || system > 1_000_000_000) return;
+    (observation.timing.tail ??= {})[phase] = {
+      startAtMs, endAtMs,
+      userCpuUs: user, systemCpuUs: system,
+    };
+  };
+}
 
 /** Only capture work uses a short-lived owned child; native handles remain in this CLI.
  * #226 (ruling b): a transcript hook boots that one worker at hook start, in parallel with native metadata. The worker
  * scans as soon as its first stdin line (scan options) arrives and drains after the second (the native receipt). At the
  * deadline the parent kills it and waits at most REAP_BOUND_MS; a kill skips that call's drain (counted, never a drop).
  * Host callbacks cannot cross this boundary; a host needing them calls sessionStartBrief in-process instead. */
-async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
+async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
   const workDeadline = deadline - WORKER_CLEANUP_MS;
   if (options.policy?.host || workDeadline - performance.now() < 5) return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
   const early = transcript !== undefined;
@@ -220,7 +235,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (!owned || exited) return;
     tracker!.captureLive();
     killed = true;
-    if (early && transcriptKillAtMs === undefined) transcriptKillAtMs = monotonicMs();
+    if (early && observation) observation.timing.killAtMs ??= performance.now();
     // The still-live leader is the detached process we just spawned, so its group is ours.
     // The capture-only worker owns no native helper; those handles were reaped in this parent.
     try { process.kill(-owned.pid, "SIGKILL"); } catch { try { owned.kill("SIGKILL"); } catch { /* Already exited. */ } }
@@ -261,8 +276,12 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       stop();
       // #226: bounded reap; a worker stuck in uninterruptible I/O is abandoned after REAP_BOUND_MS, never awaited.
       const reaped = exited || !(await boundedWait(exit!)).late;
-      if (early) transcriptReapAtMs = monotonicMs();
+      if (early && observation) {
+        observation.timing.boundedWaitReturnAtMs = performance.now();
+        observation.timing.workerExitObserved = exited ? 1 : 0;
+      }
       const body = reaped ? await boundedWait(output!) : { late: true };
+      const finishAccounting = beginTranscriptPhase(observation, "workerAccounting");
       if (!reaped || body.late) { cancelOutput?.(); owned.unref(); }
       if (!reaped) abandonedChildren++;
       // Bun subprocess usage is bytes; process.resourceUsage is KiB. Not reaped: the last live sample is the RSS (ruling Q2).
@@ -272,6 +291,8 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       const usage = metadata?.usage ?? { rssKB: 0, rawRssKB: 0, rssSources: emptyRssSources() };
       result.rssKB = usage.rssKB + accounting.rssKB; result.rawRssKB = usage.rawRssKB + workerRawKB; result.rssSources = combineRssSources(usage.rssSources, accounting.rssSources);
       if (drainProgress.startMs !== undefined) lastDrain = { startMs: drainProgress.startMs, drained: drainProgress.drained ?? 0 };
+      finishAccounting?.();
+      if (observation) observation.finishCaptureReturn = beginTranscriptPhase(observation, "captureReturn");
       if (early && killed) {
         // #221: a kill without accepted progress is a deadline stop; a kill also skips this call's drain (ruling b).
         if (result.transcript?.offset === undefined && result.transcript?.stopReason !== "unavailable") result.transcript = { stopReason: "deadline" };
@@ -357,7 +378,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
 
 /** A full pending tier must still be drainable. Recover bounded old records before retrying
  * publication; this path uses one helper too, and the current normalized event stays pending. */
-async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number) {
+async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number, observation?: TranscriptObservation) {
   if (event === "SessionStart") return sessionInParent(input, options, base, deadline);
   const transcript = (event === "Stop" || event === "SessionEnd") && input !== null && typeof input === "object" && "transcript_path" in input && typeof input.transcript_path === "string" ? input : undefined;
   // #221: a transcript-bearing hook that ends without worker progress reports `deadline` only on positive evidence:
@@ -367,7 +388,7 @@ async function captureAndWork(event: string, input: unknown, options: HookOption
   const withDeadline = <T extends { transcript?: HookTranscriptProgress }>(value: T): T => value.transcript === undefined && deadlineEvidence() ? { ...value, transcript: { stopReason: "deadline" } } : value;
   // #385: the hashed session key lets a repository cwd's drain attribute this session's non-project rows.
   const session = captureSessionKey(input !== null && typeof input === "object" ? (input as { session_id?: unknown }).session_id : undefined);
-  const work = async (pending: PendingHookCapture) => withDeadline(await hookWorker({ ...options, cwd: pending.cwd }, base, deadline, pending, event, transcript, session));
+  const work = async (pending: PendingHookCapture) => withDeadline(await hookWorker({ ...options, cwd: pending.cwd }, base, deadline, pending, event, transcript, session, observation));
   let result: Awaited<ReturnType<typeof work>> | undefined;
   let pending: PendingHookCapture | undefined;
   try { pending = await stageHookCapture(event, input, { ...options, base, deferAtCapacity: true }); }
@@ -435,7 +456,8 @@ export async function runHook(event: string, input: unknown, options: HookOption
 export async function hookMain(args: readonly string[], startedAt = performance.now(), host?: HookHostPorts): Promise<string> {
   const deadlineMs = handlerMs(host);
   hookStartedAt = startedAt;
-  transcriptKillAtMs = undefined; transcriptReapAtMs = undefined;
+  const observation: TranscriptObservation | undefined = args[0] === "Stop" || args[0] === "SessionEnd"
+    ? { timing: { metricSampleAtMs: 0 } } : undefined;
   activeJcodeTiming = args[0] === "jcode" && process.env.JCODE_HOOK_EVENT === "turn_end" ? {} : undefined;
   let cleanup: (() => Promise<void>) | undefined;
   let childRssKB = 0, childRawRssKB = 0, dropped = false;
@@ -479,8 +501,11 @@ export async function hookMain(args: readonly string[], startedAt = performance.
     if ((HOOK_EVENTS as readonly string[]).includes(args[0]!)) {
       const base = canonicalPath(memoryHome());
       recordMetric = recordMetricUnits(args[0]!, input);
-      const result = await captureAndWork(args[0]!, input, { cwd: process.cwd() }, base, startedAt + deadlineMs - 3);
+      const result = await captureAndWork(args[0]!, input, { cwd: process.cwd() }, base, startedAt + deadlineMs - 3, observation);
+      observation?.finishCaptureReturn?.();
+      const finishRecordIdentity = beginTranscriptPhase(observation, "recordIdentity");
       recordMetric = { ...recordMetric, ...recordMetricIdentity(args[0]!, input, base, process.cwd()) };
+      finishRecordIdentity?.();
       if (!result) return "";
       if (args[0] === "SessionStart") brief = briefObservation(result.context) ?? brief;
       childRssKB = result.rssKB; childRawRssKB = result.rawRssKB; childSources = result.rssSources ?? emptyRssSources(); dropped = "dropped" in result && result.dropped === true;
@@ -494,12 +519,19 @@ export async function hookMain(args: readonly string[], startedAt = performance.
     return "";
   } catch { return ""; }
   finally {
+    const finishStdinCancel = beginTranscriptPhase(observation, "stdinCancel");
     await cleanup?.();
+    finishStdinCancel?.();
+    const finishRecordVariant = beginTranscriptPhase(observation, "recordVariant");
     try { appendRecordVariant(canonicalPath(memoryHome()), args[0] ?? "", { at: new Date().toISOString(), kind: "hook", ...recordMetric, ...emittedCost }); } catch { /* Observations never change tool outcomes. */ }
+    finishRecordVariant?.();
     try {
+      const finishSelfRss = beginTranscriptPhase(observation, "selfRss");
       const self = hookRssReading();
+      finishSelfRss?.();
       if (activeJcodeTiming) activeJcodeTiming.metricSampleAtMs = performance.now();
-      const transcriptTiming = (args[0] === "Stop" || args[0] === "SessionEnd") ? { metricSampleAtMs: monotonicMs(), ...(transcriptKillAtMs === undefined ? {} : { killAtMs: transcriptKillAtMs }), ...(transcriptReapAtMs === undefined ? {} : { reapAtMs: transcriptReapAtMs }) } : undefined;
+      const transcriptTiming = observation?.timing;
+      if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
       appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
         rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
         ...(transcriptProgress ? { transcriptOffset: transcriptProgress.offset, transcriptStopReason: transcriptProgress.stopReason } : {}), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}) }]);
