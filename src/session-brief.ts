@@ -326,7 +326,8 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           } catch { projectChecks.set(canonical, false); return false; }
         };
         const recaps = await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
-          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024, screen, isCurrentProject,
+          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxFiles: 8, maxBytesPerFile: 64 * 1024, screen, isCurrentProject,
+          onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped or timed-out listing may have missed newer recaps
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
         for (let index = 0; index < recaps.length && remainingScan() > 0; index++) {
