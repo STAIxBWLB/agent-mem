@@ -1,7 +1,7 @@
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -392,4 +392,48 @@ test("#839 B1: a Pi child session gets no summary rows; a secret or private span
   const text = JSON.stringify(rows(g));
   expect(text).not.toContain(PI_SECRET); expect(text).not.toContain("secret-screened"); expect(text).not.toContain("invented hidden detail");
   expect(rows(g).filter(row => row.event === "Compact")).toHaveLength(1);
+});
+
+// #839 B2: Kimi 2.9.0 wire protocol 1.5 compaction and state.json title (native shapes, invented text).
+function kimiSession(f: ReturnType<typeof fixture>, state: Record<string, unknown>, agent = "main") {
+  const session = join(f.root, "kimi-b2"), dir = join(session, "agents", agent); mkdirSync(dir, { recursive: true });
+  writeFileSync(join(session, "state.json"), JSON.stringify({ id: "session_b2", version: 1, cwd: f.cwd, archived: false, agents: {}, custom: {}, createdAt: Date.parse(timeAt(0)), updatedAt: Date.parse(at), lastTurnReason: "end_turn", isCustomTitle: false, ...state }));
+  return { session, file: join(dir, "wire.jsonl") };
+}
+const kimiCompaction = (summary: unknown, agentId = "main") => ({ type: "context.apply_compaction", time: Date.parse(at), agentId, summary, contextSummary: `prefix ${String(summary)}`,
+  compactedCount: 4, keptUserMessageCount: 1, tokensBefore: 100, tokensAfter: 10, summaryOutputTokens: 5, wireLines: { start: 1, end: 3 } });
+
+test("#839 B2: a Kimi main-agent compaction becomes one Compact row of its raw summary; a generated or custom title becomes Title", async () => {
+  const f = fixture(), { session, file } = kimiSession(f, { title: "Invented kimi title", titleKind: "generated" });
+  writeFileSync(file, line({ type: "metadata", protocol_version: "1.5" }) + line(kimiCompaction("Invented kimi summary.")) + line(kimiCompaction(7)) + line(kimiCompaction("   ")));
+  await ingestTranscript("kimi", { ...f, files: [file] });
+  const { captureSessionKey } = await import("../src/memory/capture-input.ts");
+  const key = captureSessionKey(`kimi:${realPathSync(file)}`);
+  expect(rows(f).map(row => [row.event, row.excerpt, row.session])).toEqual([["Title", "Invented kimi title", key], ["Compact", "Invented kimi summary.", key]]);
+  expect(JSON.stringify(rows(f))).not.toContain("prefix ");
+  expect((await ingestTranscript("kimi", { ...f, files: [file] })).imported).toBe(0);
+  // A title changed after the last wire line is still read; the same title again adds nothing; a lost cursor adds nothing.
+  const state = JSON.parse(readFileSync(join(session, "state.json"), "utf8"));
+  for (const title of ["Renamed invented", "Renamed invented"]) { writeFileSync(join(session, "state.json"), JSON.stringify({ ...state, title, titleKind: "custom" })); await ingestTranscript("kimi", { ...f, files: [file] }); }
+  const store = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) }); const cursors = join(store.dir, "ingest"); store.close();
+  for (const name of readdirSync(cursors)) if (name.endsWith(".db")) rmSync(join(cursors, name));
+  await ingestTranscript("kimi", { ...f, files: [file] });
+  expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["Invented kimi title", "Renamed invented"]);
+  expect(rows(f).filter(row => row.event === "Compact")).toHaveLength(1);
+});
+
+test("#839 B2: a replaceable Kimi title, a sub-agent compaction, a secret or a private span past character 2000 leave no summary text", async () => {
+  const f = fixture(), pad = "invented filler ".repeat(160);
+  const { file } = kimiSession(f, { title: "First prompt text", titleKind: "replaceable" });
+  writeFileSync(file, line({ type: "metadata", protocol_version: "1.5" }) + line(kimiCompaction("Sub agent summary.", "agent-1"))
+    + line(kimiCompaction(`${pad} ${PI_SECRET}`)) + line(kimiCompaction(`${pad} <private>invented hidden detail</private> kept`)));
+  await ingestTranscript("kimi", { ...f, files: [file] });
+  const text = JSON.stringify(rows(f));
+  expect(rows(f).some(row => row.event === "Title")).toBe(false);
+  expect(text).not.toContain("Sub agent summary"); expect(text).not.toContain(PI_SECRET); expect(text).not.toContain("secret-screened"); expect(text).not.toContain("invented hidden detail");
+  expect(rows(f).filter(row => row.event === "Compact")).toHaveLength(1);
+  const g = fixture(), sub = kimiSession(g, { title: "Invented sub title", titleKind: "custom" }, "agent-1");
+  writeFileSync(sub.file, line({ type: "metadata", protocol_version: "1.5" }) + line(kimiCompaction("Invented summary.", "agent-1")));
+  await ingestTranscript("kimi", { ...g, files: [sub.file] });
+  expect(rows(g)).toEqual([]);
 });

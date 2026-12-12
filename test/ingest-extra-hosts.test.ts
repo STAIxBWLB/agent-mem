@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -321,4 +321,68 @@ test("#839 B1: an opencode summary with a secret or private span past character 
   await ingestHost("opencode", { cwd: g.cwd, base: g.base, env: g.env, now: () => now });
   const compact = rows(g).filter(row => row.event === "Compact");
   expect(compact).toHaveLength(1); expect(JSON.stringify(rows(g))).not.toContain("invented hidden detail");
+});
+
+// --- #839 B2: Gemini Recap and Antigravity Title ------------------------------------------------------------------
+test("#839 B2: a Gemini $set.summary becomes one Recap row at the last message's time; a changed summary adds one, a lost cursor none", async () => {
+  // Writer shape: gemini-cli v0.67.0 sessionSummaryUtils appends `{$set: metadataUpdate}` with `summary`; chatRecordingService.updateMetadata appends `{$set: updates}`.
+  const f = fixture();
+  const file = geminiSession(f, "proj", f.cwd, [header("sr"), gem("m1", "user", "invented question", 1), gem("m2", "gemini", "invented answer", 2), { $set: { lastUpdated: at(3) } }]);
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).some(row => row.event === "Recap")).toBe(false);
+  appendFileSync(file, line({ $set: { summary: "Invented one-line summary" } }));
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  const recap = rows(f).filter(row => row.event === "Recap");
+  expect(recap.map(row => [row.excerpt, row.at, row.session])).toEqual([["Invented one-line summary", at(2), captureSessionKey("gemini:sr")]]);
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0 });
+  rmSync(cursorFiles(f), { recursive: true, force: true });
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Recap")).toHaveLength(1);
+  appendFileSync(file, line({ $set: { summary: "Invented corrected summary" } }));
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Recap").map(row => row.excerpt)).toEqual(["Invented one-line summary", "Invented corrected summary"]);
+});
+
+test("#839 B2: a Gemini summary with a secret or a private span past character 2000 leaves no text", async () => {
+  const f = fixture(), pad = "invented filler ".repeat(160);
+  geminiSession(f, "proj", f.cwd, [header("ss"), gem("m1", "user", "invented question", 1), { $set: { summary: `${pad} ${SECRET}` } }]);
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(JSON.stringify(rows(f))).not.toContain(SECRET); expect(rows(f).some(row => row.event === "Recap")).toBe(false);
+  const g = fixture();
+  geminiSession(g, "proj", g.cwd, [header("sp"), gem("m1", "user", "invented question", 1), { $set: { summary: `${pad} <private>invented hidden detail</private> kept` } }]);
+  await ingestHost("gemini", { cwd: g.cwd, base: g.base, env: g.env });
+  expect(rows(g).filter(row => row.event === "Recap")).toHaveLength(1); expect(JSON.stringify(rows(g))).not.toContain("invented hidden detail");
+});
+
+function agyTitled(f: ReturnType<typeof fixture>, id: string, title: string, steps: Record<string, unknown>[]) {
+  const root = join(f.home, ".gemini", "antigravity-cli"); mkdirSync(join(root, "brain"), { recursive: true });
+  const db = new Database(join(root, "conversation_summaries.db"));
+  db.run(`CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text, title text NOT NULL DEFAULT "", preview text NOT NULL DEFAULT "", workspace_uris text NOT NULL, status text NOT NULL DEFAULT "", raw_summary blob, PRIMARY KEY (conversation_id))`);
+  db.query("INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, preview, workspace_uris, status, raw_summary) VALUES (?, ?, 'INVENTED PREVIEW', ?, 'CASCADE_RUN_STATUS_IDLE', ?)")
+    .run(id, title, JSON.stringify([pathToFileURL(f.cwd).href]), Buffer.from("INVENTED RAW SUMMARY"));
+  db.close();
+  const logs = join(root, "brain", id, ".system_generated", "logs"); mkdirSync(logs, { recursive: true });
+  writeFileSync(join(logs, "transcript.jsonl"), steps.map(line).join(""));
+}
+
+test("#839 B2: an Antigravity title becomes one Title row; a title set later is read, the same title adds none, raw_summary and preview never", async () => {
+  const f = fixture(), id = "44444444-dddd", steps = [step(0, "USER_INPUT", "DONE", "invented ask"), step(1, "PLANNER_RESPONSE", "DONE", "invented reply")];
+  agyTitled(f, id, "", steps);
+  await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).some(row => row.event === "Title")).toBe(false);
+  agyTitled(f, id, "Invented agy title", steps);
+  await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Title").map(row => [row.excerpt, row.at, row.session])).toEqual([["Invented agy title", at(0), captureSessionKey(`agy:${id}`)]]);
+  expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0 });
+  rmSync(cursorFiles(f), { recursive: true, force: true });
+  await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  agyTitled(f, id, "Renamed agy title", steps);
+  await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["Invented agy title", "Renamed agy title"]);
+  const text = JSON.stringify(rows(f));
+  expect(text).not.toContain("INVENTED RAW SUMMARY"); expect(text).not.toContain("INVENTED PREVIEW");
+  const g = fixture();
+  agyTitled(g, id, `Title ${SECRET}`, steps);
+  await ingestHost("agy", { cwd: g.cwd, base: g.base, env: g.env });
+  expect(JSON.stringify(rows(g))).not.toContain(SECRET); expect(rows(g).some(row => row.event === "Title")).toBe(false);
 });
