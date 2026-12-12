@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runHook } from "../src/hooks.ts";
@@ -8,7 +8,10 @@ const readVariantMetrics = (base: string) => readFileSync(join(base, "record-var
 import { recordInstructionVariant } from "../src/hook-record.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 const fixtures: ReturnType<typeof hookFixture>[] = [];
+const previousPeer = process.env.AGENTHUB_PEER_ID;
+delete process.env.AGENTHUB_PEER_ID;
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
+afterAll(() => { if (previousPeer === undefined) delete process.env.AGENTHUB_PEER_ID; else process.env.AGENTHUB_PEER_ID = previousPeer; });
 function fixture(mode: "a" | "b" | "alternate") {
   const f = hookFixture(); fixtures.push(f); mkdirSync(f.base, { recursive: true });
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ records: true }));
@@ -46,7 +49,7 @@ for (const mode of ["a", "b", "alternate"] as const) test(`numeric ${mode} metri
   expect(resource.recordValidRecords).toBeUndefined();
 });
 
-test("only Claude SessionStart counts a Record session; Qwen omits the unsupported Record instruction and Kimi keeps it", async () => {
+test("only Claude SessionStart counts a Record session; Qwen omits unsupported instructions while Kimi keeps it", async () => {
   const f = fixture("b");
   for (const host of ["claude", "codex", "qwen", "kimi"] as const) {
     const start = await runHook("SessionStart", { source: "startup", session_id: `${host}-record-metric`, cwd: f.cwd },

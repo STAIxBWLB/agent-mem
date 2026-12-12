@@ -25,19 +25,19 @@ export function hookFixture(remote?: string) {
 
   return { root, cwd, base, env, project,
     close: () => rmSync(root, { recursive: true, force: true }),
-    run(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}) {
-      return Bun.spawnSync([hookBin, "hook", event], { cwd, env: { ...env, ...extra }, stdin: typeof payload === "string" ? Buffer.from(payload) : Buffer.from(JSON.stringify({ session_id: "p3-fixture", hook_event_name: event, cwd, ...payload as object })), stdout: "pipe", stderr: "pipe", timeout: 3000 });
+    run(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}, host?: "gemini") {
+      return Bun.spawnSync([hookBin, "hook", event, ...(host ? ["--host", host] : [])], { cwd, env: { ...env, ...extra }, stdin: typeof payload === "string" ? Buffer.from(payload) : Buffer.from(JSON.stringify({ session_id: "p3-fixture", hook_event_name: event, cwd, ...payload as object })), stdout: "pipe", stderr: "pipe", timeout: 3000 });
     },
     // Test-only transport: run the real parser/handler without making functional assertions depend on R2 timing.
     // The actual bin path above and dedicated budget/cold probes keep their native 140/150/100 limits.
     /** `hostDeadlineMs` (default 2000) is the explicit host handler budget; tests that must reach a worker point use it. */
-    runFunctional(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}, hostDeadlineMs = 2000, sessionStartHost?: "codex" | "qwen" | "kimi") {
+    runFunctional(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}, hostDeadlineMs = 2000, hookHost?: "codex" | "qwen" | "kimi" | "gemini") {
       if (!functionalEntry) {
         functionalEntry = join(root, "functional-hook.ts");
         const hooks = resolve(import.meta.dir, "../../src/hooks.ts");
         writeFileSync(functionalEntry, `import { hookMain } from ${JSON.stringify(hooks)};const startedAt=performance.now();const output=await hookMain(process.argv.slice(2),startedAt,{deadlineMs:Number(process.env.AMEM_TEST_HOST_DEADLINE_MS)||2000});if(output)console.log(output);`, { mode: 0o600, flag: "wx" });
       }
-      return Bun.spawnSync([process.execPath, "--smol", functionalEntry, event, ...(sessionStartHost ? ["--host", sessionStartHost] : [])], { cwd, env: { ...env, ...extra, AMEM_TEST_HOST_DEADLINE_MS: String(hostDeadlineMs) }, stdin: typeof payload === "string" ? Buffer.from(payload) : Buffer.from(JSON.stringify({ session_id: "p3-fixture", hook_event_name: event, cwd, ...payload as object })), stdout: "pipe", stderr: "pipe", timeout: 3000 + hostDeadlineMs });
+      return Bun.spawnSync([process.execPath, "--smol", functionalEntry, event, ...(hookHost ? ["--host", hookHost] : [])], { cwd, env: { ...env, ...extra, AMEM_TEST_HOST_DEADLINE_MS: String(hostDeadlineMs) }, stdin: typeof payload === "string" ? Buffer.from(payload) : Buffer.from(JSON.stringify({ session_id: "p3-fixture", hook_event_name: event, cwd, ...payload as object })), stdout: "pipe", stderr: "pipe", timeout: 3000 + hostDeadlineMs });
     },
     rows() {
       // ponytail: retry schema/lock races for 1 s only; an explicit worker-ready barrier is the upgrade.

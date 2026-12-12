@@ -200,7 +200,9 @@ export function managedAfter(target: string, index: number, before: ConfigImage,
   }
   if (target === "gemini" && index === 0) {
     const needed = added(hooks(json(before)), hooks(json(after)), row => row.id), live = hooks(json(current));
-    return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current)) && needed.every(row => live.some(value => value.id === row.id));
+    const retired = added(hooks(json(after)), hooks(json(before)), row => row.id), installed = hooks(json(after));
+    return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current)) && needed.every(row => live.some(value => value.id === row.id))
+      && retired.every(row => live.filter(value => value.id === row.id).length <= installed.filter(value => value.id === row.id).length);
   }
   if (index === 0) return isDeepStrictEqual(mcpRecord(target, after), mcpRecord(target, current));
   if (target === "jcode") return jcodeHooksManaged(before, after, current);
@@ -277,6 +279,17 @@ export function amemSessionStartCommand(command: string): { bun: string; entry: 
     || !["/@staix/agent-mem/bin/amem.js", "/src/cli.ts"].some(suffix => entry.endsWith(suffix)) || verb !== "hook" || event !== "SessionStart"
     || tokens.length === 7 && (marker !== "--host" || !["codex", "qwen", "kimi"].includes(host ?? ""))) return;
   return { bun, entry, host: tokens.length === 5 ? "codex" : host as "codex" | "qwen" | "kimi" };
+}
+
+/** Gemini's managed BeforeAgent context command, independent of the unchanged capture-event allowlist. */
+export function amemBeforeAgentCommand(command: string): { bun: string; entry: string } | undefined {
+  const tokens = setupCommandTokens(command);
+  if (!tokens || tokens.length !== 7) return;
+  const [bun, smol, entry, verb, event, marker, host] = tokens;
+  if (!bun || smol !== "--smol" || !entry || !isAbsolute(bun) || !isAbsolute(entry)
+    || !["/@staix/agent-mem/bin/amem.js", "/src/cli.ts"].some(suffix => entry.endsWith(suffix))
+    || verb !== "hook" || event !== "BeforeAgent" || marker !== "--host" || host !== "gemini") return;
+  return { bun, entry };
 }
 
 /** The Pi extension's launch as a capture command, or undefined when the file is not an amem setup extension. */

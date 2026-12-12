@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Added
+
+- Gemini CLI 0.67.0 or later setup now registers a BeforeAgent brief hook beside SessionEnd ingest. It emits the brief once for a fresh transcript and stays silent after resume; SessionStart is omitted because Gemini drops prompts stored with its additionalContext on resume. Ingest removes the trailing hook-context part and Gemini Record instructions stay omitted. Refs #839.
+
 ## 0.59.0
 
 ### Added

@@ -107,6 +107,27 @@ test.each(["codex", "qwen", "kimi"] as const)("hookMain accepts the exact %s Ses
   expect(JSON.parse(result.stdout.toString())).toMatchObject({ hookSpecificOutput: { hookEventName: "SessionStart" } });
 });
 
+test("hookMain accepts Gemini BeforeAgent and rejects Gemini SessionStart", async () => {
+  const f = fixture(); await f.seed();
+  const transcript = join(f.root, "gemini-session.jsonl");
+  writeFileSync(transcript, [
+    JSON.stringify({ sessionId: "gemini-native", projectHash: "h".repeat(64), startTime: new Date().toISOString(), kind: "main" }),
+    JSON.stringify({ $set: { messages: [{ id: "setup", type: "user", content: [{ text: "<session_context>host setup</session_context>" }] }] } }),
+  ].join("\n") + "\n");
+  const result = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "prompt is not captured" }, {}, "gemini");
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({ hookSpecificOutput: { hookEventName: "BeforeAgent" } });
+  expect(f.run("SessionStart", { source: "startup" }, {}, "gemini").stdout.toString()).toBe("");
+  const malformed = f.run("BeforeAgent", "{", {}, "gemini");
+  expect(malformed.exitCode).toBe(0); expect(malformed.stdout.toString()).toBe("");
+  const oversized = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "x".repeat(70 * 1024) }, {}, "gemini");
+  expect(oversized.exitCode).toBe(0); expect(oversized.stdout.toString()).toBe("");
+  const missing = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: join(f.root, "missing.jsonl"), timestamp: new Date().toISOString(), prompt: "prompt" }, {}, "gemini");
+  expect(missing.exitCode).toBe(0); expect(missing.stdout.toString()).toBe("");
+  const expired = f.runFunctional("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "prompt" }, {}, 1, "gemini");
+  expect(expired.exitCode).toBe(0); expect(expired.stdout.toString()).toBe("");
+});
+
 test("hookMain rejects malformed host argument forms", async () => {
   for (const args of [
     ["SessionStart", "--host"],

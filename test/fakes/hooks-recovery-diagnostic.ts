@@ -14,7 +14,7 @@ Bun.plugin({name:'numeric-recovery-diagnostic',setup(b){b.onLoad({filter:/(hooks
  if(path.endsWith('/hooks.ts')){
  add('  let pending: PendingHookCapture | undefined, full = false;', 'globalThis.__recoveryNote(1);');
  add('  const currentDropped = !contextOnly && !pending;','globalThis.__recoveryNote(2,deadline-performance.now());');
- add('    const project = resolveAlias(base, identity.value);','globalThis.__recoveryNote(3,remaining());');
+ add('    const project = resolveAlias(base, identity.value);\\n    // #581: the one writer of roots.jsonl lines: first sight of this working root, or a re-bind once an alias joined','globalThis.__recoveryNote(3,remaining());');
  add('    // The current SessionStart is durable in its bounded reserve.','globalThis.__recoveryNote(4,remaining(),Number(full));');
  add('    const brief = await sessionStartBrief(','globalThis.__recoveryNote(5,remaining());');
  add('    result.pending = !!pending && !result.captured;','globalThis.__recoveryNote(6,remaining());');

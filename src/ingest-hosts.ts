@@ -15,6 +15,8 @@ import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { effectiveAliases, shardDir } from "./memory/shard.ts";
+import { replayGemini } from "./gemini-transcript.ts";
+export { replayGemini } from "./gemini-transcript.ts";
 
 /**
  * #647: session transcript capture for OpenCode, Gemini CLI and Antigravity (agy). Owner decisions 2026-11-28 (#647 D3, D4):
@@ -149,32 +151,13 @@ function geminiFiles(env: NodeJS.ProcessEnv): { files: string[]; bounded: boolea
 }
 const geminiText = (content: unknown): string => typeof content === "string" ? content
   : Array.isArray(content) ? content.filter(part => object(part) && typeof part.text === "string" && part.thought !== true).map(part => part.text).join("\n") : "";
-/** Replays a session file the way the native loader does: $set.messages replaces, $patch edits or removes, $rewindTo truncates. */
-export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number; summary?: string; summaryAfter?: unknown } {
-  const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0, summary: string | undefined, summaryAfter: unknown;
-  for (const line of text.split("\n")) {
-    if (!line.trim()) continue;
-    let record: unknown;
-    try { record = JSON.parse(line); } catch { invalid++; continue; }
-    if (!object(record)) { invalid++; continue; }
-    if (typeof record.$rewindTo === "string") {
-      let found = false;
-      for (const id of [...messages.keys()]) { if (id === record.$rewindTo) found = true; if (found) messages.delete(id); }
-      if (!found) messages.clear();
-    } else if (object(record.$patch)) {
-      const patches = [record.$patch, ...(Array.isArray(record.$patch.updates) ? record.$patch.updates : [])];
-      for (const patch of patches) if (object(patch) && typeof patch.id === "string" && messages.has(patch.id) && patch.content !== undefined) messages.get(patch.id)!.content = patch.content;
-      if (Array.isArray(record.$patch.removeIds)) for (const id of record.$patch.removeIds) if (typeof id === "string") messages.delete(id);
-    } else if (object(record.$set)) {
-      // #839 B2: Gemini 0.67.0 sessionSummaryUtils appends {$set: {summary, ...}} for the previous session; the newest one wins.
-      // Its time is the last message before it in file order, which a later append (a resumed session) cannot move.
-      if (typeof record.$set.summary === "string") { summary = record.$set.summary; summaryAfter = [...messages.values()].at(-1)?.timestamp; }
-      if (Array.isArray(record.$set.messages)) { messages.clear(); for (const message of record.$set.messages) if (object(message) && typeof message.id === "string") messages.set(message.id, message); }
-    } else if (typeof record.sessionId === "string" && typeof record.projectHash === "string") header = { ...header, ...record };
-    else if (typeof record.id === "string") messages.set(record.id, record);
-    else invalid++;
-  }
-  return { header, messages, invalid, ...(summary !== undefined ? { summary, summaryAfter } : {}) };
+/** Gemini records the injected hook context as a synthetic user turn; its escaped body cannot contain a literal `<`. */
+const stripGeminiHookContext = (text: string): string => text.replace(/^<hook_context>[^<]*<\/hook_context>\s*/, "");
+function withoutTrailingGeminiHookPart(content: unknown): unknown {
+  if (!Array.isArray(content) || content.length < 2) return content;
+  const last = content.at(-1);
+  if (!object(last) || typeof last.text !== "string" || !/^<hook_context>[^<]*<\/hook_context>$/.test(last.text)) return content;
+  return content.slice(0, -1);
 }
 function geminiOrigin(file: string): string | undefined {
   try {
@@ -195,7 +178,9 @@ function geminiSession(file: string, bytes: Buffer, stamp: string): Session | un
   for (const message of messages.values()) {
     const at = iso(message.timestamp); if (!at) continue;
     if (message.type !== "user" && message.type !== "gemini") continue;
-    const excerpt = geminiText(message.content);
+    const parts = message.type === "user" ? withoutTrailingGeminiHookPart(message.content) : message.content;
+    const rawExcerpt = geminiText(parts);
+    const excerpt = message.type === "user" ? stripGeminiHookContext(rawExcerpt) : rawExcerpt;
     const tools = Array.isArray(message.toolCalls) ? message.toolCalls.filter(object) : [];
     if (excerpt) out.push({ key: `${message.id}`, at, input: { agent: "gemini", event: "message", excerpt: excerpt.slice(0, 2000), status: message.type === "user" ? "user" : "assistant" },
       // Gemini records carry no completion marker, so a Record from it is finality-unavailable (#395).

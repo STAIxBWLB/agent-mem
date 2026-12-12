@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { applySetup, planSetup, undoSetup, type SetupContext } from "../src/setup.ts";
 import { realPath } from "../src/memory/platform.ts";
 
-const TARGETS = ["claude", "codex", "kimi", "qwen", "pi", "jcode"] as const;
+const TARGETS = ["claude", "codex", "kimi", "qwen", "pi", "jcode", "gemini"] as const;
 type Target = typeof TARGETS[number];
 type Document = Record<string, any>;
 interface Image { bytes: Buffer | null; mode: number | null }
@@ -30,20 +30,21 @@ function fixture(target: Target) {
   const native: NonNullable<SetupContext["native"]> = (argv, staged, cwd) => {
     calls.push([...argv]);
     const client = argv[0], remove = argv[2] === "remove", marker = argv.indexOf("--");
-    expect(["claude", "codex", "pi", "qwen"]).toContain(client!);
+    expect(["claude", "codex", "pi", "qwen", "gemini"]).toContain(client!);
     expect(argv.slice(1, 3)).toEqual(["mcp", remove ? "remove" : "add"]);
     expect(staged.HOME).toBe(cwd); expect(cwd).not.toBe(home);
     expect(cwd.startsWith(realPath(tmpdir()) + "/amem-setup-")).toBe(true);
     const file = client === "claude" ? join(staged.HOME!, ".claude.json") : client === "codex" ? join(staged.CODEX_HOME!, "config.toml")
-      : client === "qwen" ? join(staged.QWEN_HOME!, "settings.json") : join(staged.PI_CODING_AGENT_DIR!, "mcp.json");
+      : client === "qwen" ? join(staged.QWEN_HOME!, "settings.json") : client === "gemini" ? join(staged.GEMINI_CLI_HOME!, ".gemini", "settings.json") : join(staged.PI_CODING_AGENT_DIR!, "mcp.json");
     expect(file.startsWith(cwd + "/")).toBe(true);
     const document: Document = existsSync(file) ? client === "codex" ? Bun.TOML.parse(text(file)) : JSON.parse(text(file)) : {};
     const key = client === "codex" ? "mcp_servers" : "mcpServers"; document[key] ??= {};
-    const launch = client === "qwen" ? [argv[marker - 1], ...argv.slice(marker + 1)] : argv.slice(marker + 1);
+    const launch = client === "qwen" || client === "gemini" ? [argv[marker - 1], ...argv.slice(marker + 1)] : argv.slice(marker + 1);
     if (remove) delete document[key].amem; else document[key].amem = { command: launch[0], args: launch.slice(1) };
     put(file, client === "codex" ? Bun.TOML.stringify(document) : JSON.stringify(document, null, 2) + "\n");
   };
-  const options = (root: string): SetupContext => ({ env, cwd: home, bun: process.execPath, root, native, stdinTTY: false });
+  const options = (root: string): SetupContext => ({ env, cwd: home, bun: process.execPath, root, native, stdinTTY: false,
+    ...(target === "gemini" ? { geminiVersion: "0.67.0" } : {}) });
   const oldPlan = planSetup(target, "apply", options(oldRoot)), newPlan = planSetup(target, "apply", options(newRoot));
   const action = oldPlan.actions[0]!, files = action.files;
   expect(files.every(file => file.startsWith(home + "/"))).toBe(true); expect(action.receipt.startsWith(home + "/")).toBe(true);
@@ -56,7 +57,7 @@ function fixture(target: Target) {
   if (target === "codex") put(files[0]!, '# original MCP comment\nfixture_setting = "keep"\n[mcp_servers.other]\ncommand = "fixture-unrelated-server"\nargs = ["keep"]\n');
   else if (target === "jcode") put(files[0]!, JSON.stringify({ fixture_setting: "keep", servers: { other } }, null, 2) + "\n");
   else put(files[0]!, JSON.stringify({ fixture_setting: "keep", mcpServers: { other },
-    ...(target === "qwen" ? { hooks: { enabled: false, disabled: ["fixture-unrelated"], ...jsonHooks() } } : {}),
+    ...(target === "qwen" ? { hooks: { enabled: false, disabled: ["fixture-unrelated"], ...jsonHooks() } } : target === "gemini" ? { hooks: jsonHooks() } : {}),
   }, null, 2) + "\n");
   let extra: string | undefined;
   if (target === "claude" || target === "codex") put(files[1]!, JSON.stringify({ fixture_setting: "keep", hooks: jsonHooks() }, null, 2) + "\n");
@@ -81,7 +82,7 @@ function fixture(target: Target) {
 type Fixture = ReturnType<typeof fixture>;
 
 function hookCommands(f: Fixture): Map<string, string[]> {
-  const file = f.target === "qwen" ? f.files[0]! : f.files[1]!;
+  const file = f.target === "qwen" || f.target === "gemini" ? f.files[0]! : f.files[1]!;
   if (!existsSync(file)) return new Map();
   if (f.target === "pi") {
     const source = text(file), calls = [...source.matchAll(/spawnSync\(("(?:\\.|[^"\\])*"),\s*\['--smol',\s*("(?:\\.|[^"\\])*"),\s*'ingest',\s*'pi'\]/g)];
@@ -159,7 +160,7 @@ for (const target of TARGETS) test(target + ": a new --root directly replaces re
 for (const target of TARGETS) test(target + ": semantic undo restores adopted old commands and preserves unrelated later settings", () => {
   const f = fixture(target); adopt(f);
   expect(f.apply(f.newRoot).applied).toEqual([target]); registeredOnly(f, "new");
-  const file = target === "qwen" || target === "pi" ? f.files[0]! : f.files[1]!;
+  const file = target === "qwen" || target === "pi" || target === "gemini" ? f.files[0]! : f.files[1]!;
   if (target === "kimi" || target === "jcode") put(file, 'later_fixture = "preserved"\n' + text(file));
   else { const document: Document = JSON.parse(text(file)); document.later_fixture = "preserved"; put(file, JSON.stringify(document, null, 2) + "\n"); }
   f.undo(f.newRoot); registeredOnly(f, "old"); expect(existsSync(f.receipt)).toBe(false);
@@ -173,7 +174,7 @@ for (const target of TARGETS) test(target + ": same-root apply repairs a frozen 
   const key = target === "codex" ? "mcp_servers" : target === "jcode" ? "servers" : "mcpServers";
   primary[key].amem = { ...primary[key].amem, command: process.execPath, args: ["--smol", f.newEntry, "mcp"] };
   put(f.files[0]!, target === "codex" ? Bun.TOML.stringify(primary) : JSON.stringify(primary, null, 2) + "\n");
-  const hookFile = target === "qwen" ? f.files[0]! : f.files[1]!;
+  const hookFile = target === "qwen" || target === "gemini" ? f.files[0]! : f.files[1]!;
   if (target === "pi") {
     const source = text(hookFile), old = JSON.stringify(f.oldEntry);
     expect(source.split(old)).toHaveLength(2);
@@ -194,6 +195,7 @@ for (const target of TARGETS) test(target + ": same-root apply repairs a frozen 
   const legacyIntent: unknown[] = [1, target, f.files, process.execPath, f.newEntry];
   if (target === "codex" || target === "kimi" || target === "qwen") legacyIntent.push("capture-json-v1");
   if (target === "jcode") legacyIntent.push("jcode-hooks-v1");
+  if (target === "gemini") legacyIntent.push("gemini-hook-v1");
   const receipt = JSON.parse(text(f.receipt)) as {
     version: number; phase: string; intent: string;
     changes: { path: string; before: { bytes: string | null; mode: number }; after: { bytes: string | null; mode: number } }[];
@@ -211,9 +213,9 @@ for (const target of TARGETS) test(target + ": same-root apply repairs a frozen 
   f.undo(f.newRoot); restored(originalOldWiring); expect(existsSync(f.receipt)).toBe(false);
 });
 
-for (const target of ["claude", "codex", "qwen", "kimi", "jcode"] as const) test(target + ": semantic undo restores adopted OLD hooks before observers in their original ordered position", () => {
+for (const target of ["claude", "codex", "qwen", "kimi", "jcode", "gemini"] as const) test(target + ": semantic undo restores adopted OLD hooks before observers in their original ordered position", () => {
   const f = fixture(target); f.apply(f.oldRoot); registeredOnly(f, "old");
-  const file = target === "qwen" ? f.files[0]! : f.files[1]!, isToml = target === "kimi" || target === "jcode";
+  const file = target === "qwen" || target === "gemini" ? f.files[0]! : f.files[1]!, isToml = target === "kimi" || target === "jcode";
   const document: Document = isToml ? Bun.TOML.parse(text(file)) : JSON.parse(text(file));
   for (const old of f.oldHooks) {
     const observer = "echo ordered observer " + old.event;
@@ -243,11 +245,11 @@ for (const target of ["claude", "codex", "qwen", "kimi", "jcode"] as const) test
   expect(result.hooks).toEqual(orderedHooks); expect(result.later_fixture).toBe("preserved"); expect(existsSync(f.receipt)).toBe(false);
 });
 
-for (const target of ["claude", "codex", "qwen", "kimi", "jcode"] as const) test(target + ": same current-intent apply repairs a reintroduced known OLD hook without rerunning native MCP registration", () => {
+for (const target of ["claude", "codex", "qwen", "kimi", "jcode", "gemini"] as const) test(target + ": same current-intent apply repairs a reintroduced known OLD hook without rerunning native MCP registration", () => {
   const f = fixture(target), originalOldWiring = adopt(f);
   f.apply(f.newRoot); registeredOnly(f, "new");
   const receiptBefore = text(f.receipt), intent = JSON.parse(receiptBefore).intent as string, nativeCalls = f.calls.length;
-  const file = target === "qwen" ? f.files[0]! : f.files[1]!, isToml = target === "kimi" || target === "jcode";
+  const file = target === "qwen" || target === "gemini" ? f.files[0]! : f.files[1]!, isToml = target === "kimi" || target === "jcode";
   const document: Document = isToml ? Bun.TOML.parse(text(file)) : JSON.parse(text(file));
   for (const old of f.oldHooks) {
     if (target === "kimi") document.hooks.push({ event: old.event, command: old.command, timeout: old.timeout, ...(old.matcher === undefined ? {} : { matcher: old.matcher }) });
