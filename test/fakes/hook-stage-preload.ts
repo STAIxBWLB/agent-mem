@@ -6,7 +6,7 @@ export const hookStageAnchors = {
   "bin/amem.js": [["output-ready", "if (output) console.log(output);"]],
   "src/hooks.ts": [
     ["parent-entry", "  let pending: PendingHookCapture | undefined, full = false;"],
-    ["parent-scope-start", "  const cwd = realPath(options.cwd), host = options.sessionStartHost ?? \"claude\", contextOnly = host === \"codex\";"],
+    ["parent-scope-start", "  const currentDropped = !contextOnly && !pending;\n  const scope = hookCaptureScope(cwd, base);"],
     ["parent-scope-done", "  const remaining = () => deadline"],
     ["parent-project-start", "    const metadata = await Promise.allSettled("],
     ["parent-project-done", "    const project = resolveAlias(base, identity.value);"],
