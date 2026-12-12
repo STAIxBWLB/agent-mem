@@ -174,7 +174,7 @@ if (import.meta.main) {
           const siblingEndAt = Math.min(scanEnd, now() + 30), siblingRemaining = () => siblingEndAt - now();
           const siblingScan = await scanSiblingTranscriptTails(scan.transcript, {
             cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + siblingRemaining(),
-            finishSummaries: true, timeRemaining: siblingRemaining, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024,
+            finishSummaries: true, timeRemaining: siblingRemaining, maxFiles: 8, maxBytesPerFile: 64 * 1024,
           });
           // The shared replay helper switches store bindings before draining a sibling CWD.
           for (const sourceCwd of siblingScan.sourceCwds) {

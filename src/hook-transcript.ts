@@ -58,13 +58,36 @@ function transcriptCwdFromLine(line: string): string | undefined {
 export interface TranscriptInput { transcript_path: string; session_id: string; modified: number }
 export interface TranscriptRecapCandidate { event: "Recap"; at: string; session: string; excerpt: string; cwd: string }
 
-/** Enumerate only regular top-level transcripts beside this hook's transcript. Never crosses into another Claude project directory. */
-export function readSiblingTranscriptInputs(input: unknown, options: { maxEntries?: number; maxFiles?: number; timeRemaining?: () => number } = {}): TranscriptInput[] {
+/** #846: the whole directory is enumerated up to this safety cap; a larger directory reports a truncated scan. */
+export const SIBLING_SCAN_CAP = 4096;
+interface SiblingEntry { name: string; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }
+export interface SiblingScanOptions {
+  /** Test seam: the entry cap. Defaults to SIBLING_SCAN_CAP and never exceeds it. */
+  maxEntries?: number; maxFiles?: number; timeRemaining?: () => number;
+  /** Called when the cap or the enumeration time stopped the listing before the directory ended. */
+  onTruncated?: () => void;
+  /** Test seam: the directory listing in enumeration order. Defaults to opendirSync. */
+  listing?: (directory: string) => Iterable<SiblingEntry>;
+}
+function* directoryEntries(directory: string): Generator<SiblingEntry> {
+  const reader = opendirSync(directory);
+  try { for (let entry = reader.readSync(); entry; entry = reader.readSync()) yield entry; }
+  finally { try { reader.closeSync(); } catch { /* The listing is read-only. */ } }
+}
+
+/**
+ * Enumerate only regular top-level transcripts beside this hook's transcript. Never crosses into another Claude project directory.
+ * #846: the newest transcripts are chosen from the whole directory, not from the first entries in readdir order. The loop does one
+ * lstat per name-filtered entry; realPath and the directory checks run only on the newest candidates until maxFiles pass. With a
+ * deadline, the first 32 entries stop only when no time is left; entries after them may use at most half of the time left when
+ * enumeration started, so the tail reads keep their budget.
+ */
+export function readSiblingTranscriptInputs(input: unknown, options: SiblingScanOptions = {}): TranscriptInput[] {
   const value = object(input);
   if (!value || typeof value.transcript_path !== "string" || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return [];
-  const requestedEntries = options.maxEntries ?? 32, requestedFiles = options.maxFiles ?? 8;
+  const requestedEntries = options.maxEntries ?? SIBLING_SCAN_CAP, requestedFiles = options.maxFiles ?? 8;
   if (!Number.isSafeInteger(requestedEntries) || requestedEntries < 1 || !Number.isSafeInteger(requestedFiles) || requestedFiles < 1) return [];
-  const maxEntries = Math.min(requestedEntries, 32), maxFiles = Math.min(requestedFiles, 8);
+  const maxEntries = Math.min(requestedEntries, SIBLING_SCAN_CAP), maxFiles = Math.min(requestedFiles, 8);
   let current: string, directory: string;
   try {
     if (lstatSync(value.transcript_path).isSymbolicLink()) return [];
@@ -72,13 +95,19 @@ export function readSiblingTranscriptInputs(input: unknown, options: { maxEntrie
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
   } catch { return []; }
-  let reader: ReturnType<typeof opendirSync> | undefined;
+  // The share is measured on the caller's own clock: enumeration stops once half of the time left at its start is used.
+  const timed = options.timeRemaining, floor = timed ? Math.max(0, timed()) / 2 : 0;
+  const enumerationLeft = () => timed ? timed() - floor : Infinity;
   const found: TranscriptInput[] = [];
+  let truncated = false;
   try {
-    reader = opendirSync(directory);
-    for (let count = 0; count < maxEntries; count++) {
-      if (options.timeRemaining && options.timeRemaining() <= 0) break;
-      const entry = reader.readSync(); if (!entry) break;
+    const entries = (options.listing ?? directoryEntries)(directory);
+    let count = 0;
+    for (const entry of entries) {
+      // #846 review: the first 32 entries keep the old rule (stop only when no time is left), so a small directory survives the same
+      // listing stall as before; only a longer listing is held to the enumeration share that protects the tail reads.
+      if (count >= maxEntries || (count < 32 ? (timed ? timed() : Infinity) : enumerationLeft()) <= 0) { truncated = true; break; }
+      count++;
       if (!entry.name.endsWith(".jsonl") || entry.isSymbolicLink() || entry.isDirectory()) continue;
       const rawSession = basename(entry.name, ".jsonl");
       if (!rawSession || rawSession === value.session_id || !captureSessionKey(rawSession)) continue;
@@ -86,14 +115,25 @@ export function readSiblingTranscriptInputs(input: unknown, options: { maxEntrie
       try {
         const named = lstatSync(candidate);
         if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1) continue;
-        const path = realPath(candidate);
-        if (path === current || dirname(path) !== directory) continue;
-        found.push({ transcript_path: path, session_id: rawSession, modified: named.mtimeMs });
+        found.push({ transcript_path: candidate, session_id: rawSession, modified: named.mtimeMs });
       } catch { /* A sibling that races enumeration is skipped. */ }
     }
   } catch { return []; }
-  finally { try { reader?.closeSync(); } catch { /* The listing is already bounded and read-only. */ } }
-  return found.sort((a, b) => b.modified - a.modified || a.transcript_path.localeCompare(b.transcript_path)).slice(0, maxFiles);
+  if (truncated) options.onTruncated?.();
+  found.sort((a, b) => b.modified - a.modified || a.transcript_path.localeCompare(b.transcript_path));
+  const out: TranscriptInput[] = [];
+  for (const sibling of found) {
+    if (out.length >= maxFiles) break;
+    try {
+      // Every returned file passes the same checks as before: still a single-link regular file, resolving inside this directory, not the current one.
+      const named = lstatSync(sibling.transcript_path);
+      if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1) continue;
+      const path = realPath(sibling.transcript_path);
+      if (path === current || dirname(path) !== directory) continue;
+      out.push({ ...sibling, transcript_path: path });
+    } catch { /* A sibling that races enumeration is skipped. */ }
+  }
+  return out;
 }
 
 /** SessionStart's bounded display projection. It reads only transcript tails and never opens or advances a cursor. */
@@ -101,13 +141,14 @@ export async function readSiblingRecapTails(input: unknown, options: {
   cwd: string; base: string; timeRemaining: () => number; screen: (value: unknown) => Promise<boolean>;
   isCurrentProject: (sourceCwd: string) => Promise<boolean>;
   maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number; policy?: StandalonePolicyOptions;
+  onTruncated?: () => void; listing?: SiblingScanOptions["listing"];
 }): Promise<TranscriptRecapCandidate[]> {
   const maxBytesPerFile = options.maxBytesPerFile ?? 64 * 1024;
   if (!Number.isSafeInteger(maxBytesPerFile) || maxBytesPerFile < 1 || maxBytesPerFile > 64 * 1024) return [];
   const started = performance.now(), remaining = () => Math.min(options.timeRemaining(), 30 - (performance.now() - started));
   const cwd = realPath(options.cwd), base = canonicalPath(options.base), paths = readSiblingTranscriptInputs(input, {
-    maxEntries: options.maxEntries ?? 32, maxFiles: options.maxFiles ?? 8,
-    timeRemaining: remaining,
+    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? 8,
+    timeRemaining: remaining, ...(options.onTruncated ? { onTruncated: options.onTruncated } : {}), ...(options.listing ? { listing: options.listing } : {}),
   });
   const policies = new Map<string, ReturnType<typeof createStandalonePolicy>>();
   const policyFor = (sourceCwd: string) => {
@@ -445,6 +486,7 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
 
 export interface SiblingTranscriptScanOptions extends Omit<Options, "maxReadBytes" | "sourceCwdFromTranscript" | "onSourceCwd"> {
   timeRemaining: () => number; maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number;
+  onTruncated?: () => void; listing?: SiblingScanOptions["listing"];
 }
 /** Stop/SessionEnd recovery: each sibling uses its own transcript key and cursor transaction; busy or unsafe siblings are deferred. */
 export async function scanSiblingTranscriptTails(input: unknown, options: SiblingTranscriptScanOptions): Promise<{ scanned: number; skipped: number; sourceCwds: string[] }> {
@@ -454,7 +496,8 @@ export async function scanSiblingTranscriptTails(input: unknown, options: Siblin
   if (!Number.isSafeInteger(requestedBytes) || requestedBytes < 1) return { scanned: 0, skipped: 0, sourceCwds: [] };
   const maxBytesPerFile = Math.min(requestedBytes, 64 * 1024);
   const transcripts = readSiblingTranscriptInputs(input, {
-    maxEntries: options.maxEntries ?? 32, maxFiles: options.maxFiles ?? 8, timeRemaining: remaining,
+    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? 8, timeRemaining: remaining,
+    ...(options.onTruncated ? { onTruncated: options.onTruncated } : {}), ...(options.listing ? { listing: options.listing } : {}),
   });
   const sourceCwds = new Set<string>();
   let scanned = 0, skipped = 0;

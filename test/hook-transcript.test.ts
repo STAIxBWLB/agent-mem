@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSiblingRecapTails, readSiblingTranscriptInputs, scanHookTranscriptTail, scanSiblingTranscriptTails, transcriptSummary, HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
 import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
@@ -523,4 +523,82 @@ test("#526: a summary that mentions amem: does not stop the continuation; a genu
   const progress = await scanHookTranscriptTail(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, workBudgetMs: 0, finishSummaries: true });
   expect(progress).toMatchObject({ offset: Buffer.byteLength(readFileSync(f.transcript)) }); expect(progress?.stopReason).toBeUndefined();
   expect((await f.drain()).map(row => row.event).sort()).toEqual(["Compact", "Recap", "Title"]);
+});
+
+// #846: the newest siblings come from the whole directory, not its first 32 entries in readdir order.
+import { utimesSync } from "node:fs";
+function crowdedDirectory(f: ReturnType<typeof fixture>, decoys = 40) {
+  const directory = dirname(f.transcript), old = new Date(Date.now() - 86400000);
+  for (let index = 0; index < 3; index++) mkdirSync(join(directory, `subdir-${index}`));
+  for (let index = 0; index < decoys; index++) {
+    const path = join(directory, `aaa-decoy-${String(index).padStart(3, "0")}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: `old decoy recap ${index}` }) + "\n");
+    utimesSync(path, old, old);
+  }
+  const newestId = "zzz-newest-sibling", newest = join(directory, `${newestId}.jsonl`);
+  writeFileSync(newest, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 5000).toISOString(), cwd: f.cwd, content: "newest sibling recap" }) + "\n");
+  // Enumeration order is controlled: subdirectories and every decoy come first, the newest transcript last (position > 32).
+  const names = readdirSync(directory).filter(name => name !== `${newestId}.jsonl`).sort().concat(`${newestId}.jsonl`);
+  const listing = (dir: string) => names.map(name => { const stat = lstatSync(join(dir, name)); return { name, isFile: () => stat.isFile(), isDirectory: () => stat.isDirectory(), isSymbolicLink: () => stat.isSymbolicLink() }; });
+  return { directory, newestId, newest, listing, names };
+}
+
+test("#846: the newest sibling enumerated after position 32 is chosen, through the listing and the SessionStart display", async () => {
+  const f = fixture(), crowd = crowdedDirectory(f);
+  expect(crowd.names.indexOf(`${crowd.newestId}.jsonl`)).toBeGreaterThan(32);
+  let truncated = false;
+  const listed = readSiblingTranscriptInputs(f.input, { listing: crowd.listing, onTruncated: () => { truncated = true; } });
+  expect(listed).toHaveLength(8);
+  expect(listed[0]!.session_id).toBe(crowd.newestId);
+  expect(truncated).toBe(false);
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => sourceCwd === f.cwd, listing: crowd.listing });
+  expect(rows.some(row => row.excerpt === "newest sibling recap")).toBe(true);
+});
+
+test("#846: Stop/SessionEnd sibling recovery also scans the newest sibling past position 32", async () => {
+  const f = fixture(), crowd = crowdedDirectory(f);
+  await scanSiblingTranscriptTails(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000, listing: crowd.listing });
+  expect((await f.drain()).map(row => row.excerpt)).toContain("newest sibling recap");
+});
+
+test("#846: a capped or timed-out listing returns what it found and reports truncation; a complete one does not", () => {
+  const f = fixture(), crowd = crowdedDirectory(f, 12);
+  let truncated = 0;
+  const capped = readSiblingTranscriptInputs(f.input, { listing: crowd.listing, maxEntries: 10, onTruncated: () => { truncated++; } });
+  expect(truncated).toBe(1); expect(capped.length).toBeGreaterThan(0); expect(capped.length).toBeLessThanOrEqual(8);
+  let clock = 10;
+  const timed = readSiblingTranscriptInputs(f.input, { listing: dir => { const all = crowd.listing(dir); return (function* () { for (const entry of all) { clock -= 1; yield entry; } })(); },
+    timeRemaining: () => clock, onTruncated: () => { truncated++; } });
+  expect(truncated).toBe(2); expect(timed.length).toBeLessThanOrEqual(8);
+  readSiblingTranscriptInputs(f.input, { listing: crowd.listing, onTruncated: () => { truncated++; } });
+  expect(truncated).toBe(2);
+});
+
+test("#846: symlinked, hard-linked, other-directory and current transcripts are never returned from a crowded directory", () => {
+  const f = fixture(), crowd = crowdedDirectory(f, 4), other = join(f.root, "elsewhere"); mkdirSync(other);
+  const target = join(other, "outside-session.jsonl"); writeFileSync(target, "");
+  symlinkSync(target, join(crowd.directory, "linked-session.jsonl"));
+  const { linkSync } = require("node:fs"); linkSync(join(crowd.directory, "aaa-decoy-000.jsonl"), join(other, "hard-link.jsonl"));
+  const listed = readSiblingTranscriptInputs(f.input, {});
+  const names = listed.map(item => item.session_id);
+  expect(names).not.toContain("linked-session"); expect(names).not.toContain("aaa-decoy-000"); expect(names).not.toContain(f.id);
+  expect(listed.every(item => dirname(item.transcript_path) === realpathSync(crowd.directory))).toBe(true);
+});
+
+test("#846 review: a small directory whose listing stalls past half the budget still returns its sibling; a long listing is cut by the share", () => {
+  const f = fixture(), crowd = crowdedDirectory(f, 3);
+  // The listing stalls before its first entry for longer than half of a fixed budget (simulated clock: 20 of 30 left).
+  let clock = 30, truncated = 0;
+  const stalled = readSiblingTranscriptInputs(f.input, { listing: dir => { const all = crowd.listing(dir); return (function* () { clock = 10; yield* all; })(); },
+    timeRemaining: () => clock, onTruncated: () => { truncated++; } });
+  expect(stalled.map(item => item.session_id)).toContain(crowd.newestId);
+  expect(truncated).toBe(0);
+  // Past 32 entries the share applies: a listing of 40+ entries that has used more than half of the budget stops there.
+  const g = fixture(), long = crowdedDirectory(g, 40);
+  let time = 30;
+  const cut = readSiblingTranscriptInputs(g.input, { listing: dir => { const all = long.listing(dir); return (function* () { let n = 0; for (const entry of all) { if (++n === 33) time = 10; yield entry; } })(); },
+    timeRemaining: () => time, onTruncated: () => { truncated++; } });
+  expect(truncated).toBe(1);
+  expect(cut.map(item => item.session_id)).not.toContain(long.newestId);
 });
