@@ -114,15 +114,15 @@ test("hookMain accepts Gemini BeforeAgent and rejects Gemini SessionStart", asyn
     JSON.stringify({ sessionId: "gemini-native", projectHash: "h".repeat(64), startTime: new Date().toISOString(), kind: "main" }),
     JSON.stringify({ $set: { messages: [{ id: "setup", type: "user", content: [{ text: "<session_context>host setup</session_context>" }] }] } }),
   ].join("\n") + "\n");
-  const result = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "prompt is not captured" }, {}, "gemini");
+  const result = f.runFunctional("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "prompt is not captured" }, {}, 2000, "gemini");
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout.toString())).toMatchObject({ hookSpecificOutput: { hookEventName: "BeforeAgent" } });
-  expect(f.run("SessionStart", { source: "startup" }, {}, "gemini").stdout.toString()).toBe("");
-  const malformed = f.run("BeforeAgent", "{", {}, "gemini");
+  expect(f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, "gemini").stdout.toString()).toBe("");
+  const malformed = f.runFunctional("BeforeAgent", "{", {}, 2000, "gemini");
   expect(malformed.exitCode).toBe(0); expect(malformed.stdout.toString()).toBe("");
-  const oversized = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "x".repeat(70 * 1024) }, {}, "gemini");
+  const oversized = f.runFunctional("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "x".repeat(70 * 1024) }, {}, 2000, "gemini");
   expect(oversized.exitCode).toBe(0); expect(oversized.stdout.toString()).toBe("");
-  const missing = f.run("BeforeAgent", { session_id: "gemini-native", transcript_path: join(f.root, "missing.jsonl"), timestamp: new Date().toISOString(), prompt: "prompt" }, {}, "gemini");
+  const missing = f.runFunctional("BeforeAgent", { session_id: "gemini-native", transcript_path: join(f.root, "missing.jsonl"), timestamp: new Date().toISOString(), prompt: "prompt" }, {}, 2000, "gemini");
   expect(missing.exitCode).toBe(0); expect(missing.stdout.toString()).toBe("");
   const expired = f.runFunctional("BeforeAgent", { session_id: "gemini-native", transcript_path: transcript, timestamp: new Date().toISOString(), prompt: "prompt" }, {}, 1, "gemini");
   expect(expired.exitCode).toBe(0); expect(expired.stdout.toString()).toBe("");
