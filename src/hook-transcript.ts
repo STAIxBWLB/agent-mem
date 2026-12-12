@@ -5,7 +5,7 @@ import { assertFormatFloor } from "./memory/formats.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync } from "node:fs";
-import { basename, dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { configuredPolicyOptions, recordsEnabled } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
@@ -35,6 +35,42 @@ function transcriptCwd(row: Record<string, unknown>): string | undefined {
   const cwd = row.cwd;
   return typeof cwd === "string" && cwd.length <= 4096 && isAbsolute(cwd) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(cwd) ? cwd : undefined;
 }
+function hasDotSegment(path: string): boolean { return path.split(sep).some(segment => segment === "." || segment === ".."); }
+function repositoryRootMarker(root: string): boolean {
+  try {
+    const directory = lstatSync(root), marker = lstatSync(join(root, ".git"));
+    return directory.isDirectory() && !directory.isSymbolicLink() && !marker.isSymbolicLink() && (marker.isFile() || marker.isDirectory());
+  } catch { return false; }
+}
+function resolveRemovedWorktreeCwd(recordedCwd: string, timeRemaining?: () => number): { root: string; cwd: string } | undefined {
+  if (!isAbsolute(recordedCwd) || hasDotSegment(recordedCwd)) return;
+  const missing: string[] = [];
+  let ancestor = recordedCwd, canonicalAncestor: string | undefined;
+  while (canonicalAncestor === undefined) {
+    if (timeRemaining && timeRemaining() <= 0) return;
+    try { lstatSync(ancestor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
+      const parent = dirname(ancestor), segment = basename(ancestor);
+      if (parent === ancestor || !segment) return;
+      missing.unshift(segment);
+      ancestor = parent;
+      continue;
+    }
+    try { canonicalAncestor = realPath(ancestor); } catch { return; }
+    let stat: ReturnType<typeof lstatSync>;
+    try { stat = lstatSync(canonicalAncestor); } catch { return; }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+  }
+  if (timeRemaining && timeRemaining() <= 0) return;
+  let root: string;
+  if (missing.length >= 2 && missing[0] === ".worktrees") root = canonicalAncestor;
+  else if (missing.length >= 1 && basename(canonicalAncestor) === ".worktrees") root = dirname(canonicalAncestor);
+  else return;
+  if (timeRemaining && timeRemaining() <= 0) return;
+  if (!repositoryRootMarker(root) || timeRemaining && timeRemaining() <= 0) return;
+  return { root, cwd: join(canonicalAncestor, ...missing) };
+}
 function transcriptCwdFromLine(line: string): string | undefined {
   if (!line.includes('"cwd"')) return;
   let depth = 0;
@@ -60,7 +96,7 @@ export interface TranscriptRecapCandidate { event: "Recap"; at: string; session:
 
 /** #846: the whole directory is enumerated up to this safety cap; a larger directory reports a truncated scan. */
 export const SIBLING_SCAN_CAP = 4096;
-const SIBLING_RECAP_SCAN_BYTES = 4 * 1024 * 1024;
+export const SIBLING_RECAP_SCAN_BYTES = 16 * 1024 * 1024;
 const SIBLING_RECAP_CHUNK_BYTES = 256 * 1024;
 const SIBLING_RECAP_LINE_BYTES = 64 * 1024;
 const SIBLING_RECAP_MARKER = Buffer.from('"away_summary"');
@@ -224,11 +260,28 @@ export async function readSiblingRecapTails(input: unknown, options: {
           let raw: unknown;
           try { raw = JSON.parse(line); } catch { continue; }
           const screenedLine = Buffer.from(bytes.subarray(lineStartIndex, newline + 1));
-          let sourceCwd: string;
-          try { sourceCwd = realPath(summary.cwd); } catch { continue; }
+          const recordedCwd = summary.cwd;
+          if (!isAbsolute(recordedCwd) || hasDotSegment(recordedCwd)) continue;
+          let exists = false;
+          try { lstatSync(recordedCwd); exists = true; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue; }
+          let sourceCwd: string, removedCwd: { root: string; cwd: string } | undefined;
+          if (exists) {
+            try { sourceCwd = realPath(recordedCwd); } catch { continue; }
+          } else {
+            removedCwd = resolveRemovedWorktreeCwd(recordedCwd, remaining);
+            if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+            if (!removedCwd) continue;
+            sourceCwd = removedCwd.root;
+          }
           const sourcePolicy = policyFor(sourceCwd);
-          const pathAllowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: sourceCwd });
-          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          let pathAllowed = true;
+          for (const screenedCwd of new Set(removedCwd ? [sourceCwd, recordedCwd, removedCwd.cwd] : [sourceCwd])) {
+            const allowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: screenedCwd });
+            if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+            if (!allowed) { pathAllowed = false; break; }
+          }
+          if (timedOut) break;
           if (!pathAllowed) continue;
           const sourceAllowed = await sourcePolicy.screen(raw);
           if (remaining() <= 0) { markTruncated(); timedOut = true; break; }

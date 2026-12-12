@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSiblingRecapTails, readSiblingTranscriptInputs, scanHookTranscriptTail, scanSiblingTranscriptTails, transcriptSummary, HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
 import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
@@ -31,6 +31,22 @@ function fixture() {
   return { ...f, transcript, id, input, scan, add, drain };
 }
 const at = new Date().toISOString();
+const recapLine = (cwd: string, content: string, timestamp = at) => JSON.stringify({ type: "system", subtype: "away_summary", timestamp, cwd, content });
+function writeRealisticTranscript(path: string, size: number): void {
+  const row = Buffer.from(`${JSON.stringify({ type: "assistant", timestamp: at, message: { id: "bounded-transcript-row", role: "assistant", content: [{ type: "text", text: "ordinary transcript content ".repeat(24) }] } })}\n`);
+  const rowsPerChunk = Math.max(1, Math.floor((64 * 1024) / row.length)), chunk = Buffer.alloc(row.length * rowsPerChunk);
+  for (let offset = 0; offset < chunk.length; offset += row.length) row.copy(chunk, offset);
+  const fd = openSync(path, "w", 0o600);
+  try {
+    let offset = 0;
+    while (offset < size) {
+      const length = Math.min(chunk.length, size - offset);
+      let written = 0;
+      while (written < length) written += writeSync(fd, chunk, written, length - written, offset + written);
+      offset += length;
+    }
+  } finally { closeSync(fd); }
+}
 const recordAssistant = (id: string | undefined, text: string, extra: Record<string, unknown> = {}) => ({
   type: "assistant", timestamp: at, message: { id, role: "assistant", content: [{ type: "text", text }] }, ...extra,
 });
@@ -146,23 +162,149 @@ test("#846 follow-up: current transcript symlinks, including dangling links, sti
   expect(readSiblingTranscriptInputs({ ...f.input, transcript_path: dangling })).toEqual([]);
 });
 
-test("#846 follow-up: the display scan finds a recap about 1.6 MB back and stops at the 4 MiB window", async () => {
-  const f = fixture(), directory = dirname(f.transcript), nearId = "recap-1-6mib-before-end", nearPath = join(directory, nearId + ".jsonl");
-  const near = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "recap about 1.6 MB before end" });
-  const longLine = JSON.stringify({ type: "assistant", content: "x".repeat(1_600_000) });
+test("#846 follow-up: the display scan finds a recap 8.6 MiB back and stops at the 16 MiB window", async () => {
+  const f = fixture(), directory = dirname(f.transcript), nearId = "recap-8-6mib-before-end", nearPath = join(directory, nearId + ".jsonl");
+  const near = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "recap about 8.6 MiB before end" });
+  const longLine = JSON.stringify({ type: "assistant", content: "x".repeat(8 * 1024 * 1024 + 600 * 1024) });
   writeFileSync(nearPath, near + "\n" + longLine + "\n");
   const nearRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
-  expect(nearRows.some(row => row.session === captureSessionKey(nearId) && row.excerpt === "recap about 1.6 MB before end")).toBe(true);
+  expect(nearRows.some(row => row.session === captureSessionKey(nearId) && row.excerpt === "recap about 8.6 MiB before end")).toBe(true);
 
-  const g = fixture(), farId = "recap-over-4mib-before-end", farPath = join(dirname(g.transcript), farId + ".jsonl");
-  const far = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: g.cwd, content: "recap beyond 4 MiB" });
-  const farLine = JSON.stringify({ type: "assistant", content: "x".repeat(4 * 1024 * 1024 + 1024) });
+  const g = fixture(), farId = "recap-over-16mib-before-end", farPath = join(dirname(g.transcript), farId + ".jsonl");
+  const far = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: g.cwd, content: "recap beyond 16 MiB" });
+  const farLine = JSON.stringify({ type: "assistant", content: "x".repeat(16 * 1024 * 1024 + 1024) });
   writeFileSync(farPath, far + "\n" + farLine + "\n");
   let truncated = false;
   const farRows = await readSiblingRecapTails(g.input, { cwd: g.cwd, base: g.base, timeRemaining: () => 1000, screen: async () => true,
     isCurrentProject: async sourceCwd => sourceCwd === g.cwd, onTruncated: () => { truncated = true; } });
   expect(farRows.some(row => row.session === captureSessionKey(farId))).toBe(false);
   expect(truncated).toBe(false);
+});
+
+test("#846 follow-up: removed worktree recaps resolve to their repository root, even after .worktrees is removed", async () => {
+  const f = fixture(), worktrees = join(f.cwd, ".worktrees"), first = join(worktrees, "removed-first"), second = join(worktrees, "removed-second"),
+    currentWorktree = join(worktrees, "current-worktree"), third = join(worktrees, "removed-with-parent"),
+    firstTranscript = join(dirname(f.transcript), "removed-worktree-first.jsonl"),
+    otherCurrentTranscript = join(currentWorktree, "current-transcript.jsonl"),
+    secondTranscript = join(currentWorktree, "removed-worktree-second.jsonl"),
+    thirdTranscript = join(dirname(f.transcript), "removed-worktree-third.jsonl");
+  mkdirSync(first, { recursive: true }); mkdirSync(second, { recursive: true }); mkdirSync(currentWorktree, { recursive: true }); mkdirSync(third, { recursive: true });
+  writeFileSync(join(first, ".git"), "gitdir: ../../.git/worktrees/removed-first\n");
+  writeFileSync(join(second, ".git"), "gitdir: ../../.git/worktrees/removed-second\n");
+  writeFileSync(join(currentWorktree, ".git"), "gitdir: ../../.git/worktrees/current-worktree\n");
+  writeFileSync(join(third, ".git"), "gitdir: ../../.git/worktrees/removed-with-parent\n");
+  writeFileSync(otherCurrentTranscript, "");
+  writeFileSync(firstTranscript, `${recapLine(first, "recap from removed worktree one")}\n`);
+  writeFileSync(secondTranscript, `${recapLine(second, "recap from removed worktree two", new Date(Date.parse(at) + 1000).toISOString())}\n`);
+  const projectRoots: string[] = [];
+  rmSync(first, { recursive: true });
+  const namedWorktreeRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectRoots.push(sourceCwd); return sourceCwd === f.cwd; } });
+  expect(namedWorktreeRows.map(row => row.excerpt)).toEqual(["recap from removed worktree one"]);
+  expect(namedWorktreeRows.every(row => row.cwd === f.cwd)).toBe(true);
+  expect(projectRoots).toEqual([f.cwd]);
+
+  rmSync(second, { recursive: true });
+  projectRoots.length = 0;
+  const worktreeInput = { ...f.input, cwd: currentWorktree, transcript_path: otherCurrentTranscript, session_id: "current-worktree-session" };
+  const otherWorktreeRows = await readSiblingRecapTails(worktreeInput, { cwd: currentWorktree, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectRoots.push(sourceCwd); return sourceCwd === f.cwd; } });
+  expect(otherWorktreeRows.map(row => row.excerpt)).toEqual(["recap from removed worktree two"]);
+  expect(otherWorktreeRows.every(row => row.cwd === f.cwd)).toBe(true);
+  expect(projectRoots).toEqual([f.cwd]);
+
+  writeFileSync(thirdTranscript, `${recapLine(third, "recap from worktree after parent removal", new Date(Date.parse(at) + 2000).toISOString())}\n`);
+  rmSync(worktrees, { recursive: true });
+  projectRoots.length = 0;
+  const removedWorktreesRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectRoots.push(sourceCwd); return sourceCwd === f.cwd; } });
+  expect(removedWorktreesRows.map(row => row.excerpt)).toEqual(["recap from worktree after parent removal", "recap from removed worktree one"]);
+  expect(removedWorktreesRows.every(row => row.cwd === f.cwd)).toBe(true);
+  expect(projectRoots).toEqual([f.cwd, f.cwd]);
+});
+
+test("#846 follow-up: removed worktree paths reject nested repositories, dangling names, and removed subdirectories", async () => {
+  const f = fixture(), worktrees = join(f.cwd, ".worktrees"), nestedParent = join(f.cwd, "sub"), existingWorktree = join(worktrees, "still-present"),
+    dangling = join(worktrees, "dangling-name"), missingSubdirectory = join(existingWorktree, "removed-child"), ordinary = join(f.root, "ordinary-directory"),
+    symlinkGitRoot = join(f.root, "symlink-git-marker"), missingRoot = join(f.root, "absent-root", ".worktrees", "missing"), rawDotPath = `${f.cwd}/../project/.worktrees/dot-segment`;
+  mkdirSync(nestedParent);
+  mkdirSync(worktrees);
+  symlinkSync(join(worktrees, "absent-target"), dangling);
+  mkdirSync(existingWorktree, { recursive: true });
+  writeFileSync(join(existingWorktree, ".git"), "gitdir: ../../.git/worktrees/still-present\n");
+  mkdirSync(missingSubdirectory);
+  rmSync(missingSubdirectory, { recursive: true });
+  mkdirSync(ordinary);
+  mkdirSync(symlinkGitRoot);
+  symlinkSync(join(f.cwd, ".git"), join(symlinkGitRoot, ".git"), "dir");
+  const rejectedPaths = [join(nestedParent, ".worktrees", "x"), dangling, missingSubdirectory,
+    join(ordinary, ".worktrees", "name"), missingRoot, rawDotPath, join(symlinkGitRoot, ".worktrees", "name")];
+  const sibling = join(dirname(f.transcript), "removed-worktree-refusals.jsonl");
+  writeFileSync(sibling, rejectedPaths.map((path, index) => recapLine(path, `must refuse removed path ${index}`, new Date(Date.parse(at) + index * 1000).toISOString())).join("\n") + "\n");
+  const projectChecks: string[] = [];
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectChecks.push(sourceCwd); return true; } });
+  expect(rows).toEqual([]);
+  expect(projectChecks).toEqual([]);
+});
+
+test("#846 follow-up: a symlinked ancestor resolves to the other repository before project refusal", async () => {
+  const f = fixture(), foreignRoot = join(f.root, "foreign-repository"), foreignWorktrees = join(foreignRoot, ".worktrees"), alias = join(f.cwd, ".worktrees", "foreign-alias"),
+    recorded = join(alias, "removed-name"), transcript = join(dirname(f.transcript), "foreign-worktree-alias.jsonl");
+  mkdirSync(join(foreignRoot, ".git"), { recursive: true });
+  mkdirSync(foreignWorktrees);
+  mkdirSync(join(f.cwd, ".worktrees"), { recursive: true });
+  symlinkSync(foreignWorktrees, alias, "dir");
+  writeFileSync(transcript, `${recapLine(recorded, "foreign worktree recap")}\n`);
+  const projectChecks: string[] = [];
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectChecks.push(sourceCwd); return sourceCwd === f.cwd; } });
+  expect(rows).toEqual([]);
+  expect(projectChecks).toEqual([foreignRoot]);
+});
+
+test("#846 follow-up: removed worktree screening covers root, raw alias, and canonical path", async () => {
+  const f = fixture(), worktrees = join(f.cwd, ".worktrees"), alias = join(f.cwd, "worktree-alias"), recorded = join(alias, "removed-name"), canonical = join(worktrees, "removed-name"),
+    transcript = join(dirname(f.transcript), "removed-worktree-alias.jsonl");
+  mkdirSync(worktrees);
+  symlinkSync(worktrees, alias, "dir");
+  writeFileSync(transcript, `${recapLine(recorded, "aliased worktree recap")}\n`);
+  const screened: unknown[] = [];
+  const policy = { host: { screen: async (value: unknown) => { screened.push(value); return true; } } };
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, policy,
+    isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  const pathScreens = screened.filter((value): value is { cwd: string } => typeof value === "object" && value !== null && "cwd" in value && "transcript_path" in value);
+  expect(rows).toMatchObject([{ cwd: f.cwd, excerpt: "aliased worktree recap" }]);
+  expect(pathScreens.map(value => value.cwd)).toEqual([f.cwd, recorded, canonical]);
+
+  const deniedPolicy = { host: { screen: async (value: unknown) => !(typeof value === "object" && value !== null && "cwd" in value && value.cwd === recorded) } };
+  const denied = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, policy: deniedPolicy,
+    isCurrentProject: async () => true });
+  expect(denied).toEqual([]);
+
+  const deniedByPath = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    policy: { denyPaths: ["removed-name"] }, isCurrentProject: async () => true });
+  expect(deniedByPath).toEqual([]);
+});
+
+test("#846 follow-up: injected time budget marks an eight-file large-tail scan partial", async () => {
+  const f = fixture(), directory = dirname(f.transcript), size = 16 * 1024 * 1024;
+  for (let index = 0; index < 8; index++) writeRealisticTranscript(join(directory, `large-sibling-${index}.jsonl`), size);
+  let callsUntilDeadline = Number.POSITIVE_INFINITY, listingCalls = 0, truncated = false;
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, maxBytesPerFile: size, timeRemaining: () => {
+    if (callsUntilDeadline === Number.POSITIVE_INFINITY) return 1000;
+    callsUntilDeadline--;
+    return callsUntilDeadline >= 0 ? 1 : 0;
+  }, screen: async value => {
+    if (!listingCalls && typeof value === "object" && value !== null && "transcript_path" in value) {
+      listingCalls++;
+      callsUntilDeadline = 2;
+    }
+    return true;
+  }, isCurrentProject: async () => true, onTruncated: () => { truncated = true; } });
+  expect(rows).toEqual([]);
+  expect(truncated).toBe(true);
+  expect(listingCalls).toBe(1);
 });
 
 test("#846 follow-up: a recap marker split across chunk boundaries is found", async () => {
@@ -238,7 +380,7 @@ test("#846 follow-up: a live append preserves a complete recap, while replacemen
   expect(truncatedRows.some(row => row.session === captureSessionKey(truncatedId))).toBe(false);
 });
 
-test("sibling listing clamps to eight files and SessionStart reads recaps within its 4 MiB window", async () => {
+test("sibling listing clamps to eight files and SessionStart reads recaps within its 16 MiB window", async () => {
   const f = fixture(), directory = dirname(f.transcript);
   for (let index = 0; index < 10; index++) writeFileSync(join(directory, `bounded-sibling-${index}.jsonl`), "");
   expect(readSiblingTranscriptInputs(f.input, { maxEntries: 128, maxFiles: 32 })).toHaveLength(8);
