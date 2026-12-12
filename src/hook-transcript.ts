@@ -60,6 +60,10 @@ export interface TranscriptRecapCandidate { event: "Recap"; at: string; session:
 
 /** #846: the whole directory is enumerated up to this safety cap; a larger directory reports a truncated scan. */
 export const SIBLING_SCAN_CAP = 4096;
+const SIBLING_RECAP_SCAN_BYTES = 4 * 1024 * 1024;
+const SIBLING_RECAP_CHUNK_BYTES = 256 * 1024;
+const SIBLING_RECAP_LINE_BYTES = 64 * 1024;
+const SIBLING_RECAP_MARKER = Buffer.from('"away_summary"');
 interface SiblingEntry { name: string; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }
 export interface SiblingScanOptions {
   /** Test seam: the entry cap. Defaults to SIBLING_SCAN_CAP and never exceeds it. */
@@ -84,14 +88,23 @@ function* directoryEntries(directory: string): Generator<SiblingEntry> {
  */
 export function readSiblingTranscriptInputs(input: unknown, options: SiblingScanOptions = {}): TranscriptInput[] {
   const value = object(input);
-  if (!value || typeof value.transcript_path !== "string" || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return [];
+  if (!value || typeof value.transcript_path !== "string" || !value.transcript_path || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return [];
   const requestedEntries = options.maxEntries ?? SIBLING_SCAN_CAP, requestedFiles = options.maxFiles ?? 8;
   if (!Number.isSafeInteger(requestedEntries) || requestedEntries < 1 || !Number.isSafeInteger(requestedFiles) || requestedFiles < 1) return [];
   const maxEntries = Math.min(requestedEntries, SIBLING_SCAN_CAP), maxFiles = Math.min(requestedFiles, 8);
   let current: string, directory: string;
   try {
-    if (lstatSync(value.transcript_path).isSymbolicLink()) return [];
+    const transcript = lstatSync(value.transcript_path);
+    if (transcript.isSymbolicLink()) return [];
     current = realPath(value.transcript_path); directory = dirname(current);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+    try {
+      directory = realPath(dirname(value.transcript_path));
+      current = join(directory, basename(value.transcript_path));
+    } catch { return []; }
+  }
+  try {
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
   } catch { return []; }
@@ -142,14 +155,20 @@ export async function readSiblingRecapTails(input: unknown, options: {
   isCurrentProject: (sourceCwd: string) => Promise<boolean>;
   maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number; policy?: StandalonePolicyOptions;
   onTruncated?: () => void; listing?: SiblingScanOptions["listing"];
+  /** Test seam: mutate a candidate file after its screens and project check, before final byte/identity verification. */
+  afterRead?: () => void;
 }): Promise<TranscriptRecapCandidate[]> {
-  const maxBytesPerFile = options.maxBytesPerFile ?? 64 * 1024;
-  if (!Number.isSafeInteger(maxBytesPerFile) || maxBytesPerFile < 1 || maxBytesPerFile > 64 * 1024) return [];
+  const maxBytesPerFile = options.maxBytesPerFile ?? SIBLING_RECAP_SCAN_BYTES;
+  if (!Number.isSafeInteger(maxBytesPerFile) || maxBytesPerFile < 1 || maxBytesPerFile > SIBLING_RECAP_SCAN_BYTES) return [];
   const started = performance.now(), remaining = () => Math.min(options.timeRemaining(), 30 - (performance.now() - started));
+  let truncated = false, timedOut = false;
+  const markTruncated = () => { if (!truncated) { truncated = true; options.onTruncated?.(); } };
   const cwd = realPath(options.cwd), base = canonicalPath(options.base), paths = readSiblingTranscriptInputs(input, {
     ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? 8,
-    timeRemaining: remaining, ...(options.onTruncated ? { onTruncated: options.onTruncated } : {}), ...(options.listing ? { listing: options.listing } : {}),
+    timeRemaining: remaining, onTruncated: markTruncated, ...(options.listing ? { listing: options.listing } : {}),
   });
+  // One chunk plus one maximum-line overlap finds boundary-split markers without allocating by file size.
+  const bytes = Buffer.alloc(SIBLING_RECAP_CHUNK_BYTES + SIBLING_RECAP_LINE_BYTES + 1), decoder = new TextDecoder("utf-8", { fatal: true });
   const policies = new Map<string, ReturnType<typeof createStandalonePolicy>>();
   const policyFor = (sourceCwd: string) => {
     let policy = policies.get(sourceCwd);
@@ -157,48 +176,92 @@ export async function readSiblingRecapTails(input: unknown, options: {
     return policy;
   };
   const candidates = new Map<string, TranscriptRecapCandidate>();
-  for (const sibling of paths) {
-    if (remaining() <= 0) break;
+  for (let siblingIndex = 0; siblingIndex < paths.length; siblingIndex++) {
+    if (remaining() <= 0) { markTruncated(); break; }
+    const sibling = paths[siblingIndex]!;
     let fd: number | undefined;
     try {
-      if (!await options.screen({ transcript_path: sibling.transcript_path }) || remaining() <= 0) continue;
-      fd = openSync(sibling.transcript_path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const stat = fstatSync(fd), named = lstatSync(sibling.transcript_path);
-      if (!stat.isFile() || stat.nlink !== 1 || named.isSymbolicLink() || stat.dev !== named.dev || stat.ino !== named.ino) continue;
-      const offset = Math.max(0, stat.size - maxBytesPerFile), bytes = Buffer.alloc(stat.size - offset);
-      const length = readSync(fd, bytes, 0, bytes.length, offset), after = fstatSync(fd), live = lstatSync(sibling.transcript_path);
-      if (length !== bytes.length || after.size !== stat.size || after.dev !== stat.dev || after.ino !== stat.ino
-        || live.dev !== stat.dev || live.ino !== stat.ino || realPath(sibling.transcript_path) !== sibling.transcript_path) continue;
-      let start = 0;
-      if (offset > 0) {
-        const firstNewline = bytes.indexOf(10);
-        if (firstNewline < 0) continue;
-        start = firstNewline + 1;
+      if (!await options.screen({ transcript_path: sibling.transcript_path })) {
+        if (remaining() <= 0) { markTruncated(); timedOut = true; }
+        if (timedOut) break;
+        continue;
       }
-      while (start < length && remaining() > 0) {
-        const newline = bytes.indexOf(10, start);
-        if (newline < 0) break; // A partial final JSONL line is never displayed.
-        let line: string;
-        try { line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline)); }
-        catch { start = newline + 1; continue; }
-        let summary: ReturnType<typeof transcriptSummary>;
-        try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not display data. */ }
-        if (summary?.event === "Recap" && !summary.subagent && summary.at && summary.cwd) {
+      if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+      fd = openSync(sibling.transcript_path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const initial = fstatSync(fd), named = lstatSync(sibling.transcript_path);
+      if (!initial.isFile() || initial.nlink !== 1 || named.isSymbolicLink() || !named.isFile()
+        || named.nlink !== 1 || initial.dev !== named.dev || initial.ino !== named.ino) continue;
+      const scanStart = Math.max(0, initial.size - maxBytesPerFile);
+      let chunkEnd = initial.size, foundForSibling = false;
+      while (chunkEnd > scanStart && !foundForSibling) {
+        if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+        const chunkStart = Math.max(scanStart, chunkEnd - SIBLING_RECAP_CHUNK_BYTES);
+        // Own newline offsets only within this chunk; the overlap supplies a complete preceding line when it crosses a boundary.
+        const readStart = Math.max(scanStart, chunkStart - SIBLING_RECAP_LINE_BYTES - 1);
+        const readLength = chunkEnd - readStart;
+        const length = readSync(fd, bytes, 0, readLength, readStart);
+        if (length !== readLength) break;
+        for (let newline = bytes.lastIndexOf(10, length - 1); newline >= 0; newline = newline === 0 ? -1 : bytes.lastIndexOf(10, newline - 1)) {
+          const newlineOffset = readStart + newline;
+          if (newlineOffset < chunkStart || newlineOffset >= chunkEnd) continue;
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          const previousNewline = newline === 0 ? -1 : bytes.lastIndexOf(10, newline - 1), lineStartIndex = previousNewline + 1;
+          const lineLength = newline - lineStartIndex;
+          const lineStart = readStart + lineStartIndex;
+          // Oversized and scan-window-edge lines are intentional limits, not a timed-out scan.
+          if (lineLength > SIBLING_RECAP_LINE_BYTES || lineStart < scanStart
+            || previousNewline < 0 && lineStart !== 0) continue;
+          const lineBytes = bytes.subarray(lineStartIndex, newline);
+          if (lineBytes.indexOf(SIBLING_RECAP_MARKER) < 0) continue;
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          let line: string;
+          try { line = decoder.decode(lineBytes); } catch { continue; }
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          let summary: ReturnType<typeof transcriptSummary>;
+          try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not display data. */ }
+          if (summary?.event !== "Recap" || summary.subagent || !summary.at || !summary.cwd) continue;
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          let raw: unknown;
+          try { raw = JSON.parse(line); } catch { continue; }
+          const screenedLine = Buffer.from(bytes.subarray(lineStartIndex, newline + 1));
           let sourceCwd: string;
-          try { sourceCwd = realPath(summary.cwd); } catch { start = newline + 1; continue; }
-          const sourcePolicy = policyFor(sourceCwd), raw = JSON.parse(line);
-          const allowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: sourceCwd })
-            && await sourcePolicy.screen(raw) && await options.screen(raw);
-          if (allowed && remaining() > 0 && await options.isCurrentProject(sourceCwd) && remaining() > 0) {
-            const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: summary.text, cwd: sourceCwd };
-            const prior = candidates.get(candidate.session);
-            if (!prior || Date.parse(candidate.at) > Date.parse(prior.at)) candidates.set(candidate.session, candidate);
+          try { sourceCwd = realPath(summary.cwd); } catch { continue; }
+          const sourcePolicy = policyFor(sourceCwd);
+          const pathAllowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: sourceCwd });
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          if (!pathAllowed) continue;
+          const sourceAllowed = await sourcePolicy.screen(raw);
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          if (!sourceAllowed) continue;
+          const displayAllowed = await options.screen(raw);
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          if (!displayAllowed) continue;
+          const projectAllowed = await options.isCurrentProject(sourceCwd);
+          if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          if (!projectAllowed) continue;
+
+          options.afterRead?.();
+          const reread = readSync(fd, bytes, 0, screenedLine.length, lineStart);
+          if (reread !== screenedLine.length || !bytes.subarray(0, reread).equals(screenedLine)) { foundForSibling = true; break; }
+          // A live append may grow this same inode; the selected complete line must remain byte-identical and the file must not shrink or be replaced.
+          const after = fstatSync(fd), live = lstatSync(sibling.transcript_path);
+          if (!after.isFile() || after.nlink !== 1 || live.isSymbolicLink() || !live.isFile() || live.nlink !== 1
+            || after.dev !== initial.dev || after.ino !== initial.ino || live.dev !== initial.dev || live.ino !== initial.ino
+            || after.size < initial.size || live.size < initial.size || realPath(sibling.transcript_path) !== sibling.transcript_path) {
+            foundForSibling = true; break;
           }
+          const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: summary.text, cwd: sourceCwd };
+          const prior = candidates.get(candidate.session);
+          if (!prior || Date.parse(candidate.at) > Date.parse(prior.at)) candidates.set(candidate.session, candidate);
+          foundForSibling = true;
+          break;
         }
-        start = newline + 1;
+        if (timedOut) break;
+        chunkEnd = chunkStart;
       }
     } catch { /* A missing, changing or policy-refused sibling contributes no display row. */ }
     finally { if (fd !== undefined) closeSync(fd); }
+    if (timedOut) break;
   }
   return [...candidates.values()].sort((a, b) => b.at.localeCompare(a.at) || a.session.localeCompare(b.session)).slice(0, 3);
 }

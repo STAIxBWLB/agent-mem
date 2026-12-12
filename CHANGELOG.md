@@ -4,7 +4,13 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
 - Codex setup now registers a `SessionStart` context hook alongside SessionEnd ingest. It reuses the existing screened brief, stays below Codex's default hook-context spill limit, and skips hub-run peers that already receive the agent-hub preface. Refs #839.
+
+### Fixed
+
+- Claude startup can show the newest eligible sibling recap before its current transcript file exists and scans up to 4 MiB back per sibling with bounded line and time limits. Refs #846.
 
 ## 0.58.1
 
