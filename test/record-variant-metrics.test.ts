@@ -46,6 +46,25 @@ for (const mode of ["a", "b", "alternate"] as const) test(`numeric ${mode} metri
   expect(resource.recordValidRecords).toBeUndefined();
 });
 
+test("only Claude SessionStart counts a Record session; Qwen omits the unsupported Record instruction and Kimi keeps it", async () => {
+  const f = fixture("b");
+  for (const host of ["claude", "codex", "qwen", "kimi"] as const) {
+    const start = await runHook("SessionStart", { source: "startup", session_id: `${host}-record-metric`, cwd: f.cwd },
+      { cwd: f.cwd, base: f.base, ...(host === "claude" ? {} : { sessionStartHost: host }) }, { deadlineMs: 2000 });
+    const context = start.output?.hookSpecificOutput.additionalContext ?? "";
+    const sample = readVariantMetrics(f.base).at(-1)!;
+    expect(sample.recordSessions).toBe(host === "claude" ? 1 : 0);
+    if (host === "qwen") {
+      expect(context).not.toContain("amem:");
+      expect(sample.recordInstructionEmitted).toBe(0);
+    }
+    if (host === "kimi") {
+      expect(context).toContain("amem: <");
+      expect(sample.recordInstructionEmitted).toBe(1);
+    }
+  }
+});
+
 test("native metrics count the emitted instruction and omitted tiny-budget exposure separately", () => {
   const f = fixture("b");
   const result = f.runFunctional("SessionStart", { source: "resume", session_id: "native-b" });

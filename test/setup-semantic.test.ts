@@ -72,7 +72,7 @@ test("Codex semantic undo preserves later project trust/model and other MCP tabl
 test("Kimi inline empty/nonempty hooks remain parseable and undo retains a later unrelated field", () => {
   for (const original of ['hooks = [] # original\n[model]\nprovider = "keep"\n', 'hooks = [{ event = "Stop", command = "original-kimi", options = { keep = true } }]\n[model]\nprovider = "keep"\n']) {
     const f = fixture(), config = f.file("kimi", 1); put(config, original); const oldHooks = toml(config).hooks;
-    applySetup(f.plan("kimi"), f.options); expect(toml(config).hooks).toHaveLength(oldHooks.length + 1);
+    applySetup(f.plan("kimi"), f.options); expect(toml(config).hooks).toHaveLength(oldHooks.length + 2);
     put(config, 'owner = "later"\n' + text(config)); const live = readFileSync(config), calls = f.calls.length;
     expect(applySetup(f.plan("kimi"), f.options)).toMatchObject({ applied: [], unchanged: ["kimi"] }); expect(readFileSync(config)).toEqual(live); expect(f.calls).toHaveLength(calls);
     undoSetup(f.plan("kimi", "undo"), f.options); const restored = toml(config);

@@ -118,7 +118,11 @@ function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): {
     { event: "SessionEnd", command: `${base} ingest codex --json` },
     { event: "SessionStart", command: `${base} hook SessionStart --host codex` },
   ];
-  return [{ event: "SessionEnd", command: `${base} ingest ${target}${target === "kimi" || target === "qwen" ? " --json" : ""}` }];
+  if (target === "qwen" || target === "kimi") return [
+    { event: "SessionEnd", command: `${base} ingest ${target} --json` },
+    { event: "SessionStart", command: `${base} hook SessionStart --host ${target}` },
+  ];
+  return [{ event: "SessionEnd", command: `${base} ingest ${target} --json` }];
 }
 
 /** Codex stores trust in config.toml under hooks.state, keyed by hooks.json path and handler position. */
@@ -352,16 +356,16 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
+          const expectedStart = ["codex", "qwen", "kimi"].includes(target) ? expected.find(row => row.event === "SessionStart") : undefined;
+          const liveStart = expectedStart && setupHookCommands(target, current).some(row => row.event === "SessionStart"
+            && expectedStart.command === (normalizeCommand?.(row.command) ?? row.command));
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
-            if (!row.present) entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
+            if (!row.present && !(row.entry === "hooks.SessionStart" && expectedStart && !liveStart))
+              entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
           }
-          if (target === "codex") {
-            const expectedStart = expected.find(row => row.event === "SessionStart");
-            const liveStart = setupHookCommands(target, current).some(row => row.event === "SessionStart"
-              && expectedStart?.command === (normalizeCommand?.(row.command) ?? row.command));
-            if (expectedStart && !liveStart) entries.push(entry(target, change.path, "hooks.SessionStart",
-              "managed SessionStart hook is missing or changed; rerun amem setup codex --apply to install it", "drift"));
-          }
+          if (expectedStart && !liveStart)
+              entries.push(entry(target, change.path, "hooks.SessionStart",
+                `managed SessionStart hook is missing or changed; rerun amem setup ${target} --apply to install it`, "drift"));
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
       }
       // #512: an amem capture hook whose launch path is gone fails on every session end. Named by target, file and event, never its command.
@@ -374,13 +378,13 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed capture hooks could not be checked", "unavailable")); unavailable = true; }
       }
-      if (target === "codex" && change.key === "codex:1") {
+      if ((target === "codex" && change.key === "codex:1") || (target === "qwen" && change.key === "qwen:0") || (target === "kimi" && change.key === "kimi:1")) {
         try {
           for (const row of setupHookCommands(target, current).filter(row => row.event === "SessionStart")) {
             const launch = amemSessionStartCommand(normalizeCommand?.(row.command) ?? row.command);
-            if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, "hooks.SessionStart", shim
+            if (launch?.host === target && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, "hooks.SessionStart", shim
               ? "managed SessionStart hook launches an amem install that no longer exists; review the hook and agent-suite installation"
-              : "managed SessionStart hook launches an amem install that no longer exists; rerun amem setup codex --apply to replace it", "drift"));
+              : `managed SessionStart hook launches an amem install that no longer exists; rerun amem setup ${target} --apply to replace it`, "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks.SessionStart", "managed SessionStart hooks could not be checked", "unavailable")); unavailable = true; }
       }

@@ -299,7 +299,9 @@ test("all-target apply stages native commands, records private receipts and is b
   expect(codexHooks.hooks.SessionStart.flatMap((row: any) => row.hooks ?? []).map((hook: any) => hook.command))
     .toEqual(["'" + f.bun + "' --smol '" + f.entry + "' hook SessionStart --host codex"]);
   expect(text(f.file("codex"))).toContain('# original comment\nmodel = "fixture"');
-  const kimiHooks = (Bun.TOML.parse(text(f.file("kimi", 1))) as { hooks: Array<{ event: string; command: string }> }).hooks; expect(kimiHooks[0]?.command).toBe("existing-kimi"); expect(kimiHooks.filter(hook => hook.event === "SessionEnd")).toHaveLength(1);
+  const kimiHooks = (Bun.TOML.parse(text(f.file("kimi", 1))) as { hooks: Array<{ event: string; command: string; matcher?: string; timeout?: number }> }).hooks;
+  expect(kimiHooks[0]?.command).toBe("existing-kimi"); expect(kimiHooks.filter(hook => hook.event === "SessionEnd")).toHaveLength(1);
+  expect(kimiHooks.filter(hook => hook.event === "SessionStart")).toEqual([{ event: "SessionStart", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host kimi`, matcher: "^(startup|resume)$", timeout: 5 }]);
   expect(text(f.file("pi", 1))).toContain("session_shutdown"); expect(text(f.file("pi", 1))).toContain(f.entry);
   expect(rules.map(image)).toEqual(rulesBefore);
   const beforeSecond = snapshot(f.home), calls = f.calls.length;
@@ -336,6 +338,62 @@ test.each(["codex", "kimi", "qwen"] as const)("legacy %s capture receipt upgrade
   expect(applySetup(f.plan(target, "apply"), f.options).unchanged).toEqual([target]);
   undoSetup(f.plan(target, "undo"), f.options);
   expect(paths.map(image)).toEqual(original);
+});
+
+test.each(["qwen", "kimi"] as const)("legacy %s SessionEnd-only receipt upgrades with one SessionStart row and remains undoable", target => {
+  const f = fixture(); seedOtherFiles(f);
+  const paths = f.plan(target).actions[0]!.files, hookIndex = target === "qwen" ? 0 : 1, hookFile = paths[hookIndex]!, original = paths.map(image);
+  applySetup(f.plan(target, "apply"), f.options);
+  if (target === "qwen") {
+    const document = JSON.parse(text(hookFile)); delete document.hooks.SessionStart; put(hookFile, JSON.stringify(document) + "\n");
+  } else {
+    const document = Bun.TOML.parse(text(hookFile)) as Record<string, any>;
+    document.hooks = document.hooks.filter((row: any) => row.event !== "SessionStart"); put(hookFile, Bun.TOML.stringify(document), 0o640);
+  }
+  const old = f.receipt(target);
+  old.intent = createHash("sha256").update(JSON.stringify([1, target, paths, f.bun, f.entry, "capture-json-v1", "root-hooks-v2"])).digest("hex");
+  old.changes[hookIndex]!.after = image(hookFile); put(f.receiptFile(target), JSON.stringify(old) + "\n");
+  expect(f.plan(target).actions[0]!.state).toBe("runtime changed; managed entries will update");
+  expect(applySetup(f.plan(target, "apply"), f.options).applied).toEqual([target]);
+  if (target === "qwen") {
+    const document = JSON.parse(text(hookFile));
+    expect(document.hooks.SessionStart).toEqual([{ hooks: [{ type: "command", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host qwen`, timeout: 5 }] }]);
+    expect(document.hooks.SessionEnd).toHaveLength(2);
+    expect(document.hooks.SessionEnd[0].hooks[0].command).toBe("existing-qwen");
+  } else {
+    const rows = (Bun.TOML.parse(text(hookFile)) as Record<string, any>).hooks;
+    expect(rows.filter((row: any) => row.event === "SessionStart")).toEqual([{ event: "SessionStart", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host kimi`, matcher: "^(startup|resume)$", timeout: 5 }]);
+    expect(rows.find((row: any) => row.command === "existing-kimi")).toBeDefined();
+  }
+  expect(applySetup(f.plan(target, "apply"), f.options).unchanged).toEqual([target]);
+  undoSetup(f.plan(target, "undo"), f.options);
+  expect(paths.map(image)).toEqual(original);
+});
+
+test("Kimi refuses to remove or rewrite a user-edited managed SessionStart row", () => {
+  const f = fixture(); seedOtherFiles(f); const hookFile = f.file("kimi", 1);
+  applySetup(f.plan("kimi", "apply"), f.options);
+  const document = Bun.TOML.parse(text(hookFile)) as Record<string, any>, row = document.hooks.find((value: any) => value.event === "SessionStart");
+  row.matcher = "^startup$"; put(hookFile, Bun.TOML.stringify(document), 0o640);
+  const before = image(hookFile);
+  expect(() => undoSetup(f.plan("kimi", "undo"), f.options)).toThrow("setup-owned Kimi hook changed");
+  expect(image(hookFile)).toEqual(before);
+});
+
+test.each(["qwen", "kimi"] as const)("setup drift names the actual %s repair command when SessionStart is missing", target => {
+  const f = fixture(); seedOtherFiles(f); applySetup(f.plan(target, "apply"), f.options);
+  const hookFile = f.file(target, target === "qwen" ? 0 : 1);
+  if (target === "qwen") {
+    const document = JSON.parse(text(hookFile)); delete document.hooks.SessionStart; put(hookFile, JSON.stringify(document) + "\n");
+  } else {
+    const document = Bun.TOML.parse(text(hookFile)) as Record<string, any>;
+    document.hooks = document.hooks.filter((row: any) => row.event !== "SessionStart"); put(hookFile, Bun.TOML.stringify(document), 0o640);
+  }
+  const drift = readSetupDrift({ home: f.env.AMEM_HOME!, env: f.env, cwd: f.home });
+  expect(drift.entries).toContainEqual(expect.objectContaining({
+    target, file: hookFile, entry: "hooks.SessionStart", kind: "drift",
+    reason: expect.stringContaining(`amem setup ${target} --apply`),
+  }));
 });
 
 test("Codex SessionEnd-only receipt upgrades once with SessionStart and undo restores the user's hooks", () => {
@@ -586,7 +644,7 @@ test("Bun path version detection: any version segment warns, a moving symlink do
   for (const bun of ["/home/u/.local/share/mise/installs/bun/latest/bin/bun", "/home/u/.local/share/mise/shims/bun"]) expect(planSetup("claude", "preview", { ...f.options, bun }).notes.join("\n")).not.toContain(warn);
 });
 
-test("Qwen has one atomic settings image for native MCP and bounded SessionEnd ingest", () => {
+test("Qwen has one atomic settings image for native MCP, SessionEnd ingest and SessionStart context", () => {
   const f = fixture(); seedOtherFiles(f);
   const plan = f.plan("qwen", "apply"), action = plan.actions[0]!;
   const expected = ["qwen", "mcp", "add", "--scope", "user", "--transport", "stdio", "amem", f.bun, "--", "--smol", f.entry, "mcp"];
@@ -594,7 +652,10 @@ test("Qwen has one atomic settings image for native MCP and bounded SessionEnd i
   expect(f.plan("qwen", "preview").actions[0]!.commands).toEqual([expected]);
   expect(action.registration).toEqual(expected); expect(action.commands).toEqual([expected]);
   expect(action.files).toEqual([join(f.env.QWEN_HOME!, "settings.json")]);
-  expect(action.hooks).toEqual([{ event: "SessionEnd", command: `'${f.bun}' --smol '${f.entry}' ingest qwen --json`, timeout: 3 }]);
+  expect(action.hooks).toEqual([
+    { event: "SessionEnd", command: `'${f.bun}' --smol '${f.entry}' ingest qwen --json`, timeout: 3 },
+    { event: "SessionStart", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host qwen`, timeout: 5 },
+  ]);
   const before = image(action.files[0]!);
   expect(applySetup(plan, f.options).applied).toEqual(["qwen"]);
   expect(f.receipt("qwen").changes).toHaveLength(1);
@@ -608,6 +669,7 @@ test("Qwen has one atomic settings image for native MCP and bounded SessionEnd i
   expect(doc.hooks.SessionEnd).toHaveLength(2);
   expect(doc.hooks.SessionEnd[0].hooks[0].command).toBe("existing-qwen");
   expect(doc.hooks.SessionEnd[1].hooks[0]).toEqual({ type: "command", command: action.hooks[0]!.command, timeout: 3 });
+  expect(doc.hooks.SessionStart).toEqual([{ hooks: [{ type: "command", command: action.hooks[1]!.command, timeout: 5 }] }]);
   expect(applySetup(f.plan("qwen", "apply"), f.options).unchanged).toEqual(["qwen"]);
   undoSetup(f.plan("qwen", "undo"), f.options); expect(image(action.files[0]!)).toEqual(before);
 });

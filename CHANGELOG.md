@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Added
 
 - Codex setup now registers a `SessionStart` context hook alongside SessionEnd ingest. It reuses the existing screened brief, stays below Codex's default hook-context spill limit, and skips hub-run peers that already receive the agent-hub preface. Refs #839.
+- Qwen 0.27.1 and Kimi Code 2.9.0 setup now register SessionStart context hooks that reuse the screened brief, skip hub-run peers, and keep Qwen Record intake unsupported. Refs #839.
 
 ### Fixed
 
