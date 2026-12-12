@@ -250,7 +250,7 @@ for (const target of ["claude", "codex", "qwen", "kimi", "jcode"] as const) test
   const file = target === "qwen" ? f.files[0]! : f.files[1]!, isToml = target === "kimi" || target === "jcode";
   const document: Document = isToml ? Bun.TOML.parse(text(file)) : JSON.parse(text(file));
   for (const old of f.oldHooks) {
-    if (target === "kimi") document.hooks.push({ event: old.event, command: old.command, timeout: old.timeout });
+    if (target === "kimi") document.hooks.push({ event: old.event, command: old.command, timeout: old.timeout, ...(old.matcher === undefined ? {} : { matcher: old.matcher }) });
     else if (target === "jcode") {
       const value = document.hooks[old.event];
       document.hooks[old.event] = [...(typeof value === "string" ? [value] : value), old.command];

@@ -10,7 +10,7 @@ export const hookStageAnchors = {
     ["parent-scope-done", "  const remaining = () => deadline"],
     ["parent-project-start", "    const metadata = await Promise.allSettled("],
     ["parent-project-done", "    const project = resolveAlias(base, identity.value);"],
-    ["parent-recovery-deferred", "    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId);"],
+    ["parent-recovery-deferred", "    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== \"qwen\");"],
     ["parent-brief-start", "    const brief = await sessionStartBrief"],
     ["parent-brief-done", "    result.pending = !!pending && !result.captured;"],
     ["parent-context-ready", "    const context = joinedContext(brief.context, dropNotice, contextLimit);"],
