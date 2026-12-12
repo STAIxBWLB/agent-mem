@@ -23,7 +23,7 @@ Bun.plugin({name:'numeric-recovery-diagnostic',setup(b){b.onLoad({filter:/(hooks
  }else if(path.endsWith('/session-brief-worker.ts')){
  add('    if (now() >= end)','globalThis.__recoveryNote(10,end-now());');
  add('    let drainedCount = 0, captured = false, drainStarted = false;','globalThis.__recoveryNote(11,end-now());');
- add('      captured ||= drained.captured.includes(options.current);','globalThis.__recoveryNote(12,remaining(),drained.captured.length,drained.blocked);');
+ add('      if (cwd === realPath(options.cwd)) captured ||= drained.captured.includes(options.current);','globalThis.__recoveryNote(12,remaining(),drained.captured.length,drained.blocked);');
  }else{
  add('  if (!stamp || options.expectedScope !== undefined && options.expectedScope !== stamp)','globalThis.__recoveryNote(20,options.timeRemaining?.()??-1,Number(!!stamp),Number(options.expectedScope===undefined||options.expectedScope===stamp));');
  add('  const policy = createStandalonePolicy(options.policy), dir = directory(base);','let __seen=0,__cwd=0,__stamp=0;');
