@@ -10,7 +10,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- Claude startup can show the newest eligible sibling recap before its current transcript file exists and scans up to 4 MiB back per sibling with bounded line and time limits. Refs #846.
+- Claude startup can show the newest eligible sibling recap before its current transcript file exists, including recaps recorded in removed worktrees under the repository's `.worktrees` directory. It scans up to 16 MiB back per sibling with bounded line and time limits. Refs #846.
 
 ## 0.58.1
 
