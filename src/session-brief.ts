@@ -309,8 +309,24 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       const remainingScan = () => Math.min(options.timeRemaining?.() ?? 1000, scanEnd - performance.now());
       try {
         const { readSiblingRecapTails } = await import("./hook-transcript.ts");
+        const projectChecks = new Map<string, boolean>([[cwd, true]]);
+        const isCurrentProject = async (sourceCwd: string): Promise<boolean> => {
+          if (!project || remainingScan() <= 0) return false;
+          const canonical = realPath(sourceCwd), known = projectChecks.get(canonical);
+          if (known !== undefined) return known;
+          try {
+            const [{ resolveHookProjectAsync }, { hookCaptureScope }] = await Promise.all([import("./hook-project.ts"), import("./hook-spool.ts")]);
+            const scope = hookCaptureScope(canonical, base);
+            if (scope === undefined || remainingScan() <= 0) return false;
+            const identityUsage = { rssKB: 0, rawRssKB: 0 };
+            const candidate = resolveAlias(base, await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingScan, prefetch: true }, identityUsage));
+            const matches = candidate === project;
+            projectChecks.set(canonical, matches);
+            return matches;
+          } catch { projectChecks.set(canonical, false); return false; }
+        };
         const recaps = await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
-          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024, screen,
+          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024, screen, isCurrentProject,
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
         for (let index = 0; index < recaps.length && remainingScan() > 0; index++) {

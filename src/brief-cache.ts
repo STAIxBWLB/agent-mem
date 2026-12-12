@@ -54,7 +54,10 @@ export function invalidateBriefCache(binding: BriefCacheBinding, selection?: 2):
 
 /** Atomic private replacement; callers serialize publication with their source-store writers. Refuse a replacement when a newer committed-row watermark is already visible. */
 export function writeBriefCache(binding: BriefCacheBinding, cache: BriefCache, selection?: 2): void {
-  if (selection === 2 && (binding.section !== "capture" || cache.captureSelection !== 2)) throw new Error("capture selection cache marker required");
+  if (selection === 2 && (binding.section !== "capture" || cache.captureSelection !== 2)) {
+    // refusal-by-design: operator-knowledge selection-2 cache writers must set the version marker for the separate v2 path.
+    throw new Error("capture selection cache marker required");
+  }
   const text = JSON.stringify(cache) + "\n";
   if (Buffer.byteLength(text) > BRIEF_CACHE_BYTES) throw new Error("brief cache byte bound");
   const file = briefCacheFile(binding, selection), temporary = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;

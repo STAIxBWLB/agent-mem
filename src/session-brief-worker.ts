@@ -91,7 +91,55 @@ if (import.meta.main) {
     ready.then(() => { receiptReady = true; }, () => { /* The final drain reports failure inside the owned helper. */ });
     const budget = hookReplayBudget();
     let drainedCount = 0, captured = false, drainStarted = false;
-    let summaryThrough = 0, preparedThrough = 0;
+    let storeBinding: string | undefined, summaryThrough = 0, preparedThrough = 0;
+    const replayFor = async (context: NonNullable<Awaited<typeof ready>>, cwd: string, project: string, expectedScope: string, until: number, session?: string) => {
+      if (!budget.files || !budget.bytes || Math.min(end, until) - now() < 8) return false;
+      const { CaptureStore } = await captureModule;
+      const { options } = context, base = options.base!, remaining = () => Math.min(end, until) - now();
+      if (remaining() < 8) return false;
+      const binding = JSON.stringify([base, cwd, project]);
+      if (store && storeBinding !== binding) {
+        store.close(); store = undefined; summaryThrough = 0; preparedThrough = 0;
+      }
+      if (!store) { store = new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd }); storeBinding = binding; }
+      if (!drainStarted) {
+        drain({ startMs: Math.round(now() - (options.hookStartAt ?? end)), drained: drainedCount });
+        drainStarted = true;
+      }
+      // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
+      // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
+      const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, receipt) => {
+        const appended = store!.append(input, { receipt });
+        summaryThrough = Math.max(summaryThrough, store!.briefCommitId);
+        drain({ drained: ++drainedCount }); // DB commit or durable capture-spool acknowledgement, as in the existing contract.
+        return appended;
+      });
+      if (summaryThrough > preparedThrough && store) {
+        try {
+          const { buildCaptureBriefCache } = await import("./brief-capture.ts");
+          await buildCaptureBriefCache(store, { base, project, cwd, builtThrough: summaryThrough, policy: options.policy });
+          preparedThrough = summaryThrough;
+        } catch { /* Derived cache failure never loses committed capture. A later summary retries. */ }
+      }
+      if (cwd === realPath(options.cwd)) captured ||= drained.captured.includes(options.current);
+      return drained.captured.length > 0;
+    };
+    const replaySiblingCwd = async (sourceCwd: string, until: number) => {
+      const context = await ready;
+      if (!context?.project || context.expectedScope === undefined) return false;
+      const { options } = context, cwd = realPath(sourceCwd), base = options.base!;
+      const siblingScope = hookCaptureScope(cwd, base), remaining = () => Math.min(end, until) - now();
+      if (!siblingScope || !budget.files || !budget.bytes || remaining() < 8) return false;
+      let project = context.project;
+      if (cwd !== realPath(options.cwd)) {
+        try {
+          const { resolveHookProjectAsync } = await import("./hook-project.ts");
+          const identityUsage = { rssKB: 0, rawRssKB: 0 };
+          project = resolveAlias(base, await resolveHookProjectAsync({ cwd, base, scope: siblingScope, timeRemaining: remaining, prefetch: true }, identityUsage));
+        } catch { return false; }
+      }
+      return replayFor(context, cwd, project, siblingScope, until);
+    };
     const replay = async (until: number, waitForReady = true) => {
       // Scanning must not wait on native metadata or cold store imports between summary lines.
       // The final replay may await them; publication/backpressure callbacks only use ready resources.
@@ -100,68 +148,8 @@ if (import.meta.main) {
       const context = await ready;
       if (!context?.project || context.expectedScope === undefined || Math.min(end, until) - now() < 8) return false;
       const { options, expectedScope, project } = context;
-      const { CaptureStore } = await captureModule;
-      const remaining = () => Math.min(end, until) - now();
-      if (remaining() < 8) return false;
-      if (!drainStarted) {
-        drain({ startMs: Math.round(now() - (options.hookStartAt ?? end)), drained: drainedCount });
-        drainStarted = true;
-      }
       const session = typeof options.session === "string" && /^[a-f0-9]{16}$/.test(options.session) ? options.session : undefined;
-      // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
-      // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
-      const drained = await drainHookCaptures({ ...options, base: options.base!, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, receipt) => {
-        store ??= new CaptureStore({ memoryDir: options.base!, project, busyTimeoutMs: 0, cwd: options.cwd });
-        const appended = store.append(input, { receipt });
-        summaryThrough = Math.max(summaryThrough, store.briefCommitId);
-        drain({ drained: ++drainedCount }); // DB commit or durable capture-spool acknowledgement, as in the existing contract.
-        return appended;
-      });
-      if (summaryThrough > preparedThrough && store) {
-        try {
-          const { buildCaptureBriefCache } = await import("./brief-capture.ts");
-          await buildCaptureBriefCache(store, { base: options.base!, project, cwd: options.cwd, builtThrough: summaryThrough, policy: options.policy });
-          preparedThrough = summaryThrough;
-        } catch { /* Derived cache failure never loses committed capture. A later summary retries. */ }
-      }
-      captured ||= drained.captured.includes(options.current);
-      return drained.captured.length > 0;
-    };
-    const replaySiblingCwd = async (sourceCwd: string, until: number) => {
-      const context = await ready;
-      if (!context?.project || context.expectedScope === undefined) return false;
-      const { options } = context, cwd = realPath(sourceCwd), base = options.base!;
-      const expectedScope = hookCaptureScope(cwd, base), remaining = () => Math.min(end, until) - now();
-      if (!expectedScope || !budget.files || !budget.bytes || remaining() < 8) return false;
-      let project = context.project;
-      if (cwd !== realPath(options.cwd)) {
-        try {
-          const { resolveHookProjectAsync } = await import("./hook-project.ts");
-          const identityUsage = { rssKB: 0, rawRssKB: 0 };
-          project = resolveAlias(base, await resolveHookProjectAsync({ cwd, base, scope: expectedScope, timeRemaining: remaining, prefetch: true }, identityUsage));
-        } catch { return false; }
-      }
-      if (remaining() < 8) return false;
-      const { CaptureStore } = await captureModule;
-      let siblingStore: CaptureStore | undefined, summaryThrough = 0, preparedThrough = 0;
-      try {
-        const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget }, (input, receipt) => {
-          siblingStore ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
-          const appended = siblingStore.append(input, { receipt });
-          summaryThrough = Math.max(summaryThrough, siblingStore.briefCommitId);
-          drain({ drained: ++drainedCount });
-          return appended;
-        });
-        if (cwd === realPath(options.cwd)) captured ||= drained.captured.includes(options.current);
-        if (summaryThrough > preparedThrough && siblingStore) {
-          try {
-            const { buildCaptureBriefCache } = await import("./brief-capture.ts");
-            await buildCaptureBriefCache(siblingStore, { base, project, cwd, builtThrough: summaryThrough, policy: options.policy });
-            preparedThrough = summaryThrough;
-          } catch { /* Cache refresh failure leaves committed sibling rows intact for the next writer. */ }
-        }
-        return drained.captured.length > 0;
-      } finally { siblingStore?.close(); }
+      return replayFor(context, realPath(options.cwd), project, expectedScope, until, session);
     };
     let context: Awaited<typeof ready>;
     try {
@@ -188,8 +176,7 @@ if (import.meta.main) {
             cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + siblingRemaining(),
             finishSummaries: true, timeRemaining: siblingRemaining, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024,
           });
-          // Close the current-cwd connection before opening another CWD's store; keep one shared replay allowance.
-          store?.close(); store = undefined;
+          // The shared replay helper switches store bindings before draining a sibling CWD.
           for (const sourceCwd of siblingScan.sourceCwds) {
             if (scanEnd - now() <= 0) break;
             try { await replaySiblingCwd(sourceCwd, scanEnd); } catch { /* Preserve that sibling's durable pending row. */ }

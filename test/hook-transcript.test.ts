@@ -101,11 +101,14 @@ test("SessionStart sibling display reads bounded tails without creating transcri
   writeFileSync(siblingPath, [
     { type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "older display recap" },
     { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 1000).toISOString(), cwd: f.cwd, content: "newest display recap (turn off recaps in /config)" },
+    { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 2000).toISOString(), cwd: f.cwd, isSidechain: true, content: "subagent display recap" },
+    { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 3000).toISOString(), cwd: f.root, content: "foreign project display recap" },
   ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const sameProject = async (sourceCwd: string) => sourceCwd === f.cwd;
   const refused = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000,
-    screen: async value => !JSON.stringify(value).includes("display recap") });
+    screen: async value => !JSON.stringify(value).includes("display recap"), isCurrentProject: sameProject });
   expect(refused).toEqual([]);
-  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true });
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: sameProject });
   expect(rows).toMatchObject([{ session: captureSessionKey(siblingId), excerpt: "newest display recap", cwd: f.cwd }]);
   expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
   expect(await f.drain()).toEqual([]);
@@ -120,7 +123,7 @@ test("sibling listing clamps to eight files and SessionStart ignores rows before
   const outside = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "outside-tail recap" });
   const ordinary = JSON.stringify({ type: "assistant", timestamp: at, content: "x".repeat(70 * 1024) });
   writeFileSync(path, `${outside}\n${ordinary}\n`);
-  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true });
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
   expect(rows.some(row => row.session === captureSessionKey(id))).toBe(false);
   expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
 });

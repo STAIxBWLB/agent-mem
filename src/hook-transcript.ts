@@ -99,6 +99,7 @@ export function readSiblingTranscriptInputs(input: unknown, options: { maxEntrie
 /** SessionStart's bounded display projection. It reads only transcript tails and never opens or advances a cursor. */
 export async function readSiblingRecapTails(input: unknown, options: {
   cwd: string; base: string; timeRemaining: () => number; screen: (value: unknown) => Promise<boolean>;
+  isCurrentProject: (sourceCwd: string) => Promise<boolean>;
   maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number; policy?: StandalonePolicyOptions;
 }): Promise<TranscriptRecapCandidate[]> {
   const maxBytesPerFile = options.maxBytesPerFile ?? 64 * 1024;
@@ -141,13 +142,13 @@ export async function readSiblingRecapTails(input: unknown, options: {
         catch { start = newline + 1; continue; }
         let summary: ReturnType<typeof transcriptSummary>;
         try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not display data. */ }
-        if (summary?.event === "Recap" && summary.at && summary.cwd) {
+        if (summary?.event === "Recap" && !summary.subagent && summary.at && summary.cwd) {
           let sourceCwd: string;
           try { sourceCwd = realPath(summary.cwd); } catch { start = newline + 1; continue; }
           const sourcePolicy = policyFor(sourceCwd), raw = JSON.parse(line);
           const allowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: sourceCwd })
             && await sourcePolicy.screen(raw) && await options.screen(raw);
-          if (allowed && remaining() > 0) {
+          if (allowed && remaining() > 0 && await options.isCurrentProject(sourceCwd) && remaining() > 0) {
             const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: summary.text, cwd: sourceCwd };
             const prior = candidates.get(candidate.session);
             if (!prior || Date.parse(candidate.at) > Date.parse(prior.at)) candidates.set(candidate.session, candidate);

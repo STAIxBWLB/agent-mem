@@ -40,8 +40,9 @@ function summaries(file: string): { recap: string; compact: string } {
 /** Observe replay body inspections inside the owned worker only. This is functional
  * proof of the shared bound, not a native R2 timing measurement. */
 function observeReplay(f: Fixture) {
-  const phaseTrace = join(f.root, "scan-phases.jsonl");
-  const preload = join(f.root, "observe-replay.ts"), trace = join(f.root, "replay-reads.jsonl"), worker = resolve(import.meta.dir, "../src/session-brief-worker.ts");
+  // Observer output is not a Claude transcript; keep it out of the sibling .jsonl set.
+  const phaseTrace = join(f.root, "scan-phases.trace");
+  const preload = join(f.root, "observe-replay.ts"), trace = join(f.root, "replay-reads.trace"), worker = resolve(import.meta.dir, "../src/session-brief-worker.ts");
   writeFileSync(trace, "");
   if (process.env.AMEM_INTERLEAVE_DIAGNOSTIC_DIR) writeFileSync(phaseTrace, "");
   writeFileSync(preload, `import {appendFileSync,readFileSync} from 'node:fs';
@@ -62,7 +63,7 @@ const spawn=Bun.spawn.bind(Bun);Bun.spawn=(argv,options)=>Array.isArray(argv)&&a
 /** Functional-only: delay ordinary replay 65ms and deny this invocation's final drain; no product budget changes. */
 interface StageFirstTrace { kind: "scan" | "replay"; received?: string | null; effective?: string | null; waitForReady?: boolean }
 function observeStageFirst(f: Fixture, tagMode: "preserve" | "missing" | "unknown" | "stop") {
-  const trace = join(f.root, `stage-first-${tagMode}.jsonl`), preload = join(f.root, `stage-first-${tagMode}.ts`);
+  const trace = join(f.root, `stage-first-${tagMode}.trace`), preload = join(f.root, `stage-first-${tagMode}.ts`);
   const worker = resolve(import.meta.dir, "../src/session-brief-worker.ts");
   writeFileSync(trace, "");
   writeFileSync(preload, `import {appendFileSync,readFileSync} from 'node:fs';
