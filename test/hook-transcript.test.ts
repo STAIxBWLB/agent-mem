@@ -248,6 +248,18 @@ test("#846 follow-up: removed worktree paths reject nested repositories, danglin
   expect(projectChecks).toEqual([]);
 });
 
+test("#846 follow-up: an existing cwd spelled with a dot segment keeps legacy canonical behavior", async () => {
+  const f = fixture(), id = "existing-cwd-dot-segment", path = join(dirname(f.transcript), `${id}.jsonl`), subdirectory = join(f.cwd, "sub");
+  mkdirSync(subdirectory);
+  const recordedCwd = `${subdirectory}/..`;
+  writeFileSync(path, `${recapLine(recordedCwd, "existing cwd with dot segment")}\n`);
+  const projectChecks: string[] = [];
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => { projectChecks.push(sourceCwd); return sourceCwd === f.cwd; } });
+  expect(rows).toMatchObject([{ session: captureSessionKey(id), cwd: f.cwd, excerpt: "existing cwd with dot segment" }]);
+  expect(projectChecks).toEqual([f.cwd]);
+});
+
 test("#846 follow-up: a symlinked ancestor resolves to the other repository before project refusal", async () => {
   const f = fixture(), foreignRoot = join(f.root, "foreign-repository"), foreignWorktrees = join(foreignRoot, ".worktrees"), alias = join(f.cwd, ".worktrees", "foreign-alias"),
     recorded = join(alias, "removed-name"), transcript = join(dirname(f.transcript), "foreign-worktree-alias.jsonl");

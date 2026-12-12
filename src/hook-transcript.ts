@@ -261,7 +261,6 @@ export async function readSiblingRecapTails(input: unknown, options: {
           try { raw = JSON.parse(line); } catch { continue; }
           const screenedLine = Buffer.from(bytes.subarray(lineStartIndex, newline + 1));
           const recordedCwd = summary.cwd;
-          if (!isAbsolute(recordedCwd) || hasDotSegment(recordedCwd)) continue;
           let exists = false;
           try { lstatSync(recordedCwd); exists = true; }
           catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue; }
