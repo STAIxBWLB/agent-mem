@@ -100,10 +100,17 @@ test("hook failure and invalid input fail open without capture or control fields
   const result = f.run("PostToolUse", {}, { AMEM_HOME: blocker }); expect(result.exitCode).toBe(0); contextOnly(result.stdout.toString());
 });
 
-test("hookMain accepts only the exact Codex SessionStart host argument form", async () => {
+test.each(["codex", "qwen", "kimi"] as const)("hookMain accepts the exact %s SessionStart host argument form", async host => {
+  const f = fixture(); await f.seed();
+  const result = f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, host);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({ hookSpecificOutput: { hookEventName: "SessionStart" } });
+});
+
+test("hookMain rejects malformed host argument forms", async () => {
   for (const args of [
     ["SessionStart", "--host"],
-    ["SessionStart", "--host", "qwen"],
+    ["SessionStart", "--host", "not-a-host"],
     ["Stop", "--host", "codex"],
     ["SessionStart", "--host", "codex", "extra"],
   ]) expect(await hookMain(args)).toBe("");

@@ -41,7 +41,7 @@ const SETUP_VERIFIED_VERSIONS: Readonly<Record<SetupTarget, string | null>> = {
 interface ClientVersion { output: string | null; verified: string | null; matches: boolean | null }
 type Env = Readonly<Record<string, string | undefined>>;
 type Image = ConfigImage;
-interface PlannedHook { event: string; command: string; timeout: number }
+interface PlannedHook { event: string; command: string; timeout: number; matcher?: string }
 interface Change { key: string; path: string; before: Image; after: Image; start?: Image }
 interface DirectoryIdentity { dev: number; ino: number }
 export interface SetupContext {
@@ -250,7 +250,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -275,6 +275,14 @@ function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): Plann
       { event: "SessionEnd", command: `${launch} ingest codex --json`, timeout: 3 },
       { event: "SessionStart", command: `${launch} hook SessionStart --host codex`, timeout: 1 },
     ]
+    : target === "qwen" ? [
+      { event: "SessionEnd", command: `${launch} ingest qwen --json`, timeout: 3 },
+      { event: "SessionStart", command: `${launch} hook SessionStart --host qwen`, timeout: 5 },
+    ]
+    : target === "kimi" ? [
+      { event: "SessionEnd", command: `${launch} ingest kimi --json`, timeout: 3 },
+      { event: "SessionStart", command: `${launch} hook SessionStart --host kimi`, matcher: "^(startup|resume)$", timeout: 5 },
+    ]
     : [{ event: target === "pi" ? "session_shutdown" : "SessionEnd", command: `${launch} ingest ${target}${target === "pi" ? "" : " --json"}`, timeout: target === "pi" ? 2.5 : 3 }];
 }
 /** The file index of a target's capture hook surface (#512): Qwen keeps hooks in its MCP settings file. */
@@ -293,7 +301,7 @@ function strayCaptures(target: SetupTarget, image: Image, current: string): { ev
 function lifecycle(target: SetupTarget, hooks: readonly PlannedHook[]): string {
   if (target === "gemini" && hooks.some(hook => hook.event === "SessionEnd")) return "SessionEnd ingest of the session transcript";
   if (target === "opencode" || target === "gemini" || target === "agy") return `manual transcript ingest with amem ingest ${target}`;
-  return target === "jcode" ? "post_tool and turn_end capture hooks" : target === "claude" ? "seven bounded native hooks" : target === "codex" ? "SessionStart context and SessionEnd ingest hooks" : target === "pi" ? "session_shutdown incremental ingest" : "SessionEnd incremental ingest";
+  return target === "jcode" ? "post_tool and turn_end capture hooks" : target === "claude" ? "seven bounded native hooks" : ["codex", "qwen", "kimi"].includes(target) ? "SessionStart context and SessionEnd ingest hooks" : target === "pi" ? "session_shutdown incremental ingest" : "SessionEnd incremental ingest";
 }
 /**
  * #551 AC2: the placement writer inventory this home's sync will verify. A root the inventory provably does not hold is named
@@ -627,9 +635,16 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     }
   }
   const oldLaunches = previous.map(runtime => `${quote(runtime.bun)} --smol ${quote(runtime.entry)}`);
-  const previousCodexStarts = target === "codex" ? [...new Set([expected[1]!, restored[1]!]
-    .flatMap(image => setupHookCommands("codex", image).filter(row => row.event === "SessionStart").map(row => row.command))
-    .filter(command => amemSessionStartCommand(command)))] : [];
+  const sessionStartTarget = target === "codex" || target === "qwen" || target === "kimi";
+  const sessionStartIndex = target === "qwen" ? 0 : 1;
+  const previousSessionStarts = sessionStartTarget ? [...new Set([expected[sessionStartIndex]!, restored[sessionStartIndex]!]
+    .flatMap(image => setupHookCommands(target, image).filter(row => row.event === "SessionStart").map(row => row.command))
+    .filter(command => amemSessionStartCommand(command)?.host === target))] : [];
+  const previousLaunchStarts = sessionStartTarget ? oldLaunches.flatMap(launch => [
+    `${launch} hook SessionStart --host ${target}`,
+    ...(target === "codex" ? [`${launch} hook SessionStart`] : []),
+  ]) : [];
+  const previousStarts = [...previousSessionStarts, ...previousLaunchStarts];
   let staging: string | undefined;
   try {
     const argv = suiteEntry ? null : command(target, c.bun, c.entry);
@@ -710,12 +725,15 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     if (target === "codex") {
       changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
       changes[1]!.after = hookDocument(changes[1]!.after, ["SessionStart"], () => plannedHooks(c, "codex")[1]!.command, 1, () => [
-        ...previousCodexStarts,
-        ...oldLaunches.flatMap(launch => [`${launch} hook SessionStart --host codex`, `${launch} hook SessionStart`]),
+        ...previousStarts,
       ]);
     }
     // Qwen's user MCP and hooks share settings.json: publish and journal one combined image.
-    if (target === "qwen") changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
+    if (target === "qwen") {
+      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
+      const start = plannedHooks(c, "qwen").find(hook => hook.event === "SessionStart")!;
+      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
+    }
     // #647: Gemini's MCP entry and SessionEnd hook share settings.json, like Qwen; one combined image is journaled.
     if (target === "gemini" && c.geminiHook()) changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => plannedHooks(c, "gemini")[0]!.command, GEMINI_HOOK_TIMEOUT_MS,
       () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
@@ -724,17 +742,23 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       const parsed = toml(old), rawHooks = parsed.hooks ?? [];
       if (!Array.isArray(rawHooks)) throw Error("Kimi hooks must be an array");
       let hooks: unknown[] = rawHooks;
-      const retire = [...priorCaptures(oldLaunches, "kimi"), ...strays];
-      if (retire.length) hooks = hooks.filter(h => {
+      const retireCaptures = [...priorCaptures(oldLaunches, "kimi"), ...strays];
+      const start = plannedHooks(c, "kimi").find(hook => hook.event === "SessionStart")!;
+      if (retireCaptures.length || previousStarts.length) hooks = hooks.filter(h => {
         const row = record(h);
-        if (row.event !== "SessionEnd" || !retire.includes(String(row.command))) return true;
-        if (![undefined, "", "*"].includes(row.matcher as string | undefined) || row.timeout !== 3
+        const retiringCapture = row.event === "SessionEnd" && retireCaptures.includes(String(row.command));
+        const retiringStart = row.event === "SessionStart" && previousStarts.includes(String(row.command));
+        if (!retiringCapture && !retiringStart) return true;
+        if ((retiringStart ? row.matcher !== start.matcher : ![undefined, "", "*"].includes(row.matcher as string | undefined))
+          || row.timeout !== (retiringStart ? start.timeout : 3)
           || Object.keys(row).some(key => !["event", "command", "matcher", "timeout"].includes(key)))
           throw Error("previous-runtime hook settings are customized; review hook configuration before retrying setup");
         return false;
       });
       const retired = updateTomlArray(old, ["hooks"], hooks);
       if (!hooks.some(h => record(h).event === "SessionEnd" && record(h).command === capture("kimi"))) hooks.push({ event: "SessionEnd", command: capture("kimi"), timeout: 3 });
+      if (!hooks.some(h => { const row = record(h); return row.event === start.event && row.command === start.command && row.matcher === start.matcher && row.timeout === start.timeout; }))
+        hooks.push({ event: start.event, command: start.command, matcher: start.matcher, timeout: start.timeout });
       changes[1]!.after = image(updateTomlArray(retired, ["hooks"], hooks), changes[1]!.before.mode);
     }
     if (target === "pi") {

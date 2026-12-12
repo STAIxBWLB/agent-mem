@@ -268,15 +268,15 @@ export function amemCaptureCommand(command: string): { target: string; bun: stri
   return { target, bun, entry };
 }
 
-/** A generated Codex SessionStart command, including the pre-host-argument form that setup must retire. */
-export function amemSessionStartCommand(command: string): { bun: string; entry: string } | undefined {
+/** A generated host-specific SessionStart command, including the legacy Codex form setup must retire. */
+export function amemSessionStartCommand(command: string): { bun: string; entry: string; host: "codex" | "qwen" | "kimi" } | undefined {
   const tokens = setupCommandTokens(command);
   if (!tokens || ![5, 7].includes(tokens.length)) return;
   const [bun, smol, entry, verb, event, marker, host] = tokens;
   if (!bun || smol !== "--smol" || !entry || !isAbsolute(bun) || !isAbsolute(entry)
     || !["/@staix/agent-mem/bin/amem.js", "/src/cli.ts"].some(suffix => entry.endsWith(suffix)) || verb !== "hook" || event !== "SessionStart"
-    || tokens.length === 7 && (marker !== "--host" || host !== "codex")) return;
-  return { bun, entry };
+    || tokens.length === 7 && (marker !== "--host" || !["codex", "qwen", "kimi"].includes(host ?? ""))) return;
+  return { bun, entry, host: tokens.length === 5 ? "codex" : host as "codex" | "qwen" | "kimi" };
 }
 
 /** The Pi extension's launch as a capture command, or undefined when the file is not an amem setup extension. */

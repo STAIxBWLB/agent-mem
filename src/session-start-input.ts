@@ -2,7 +2,7 @@ import { types } from "node:util";
 import { realPath } from "./memory/platform.ts";
 import type { BriefOptions } from "./session-brief.ts";
 
-export type SessionStartHost = "claude" | "codex";
+export type SessionStartHost = "claude" | "codex" | "qwen" | "kimi";
 export interface NormalizedSessionStartInput { briefOptions: BriefOptions; source?: string; sessionId?: string }
 
 /** Metadata inspection never invokes payload getters or Proxy traps. */
@@ -28,6 +28,6 @@ export function normalizeSessionStartInput(host: SessionStartHost, input: unknow
   if (!cwd) return;
   try { if (realPath(cwd) !== realPath(defaults.cwd)) return; }
   catch { return; }
-  // Codex rollouts are never passed to the Claude transcript parser. Its summaries, when prepared, come from capture rows.
+  // Non-Claude transcripts are never passed to the Claude transcript parser. Summaries come from capture rows.
   return { ...(source === undefined ? {} : { source }), ...(sessionId === undefined ? {} : { sessionId }), briefOptions: defaults };
 }
