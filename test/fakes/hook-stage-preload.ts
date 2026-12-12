@@ -6,11 +6,11 @@ export const hookStageAnchors = {
   "bin/amem.js": [["output-ready", "if (output) console.log(output);"]],
   "src/hooks.ts": [
     ["parent-entry", "  let pending: PendingHookCapture | undefined, full = false;"],
-    ["parent-scope-start", "  const cwd = realPath(options.cwd), scope = hookCaptureScope(cwd, base);"],
+    ["parent-scope-start", "  const cwd = realPath(options.cwd), host = options.sessionStartHost ?? \"claude\", contextOnly = host === \"codex\";"],
     ["parent-scope-done", "  const remaining = () => deadline"],
     ["parent-project-start", "    const metadata = await Promise.allSettled("],
     ["parent-project-done", "    const project = resolveAlias(base, identity.value);"],
-    ["parent-recovery-deferred", "    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, !pending, unavailable, (input as { session_id?: unknown } | null)?.session_id);"],
+    ["parent-recovery-deferred", "    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId);"],
     ["parent-brief-start", "    const brief = await sessionStartBrief"],
     ["parent-brief-done", "    result.pending = !!pending && !result.captured;"],
     ["parent-context-ready", "    const context = joinedContext(brief.context, dropNotice, contextLimit);"],

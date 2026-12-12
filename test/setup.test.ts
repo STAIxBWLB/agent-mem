@@ -275,7 +275,7 @@ test("setup mixed apply summary counts applied and unchanged targets", async () 
   const f = fixture(), options = { ...f.options, bun: join(f.home, "stable-bun"), env: { ...f.env, PATH: "" } };
   await runSetup("claude", "apply", options);
   const text = await runSetup("all", "apply", options);
-  expect(text).toContain("Codex SessionStart and SessionEnd hooks require review in native /hooks");
+  expect(text).toContain("Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust.");
   expect(text.split("\n").at(-1)).toBe("Summary: 7 applied, 1 unchanged, 0 skipped");
 });
 
@@ -501,7 +501,7 @@ test("idempotent dry-run exposes no native commands or new hooks and lists every
     { event: "SessionEnd", command: `'${f.bun}' --smol '${f.entry}' ingest codex --json`, timeout: 3 },
     { event: "SessionStart", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host codex`, timeout: 1 },
   ]);
-  expect(first.notes.join("\n")).toContain("Codex SessionStart and SessionEnd hooks require review in native /hooks");
+  expect(first.notes.join("\n")).toContain("Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust.");
   for (const action of first.actions) {
     expect(action.mcpChange).toBe("add");
     expect(action.hooks.every(hook => hook.command.includes(f.entry) && hook.timeout > 0)).toBe(true);

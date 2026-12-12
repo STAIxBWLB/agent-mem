@@ -699,14 +699,19 @@ export function quarantineHookScope(options: { cwd: string; base: string; scope:
 /** Validate a hook envelope without publishing it, for host context-only consumers. */
 export async function validateHookContextInput(event: string, input: unknown, options: Options): Promise<{[key: string]: unknown} | undefined> {
   if (!(HOOK_EVENTS as readonly string[]).includes(event) || options.policy?.host || belowFloor(options.base)) return undefined;
-  const policy = createStandalonePolicy(configuredPolicyOptions(options.base, options.cwd, options.policy));
-  if (!await policy.screen(input)) return undefined;
-  const value = structuredClone(input) as {[key: string]: unknown};
-  if (!value || typeof value !== "object" || Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOOK_INPUT_BYTES || !await policy.screen(value)) return undefined;
-  const cwd = realPath(options.cwd);
-  if (value.hook_event_name !== undefined && value.hook_event_name !== event) return undefined;
-  if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== cwd)) return undefined;
-  return value;
+  try {
+    const policy = createStandalonePolicy(configuredPolicyOptions(options.base, options.cwd, options.policy));
+    if (!await policy.screen(input)) return undefined;
+    const clone: unknown = structuredClone(input);
+    if (!clone || typeof clone !== "object" || Array.isArray(clone) ||
+      (Object.getPrototypeOf(clone) !== Object.prototype && Object.getPrototypeOf(clone) !== null) ||
+      Buffer.byteLength(JSON.stringify(clone)) > HOOK_INPUT_BYTES) return undefined;
+    const value = clone as {[key: string]: unknown};
+    if (!await policy.screen(value)) return undefined;
+    if (value.hook_event_name !== undefined && value.hook_event_name !== event) return undefined;
+    if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== realPath(options.cwd))) return undefined;
+    return value;
+  } catch { return undefined; }
 }
 
 /** Only screened normalized capture fields are retained, never the native input envelope. */

@@ -38,6 +38,7 @@ test("context-only hook validation returns a screened plain clone without publis
   const f = fixture(), input = { hook_event_name: "SessionStart", cwd: f.cwd, prompt: "safe context input" };
   const value = await validateHookContextInput("SessionStart", input, f.options);
   expect(value).toEqual(input); expect(value).not.toBe(input);
+  expect(Object.getPrototypeOf(value!)).toBe(Object.prototype);
   expect(f.pending()).toEqual([]); expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
   expect(readMetrics(f.base).some(row => row.captureDrops)).toBe(false);
 });
@@ -48,6 +49,7 @@ test.each([
   "format floor",
   "input policy",
   "non-object clone",
+  "non-plain clone",
   "input byte cap",
   "event-name mismatch",
   "cwd mismatch",
@@ -61,6 +63,7 @@ test.each([
     case "format floor": mkdirSync(f.base, { recursive: true }); writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "hook-spool", minReader: "99.0.0", since: "2026-11-01" }])); break;
     case "input policy": input.prompt = `sk-${"synthetic".repeat(9)}`; break;
     case "non-object clone": subject = []; break;
+    case "non-plain clone": subject = new Date("2026-12-12T00:00:00.000Z"); break;
     case "input byte cap": input.prompt = "x".repeat(HOOK_INPUT_BYTES); break;
     case "event-name mismatch": input.hook_event_name = "SessionEnd"; break;
     case "cwd mismatch": input.cwd = f.root; break;

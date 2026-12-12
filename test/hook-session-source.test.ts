@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { hookFixture, workMarker } from "./fakes/hooks-fixture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { recordContextData } from "../src/hook-record.ts";
-import { HOOK_CONTEXT_BYTES, HOOK_INPUT_BYTES, normalizeSessionStartInput, runHook } from "../src/hooks.ts";
+import { HOOK_CONTEXT_BYTES, HOOK_INPUT_BYTES, runHook } from "../src/hooks.ts";
+import { normalizeSessionStartInput } from "../src/session-start-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { appendMetrics, captureDropSummary } from "../src/memory/metrics.ts";
 import { seedHookBacklog } from "./fakes/hooks-backlog.ts";
@@ -84,22 +85,31 @@ test("Codex SessionStart ignores transcript_path instead of parsing a rollout as
 
 test("Codex SessionStart gates cwd, event name, policy, input size and the hook-spool floor", async () => {
   const f = fixture(); await f.seed();
-  const initialRows = f.rows(), options = { ...f.options, sessionStartHost: "codex" as const };
+  const initialRows = f.rows(), initialDrops = captureDropSummary(f.base), options = { ...f.options, sessionStartHost: "codex" as const };
   const denied = [
     { source: "startup" },
     { source: "startup", cwd: f.root },
+    { source: "startup", cwd: 42 },
     { source: "startup", cwd: f.cwd, hook_event_name: "SessionEnd" },
     { source: "startup", cwd: f.cwd, prompt: `sk-${"synthetic".repeat(9)}` },
     { source: "startup", cwd: f.cwd, prompt: "x".repeat(HOOK_INPUT_BYTES) },
+    [],
   ];
   for (const input of denied) {
     const result = await runHook("SessionStart", input, options, { deadlineMs: 2000 });
     expect(result.output).toBeUndefined();
   }
+  const customHostPolicy = await runHook("SessionStart", { source: "startup", cwd: f.cwd }, {
+    ...options, policy: { host: { screen: async () => true } },
+  }, { deadlineMs: 2000 });
+  expect(customHostPolicy.output).toBeUndefined();
+  const unsupportedEvent = await runHook("UnknownEvent", { source: "startup", cwd: f.cwd }, options, { deadlineMs: 2000 });
+  expect(unsupportedEvent.output).toBeUndefined();
   writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "hook-spool", minReader: "99.0.0", since: "2026-11-01" }]));
   const belowFloor = await runHook("SessionStart", { source: "startup", cwd: f.cwd }, options, { deadlineMs: 2000 });
   expect(belowFloor.output).toBeUndefined();
   expect(f.rows()).toEqual(initialRows);
+  expect(captureDropSummary(f.base)).toEqual(initialDrops);
   expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
 });
 

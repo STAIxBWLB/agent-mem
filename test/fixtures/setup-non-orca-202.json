@@ -265,12 +265,17 @@
               "<HOME>/package with space/bin/amem.js",
               "mcp"
             ],
-            "lifecycle": "SessionEnd incremental ingest",
+            "lifecycle": "SessionStart context and SessionEnd ingest hooks",
             "hooks": [
               {
                 "event": "SessionEnd",
                 "command": "'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json",
                 "timeout": 3
+              },
+              {
+                "event": "SessionStart",
+                "command": "'<BUN>' --smol '<HOME>/package with space/bin/amem.js' hook SessionStart --host codex",
+                "timeout": 1
               }
             ],
             "mcpChange": "add",
@@ -299,7 +304,7 @@
           "Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients."
         ]
       },
-      "text": "amem setup preview: 1 target, 1 with MCP changes\n\n  !  ATTENTION   codex: MCP add (not installed)\n            version unknown; verified 0.165.0\n            file     <HOME>/.codex/config.toml\n            file     <HOME>/.codex/hooks.json\n            receipt  <HOME>/memory/setup/codex.json\n            command  'codex' 'mcp' 'add' 'amem' '--' '<BUN>' '--smol' '<HOME>/package with space/bin/amem.js' 'mcp'\n            hook     SessionEnd: '<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json (timeout 3)\n            SessionEnd incremental ingest\n\nNotes:\n  - Preview only unless --apply or --undo is passed; explicit modes apply without a prompt.\n  - Native registration commands run in a private staging HOME; only the listed configuration files are published.\n  - Original file bytes restore exactly when untouched; otherwise undo preserves CLI-owned changes and restores only managed entries, refusing edits to those entries.\n  - No AGENTS.md, CLAUDE.md or rule files are edited.\n  - A private <HOME>/memory/setup/setup.lock serializes mutations; temporary <TMP>/amem-setup-* staging homes are removed.\n  - Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients.\n\nNext: amem setup codex --apply writes without a prompt; --json prints the full plan"
+      "text": " amem Setup\npreview: 1 target\n\n> codex\n  MCP:      add: not installed\n  Version:  unknown; verified 0.165.0\n  Files:    <HOME>/.codex/config.toml, <HOME>/.codex/hooks.json\n  Receipt:  <HOME>/memory/setup/codex.json\n  Command:  'codex' 'mcp' 'add' 'amem' '--' '<BUN>' '--smol' '<HOME>/package with space/bin/amem.js' 'mcp'\n  Hooks:    SessionEnd, SessionStart; commands differ (see --verbose or --json)\n  Skills:   amem-status install, amem-recall install, amem-remember install, amem-review install, amem-ops install\n\n> Notes\n  Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients.\n    -> amem setup codex --apply\n\nSummary: 1 to change, 0 unchanged, 0 skipped"
     },
     "appliedFiles": [
       {
@@ -308,7 +313,7 @@
       },
       {
         "file": "<HOME>/.codex/hooks.json",
-        "bytes": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json\",\n            \"timeout\": 3\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+        "bytes": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json\",\n            \"timeout\": 3\n          }\n        ]\n      }\n    ],\n    \"SessionStart\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' hook SessionStart --host codex\",\n            \"timeout\": 1\n          }\n        ]\n      }\n    ]\n  }\n}\n"
       }
     ]
   },
@@ -344,12 +349,17 @@
               "<HOME>/package with space/bin/amem.js",
               "mcp"
             ],
-            "lifecycle": "SessionEnd incremental ingest",
+            "lifecycle": "SessionStart context and SessionEnd ingest hooks",
             "hooks": [
               {
                 "event": "SessionEnd",
                 "command": "'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json",
                 "timeout": 3
+              },
+              {
+                "event": "SessionStart",
+                "command": "'<BUN>' --smol '<HOME>/package with space/bin/amem.js' hook SessionStart --host codex",
+                "timeout": 1
               }
             ],
             "mcpChange": "add",
@@ -378,7 +388,7 @@
           "Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients."
         ]
       },
-      "text": "amem setup preview: 1 target, 1 with MCP changes\n\n  !  ATTENTION   codex: MCP add (not installed)\n            version unknown; verified 0.165.0\n            file     <HOME>/custom config/config.toml\n            file     <HOME>/custom config/hooks.json\n            receipt  <HOME>/memory/setup/codex.json\n            command  'codex' 'mcp' 'add' 'amem' '--' '<BUN>' '--smol' '<HOME>/package with space/bin/amem.js' 'mcp'\n            hook     SessionEnd: '<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json (timeout 3)\n            SessionEnd incremental ingest\n\nNotes:\n  - Preview only unless --apply or --undo is passed; explicit modes apply without a prompt.\n  - Native registration commands run in a private staging HOME; only the listed configuration files are published.\n  - Original file bytes restore exactly when untouched; otherwise undo preserves CLI-owned changes and restores only managed entries, refusing edits to those entries.\n  - No AGENTS.md, CLAUDE.md or rule files are edited.\n  - A private <HOME>/memory/setup/setup.lock serializes mutations; temporary <TMP>/amem-setup-* staging homes are removed.\n  - Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients.\n\nNext: amem setup codex --apply writes without a prompt; --json prints the full plan"
+      "text": " amem Setup\npreview: 1 target\n\n> codex\n  MCP:      add: not installed\n  Version:  unknown; verified 0.165.0\n  Files:    <HOME>/custom config/config.toml, <HOME>/custom config/hooks.json\n  Receipt:  <HOME>/memory/setup/codex.json\n  Command:  'codex' 'mcp' 'add' 'amem' '--' '<BUN>' '--smol' '<HOME>/package with space/bin/amem.js' 'mcp'\n  Hooks:    SessionEnd, SessionStart; commands differ (see --verbose or --json)\n  Skills:   amem-status install, amem-recall install, amem-remember install, amem-review install, amem-ops install\n\n> Notes\n  Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust. Runtime registrations use the PATH-resolved absolute Bun path without resolving its stable symlink; setup all reports and skips missing clients.\n    -> amem setup codex --apply\n\nSummary: 1 to change, 0 unchanged, 0 skipped"
     },
     "appliedFiles": [
       {
@@ -387,7 +397,7 @@
       },
       {
         "file": "<HOME>/custom config/hooks.json",
-        "bytes": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json\",\n            \"timeout\": 3\n          }\n        ]\n      }\n    ]\n  }\n}\n"
+        "bytes": "{\n  \"hooks\": {\n    \"SessionEnd\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' ingest codex --json\",\n            \"timeout\": 3\n          }\n        ]\n      }\n    ],\n    \"SessionStart\": [\n      {\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": \"'<BUN>' --smol '<HOME>/package with space/bin/amem.js' hook SessionStart --host codex\",\n            \"timeout\": 1\n          }\n        ]\n      }\n    ]\n  }\n}\n"
       }
     ]
   }
