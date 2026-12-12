@@ -585,3 +585,20 @@ test("#846: symlinked, hard-linked, other-directory and current transcripts are 
   expect(names).not.toContain("linked-session"); expect(names).not.toContain("aaa-decoy-000"); expect(names).not.toContain(f.id);
   expect(listed.every(item => dirname(item.transcript_path) === realpathSync(crowd.directory))).toBe(true);
 });
+
+test("#846 review: a small directory whose listing stalls past half the budget still returns its sibling; a long listing is cut by the share", () => {
+  const f = fixture(), crowd = crowdedDirectory(f, 3);
+  // The listing stalls before its first entry for longer than half of a fixed budget (simulated clock: 20 of 30 left).
+  let clock = 30, truncated = 0;
+  const stalled = readSiblingTranscriptInputs(f.input, { listing: dir => { const all = crowd.listing(dir); return (function* () { clock = 10; yield* all; })(); },
+    timeRemaining: () => clock, onTruncated: () => { truncated++; } });
+  expect(stalled.map(item => item.session_id)).toContain(crowd.newestId);
+  expect(truncated).toBe(0);
+  // Past 32 entries the share applies: a listing of 40+ entries that has used more than half of the budget stops there.
+  const g = fixture(), long = crowdedDirectory(g, 40);
+  let time = 30;
+  const cut = readSiblingTranscriptInputs(g.input, { listing: dir => { const all = long.listing(dir); return (function* () { let n = 0; for (const entry of all) { if (++n === 33) time = 10; yield entry; } })(); },
+    timeRemaining: () => time, onTruncated: () => { truncated++; } });
+  expect(truncated).toBe(1);
+  expect(cut.map(item => item.session_id)).not.toContain(long.newestId);
+});

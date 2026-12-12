@@ -79,7 +79,8 @@ function* directoryEntries(directory: string): Generator<SiblingEntry> {
  * Enumerate only regular top-level transcripts beside this hook's transcript. Never crosses into another Claude project directory.
  * #846: the newest transcripts are chosen from the whole directory, not from the first entries in readdir order. The loop does one
  * lstat per name-filtered entry; realPath and the directory checks run only on the newest candidates until maxFiles pass. With a
- * deadline, enumeration may use at most half of the time left when it starts, so the tail reads keep their budget.
+ * deadline, the first 32 entries stop only when no time is left; entries after them may use at most half of the time left when
+ * enumeration started, so the tail reads keep their budget.
  */
 export function readSiblingTranscriptInputs(input: unknown, options: SiblingScanOptions = {}): TranscriptInput[] {
   const value = object(input);
@@ -94,15 +95,19 @@ export function readSiblingTranscriptInputs(input: unknown, options: SiblingScan
     const stat = lstatSync(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
   } catch { return []; }
-  const timed = options.timeRemaining, started = performance.now(), share = timed ? Math.max(0, timed()) / 2 : Infinity;
-  const enumerationLeft = () => Math.min(timed ? timed() : Infinity, share - (performance.now() - started));
+  // The share is measured on the caller's own clock: enumeration stops once half of the time left at its start is used.
+  const timed = options.timeRemaining, floor = timed ? Math.max(0, timed()) / 2 : 0;
+  const enumerationLeft = () => timed ? timed() - floor : Infinity;
   const found: TranscriptInput[] = [];
   let truncated = false;
   try {
     const entries = (options.listing ?? directoryEntries)(directory);
     let count = 0;
     for (const entry of entries) {
-      if (count++ >= maxEntries || enumerationLeft() <= 0) { truncated = true; break; }
+      // #846 review: the first 32 entries keep the old rule (stop only when no time is left), so a small directory survives the same
+      // listing stall as before; only a longer listing is held to the enumeration share that protects the tail reads.
+      if (count >= maxEntries || (count < 32 ? (timed ? timed() : Infinity) : enumerationLeft()) <= 0) { truncated = true; break; }
+      count++;
       if (!entry.name.endsWith(".jsonl") || entry.isSymbolicLink() || entry.isDirectory()) continue;
       const rawSession = basename(entry.name, ".jsonl");
       if (!rawSession || rawSession === value.session_id || !captureSessionKey(rawSession)) continue;
