@@ -7,6 +7,8 @@ import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
 import { canonicalPath, processLiveness, processSignature, realPath } from "./memory/platform.ts";
+import { looksSecret } from "./memory/screen.ts";
+import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions, recordsEnabled } from "./memory/config.ts";
 import { captureSessionKey, withholdToolArguments } from "./memory/capture-input.ts";
@@ -319,8 +321,24 @@ function extractQwen(raw: Record<string, any>, project: string): CaptureInput | 
   return { project, agent: "qwen", event: events.every(event => event === events[0]) ? events[0]! : "message", excerpt: excerpts.join("\n").slice(0, 2000),
     ...(tools.length && tools.every(tool => tool === tools[0]) ? { tool: tools[0]!.slice(0, 64) } : {}) };
 }
+/**
+ * #839 B1: summaries Pi 1.9.1 already stores (session-manager.ts CompactionEntry, BranchSummaryEntry, SessionInfoEntry).
+ * The text is returned whole: the policy screen sees all of it, and the capture normalizer applies the byte bound.
+ */
+function headerTime(bytes: Buffer): string | undefined {
+  try { const raw = JSON.parse(utf8.decode(bytes)); return object(raw) ? timeOf(raw, "pi") : undefined; } catch { return undefined; }
+}
+function piSummary(raw: Record<string, any>): { event: "Title" | "Compact"; excerpt: string } | undefined {
+  const text = (value: unknown) => typeof value === "string" && value.trim() ? value : undefined;
+  const summary = raw.type === "compaction" || raw.type === "branch_summary" ? text(raw.summary) : undefined;
+  if (summary !== undefined) return { event: "Compact", excerpt: summary };
+  const name = raw.type === "session_info" ? text(raw.name) : undefined;
+  return name === undefined ? undefined : { event: "Title", excerpt: name.trim() };
+}
+
 function extract(kind: IngestKind, raw: Record<string, any>, project: string): CaptureInput | undefined {
   if (kind === "qwen") return extractQwen(raw, project);
+  if (kind === "pi") { const summary = piSummary(raw); if (summary) return { project, agent: kind, ...summary }; }
   const message = kind === "codex" && raw.type === "response_item" ? raw.payload
     : kind === "pi" && raw.type === "message" ? raw.message
       : kind === "kimi" && raw.type === "context.append_message" ? raw.message : undefined;
@@ -613,13 +631,27 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
               else if (!permitted || position.scope !== "own" || since !== undefined && at < since) result.skipped++;
               else {
                 input.at = at;
-                if (!await policy.screen(input)) result.skipped++;
+                // #839 B1: a Pi summary follows the Pi Record identity rules: only a permitted main-session header binds it, and it
+                // carries that session key so the SessionStart brief groups it. A child or unbound session gets no summary row.
+                const summary = kind === "pi" && (input.event === "Title" || input.event === "Compact");
+                const binding = summary ? await header() : undefined;
+                if (binding) {
+                  input.session = captureSessionKey(`${kind}:${binding.binding.session ?? canonical}`)!;
+                  // The store dedupes on the whole row, so a title row takes the session header's time: the same name set again
+                  // is the same row, and a lost cursor cannot add a copy. A header without a valid time skips the title.
+                  if (input.event === "Title") input.at = headerTime(binding.bytes);
+                }
+                if (binding && (!input.at || !binding.permitted || !binding.binding.main || binding.binding.child)) result.skipped++;
+                // A summary the secret screen would mask is refused whole rather than stored as the marker.
+                else if (summary && looksSecret(stripPrivateSpans(input.excerpt ?? "")) || !await policy.screen(input)) result.skipped++;
                 else {
                   guard(); metadataGuard();
                   const now = fstatSync(fd), named = lstatSync(file);
                   if (!same(initial, now) || !same(initial, named) || now.size !== initial.size || now.mtimeMs !== initial.mtimeMs
                     || hash(readBytes(fd, offset, line.length)) !== hash(line)) throw new Error("source changed");
-                  const receipt = hash(`${kind}\n${identity}\n${offset}\n${hash(line)}`);
+                  // A Pi title is keyed by session and name, so the same name set again adds no row and a new name adds one.
+                  const receipt = summary && input.event === "Title" ? hash(`${kind}\n${input.session}\ntitle\n${input.excerpt}`)
+                    : hash(`${kind}\n${identity}\n${offset}\n${hash(line)}`);
                   const appended = store().append(input, { receipt });
                   if ("spooled" in appended) result.spooled++;
                   else if (appended.already) result.skipped++;

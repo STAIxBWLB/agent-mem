@@ -2,6 +2,10 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+- `amem ingest pi` and `amem ingest opencode` capture the session titles and compaction summaries those hosts already store as `Title` and `Compact` rows, with the session key the SessionStart brief uses (#839, task 600). No new row kind, storage format or spool change.
+
 ## 0.58.0
 
 ### Added
