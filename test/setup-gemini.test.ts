@@ -91,17 +91,19 @@ test("GEMINI_CLI_HOME moves the settings file and must be absolute; $ placeholde
   expect(placeholder.calls).toEqual([]);
 });
 
-// #647 D2: from Gemini CLI 0.67.0 setup adds one SessionEnd capture hook to the same settings.json; older versions stay MCP only.
-test("#647: gemini 0.67.0 gets one SessionEnd ingest hook (3000 ms) beside MCP; undo removes only it; 0.66 stays MCP only", () => {
+// #647/#839: from Gemini CLI 0.67.0 setup adds SessionEnd ingest and SessionStart context to the same settings.json.
+test("#839: gemini 0.67.0 gets SessionEnd ingest and SessionStart context (milliseconds); undo removes only them; 0.66 stays MCP only", () => {
   const f = fixture(), options = { ...f.options, entry: join(f.home, "node_modules", "@staix", "agent-mem", "bin", "amem.js"), geminiVersion: "0.67.0" };
   const original = '{\n  "hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "user-end"}]}]}\n}\n'; put(f.settings, original);
   const action = planSetup("gemini", "preview", options).actions[0]!;
-  const command = `'${options.bun}' --smol '${options.entry}' ingest gemini --hook-input --json`;
-  expect(action.hooks).toEqual([{ event: "SessionEnd", command, timeout: 3000 }]);
-  expect(action.lifecycle).toBe("SessionEnd ingest of the session transcript");
+  const endCommand = `'${options.bun}' --smol '${options.entry}' ingest gemini --hook-input --json`;
+  const startCommand = `'${options.bun}' --smol '${options.entry}' hook SessionStart --host gemini`;
+  expect(action.hooks).toEqual([{ event: "SessionEnd", command: endCommand, timeout: 3000 }, { event: "SessionStart", command: startCommand, timeout: 3000 }]);
+  expect(action.lifecycle).toBe("SessionStart brief on startup and header on resume (Gemini drops it on clear); SessionEnd ingest of the session transcript");
   expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: ["gemini"], unchanged: [] });
   const installed = JSON.parse(text(f.settings));
-  expect(installed.hooks.SessionEnd.flatMap((group: { hooks: { command: string; timeout?: number }[] }) => group.hooks)).toEqual([{ type: "command", command: "user-end" }, { type: "command", command, timeout: 3000 }]);
+  expect(installed.hooks.SessionEnd.flatMap((group: { hooks: { command: string; timeout?: number }[] }) => group.hooks)).toEqual([{ type: "command", command: "user-end" }, { type: "command", command: endCommand, timeout: 3000 }]);
+  expect(installed.hooks.SessionStart.flatMap((group: { hooks: { command: string; timeout?: number }[] }) => group.hooks)).toEqual([{ type: "command", command: startCommand, timeout: 3000 }]);
   expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: [], unchanged: ["gemini"] });
   expect(undoSetup(planSetup("gemini", "undo", options), options)).toEqual({ restored: ["gemini"] });
   expect(text(f.settings)).toBe(original);
@@ -111,4 +113,25 @@ test("#647: gemini 0.67.0 gets one SessionEnd ingest hook (3000 ms) beside MCP; 
   expect(oldAction.lifecycle).toBe("manual transcript ingest with amem ingest gemini");
   applySetup(planSetup("gemini", "apply", oldOptions), oldOptions);
   expect(JSON.parse(text(old.settings)).hooks).toBeUndefined();
+});
+
+test("Gemini upgrades an existing SessionEnd-only settings install with SessionStart and preserves foreign hooks", () => {
+  const f = fixture(), options = { ...f.options, entry: join(f.home, "node_modules", "@staix", "agent-mem", "bin", "amem.js"), geminiVersion: "0.67.0" };
+  const endCommand = `'${options.bun}' --smol '${options.entry}' ingest gemini --hook-input --json`;
+  const startCommand = `'${options.bun}' --smol '${options.entry}' hook SessionStart --host gemini`;
+  const original = JSON.stringify({
+    mcpServers: { other: { command: "keep" } },
+    hooks: { SessionEnd: [{ hooks: [{ type: "command", command: endCommand, timeout: 3000 }] }],
+      AfterAgent: [{ hooks: [{ type: "command", command: "user-hook", timeout: 17 }] }] },
+  }, null, 2) + "\n";
+  put(f.settings, original);
+  expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: ["gemini"], unchanged: [] });
+  let installed = JSON.parse(text(f.settings));
+  expect(installed.hooks.SessionEnd.flatMap((group: { hooks: { command: string }[] }) => group.hooks.map(hook => hook.command))).toEqual([endCommand]);
+  expect(installed.hooks.SessionStart.flatMap((group: { hooks: { command: string }[] }) => group.hooks.map(hook => hook.command))).toEqual([startCommand]);
+  expect(installed.hooks.AfterAgent).toEqual([{ hooks: [{ type: "command", command: "user-hook", timeout: 17 }] }]);
+  expect(installed.mcpServers.other).toEqual({ command: "keep" });
+  expect(applySetup(planSetup("gemini", "apply", options), options)).toEqual({ applied: [], unchanged: ["gemini"] });
+  expect(undoSetup(planSetup("gemini", "undo", options), options)).toEqual({ restored: ["gemini"] });
+  expect(text(f.settings)).toBe(original);
 });

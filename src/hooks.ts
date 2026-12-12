@@ -348,7 +348,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
   const reusedHeader = reusedSessionStartHeader(options.sessionStartHost ?? "claude", normalized.source);
   if (reusedHeader) {
     try {
-      const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, reusedHeader, normalized.sessionId, host !== "qwen");
+      const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, reusedHeader, normalized.sessionId, host !== "qwen" && host !== "gemini");
       const context = joinedContext(reusedHeader, dropNotice, contextLimit);
       result.context = context ? instruction + context : "";
       result.valid = result.context.length > 0;
@@ -382,7 +382,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // The current SessionStart is durable in its bounded reserve. All replay and
     // retirement belong to a later non-SessionStart hook, never this brief deadline.
     const rawSessionId = contextOnly ? normalized.sessionId : (input as { session_id?: unknown } | null)?.session_id;
-    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== "qwen");
+    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== "qwen" && host !== "gemini");
     const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature }, projectFromCwd: true, timeRemaining: remaining });
     result.pending = !!pending && !result.captured;
     result.dropped = currentDropped;
@@ -476,7 +476,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
 export async function hookMain(args: readonly string[], startedAt = performance.now(), host?: HookHostPorts): Promise<string> {
   const deadlineMs = handlerMs(host);
   const sessionStartHost = args.length === 3 && args[0] === "SessionStart" && args[1] === "--host"
-    && ["codex", "qwen", "kimi"].includes(args[2]!) ? args[2] as SessionStartHost : undefined;
+    && ["codex", "qwen", "kimi", "gemini"].includes(args[2]!) ? args[2] as SessionStartHost : undefined;
   const managedSessionStart = args.length === 3 && sessionStartHost !== undefined;
   if (args.length !== 1 && !managedSessionStart) return "";
   const hostForHook: SessionStartHost = sessionStartHost ?? "claude";

@@ -53,6 +53,21 @@ test("#647 AC1: gemini captures final messages once per session and message id; 
   expect(rows(f)).toHaveLength(4);
 });
 
+test("#839 A3: Gemini ingest strips one leading synthetic hook-context turn from interactive and -p user messages", async () => {
+  const f = fixture();
+  const interactive = '<hook_context>{"section":"work","text":"range 2 &lt; 3 &gt; 1"}</hook_context>\n\ninteractive prompt';
+  const headless = '<hook_context>{"section":"curated","text":"synthetic context canary"}</hook_context>\n\nheadless prompt';
+  const laterMention = "Keep this later mention <hook_context>literal document text</hook_context> unchanged";
+  const onlyHook = '<hook_context>{"section":"work"}</hook_context>\n\n  ';
+  geminiSession(f, "proj", f.cwd, [header("hook-context"), gem("m1", "user", interactive, 1), gem("m2", "user", headless, 2),
+    gem("m3", "user", laterMention, 3), gem("m4", "user", onlyHook, 4)]);
+  const first = await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(first).toMatchObject({ imported: 3, errors: 0, unattributed: 0 });
+  expect(rows(f).map(row => row.excerpt)).toEqual(["interactive prompt", "headless prompt", laterMention]);
+  expect(JSON.stringify(rows(f))).not.toContain("synthetic context canary");
+  expect(await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, read: 0, errors: 0 });
+});
+
 test("#647 D4: gemini replays $rewindTo and $patch like the native loader", () => {
   const replay = replayGemini([header("s"), gem("a", "user", "one", 1), gem("b", "gemini", "two", 2), gem("c", "user", "three", 3), { $rewindTo: "b" },
     { $patch: { id: "a", content: [{ text: "one edited" }] } }, gem("d", "gemini", "four", 4), { $patch: { removeIds: ["d"] } }].map(line).join(""));

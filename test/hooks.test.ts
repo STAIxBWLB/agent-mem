@@ -100,7 +100,7 @@ test("hook failure and invalid input fail open without capture or control fields
   const result = f.run("PostToolUse", {}, { AMEM_HOME: blocker }); expect(result.exitCode).toBe(0); contextOnly(result.stdout.toString());
 });
 
-test.each(["codex", "qwen", "kimi"] as const)("hookMain accepts the exact %s SessionStart host argument form", async host => {
+test.each(["codex", "qwen", "kimi", "gemini"] as const)("hookMain accepts the exact %s SessionStart host argument form", async host => {
   const f = fixture(); await f.seed();
   const result = f.runFunctional("SessionStart", { source: "startup" }, {}, 2000, host);
   expect(result.exitCode).toBe(0);

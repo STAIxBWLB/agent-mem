@@ -214,6 +214,25 @@ test("Codex SessionEnd-only receipts report the missing SessionStart hook with i
   }));
 });
 
+test("Gemini SessionEnd-only receipts request the SessionStart upgrade, while MCP-only receipts below 0.67 do not", () => {
+  const f = fixture(), settingsPath = f.paths.gemini[0]!;
+  const entry = join(f.root, "node_modules", "@staix", "agent-mem", "bin", "amem.js");
+  mkdirSync(dirname(entry), { recursive: true }); writeFileSync(entry, "# fixture entry");
+  const launch = `${quote(f.bun)} --smol ${quote(entry)}`;
+  const mcp = { command: f.bun, args: ["--smol", entry, "mcp"] };
+  const end = `${launch} ingest gemini --hook-input --json`;
+  const oldSettings = json({ mcpServers: { amem: mcp }, hooks: { SessionEnd: [{ hooks: [{ type: "command", command: end, timeout: 3000 }] }] } });
+  put(settingsPath, oldSettings);
+  receipt(f, "gemini", [{ path: settingsPath, before: null, after: oldSettings }]);
+  const legacy = inspect(f);
+  expect(legacy.entries).toContainEqual(expect.objectContaining({ target: "gemini", file: settingsPath, entry: "hooks.SessionStart", kind: "drift" }));
+
+  const mcpOnly = json({ mcpServers: { amem: mcp } });
+  put(settingsPath, mcpOnly);
+  receipt(f, "gemini", [{ path: settingsPath, before: null, after: mcpOnly }]);
+  expect(inspect(f)).toMatchObject({ status: "ok", entries: [] });
+});
+
 test("Codex SessionStart and SessionEnd trust keys are checked separately and a missing SessionStart launcher is reported", () => {
   const f = fixture(), [configPath, hooksPath] = f.paths.codex;
   const install = join(f.root, "node_modules", "@staix", "agent-mem"), bun = join(f.root, "runtime", "bun"), entryPath = join(install, "bin", "amem.js");

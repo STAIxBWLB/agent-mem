@@ -109,7 +109,13 @@ function launch(record: unknown): string | undefined {
 
 function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): { event: string; command: string }[] {
   if (["jcode", "opencode", "agy"].includes(target)) return [];
-  if (target === "gemini") { const base = launch(mcpRecord(target, after)); return base && amemCaptureHooks("gemini", after).length ? [{ event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` }] : []; }
+  if (target === "gemini") {
+    const base = launch(mcpRecord(target, after));
+    return base && amemCaptureHooks("gemini", after).length ? [
+      { event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` },
+      { event: "SessionStart", command: `${base} hook SessionStart --host gemini` },
+    ] : [];
+  }
   const base = launch(mcpRecord(target, after));
   if (!base) return [];
   if (target === "claude") return HOOK_EVENTS.map(event => ({ event, command: `${base} hook ${event}` }));
@@ -356,7 +362,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
-          const expectedStart = ["codex", "qwen", "kimi"].includes(target) ? expected.find(row => row.event === "SessionStart") : undefined;
+          const expectedStart = ["codex", "qwen", "kimi", "gemini"].includes(target) ? expected.find(row => row.event === "SessionStart") : undefined;
           const liveStart = expectedStart && setupHookCommands(target, current).some(row => row.event === "SessionStart"
             && expectedStart.command === (normalizeCommand?.(row.command) ?? row.command));
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
@@ -378,7 +384,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed capture hooks could not be checked", "unavailable")); unavailable = true; }
       }
-      if ((target === "codex" && change.key === "codex:1") || (target === "qwen" && change.key === "qwen:0") || (target === "kimi" && change.key === "kimi:1")) {
+      if ((target === "codex" && change.key === "codex:1") || (target === "qwen" && change.key === "qwen:0") || (target === "kimi" && change.key === "kimi:1") || (target === "gemini" && change.key === "gemini:0")) {
         try {
           for (const row of setupHookCommands(target, current).filter(row => row.event === "SessionStart")) {
             const launch = amemSessionStartCommand(normalizeCommand?.(row.command) ?? row.command);

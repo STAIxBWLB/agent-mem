@@ -149,6 +149,8 @@ function geminiFiles(env: NodeJS.ProcessEnv): { files: string[]; bounded: boolea
 }
 const geminiText = (content: unknown): string => typeof content === "string" ? content
   : Array.isArray(content) ? content.filter(part => object(part) && typeof part.text === "string" && part.thought !== true).map(part => part.text).join("\n") : "";
+/** Gemini records the injected hook context as a synthetic user turn; its escaped body cannot contain a literal `<`. */
+const stripGeminiHookContext = (text: string): string => text.replace(/^<hook_context>[^<]*<\/hook_context>\s*/, "");
 /** Replays a session file the way the native loader does: $set.messages replaces, $patch edits or removes, $rewindTo truncates. */
 export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number; summary?: string; summaryAfter?: unknown } {
   const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0, summary: string | undefined, summaryAfter: unknown;
@@ -195,7 +197,8 @@ function geminiSession(file: string, bytes: Buffer, stamp: string): Session | un
   for (const message of messages.values()) {
     const at = iso(message.timestamp); if (!at) continue;
     if (message.type !== "user" && message.type !== "gemini") continue;
-    const excerpt = geminiText(message.content);
+    const rawExcerpt = geminiText(message.content);
+    const excerpt = message.type === "user" ? stripGeminiHookContext(rawExcerpt) : rawExcerpt;
     const tools = Array.isArray(message.toolCalls) ? message.toolCalls.filter(object) : [];
     if (excerpt) out.push({ key: `${message.id}`, at, input: { agent: "gemini", event: "message", excerpt: excerpt.slice(0, 2000), status: message.type === "user" ? "user" : "assistant" },
       // Gemini records carry no completion marker, so a Record from it is finality-unavailable (#395).

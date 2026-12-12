@@ -31,7 +31,7 @@ export function hookFixture(remote?: string) {
     // Test-only transport: run the real parser/handler without making functional assertions depend on R2 timing.
     // The actual bin path above and dedicated budget/cold probes keep their native 140/150/100 limits.
     /** `hostDeadlineMs` (default 2000) is the explicit host handler budget; tests that must reach a worker point use it. */
-    runFunctional(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}, hostDeadlineMs = 2000, sessionStartHost?: "codex" | "qwen" | "kimi") {
+    runFunctional(event: string, payload: unknown = {}, extra: NodeJS.ProcessEnv = {}, hostDeadlineMs = 2000, sessionStartHost?: "codex" | "qwen" | "kimi" | "gemini") {
       if (!functionalEntry) {
         functionalEntry = join(root, "functional-hook.ts");
         const hooks = resolve(import.meta.dir, "../../src/hooks.ts");
