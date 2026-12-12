@@ -2,11 +2,23 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.60.0
 
 ### Added
 
 - Gemini CLI 0.67.0 or later setup now registers a BeforeAgent brief hook beside SessionEnd ingest. It emits the brief once for a fresh transcript and stays silent after resume; SessionStart is omitted because Gemini drops prompts stored with its additionalContext on resume. Ingest removes the trailing hook-context part and Gemini Record instructions stay omitted. Refs #839.
+
+### Fixed
+
+- The SessionStart brief keeps the newest session recap when the final header reasons push it over the byte limit. Trimming now removes repository lines first, then the other lines, and the newest recap last. Refs #846.
+
+### Compatibility with N-1 (0.59.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated rows, capture rows, the hook spool and the brief caches keep their formats, so 0.59.0 and 0.60.0 can share a memory home.
+- **Configuration.** No `amem.config.json` change. On Gemini CLI 0.67.0 or later, `amem setup gemini` now manages a `BeforeAgent` hook beside `SessionEnd`. An existing install keeps its `SessionEnd` ingest, and setup drift names the missing `BeforeAgent` hook until setup is rerun with `--apply`.
+- **Host API.** The host API version stays 1 and the root and `./platform` exports are unchanged. `sessionStartBrief()` keeps its signature; a brief that fits its limit is unchanged.
+- **MCP.** The same 12 tools with unchanged inputs; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** `amem hook` accepts `BeforeAgent --host gemini`. 0.59.0 prints nothing for that form, so a Gemini CLI whose hook still has it after a downgrade continues without a brief. No command or option is removed.
 
 ## 0.59.0
 
