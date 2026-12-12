@@ -19,7 +19,8 @@ import { isLocalKey, placementRealmView, shardKeyHash } from "./shard.ts";
 export const EMPTY_SHARD_IDLE_MS = 24 * 3600_000;
 const MAX_ENTRIES = 256;
 const machineFile = /^(?:capture\.db|config\.json)$/;
-const cursorFile = /^(?:\.rotation-[a-z]+\.db|[0-9a-f]{64}\.db|[a-z]+-[0-9a-f]{32}\.json)$/;
+// #839 B2: `<64hex>.title` holds only the digest of the last Kimi title an ingest cursor handled; it is capture-only state.
+const cursorFile = /^(?:\.rotation-[a-z]+\.db|[0-9a-f]{64}\.db|[0-9a-f]{64}\.title|[a-z]+-[0-9a-f]{32}\.json)$/;
 
 export interface EmptyShard { hash: string; bytes: number }
 export interface EmptyShardSkip { hash: string; reason: string }

@@ -1,8 +1,8 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
@@ -39,7 +39,9 @@ interface Cursor extends Position { token: string | null; pid: number | null; si
 const MAX_BYTES = 16 * 1024 * 1024, DEFAULT_BYTES = 4 * 1024 * 1024, MAX_FILES = 128, DEFAULT_FILES = 32;
 const MAX_CURSOR_BYTES = 128 * 1024;
 // Bump after extending the verified Qwen decoder: replay skipped versions with existing capture receipts deduplicating accepted rows.
-const QWEN_CONTRACT = "qwen-0.26.1-v1";
+const QWEN_CONTRACT = "qwen-0.27.1-v2";
+/** #839 B2: Qwen writer versions whose message and compaction records are fixture-verified (native shapes read 2026-12-12). */
+const QWEN_VERSIONS = ["0.26.1", "0.27.0", "0.27.1"];
 /** A native writer version as reported in a receipt: a short token only, so no transcript content can pass through it (#136). */
 const VERSION_TOKEN = /^[0-9]{1,6}(\.[0-9]{1,6}){1,3}([-+][0-9A-Za-z.]{1,16})?$/;   // a dotted version shape: a bare dashed number (000-00-0000) never qualifies
 const versionToken = (value: unknown): string | undefined => typeof value === "string" && value.length <= 32 && VERSION_TOKEN.test(value) ? value : undefined;
@@ -291,17 +293,35 @@ function qwenPart(part: unknown): boolean {
       : object(value.response) && (value.parts === undefined || Array.isArray(value.parts)));
 }
 function qwenRecord(raw: Record<string, any>): boolean {
-  // ponytail: CLI version is not a schema tag. Support only the 0.26.1 writer shape verified at
-  // QwenLM/qwen-code 1ce173117196ab9a9f77b5d19ac148cbabe25dfd; extend with native fixtures, not version guessing.
-  if (raw.version !== "0.26.1" || !qwenUuid(raw.uuid) || !qwenSession(raw.sessionId)
+  // ponytail: CLI version is not a schema tag. Support only the QWEN_VERSIONS writer shapes: 0.26.1 verified at QwenLM/qwen-code
+  // 1ce173117196ab9a9f77b5d19ac148cbabe25dfd, 0.27.0 and 0.27.1 against native records (#839); extend with native fixtures, not version guessing.
+  if (!QWEN_VERSIONS.includes(raw.version) || !qwenUuid(raw.uuid) || !qwenSession(raw.sessionId)
     || raw.parentUuid !== null && !qwenUuid(raw.parentUuid) || !["user", "assistant", "tool_result", "system"].includes(raw.type)
     || typeof raw.cwd !== "string" || !isAbsolute(raw.cwd) || !timeOf(raw, "qwen")) return false;
   if (raw.type === "system" || raw.message === undefined) return true;
   return object(raw.message) && raw.message.role === (raw.type === "assistant" ? "model" : "user")
     && Array.isArray(raw.message.parts) && raw.message.parts.every(qwenPart);
 }
+/**
+ * #839 B2: a Qwen `chat_compression` checkpoint's summary is only compressedHistory[0], the user turn holding a closed
+ * <state_snapshot>. The rest of the summary prefix is the model's acknowledgement and restored file contents, never captured.
+ */
+function qwenCompaction(raw: Record<string, any>): string | undefined {
+  const payload = raw.systemPayload;
+  if (raw.subtype !== "chat_compression" || !object(payload) || !Number.isInteger(payload.summaryPrefixLength) || payload.summaryPrefixLength < 1
+    || !Array.isArray(payload.compressedHistory)) return undefined;
+  const first = payload.compressedHistory[0];
+  if (!object(first) || first.role !== "user" || !Array.isArray(first.parts)) return undefined;
+  const text = first.parts.filter((part: unknown) => object(part) && part.thought !== true && typeof part.text === "string").map((part: Record<string, any>) => part.text).join("\n");
+  return /<state_snapshot>[\s\S]*<\/state_snapshot>/.test(text) && text.trim() ? text : undefined;
+}
 function extractQwen(raw: Record<string, any>, project: string): CaptureInput | undefined {
-  if (raw.type === "system" || !object(raw.message)) return undefined;
+  if (raw.type === "system") {
+    const summary = qwenCompaction(raw);
+    // Main sessions only: a sub-agent session id carries an -agent- suffix.
+    return summary && !/-agent-/.test(raw.sessionId) ? { project, agent: "qwen", event: "Compact", excerpt: summary, session: captureSessionKey(`qwen:${raw.sessionId}`)! } : undefined;
+  }
+  if (!object(raw.message)) return undefined;
   const excerpts: string[] = [], tools: string[] = [], events: string[] = [];
   for (const part of raw.message.parts) {
     if (part.thought === true) continue;
@@ -325,6 +345,7 @@ function extractQwen(raw: Record<string, any>, project: string): CaptureInput | 
  * #839 B1: summaries Pi 1.9.1 already stores (session-manager.ts CompactionEntry, BranchSummaryEntry, SessionInfoEntry).
  * The text is returned whole: the policy screen sees all of it, and the capture normalizer applies the byte bound.
  */
+function iso(millis: number): string | undefined { try { return new Date(millis).toISOString(); } catch { return undefined; } }
 function headerTime(bytes: Buffer): string | undefined {
   try { const raw = JSON.parse(utf8.decode(bytes)); return object(raw) ? timeOf(raw, "pi") : undefined; } catch { return undefined; }
 }
@@ -339,6 +360,10 @@ function piSummary(raw: Record<string, any>): { event: "Title" | "Compact"; exce
 function extract(kind: IngestKind, raw: Record<string, any>, project: string): CaptureInput | undefined {
   if (kind === "qwen") return extractQwen(raw, project);
   if (kind === "pi") { const summary = piSummary(raw); if (summary) return { project, agent: kind, ...summary }; }
+  // #839 B2: Kimi 2.9.0 wire protocol 1.5 persists a compaction's raw summary as a string; only the main agent's counts.
+  if (kind === "kimi" && raw.type === "context.apply_compaction") {
+    return raw.agentId === "main" && typeof raw.summary === "string" && raw.summary.trim() ? { project, agent: kind, event: "Compact", excerpt: raw.summary } : undefined;
+  }
   const message = kind === "codex" && raw.type === "response_item" ? raw.payload
     : kind === "pi" && raw.type === "message" ? raw.message
       : kind === "kimi" && raw.type === "context.append_message" ? raw.message : undefined;
@@ -424,6 +449,23 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
     else if (existsSync(pendingDir)) { privateDirectory(pendingDir); directory = pendingDir; }
     const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
+    /** #839 B2: Kimi `state.json` title (titleKind custom or generated; `replaceable` is first-prompt text, never a title). */
+    const kimiTitle = async (metadata: Record<string, any>, canonical: string) => {
+      const title = typeof metadata.title === "string" ? metadata.title.trim() : "";
+      const at = typeof metadata.createdAt === "number" && metadata.createdAt >= 100_000_000_000 ? iso(metadata.createdAt) : undefined;
+      if (!title || !at || !["custom", "generated"].includes(metadata.titleKind) || since !== undefined && at < since) return;
+      const session = captureSessionKey(`kimi:${canonical}`)!;
+      // The store dedupes only while a row survives, so an evicted or capped title would come back. The last handled title is
+      // kept as a digest beside the shard's cursors; only a different title is read again.
+      const marker = capture ? join(capture.dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`) : undefined, digest = hash(`kimi\n${session}\ntitle\n${title}`);
+      try { if (marker && readFileSync(marker, "utf8") === digest) return; } catch { /* not handled yet */ }
+      const handled = () => { const target = join(store().dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`); writeFileSync(target + ".tmp", digest, { mode: 0o600 }); renameSync(target + ".tmp", target); };
+      const input: CaptureInput = { project, agent: "kimi", event: "Title", excerpt: title, at, session };
+      if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; if (capture) handled(); return; }
+      const appended = store().append(input, { receipt: digest });
+      if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
+      if (!("spooled" in appended)) handled();
+    };
     owned = () => {
       if (directory !== undefined) return;
       privateDirectory(join(base, "ingest-pending")); privateDirectory(pendingDir);
@@ -481,10 +523,6 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         position.cutoff = cutoff;
         if (!position.anchor) position.anchor = anchor(fd, position.offset);
         cursor.save(position); result.files++;
-        if (position.offset === initial.size) {
-          if (position.skipping) { sourceRemaining = true; result.reason ??= "source_bound"; }
-          continue;
-        }
         let metadataGuard = () => {};
         if (kind === "kimi") {
           let metadata: Record<string, any> | undefined;
@@ -502,6 +540,13 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             finally { if (stateFd !== undefined) closeSync(stateFd); }
           }
           if (!metadata) position.scope = "unknown";
+          // #839 B2: the main agent's session title, read from the state.json that binds this wire on every pass, so a title set
+          // after the last wire line is still read. It is timed at the session's creation: the same title is the same row.
+          else if (position.scope === "own" && basename(dirname(file)) === "main" && basename(dirname(dirname(file))) === "agents") await kimiTitle(metadata, canonical);
+        }
+        if (position.offset === initial.size) {
+          if (position.skipping) { sourceRemaining = true; result.reason ??= "source_bound"; }
+          continue;
         }
         const from = position.offset;
         const window = readBytes(fd, from, Math.min(budget, initial.size - from)); budget -= window.length;
@@ -622,7 +667,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                 : permitted ? versionToken(raw.protocol_version) ?? "unknown" : "unknown";
             }
             const qwenVersion = kind === "qwen" && !known && permitted ? versionToken(raw.version) : undefined;
-            if (!known) { if (qwenVersion !== undefined && qwenVersion !== "0.26.1") await unsupported(qwenVersion, value => policy.screen(value)); else fail("schema_or_time"); }
+            if (!known) { if (qwenVersion !== undefined && !QWEN_VERSIONS.includes(qwenVersion)) await unsupported(qwenVersion, value => policy.screen(value)); else fail("schema_or_time"); }
             const input = known ? extract(kind, raw, project) : undefined;
             if (input) {
               const at = timeOf(raw, kind);
@@ -641,9 +686,11 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
                   // is the same row, and a lost cursor cannot add a copy. A header without a valid time skips the title.
                   if (input.event === "Title") input.at = headerTime(binding.bytes);
                 }
+                // #839 B2: a Kimi compaction carries the session key Kimi Records use (the wire file); Qwen's is set in extractQwen.
+                if (kind === "kimi" && input.event === "Compact") input.session = captureSessionKey(`${kind}:${canonical}`)!;
                 if (binding && (!input.at || !binding.permitted || !binding.binding.main || binding.binding.child)) result.skipped++;
                 // A summary the secret screen would mask is refused whole rather than stored as the marker.
-                else if (summary && looksSecret(stripPrivateSpans(input.excerpt ?? "")) || !await policy.screen(input)) result.skipped++;
+                else if ((input.event === "Title" || input.event === "Compact") && looksSecret(stripPrivateSpans(input.excerpt ?? "")) || !await policy.screen(input)) result.skipped++;
                 else {
                   guard(); metadataGuard();
                   const now = fstatSync(fd), named = lstatSync(file);

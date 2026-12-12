@@ -79,7 +79,7 @@ test("Qwen every row proves cwd scope despite colliding folders and never inheri
 test("Qwen requires the verified CLI ceiling and known envelope/part shapes", async () => {
   const f = fixture();
   writeFileSync(f.file, [
-    message(f.cwd, "supported"), message(f.cwd, "future version", { version: "0.27.0" }),
+    message(f.cwd, "supported"), message(f.cwd, "future version", { version: "0.28.0" }),
     message(f.cwd, "unknown version", { version: "unknown" }), message(f.cwd, "no version", { version: undefined }),
     message(f.cwd, "missing timestamp", { timestamp: undefined }), message(f.cwd, "invalid uuid", { uuid: "not-a-native-id" }),
     message(f.cwd, "unknown role", { message: { role: "assistant", parts: [{ text: "dual-output role is not native Content" }] } }),
@@ -169,9 +169,9 @@ test("Qwen discovery rotates bounded files, skips directory links and reports mi
 
 test("#136: a newer Qwen writer version is reported as unsupported_version, a malformed record still as schema_or_time, and both stay replayable", async () => {
   const f = fixture();
-  writeFileSync(f.file, line(message(f.cwd, "newer writer answer", { version: "0.27.0" })));
+  writeFileSync(f.file, line(message(f.cwd, "newer writer answer", { version: "0.28.0" })));
   const newer = await ingestTranscript("qwen", { ...f, files: [f.file] });
-  expect(newer).toMatchObject({ imported: 0, reason: "unsupported_version", version: "0.27.0" });
+  expect(newer).toMatchObject({ imported: 0, reason: "unsupported_version", version: "0.28.0" });
   expect(JSON.stringify(newer)).not.toContain("newer writer answer");
   const malformed = join(f.root, "bad.jsonl");
   writeFileSync(malformed, line(message(f.cwd, "x", { version: "0.26.1", uuid: "not-a-uuid" })));
@@ -188,10 +188,10 @@ test("#136: a newer Qwen writer version is reported as unsupported_version, a ma
 
 test("#136: a policy-declined Qwen record reports no version, and a bare dashed number is never a version token", async () => {
   const f = fixture();
-  writeFileSync(f.file, line(message(f.cwd, "declined", { version: "0.27.0", marker: "decline-me" })));
+  writeFileSync(f.file, line(message(f.cwd, "declined", { version: "0.28.0", marker: "decline-me" })));
   const policy = { host: { async screen(value: unknown) { return !JSON.stringify(value).includes("decline-me"); } } };
   const declined = await ingestTranscript("qwen", { ...f, files: [f.file], policy });
-  expect(declined.reason).toBe("schema_or_time"); expect(declined.version).toBeUndefined(); expect(JSON.stringify(declined)).not.toContain("0.27.0");
+  expect(declined.reason).toBe("schema_or_time"); expect(declined.version).toBeUndefined(); expect(JSON.stringify(declined)).not.toContain("0.28.0");
   const ssn = join(f.root, "ssn.jsonl");
   writeFileSync(ssn, line(message(f.cwd, "x", { version: "000-00-0000" })));
   const refused = await ingestTranscript("qwen", { cwd: f.cwd, base: f.base, files: [ssn] });
@@ -218,4 +218,68 @@ test("#399: Qwen transcript function-call arguments withhold answer values", asy
   expect(captured[0]!.excerpt).toBe(JSON.stringify({ functionCall: { name: "run_shell_command", id: "answer-call", args: { command: 'cd /x && FOO=1 ahub answer qs-1 q=a --instructed=[withheld] --other [withheld]' } } }));
   expect(JSON.stringify(captured)).not.toContain("person-quote-canary");
   expect(JSON.stringify(captured)).not.toContain("free-text-canary");
+});
+
+// #839 B2: Qwen chat_compression checkpoints (native 0.26.1/0.27.0/0.27.1 shape, invented text).
+import { createHash } from "node:crypto";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+const QWEN_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+function compression(cwd: string, version: string, snapshot: string, overrides: Record<string, unknown> = {}) {
+  return { uuid: randomUUID(), parentUuid: null, sessionId, timestamp: at, type: "system", provenance: "system", cwd, version, gitBranch: "main", subtype: "chat_compression",
+    systemPayload: { info: { originalTokenCount: 10, newTokenCount: 5, newTokenCountIsEstimated: false, compressionStatus: 1, triggerReason: "auto", originalTokenCountIsEstimated: false },
+      compressedHistory: [{ role: "user", parts: [{ text: snapshot }] }, { role: "model", parts: [{ text: "Invented acknowledgement." }] }, { role: "user", parts: [{ text: "INVENTED RESTORED FILE CONTENTS" }] }],
+      summaryPrefixLength: 3, contextPrefixLength: 0, completedToolCallIds: [] }, ...overrides };
+}
+const snapshot = (body: string) => `<state_snapshot>\n${body}\n</state_snapshot>`;
+
+for (const version of ["0.26.1", "0.27.0", "0.27.1"]) test(`#839 B2: Qwen ${version} messages import and a chat_compression becomes one Compact row of its state snapshot only`, async () => {
+  const f = fixture();
+  writeFileSync(f.file, [message(f.cwd, "invented answer", { version }), compression(f.cwd, version, snapshot("Invented summary body."))].map(line).join(""));
+  const receipt = await ingestTranscript("qwen", { ...f, files: [f.file] });
+  expect(receipt.errors).toBe(0);
+  const compact = rows(f).filter(row => row.event === "Compact");
+  expect(compact.map(row => [row.excerpt, row.session])).toEqual([[snapshot("Invented summary body."), captureSessionKey(`qwen:${sessionId}`)]]);
+  expect(JSON.stringify(rows(f))).not.toContain("INVENTED RESTORED FILE CONTENTS");
+  expect(JSON.stringify(rows(f))).not.toContain("Invented acknowledgement");
+  expect(rows(f).some(row => row.excerpt === "invented answer")).toBe(true);
+  expect((await ingestTranscript("qwen", { ...f, files: [f.file] })).imported).toBe(0);
+  rmSync(cursorDirectory(f), { recursive: true, force: true });
+  await ingestTranscript("qwen", { ...f, files: [f.file] });
+  expect(rows(f)).toHaveLength(2);
+});
+
+test("#839 B2: Qwen compaction without a closed snapshot, a sub-agent session, a secret or an unknown version gives no Compact row", async () => {
+  const f = fixture(), pad = "invented filler ".repeat(160);
+  writeFileSync(f.file, [
+    compression(f.cwd, "0.27.1", "<state_snapshot> unclosed"),
+    compression(f.cwd, "0.27.1", snapshot("x"), { systemPayload: { compressedHistory: [{ role: "user", parts: [{ text: snapshot("x") }] }], summaryPrefixLength: 0 } }),
+    compression(f.cwd, "0.27.1", snapshot("Model first."), { systemPayload: { compressedHistory: [{ role: "model", parts: [{ text: snapshot("Model first.") }] }], summaryPrefixLength: 1 } }),
+    compression(f.cwd, "0.27.1", snapshot("Sub agent."), { sessionId: `${sessionId}-agent-invented` }),
+    compression(f.cwd, "0.27.1", snapshot(`${pad} ${QWEN_SECRET}`)),
+    compression(f.cwd, "0.27.1", snapshot(`${pad} <private>invented hidden detail</private> kept`)),
+    compression(f.cwd, "0.28.0", snapshot("Future version.")),
+  ].map(line).join(""));
+  const receipt = await ingestTranscript("qwen", { ...f, files: [f.file] });
+  expect(receipt.reason).toBe("unsupported_version");
+  const text = JSON.stringify(rows(f));
+  expect(text).not.toContain(QWEN_SECRET); expect(text).not.toContain("secret-screened"); expect(text).not.toContain("invented hidden detail");
+  expect(rows(f).filter(row => row.event === "Compact")).toHaveLength(1);
+});
+
+test("#839 B2: a cursor from the 0.26.1 contract rereads its file: skipped 0.27.1 records import, 0.26.1 rows add nothing", async () => {
+  const f = fixture();
+  const first = line(message(f.cwd, "invented old answer"));
+  writeFileSync(f.file, first);
+  await ingestTranscript("qwen", { ...f, files: [f.file] });
+  appendFileSync(f.file, line(message(f.cwd, "invented new answer", { version: "0.27.1" })) + line(compression(f.cwd, "0.27.1", snapshot("Invented later summary."))));
+  // Simulate the old decoder: it read past the 0.27.1 lines and saved its own contract.
+  const bytes = readFileSync(f.file), tail = bytes.subarray(Math.max(0, bytes.length - 1024));
+  const dir = cursorDirectory(f);
+  for (const name of readdirSync(dir).filter(name => name.endsWith(".db") && !name.startsWith("rotation"))) {
+    const db = new Database(join(dir, name));
+    try { db.query("UPDATE cursor SET offset = ?, anchor = ?, protocol = 'qwen-0.26.1-v1'").run(bytes.length, createHash("sha256").update(tail).digest("hex")); } catch { /* not a cursor */ } finally { db.close(); }
+  }
+  const receipt = await ingestTranscript("qwen", { ...f, files: [f.file] });
+  expect(receipt.imported).toBe(2);
+  expect(rows(f).map(row => row.excerpt)).toEqual(["invented old answer", "invented new answer", snapshot("Invented later summary.")]);
 });

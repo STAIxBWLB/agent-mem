@@ -95,3 +95,20 @@ test("#778: a pending cursor leased by another ingest is not moved, and a later 
   expect(existsSync(join(ingestDir, leased))).toBe(true);
   expect(existsSync(pending)).toBe(false);
 });
+
+// #839 B2 review: the Kimi title marker is capture-only state, so an otherwise empty shard is still retired.
+import { retireEmptyShards } from "../src/memory/empty-shards.ts";
+for (const titleKind of ["custom", "replaceable"]) test(`#839 B2: a shard whose expired rows include a Kimi title (${titleKind}) is retired by gc --empty-shards`, async () => {
+  const f = hookFixture(); clean.push(f.close);
+  const old = Date.now() - 120 * 86400000, session = join(f.root, "kimi-old"), main = join(session, "agents", "main"); mkdirSync(main, { recursive: true });
+  writeFileSync(join(session, "state.json"), JSON.stringify({ id: "session_old", cwd: f.cwd, title: "Invented old title", titleKind, createdAt: old, updatedAt: old }));
+  const file = join(main, "wire.jsonl");
+  writeFileSync(file, line({ type: "metadata", protocol_version: "1.5" }) + line({ type: "context.append_message", time: old, message: { role: "assistant", content: "invented old answer" } }));
+  await ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files: [file] });
+  const hash = shardKeyHash(memoryProjectKey(f.cwd, { repositoryIsolation: true }));
+  if (titleKind === "custom") expect(readdirSync(join(shardDir(f.base, memoryProjectKey(f.cwd, { repositoryIsolation: true })), "machine"), { recursive: true }).some(name => String(name).endsWith(".title"))).toBe(true);
+  const later = () => Date.now() + 400 * 86400000;
+  expect(retireEmptyShards(f.base, { now: later }).candidates.map(item => item.hash)).toContain(hash);
+  const applied = retireEmptyShards(f.base, { now: later, confirm: true });
+  expect(applied.retired.map(item => item.hash)).toContain(hash);
+});

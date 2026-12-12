@@ -54,3 +54,7 @@ These fields do not establish per-row project origin. Multiple workspace paths a
 # Sibling implementation context
 
 The reviewed agent-hub files are `src/adapters/agy/{definition,entry,hooks}.ts` and `src/cli/agy-mcp.ts`. The launcher owns three project-plugin files, starts native agy in a project cwd, and supplies `AGENTHUB_PROJECT_DIR` explicitly to its MCP server. That environment binding makes its receipt unsuitable as proof of amem's native process cwd. The hub decoder's strict transcript allowlist and advisory hook behavior are integration-specific, not an Antigravity transcript specification.
+
+## Conversation title (#839)
+
+`amem ingest agy` reads `conversation_summaries.title` where the column exists (an older database still ingests its messages). A non-empty title becomes one `Title` row keyed by conversation and title, timed at the first final step. The title is part of the session's change stamp, so a title set after the last step is still read; the same title adds nothing, and a new one adds one row. `raw_summary` and `preview` are never read.

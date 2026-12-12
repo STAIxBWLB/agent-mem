@@ -150,8 +150,8 @@ function geminiFiles(env: NodeJS.ProcessEnv): { files: string[]; bounded: boolea
 const geminiText = (content: unknown): string => typeof content === "string" ? content
   : Array.isArray(content) ? content.filter(part => object(part) && typeof part.text === "string" && part.thought !== true).map(part => part.text).join("\n") : "";
 /** Replays a session file the way the native loader does: $set.messages replaces, $patch edits or removes, $rewindTo truncates. */
-export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number } {
-  const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0;
+export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number; summary?: string; summaryAfter?: unknown } {
+  const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0, summary: string | undefined, summaryAfter: unknown;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let record: unknown;
@@ -166,12 +166,15 @@ export function replayGemini(text: string): { header?: Record<string, any>; mess
       for (const patch of patches) if (object(patch) && typeof patch.id === "string" && messages.has(patch.id) && patch.content !== undefined) messages.get(patch.id)!.content = patch.content;
       if (Array.isArray(record.$patch.removeIds)) for (const id of record.$patch.removeIds) if (typeof id === "string") messages.delete(id);
     } else if (object(record.$set)) {
+      // #839 B2: Gemini 0.67.0 sessionSummaryUtils appends {$set: {summary, ...}} for the previous session; the newest one wins.
+      // Its time is the last message before it in file order, which a later append (a resumed session) cannot move.
+      if (typeof record.$set.summary === "string") { summary = record.$set.summary; summaryAfter = [...messages.values()].at(-1)?.timestamp; }
       if (Array.isArray(record.$set.messages)) { messages.clear(); for (const message of record.$set.messages) if (object(message) && typeof message.id === "string") messages.set(message.id, message); }
     } else if (typeof record.sessionId === "string" && typeof record.projectHash === "string") header = { ...header, ...record };
     else if (typeof record.id === "string") messages.set(record.id, record);
     else invalid++;
   }
-  return { header, messages, invalid };
+  return { header, messages, invalid, ...(summary !== undefined ? { summary, summaryAfter } : {}) };
 }
 function geminiOrigin(file: string): string | undefined {
   try {
@@ -183,7 +186,7 @@ function geminiOrigin(file: string): string | undefined {
 function geminiSession(file: string, bytes: Buffer, stamp: string): Session | undefined {
   let text: string;
   try { text = utf8.decode(bytes); } catch { return undefined; }
-  const { header, messages } = replayGemini(text);
+  const { header, messages, summary, summaryAfter } = replayGemini(text);
   if (!header || typeof header.sessionId !== "string") return undefined;
   // D3: the session's origin is its project's .project_root; any extra directory makes it ambiguous.
   let origin = geminiOrigin(file), ambiguous = Array.isArray(header.directories) && header.directories.length > 1;
@@ -202,6 +205,12 @@ function geminiSession(file: string, bytes: Buffer, stamp: string): Session | un
       out.push({ key: `${message.id}/${call.id}`, at, input: { agent: "gemini", event: "function_call", tool: call.name.slice(0, 64),
         excerpt: withholdToolArguments(JSON.stringify(call.args ?? {})).slice(0, 2000), ...(typeof call.status === "string" ? { status: call.status.slice(0, 64) } : {}) }, sources: [call] });
     }
+  }
+  // #839 B2: the session summary Gemini wrote one session late is a Recap, keyed by its text and timed at the last message before
+  // it in file order (the start time when there is none), so a re-read re-derives the same row and the brief orders it by its session.
+  if (summary?.trim()) {
+    const at = iso(summaryAfter) ?? iso(header.startTime);
+    if (at) out.push({ key: `recap:${hash(summary)}`, at, input: { agent: "gemini", event: "Recap", excerpt: summary }, sources: [summary] });
   }
   return { source: file, stamp, id: header.sessionId, origin, ambiguous, messages: out };
 }
@@ -271,21 +280,25 @@ function opencodeSessions(db: Database, now: number): Session[] {
 
 // --- Antigravity ----------------------------------------------------------------------------------------------------
 function agyRoot(env: NodeJS.ProcessEnv): string { return join(env.HOME?.trim() || homedir(), ".gemini", "antigravity-cli"); }
-function agyWorkspaces(root: string): Map<string, { uris: string[]; idle: boolean }> | { walPending: true } | undefined {
+function agyWorkspaces(root: string): Map<string, { uris: string[]; idle: boolean; title?: string }> | { walPending: true } | undefined {
   let opened: ReturnType<typeof snapshotDatabase>;
   try { opened = snapshotDatabase(join(root, "conversation_summaries.db")); } catch { return undefined; }
   if ("walPending" in opened) return opened;
   try {
-    const rows = opened.db.query("SELECT conversation_id, workspace_uris, status FROM conversation_summaries LIMIT ?").all(MAX_DISCOVERY) as { conversation_id: string; workspace_uris: string; status: string }[];
-    const out = new Map<string, { uris: string[]; idle: boolean }>();
+    // #839 B2: the title column is read only where the database has it, so an older store still ingests its messages. raw_summary is never read.
+    const titled = (opened.db.query("PRAGMA table_info(conversation_summaries)").all() as { name: string }[]).some(column => column.name === "title");
+    const rows = opened.db.query(`SELECT conversation_id, workspace_uris, status${titled ? ", title" : ""} FROM conversation_summaries LIMIT ?`).all(MAX_DISCOVERY) as { conversation_id: string; workspace_uris: string; status: string; title?: unknown }[];
+    const out = new Map<string, { uris: string[]; idle: boolean; title?: string }>();
     for (const row of rows) {
       let uris: unknown; try { uris = JSON.parse(row.workspace_uris); } catch { uris = undefined; }
-      out.set(row.conversation_id, { uris: Array.isArray(uris) ? uris.filter(uri => typeof uri === "string") : [], idle: row.status === "CASCADE_RUN_STATUS_IDLE" });
+      const title = typeof row.title === "string" ? row.title.trim() : "";
+      // The title enters the workspace record, and so the session stamp: a title set after the last step is still read.
+      out.set(row.conversation_id, { uris: Array.isArray(uris) ? uris.filter(uri => typeof uri === "string") : [], idle: row.status === "CASCADE_RUN_STATUS_IDLE", ...(title ? { title } : {}) });
     }
     return out;
   } catch { return undefined; } finally { opened.db.close(); }
 }
-function agySession(id: string, file: string, bytes: Buffer, stamp: string, workspace: { uris: string[]; idle: boolean } | undefined): Session | undefined {
+function agySession(id: string, file: string, bytes: Buffer, stamp: string, workspace: { uris: string[]; idle: boolean; title?: string } | undefined): Session | undefined {
   let text: string;
   try { text = utf8.decode(bytes); } catch { return undefined; }
   const uris = workspace?.uris ?? [];
@@ -308,6 +321,9 @@ function agySession(id: string, file: string, bytes: Buffer, stamp: string, work
       out.push({ key: `${step.step_index}/${index}`, at, input: { agent: "agy", event: "function_call", tool: call.name.slice(0, 64), excerpt: withholdToolArguments(JSON.stringify(call.args ?? {})).slice(0, 2000) }, sources: [call] });
     });
   }
+  // #839 B2: the conversation title, keyed by its text and timed at the first final step, so a re-read adds no copy.
+  const first = out.map(message => message.at).sort()[0];
+  if (workspace?.title && first) out.push({ key: `title:${hash(workspace.title)}`, at: first, input: { agent: "agy", event: "Title", excerpt: workspace.title }, sources: [workspace.title] });
   return { source: file, stamp, id, origin, ambiguous: uris.length !== 1, messages: out };
 }
 function agyFiles(root: string): { files: { id: string; file: string }[]; bounded: boolean; unavailable: boolean } {
@@ -434,7 +450,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         if (since !== undefined && message.at < since) { result.skipped++; seen.ids.push(receipt); continue; }
         const input: CaptureInput = { ...message.input, project, at: message.at, ...(sessionKey ? { session: sessionKey } : {}) } as CaptureInput;
         // #839 B1: a summary the secret screen would mask is refused whole, never stored as the marker.
-        const summary = input.event === "Title" || input.event === "Compact";
+        const summary = input.event === "Title" || input.event === "Compact" || input.event === "Recap";
         if (summary && looksSecret(stripPrivateSpans(input.excerpt ?? ""))
           || !await policy.screen(message.sources) || !await policy.screen(input)) { result.skipped++; seen.ids.push(receipt); continue; }
         // D4: keyed by session and message id, so a rewritten message never adds a second row.

@@ -5,6 +5,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ## Unreleased
 
 - `amem ingest pi` and `amem ingest opencode` capture the session titles and compaction summaries those hosts already store as `Title` and `Compact` rows, with the session key the SessionStart brief uses (#839, task 600). No new row kind, storage format or spool change.
+- `amem ingest kimi`, `gemini`, `agy` and `qwen` capture native summaries: Kimi compaction summaries and generated or custom titles, Gemini session summaries as `Recap`, Antigravity conversation titles, and Qwen compaction snapshots. `amem ingest qwen` now accepts the fixture-verified 0.27.0 and 0.27.1 writers; files read under the old cursor contract are reread once without duplicate rows (#839, task 602).
 
 ## 0.58.0
 
