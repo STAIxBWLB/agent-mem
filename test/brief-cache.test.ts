@@ -33,9 +33,10 @@ async function fixture(seed = true) {
 const captureRows = (context: string) => context.split("\n").filter(line => line.startsWith('{"section":"capture"')).map(line => JSON.parse(line).data);
 
 test("private cache preserves library summary display and native reads no capture database", async () => {
-  const f = await fixture(), cache = readBriefCache(f.binding)!;
+  const f = await fixture(), cache = readBriefCache(f.binding, 2)!;
   expect(cache.builtThrough).toBe(2);
-  expect(statSync(briefCacheFile(f.binding)).mode & 0o777).toBe(0o600);
+  expect(cache.captureSelection).toBe(2);
+  expect(statSync(briefCacheFile(f.binding, 2)).mode & 0o777).toBe(0o600);
   const library = await sessionStartBrief({ cwd: f.root, base: f.base, project: f.project });
   writeFileSync(join(f.binding.directory, "capture.db"), "invalid sqlite, native must not open it");
   const native = await sessionStartBrief(f.options);
@@ -62,8 +63,8 @@ for (const native of [true, false]) test(`capture is preloaded before slow work 
   expect(result.context.indexOf('"section":"work"')).toBeLessThan(result.context.indexOf('"section":"capture"'));
 });
 
-for (const mode of ["missing", "public", "oversize", "symlink", "malformed", "foreign"] as const) test(`cache ${mode} is unavailable without repairing it`, async () => {
-  const f = await fixture(), file = briefCacheFile(f.binding);
+for (const mode of ["missing", "public", "oversize", "symlink", "malformed", "foreign"] as const) test(`selection cache ${mode} is unavailable without repairing it`, async () => {
+  const f = await fixture(), file = briefCacheFile(f.binding, 2);
   if (mode === "missing") rmSync(file);
   if (mode === "public") chmodSync(file, 0o644);
   if (mode === "oversize") writeFileSync(file, "x".repeat(BRIEF_CACHE_BYTES + 1));
@@ -94,6 +95,36 @@ test("cache transport retains a newer watermark and caps the payload", async () 
   expect(() => writeBriefCache(f.binding, { ...cache, rows: [{ source: "x".repeat(BRIEF_CACHE_BYTES), data: {}, partial: false }] })).toThrow("byte bound");
 });
 
+test("an older writer can update only the compatibility cache; the selected cache stays readable", async () => {
+  const f = await fixture(), selected = readBriefCache(f.binding, 2)!, legacy = readBriefCache(f.binding)!;
+  writeBriefCache(f.binding, { ...legacy, builtThrough: legacy.builtThrough + 1, rows: [] });
+  expect(readBriefCache(f.binding, 2)).toEqual(selected);
+  const native = await sessionStartBrief(f.options);
+  expect(native.coverage.capture).toBe("partial");
+  expect(native.context).toContain("previous recap");
+});
+
+test("selection 2 caches three recap-first sessions and caps long Recap display at 480 bytes", async () => {
+  const f = await fixture(false), store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.root });
+  const baseAt = Date.now() - 10_000, sessions = ["a".repeat(16), "b".repeat(16), "c".repeat(16)];
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Recap", session: sessions[0], at: new Date(baseAt).toISOString(), excerpt: "long recap " + "x".repeat(700) });
+    store.append({ project: f.project, agent: "claude", event: "Compact", session: sessions[0], at: new Date(baseAt + 5000).toISOString(), excerpt: "newer compact A" });
+    store.append({ project: f.project, agent: "claude", event: "Recap", session: sessions[1], at: new Date(baseAt + 1000).toISOString(), excerpt: "recap B" });
+    store.append({ project: f.project, agent: "claude", event: "Compact", session: sessions[1], at: new Date(baseAt + 4000).toISOString(), excerpt: "newer compact B" });
+    store.append({ project: f.project, agent: "claude", event: "Compact", session: sessions[2], at: new Date(baseAt + 3000).toISOString(), excerpt: "compact fallback C" });
+    buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId });
+    const cache = readBriefCache(f.binding, 2)!;
+    const summaries = cache.rows.filter(row => (row.source as { event: string }).event !== "Record");
+    expect(cache.captureSelection).toBe(2);
+    expect(summaries.map(row => (row.source as { event: string }).event)).toEqual(["Recap", "Recap", "Compact"]);
+    expect(summaries.map(row => (row.source as { excerpt: string }).excerpt)).toEqual([
+      "long recap " + "x".repeat(700), "recap B", "compact fallback C",
+    ]);
+    expect(summaries.map(row => Buffer.byteLength((row.data as { excerpt: string }).excerpt))).toEqual([480, 7, 18]);
+  } finally { store.close(); }
+});
+
 for (const event of ["Stop", "SessionEnd"] as const) test(`${event} prepares summaries for startup and the same compacted session`, async () => {
   const f = hookFixture();
   try {
@@ -108,8 +139,8 @@ for (const event of ["Stop", "SessionEnd"] as const) test(`${event} prepares sum
       const next = f.runFunctional("SessionStart", { source });
       expect(next.exitCode, next.stderr.toString()).toBe(0);
       const context = JSON.parse(next.stdout.toString()).hookSpecificOutput.additionalContext as string;
-      expect(context).toContain("fresh compact marker");
       expect(context).toContain("fresh recap marker");
+      expect(context).not.toContain("fresh compact marker");
       expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
     }
   } finally { f.close(); }
@@ -120,6 +151,7 @@ test("a summary commit invalidates the older cache before a failed refresh can c
   try { store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "new durable summary" }); }
   finally { store.close(); }
   expect(readBriefCache(f.binding)).toBeUndefined();
+  expect(readBriefCache(f.binding, 2)).toBeUndefined();
   const native = await sessionStartBrief(f.options);
   expect(native.coverage.capture).toBe("unavailable");
   expect(native.context).not.toContain("previous recap");
@@ -134,10 +166,12 @@ test("snapshot publication serializes against a competing summary writer and its
       try { expect(second.append({ project: f.project, agent: "claude", event: "Compact", excerpt: "competing compact" })).toEqual({ spooled: true }); }
       finally { second.close(); }
       expect(readBriefCache(f.binding)).toBeDefined();
+      expect(readBriefCache(f.binding, 2)).toBeDefined();
     });
     first.append({ project: f.project, agent: "claude", event: "PostToolUse", excerpt: "drain summary" });
     expect(first.briefCommitId).toBeGreaterThan(0);
     expect(readBriefCache(f.binding)).toBeUndefined();
+    expect(readBriefCache(f.binding, 2)).toBeUndefined();
     buildCaptureBriefCache(first, { base: f.base, project: f.project, cwd: f.root, builtThrough: first.briefCommitId });
     expect(JSON.stringify(readBriefCache(f.binding)?.rows)).toContain("competing compact");
   } finally { first.close(); }
@@ -148,6 +182,7 @@ test("retention eviction invalidates cached source rows without serving removed 
   try { expect(store.evict().expired).toBeGreaterThan(0); }
   finally { store.close(); }
   expect(readBriefCache(f.binding)).toBeUndefined();
+  expect(readBriefCache(f.binding, 2)).toBeUndefined();
   const native = await sessionStartBrief(f.options);
   expect(native.context).not.toContain("previous recap");
   expect(native.context).toContain("capture cache missing");

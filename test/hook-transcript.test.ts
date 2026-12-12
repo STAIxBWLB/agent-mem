@@ -1,11 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { scanHookTranscriptTail, transcriptSummary, HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
+import { dirname, join } from "node:path";
+import { readSiblingRecapTails, readSiblingTranscriptInputs, scanHookTranscriptTail, scanSiblingTranscriptTails, transcriptSummary, HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
 import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
 import * as spool from "../src/hook-spool.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { readCaptureDrops } from "../src/memory/metrics.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import * as policyModule from "../src/memory/policy.ts";
@@ -38,7 +39,93 @@ test("only native title, recap and compact fields are extracted", () => {
   expect(transcriptSummary(JSON.stringify({ type: "user", isCompactSummary: true, timestamp: at, message: { content: [{ type: "text", text: "first" }, { type: "image" }, { type: "text", text: "next" }] } })))
     .toEqual({ event: "Compact", text: "first\nnext", at });
   expect(transcriptSummary(JSON.stringify({ type: "system", subtype: "away_summary", content: "state (disable recaps in /config)" }))).toEqual({ event: "Recap", text: "state" });
+  expect(transcriptSummary(JSON.stringify({ type: "system", subtype: "away_summary", content: "state (turn off recaps in /config)" }))).toEqual({ event: "Recap", text: "state" });
   expect(transcriptSummary(JSON.stringify({ type: "assistant", isCompactSummary: true, content: "wrong envelope" }))).toBeUndefined();
+});
+
+test("a bounded sibling scan starts at its own cursor and advances only through complete lines", async () => {
+  const f = fixture(), siblingId = "sibling-forward-cursor", siblingPath = join(dirname(f.transcript), `${siblingId}.jsonl`);
+  const first = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "first complete recap" });
+  const second = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "second completes after retry" });
+  const split = 24;
+  writeFileSync(siblingPath, `${first}\n${second.slice(0, split)}`);
+  const firstReadBytes = Buffer.byteLength(`${first}\n`) + split;
+  const progress = await scanHookTranscriptTail({ transcript_path: siblingPath, session_id: siblingId }, {
+    cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, maxReadBytes: firstReadBytes, sourceCwdFromTranscript: true,
+  });
+  expect(progress?.stopReason).toBe("cap");
+  const cursorFile = join(f.base, "hook-transcripts", `${captureSessionKey(siblingId)}.db`);
+  const cursor = new Database(cursorFile, { readonly: true });
+  try { expect((cursor.query("SELECT offset FROM cursor WHERE id=1").get() as { offset: number }).offset).toBe(Buffer.byteLength(`${first}\n`)); }
+  finally { cursor.close(); }
+  expect((await f.drain()).map(row => row.excerpt)).toEqual(["first complete recap"]);
+
+  appendFileSync(siblingPath, `${second.slice(split)}\n`);
+  await scanHookTranscriptTail({ transcript_path: siblingPath, session_id: siblingId }, {
+    cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, sourceCwdFromTranscript: true,
+  });
+  expect((await f.drain()).map(row => row.excerpt).sort()).toEqual(["first complete recap", "second completes after retry"].sort());
+});
+
+test("sibling recovery skips the current transcript and a busy sibling cursor", async () => {
+  const f = fixture();
+  f.add({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "current transcript" });
+  const empty = await scanSiblingTranscriptTails(f.input, {
+    cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000,
+  });
+  expect(empty.scanned).toBe(0);
+  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
+
+  const siblingId = "busy-sibling-cursor", siblingPath = join(dirname(f.transcript), `${siblingId}.jsonl`);
+  writeFileSync(siblingPath, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "busy recap" }) + "\n");
+  let announce!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { announce = resolve; });
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  const owner = scanHookTranscriptTail({ transcript_path: siblingPath, session_id: siblingId }, {
+    cwd: f.cwd, base: f.base, deadline: performance.now() + 2000,
+    onPublication: async () => { announce(); await hold; },
+  });
+  await entered;
+  try {
+    const attempted = await scanSiblingTranscriptTails(f.input, {
+      cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000,
+    });
+    expect(attempted).toMatchObject({ scanned: 0, skipped: 1 });
+  } finally { release(); }
+  await owner;
+  expect((await f.drain()).filter(row => row.excerpt === "busy recap")).toHaveLength(1);
+});
+
+test("SessionStart sibling display reads bounded tails without creating transcript cursors", async () => {
+  const f = fixture(), siblingId = "display-only-sibling", siblingPath = join(dirname(f.transcript), `${siblingId}.jsonl`);
+  writeFileSync(siblingPath, [
+    { type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "older display recap" },
+    { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 1000).toISOString(), cwd: f.cwd, content: "newest display recap (turn off recaps in /config)" },
+    { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 2000).toISOString(), cwd: f.cwd, isSidechain: true, content: "subagent display recap" },
+    { type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 3000).toISOString(), cwd: f.root, content: "foreign project display recap" },
+  ].map(row => JSON.stringify(row)).join("\n") + "\n");
+  const sameProject = async (sourceCwd: string) => sourceCwd === f.cwd;
+  const refused = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000,
+    screen: async value => !JSON.stringify(value).includes("display recap"), isCurrentProject: sameProject });
+  expect(refused).toEqual([]);
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: sameProject });
+  expect(rows).toMatchObject([{ session: captureSessionKey(siblingId), excerpt: "newest display recap", cwd: f.cwd }]);
+  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
+  expect(await f.drain()).toEqual([]);
+});
+
+test("sibling listing clamps to eight files and SessionStart ignores rows before its 64 KiB tail", async () => {
+  const f = fixture(), directory = dirname(f.transcript);
+  for (let index = 0; index < 10; index++) writeFileSync(join(directory, `bounded-sibling-${index}.jsonl`), "");
+  expect(readSiblingTranscriptInputs(f.input, { maxEntries: 128, maxFiles: 32 })).toHaveLength(8);
+
+  const path = join(directory, "tail-bound-sibling.jsonl"), id = "tail-bound-sibling";
+  const outside = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "outside-tail recap" });
+  const ordinary = JSON.stringify({ type: "assistant", timestamp: at, content: "x".repeat(70 * 1024) });
+  writeFileSync(path, `${outside}\n${ordinary}\n`);
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  expect(rows.some(row => row.session === captureSessionKey(id))).toBe(false);
+  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
 });
 
 test("native assistant Records retain only canonical lines, anchors and transcript times", async () => {
@@ -163,12 +250,13 @@ test("incremental summaries use native times, title predecessor, dedup and priva
   const f = fixture();
   f.add({ type: "assistant", timestamp: at }, { type: "ai-title", aiTitle: "public title" }, { type: "ai-title", aiTitle: "public title" },
     { type: "system", subtype: "away_summary", timestamp: at, content: "recap state (disable recaps in /config)" },
+    { type: "system", subtype: "away_summary", timestamp: at, content: "current wording (turn off recaps in /config)" },
     { type: "user", isCompactSummary: true, timestamp: at, message: { content: "compact next step" } });
   await f.scan(); await f.scan();
   const rows = await f.drain();
-  expect(rows.map(row => row.event).sort()).toEqual(["Compact", "Recap", "Title"]);
+  expect(rows.map(row => row.event).sort()).toEqual(["Compact", "Recap", "Recap", "Title"]);
   expect(rows.every(row => row.at === at && row.agent === "claude" && /^[a-f0-9]{16}$/.test(row.session!))).toBe(true);
-  expect(rows.find(row => row.event === "Recap")?.excerpt).toBe("recap state");
+  expect(rows.filter(row => row.event === "Recap").map(row => row.excerpt).sort()).toEqual(["current wording", "recap state"]);
   for (const name of readdirSync(join(f.base, "hook-transcripts"))) {
     const data = readFileSync(join(f.base, "hook-transcripts", name));
     expect(data.includes(Buffer.from(f.id))).toBe(false); expect(data.includes(Buffer.from(f.transcript))).toBe(false);

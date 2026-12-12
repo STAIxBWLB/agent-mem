@@ -53,6 +53,12 @@ export const CAPTURE_EVICT_BATCH_ROWS = 256;
 export const CAPTURE_EVICT_MAX_BATCHES = 4;
 /** Wall-time bound for one invocation's eviction: with the batch bound, an append stays inside R2 after a cap shrink. */
 export const CAPTURE_EVICT_MAX_MS = 25;
+
+function invalidateCaptureBriefCaches(directory: string, project: string): void {
+  const binding = { directory, project, section: "capture" as const };
+  invalidateBriefCache(binding);
+  invalidateBriefCache(binding, 2);
+}
 export const CAPTURE_DRAIN_MAX_LINES = 1000;
 const BRIEF_SUMMARY_CANDIDATES = 32;
 const SPOOL = "spool.jsonl";
@@ -632,7 +638,7 @@ export class CaptureStore {
       const id = Number(this.db.query("INSERT INTO rows (at, project, agent, event, tool, paths, status, excerpt, bytes, spool_id, session, subagent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status, row.excerpt, row.bytes, spoolId, row.session ?? null, row.subagent ? 1 : null).lastInsertRowid);
       this.addBytes(row.bytes);
-      if (row.event === "Record" || row.event === "Recap" || row.event === "Compact") invalidateBriefCache({ directory: this.dir, project: this.key, section: "capture" });
+      if (row.event === "Record" || row.event === "Recap" || row.event === "Compact") invalidateCaptureBriefCaches(this.dir, this.key);
       return id;
     } catch (error) {
       if (String((error as Error)?.message ?? "").includes("UNIQUE")) return undefined; // a racing drain won this line
@@ -671,7 +677,7 @@ export class CaptureStore {
       this.db.transaction(() => {
         for (const { id } of old) this.db.query("DELETE FROM rows WHERE id = ?").run(id);
         if (old.some(row => row.event === "Record" || row.event === "Recap" || row.event === "Compact")) {
-          invalidateBriefCache({ directory: this.dir, project: this.key, section: "capture" });
+          invalidateCaptureBriefCaches(this.dir, this.key);
         }
         if (removedBytes) this.addBytes(-removedBytes);
       }).immediate();

@@ -11,16 +11,20 @@ export interface CuratedBriefMetadata { builtAt: number; binding: string; expire
 export interface BriefCache {
   schema: "agent-mem.brief-cache/v1"; project: string; section: BriefCacheBinding["section"];
   builtThrough: number; partial: boolean; rows: BriefCacheRow[];
+  /** Capture selection v2 lives at a separate path so older writers cannot replace it. */
+  captureSelection?: 2;
   curated?: CuratedBriefMetadata;
   /** #370: the preference sidecar's stamp, in its own key so the curated file's `curated` stamp parses exactly as released readers expect. */
   preferences?: CuratedBriefMetadata;
 }
-export function briefCacheFile(binding: BriefCacheBinding): string { return join(binding.directory, `brief-${binding.section}.json`); }
+export function briefCacheFile(binding: BriefCacheBinding, selection?: 2): string {
+  return selection === 2 && binding.section === "capture" ? join(binding.directory, "brief-capture-v2.json") : join(binding.directory, `brief-${binding.section}.json`);
+}
 
-export function readBriefCache(binding: BriefCacheBinding): BriefCache | undefined {
+export function readBriefCache(binding: BriefCacheBinding, selection?: 2): BriefCache | undefined {
   let fd: number | undefined;
   try {
-    fd = openSync(briefCacheFile(binding), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync(briefCacheFile(binding, selection), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.size < 1 || stat.size > BRIEF_CACHE_BYTES || (stat.mode & 0o077) !== 0) return;
     const bytes = Buffer.alloc(BRIEF_CACHE_BYTES + 1);
@@ -29,6 +33,8 @@ export function readBriefCache(binding: BriefCacheBinding): BriefCache | undefin
     if (size !== stat.size || size > BRIEF_CACHE_BYTES || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) return;
     const cache = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))) as BriefCache;
     if (cache.schema !== "agent-mem.brief-cache/v1" || cache.project !== binding.project || cache.section !== binding.section
+      || cache.captureSelection !== undefined && (cache.section !== "capture" || cache.captureSelection !== 2)
+      || selection === 2 && cache.captureSelection !== 2
       || !Number.isSafeInteger(cache.builtThrough) || cache.builtThrough < 1 || typeof cache.partial !== "boolean"
       || (cache.curated !== undefined && (cache.section !== "curated" || !cache.curated || !Number.isFinite(cache.curated.builtAt)
         || typeof cache.curated.binding !== "string" || !cache.curated.binding
@@ -44,16 +50,20 @@ export function readBriefCache(binding: BriefCacheBinding): BriefCache | undefin
 }
 
 /** Invalidate under the source store's write transaction, before a summary can commit. */
-export function invalidateBriefCache(binding: BriefCacheBinding): void { rmSync(briefCacheFile(binding), { force: true }); }
+export function invalidateBriefCache(binding: BriefCacheBinding, selection?: 2): void { rmSync(briefCacheFile(binding, selection), { force: true }); }
 
 /** Atomic private replacement; callers serialize publication with their source-store writers. Refuse a replacement when a newer committed-row watermark is already visible. */
-export function writeBriefCache(binding: BriefCacheBinding, cache: BriefCache): void {
+export function writeBriefCache(binding: BriefCacheBinding, cache: BriefCache, selection?: 2): void {
+  if (selection === 2 && (binding.section !== "capture" || cache.captureSelection !== 2)) {
+    // refusal-by-design: operator-knowledge selection-2 cache writers must set the version marker for the separate v2 path.
+    throw new Error("capture selection cache marker required");
+  }
   const text = JSON.stringify(cache) + "\n";
   if (Buffer.byteLength(text) > BRIEF_CACHE_BYTES) throw new Error("brief cache byte bound");
-  const file = briefCacheFile(binding), temporary = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const file = briefCacheFile(binding, selection), temporary = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     writeFileSync(temporary, text, { mode: 0o600, flag: "wx" });
-    const prior = readBriefCache(binding);
+    const prior = readBriefCache(binding, selection);
     if (prior && prior.builtThrough > cache.builtThrough) return;
     renameSync(temporary, file);
   } finally { rmSync(temporary, { force: true }); }

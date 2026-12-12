@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { buildCaptureBriefCache, captureDisplay, selectBriefSummaries } from "../src/brief-capture.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 
@@ -85,19 +85,38 @@ test("with no Recap or Compact, capture rows keep the existing chronological pro
   expect(first.context).toBe(expected); expect(second.context).toBe(expected);
 });
 
-test("only two preferred summaries are selected; a third remains eligible in the chronological fill", async () => {
-  const f = fixture(), at = f.now - 4000;
-  add(f, "Recap", "oldest recap", at);
-  add(f, "Compact", "middle compact", at + 1000);
-  add(f, "Recap", "newest recap", at + 2000);
-  add(f, "PostToolUse", "ordinary raw", at + 3000);
+test("three recent sessions prefer Recap over newer Compact, with Compact only as fallback", async () => {
+  const f = fixture(), at = f.now - 6000;
+  const sessions = ["a".repeat(16), "b".repeat(16), "c".repeat(16)];
+  add(f, "Recap", "session A recap " + "a".repeat(80), at, { session: sessions[0] });
+  add(f, "Compact", "session A newer compact", at + 5000, { session: sessions[0] });
+  add(f, "Recap", "session B recap " + "b".repeat(80), at + 1000, { session: sessions[1] });
+  add(f, "Compact", "session B newer compact", at + 4000, { session: sessions[1] });
+  add(f, "Compact", "session C compact fallback", at + 3000, { session: sessions[2] });
+  add(f, "PostToolUse", "ordinary raw", at + 6000);
   f.closeCapture();
 
   const brief = await sessionStartBrief({ cwd: f.cwd, base: f.base, project: f.project, maxTokens: 1200,
     measureOnly: {}, timeRemaining: () => 2000 });
-  expect(captureLines(brief.context).map(row => row.excerpt)).toEqual([
-    "newest recap", "middle compact", "ordinary raw", "oldest recap",
-  ]);
+  const rows = captureLines(brief.context);
+  expect(new Set(rows.map(row => row.excerpt))).toEqual(new Set([
+    "session A recap " + "a".repeat(80), "session B recap " + "b".repeat(80), "session C compact fallback", "ordinary raw",
+  ]));
+  expect(rows.filter(row => row.event === "Recap")).toHaveLength(2);
+  expect(brief.tokens).toBeLessThanOrEqual(1200);
+});
+
+test("the three recap slots fit the unchanged brief byte budget and Recap display is capped at 480 bytes", async () => {
+  const f = fixture(), at = f.now - 3000;
+  for (let index = 0; index < 3; index++) add(f, "Recap", `recap ${index} ` + "x".repeat(100), at + index * 1000, { session: String(index + 1).repeat(16) });
+  const stored = f.capture.rows({ project: f.project }).filter(row => row.event === "Recap");
+  expect(Buffer.byteLength((captureDisplay(stored[0]!).data as { excerpt: string }).excerpt)).toBeLessThanOrEqual(480);
+  f.closeCapture();
+
+  const brief = await sessionStartBrief({ cwd: f.cwd, base: f.base, project: f.project, maxTokens: 1200,
+    measureOnly: {}, timeRemaining: () => 2000 });
+  expect(captureLines(brief.context).map(row => row.excerpt)).toHaveLength(3);
+  expect(brief.tokens).toBeLessThanOrEqual(1200);
 });
 
 test("a policy-refused summary is not screened a second time or reintroduced by the chronological pass", async () => {

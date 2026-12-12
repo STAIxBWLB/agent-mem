@@ -2,7 +2,7 @@ import { parseRecordLines } from "./hook-record.ts";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
-import { BRIEF_CACHE_BYTES, writeBriefCache, type BriefCacheRow } from "./brief-cache.ts";
+import { BRIEF_CACHE_BYTES, writeBriefCache, type BriefCache, type BriefCacheRow } from "./brief-cache.ts";
 
 /** Bound display values only after complete-row policy; flatten controls before serialization. */
 export function displayText(text: string, maximum: number): { text: string; partial: boolean } {
@@ -16,10 +16,27 @@ export function displayText(text: string, maximum: number): { text: string; part
   return { text: out, partial: flattened !== text };
 }
 export function captureDisplay(row: CaptureRow): { data: unknown; partial: boolean } {
-  const excerpt = displayText(row.excerpt, 240), event = displayText(row.event, 64);
+  const excerpt = displayText(row.excerpt, row.event === "Recap" ? 480 : 240), event = displayText(row.event, 64);
   const paths = row.paths.slice(0, 2).map(path => displayText(path, 80));
   return { data: { id: row.id, at: row.at, event: event.text, paths: paths.map(path => path.text), excerpt: excerpt.text },
     partial: excerpt.partial || event.partial || row.paths.length > paths.length || paths.some(path => path.partial) };
+}
+
+/** Three newest summary-bearing sessions; prefer each session's newest Recap over its Compact. */
+export function selectBriefSummaries(rows: readonly CaptureRow[], maximumSessions = 3): CaptureRow[] {
+  const sessions = new Map<string, { latest: CaptureRow; recap?: CaptureRow; compact?: CaptureRow }>();
+  const newer = (left: CaptureRow, right: CaptureRow) => left.at > right.at || left.at === right.at && left.id > right.id;
+  for (const row of rows) {
+    if (row.event !== "Recap" && row.event !== "Compact") continue;
+    const key = row.session ? `session:${row.session}` : `row:${row.id}`;
+    let group = sessions.get(key);
+    if (!group) { group = { latest: row }; sessions.set(key, group); }
+    else if (newer(row, group.latest)) group.latest = row;
+    if (row.event === "Recap" && (!group.recap || newer(row, group.recap))) group.recap = row;
+    if (row.event === "Compact" && (!group.compact || newer(row, group.compact))) group.compact = row;
+  }
+  return [...sessions.values()].sort((a, b) => newer(a.latest, b.latest) ? -1 : newer(b.latest, a.latest) ? 1 : 0)
+    .slice(0, maximumSessions).map(group => group.recap ?? group.compact).filter((row): row is CaptureRow => !!row);
 }
 /** Preserve #313 whole canonical Records before summaries. */
 export function recordDisplay(row: CaptureRow): { data: unknown; partial: boolean } | undefined {
@@ -30,7 +47,7 @@ export function recordDisplay(row: CaptureRow): { data: unknown; partial: boolea
 }
 
 export interface CaptureBriefOptions { base: string; project: string; cwd: string; builtThrough: number; policy?: StandalonePolicyOptions }
-/** Reuse the library's #201 summary query, full-row screen, two-summary selection and display, with existing Record priority. */
+/** Reuse the library's #201 summary query, full-row screen, recap-first session selection and display. */
 export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBriefOptions): void {
   if (options.policy?.host) throw new Error("prebuilt capture requires synchronous standalone screening");
   const policy = createStandalonePolicy(configuredPolicyOptions(options.base, options.cwd, options.policy));
@@ -39,21 +56,24 @@ export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBrie
     const watermark = Math.max(options.builtThrough, builtThrough);
     let partial = summaries.partial || records.partial, count = 0;
     let storedBytes = Buffer.byteLength(JSON.stringify({ schema: "agent-mem.brief-cache/v1", project: options.project,
-      section: "capture", builtThrough: watermark, partial: false, rows: [] })) + 1;
+      section: "capture", builtThrough: watermark, partial: false, captureSelection: 2, rows: [] })) + 1;
     const keep = (target: BriefCacheRow[], source: CaptureRow, shown: { data: unknown; partial: boolean }) => {
       const row = { source, ...shown }, bytes = Buffer.byteLength(JSON.stringify(row)) + (count ? 1 : 0);
       const displayBytes = Buffer.byteLength(JSON.stringify({ section: "capture", evidence: false, data: shown.data }));
       if (displayBytes > 768 || storedBytes + bytes > BRIEF_CACHE_BYTES) { partial = true; return false; }
       target.push(row); count++; storedBytes += bytes; partial ||= shown.partial; return true;
     };
-    // Keep the two summary candidates independently of Record/context allocation. The reader alone owns the brief pool.
-    let selectedSummaries = 0;
+    // Screen complete candidates before grouping so a refused Recap can fall back to its session's Compact.
+    const screenedSummaries: CaptureRow[] = [];
     for (const source of summaries.rows) {
       if (source.project !== options.project || source.subagent === true || !policy.screenStandalone(source)) continue;
-      if (selectedSummaries >= 2) break;
+      if (!policy.screenStandalone(captureDisplay(source).data)) continue;
+      screenedSummaries.push(source);
+    }
+    for (const source of selectBriefSummaries(screenedSummaries)) {
       const shown = captureDisplay(source);
       if (!policy.screenStandalone(shown.data)) continue;
-      selectedSummaries++; keep(summaryRows, source, shown);
+      keep(summaryRows, source, shown);
     }
     let selectedRecords = 0;
     for (const source of records.rows) {
@@ -64,10 +84,14 @@ export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBrie
       if (!shown || !policy.screenStandalone(shown.data)) continue;
       if (keep(recordRows, source, shown)) selectedRecords++;
     }
-    writeBriefCache({ directory: store.dir, project: options.project, section: "capture" }, {
+    const binding = { directory: store.dir, project: options.project, section: "capture" as const };
+    const cache: BriefCache = {
       schema: "agent-mem.brief-cache/v1", project: options.project, section: "capture", builtThrough: watermark, partial,
       rows: [...recordRows, ...summaryRows],
-    });
+    };
+    // The selection-2 path is isolated from older writers; the shared path remains usable by N-1 readers.
+    writeBriefCache(binding, { ...cache, captureSelection: 2 }, 2);
+    writeBriefCache(binding, cache);
   });
 }
 

@@ -73,7 +73,7 @@ function instructionCost(context: string): { recordInstructionBytes: number; rec
 }
 
 /** Metadata inspection never invokes payload getters or Proxy traps. */
-function metricInputString(input: unknown, key: "source" | "session_id"): string | undefined {
+function metricInputString(input: unknown, key: "source" | "session_id" | "transcript_path"): string | undefined {
   if (!input || typeof input !== "object" || types.isProxy(input)) return;
   try {
     const field = Object.getOwnPropertyDescriptor(input, key);
@@ -364,7 +364,11 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // The current SessionStart is durable in its bounded reserve. All replay and
     // retirement belong to a later non-SessionStart hook, never this brief deadline.
     const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, !pending, unavailable, (input as { session_id?: unknown } | null)?.session_id);
-    const brief = await sessionStartBrief({ ...options, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature }, projectFromCwd: true, timeRemaining: remaining });
+    const source = metricInputString(input, "source"), transcriptPath = metricInputString(input, "transcript_path"), sessionId = metricInputString(input, "session_id");
+    const transcriptSource: "startup" | "compact" | undefined = source === "startup" ? "startup" : source === "compact" ? "compact" : undefined;
+    const transcript = transcriptSource && transcriptPath && transcriptPath.length <= 4096
+      && sessionId && sessionId.length <= 256 ? { path: transcriptPath, sessionId, source: transcriptSource } : undefined;
+    const brief = await sessionStartBrief({ ...options, ...(transcript ? { transcript } : {}), maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature }, projectFromCwd: true, timeRemaining: remaining });
     result.pending = !!pending && !result.captured;
     result.dropped = !pending;
     if (hookCaptureScope(cwd, base) !== scope || !await createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy)).screen({ context: brief.context })) return result;
