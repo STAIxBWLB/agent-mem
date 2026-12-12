@@ -12,8 +12,6 @@ import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/p
 import { HookSpoolFull, stageTranscriptCapture, type PendingHookCapture } from "./hook-spool.ts";
 import { appendMetrics } from "./memory/metrics.ts";
 import type { HookTranscriptProgress } from "./hook-contract.ts";
-import { replayGemini } from "./gemini-transcript.ts";
-
 export const HOOK_TRANSCRIPT_BYTES = RECORD_INPUT_BYTES;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type SummaryEvent = "Title" | "Recap" | "Compact";
