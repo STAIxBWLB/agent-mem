@@ -529,20 +529,23 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       guard(true);
       const notices = () => [...(transitionLine ? [transitionLine] : []), ...(candidateLine ? [candidateLine] : [])];
-      let context = [header(coverage, reasons), ...notices(), ...lines].join("\n");
-      while (Buffer.byteLength(context) > maximum && lines.length) {
+      const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
+      let context = buildContext();
+      while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
-        const removed = JSON.parse(lines.splice(repoIndex >= 0 ? repoIndex : lines.length - 1, 1)[0]!) as { section?: Section };
-        if (removed.section && coverage[removed.section] === "complete") coverage[removed.section] = "partial";
-        context = [header(coverage, reasons), ...notices(), ...lines].join("\n");
-      }
-      if (Buffer.byteLength(context) > maximum && candidateLine) {
-        candidateLine = undefined;
-        context = [header(coverage, reasons), ...notices(), ...lines].join("\n");
-      }
-      if (Buffer.byteLength(context) > maximum && transitionLine) {
-        transitionLine = undefined;
-        context = [header(coverage, reasons), ...lines].join("\n");
+        const reservedIndex = reservedSummary ? lines.findLastIndex(line => line === reservedSummary.line) : -1;
+        const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex);
+        const removeIndex = repoIndex >= 0 ? repoIndex : otherIndex;
+        if (removeIndex >= 0) {
+          const removed = JSON.parse(lines.splice(removeIndex, 1)[0]!) as { section?: Section };
+          if (removed.section && coverage[removed.section] === "complete") coverage[removed.section] = "partial";
+        } else if (candidateLine) candidateLine = undefined;
+        else if (transitionLine) transitionLine = undefined;
+        else if (reservedIndex >= 0) {
+          lines.splice(reservedIndex, 1);
+          if (coverage.capture === "complete") coverage.capture = "partial";
+        } else break;
+        context = buildContext();
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };

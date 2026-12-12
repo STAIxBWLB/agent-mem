@@ -1,16 +1,22 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { buildCaptureBriefCache, captureDisplay, recordDisplay } from "../src/brief-capture.ts";
+import { briefHeader } from "../src/brief-result.ts";
 import { appendAlias } from "../src/memory/shard.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
+import { processSignature } from "../src/memory/platform.ts";
+import { RECORD_INSTRUCTION_BYTES } from "../src/hook-record.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { repoEntryId, type RepoLine } from "../src/memory/repo-scope.ts";
 import type { StandalonePolicyOptions } from "../src/memory/policy.ts";
 
 type Coverage = "complete" | "partial" | "unavailable";
 interface Result { context: string; tokens: number; partial: boolean; coverage: { curated: Coverage; work: Coverage; capture: Coverage } }
-interface Options { cwd: string; base?: string; project?: string; maxTokens?: number; policy?: StandalonePolicyOptions; timeRemaining?: () => number }
+interface Options { cwd: string; base?: string; project?: string; maxTokens?: number; policy?: StandalonePolicyOptions; timeRemaining?: () => number; nativeSession?: { signature: string }; projectFromCwd?: true }
 const load = async () => {
   const modulePath = "../src/session-brief.ts";
   const module = await import(modulePath).catch(() => undefined);
@@ -45,6 +51,107 @@ function records(context: string): { section: string; evidence?: boolean; data: 
   return lines.filter(Boolean).map(line => JSON.parse(line));
 }
 const options = (f: ReturnType<typeof fixture>): Options => ({ cwd: f.root, base: f.base, project: f.project });
+
+test("AC11: native trim keeps the newest recap when the late work reason displaces a Record", async () => {
+  const brief = await load(), f = fixture(), capture = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const nativeBriefBudget = 1200 - RECORD_INSTRUCTION_BYTES;
+  try {
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "0.24.0", since: "fixture" }]), { mode: 0o600 });
+    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(151)}`, paths: ["src/a.ts"], at: "2026-12-13T00:00:00.000Z" });
+    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(330)}`, paths: [], at: "2026-12-13T00:00:01.000Z" });
+    buildCaptureBriefCache(capture, { base: f.base, project: f.project, cwd: f.root, builtThrough: capture.briefCommitId });
+    const record = capture.readBriefRecords().rows[0], recap = capture.readBriefSummaries().rows[0];
+    if (!record || !recap) throw new Error("fixture capture rows unavailable");
+    const shownRecord = recordDisplay(record);
+    if (!shownRecord) throw new Error("fixture Record is not canonical");
+    const rowLines = [shownRecord.data, captureDisplay(recap).data].map(data => JSON.stringify({ section: "capture", evidence: false, data }));
+    const noReasonHeader = briefHeader({ work: "complete", curated: "complete", capture: "complete" });
+    const reasonHeader = briefHeader({ work: "unavailable", curated: "complete", capture: "complete" }, { work: "work cache missing; use amem_work_state_read" });
+    const noReasonReservedBytes = Buffer.byteLength([noReasonHeader, ...rowLines].join("\n")) + rowLines.length;
+    const withReasonBytes = Buffer.byteLength([reasonHeader, ...rowLines].join("\n"));
+    expect(noReasonReservedBytes).toBeLessThanOrEqual(nativeBriefBudget);
+    expect(withReasonBytes).toBeGreaterThan(nativeBriefBudget);
+
+    const curated = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+    try { curated.prepareCuratedBriefs([f.project]); } finally { curated.close(); }
+    const result = await brief({ ...options(f), maxTokens: nativeBriefBudget, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
+    expect(result.context).toContain("work cache missing; use amem_work_state_read");
+    expect(result.context).toContain("newest eligible recap");
+    expect(result.context).not.toContain("amem: finding | src/a.ts");
+    expect(result.tokens + RECORD_INSTRUCTION_BYTES).toBeLessThanOrEqual(1200);
+  } finally { capture.close(); }
+});
+
+test("AC12: repo lines trim before the reserved recap, and a singleton that cannot fit stays bounded", async () => {
+  const brief = await load(), f = fixture(), git = Bun.spawnSync(["git", "init", "--quiet", f.root], { stdout: "pipe", stderr: "pipe" });
+  if (git.exitCode !== 0) throw new Error("fixture git init failed");
+  f.project = memoryProjectKey(f.root);
+  const nativeBriefBudget = 1200 - RECORD_INSTRUCTION_BYTES;
+  const capture = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "0.24.0", since: "fixture" }]), { mode: 0o600 });
+    capture.append({ project: f.project, agent: "fixture", event: "Record", excerpt: `amem: finding | src/a.ts | ${"r".repeat(80)}`, paths: ["src/a.ts"], at: "2026-12-13T00:00:00.000Z" });
+    capture.append({ project: f.project, agent: "fixture", event: "Recap", excerpt: `newest eligible recap ${"s".repeat(100)}`, paths: [], at: "2026-12-13T00:00:01.000Z" });
+    buildCaptureBriefCache(capture, { base: f.base, project: f.project, cwd: f.root, builtThrough: capture.briefCommitId });
+    const record = capture.readBriefRecords().rows[0], recap = capture.readBriefSummaries().rows[0];
+    if (!record || !recap) throw new Error("fixture capture rows unavailable");
+    const shownRecord = recordDisplay(record);
+    if (!shownRecord) throw new Error("fixture Record is not canonical");
+    const captureLines = [shownRecord.data, captureDisplay(recap).data].map(data => JSON.stringify({ section: "capture", evidence: false, data }));
+
+    const at = "2026-12-13T00:00:02.000Z", text = `repo budget ${"p".repeat(100)}`;
+    const repoBody: Omit<RepoLine, "id"> = { schema: "amem.repo/v1", op: "note", at, kind: "decision", text, about: [], actor: "person" };
+    const repo = { ...repoBody, id: repoEntryId(repoBody) };
+    mkdirSync(join(f.root, ".amem"), { recursive: true });
+    writeFileSync(join(f.root, ".amem", "log.jsonl"), `${JSON.stringify(repo)}\n`);
+    const repoLine = JSON.stringify({ section: "repo", evidence: false, data: { id: `repo:${repo.id}`, at, kind: "decision", text } });
+    const complete = { work: "complete" as const, curated: "complete" as const, capture: "complete" as const, repo: "complete" as const };
+    const missingWork = { ...complete, work: "unavailable" as const };
+    const partialRepo = { ...missingWork, repo: "partial" as const };
+    const noReasonHeader = briefHeader(complete), reasonHeader = briefHeader(missingWork, { work: "work cache missing; use amem_work_state_read" });
+    const afterRepoHeader = briefHeader(partialRepo, { work: "work cache missing; use amem_work_state_read" });
+    const beforeReasonBytes = Buffer.byteLength([noReasonHeader, repoLine, ...captureLines].join("\n")) + 3;
+    const withReasonBytes = Buffer.byteLength([reasonHeader, repoLine, ...captureLines].join("\n"));
+    const afterRepoBytes = Buffer.byteLength([afterRepoHeader, ...captureLines].join("\n"));
+    expect(beforeReasonBytes).toBeLessThanOrEqual(nativeBriefBudget);
+    expect(withReasonBytes).toBeGreaterThan(nativeBriefBudget);
+    expect(afterRepoBytes).toBeLessThanOrEqual(nativeBriefBudget);
+
+    const curated = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+    try { curated.prepareCuratedBriefs([f.project]); } finally { curated.close(); }
+    const result = await brief({ ...options(f), maxTokens: nativeBriefBudget, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000, projectFromCwd: true });
+    expect(result.context).toContain("newest eligible recap");
+    expect(result.context).toContain("amem: finding | src/a.ts");
+    expect(result.context).toContain("repo=partial");
+    expect(result.context).not.toContain(text);
+    expect(result.tokens).toBeLessThanOrEqual(nativeBriefBudget);
+  } finally { capture.close(); }
+
+  const single = fixture(), singleGit = Bun.spawnSync(["git", "init", "--quiet", single.root], { stdout: "pipe", stderr: "pipe" });
+  if (singleGit.exitCode !== 0) throw new Error("single-line fixture git init failed");
+  single.project = memoryProjectKey(single.root);
+  const singleCapture = new CaptureStore({ memoryDir: single.base, project: single.project });
+  try {
+    writeFileSync(join(single.base, "formats.json"), JSON.stringify([{ surface: "curated", minReader: "0.24.0", since: "fixture" }]), { mode: 0o600 });
+    buildCaptureBriefCache(singleCapture, { base: single.base, project: single.project, cwd: single.root, builtThrough: singleCapture.briefCommitId });
+    const curated = new MemoryStore({ memoryDir: single.base, deferPromotions: true });
+    try { curated.prepareCuratedBriefs([single.project]); } finally { curated.close(); }
+    const at = new Date().toISOString(), text = `single repo line ${"x".repeat(160)}`;
+    const repoBody: Omit<RepoLine, "id"> = { schema: "amem.repo/v1", op: "note", at, kind: "decision", text, about: [], actor: "person" };
+    const repo = { ...repoBody, id: repoEntryId(repoBody) };
+    mkdirSync(join(single.root, ".amem"), { recursive: true });
+    writeFileSync(join(single.root, ".amem", "log.jsonl"), `${JSON.stringify(repo)}\n`);
+    const rowLine = JSON.stringify({ section: "repo", evidence: false, data: { id: `repo:${repo.id}`, at, kind: "decision", text } });
+    const budget = 500, completeHeader = briefHeader({ work: "complete", curated: "complete", capture: "complete", repo: "complete" });
+    const reasonHeader = briefHeader({ work: "unavailable", curated: "complete", capture: "complete", repo: "complete" }, { work: "work cache missing; use amem_work_state_read" });
+    expect(Buffer.byteLength([completeHeader, rowLine].join("\n")) + 1).toBeLessThanOrEqual(budget);
+    expect(Buffer.byteLength([reasonHeader, rowLine].join("\n"))).toBeGreaterThan(budget);
+    const result = await brief({ ...options(single), maxTokens: budget, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000, projectFromCwd: true });
+    expect(result.context).not.toContain(text);
+    expect(result.context).toContain("work cache missing; use amem_work_state_read");
+    expect(result.tokens).toBeLessThanOrEqual(budget);
+  } finally { singleCapture.close(); }
+});
 
 test("session brief prioritizes open work then curated notes then non-evidence capture within the token bound", async () => {
   const brief = await load(), f = fixture();
