@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { readSiblingRecapTails, readSiblingTranscriptInputs, scanHookTranscriptTail, scanSiblingTranscriptTails, transcriptSummary, HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
 import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
@@ -9,6 +9,7 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { readCaptureDrops } from "../src/memory/metrics.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { sessionStartBrief } from "../src/session-brief.ts";
 import * as policyModule from "../src/memory/policy.ts";
 const realCreatePolicy = policyModule.createStandalonePolicy;
 
@@ -114,18 +115,141 @@ test("SessionStart sibling display reads bounded tails without creating transcri
   expect(await f.drain()).toEqual([]);
 });
 
-test("sibling listing clamps to eight files and SessionStart ignores rows before its 64 KiB tail", async () => {
+test("#846 follow-up: startup shows the newest sibling recap before its current transcript exists", async () => {
+  const f = fixture(), missingCurrent = f.transcript, siblingId = "startup-before-current-file", siblingPath = join(dirname(missingCurrent), "startup-before-current-file.jsonl");
+  rmSync(missingCurrent);
+  writeFileSync(siblingPath, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "newest startup sibling recap" }) + "\n");
+  const brief = await sessionStartBrief({ cwd: f.cwd, base: f.base, project: f.project, maxTokens: 1200, measureOnly: {}, timeRemaining: () => 2000,
+    transcript: { path: missingCurrent, sessionId: f.id, source: "startup" } });
+  expect(brief.context).toContain("newest startup sibling recap");
+  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
+
+  const aliasParent = join(f.root, "transcript-parent-alias"), aliasCurrent = join(aliasParent, "not-created.jsonl");
+  symlinkSync(f.root, aliasParent, "dir");
+  expect(readSiblingTranscriptInputs({ transcript_path: aliasCurrent, session_id: "another-current-session" }).map(row => row.session_id)).toContain(siblingId);
+});
+
+test("#846 follow-up: scanSiblingTranscriptTails can scan siblings when its current transcript path is ENOENT", async () => {
+  const f = fixture(), siblingId = "worker-before-current-file", siblingPath = join(dirname(f.transcript), siblingId + ".jsonl");
+  rmSync(f.transcript);
+  writeFileSync(siblingPath, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "worker sibling recap" }) + "\n");
+  const result = await scanSiblingTranscriptTails(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000 });
+  expect(result.scanned).toBe(1);
+  expect((await f.drain()).map(row => row.excerpt)).toContain("worker sibling recap");
+});
+
+test("#846 follow-up: current transcript symlinks, including dangling links, still refuse sibling enumeration", () => {
+  const f = fixture(), linked = join(dirname(f.transcript), "current-link.jsonl"), dangling = join(dirname(f.transcript), "dangling-current-link.jsonl");
+  symlinkSync(f.transcript, linked);
+  symlinkSync(join(dirname(f.transcript), "missing-target.jsonl"), dangling);
+  expect(readSiblingTranscriptInputs({ ...f.input, transcript_path: linked })).toEqual([]);
+  expect(readSiblingTranscriptInputs({ ...f.input, transcript_path: dangling })).toEqual([]);
+});
+
+test("#846 follow-up: the display scan finds a recap about 1.6 MB back and stops at the 4 MiB window", async () => {
+  const f = fixture(), directory = dirname(f.transcript), nearId = "recap-1-6mib-before-end", nearPath = join(directory, nearId + ".jsonl");
+  const near = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "recap about 1.6 MB before end" });
+  const longLine = JSON.stringify({ type: "assistant", content: "x".repeat(1_600_000) });
+  writeFileSync(nearPath, near + "\n" + longLine + "\n");
+  const nearRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  expect(nearRows.some(row => row.session === captureSessionKey(nearId) && row.excerpt === "recap about 1.6 MB before end")).toBe(true);
+
+  const g = fixture(), farId = "recap-over-4mib-before-end", farPath = join(dirname(g.transcript), farId + ".jsonl");
+  const far = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: g.cwd, content: "recap beyond 4 MiB" });
+  const farLine = JSON.stringify({ type: "assistant", content: "x".repeat(4 * 1024 * 1024 + 1024) });
+  writeFileSync(farPath, far + "\n" + farLine + "\n");
+  let truncated = false;
+  const farRows = await readSiblingRecapTails(g.input, { cwd: g.cwd, base: g.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => sourceCwd === g.cwd, onTruncated: () => { truncated = true; } });
+  expect(farRows.some(row => row.session === captureSessionKey(farId))).toBe(false);
+  expect(truncated).toBe(false);
+});
+
+test("#846 follow-up: a recap marker split across chunk boundaries is found", async () => {
+  const f = fixture(), id = "marker-over-chunk-boundary", path = join(dirname(f.transcript), id + ".jsonl");
+  const recap = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "split marker recap" });
+  const markerStart = Buffer.from(recap).indexOf(Buffer.from('"away_summary"'));
+  const suffixLength = 256 * 1024 - Buffer.byteLength(recap) + markerStart + 4;
+  expect(suffixLength).toBeGreaterThan(0);
+  writeFileSync(path, recap + "\n" + "x".repeat(suffixLength) + "\n");
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  expect(rows.some(row => row.session === captureSessionKey(id) && row.excerpt === "split marker recap")).toBe(true);
+});
+
+test("#846 follow-up: partial final lines and quoted message markers are not displayed", async () => {
+  const f = fixture(), directory = dirname(f.transcript), partialId = "partial-final-recap", partialPath = join(directory, partialId + ".jsonl");
+  const complete = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "complete older recap" });
+  const partial = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 1000).toISOString(), cwd: f.cwd, content: "incomplete newer recap" });
+  writeFileSync(partialPath, complete + "\n" + partial);
+  const partialRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  expect(partialRows.some(row => row.session === captureSessionKey(partialId) && row.excerpt === "complete older recap")).toBe(true);
+  expect(partialRows.some(row => row.excerpt === "incomplete newer recap")).toBe(false);
+
+  const g = fixture(), quotedId = "quoted-message-marker", quotedPath = join(dirname(g.transcript), quotedId + ".jsonl");
+  writeFileSync(quotedPath, JSON.stringify({ type: "assistant", timestamp: at, content: "ordinary message quoting \"away_summary\"" }) + "\n");
+  const quotedRows = await readSiblingRecapTails(g.input, { cwd: g.cwd, base: g.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === g.cwd });
+  expect(quotedRows.some(row => row.session === captureSessionKey(quotedId))).toBe(false);
+});
+
+test("#846 follow-up: a refused newest recap falls back to an older eligible recap", async () => {
+  const f = fixture(), id = "refused-newer-recap", path = join(dirname(f.transcript), id + ".jsonl");
+  const older = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "older eligible recap" });
+  const newer = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: new Date(Date.parse(at) + 1000).toISOString(), cwd: f.cwd, content: "newest refused recap" });
+  writeFileSync(path, older + "\n" + newer + "\n");
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000,
+    screen: async value => !JSON.stringify(value).includes("newest refused recap"), isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
+  expect(rows).toMatchObject([{ session: captureSessionKey(id), excerpt: "older eligible recap" }]);
+});
+
+test("#846 follow-up: deadline exhaustion before selected siblings are searched marks coverage partial", async () => {
+  const f = fixture(), crowd = crowdedDirectory(f, 2);
+  let time = 1000, truncated = 0;
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => time, screen: async value => {
+    if (typeof value === "object" && value !== null && "transcript_path" in value) time = 0;
+    return true;
+  }, isCurrentProject: async sourceCwd => sourceCwd === f.cwd, listing: crowd.listing, onTruncated: () => { truncated++; } });
+  expect(rows).toEqual([]);
+  expect(truncated).toBe(1);
+});
+
+test("#846 follow-up: a live append preserves a complete recap, while replacement and truncation refuse it", async () => {
+  const f = fixture(), id = "growing-sibling", path = join(dirname(f.transcript), id + ".jsonl");
+  const recap = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "complete before append" });
+  writeFileSync(path, recap + "\n");
+  let appended = false;
+  const appendedRows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => sourceCwd === f.cwd, afterRead: () => { if (!appended) { appended = true; appendFileSync(path, "ordinary live append\n"); } } });
+  expect(appendedRows.some(row => row.session === captureSessionKey(id) && row.excerpt === "complete before append")).toBe(true);
+
+  const g = fixture(), replacementId = "replaced-sibling", replacement = join(dirname(g.transcript), replacementId + ".jsonl");
+  writeFileSync(replacement, recap.replace(f.cwd, g.cwd) + "\n");
+  let replaced = false;
+  const replacedRows = await readSiblingRecapTails(g.input, { cwd: g.cwd, base: g.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => sourceCwd === g.cwd, afterRead: () => {
+      if (!replaced) { replaced = true; const next = replacement + ".next"; writeFileSync(next, "replacement\n"); renameSync(next, replacement); }
+    } });
+  expect(replacedRows.some(row => row.session === captureSessionKey(replacementId))).toBe(false);
+
+  const h = fixture(), truncatedId = "truncated-sibling", truncated = join(dirname(h.transcript), truncatedId + ".jsonl");
+  writeFileSync(truncated, recap.replace(f.cwd, h.cwd) + "\n");
+  let cut = false;
+  const truncatedRows = await readSiblingRecapTails(h.input, { cwd: h.cwd, base: h.base, timeRemaining: () => 1000, screen: async () => true,
+    isCurrentProject: async sourceCwd => sourceCwd === h.cwd, afterRead: () => { if (!cut) { cut = true; truncateSync(truncated, 0); } } });
+  expect(truncatedRows.some(row => row.session === captureSessionKey(truncatedId))).toBe(false);
+});
+
+test("sibling listing clamps to eight files and SessionStart reads recaps within its 4 MiB window", async () => {
   const f = fixture(), directory = dirname(f.transcript);
   for (let index = 0; index < 10; index++) writeFileSync(join(directory, `bounded-sibling-${index}.jsonl`), "");
   expect(readSiblingTranscriptInputs(f.input, { maxEntries: 128, maxFiles: 32 })).toHaveLength(8);
 
-  const path = join(directory, "tail-bound-sibling.jsonl"), id = "tail-bound-sibling";
-  const outside = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "outside-tail recap" });
+  const g = fixture(), path = join(dirname(g.transcript), "tail-bound-sibling.jsonl"), id = "tail-bound-sibling";
+  const outside = JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: g.cwd, content: "outside-tail recap" });
   const ordinary = JSON.stringify({ type: "assistant", timestamp: at, content: "x".repeat(70 * 1024) });
   writeFileSync(path, `${outside}\n${ordinary}\n`);
-  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === f.cwd });
-  expect(rows.some(row => row.session === captureSessionKey(id))).toBe(false);
-  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
+  const rows = await readSiblingRecapTails(g.input, { cwd: g.cwd, base: g.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async sourceCwd => sourceCwd === g.cwd });
+  expect(rows.some(row => row.session === captureSessionKey(id) && row.excerpt === "outside-tail recap")).toBe(true);
+  expect(existsSync(join(g.base, "hook-transcripts"))).toBe(false);
 });
 
 test("native assistant Records retain only canonical lines, anchors and transcript times", async () => {
