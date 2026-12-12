@@ -7,7 +7,7 @@ import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
 import { configuredPolicy } from "./memory/config.ts";
 import { SETUP_CONFIG_BYTES, updateTomlArray } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { opencodeServer } from "./setup-opencode.ts";
 import { assertGeminiHome, assertGeminiRuntime, GEMINI_REMOVE, geminiAddCommand } from "./setup-gemini.ts";
 import { resolveSetupPaths, opencodeConfigRoot } from "./setup-paths.ts";
@@ -168,7 +168,7 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
   }
   let geminiHook: boolean | undefined;
   return { env, home, paths, legacyPaths, redirects, bun, entry, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
-    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and SessionStart context hooks; older versions get MCP only. Probed once, lazily. */
+    /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older versions get MCP only. Probed once, lazily. */
     geminiHook(): boolean {
       if (geminiHook === undefined) geminiHook = geminiHookSupported(options.geminiVersion !== undefined ? options.geminiVersion : options.native ? null : probeGeminiVersion(env));
       return geminiHook;
@@ -176,8 +176,6 @@ function context(options: SetupContext, workspace?: WorkspaceBinding) {
 }
 /** #647: the SessionEnd hook budget. Gemini CLI hook timeouts are milliseconds; the hook never blocks session exit. */
 export const GEMINI_HOOK_TIMEOUT_MS = 3000;
-/** Gemini CLI SessionStart hook timeout in milliseconds. */
-export const GEMINI_SESSION_START_TIMEOUT_MS = 3000;
 const GEMINI_HOOK_MIN = [0, 67, 0] as const;
 export function geminiHookSupported(version: string | null): boolean {
   const parts = version?.match(/(\d+)\.(\d+)\.(\d+)/)?.slice(1).map(Number);
@@ -252,7 +250,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1", "gemini-session-start-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "qwen" ? ["qwen-session-start-v1"] : []), ...(target === "kimi" ? ["kimi-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1", "gemini-before-agent-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -273,7 +271,7 @@ function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): Plann
     const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
     return [
       { event: "SessionEnd", command: `${launch} ingest gemini --hook-input --json`, timeout: GEMINI_HOOK_TIMEOUT_MS },
-      { event: "SessionStart", command: `${launch} hook SessionStart --host gemini`, timeout: GEMINI_SESSION_START_TIMEOUT_MS },
+      { event: "BeforeAgent", command: `${launch} hook BeforeAgent --host gemini`, timeout: GEMINI_HOOK_TIMEOUT_MS },
     ];
   }
   if (target === "jcode") return JCODE_CAPTURE_EVENTS.map(event => ({ event, command: jcodeHookCommand(c.bun, c.entry), timeout: 1 }));
@@ -308,7 +306,7 @@ function strayCaptures(target: SetupTarget, image: Image, current: string): { ev
   } catch { return []; }
 }
 function lifecycle(target: SetupTarget, hooks: readonly PlannedHook[]): string {
-  if (target === "gemini" && hooks.length) return "SessionStart brief on startup and header on resume (Gemini drops it on clear); SessionEnd ingest of the session transcript";
+  if (target === "gemini" && hooks.length) return "BeforeAgent brief once on a fresh session; SessionStart is omitted because its headless context drops prompts on resume; SessionEnd ingest of the session transcript";
   if (target === "opencode" || target === "gemini" || target === "agy") return `manual transcript ingest with amem ingest ${target}`;
   return target === "jcode" ? "post_tool and turn_end capture hooks" : target === "claude" ? "seven bounded native hooks" : ["codex", "qwen", "kimi"].includes(target) ? "SessionStart context and SessionEnd ingest hooks" : target === "pi" ? "session_shutdown incremental ingest" : "SessionEnd incremental ingest";
 }
@@ -382,7 +380,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   }
   if (targets.includes("qwen")) pluginNotes.push("Qwen capture supports the verified 0.26.1, 0.27.0 and 0.27.1 native formats. For custom advanced.runtimeOutputDir, export the matching QWEN_RUNTIME_DIR for manual and SessionEnd ingest.");
   if (targets.includes("jcode")) pluginNotes.push("Jcode setup registers MCP and adds `amem hook jcode` to the post_tool and turn_end lifecycle hooks in JCODE_HOME/config.toml, keeping any existing command for those events (array form). Each event is scoped by its own JCODE_HOOK_CWD; events with no cwd, or outside a project, are skipped. Saved sessions and journals are still not ingested (no per-message origin), and user prompts are not captured.");
-  if (targets.includes("gemini")) pluginNotes.push("Gemini CLI setup registers MCP at user scope in ~/.gemini/settings.json (GEMINI_CLI_HOME moves it), through the native gemini mcp add in a private staging HOME. Antigravity's ~/.gemini/config/mcp_config.json is never touched. A workspace .gemini/settings.json defining mcpServers.amem overrides this entry. From Gemini CLI 0.67.0 setup adds SessionEnd transcript ingest and a SessionStart brief hook (each timeout is 3000 ms); startup gets the brief, resume gets only its untrusted-data header, and Gemini drops additionalContext on clear. Older versions get MCP only and run amem ingest gemini by hand. See docs/gemini-cli.md.");
+  if (targets.includes("gemini")) pluginNotes.push("Gemini CLI setup registers MCP at user scope in ~/.gemini/settings.json (GEMINI_CLI_HOME moves it), through the native gemini mcp add in a private staging HOME. Antigravity's ~/.gemini/config/mcp_config.json is never touched. A workspace .gemini/settings.json defining mcpServers.amem overrides this entry. From Gemini CLI 0.67.0 setup adds SessionEnd transcript ingest and a BeforeAgent brief hook (each timeout is 3000 ms). The brief appears once on the first prompt of a fresh transcript; the bounded transcript probe is silent for used, unreadable, invalid or over-256-KiB transcripts. SessionStart is omitted because Gemini's headless resume drops prompts from messages that contain its additionalContext. The prompt is removed immediately after JSON parsing, before policy screening or further processing, and is never modified. Older versions get MCP only and run amem ingest gemini by hand. See docs/gemini-cli.md.");
   if (targets.includes("opencode")) pluginNotes.push("OpenCode setup registers MCP only in the global strict-JSON opencode.json (mcp.amem, a local server started in the session's project directory). No plugin or ingest hook is installed. Run amem ingest opencode for manual capture, as described in docs/opencode.md. A project opencode.json defining mcp.amem overrides this entry.");
   if (c.workspace) {
     pluginNotes.push(`Antigravity MCP is pinned to this repository only: ${c.workspace.root}. Restart the CLI/IDE and use one workspace; no global or plugin definitions are replaced, and same-name definitions elsewhere are unsupported. Native capture is unavailable; no hooks are installed. Only strict JSON is supported; JSONC is refused. Native TUI/IDE presence and live behavior are unverified; availability means this direct configuration operation is supported.`);
@@ -644,8 +642,8 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     }
   }
   const oldLaunches = previous.map(runtime => `${quote(runtime.bun)} --smol ${quote(runtime.entry)}`);
-  const sessionStartTarget = target === "codex" || target === "qwen" || target === "kimi" || target === "gemini" && c.geminiHook();
-  const sessionStartIndex = target === "qwen" || target === "gemini" ? 0 : 1;
+  const sessionStartTarget = target === "codex" || target === "qwen" || target === "kimi";
+  const sessionStartIndex = target === "qwen" ? 0 : 1;
   const previousSessionStarts = sessionStartTarget ? [...new Set([expected[sessionStartIndex]!, restored[sessionStartIndex]!]
     .flatMap(image => setupHookCommands(target, image).filter(row => row.event === "SessionStart").map(row => row.command))
     .filter(command => amemSessionStartCommand(command)?.host === target))] : [];
@@ -654,6 +652,14 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     ...(target === "codex" ? [`${launch} hook SessionStart`] : []),
   ]) : [];
   const previousStarts = [...previousSessionStarts, ...previousLaunchStarts];
+  const previousGeminiBeforeAgents = target === "gemini" ? [...new Set([expected[0]!, restored[0]!]
+    .flatMap(image => setupHookCommands("gemini", image).filter(row => row.event === "BeforeAgent").map(row => row.command))
+    .filter(command => {
+      const runtime = amemBeforeAgentCommand(command);
+      return runtime !== undefined && (runtime.bun !== c.bun || runtime.entry !== c.entry);
+    }))] : [];
+  const previousLaunchBeforeAgents = target === "gemini" ? oldLaunches.map(launch => `${launch} hook BeforeAgent --host gemini`) : [];
+  const previousBeforeAgents = [...previousGeminiBeforeAgents, ...previousLaunchBeforeAgents];
   let staging: string | undefined;
   try {
     const argv = suiteEntry ? null : command(target, c.bun, c.entry);
@@ -743,12 +749,12 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       const start = plannedHooks(c, "qwen").find(hook => hook.event === "SessionStart")!;
       changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
     }
-    // Gemini's MCP entry and both hooks share settings.json; one combined image is journaled.
+    // Gemini's MCP entry and hooks share settings.json; one combined image is journaled.
     if (target === "gemini" && c.geminiHook()) {
-      const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, start = hooks.find(hook => hook.event === "SessionStart")!;
+      const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, beforeAgent = hooks.find(hook => hook.event === "BeforeAgent")!;
       changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => end.command, end.timeout,
         () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
-      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
+      changes[0]!.after = hookDocument(changes[0]!.after, ["BeforeAgent"], () => beforeAgent.command, beforeAgent.timeout, () => previousBeforeAgents);
     }
     if (target === "kimi") {
       const old = changes[1]!.before.bytes === null ? "" : Buffer.from(changes[1]!.before.bytes!, "base64").toString("utf8");

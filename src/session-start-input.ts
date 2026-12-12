@@ -2,7 +2,7 @@ import { types } from "node:util";
 import { realPath } from "./memory/platform.ts";
 import type { BriefOptions } from "./session-brief.ts";
 
-export type SessionStartHost = "claude" | "codex" | "qwen" | "kimi" | "gemini";
+export type SessionStartHost = "claude" | "codex" | "qwen" | "kimi";
 export interface NormalizedSessionStartInput { briefOptions: BriefOptions; source?: string; sessionId?: string }
 
 /** Metadata inspection never invokes payload getters or Proxy traps. */
@@ -28,8 +28,6 @@ export function normalizeSessionStartInput(host: SessionStartHost, input: unknow
   if (!cwd) return;
   try { if (realPath(cwd) !== realPath(defaults.cwd)) return; }
   catch { return; }
-  // Non-Claude transcripts are never passed to the Claude transcript parser. Gemini, like Kimi, needs no transcript_path;
-  // Gemini sources are startup/resume/clear, and only the host decides whether additionalContext is applied for each source.
-  // Summaries come from capture rows.
+  // Non-Claude transcripts are never passed to the Claude transcript parser. Summaries come from capture rows.
   return { ...(source === undefined ? {} : { source }), ...(sessionId === undefined ? {} : { sessionId }), briefOptions: defaults };
 }

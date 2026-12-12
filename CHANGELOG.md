@@ -8,7 +8,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Codex setup now registers a `SessionStart` context hook alongside SessionEnd ingest. It reuses the existing screened brief, stays below Codex's default hook-context spill limit, and skips hub-run peers that already receive the agent-hub preface. Refs #839.
 - Qwen 0.27.1 and Kimi Code 2.9.0 setup now register SessionStart context hooks that reuse the screened brief, skip hub-run peers, and keep Qwen Record intake unsupported. Refs #839.
-- Gemini CLI 0.67.0 or later setup now registers a SessionStart brief hook beside SessionEnd ingest; startup gets the brief, resume the header, and clear remains host-dropped. Ingest strips the stored leading hook-context turn, and Gemini Record instructions stay omitted. Refs #839.
+- Gemini CLI 0.67.0 or later setup now registers a BeforeAgent brief hook beside SessionEnd ingest. It emits the brief once for a fresh transcript and stays silent after resume; SessionStart is omitted because Gemini drops prompts stored with its additionalContext on resume. Ingest removes the trailing hook-context part and Gemini Record instructions stay omitted. Refs #839.
 
 ### Fixed
 

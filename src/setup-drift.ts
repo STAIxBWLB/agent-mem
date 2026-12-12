@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-writer-roots.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
 import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
@@ -113,7 +113,7 @@ function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): {
     const base = launch(mcpRecord(target, after));
     return base && amemCaptureHooks("gemini", after).length ? [
       { event: "SessionEnd", command: `${base} ingest gemini --hook-input --json` },
-      { event: "SessionStart", command: `${base} hook SessionStart --host gemini` },
+      { event: "BeforeAgent", command: `${base} hook BeforeAgent --host gemini` },
     ] : [];
   }
   const base = launch(mcpRecord(target, after));
@@ -362,16 +362,23 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
       if (hasHookSurface) {
         try {
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
-          const expectedStart = ["codex", "qwen", "kimi", "gemini"].includes(target) ? expected.find(row => row.event === "SessionStart") : undefined;
+          const expectedStart = ["codex", "qwen", "kimi"].includes(target) ? expected.find(row => row.event === "SessionStart") : undefined;
           const liveStart = expectedStart && setupHookCommands(target, current).some(row => row.event === "SessionStart"
             && expectedStart.command === (normalizeCommand?.(row.command) ?? row.command));
+          const expectedBeforeAgent = target === "gemini" ? expected.find(row => row.event === "BeforeAgent") : undefined;
+          const liveBeforeAgent = expectedBeforeAgent && setupHookCommands(target, current).some(row => row.event === "BeforeAgent"
+            && expectedBeforeAgent.command === (normalizeCommand?.(row.command) ?? row.command));
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
-            if (!row.present && !(row.entry === "hooks.SessionStart" && expectedStart && !liveStart))
+            if (!row.present && !(row.entry === "hooks.SessionStart" && expectedStart && !liveStart)
+              && !(row.entry === "hooks.BeforeAgent" && expectedBeforeAgent && !liveBeforeAgent))
               entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
           }
           if (expectedStart && !liveStart)
               entries.push(entry(target, change.path, "hooks.SessionStart",
                 `managed SessionStart hook is missing or changed; rerun amem setup ${target} --apply to install it`, "drift"));
+          if (expectedBeforeAgent && !liveBeforeAgent)
+            entries.push(entry(target, change.path, "hooks.BeforeAgent",
+              "managed BeforeAgent hook is missing or changed; rerun amem setup gemini --apply to install it", "drift"));
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
       }
       // #512: an amem capture hook whose launch path is gone fails on every session end. Named by target, file and event, never its command.
@@ -384,7 +391,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed capture hooks could not be checked", "unavailable")); unavailable = true; }
       }
-      if ((target === "codex" && change.key === "codex:1") || (target === "qwen" && change.key === "qwen:0") || (target === "kimi" && change.key === "kimi:1") || (target === "gemini" && change.key === "gemini:0")) {
+      if ((target === "codex" && change.key === "codex:1") || (target === "qwen" && change.key === "qwen:0") || (target === "kimi" && change.key === "kimi:1")) {
         try {
           for (const row of setupHookCommands(target, current).filter(row => row.event === "SessionStart")) {
             const launch = amemSessionStartCommand(normalizeCommand?.(row.command) ?? row.command);
@@ -393,6 +400,16 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
               : `managed SessionStart hook launches an amem install that no longer exists; rerun amem setup ${target} --apply to replace it`, "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks.SessionStart", "managed SessionStart hooks could not be checked", "unavailable")); unavailable = true; }
+      }
+      if (target === "gemini" && change.key === "gemini:0") {
+        try {
+          for (const row of setupHookCommands(target, current).filter(row => row.event === "BeforeAgent")) {
+            const launch = amemBeforeAgentCommand(normalizeCommand?.(row.command) ?? row.command);
+            if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, "hooks.BeforeAgent", shim
+              ? "managed BeforeAgent hook launches an amem install that no longer exists; review the hook and agent-suite installation"
+              : "managed BeforeAgent hook launches an amem install that no longer exists; rerun amem setup gemini --apply to replace it", "drift"));
+          }
+        } catch { entries.push(entry(target, change.path, "hooks.BeforeAgent", "managed BeforeAgent hooks could not be checked", "unavailable")); unavailable = true; }
       }
       if (target === "pi" && change.key === "pi:1" && !(receiptEntry ? suitePiHookMatches(change.after, current, receiptEntry) : current.bytes === change.after.bytes)) entries.push(entry(target, change.path, "session_shutdown extension", "managed hook extension is missing or changed", "drift"));
       // #203: jcode's capture hooks are command elements in config.toml [hooks]; a pre-#203 receipt has no such change.
