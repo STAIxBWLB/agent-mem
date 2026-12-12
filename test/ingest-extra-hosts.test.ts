@@ -386,3 +386,15 @@ test("#839 B2: an Antigravity title becomes one Title row; a title set later is 
   await ingestHost("agy", { cwd: g.cwd, base: g.base, env: g.env });
   expect(JSON.stringify(rows(g))).not.toContain(SECRET); expect(rows(g).some(row => row.event === "Title")).toBe(false);
 });
+
+test("#839 B2 review: a Gemini session resumed after its summary keeps one Recap, even after the cursor is lost", async () => {
+  const f = fixture();
+  const file = geminiSession(f, "proj", f.cwd, [header("rs"), gem("m1", "user", "invented question", 1), gem("m2", "gemini", "invented answer", 2), { $set: { summary: "Invented resumed summary" } }]);
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  appendFileSync(file, line(gem("m3", "user", "invented resumed question", 5)));
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Recap")).toHaveLength(1);
+  rmSync(cursorFiles(f), { recursive: true, force: true });
+  await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(rows(f).filter(row => row.event === "Recap").map(row => [row.excerpt, row.at])).toEqual([["Invented resumed summary", at(2)]]);
+});

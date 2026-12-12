@@ -437,3 +437,15 @@ test("#839 B2: a replaceable Kimi title, a sub-agent compaction, a secret or a p
   await ingestTranscript("kimi", { ...g, files: [sub.file] });
   expect(rows(g)).toEqual([]);
 });
+
+test("#839 B2 review: an expired Kimi title is handled once and never re-inserted; a changed title is still read", async () => {
+  const f = fixture(), old = Date.now() - 120 * 86400000;
+  const { session, file } = kimiSession(f, { title: "Invented old title", titleKind: "custom", createdAt: old });
+  writeFileSync(file, line({ type: "metadata", protocol_version: "1.5" }) + line({ type: "context.append_message", time: Date.parse(at), message: { role: "assistant", content: "invented answer" } }));
+  await ingestTranscript("kimi", { ...f, files: [file] });
+  for (let pass = 0; pass < 3; pass++) expect((await ingestTranscript("kimi", { ...f, files: [file] })).imported).toBe(0);
+  const state = JSON.parse(readFileSync(join(session, "state.json"), "utf8"));
+  writeFileSync(join(session, "state.json"), JSON.stringify({ ...state, title: "Invented new title", createdAt: Date.parse(timeAt(0)) }));
+  expect((await ingestTranscript("kimi", { ...f, files: [file] })).imported).toBe(1);
+  expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["Invented new title"]);
+});

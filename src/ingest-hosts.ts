@@ -150,8 +150,8 @@ function geminiFiles(env: NodeJS.ProcessEnv): { files: string[]; bounded: boolea
 const geminiText = (content: unknown): string => typeof content === "string" ? content
   : Array.isArray(content) ? content.filter(part => object(part) && typeof part.text === "string" && part.thought !== true).map(part => part.text).join("\n") : "";
 /** Replays a session file the way the native loader does: $set.messages replaces, $patch edits or removes, $rewindTo truncates. */
-export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number; summary?: string } {
-  const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0, summary: string | undefined;
+export function replayGemini(text: string): { header?: Record<string, any>; messages: Map<string, Record<string, any>>; invalid: number; summary?: string; summaryAfter?: unknown } {
+  const messages = new Map<string, Record<string, any>>(); let header: Record<string, any> | undefined, invalid = 0, summary: string | undefined, summaryAfter: unknown;
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     let record: unknown;
@@ -167,13 +167,14 @@ export function replayGemini(text: string): { header?: Record<string, any>; mess
       if (Array.isArray(record.$patch.removeIds)) for (const id of record.$patch.removeIds) if (typeof id === "string") messages.delete(id);
     } else if (object(record.$set)) {
       // #839 B2: Gemini 0.67.0 sessionSummaryUtils appends {$set: {summary, ...}} for the previous session; the newest one wins.
-      if (typeof record.$set.summary === "string") summary = record.$set.summary;
+      // Its time is the last message before it in file order, which a later append (a resumed session) cannot move.
+      if (typeof record.$set.summary === "string") { summary = record.$set.summary; summaryAfter = [...messages.values()].at(-1)?.timestamp; }
       if (Array.isArray(record.$set.messages)) { messages.clear(); for (const message of record.$set.messages) if (object(message) && typeof message.id === "string") messages.set(message.id, message); }
     } else if (typeof record.sessionId === "string" && typeof record.projectHash === "string") header = { ...header, ...record };
     else if (typeof record.id === "string") messages.set(record.id, record);
     else invalid++;
   }
-  return { header, messages, invalid, ...(summary !== undefined ? { summary } : {}) };
+  return { header, messages, invalid, ...(summary !== undefined ? { summary, summaryAfter } : {}) };
 }
 function geminiOrigin(file: string): string | undefined {
   try {
@@ -185,7 +186,7 @@ function geminiOrigin(file: string): string | undefined {
 function geminiSession(file: string, bytes: Buffer, stamp: string): Session | undefined {
   let text: string;
   try { text = utf8.decode(bytes); } catch { return undefined; }
-  const { header, messages, summary } = replayGemini(text);
+  const { header, messages, summary, summaryAfter } = replayGemini(text);
   if (!header || typeof header.sessionId !== "string") return undefined;
   // D3: the session's origin is its project's .project_root; any extra directory makes it ambiguous.
   let origin = geminiOrigin(file), ambiguous = Array.isArray(header.directories) && header.directories.length > 1;
@@ -205,10 +206,10 @@ function geminiSession(file: string, bytes: Buffer, stamp: string): Session | un
         excerpt: withholdToolArguments(JSON.stringify(call.args ?? {})).slice(0, 2000), ...(typeof call.status === "string" ? { status: call.status.slice(0, 64) } : {}) }, sources: [call] });
     }
   }
-  // #839 B2: the session summary Gemini wrote one session late is a Recap, keyed by its text and timed at the session's last
-  // message (the start time when there is none), so a re-read re-derives the same row and the brief orders it by its session.
+  // #839 B2: the session summary Gemini wrote one session late is a Recap, keyed by its text and timed at the last message before
+  // it in file order (the start time when there is none), so a re-read re-derives the same row and the brief orders it by its session.
   if (summary?.trim()) {
-    const last = [...messages.values()].map(message => iso(message.timestamp)).filter((at): at is string => !!at).sort().at(-1), at = last ?? iso(header.startTime);
+    const at = iso(summaryAfter) ?? iso(header.startTime);
     if (at) out.push({ key: `recap:${hash(summary)}`, at, input: { agent: "gemini", event: "Recap", excerpt: summary }, sources: [summary] });
   }
   return { source: file, stamp, id: header.sessionId, origin, ambiguous, messages: out };

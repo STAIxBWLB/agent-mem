@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, type Stats } from "node:fs";
+import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
@@ -293,8 +293,8 @@ function qwenPart(part: unknown): boolean {
       : object(value.response) && (value.parts === undefined || Array.isArray(value.parts)));
 }
 function qwenRecord(raw: Record<string, any>): boolean {
-  // ponytail: CLI version is not a schema tag. Support only the 0.26.1 writer shape verified at
-  // QwenLM/qwen-code 1ce173117196ab9a9f77b5d19ac148cbabe25dfd; extend with native fixtures, not version guessing.
+  // ponytail: CLI version is not a schema tag. Support only the QWEN_VERSIONS writer shapes: 0.26.1 verified at QwenLM/qwen-code
+  // 1ce173117196ab9a9f77b5d19ac148cbabe25dfd, 0.27.0 and 0.27.1 against native records (#839); extend with native fixtures, not version guessing.
   if (!QWEN_VERSIONS.includes(raw.version) || !qwenUuid(raw.uuid) || !qwenSession(raw.sessionId)
     || raw.parentUuid !== null && !qwenUuid(raw.parentUuid) || !["user", "assistant", "tool_result", "system"].includes(raw.type)
     || typeof raw.cwd !== "string" || !isAbsolute(raw.cwd) || !timeOf(raw, "qwen")) return false;
@@ -455,10 +455,16 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       const at = typeof metadata.createdAt === "number" && metadata.createdAt >= 100_000_000_000 ? iso(metadata.createdAt) : undefined;
       if (!title || !at || !["custom", "generated"].includes(metadata.titleKind) || since !== undefined && at < since) return;
       const session = captureSessionKey(`kimi:${canonical}`)!;
+      // The store dedupes only while a row survives, so an evicted or capped title would come back. The last handled title is
+      // kept as a digest beside the shard's cursors; only a different title is read again.
+      const marker = capture ? join(capture.dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`) : undefined, digest = hash(`kimi\n${session}\ntitle\n${title}`);
+      try { if (marker && readFileSync(marker, "utf8") === digest) return; } catch { /* not handled yet */ }
+      const handled = () => { const target = join(store().dir, "ingest", `${hash(`kimi-title\n${canonical}`)}.title`); writeFileSync(target + ".tmp", digest, { mode: 0o600 }); renameSync(target + ".tmp", target); };
       const input: CaptureInput = { project, agent: "kimi", event: "Title", excerpt: title, at, session };
-      if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; return; }
-      const appended = store().append(input, { receipt: hash(`kimi\n${session}\ntitle\n${title}`) });
+      if (looksSecret(stripPrivateSpans(title)) || !await policy.screen(input)) { result.skipped++; if (capture) handled(); return; }
+      const appended = store().append(input, { receipt: digest });
       if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;
+      if (!("spooled" in appended)) handled();
     };
     owned = () => {
       if (directory !== undefined) return;
