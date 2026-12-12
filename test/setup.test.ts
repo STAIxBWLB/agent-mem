@@ -272,9 +272,10 @@ test("setup preview inventories every target without commands, files or confirma
   expect(JSON.parse(output).targets).toEqual([...SETUP_ALL_TARGETS]); expect(confirmations).toBe(0); expect(f.calls).toEqual([]); expect(snapshot(f.home)).toEqual(before);
 });
 test("setup mixed apply summary counts applied and unchanged targets", async () => {
-  const f = fixture(), options = { ...f.options, env: { ...f.env, PATH: "" } };
+  const f = fixture(), options = { ...f.options, bun: join(f.home, "stable-bun"), env: { ...f.env, PATH: "" } };
   await runSetup("claude", "apply", options);
   const text = await runSetup("all", "apply", options);
+  expect(text).toContain("Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust.");
   expect(text.split("\n").at(-1)).toBe("Summary: 7 applied, 1 unchanged, 0 skipped");
 });
 
@@ -291,7 +292,12 @@ test("all-target apply stages native commands, records private receipts and is b
     expect(mcp(f.file(target), target).other).toEqual({ command: "other-server", args: ["keep"] });
   }
   const settings = JSON.parse(text(f.file("claude", 1))); expect(settings.enabledPlugins).toEqual({ "other@catalog": true }); expect(settings.hooks.SessionStart[0].hooks[0].command).toBe("existing-start"); expect(Object.keys(settings.hooks)).toHaveLength(7);
-  const codexHooks = JSON.parse(text(f.file("codex", 1))); expect(codexHooks.hooks.SessionEnd[0].hooks[0].command).toBe("existing-end"); expect(codexHooks.hooks.PostToolUse[0].hooks[0].command).toBe("existing-tool"); expect(codexHooks.hooks.SessionEnd).toHaveLength(2);
+  const codexHooks = JSON.parse(text(f.file("codex", 1)));
+  expect(codexHooks.hooks.SessionEnd[0].hooks[0].command).toBe("existing-end");
+  expect(codexHooks.hooks.PostToolUse[0].hooks[0].command).toBe("existing-tool");
+  expect(codexHooks.hooks.SessionEnd).toHaveLength(2);
+  expect(codexHooks.hooks.SessionStart.flatMap((row: any) => row.hooks ?? []).map((hook: any) => hook.command))
+    .toEqual(["'" + f.bun + "' --smol '" + f.entry + "' hook SessionStart --host codex"]);
   expect(text(f.file("codex"))).toContain('# original comment\nmodel = "fixture"');
   const kimiHooks = (Bun.TOML.parse(text(f.file("kimi", 1))) as { hooks: Array<{ event: string; command: string }> }).hooks; expect(kimiHooks[0]?.command).toBe("existing-kimi"); expect(kimiHooks.filter(hook => hook.event === "SessionEnd")).toHaveLength(1);
   expect(text(f.file("pi", 1))).toContain("session_shutdown"); expect(text(f.file("pi", 1))).toContain(f.entry);
@@ -330,6 +336,37 @@ test.each(["codex", "kimi", "qwen"] as const)("legacy %s capture receipt upgrade
   expect(applySetup(f.plan(target, "apply"), f.options).unchanged).toEqual([target]);
   undoSetup(f.plan(target, "undo"), f.options);
   expect(paths.map(image)).toEqual(original);
+});
+
+test("Codex SessionEnd-only receipt upgrades once with SessionStart and undo restores the user's hooks", () => {
+  const f = fixture(); seedOtherFiles(f);
+  const hooksFile = f.file("codex", 1);
+  put(hooksFile, JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: "person-session-start", timeout: 1 }] }] } }, null, 2) + "\n");
+  const initial = f.plan("codex"), original = initial.actions[0]!.files.map(image);
+  expect(applySetup(initial, f.options).applied).toEqual(["codex"]);
+
+  // Simulate an applied 0.58.0 receipt: it owns SessionEnd, while the person's
+  // SessionStart hook was already present in the receipt's before-image.
+  const hooks = JSON.parse(text(hooksFile));
+  hooks.hooks.SessionStart = [{ hooks: [{ type: "command", command: "person-session-start", timeout: 1 }] }];
+  put(hooksFile, JSON.stringify(hooks, null, 2) + "\n", 0o640);
+  const oldReceipt = f.receipt("codex");
+  oldReceipt.intent = createHash("sha256").update(JSON.stringify([1, "codex", initial.actions[0]!.files, f.bun, f.entry, "capture-json-v1", "root-hooks-v2"])).digest("hex");
+  oldReceipt.changes[1]!.after = image(hooksFile);
+  put(f.receiptFile("codex"), JSON.stringify(oldReceipt) + "\n");
+
+  expect(f.plan("codex").actions[0]!.state).toBe("runtime changed; managed entries will update");
+  expect(applySetup(f.plan("codex", "apply"), f.options).applied).toEqual(["codex"]);
+  const installed = JSON.parse(text(hooksFile));
+  expect(installed.hooks.SessionStart.flatMap((row: any) => row.hooks ?? []).map((hook: any) => hook.command))
+    .toEqual(["person-session-start", "'" + f.bun + "' --smol '" + f.entry + "' hook SessionStart --host codex"]);
+  const calls = f.calls.length, afterApply = snapshot(f.home);
+  expect(applySetup(f.plan("codex", "apply"), f.options).unchanged).toEqual(["codex"]);
+  expect(f.calls).toHaveLength(calls); expect(snapshot(f.home)).toEqual(afterApply);
+
+  undoSetup(f.plan("codex", "undo"), f.options);
+  expect(image(f.file("codex"))).toEqual(original[0]!);
+  expect(image(hooksFile)).toEqual(original[1]!);
 });
 test("undo restores original bytes, modes and missing files without touching unrelated rules", () => {
   const f = fixture(), rules = seedOtherFiles(f), plan = f.plan("all", "apply"), files = plan.actions.flatMap(action => action.files), originals = files.map(image), rulesBefore = rules.map(image);
@@ -449,13 +486,22 @@ test("runtime relocation updates managed entries and still restores original byt
   expect(applySetup(planSetup("all", "apply", moved), moved).applied).toEqual([...SETUP_ALL_TARGETS]);
   expect(f.calls.length).toBeGreaterThan(calls); const updatedCalls = f.calls.length;
   for (const target of SETUP_ALL_TARGETS) expect(mcp(f.file(target), target).amem).toMatchObject(target === "opencode" ? { command: [moved.bun, "--smol", moved.entry, "mcp"] } : { command: moved.bun, args: ["--smol", moved.entry, "mcp"] });
+  expect(JSON.parse(text(f.file("codex", 1))).hooks.SessionStart.flatMap((row: any) => row.hooks ?? []).map((hook: any) => hook.command))
+    .toEqual(["'" + moved.bun + "' --smol '" + moved.entry + "' hook SessionStart --host codex"]);
   expect(undoSetup(planSetup("all", "undo", moved), moved)).toMatchObject({ restored: [...SETUP_ALL_TARGETS] });
   expect(files.map(image)).toEqual(originals); expect(rules.map(image)).toEqual(rulesBefore); expect(f.calls).toHaveLength(updatedCalls);
 });
 
 test("idempotent dry-run exposes no native commands or new hooks and lists every first-install hook", () => {
   const f = fixture(), first = f.plan("all", "apply");
-  expect(first.actions.find(action => action.target === "claude")!.hooks).toHaveLength(7);
+  const claudeHooks = first.actions.find(action => action.target === "claude")!.hooks;
+  const claudeEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd"];
+  expect(claudeHooks).toEqual(claudeEvents.map(event => ({ event, command: `'${f.bun}' --smol '${f.entry}' hook ${event}`, timeout: 1 })));
+  expect(first.actions.find(action => action.target === "codex")!.hooks).toEqual([
+    { event: "SessionEnd", command: `'${f.bun}' --smol '${f.entry}' ingest codex --json`, timeout: 3 },
+    { event: "SessionStart", command: `'${f.bun}' --smol '${f.entry}' hook SessionStart --host codex`, timeout: 1 },
+  ]);
+  expect(first.notes.join("\n")).toContain("Codex requires its native /hooks review before newly registered hooks run; setup does not grant hook trust.");
   for (const action of first.actions) {
     expect(action.mcpChange).toBe("add");
     expect(action.hooks.every(hook => hook.command.includes(f.entry) && hook.timeout > 0)).toBe(true);

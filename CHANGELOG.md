@@ -2,6 +2,10 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+- Codex setup now registers a `SessionStart` context hook alongside SessionEnd ingest. It reuses the existing screened brief, stays below Codex's default hook-context spill limit, and skips hub-run peers that already receive the agent-hub preface. Refs #839.
+
 ## 0.58.1
 
 ### Added

@@ -7,7 +7,7 @@ import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
 import { configuredPolicy } from "./memory/config.ts";
 import { SETUP_CONFIG_BYTES, updateTomlArray } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { opencodeServer } from "./setup-opencode.ts";
 import { assertGeminiHome, assertGeminiRuntime, GEMINI_REMOVE, geminiAddCommand } from "./setup-gemini.ts";
 import { resolveSetupPaths, opencodeConfigRoot } from "./setup-paths.ts";
@@ -250,7 +250,7 @@ function assertOpencodeLayout(c: ReturnType<typeof context>, mode: SetupPlan["mo
   for (const name of ["opencode.jsonc", "config.json"]) if (read(join(dir, name)).bytes !== null) throw Error(`OpenCode setup supports one strict-JSON global opencode.json; ${name} beside it is merged too and is not supported`);
   if ([c.bun, c.entry].some(value => /\{(?:env|file):/.test(value))) throw Error("OpenCode substitutes {env:} and {file:} in configuration; setup cannot register this runtime exactly");
 }
-function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
+function intent(c: ReturnType<typeof context>, target: SetupTarget, suiteManaged = false): string { return digest([1, target, c.paths[target], c.bun, c.entry, ...(target === "claude" && !suiteManaged ? ["claude-origin-v1"] : []), ...(["codex", "kimi", "qwen"].includes(target) ? ["capture-json-v1"] : []), ...(target === "codex" ? ["codex-session-start-v1"] : []), ...(target === "jcode" ? ["jcode-hooks-v1"] : []), ...(["claude", "codex", "kimi", "pi", "qwen", "jcode"].includes(target) ? ["root-hooks-v2"] : []), ...(target === "gemini" && c.geminiHook() ? ["gemini-hook-v1"] : []), ...(target === "agy" ? [c.workspace!.root] : [])]); }
 function journal(c: ReturnType<typeof context>, target: SetupTarget): string { return join(c.state, target === "agy" ? `agy-${digest(c.workspace!.root)}.json` : `${target}.json`); }
 function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRuntime = false, strict = false): Receipt | undefined {
   const raw = read(journal(c, target), JOURNAL_MAX); if (raw.bytes === null) return;
@@ -271,6 +271,10 @@ function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): Plann
   if (target === "opencode" || target === "agy") return [];
   const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
   return target === "claude" ? HOOK_EVENTS.map(event => ({ event, command: `${launch} hook ${event}`, timeout: 1 }))
+    : target === "codex" ? [
+      { event: "SessionEnd", command: `${launch} ingest codex --json`, timeout: 3 },
+      { event: "SessionStart", command: `${launch} hook SessionStart --host codex`, timeout: 1 },
+    ]
     : [{ event: target === "pi" ? "session_shutdown" : "SessionEnd", command: `${launch} ingest ${target}${target === "pi" ? "" : " --json"}`, timeout: target === "pi" ? 2.5 : 3 }];
 }
 /** The file index of a target's capture hook surface (#512): Qwen keeps hooks in its MCP settings file. */
@@ -289,7 +293,7 @@ function strayCaptures(target: SetupTarget, image: Image, current: string): { ev
 function lifecycle(target: SetupTarget, hooks: readonly PlannedHook[]): string {
   if (target === "gemini" && hooks.some(hook => hook.event === "SessionEnd")) return "SessionEnd ingest of the session transcript";
   if (target === "opencode" || target === "gemini" || target === "agy") return `manual transcript ingest with amem ingest ${target}`;
-  return target === "jcode" ? "post_tool and turn_end capture hooks" : target === "claude" ? "seven bounded native hooks" : target === "pi" ? "session_shutdown incremental ingest" : "SessionEnd incremental ingest";
+  return target === "jcode" ? "post_tool and turn_end capture hooks" : target === "claude" ? "seven bounded native hooks" : target === "codex" ? "SessionStart context and SessionEnd ingest hooks" : target === "pi" ? "session_shutdown incremental ingest" : "SessionEnd incremental ingest";
 }
 /**
  * #551 AC2: the placement writer inventory this home's sync will verify. A root the inventory provably does not hold is named
@@ -623,6 +627,9 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     }
   }
   const oldLaunches = previous.map(runtime => `${quote(runtime.bun)} --smol ${quote(runtime.entry)}`);
+  const previousCodexStarts = target === "codex" ? [...new Set([expected[1]!, restored[1]!]
+    .flatMap(image => setupHookCommands("codex", image).filter(row => row.event === "SessionStart").map(row => row.command))
+    .filter(command => amemSessionStartCommand(command)))] : [];
   let staging: string | undefined;
   try {
     const argv = suiteEntry ? null : command(target, c.bun, c.entry);
@@ -700,7 +707,13 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     if (target === "jcode") changes[1]!.after = putJcodeHooks(changes[1]!.before, jcodeHookCommand(c.bun, c.entry), previous.map(runtime => jcodeHookCommand(runtime.bun, runtime.entry)));
     const capture = (kind: string) => `${quote(c.bun)} --smol ${quote(c.entry)} ingest ${kind} --json`;
     if (target === "claude") changes[1]!.after = hookDocument(changes[1]!.before, HOOK_EVENTS, event => `${quote(c.bun)} --smol ${quote(c.entry)} hook ${event}`, 1, event => oldLaunches.map(launch => `${launch} hook ${event}`));
-    if (target === "codex") changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
+    if (target === "codex") {
+      changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
+      changes[1]!.after = hookDocument(changes[1]!.after, ["SessionStart"], () => plannedHooks(c, "codex")[1]!.command, 1, () => [
+        ...previousCodexStarts,
+        ...oldLaunches.flatMap(launch => [`${launch} hook SessionStart --host codex`, `${launch} hook SessionStart`]),
+      ]);
+    }
     // Qwen's user MCP and hooks share settings.json: publish and journal one combined image.
     if (target === "qwen") changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
     // #647: Gemini's MCP entry and SessionEnd hook share settings.json, like Qwen; one combined image is journaled.

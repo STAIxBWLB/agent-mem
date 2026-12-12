@@ -24,13 +24,13 @@ test("SessionStart's expired initial guard records its one decision sample after
 
 test("the initial guard uses one clock decision, and both exact source anchors fail closed on drift", () => {
   const source=readFileSync(hooks,"utf8"),transformed=sessionNativeDeadlineSource(source,"hooks");
-  const start=transformed.indexOf("  const observedSessionRemaining = remaining();"),end=transformed.indexOf('\n  if (sessionSource',start);
+  const start=transformed.indexOf("  const observedSessionRemaining = remaining();"),end=transformed.indexOf('\n  const reusedHeader = reusedSessionStartHeader',start);
   const code=transformed.slice(start,end);
   for (const first of [-0.001,0,0.001]) {
     let reads=0;const notes:number[]=[];
-    const decision=new Function("remaining","result","pending","globalThis",code+';return "continue";');
+    const decision=new Function("remaining","result","currentDropped","globalThis",code+';return "continue";');
     const result={dropped:false};
-    const actual=decision(()=>{reads++;return first;},result,true,{__hookSessionNativeSkip:(remaining:number)=>notes.push(remaining)});
+    const actual=decision(()=>{reads++;return first;},result,false,{__hookSessionNativeSkip:(remaining:number)=>notes.push(remaining)});
     expect(reads).toBe(1);expect(notes).toEqual(first<=0?[first]:[]);expect(actual).toBe(first<=0?result:"continue");
   }
   expect(transformed).toContain("__hookSessionNativeCallbacks.add(nativeRemaining)");

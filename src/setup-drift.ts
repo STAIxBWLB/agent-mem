@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-writer-roots.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
-import { amemCaptureCommand, amemCaptureHooks, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, type ConfigImage } from "./setup-owned.ts";
+import { amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
 import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
@@ -114,7 +114,11 @@ function expectedManagedHookCommands(target: SetupTarget, after: ConfigImage): {
   if (!base) return [];
   if (target === "claude") return HOOK_EVENTS.map(event => ({ event, command: `${base} hook ${event}` }));
   if (target === "pi") return [];
-  return [{ event: "SessionEnd", command: `${base} ingest ${target}${target === "codex" || target === "kimi" || target === "qwen" ? " --json" : ""}` }];
+  if (target === "codex") return [
+    { event: "SessionEnd", command: `${base} ingest codex --json` },
+    { event: "SessionStart", command: `${base} hook SessionStart --host codex` },
+  ];
+  return [{ event: "SessionEnd", command: `${base} ingest ${target}${target === "kimi" || target === "qwen" ? " --json" : ""}` }];
 }
 
 /** Codex stores trust in config.toml under hooks.state, keyed by hooks.json path and handler position. */
@@ -123,19 +127,23 @@ function codexMissingTrust(hooksPath: string, hooksImage: ConfigImage, configIma
   const hooksDocument: unknown = JSON.parse(Buffer.from(hooksImage.bytes, "base64").toString("utf8"));
   const configDocument: unknown = Bun.TOML.parse(Buffer.from(configImage.bytes, "base64").toString("utf8"));
   if (!plain(hooksDocument) || !plain(configDocument)) throw Error("invalid Codex configuration");
-  const groups: unknown[] = plain(hooksDocument.hooks) && Array.isArray(hooksDocument.hooks.SessionEnd) ? hooksDocument.hooks.SessionEnd : [];
+  const hookGroups = plain(hooksDocument.hooks) ? hooksDocument.hooks : Object.create(null);
   const stateRoot: Record<string, unknown> = plain(configDocument.hooks) && plain(configDocument.hooks.state) ? configDocument.hooks.state : Object.create(null);
-  const wanted = new Set(expected.filter(row => row.event === "SessionEnd").map(row => row.command));
   const missing: string[] = [];
-  for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
-    const group = groups[groupIndex]; if (!plain(group) || !Array.isArray(group.hooks)) continue;
-    for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex++) {
-      const handler = group.hooks[handlerIndex];
-      if (!plain(handler) || typeof handler.command !== "string" || !wanted.has(normalizeCommand?.(handler.command) ?? handler.command)) continue;
-      const key = `${hooksPath}:session_end:${groupIndex}:${handlerIndex}`;
-      const state = stateRoot[key];
-      // Presence is not proof that the stored digest still matches; amem only detects a missing record.
-      if (!plain(state) || typeof state.trusted_hash !== "string" || !state.trusted_hash || state.enabled === false) missing.push(key);
+  for (const event of new Set(expected.map(row => row.event))) {
+    const nativeEvent = event.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`).replace(/^_/, "");
+    const groups: unknown[] = Array.isArray(hookGroups[event]) ? hookGroups[event] as unknown[] : [];
+    const wanted = new Set(expected.filter(row => row.event === event).map(row => row.command));
+    for (let groupIndex = 0; groupIndex < groups.length; groupIndex++) {
+      const group = groups[groupIndex]; if (!plain(group) || !Array.isArray(group.hooks)) continue;
+      for (let handlerIndex = 0; handlerIndex < group.hooks.length; handlerIndex++) {
+        const handler = group.hooks[handlerIndex];
+        if (!plain(handler) || typeof handler.command !== "string" || !wanted.has(normalizeCommand?.(handler.command) ?? handler.command)) continue;
+        const key = `${hooksPath}:${nativeEvent}:${groupIndex}:${handlerIndex}`;
+        const state = stateRoot[key];
+        // Presence is not proof that the stored digest still matches; amem only detects a missing record.
+        if (!plain(state) || typeof state.trusted_hash !== "string" || !state.trusted_hash || state.enabled === false) missing.push(key);
+      }
     }
   }
   return missing;
@@ -347,6 +355,13 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           for (const row of managedHookEntries(target, change.before, change.after, current, expected, normalizeCommand)) {
             if (!row.present) entries.push(entry(target, change.path, row.entry, hookDrift, "drift"));
           }
+          if (target === "codex") {
+            const expectedStart = expected.find(row => row.event === "SessionStart");
+            const liveStart = setupHookCommands(target, current).some(row => row.event === "SessionStart"
+              && expectedStart?.command === (normalizeCommand?.(row.command) ?? row.command));
+            if (expectedStart && !liveStart) entries.push(entry(target, change.path, "hooks.SessionStart",
+              "managed SessionStart hook is missing or changed; rerun amem setup codex --apply to install it", "drift"));
+          }
         } catch { entries.push(entry(target, change.path, "hooks", "managed hooks could not be checked", "unavailable")); unavailable = true; }
       }
       // #512: an amem capture hook whose launch path is gone fails on every session end. Named by target, file and event, never its command.
@@ -358,6 +373,16 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
             if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, `hooks.${row.event}`, shim ? "managed capture hook launches an amem install that no longer exists; review the hook and agent-suite installation" : "managed capture hook launches an amem install that no longer exists; rerun amem setup " + target + " --apply to replace it", "drift"));
           }
         } catch { entries.push(entry(target, change.path, "hooks", "managed capture hooks could not be checked", "unavailable")); unavailable = true; }
+      }
+      if (target === "codex" && change.key === "codex:1") {
+        try {
+          for (const row of setupHookCommands(target, current).filter(row => row.event === "SessionStart")) {
+            const launch = amemSessionStartCommand(normalizeCommand?.(row.command) ?? row.command);
+            if (launch && (!existsSync(launch.entry) || !existsSync(launch.bun))) entries.push(entry(target, change.path, "hooks.SessionStart", shim
+              ? "managed SessionStart hook launches an amem install that no longer exists; review the hook and agent-suite installation"
+              : "managed SessionStart hook launches an amem install that no longer exists; rerun amem setup codex --apply to replace it", "drift"));
+          }
+        } catch { entries.push(entry(target, change.path, "hooks.SessionStart", "managed SessionStart hooks could not be checked", "unavailable")); unavailable = true; }
       }
       if (target === "pi" && change.key === "pi:1" && !(receiptEntry ? suitePiHookMatches(change.after, current, receiptEntry) : current.bytes === change.after.bytes)) entries.push(entry(target, change.path, "session_shutdown extension", "managed hook extension is missing or changed", "drift"));
       // #203: jcode's capture hooks are command elements in config.toml [hooks]; a pre-#203 receipt has no such change.
@@ -372,7 +397,7 @@ export function readSetupDrift(options: { home: string; env?: SetupEnvironment; 
           const hookImage = hooksPath === change.path ? current : safeImage(hooksPath, SETUP_CONFIG_BYTES, budget);
           const expected = expectedManagedHookCommands(target, receipt.changes[0]!.after);
           if (hooksPath !== change.path && (hookImage.bytes === null || configImage.bytes === null || managedHookEntries(target, change.before, change.after, hookImage, expected, normalizeCommand).some(row => !row.present))) {
-            entries.push(entry(target, hooksPath, "hooks.SessionEnd", "personal hook source is waiting for the managed runtime copy; start a new Orca session, then review the hook", "review-needed"));
+            entries.push(entry(target, hooksPath, "hooks", "personal hook source is waiting for the managed runtime copy; start a new Orca session, then review the hook", "review-needed"));
           } else {
             for (const key of codexMissingTrust(hooksPath, hookImage, configImage, expected, normalizeCommand)) entries.push(entry(target, configPath, `hooks.state.${key}`, "Codex hook has no enabled trust record; treat it as untrusted and review it in Codex", "review-needed"));
           }

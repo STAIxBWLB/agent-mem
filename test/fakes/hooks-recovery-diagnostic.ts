@@ -13,7 +13,7 @@ Bun.plugin({name:'numeric-recovery-diagnostic',setup(b){b.onLoad({filter:/(hooks
  const add=(needle,code)=>{if(contents.split(needle).length!==2)throw new Error('recovery diagnostic anchor changed');contents=contents.replace(needle,code+needle);};
  if(path.endsWith('/hooks.ts')){
  add('  let pending: PendingHookCapture | undefined, full = false;', 'globalThis.__recoveryNote(1);');
- add('  const cwd = realPath(options.cwd), scope = hookCaptureScope(cwd, base);','globalThis.__recoveryNote(2,deadline-performance.now());');
+ add('  const currentDropped = !contextOnly && !pending;','globalThis.__recoveryNote(2,deadline-performance.now());');
  add('    const project = resolveAlias(base, identity.value);','globalThis.__recoveryNote(3,remaining());');
  add('    // The current SessionStart is durable in its bounded reserve.','globalThis.__recoveryNote(4,remaining(),Number(full));');
  add('    const brief = await sessionStartBrief(','globalThis.__recoveryNote(5,remaining());');

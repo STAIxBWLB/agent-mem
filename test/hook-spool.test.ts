@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { drainHookCaptures, hookCapturePending, hookCaptureScope, quarantineHookScope, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
+import { drainHookCaptures, hookCapturePending, hookCaptureScope, quarantineHookScope, stageHookCapture, stageTranscriptCapture, validateHookContextInput } from "../src/hook-spool.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { normalizeCaptureFields, type NormalizedCaptureFields } from "../src/memory/capture-input.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
+import { HOOK_INPUT_BYTES } from "../src/hook-contract.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { hookRecoveryDiagnostic } from "./fakes/hooks-recovery-diagnostic.ts";
 
@@ -32,6 +33,46 @@ function fixture(remote?: string) {
     },
   };
 }
+
+test("context-only hook validation returns a screened plain clone without publishing", async () => {
+  const f = fixture(), input = { hook_event_name: "SessionStart", cwd: f.cwd, prompt: "safe context input" };
+  const value = await validateHookContextInput("SessionStart", input, f.options);
+  expect(value).toEqual(input); expect(value).not.toBe(input);
+  expect(Object.getPrototypeOf(value!)).toBe(Object.prototype);
+  expect(f.pending()).toEqual([]); expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
+  expect(readMetrics(f.base).some(row => row.captureDrops)).toBe(false);
+});
+
+test.each([
+  "unsupported hook event",
+  "custom host policy",
+  "format floor",
+  "input policy",
+  "non-object clone",
+  "non-plain clone",
+  "input byte cap",
+  "event-name mismatch",
+  "cwd mismatch",
+  "invalid cwd type",
+] as const)("context-only validation refuses the %s gate without writes", async gate => {
+  const f = fixture(), input: Record<string, unknown> = { hook_event_name: "SessionStart", cwd: f.cwd, prompt: "safe context input" };
+  let subject: unknown = input, event = "SessionStart", options: Parameters<typeof validateHookContextInput>[2] = f.options;
+  switch (gate) {
+    case "unsupported hook event": event = "NotAHookEvent"; break;
+    case "custom host policy": options = { ...f.options, policy: { host: { screen: async () => true } } }; break;
+    case "format floor": mkdirSync(f.base, { recursive: true }); writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "hook-spool", minReader: "99.0.0", since: "2026-11-01" }])); break;
+    case "input policy": input.prompt = `sk-${"synthetic".repeat(9)}`; break;
+    case "non-object clone": subject = []; break;
+    case "non-plain clone": subject = new Date("2026-12-12T00:00:00.000Z"); break;
+    case "input byte cap": input.prompt = "x".repeat(HOOK_INPUT_BYTES); break;
+    case "event-name mismatch": input.hook_event_name = "SessionEnd"; break;
+    case "cwd mismatch": input.cwd = f.root; break;
+    case "invalid cwd type": input.cwd = 42; break;
+  }
+  expect(await validateHookContextInput(event, subject, options)).toBeUndefined();
+  expect(f.pending()).toEqual([]); expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
+  expect(readMetrics(f.base).some(row => row.captureDrops)).toBe(false);
+});
 
 /** Published N-1 homes may already exceed the new cooperative per-cwd share. Seed valid
  * immutable publications directly so admission does not evict the backlog being tested. */
@@ -198,7 +239,7 @@ for (const event of ["PostToolUse", "SessionStart"] as const) test(`functional $
   accepted.push("full queue follow-up");
   const probe = hookRecoveryDiagnostic(f.root);
   const result = f.runFunctional(event, { prompt: "full queue follow-up" }, probe);
-  expect(result.exitCode).toBe(0);
+  expect(result.exitCode, `${result.stdout.toString()}\n${result.stderr.toString()}`).toBe(0);
   const traces = [result.stderr.toString()];
   const codes = traces[0]!.trim().split("\n").map(line => JSON.parse(line) as number[]);
   expect(codes.every(row => Array.isArray(row) && row.every(Number.isFinite)), traces[0]).toBe(true);
