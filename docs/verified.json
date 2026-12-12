@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "documents": {
     "README.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         "bin/",
@@ -64,7 +64,7 @@
       ]
     },
     "docs/jcode.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "src/hook-jcode.ts",
         "src/hooks.ts",
@@ -78,7 +78,7 @@
       ]
     },
     "docs/opencode.md": {
-      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "src/setup-opencode.ts",
         "src/setup.ts",
@@ -88,7 +88,7 @@
       ]
     },
     "docs/gemini-cli.md": {
-      "verifiedAgainst": "0176d46f29ff8c7e284ea9420b4a580d5580ee9e",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "src/setup-gemini.ts",
         "src/setup.ts",
@@ -97,7 +97,7 @@
       ]
     },
     "docs/qwen-code.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "src/ingest.ts",
         "src/setup.ts",
@@ -105,7 +105,7 @@
       ]
     },
     "docs/antigravity.md": {
-      "verifiedAgainst": "32296164bfbb22b981a4a272c4501c6b5d242ae3",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "src/setup-agy.ts",
         "src/setup-json.ts",
@@ -114,7 +114,7 @@
       ]
     },
     "docs/setup.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
@@ -142,7 +142,7 @@
       ]
     },
     "docs/sync.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
@@ -156,7 +156,7 @@
       ]
     },
     "docs/development.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
@@ -170,7 +170,7 @@
       ]
     },
     "docs/recall.md": {
-      "verifiedAgainst": "9c7eba29988d076a97f5ab45da2fbea7ef5a2610",
+      "verifiedAgainst": "91dfd512cb3305c0c7e4b69ee2e84c9ce1af4aab",
       "paths": [
         "package.json",
         ".bun-version",
