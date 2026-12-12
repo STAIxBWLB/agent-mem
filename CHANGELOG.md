@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.59.0
 
 ### Added
 
@@ -12,6 +12,14 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Claude startup can show the newest eligible sibling recap before its current transcript file exists, including recaps recorded in removed worktrees under the repository's `.worktrees` directory. It scans up to 16 MiB back per sibling with bounded line and time limits. Refs #846.
+
+### Compatibility with N-1 (0.58.1)
+
+- **Storage and formats.** No index version change and no format floor. Curated rows, capture rows, the hook spool and the brief caches keep their formats, so 0.58.1 and 0.59.0 can share a memory home.
+- **Configuration.** No `amem.config.json` change. `amem setup codex`, `amem setup qwen` and `amem setup kimi` now manage a `SessionStart` hook beside `SessionEnd`. An existing install keeps its `SessionEnd` ingest, and setup drift names the missing `SessionStart` hook until setup is rerun with `--apply`. In Codex, review the new `session_start` entry in `/hooks`.
+- **Host API.** The host API version stays 1 and the root and `./platform` exports are unchanged. `sessionStartBrief()` keeps its signature; with a `transcript` source it scans further back in sibling transcripts and accepts a current transcript file that does not exist yet.
+- **MCP.** The same 12 tools with unchanged inputs; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** `amem hook SessionStart` accepts `--host codex|qwen|kimi`. 0.58.1 prints nothing for that form, so a host whose hook still has it after a downgrade continues without a brief. No command or option is removed.
 
 ## 0.58.1
 
