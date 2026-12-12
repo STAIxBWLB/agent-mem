@@ -308,7 +308,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       const scanStarted = performance.now(), scanEnd = scanStarted + 30;
       const remainingScan = () => Math.min(options.timeRemaining?.() ?? 1000, scanEnd - performance.now());
       try {
-        const { readSiblingRecapTails } = await import("./hook-transcript.ts");
+        const { readSiblingRecapTails, SIBLING_RECAP_SCAN_BYTES } = await import("./hook-transcript.ts");
         const projectChecks = new Map<string, boolean>([[cwd, true]]);
         const isCurrentProject = async (sourceCwd: string): Promise<boolean> => {
           if (!project || remainingScan() <= 0) return false;
@@ -326,7 +326,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           } catch { projectChecks.set(canonical, false); return false; }
         };
         const recaps = await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
-          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxFiles: 8, maxBytesPerFile: 4 * 1024 * 1024, screen, isCurrentProject,
+          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxFiles: 8, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
