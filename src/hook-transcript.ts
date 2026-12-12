@@ -12,6 +12,7 @@ import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/p
 import { HookSpoolFull, stageTranscriptCapture, type PendingHookCapture } from "./hook-spool.ts";
 import { appendMetrics } from "./memory/metrics.ts";
 import type { HookTranscriptProgress } from "./hook-contract.ts";
+
 export const HOOK_TRANSCRIPT_BYTES = RECORD_INPUT_BYTES;
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 type SummaryEvent = "Title" | "Recap" | "Compact";
@@ -35,7 +36,6 @@ function transcriptCwd(row: Record<string, unknown>): string | undefined {
   return typeof cwd === "string" && cwd.length <= 4096 && isAbsolute(cwd) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(cwd) ? cwd : undefined;
 }
 function hasDotSegment(path: string): boolean { return path.split(sep).some(segment => segment === "." || segment === ".."); }
-
 function repositoryRootMarker(root: string): boolean {
   try {
     const directory = lstatSync(root), marker = lstatSync(join(root, ".git"));
