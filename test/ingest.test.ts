@@ -353,3 +353,43 @@ test("#509: linked root with a different owner is refused", async () => {
   const mocked = spyOn(process, "getuid").mockReturnValue(uid + 1);
   try { expect(inspectNativeRoot(link, home)).toEqual({ state: "unsafe" }); } finally { mocked.mockRestore(); }
 });
+
+// #839 B1: Pi titles and compaction summaries (session-manager v3 shapes, invented text).
+const PI_SESSION = "0b1c2d3e-0000-4000-8000-000000000839";
+const piHeader = (cwd: string, extra: Record<string, unknown> = {}) => ({ type: "session", version: 3, id: PI_SESSION, timestamp: timeAt(0), cwd, ...extra });
+const piEntry = (id: string, type: string, extra: Record<string, unknown>) => ({ type, id, parentId: null, timestamp: at, ...extra });
+const PI_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
+
+test("#839 B1: Pi compaction, branch_summary and session_info become Compact, Compact and Title rows with the brief's session key, once", async () => {
+  const f = fixture();
+  writeFileSync(f.file, line(piHeader(f.cwd))
+    + line(piEntry("c1", "compaction", { summary: "Invented compaction summary.", firstKeptEntryId: "x", tokensBefore: 10 }))
+    + line(piEntry("b1", "branch_summary", { fromId: "x", summary: "Invented branch summary." }))
+    + line(piEntry("n1", "session_info", { name: "Invented name" }))
+    + line(piEntry("n2", "session_info", { name: "Invented name" }))
+    + line(piEntry("e1", "compaction", { summary: "   " }))
+    + line(piEntry("e2", "session_info", {}))
+    + line(piEntry("e3", "compaction", { summary: 7 })) + "{not json\n");
+  await ingestTranscript("pi", { ...f, files: [f.file] });
+  const { captureSessionKey } = await import("../src/memory/capture-input.ts");
+  const session = captureSessionKey(`pi:${PI_SESSION}`);
+  expect(rows(f).map(row => [row.event, row.excerpt, row.session])).toEqual([["Compact", "Invented compaction summary.", session], ["Compact", "Invented branch summary.", session], ["Title", "Invented name", session]]);
+  expect((await ingestTranscript("pi", { ...f, files: [f.file] })).imported).toBe(0);
+  appendFileSync(f.file, line(piEntry("n3", "session_info", { name: "Invented name" })) + line(piEntry("n4", "session_info", { name: "Renamed invented" })));
+  await ingestTranscript("pi", { ...f, files: [f.file] });
+  expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["Invented name", "Renamed invented"]);
+});
+
+test("#839 B1: a Pi child session gets no summary rows; a secret or private span past character 2000 leaves no text", async () => {
+  const f = fixture();
+  writeFileSync(f.file, line(piHeader(f.cwd, { parentSession: "/elsewhere/parent.jsonl" })) + line(piEntry("c1", "compaction", { summary: "Child invented summary." })) + line(piEntry("n1", "session_info", { name: "Child name" })));
+  await ingestTranscript("pi", { ...f, files: [f.file] });
+  expect(rows(f).filter(row => row.event === "Compact" || row.event === "Title")).toEqual([]);
+  const g = fixture(), pad = "invented filler ".repeat(160);
+  writeFileSync(g.file, line(piHeader(g.cwd)) + line(piEntry("c1", "compaction", { summary: `${pad} ${PI_SECRET}` })) + line(piEntry("n1", "session_info", { name: `Name ${PI_SECRET}` }))
+    + line(piEntry("c2", "compaction", { summary: `${pad} <private>invented hidden detail</private> tail` })));
+  await ingestTranscript("pi", { ...g, files: [g.file] });
+  const text = JSON.stringify(rows(g));
+  expect(text).not.toContain(PI_SECRET); expect(text).not.toContain("secret-screened"); expect(text).not.toContain("invented hidden detail");
+  expect(rows(g).filter(row => row.event === "Compact")).toHaveLength(1);
+});

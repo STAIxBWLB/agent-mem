@@ -11,6 +11,7 @@ import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/p
 import { configuredPolicyOptions, recordsEnabled } from "./memory/config.ts";
 import { captureSessionKey, RecordNormalizationRefusal, withholdToolArguments } from "./memory/capture-input.ts";
 import { stripPrivateSpans } from "./memory/private-spans.ts";
+import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { effectiveAliases, shardDir } from "./memory/shard.ts";
@@ -210,8 +211,10 @@ function opencodeDatabase(env: NodeJS.ProcessEnv): string {
   const data = env.XDG_DATA_HOME?.trim();
   return join(data && isAbsolute(data) ? data : join(env.HOME?.trim() || homedir(), ".local", "share"), "opencode", "opencode.db");
 }
+/** OpenCode v1.19.5 packages/opencode/src/session/session.ts isDefaultTitle: an unnamed session's generated title. */
+const OPENCODE_DEFAULT_TITLE = /^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
 function opencodeSessions(db: Database, now: number): Session[] {
-  const sessions = db.query("SELECT id, directory, time_updated FROM session WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT ?").all(MAX_SESSIONS) as { id: string; directory: string; time_updated: number }[];
+  const sessions = db.query("SELECT id, directory, title, time_created, time_updated FROM session WHERE parent_id IS NULL ORDER BY time_updated DESC LIMIT ?").all(MAX_SESSIONS) as { id: string; directory: string; title: unknown; time_created: number; time_updated: number }[];
   const out: Session[] = [];
   const messages = db.query("SELECT id, time_created, data FROM message WHERE session_id = ? ORDER BY time_created, id LIMIT ?");
   const parts = db.query("SELECT id, data FROM part WHERE message_id = ? ORDER BY id LIMIT 256");
@@ -228,6 +231,18 @@ function opencodeSessions(db: Database, now: number): Session[] {
       // Only a finished assistant message is final; it also releases the user messages before it.
       if (data.role === "assistant" && (typeof data.finish !== "string" || data.finish === "")) continue;
       if (data.role === "assistant") list.push(...pending.splice(0));
+      if (data.role === "assistant" && data.summary === true) {
+        // #839 B1: a finished compaction summary is one Compact row under its message key: no message, tool or Record rows.
+        // The whole text goes to the policy screen; the capture normalizer applies the byte bound.
+        const texts: string[] = [];
+        for (const part of parts.all(row.id) as { id: string; data: string }[]) {
+          let value: unknown; try { value = JSON.parse(part.data); } catch { continue; }
+          if (object(value) && value.type === "text" && typeof value.text === "string" && value.synthetic !== true) texts.push(value.text);
+        }
+        const excerpt = texts.join("\n");
+        if (excerpt.trim()) list.push({ key: row.id, at, input: { agent: "opencode", event: "Compact", excerpt }, sources: [data, excerpt] });
+        continue;
+      }
       const target = data.role === "user" ? pending : list;
       const texts: string[] = [];
       for (const part of parts.all(row.id) as { id: string; data: string }[]) {
@@ -242,6 +257,12 @@ function opencodeSessions(db: Database, now: number): Session[] {
       const excerpt = texts.join("\n");
       if (excerpt) target.push({ key: row.id, at, input: { agent: "opencode", event: "message", excerpt: excerpt.slice(0, 2000), status: data.role },
         ...(data.role === "assistant" ? { recordText: excerpt, recordFinal: data.finish === "stop" } : {}), sources: [data] });
+    }
+    // #839 B1: a named session's title, keyed by its text. Its time is the session's creation, which never moves, so a lost
+    // cursor re-derives the identical row instead of a copy.
+    const title = typeof session.title === "string" ? session.title.trim() : "", created = iso(session.time_created);
+    if (title && created && !OPENCODE_DEFAULT_TITLE.test(title)) {
+      list.push({ key: `title:${hash(title)}`, at: created, input: { agent: "opencode", event: "Title", excerpt: title }, sources: [title] });
     }
     out.push({ source: `opencode:${session.id}`, stamp: String(session.time_updated), id: session.id, origin: typeof session.directory === "string" ? session.directory : undefined, ambiguous: false, messages: list });
   }
@@ -412,7 +433,10 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         const receipt = hash(`${kind}\n${session.id}\n${message.key}`);
         if (since !== undefined && message.at < since) { result.skipped++; seen.ids.push(receipt); continue; }
         const input: CaptureInput = { ...message.input, project, at: message.at, ...(sessionKey ? { session: sessionKey } : {}) } as CaptureInput;
-        if (!await policy.screen(message.sources) || !await policy.screen(input)) { result.skipped++; seen.ids.push(receipt); continue; }
+        // #839 B1: a summary the secret screen would mask is refused whole, never stored as the marker.
+        const summary = input.event === "Title" || input.event === "Compact";
+        if (summary && looksSecret(stripPrivateSpans(input.excerpt ?? ""))
+          || !await policy.screen(message.sources) || !await policy.screen(input)) { result.skipped++; seen.ids.push(receipt); continue; }
         // D4: keyed by session and message id, so a rewritten message never adds a second row.
         const appended = store().append(input, { receipt });
         if ("spooled" in appended) result.spooled++; else if (appended.already) result.skipped++; else result.imported++;

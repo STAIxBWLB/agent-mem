@@ -94,16 +94,16 @@ test("#647: the gemini hook form ingests exactly its transcript_path", async () 
 });
 
 // --- OpenCode ---------------------------------------------------------------------------------------------------
-function opencode(f: ReturnType<typeof fixture>, sessions: { id: string; directory: string; updated: number; messages: { id: string; role: string; finish?: string; created: number; parts: Record<string, unknown>[] }[] }[]) {
+function opencode(f: ReturnType<typeof fixture>, sessions: { id: string; directory: string; updated: number; title?: string; created?: number; messages: { id: string; role: string; finish?: string; summary?: boolean; created: number; parts: Record<string, unknown>[] }[] }[]) {
   const dir = join(f.home, ".local", "share", "opencode"); mkdirSync(dir, { recursive: true });
   const db = new Database(join(dir, "opencode.db"));
-  db.run("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, time_updated INTEGER NOT NULL)");
+  db.run("CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)");
   db.run("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL, data TEXT NOT NULL)");
   db.run("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL, data TEXT NOT NULL)");
   for (const session of sessions) {
-    db.query("INSERT INTO session VALUES (?, NULL, ?, ?)").run(session.id, session.directory, session.updated);
+    db.query("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)").run(session.id, session.directory, session.title ?? `New session - ${new Date(session.created ?? 0).toISOString()}`, session.created ?? 0, session.updated);
     for (const message of session.messages) {
-      db.query("INSERT INTO message VALUES (?, ?, ?, ?)").run(message.id, session.id, message.created, JSON.stringify({ role: message.role, time: { created: message.created }, ...(message.finish ? { finish: message.finish } : {}) }));
+      db.query("INSERT INTO message VALUES (?, ?, ?, ?)").run(message.id, session.id, message.created, JSON.stringify({ role: message.role, time: { created: message.created }, ...(message.finish ? { finish: message.finish } : {}), ...(message.summary ? { summary: true, mode: "compaction" } : {}) }));
       message.parts.forEach((part, index) => db.query("INSERT INTO part VALUES (?, ?, ?, ?)").run(`${message.id}-p${index}`, message.id, session.id, JSON.stringify(part)));
     }
   }
@@ -234,4 +234,91 @@ test("#778: opencode ingest from a cwd it admits nothing for creates no capture 
   expect(await ingestHost("opencode", { cwd: f.other, base: f.base, env: f.env, now: () => now })).toMatchObject({ errors: 0 });
   expect(rows({ ...f, cwd: f.other }).length).toBeGreaterThan(0);
   expect(readdirSync(join(f.base, "projects")).filter(name => /^[0-9a-f]{16}$/.test(name)).length).toBe(1);
+});
+
+// --- #839 B1: OpenCode titles and compaction summaries -----------------------------------------------------------
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+function cursorFiles(f: ReturnType<typeof fixture>) {
+  const capture = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) });
+  try { return join(capture.dir, "ingest"); } finally { capture.close(); }
+}
+const summarySession = (f: ReturnType<typeof fixture>, now: number, extra: { title?: string; summaryText?: string; summaryFinish?: string } = {}) => ({
+  id: "ses-b1", directory: f.cwd, updated: now - OPENCODE_QUIET_MS * 2, created: now - 900000, ...(extra.title !== undefined ? { title: extra.title } : {}), messages: [
+    { id: "m1", role: "user", created: now - 800000, parts: [{ type: "text", text: "invented question" }] },
+    { id: "m2", role: "assistant", finish: "stop", created: now - 700000, parts: [{ type: "text", text: "invented answer" }] },
+    { id: "m3", role: "user", created: now - 600000, parts: [{ type: "text", text: "invented follow up" }] },
+    { id: "m4", role: "assistant", summary: true, ...(extra.summaryFinish === "" ? {} : { finish: extra.summaryFinish ?? "stop" }), created: now - 500000, parts: [
+      { type: "text", text: extra.summaryText ?? "Invented compaction summary.\namem: decision | - | not a record inside a summary" },
+      { type: "tool", tool: "bash", state: { status: "completed", input: { command: "ls" } } }] },
+  ] });
+
+test("#839 B1: an opencode title and a summary:true message become one Title and one Compact row with the brief's session key", async () => {
+  const f = fixture(), now = Date.now();
+  opencode(f, [summarySession(f, now, { title: "Invented session title" })]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  const all = rows(f), session = captureSessionKey("opencode:ses-b1");
+  expect(all.filter(row => row.event === "Title").map(row => [row.excerpt, row.session, row.at])).toEqual([["Invented session title", session, new Date(now - 900000).toISOString()]]);
+  expect(all.filter(row => row.event === "Compact").map(row => [row.excerpt, row.session])).toEqual([["Invented compaction summary.\namem: decision | - | not a record inside a summary", session]]);
+  // AC6: no message, tool or Record row for the summary; the user message before it is still released.
+  expect(all.some(row => row.event === "Record" || row.event === "function_call")).toBe(false);
+  expect(all.filter(row => row.event === "message").map(row => row.excerpt)).toEqual(["invented question", "invented answer", "invented follow up"]);
+  expect(await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now })).toMatchObject({ imported: 0 });
+  // A lost cursor re-derives the same rows: the title's time is the session's creation, not its update.
+  rmSync(cursorFiles(f), { recursive: true, force: true });
+  const db = new Database(join(f.home, ".local", "share", "opencode", "opencode.db")); db.run("UPDATE session SET time_updated = time_updated + 1"); db.close();
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f)).toHaveLength(all.length);
+});
+
+test("#839 B1: a changed opencode title adds one row; default titles of both prefixes add none", async () => {
+  const f = fixture(), now = Date.now();
+  opencode(f, [summarySession(f, now)]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).filter(row => row.event === "Title")).toEqual([]);
+  const db = new Database(join(f.home, ".local", "share", "opencode", "opencode.db"));
+  db.run("UPDATE session SET title = 'Child session - 2026-12-01T00:00:00.000Z', time_updated = time_updated + 1");
+  db.close();
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).filter(row => row.event === "Title")).toEqual([]);
+  for (const title of ["First invented title", "First invented title", "Second invented title"]) {
+    const edit = new Database(join(f.home, ".local", "share", "opencode", "opencode.db")); edit.query("UPDATE session SET title = ?, time_updated = time_updated + 1").run(title); edit.close();
+    await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  }
+  expect(rows(f).filter(row => row.event === "Title").map(row => row.excerpt)).toEqual(["First invented title", "Second invented title"]);
+});
+
+test("#839 B1: a compaction already stored as a message keeps that row and gets no Compact row; an unfinished summary waits", async () => {
+  const f = fixture(), now = Date.now();
+  opencode(f, [summarySession(f, now, { summaryFinish: "" })]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).some(row => row.event === "Compact")).toBe(false);
+  const db = new Database(join(f.home, ".local", "share", "opencode", "opencode.db"));
+  db.run(`UPDATE message SET data = json_set(data, '$.finish', 'stop') WHERE id = 'm4'`); db.run("UPDATE session SET time_updated = time_updated + 1"); db.close();
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  expect(rows(f).filter(row => row.event === "Compact")).toHaveLength(1);
+
+  // A cursor that already holds the message id (ingested before #839 as a message) adds nothing.
+  const g = fixture();
+  opencode(g, [summarySession(g, now)]);
+  const db2 = new Database(join(g.home, ".local", "share", "opencode", "opencode.db")); db2.run(`UPDATE message SET data = json_remove(data, '$.summary') WHERE id = 'm4'`); db2.close();
+  await ingestHost("opencode", { cwd: g.cwd, base: g.base, env: g.env, now: () => now });
+  const before = rows(g); expect(before.some(row => row.event === "message" && row.excerpt.startsWith("Invented compaction summary"))).toBe(true);
+  const db3 = new Database(join(g.home, ".local", "share", "opencode", "opencode.db")); db3.run(`UPDATE message SET data = json_set(data, '$.summary', json('true')) WHERE id = 'm4'`); db3.run("UPDATE session SET time_updated = time_updated + 1"); db3.close();
+  await ingestHost("opencode", { cwd: g.cwd, base: g.base, env: g.env, now: () => now });
+  expect(rows(g).some(row => row.event === "Compact")).toBe(false);
+  expect(rows(g)).toHaveLength(before.length);
+});
+
+test("#839 B1: an opencode summary with a secret or private span past character 2000 leaves no text behind", async () => {
+  const f = fixture(), now = Date.now(), pad = "invented filler ".repeat(160);
+  opencode(f, [summarySession(f, now, { title: `Invented title ${SECRET}`, summaryText: `${pad} then ${SECRET}` })]);
+  await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+  const text = JSON.stringify(rows(f)) + listing(cursorFiles(f)).map(name => require("node:fs").readFileSync(join(cursorFiles(f), name), "utf8")).join("");
+  expect(text).not.toContain(SECRET); expect(text).not.toContain("secret-screened");
+  expect(rows(f).some(row => row.event === "Title" || row.event === "Compact")).toBe(false);
+  const g = fixture();
+  opencode(g, [summarySession(g, now, { summaryText: `${pad} <private>invented hidden detail</private> tail` })]);
+  await ingestHost("opencode", { cwd: g.cwd, base: g.base, env: g.env, now: () => now });
+  const compact = rows(g).filter(row => row.event === "Compact");
+  expect(compact).toHaveLength(1); expect(JSON.stringify(rows(g))).not.toContain("invented hidden detail");
 });
