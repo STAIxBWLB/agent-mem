@@ -5,6 +5,7 @@ import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
 import { rssSourceCode } from "./hook-rss-wire.ts";
 import { resolveAlias } from "./memory/aliases.ts";
+import { realPath } from "./memory/platform.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES, type HookTranscriptProgress } from "./hook-contract.ts";
 import { drainHookCaptures, hookCaptureScope, hookReplayBudget } from "./hook-spool.ts";
 /** Existing allowance for the scan's own cursor commit; the parent also retains its cleanup reserve. */
@@ -126,13 +127,49 @@ if (import.meta.main) {
       captured ||= drained.captured.includes(options.current);
       return drained.captured.length > 0;
     };
+    const replaySiblingCwd = async (sourceCwd: string, until: number) => {
+      const context = await ready;
+      if (!context?.project || context.expectedScope === undefined) return false;
+      const { options } = context, cwd = realPath(sourceCwd), base = options.base!;
+      const expectedScope = hookCaptureScope(cwd, base), remaining = () => Math.min(end, until) - now();
+      if (!expectedScope || !budget.files || !budget.bytes || remaining() < 8) return false;
+      let project = context.project;
+      if (cwd !== realPath(options.cwd)) {
+        try {
+          const { resolveHookProjectAsync } = await import("./hook-project.ts");
+          const identityUsage = { rssKB: 0, rawRssKB: 0 };
+          project = resolveAlias(base, await resolveHookProjectAsync({ cwd, base, scope: expectedScope, timeRemaining: remaining, prefetch: true }, identityUsage));
+        } catch { return false; }
+      }
+      if (remaining() < 8) return false;
+      const { CaptureStore } = await captureModule;
+      let siblingStore: CaptureStore | undefined, summaryThrough = 0, preparedThrough = 0;
+      try {
+        const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget }, (input, receipt) => {
+          siblingStore ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
+          const appended = siblingStore.append(input, { receipt });
+          summaryThrough = Math.max(summaryThrough, siblingStore.briefCommitId);
+          drain({ drained: ++drainedCount });
+          return appended;
+        });
+        if (cwd === realPath(options.cwd)) captured ||= drained.captured.includes(options.current);
+        if (summaryThrough > preparedThrough && siblingStore) {
+          try {
+            const { buildCaptureBriefCache } = await import("./brief-capture.ts");
+            await buildCaptureBriefCache(siblingStore, { base, project, cwd, builtThrough: summaryThrough, policy: options.policy });
+            preparedThrough = summaryThrough;
+          } catch { /* Cache refresh failure leaves committed sibling rows intact for the next writer. */ }
+        }
+        return drained.captured.length > 0;
+      } finally { siblingStore?.close(); }
+    };
     let context: Awaited<typeof ready>;
     try {
       if (scan && hookCaptureScope(scan.cwd, scan.base) !== undefined) {
         const scanEnd = end - SCAN_COMMIT_MS;
         if (scanEnd - now() < 5) progress({ stopReason: "deadline" });
         else try {
-          const { scanHookTranscriptTail } = await import("./hook-transcript.ts");
+          const { scanHookTranscriptTail, scanSiblingTranscriptTails } = await import("./hook-transcript.ts");
           const scanned = await scanHookTranscriptTail(scan.transcript, {
             cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + (scanEnd - now()),
             // #526/#215: a final hook leaves its buffered summaries durable; scanEnd and the handler budget are unchanged.
@@ -143,6 +180,20 @@ if (import.meta.main) {
             onBackpressure: () => replay(scanEnd, false),
           });
           if (scanned) progress(scanned);
+
+          // The new session's worker recovers only sibling files in this transcript directory. Each scan takes that
+          // sibling's own cursor lock and advances only through complete lines; a busy sibling is deferred.
+          const siblingEndAt = Math.min(scanEnd, now() + 30), siblingRemaining = () => siblingEndAt - now();
+          const siblingScan = await scanSiblingTranscriptTails(scan.transcript, {
+            cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + siblingRemaining(),
+            finishSummaries: true, timeRemaining: siblingRemaining, maxEntries: 32, maxFiles: 8, maxBytesPerFile: 64 * 1024,
+          });
+          // Close the current-cwd connection before opening another CWD's store; keep one shared replay allowance.
+          store?.close(); store = undefined;
+          for (const sourceCwd of siblingScan.sourceCwds) {
+            if (scanEnd - now() <= 0) break;
+            try { await replaySiblingCwd(sourceCwd, scanEnd); } catch { /* Preserve that sibling's durable pending row. */ }
+          }
         } catch { progress({ stopReason: "unavailable" }); }
       }
       context = await ready;

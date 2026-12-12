@@ -4,8 +4,8 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { assertFormatFloor } from "./memory/formats.ts";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync } from "node:fs";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { configuredPolicyOptions, recordsEnabled } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
@@ -19,19 +19,150 @@ type SummaryEvent = "Title" | "Recap" | "Compact";
 interface Cursor { offset: number; dev: string; ino: string; size: number; title: string; at: string; readStart: number; readAt: string; skipping: number }
 /** `deadline` is the hard end of the scan. With `workBudgetMs`, the line loop gets that budget measured from the end of setup
  * (policy, cursor database, read), never past `deadline` (#226 task 110: on a slow runner setup ate a fixed window). */
-interface Options { cwd: string; base: string; deadline: number; workBudgetMs?: number; policy?: StandalonePolicyOptions;
+interface Options { cwd: string; base: string; deadline: number; workBudgetMs?: number; maxReadBytes?: number; sourceCwdFromTranscript?: boolean; policy?: StandalonePolicyOptions;
   /** #526: a final hook (Stop, SessionEnd) keeps going past `workBudgetMs` up to `deadline`, but only through summary and
    * non-capturing lines of the tail it already read; a Record-bearing line stops it before the cursor passes that line. */
   finishSummaries?: boolean;
   /** Worker-local replay opportunities; no text crosses these callbacks. */
   onPublication?: (pending: PendingHookCapture) => Promise<void>;
   onBackpressure?: () => Promise<boolean>;
+  /** Internal worker-only receipt: reports source cwd, never transcript text or paths. */
+  onSourceCwd?: (cwd: string) => void;
 }
 const object = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const timestamp = (value: unknown) => typeof value === "string" && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : undefined;
+function transcriptCwd(row: Record<string, unknown>): string | undefined {
+  const cwd = row.cwd;
+  return typeof cwd === "string" && cwd.length <= 4096 && isAbsolute(cwd) && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(cwd) ? cwd : undefined;
+}
+function transcriptCwdFromLine(line: string): string | undefined {
+  if (!line.includes('"cwd"')) return;
+  let depth = 0;
+  for (let index = 0; index < line.length; index++) {
+    if (line[index] === '"') {
+      const start = index++;
+      for (; index < line.length; index++) {
+        if (line[index] === "\\") index++;
+        else if (line[index] === '"') break;
+      }
+      if (depth === 1 && line.slice(start, index + 1) === '"cwd"') {
+        const value = /^\s*:\s*("(?:[^"\\]|\\.)*")/.exec(line.slice(index + 1));
+        if (!value) return;
+        try { return transcriptCwd({ cwd: JSON.parse(value[1]!) }); } catch { return; }
+      }
+    } else if (line[index] === "{" || line[index] === "[") depth++;
+    else if (line[index] === "}" || line[index] === "]") depth--;
+  }
+}
+
+export interface TranscriptInput { transcript_path: string; session_id: string; modified: number }
+export interface TranscriptRecapCandidate { event: "Recap"; at: string; session: string; excerpt: string; cwd: string }
+
+/** Enumerate only regular top-level transcripts beside this hook's transcript. Never crosses into another Claude project directory. */
+export function readSiblingTranscriptInputs(input: unknown, options: { maxEntries?: number; maxFiles?: number; timeRemaining?: () => number } = {}): TranscriptInput[] {
+  const value = object(input);
+  if (!value || typeof value.transcript_path !== "string" || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return [];
+  const requestedEntries = options.maxEntries ?? 32, requestedFiles = options.maxFiles ?? 8;
+  if (!Number.isSafeInteger(requestedEntries) || requestedEntries < 1 || !Number.isSafeInteger(requestedFiles) || requestedFiles < 1) return [];
+  const maxEntries = Math.min(requestedEntries, 32), maxFiles = Math.min(requestedFiles, 8);
+  let current: string, directory: string;
+  try {
+    if (lstatSync(value.transcript_path).isSymbolicLink()) return [];
+    current = realPath(value.transcript_path); directory = dirname(current);
+    const stat = lstatSync(directory);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
+  } catch { return []; }
+  let reader: ReturnType<typeof opendirSync> | undefined;
+  const found: TranscriptInput[] = [];
+  try {
+    reader = opendirSync(directory);
+    for (let count = 0; count < maxEntries; count++) {
+      if (options.timeRemaining && options.timeRemaining() <= 0) break;
+      const entry = reader.readSync(); if (!entry) break;
+      if (!entry.name.endsWith(".jsonl") || entry.isSymbolicLink() || entry.isDirectory()) continue;
+      const rawSession = basename(entry.name, ".jsonl");
+      if (!rawSession || rawSession === value.session_id || !captureSessionKey(rawSession)) continue;
+      const candidate = join(directory, entry.name);
+      try {
+        const named = lstatSync(candidate);
+        if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1) continue;
+        const path = realPath(candidate);
+        if (path === current || dirname(path) !== directory) continue;
+        found.push({ transcript_path: path, session_id: rawSession, modified: named.mtimeMs });
+      } catch { /* A sibling that races enumeration is skipped. */ }
+    }
+  } catch { return []; }
+  finally { try { reader?.closeSync(); } catch { /* The listing is already bounded and read-only. */ } }
+  return found.sort((a, b) => b.modified - a.modified || a.transcript_path.localeCompare(b.transcript_path)).slice(0, maxFiles);
+}
+
+/** SessionStart's bounded display projection. It reads only transcript tails and never opens or advances a cursor. */
+export async function readSiblingRecapTails(input: unknown, options: {
+  cwd: string; base: string; timeRemaining: () => number; screen: (value: unknown) => Promise<boolean>;
+  maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number; policy?: StandalonePolicyOptions;
+}): Promise<TranscriptRecapCandidate[]> {
+  const maxBytesPerFile = options.maxBytesPerFile ?? 64 * 1024;
+  if (!Number.isSafeInteger(maxBytesPerFile) || maxBytesPerFile < 1 || maxBytesPerFile > 64 * 1024) return [];
+  const started = performance.now(), remaining = () => Math.min(options.timeRemaining(), 30 - (performance.now() - started));
+  const cwd = realPath(options.cwd), base = canonicalPath(options.base), paths = readSiblingTranscriptInputs(input, {
+    maxEntries: options.maxEntries ?? 32, maxFiles: options.maxFiles ?? 8,
+    timeRemaining: remaining,
+  });
+  const policies = new Map<string, ReturnType<typeof createStandalonePolicy>>();
+  const policyFor = (sourceCwd: string) => {
+    let policy = policies.get(sourceCwd);
+    if (!policy) { policy = createStandalonePolicy(configuredPolicyOptions(base, sourceCwd, options.policy)); policies.set(sourceCwd, policy); }
+    return policy;
+  };
+  const candidates = new Map<string, TranscriptRecapCandidate>();
+  for (const sibling of paths) {
+    if (remaining() <= 0) break;
+    let fd: number | undefined;
+    try {
+      if (!await options.screen({ transcript_path: sibling.transcript_path }) || remaining() <= 0) continue;
+      fd = openSync(sibling.transcript_path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const stat = fstatSync(fd), named = lstatSync(sibling.transcript_path);
+      if (!stat.isFile() || stat.nlink !== 1 || named.isSymbolicLink() || stat.dev !== named.dev || stat.ino !== named.ino) continue;
+      const offset = Math.max(0, stat.size - maxBytesPerFile), bytes = Buffer.alloc(stat.size - offset);
+      const length = readSync(fd, bytes, 0, bytes.length, offset), after = fstatSync(fd), live = lstatSync(sibling.transcript_path);
+      if (length !== bytes.length || after.size !== stat.size || after.dev !== stat.dev || after.ino !== stat.ino
+        || live.dev !== stat.dev || live.ino !== stat.ino || realPath(sibling.transcript_path) !== sibling.transcript_path) continue;
+      let start = 0;
+      if (offset > 0) {
+        const firstNewline = bytes.indexOf(10);
+        if (firstNewline < 0) continue;
+        start = firstNewline + 1;
+      }
+      while (start < length && remaining() > 0) {
+        const newline = bytes.indexOf(10, start);
+        if (newline < 0) break; // A partial final JSONL line is never displayed.
+        let line: string;
+        try { line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline)); }
+        catch { start = newline + 1; continue; }
+        let summary: ReturnType<typeof transcriptSummary>;
+        try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not display data. */ }
+        if (summary?.event === "Recap" && summary.at && summary.cwd) {
+          let sourceCwd: string;
+          try { sourceCwd = realPath(summary.cwd); } catch { start = newline + 1; continue; }
+          const sourcePolicy = policyFor(sourceCwd), raw = JSON.parse(line);
+          const allowed = await sourcePolicy.screen({ transcript_path: sibling.transcript_path, cwd: sourceCwd })
+            && await sourcePolicy.screen(raw) && await options.screen(raw);
+          if (allowed && remaining() > 0) {
+            const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: summary.text, cwd: sourceCwd };
+            const prior = candidates.get(candidate.session);
+            if (!prior || Date.parse(candidate.at) > Date.parse(prior.at)) candidates.set(candidate.session, candidate);
+          }
+        }
+        start = newline + 1;
+      }
+    } catch { /* A missing, changing or policy-refused sibling contributes no display row. */ }
+    finally { if (fd !== undefined) closeSync(fd); }
+  }
+  return [...candidates.values()].sort((a, b) => b.at.localeCompare(a.at) || a.session.localeCompare(b.session)).slice(0, 3);
+}
 
 /** Claude's three free texts only; ordinary transcript lines never enter JSON.parse. */
-export function transcriptSummary(line: string): { event: SummaryEvent; text: string; at?: string; subagent?: true } | undefined {
+export function transcriptSummary(line: string): { event: SummaryEvent; text: string; at?: string; cwd?: string; subagent?: true } | undefined {
   if (!line.includes('"ai-title"') && !line.includes('"away_summary"') && !line.includes('"isCompactSummary"')) return undefined;
   const row = object(JSON.parse(line)); if (!row) return undefined;
   let event: SummaryEvent, text: unknown;
@@ -42,12 +173,13 @@ export function transcriptSummary(line: string): { event: SummaryEvent; text: st
     if (Array.isArray(text)) text = text.flatMap(part => { const value = object(part); return value?.type === "text" && typeof value.text === "string" ? [value.text] : []; }).join("\n");
   } else return undefined;
   if (typeof text !== "string" || !text.trim()) return undefined;
-  const visibleText = event === "Recap" ? text.replace(/\s*\(disable recaps in \/config\)\s*$/, "") : text;
-  return { event, text: visibleText, ...(timestamp(row.timestamp) ? { at: timestamp(row.timestamp)! } : {}), ...(row.isSidechain === true || typeof row.agentId === "string" && row.agentId.length > 0 ? { subagent: true as const } : {}) };
+  const visibleText = event === "Recap" ? text.replace(/\s*\((?:disable|turn off) recaps in \/config\)\s*$/, "") : text;
+  const at = timestamp(row.timestamp), cwd = transcriptCwd(row);
+  return { event, text: visibleText, ...(at ? { at } : {}), ...(cwd ? { cwd } : {}), ...(row.isSidechain === true || typeof row.agentId === "string" && row.agentId.length > 0 ? { subagent: true as const } : {}) };
 }
 
 /** Only Claude main-session assistant text is a record source. Check the marker before parsing JSON. */
-export function transcriptRecords(line: string, shouldStop?: () => boolean): { messageId?: string; at?: string; parsed: ParsedRecordTurn } | undefined {
+export function transcriptRecords(line: string, shouldStop?: () => boolean): { messageId?: string; at?: string; cwd?: string; parsed: ParsedRecordTurn } | undefined {
   if (!line.includes("amem:")) return;
   const row = object(JSON.parse(line));
   if (!row || row.type !== "assistant" || row.isSidechain === true || typeof row.agentId === "string" && row.agentId.length > 0) return;
@@ -59,10 +191,11 @@ export function transcriptRecords(line: string, shouldStop?: () => boolean): { m
   if (text === undefined || !stripPrivateSpans(text).includes("amem:")) return;
   const messageId = typeof message.id === "string" && message.id.length > 0 && message.id.length <= 256 && message.id.trim() === message.id
     && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(message.id) ? message.id : undefined;
-  if (!messageId) return { parsed: { records: [], drops: { record_identity: 1 } } };
+  const cwd = transcriptCwd(row);
+  if (!messageId) return { ...(cwd ? { cwd } : {}), parsed: { records: [], drops: { record_identity: 1 } } };
   const at = timestamp(row.timestamp);
-  if (!at) return { parsed: { records: [], drops: { record_timestamp: 1 } } };
-  return { messageId, at, parsed: parseRecordLines(text, shouldStop) };
+  if (!at) return { ...(cwd ? { cwd } : {}), parsed: { records: [], drops: { record_timestamp: 1 } } };
+  return { messageId, at, ...(cwd ? { cwd } : {}), parsed: parseRecordLines(text, shouldStop) };
 }
 
 /** Read only a top-level timestamp token, without parsing ordinary message bodies. */
@@ -122,14 +255,21 @@ export function cursorDatabase(file: string, dev: string, ino: string, size: num
 export async function scanHookTranscriptTail(input: unknown, options: Options): Promise<HookTranscriptProgress | undefined> {
   const value = object(input);
   if (!value || options.policy?.host || typeof value.transcript_path !== "string" || typeof value.session_id !== "string" || !value.session_id || value.session_id.length > 256) return;
+  const readLimit = Math.min(HOOK_TRANSCRIPT_BYTES, options.maxReadBytes ?? HOOK_TRANSCRIPT_BYTES);
+  if (!Number.isSafeInteger(readLimit) || readLimit < 1) return;
   if (performance.now() >= options.deadline) return { stopReason: "deadline" };
   const cwd = realPath(options.cwd), base = canonicalPath(options.base);
   assertFormatFloor(base, "hook-spool");
-  if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== cwd)) return;
+  if (!options.sourceCwdFromTranscript && value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== cwd)) return;
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
   if (!await policy.screen(value)) return;
-  const captureRecords = recordsEnabled(base, cwd)
-    && !(typeof value.agent_id === "string" && value.agent_id.length > 0);
+  const policies = new Map<string, ReturnType<typeof createStandalonePolicy>>([[cwd, policy]]);
+  const policyFor = (sourceCwd: string) => {
+    let sourcePolicy = policies.get(sourceCwd);
+    if (!sourcePolicy) { sourcePolicy = createStandalonePolicy(configuredPolicyOptions(base, sourceCwd, options.policy)); policies.set(sourceCwd, sourcePolicy); }
+    return sourcePolicy;
+  };
+  const allowRecords = !(typeof value.agent_id === "string" && value.agent_id.length > 0);
   const session = captureSessionKey(value.session_id)!;
   if (lstatSync(value.transcript_path).isSymbolicLink()) throw new Error("transcript unavailable");
   const transcript = realPath(value.transcript_path);
@@ -155,7 +295,7 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       db.run("COMMIT"); db.run("BEGIN IMMEDIATE");
       cursor = db.query("SELECT * FROM cursor WHERE id=1").get() as Cursor;
     }
-    const bytes = Buffer.alloc(Math.min(HOOK_TRANSCRIPT_BYTES, Math.max(0, stat.size - cursor.offset)));
+    const bytes = Buffer.alloc(Math.min(readLimit, Math.max(0, stat.size - cursor.offset)));
     const length = readSync(fd, bytes, 0, bytes.length, cursor.offset);
     const after = fstatSync(fd), live = lstatSync(value.transcript_path);
     if (length !== bytes.length || after.size < stat.size || live.dev !== stat.dev || live.ino !== stat.ino || realPath(value.transcript_path) !== transcript) return;
@@ -192,14 +332,26 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       let line: string;
       try { line = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start, newline)); }
       catch { start = newline + 1; continue; }
+      let lineCwd = cwd;
+      if (options.sourceCwdFromTranscript) {
+        const sourceCwd = transcriptCwdFromLine(line);
+        if (sourceCwd) try { lineCwd = realPath(sourceCwd); } catch { lineCwd = ""; }
+      }
       // #526: Record staging keeps the work budget; the cursor stays before a genuine Record row for the next hook.
       // A summary that merely mentions "amem:" is not a Record source (transcriptRecords parses assistant rows only).
       // The one parse below feeds both this classification and the ordinary Record path, so they cannot disagree.
       let records: ReturnType<typeof transcriptRecords>;
-      if (captureRecords) try { records = transcriptRecords(line, due); } catch { /* Malformed native JSON is not a record source. */ }
+      if (allowRecords && lineCwd && line.includes("amem:") && recordsEnabled(base, lineCwd)) {
+        try { records = transcriptRecords(line, due); } catch { /* Malformed native JSON is not a record source. */ }
+      }
       if (finishing && (records?.parsed.records.length ?? 0) > 0 || finishing && hardDue()) { stopReason = "deadline"; break; }
       // Privacy flags and policy metadata belong to the source row, not just its extracted text.
-      if (records && !await policy.screen(JSON.parse(line))) { dropRecord("record_policy", Math.max(1, records.parsed.records.length)); records = undefined; }
+      const rowPolicy = lineCwd ? policyFor(lineCwd) : undefined;
+      if (records && (!rowPolicy || options.sourceCwdFromTranscript && !records.cwd || !await rowPolicy.screen(JSON.parse(line))
+        || options.sourceCwdFromTranscript && !await rowPolicy.screen({ transcript_path: transcript, cwd: lineCwd }))) {
+        dropRecord("record_policy", Math.max(1, records.parsed.records.length)); records = undefined;
+      }
+      if (records && options.sourceCwdFromTranscript && lineCwd) options.onSourceCwd?.(lineCwd);
       let recordPublication: PendingHookCapture | undefined;
       if (records) {
         for (const [reason, count] of Object.entries(records.parsed.drops)) dropRecord(reason as RecordDropReason, count!);
@@ -216,7 +368,7 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
           recordCounts.set(records.messageId, count + 1);
           if (due()) { stopReason = "deadline"; break; }
           const publish = () => stageTranscriptCapture({ agent: "claude", event: "Record", excerpt: record.line, paths: record.anchors,
-            at: records!.at, session }, { cwd, base, policy: options.policy, deferAtCapacity: true }, undefined, dropRecord);
+            at: records!.at, session }, { cwd: lineCwd, base, policy: options.policy, deferAtCapacity: true }, undefined, dropRecord);
           try {
             let staged: PendingHookCapture | undefined;
             try { staged = await publish(); }
@@ -234,8 +386,10 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       }
       let summary: ReturnType<typeof transcriptSummary>;
       try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not capture. */ }
-      if (summary && !await policy.screen(JSON.parse(line))) summary = undefined;
+      if (summary && (!rowPolicy || options.sourceCwdFromTranscript && (!summary.cwd || !lineCwd)
+        || !await rowPolicy.screen(JSON.parse(line)) || options.sourceCwdFromTranscript && !await rowPolicy.screen({ transcript_path: transcript, cwd: lineCwd }))) summary = undefined;
       if (summary) {
+        if (options.sourceCwdFromTranscript) options.onSourceCwd?.(lineCwd);
         const title = summary.event === "Title" ? hash(summary.text) : "";
         if (!title || title !== cursor.title) {
           try {
@@ -249,7 +403,7 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
               if (!timestamp(at)) throw new Error("transcript cursor unavailable");
             }
             const publish = () => stageTranscriptCapture({ agent: "claude", event: summary!.event, excerpt: summary!.text, at, session,
-              ...(summary!.subagent || typeof value.agent_id === "string" && value.agent_id.length > 0 ? { subagent: true } : {}) }, { cwd, base, policy: options.policy, deferAtCapacity: true }, summary!.event === "Title" ? `title:${cursor.offset + start}` : undefined);
+              ...(summary!.subagent || typeof value.agent_id === "string" && value.agent_id.length > 0 ? { subagent: true } : {}) }, { cwd: lineCwd, base, policy: options.policy, deferAtCapacity: true }, summary!.event === "Title" ? `title:${cursor.offset + start}` : undefined);
             let staged: PendingHookCapture | undefined;
             try { staged = await publish(); }
             catch (error) {
@@ -275,7 +429,7 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       if (recordPublication && !due()) await options.onPublication?.(recordPublication);
     }
     if (!stopReason && start < length && due()) stopReason = "deadline";
-    if (!stopReason && cursor.offset + start < stat.size && length === HOOK_TRANSCRIPT_BYTES) stopReason = "cap";
+    if (!stopReason && cursor.offset + start < stat.size && length === readLimit) stopReason = "cap";
     if (Object.keys(recordDrops).length) appendMetrics(base, Object.entries(recordDrops).map(([reason, count]) => ({
       at: new Date().toISOString(), kind: "hook", captureDrops: count!, captureDropReason: reason as RecordDropReason,
     })));
@@ -286,4 +440,33 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
   } finally {
     try { if (db) { try { db.run("ROLLBACK"); } catch { /* Already committed. */ } db.close(); } } finally { closeSync(fd); }
   }
+}
+
+export interface SiblingTranscriptScanOptions extends Omit<Options, "maxReadBytes" | "sourceCwdFromTranscript" | "onSourceCwd"> {
+  timeRemaining: () => number; maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number;
+}
+/** Stop/SessionEnd recovery: each sibling uses its own transcript key and cursor transaction; busy or unsafe siblings are deferred. */
+export async function scanSiblingTranscriptTails(input: unknown, options: SiblingTranscriptScanOptions): Promise<{ scanned: number; skipped: number; sourceCwds: string[] }> {
+  const started = performance.now(), deadline = Math.min(options.deadline, started + 30);
+  const remaining = () => Math.min(options.timeRemaining(), deadline - performance.now());
+  const requestedBytes = options.maxBytesPerFile ?? 64 * 1024;
+  if (!Number.isSafeInteger(requestedBytes) || requestedBytes < 1) return { scanned: 0, skipped: 0, sourceCwds: [] };
+  const maxBytesPerFile = Math.min(requestedBytes, 64 * 1024);
+  const transcripts = readSiblingTranscriptInputs(input, {
+    maxEntries: options.maxEntries ?? 32, maxFiles: options.maxFiles ?? 8, timeRemaining: remaining,
+  });
+  const sourceCwds = new Set<string>();
+  let scanned = 0, skipped = 0;
+  for (const transcript of transcripts) {
+    if (remaining() <= 0) break;
+    try {
+      const progress = await scanHookTranscriptTail(transcript, {
+        ...options, deadline, maxReadBytes: maxBytesPerFile, sourceCwdFromTranscript: true,
+        onSourceCwd: cwd => sourceCwds.add(cwd),
+      });
+      if (!progress || progress.stopReason === "unavailable") skipped++;
+      else scanned++;
+    } catch { skipped++; } // A held per-session BEGIN IMMEDIATE lock leaves this sibling for its owner.
+  }
+  return { scanned, skipped, sourceCwds: [...sourceCwds] };
 }

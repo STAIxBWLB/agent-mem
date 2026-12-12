@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
@@ -9,6 +9,8 @@ import { R2_WALL_MAX_MS } from "../scripts/budget-attempt.ts";
 import { hookProcessObserver } from "./fakes/hooks-process-observer.ts";
 import { measuredAttributedHookRss } from "../scripts/hook-rss-check.ts";
 import { hookProcessDiagnostic } from "../scripts/hook-process-diagnostic.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 /** Existing worker-path fixtures below use an explicit functional host deadline where named. Their relative bounds are
  * not native 140/300 ms R2 proof; the hosted budget harness provides that proof. The slow-append regression uses a
  * lightweight child-only CaptureStore stand-in and an explicit host deadline so its blocked append is reached. */
@@ -58,9 +60,10 @@ builder.onLoad({filter:/[/]hook-native\\.ts$/},({path})=>{
  return {loader:'ts',contents:source.replace(anchor,"  (globalThis as any).__phase201('native_spawn');"+anchor)};
 });
 builder.onLoad({filter:/[/]hook-transcript\\.ts$/},({path})=>{
- const source=readFileSync(path,'utf8'),anchor='  const value = object(input);';
+ const source=readFileSync(path,'utf8'),anchor='export async function scanHookTranscriptTail(input: unknown, options: Options): Promise<HookTranscriptProgress | undefined> {\\n  const value = object(input);';
  if(source.split(anchor).length!==2)throw Error('transcript order anchor changed');
- return {loader:'ts',contents:source.replace(anchor,"  (globalThis as any).__phase201('scan');"+anchor)};
+ const inserted=anchor.replace('  const value = object(input);',"  (globalThis as any).__phase201('scan');\\n  const value = object(input);");
+ return {loader:'ts',contents:source.replace(anchor,inserted)};
 });}});
 `);
   writeFileSync(transcript, JSON.stringify({ type: "ai-title", aiTitle: "worker summary", timestamp: new Date().toISOString() }) + "\n");
@@ -174,10 +177,71 @@ for (const event of ["Stop", "SessionEnd"] as const) test("the next SessionStart
       expect(["complete", "partial"]).toContain(capture!);
       // A bounded capture read that hit its deadline on a slow runner labels itself partial, which the contract allows:
       // brief inclusion is asserted only for a complete read, and a partial one is never retried into a complete one.
-      if (capture === "complete") { expect(context).toContain(marker + " recap"); expect(context).toContain(marker + " compact"); }
+      if (capture === "complete") { expect(context).toContain(marker + " recap"); expect(context).not.toContain(marker + " compact"); }
       else console.warn(`#215: ${event} session ${session} brief read capture=partial; inclusion not asserted`);
     }
   } finally { reportHookMetrics(f, "freshness:" + event); f.close(); }
+});
+
+for (const event of ["Stop", "SessionEnd"] as const) test(`#838 recovers a sibling final recap once when SessionEnd is absent: ${event}`, async () => {
+  const f = hookFixture(), current = join(f.root, "current-session.jsonl"), sibling = join(f.root, "closed-session.jsonl");
+  const recapAt = new Date(Date.now() - 60_000).toISOString();
+  writeFileSync(current, "");
+  writeFileSync(sibling, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: recapAt, cwd: f.cwd,
+    content: "final recap written after the previous Stop" }) + "\n");
+  try {
+    await f.seed();
+    for (const source of ["startup", "compact"] as const) {
+      const displayed = f.runFunctional("SessionStart", { source, session_id: `display-${source}`, transcript_path: current });
+      expect(displayed.exitCode, displayed.stderr.toString()).toBe(0);
+      const context = JSON.parse(displayed.stdout.toString()).hookSpecificOutput.additionalContext as string;
+      expect(context).toContain("final recap written after the previous Stop");
+      expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+    }
+    const resumed = f.runFunctional("SessionStart", { source: "resume", session_id: "display-resume", transcript_path: current });
+    expect(resumed.exitCode, resumed.stderr.toString()).toBe(0);
+    expect(JSON.parse(resumed.stdout.toString()).hookSpecificOutput.additionalContext).not.toContain("final recap written after the previous Stop");
+    expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false); // display reads tails without cursors or writes
+
+    const first = f.runFunctional(event, { session_id: `scanner-${event}`, transcript_path: current });
+    expect(first.exitCode, first.stderr.toString()).toBe(0);
+    expect(f.rows().filter(row => row.event === "Recap" && row.excerpt === "final recap written after the previous Stop")).toHaveLength(1);
+    const second = f.runFunctional(event, { session_id: `scanner-again-${event}`, transcript_path: current });
+    expect(second.exitCode, second.stderr.toString()).toBe(0);
+    expect(f.rows().filter(row => row.event === "Recap" && row.excerpt === "final recap written after the previous Stop")).toHaveLength(1);
+    const afterCapture = f.runFunctional("SessionStart", { source: "startup", session_id: `display-after-${event}`, transcript_path: current });
+    expect(afterCapture.exitCode, afterCapture.stderr.toString()).toBe(0);
+    const afterContext = JSON.parse(afterCapture.stdout.toString()).hookSpecificOutput.additionalContext as string;
+    expect(afterContext.match(/final recap written after the previous Stop/g)).toHaveLength(1);
+  } finally { reportHookMetrics(f, `sibling-recovery:${event}`); f.close(); }
+});
+
+test("sibling recovery attributes rows to each transcript's own cwd and excludes the current file", async () => {
+  const f = hookFixture(), current = join(f.root, "current-cwd.jsonl"), sibling = join(f.root, "other-cwd.jsonl"), otherCwd = join(f.root, "other-project");
+  mkdirSync(otherCwd);
+  const init = Bun.spawnSync(["git", "init", "--quiet", otherCwd], { env: f.env, stdout: "pipe", stderr: "pipe", timeout: 3000 });
+  expect(init.exitCode, init.stderr.toString()).toBe(0);
+  const otherProject = memoryProjectKey(otherCwd), at = new Date().toISOString();
+  writeFileSync(current, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "current session recap" }) + "\n");
+  writeFileSync(sibling, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: otherCwd, content: "sibling project recap" }) + "\n");
+  try {
+    await f.seed();
+    const result = f.runFunctional("Stop", { session_id: "cwd-scanner-session", transcript_path: current });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    const currentStore = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    const siblingStore = new CaptureStore({ memoryDir: f.base, project: otherProject, cwd: otherCwd });
+    try {
+      expect(currentStore.readPage({ project: f.project, limit: 100 }).rows.filter(row => row.excerpt === "current session recap")).toHaveLength(1);
+      expect(currentStore.readPage({ project: f.project, limit: 100 }).rows.some(row => row.excerpt === "sibling project recap")).toBe(false);
+      expect(siblingStore.readPage({ project: otherProject, limit: 100 }).rows.filter(row => row.excerpt === "sibling project recap")).toHaveLength(1);
+      expect(siblingStore.readPage({ project: otherProject, limit: 100 }).rows.some(row => row.excerpt === "current session recap")).toBe(false);
+    } finally { currentStore.close(); siblingStore.close(); }
+    const again = f.runFunctional("Stop", { session_id: "cwd-scanner-session-again", transcript_path: current });
+    expect(again.exitCode, again.stderr.toString()).toBe(0);
+    const replayed = new CaptureStore({ memoryDir: f.base, project: otherProject, cwd: otherCwd });
+    try { expect(replayed.readPage({ project: otherProject, limit: 100 }).rows.filter(row => row.excerpt === "sibling project recap")).toHaveLength(1); }
+    finally { replayed.close(); }
+  } finally { reportHookMetrics(f, "sibling-cwd-attribution"); f.close(); }
 });
 
 for (const event of ["Stop", "SessionEnd"] as const) test("#226: a worker whose pipe outlives the kill cannot hold the hook past its bound: " + event, async () => {
