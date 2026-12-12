@@ -696,20 +696,28 @@ export function quarantineHookScope(options: { cwd: string; base: string; scope:
   return { retired };
 }
 
-/** Only screened normalized capture fields are retained, never the native input envelope. */
-export async function stageHookCapture(event: string, input: unknown, options: Options): Promise<PendingHookCapture | undefined> {
+/** Validate a hook envelope without publishing it, for host context-only consumers. */
+export async function validateHookContextInput(event: string, input: unknown, options: Options): Promise<{[key: string]: unknown} | undefined> {
   if (!(HOOK_EVENTS as readonly string[]).includes(event) || options.policy?.host || belowFloor(options.base)) return undefined;
   const policy = createStandalonePolicy(configuredPolicyOptions(options.base, options.cwd, options.policy));
   if (!await policy.screen(input)) return undefined;
   const value = structuredClone(input) as {[key: string]: unknown};
   if (!value || typeof value !== "object" || Array.isArray(value) || Buffer.byteLength(JSON.stringify(value)) > HOOK_INPUT_BYTES || !await policy.screen(value)) return undefined;
+  const cwd = realPath(options.cwd);
+  if (value.hook_event_name !== undefined && value.hook_event_name !== event) return undefined;
+  if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== cwd)) return undefined;
+  return value;
+}
+
+/** Only screened normalized capture fields are retained, never the native input envelope. */
+export async function stageHookCapture(event: string, input: unknown, options: Options): Promise<PendingHookCapture | undefined> {
+  const value = await validateHookContextInput(event, input, options);
+  if (!value) return undefined;
   // #540: amem's own read calls are recall, not work; their rows would echo the running query back to it and flood timeline.
   // Read from the screened plain clone, never the native input (no accessor runs before the policy screen). Exact amem-owned
   // names only; the hook outcome is unchanged. Rows captured before this stay until retention ages them out.
   if ((event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure") && isOwnAmemReadCall(options.agent, value.tool_name, value.tool_input)) return undefined;
   const cwd = realPath(options.cwd), base = canonicalPath(options.base);
-  if (value.hook_event_name !== undefined && value.hook_event_name !== event) return undefined;
-  if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== cwd)) return undefined;
   const tool = value.tool_input && typeof value.tool_input === "object" && !Array.isArray(value.tool_input) ? value.tool_input as {[key: string]: unknown} : {};
   const paths = [tool.file_path, tool.path, ...(Array.isArray(tool.paths) ? tool.paths : [])].filter((p): p is string => typeof p === "string");
   const content = event === "PostToolUseFailure" ? value.error ?? value.tool_response ?? "" : value.prompt ?? value.last_assistant_message ?? value.tool_response ?? "";
@@ -734,6 +742,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   // The unchanged normalizer screen and final whole-capture policy also cover the joined input/content.
   // Enriched tool rows are refused rather than persisting the normalizer's redaction marker.
   if (toolEvent && capture.excerpt === "[secret-screened]") return undefined;
+  const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
   if (!await policy.screen({ cwd, capture })) return undefined;
   return publishCapture(event, capture, { ...options, cwd, base });
 }

@@ -166,8 +166,12 @@ test("unsafe and malformed setup inputs fail closed without exposing configurati
 test("Codex missing trust state is review-needed; a present state record is left byte-for-byte untouched", () => {
   const f = fixture(), [configPath, hooksPath] = f.paths.codex;
   const command = `${quote(f.bun)} --smol ${quote(f.entry)} ingest codex --json`;
+  const startCommand = `${quote(f.bun)} --smol ${quote(f.entry)} hook SessionStart --host codex`;
   const config = Bun.TOML.stringify({ mcp_servers: { amem: { command: f.bun, args: ["--smol", f.entry, "mcp"] } } });
-  const hookFile = json({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command, timeout: 3 }] }] } });
+  const hookFile = json({ hooks: {
+    SessionEnd: [{ hooks: [{ type: "command", command, timeout: 3 }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: startCommand, timeout: 1 }] }],
+  } });
   put(configPath!, config); put(hooksPath!, hookFile);
   receipt(f, "codex", [
     { path: configPath!, before: null, after: config },
@@ -181,8 +185,11 @@ test("Codex missing trust state is review-needed; a present state record is left
   expect(readFileSync(configPath!)).toEqual(beforeMissing);
 
   const current = Bun.TOML.parse(readFileSync(configPath!, "utf8")) as Record<string, any>;
-  const key = `${hooksPath}:session_end:0:0`;
-  current.hooks = { state: { [key]: { trusted_hash: "fixture-only" } } };
+  const endKey = `${hooksPath}:session_end:0:0`, startKey = `${hooksPath}:session_start:0:0`;
+  current.hooks = { state: {
+    [endKey]: { trusted_hash: "fixture-only" },
+    [startKey]: { trusted_hash: "fixture-start" },
+  } };
   put(configPath!, Bun.TOML.stringify(current));
   const before = readFileSync(configPath!);
   const present = inspect(f);
@@ -191,26 +198,88 @@ test("Codex missing trust state is review-needed; a present state record is left
   expect(readFileSync(configPath!)).toEqual(before);
 });
 
+test("Codex SessionEnd-only receipts report the missing SessionStart hook with its setup command", () => {
+  const f = fixture(), [configPath, hooksPath] = f.paths.codex;
+  const command = `${quote(f.bun)} --smol ${quote(f.entry)} ingest codex --json`;
+  const config = Bun.TOML.stringify({ mcp_servers: { amem: { command: f.bun, args: ["--smol", f.entry, "mcp"] } } });
+  const hookFile = json({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command, timeout: 3 }] }] } });
+  put(configPath!, config); put(hooksPath!, hookFile);
+  receipt(f, "codex", [
+    { path: configPath!, before: null, after: config },
+    { path: hooksPath!, before: null, after: hookFile },
+  ]);
+  expect(inspect(f).entries).toContainEqual(expect.objectContaining({
+    target: "codex", file: hooksPath, entry: "hooks.SessionStart", kind: "drift",
+    reason: expect.stringContaining("amem setup codex --apply"),
+  }));
+});
+
+test("Codex SessionStart and SessionEnd trust keys are checked separately and a missing SessionStart launcher is reported", () => {
+  const f = fixture(), [configPath, hooksPath] = f.paths.codex;
+  const install = join(f.root, "node_modules", "@staix", "agent-mem"), bun = join(f.root, "runtime", "bun"), entryPath = join(install, "bin", "amem.js");
+  put(join(install, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.58.1" }));
+  put(entryPath, "# fixture entry"); put(bun, "# fixture bun");
+  const launch = `${quote(bun)} --smol ${quote(entryPath)}`;
+  const endCommand = `${launch} ingest codex --json`, startCommand = `${launch} hook SessionStart --host codex`;
+  const config = Bun.TOML.stringify({ mcp_servers: { amem: { command: bun, args: ["--smol", entryPath, "mcp"] } } });
+  const hookFile = json({ hooks: {
+    SessionEnd: [{ hooks: [{ type: "command", command: endCommand, timeout: 3 }] }],
+    SessionStart: [{ hooks: [{ type: "command", command: startCommand, timeout: 1 }] }],
+  } });
+  put(configPath!, config); put(hooksPath!, hookFile);
+  receipt(f, "codex", [
+    { path: configPath!, before: null, after: config },
+    { path: hooksPath!, before: null, after: hookFile },
+  ]);
+
+  const missing = inspect(f), startKey = `${hooksPath}:session_start:0:0`, endKey = `${hooksPath}:session_end:0:0`;
+  expect(missing.entries.some(row => row.kind === "review-needed" && row.entry.includes(startKey))).toBe(true);
+  expect(missing.entries.some(row => row.kind === "review-needed" && row.entry.includes(endKey))).toBe(true);
+
+  const trusted = Bun.TOML.parse(readFileSync(configPath!, "utf8")) as Record<string, any>;
+  trusted.hooks = { state: {
+    [startKey]: { trusted_hash: "fixture-start" },
+    [endKey]: { trusted_hash: "fixture-end" },
+  } };
+  put(configPath!, Bun.TOML.stringify(trusted));
+  const before = readFileSync(configPath!);
+  expect(inspect(f)).toMatchObject({ status: "ok", entries: [] });
+  expect(readFileSync(configPath!)).toEqual(before);
+
+  rmSync(entryPath);
+  expect(inspect(f).entries).toContainEqual(expect.objectContaining({ target: "codex", file: hooksPath, entry: "hooks.SessionStart", kind: "drift" }));
+});
+
 test("Orca Codex trust is checked in the active runtime copy, without changing source or trust files", () => {
   const f = fixture(), data = join(f.root, "orca data"), managed = join(data, "codex-accounts", "id", "home");
   Object.assign(f.env, { ORCA_USER_DATA_PATH: data, CODEX_HOME: managed });
   const resolved = resolveSetupPaths(f.env), [configPath, hooksPath] = resolved.paths.codex;
   const [runtimeConfig, runtimeHooks] = resolved.legacyPaths.codex;
   const command = `${quote(f.bun)} --smol ${quote(f.entry)} ingest codex --json`;
+  const startCommand = `${quote(f.bun)} --smol ${quote(f.entry)} hook SessionStart --host codex`;
   const config = Bun.TOML.stringify({ mcp_servers: { amem: { command: f.bun, args: ["--smol", f.entry, "mcp"] } } });
-  const handler = { hooks: [{ type: "command", command, timeout: 3 }] }, hookFile = json({ hooks: { SessionEnd: [handler] } });
+  const handler = { hooks: [{ type: "command", command, timeout: 3 }] }, hookFile = json({ hooks: {
+    SessionEnd: [handler],
+    SessionStart: [{ hooks: [{ type: "command", command: startCommand, timeout: 1 }] }],
+  } });
   put(configPath!, config); put(hooksPath!, hookFile);
   receipt(f, "codex", [{ path: configPath!, before: null, after: config }, { path: hooksPath!, before: null, after: hookFile }]);
   expect(inspect(f).entries.some(row => row.kind === "review-needed" && row.file === runtimeHooks)).toBe(true);
-  put(runtimeHooks!, json({ hooks: { SessionEnd: [{ hooks: [{ type: "command", command: "echo unrelated", timeout: 3 }] }, handler] } }));
-  const key = `${runtimeHooks}:session_end:1:0`;
-  put(runtimeConfig!, Bun.TOML.stringify({ hooks: { state: { [key]: { trusted_hash: "fixture-only" } } } }));
+  put(runtimeHooks!, json({ hooks: {
+    SessionEnd: [{ hooks: [{ type: "command", command: "echo unrelated", timeout: 3 }] }, handler],
+    SessionStart: [{ hooks: [{ type: "command", command: startCommand, timeout: 1 }] }],
+  } }));
+  const endKey = `${runtimeHooks}:session_end:1:0`, startKey = `${runtimeHooks}:session_start:0:0`;
+  put(runtimeConfig!, Bun.TOML.stringify({ hooks: { state: {
+    [endKey]: { trusted_hash: "fixture-only" },
+    [startKey]: { trusted_hash: "fixture-start" },
+  } } }));
   const sourceBefore = readFileSync(configPath!), trustBefore = readFileSync(runtimeConfig!);
   expect(inspect(f)).toMatchObject({ status: "ok", entries: [] });
   expect(readFileSync(configPath!)).toEqual(sourceBefore); expect(readFileSync(runtimeConfig!)).toEqual(trustBefore);
   put(runtimeConfig!, "");
   const missing = inspect(f);
-  expect(missing.entries.some(row => row.kind === "review-needed" && row.file === runtimeConfig && row.entry.includes(key))).toBe(true);
+  expect(missing.entries.some(row => row.kind === "review-needed" && row.file === runtimeConfig && row.entry.includes(endKey))).toBe(true);
   expect(readFileSync(runtimeConfig!, "utf8")).toBe("");
 });
 

@@ -100,6 +100,15 @@ test("hook failure and invalid input fail open without capture or control fields
   const result = f.run("PostToolUse", {}, { AMEM_HOME: blocker }); expect(result.exitCode).toBe(0); contextOnly(result.stdout.toString());
 });
 
+test("hookMain accepts only the exact Codex SessionStart host argument form", async () => {
+  for (const args of [
+    ["SessionStart", "--host"],
+    ["SessionStart", "--host", "qwen"],
+    ["Stop", "--host", "codex"],
+    ["SessionStart", "--host", "codex", "extra"],
+  ]) expect(await hookMain(args)).toBe("");
+});
+
 test("private flags and secret-bearing metadata or tool input cannot enter hook capture", () => {
   const f = fixture(), secret = "sk-" + "synthetic".repeat(9);
   for (const payload of [{ private: true }, { pii: true }, { metadata: { private: true } }, { tool_input: { pii: true } }, { metadata: { api_key: secret } }, { tool_input: { command: `curl -H 'Authorization: Bearer ${secret}' https://example.invalid` } }]) {
