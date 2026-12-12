@@ -2,6 +2,27 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## 0.58.0
+
+### Added
+
+- Native Claude SessionStart (`startup` and `compact`) shows recaps from up to three recent sessions in the same project, including a recap written after that session's last Stop. It reads bounded tails of sibling transcripts for display only; `resume` stays header-only. The next Stop or SessionEnd worker stores those late recaps through each sibling's own cursor. Refs #838.
+- `docs/session-summary-host-support.md` records which non-Claude hosts can receive context at session start and which write a readable title or summary. Refs #839.
+
+### Changed
+
+- The brief picks one Recap for each of the latest three sessions that have a summary, and uses a session's Compact only when it has no Recap. It previously showed the two newest Recap or Compact rows. A Recap excerpt can use up to 480 bytes; the total brief budget is unchanged. Refs #838.
+- Stop and SessionEnd transcript metrics record wall and CPU time for each phase after the bounded worker wait. Refs #367.
+
+### Compatibility with N-1 (0.57.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated and capture rows keep their formats. The private capture brief cache adds `brief-capture-v2.json` beside `brief-capture.json`; both are derived and rebuilt by later Record, Recap or Compact writes. 0.57.0 reads and writes only `brief-capture.json`. After a 0.57.0 write, 0.58.0 reports capture coverage as `partial` until a 0.58.0 writer refreshes both files.
+- **Configuration.** Unchanged.
+- **Host API.** The host API version stays 1. `sessionStartBrief()` accepts an optional `transcript` source; existing calls need no change and use the new summary selection.
+- **MCP.** The same 12 tools with unchanged inputs; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** No command or option is added or removed. Installed Claude hooks need no new setup.
+- **Sync and doctor.** Sync is unchanged; the capture brief cache is never synced. Hook metrics gain optional transcript timing fields and keep reading older receipts.
+
 ## 0.57.0
 
 ### Added
