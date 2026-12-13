@@ -1,6 +1,6 @@
 import { noteDisplayActor } from "./memory/cli-attribution.ts";
 import { memoryDetailText, memoryRecordText, memoryScoresText, memoryTableText, PLAIN, type HumanMemoryRow, type Style } from "./memory/style.ts";
-import { RECALL_BUSY_MESSAGE, RecallBusyError, type View } from "./memory/store.ts";
+import { RECALL_BUSY_MESSAGE, readContention, type View } from "./memory/store.ts";
 import { type CapacityReport } from "./memory/capacity.ts";
 import { capacityText } from "./memory/capacity-text.ts";
 import { PlacementRealmRefusal } from "./memory/shard.ts";
@@ -178,7 +178,7 @@ export async function agentCliRead(
     if(safeProfileLockMessage(error))throw error;
     if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
     // #866: a retryable, content-free contention refusal names its cause and next step instead of read_failed.
-    if (error instanceof RecallBusyError) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);
+    if (readContention(error)) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);
     // The MCP handler deliberately uses one refusal for policy and operational guards; do not guess which occurred.
     let ambiguous = false;
     try { ambiguous = error instanceof Error && Object.getOwnPropertyDescriptor(error, "message")?.value === "memory operation unavailable"; } catch { /* An opaque error remains a generic failure. */ }

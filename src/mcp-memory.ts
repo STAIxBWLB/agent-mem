@@ -14,7 +14,7 @@ import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { type CaptureRow, type CaptureStore } from "./memory/capture.ts";
 import { openCaptureStoreIfPresent } from "./memory/capture-open.ts";
-import { hashJSON, readSelector } from "./memory/generation.ts";
+import { hashJSON, readSelector, rebindPublicPruneProfile, type BoundProfile } from "./memory/generation.ts";
 import { memoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, recordMcpGap, type PeakTracker } from "./memory/metrics.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
@@ -23,10 +23,10 @@ import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
-import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias } from "./memory/shard.ts";
+import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { MemoryStore, READ_BUDGET_MS, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -127,21 +127,40 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const closers: (() => void)[] = [release]; let closed = false;
   const close = () => { if (closed) return; closed = true; let failure: unknown; for (const closer of closers.reverse()) { try { closer(); } catch (error) { failure ??= error; } } if (failure) throw failure; };
   try {
-    const selection = readSelector(base).revision;
+    let selection = readSelector(base).revision;
     const sharded = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-    const shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
+    let shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
+    // #887: the binding follows a public-prune advance the stores follow too, proved by the same rebindPublicPruneProfile;
+    // a generation, format, placement head, alias or project-state change still refuses. Without this, every later call
+    // of a session was refused after one advance, until the client reconnected.
+    let followProfile: BoundProfile | undefined;
+    if (sharded) try { const profile = resolveShardProfile(base, { user: true }); if (profile.foreignPruneFormat) followProfile = structuredClone(profile); } catch { followProfile = undefined; }
+    const followSelector = () => {
+      const current = readSelector(base).revision;
+      if (current === selection) return;
+      const profile = followProfile;
+      if (!profile || profile.selectorRevision !== selection) return unavailable();
+      const fixed = JSON.parse(shardSelection!) as ShardedSelection;
+      rebindPublicPruneProfile(profile);
+      const next = readShardedSelection(base);
+      if (profile.selectorRevision !== current || readSelector(base).revision !== current || next.schema !== fixed.schema || next.generation !== fixed.generation
+        || next.phase !== fixed.phase || next.selectorRevision !== current) unavailable();
+      selection = current; shardSelection = JSON.stringify(next);
+    };
     // #27: the project filter covers the canonical key and every key aliased to it; the keys are fixed with the project, so a later alias change fails the guard below.
     const aliases = aliasedKeys(base, project), reconcile = aliases.length ? { canonical: project, aliases } : undefined;
     let store: MemoryStore | undefined;
     let userStore: MemoryStore | undefined;
     let placementRefusal: PlacementRealmRefusal | undefined;
     const storeOptions = { memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
+    // #887: each open waits on an index lock only within a fresh read budget, then reports read_busy.
+    const openOptions = () => ({ ...storeOptions, readDeadline: performance.now() + READ_BUDGET_MS });
     const keepStore = (opened: MemoryStore | undefined): MemoryStore | undefined => {
       if (opened) closers.push(() => opened.close());
       return opened;
     };
     try {
-      store = keepStore(sharded ? openExistingShardStore({ ...storeOptions, project }) : new MemoryStore(storeOptions));
+      store = keepStore(sharded ? openExistingShardStore({ ...openOptions(), project }) : new MemoryStore(openOptions()));
     } catch (error) {
       if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
@@ -151,7 +170,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
-        try { store = keepStore(openExistingShardStore({ ...storeOptions, project })); }
+        try { store = keepStore(openExistingShardStore({ ...openOptions(), project })); }
         catch (error) {
           if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
             || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
@@ -213,6 +232,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!permitted()) unavailable();
       if (closed) unavailable(); options.assertCurrent?.();
       release.verify();
+      if (sharded) followSelector();
       if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || readSelector(base).revision !== selection || projectState(base, project) !== "active") unavailable();
       const split = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
       if (split !== sharded || split && JSON.stringify(readShardedSelection(base)) !== shardSelection) unavailable();

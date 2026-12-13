@@ -34,7 +34,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { DEFAULT_TTL_MS, MemoryStore, RecallBusyError, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, looksSecret, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -476,8 +476,12 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
-    // #866: contention on a read is the fixed, content-free retryable read_busy message, never read_failed.
-    if (marked && error instanceof RecallBusyError) throw new RecallBusyError(error.reason);
+    // #866/#887: the one CLI contention decision, for a marked or a person read alike: the fixed, content-free retryable
+    // read_busy message, never read_failed or a raw lock error. A write's busy error keeps its own text.
+    let readCommand = false;
+    try { readCommand = markedReadOnly(parseCommand(argv)); } catch { /* usage errors keep their text */ }
+    const busy = readCommand ? readContention(error) : undefined;
+    if (busy) throw new RecallBusyError(busy.reason);
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
     if (remotePurge) throw remotePurge;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
@@ -850,7 +854,13 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const maxBytes = rawBytes === undefined ? 2048 : Number(rawBytes); if (!Number.isSafeInteger(maxBytes) || maxBytes > 8192) throw Error("brief bytes must be 1..8192");
     const project = boundProject(), base = realPath(memoryHome()), paths = repeated(argv, "--paths"), symbols = repeated(argv, "--symbols");
     if (paths.length > 150 || symbols.length > 150 || [...paths, ...symbols].some(value => value.length > 512)) throw Error("brief paths and symbols exceed the input bound");
-    const store = curatedStore(project, { deferPromotions: true });
+    // #887: brief stays fail-open: a store it cannot open within the read budget gives an unknown brief, not an error.
+    let store: MemoryStore;
+    try { store = curatedStore(project, { deferPromotions: true, readDeadline: performance.now() + READ_BUDGET_MS }); }
+    catch (error) {
+      if (!readContention(error)) throw error;
+      return options["--json"] ? JSON.stringify({ brief: "", bytes: 0, truncated: false, state: "unknown" }, null, 2) : "";
+    }
     try {
       const assertCurrent = commandBinding(base, project), repository = boundRepoRoot(policyCwd, base, project), root = repository ?? policyCwd;
       const rootConfirmed = repository !== undefined || project.startsWith("local:") && resolveAlias(base, memoryProjectKey(policyCwd)) === project;
@@ -861,7 +871,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const result = await buildIntentBrief(createIntentBriefSource(store, project),
         { project, cwd: root, repo: project, intent, paths, symbols, maxBytes, policy, policyVersion, assertCurrent, now: () => store.readNow(), stale: createRecallStalenessProbe({ cwd: root, rootConfirmed, policy }) });
       assertCurrent(); outputReady(result.items.map(view => view.id), project);
-      store.prepareCuratedBriefs([project]);
+      store.prepareCuratedBriefs([project], { bestEffort: true });
       return options["--json"] ? JSON.stringify({ brief: result.text, bytes: result.bytes, truncated: result.truncated, state: result.state }, null, 2) : result.text;
     } finally { store.close(); }
   }
@@ -2099,7 +2109,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   // Reads can trigger held-note reconciliation. Defer it unless this command is one that moves notes across the boundary (promote, sync, import, review accept), and then the configured policy decides each note.
   const readOnlyProjectCommand = goal ? ["list", "show"].includes(sub) : ["list", "search", "show", "graph"].includes(sub);
   const open = () => {
-    const project = boundProject(), opts = { ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
+    const project = boundProject(), opts = { ...(readOnlyProjectCommand ? { readDeadline: performance.now() + READ_BUDGET_MS } : {}), ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
     return readOnlyProjectCommand ? curatedStoreForRead(project, opts) : curatedStore(project, opts);
   };
   // A person's reads are unscreened. A write is screened by the configured policy, which includes the built-in secret screen.

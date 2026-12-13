@@ -3,6 +3,7 @@ export {
   MEMORY_SCHEMA, MEMORY_DB_BUSY_TIMEOUT_MS, KINDS, PROMOTED_KINDS, DEFAULT_TTL_MS, UNSETTLED_MS,
   GOAL_STATES, DEFAULT_LEASE_MS, SUGGESTED, entryId, looksSecret, extractNodes, taskKey, machineId,
   setMachineLabel, MemoryStore, buildGenerationIndex, buildPublicPruneIndex, openShardStore, summarizeRawExpiry,
+  RecallBusyError, RECALL_BUSY_MESSAGE,
   type Machine, type SearchScoreDetails, type Kind, type Tier, type Scope, type Node, type NoteEntry, type OpEntry,
   type GoalEntry, type Entry, type GoalState, type Suggested, type Suggestion, type NoteInput, type OpInput,
   type GoalInput, type Extract, type View, type VaultEntry, type RecallStateOptions, type RecallRelation,

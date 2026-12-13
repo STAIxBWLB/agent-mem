@@ -510,9 +510,9 @@
           "constructors": []
         },
         "prepareCuratedBriefs": {
-          "type": "(projects?: readonly string[] | undefined) => void",
+          "type": "(projects?: readonly string[] | undefined, options?: { bestEffort?: boolean | undefined; }) => void",
           "calls": [
-            "(projects?: readonly string[] | undefined): void"
+            "(projects?: readonly string[] | undefined, options?: { bestEffort?: boolean | undefined; }): void"
           ],
           "constructors": []
         },
@@ -2200,6 +2200,11 @@
         },
         "profile": {
           "type": "ProfileInput | undefined",
+          "calls": [],
+          "constructors": []
+        },
+        "readDeadline": {
+          "type": "number | undefined",
           "calls": [],
           "constructors": []
         },
@@ -6353,6 +6358,11 @@
         "calls": [],
         "constructors": [],
         "members": {
+          "readDeadline": {
+            "type": "number | undefined",
+            "calls": [],
+            "constructors": []
+          },
           "home": {
             "type": "string | undefined",
             "calls": [],
