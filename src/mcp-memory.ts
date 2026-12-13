@@ -125,6 +125,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   // #893: a held admission fence costs a server start at most one read budget, then reads as read_busy. Renewal and
   // release keep the lease's default wait.
   let release: ReturnType<typeof registerReaderLease>;
+  // #893: one start deadline covers admission and the initial store opens; later calls take a fresh budget each.
+  const startDeadline = performance.now() + READ_BUDGET_MS;
   try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readContention(error) ?? error; }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
@@ -185,13 +187,14 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       return opened;
     };
     try {
-      store = keepStore(sharded ? openExistingShardStore({ ...openOptions(), project }) : new MemoryStore(openOptions()));
+      const startOptions = { ...storeOptions, readDeadline: startDeadline };
+      store = keepStore(sharded ? openExistingShardStore({ ...startOptions, project }) : new MemoryStore(startOptions));
     } catch (error) {
       if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: startDeadline }));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
@@ -286,7 +289,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const finish = observeMcpPhase(base, peaks, "on-emitted");
       // #893: usage is recorded after the answer and never waits on a lock; a lost record is acceptable.
       let usage: CandidateStore;
-      try { usage = candidates(0); } catch { finish(); return; }
+      // The session guard runs first: a host that withdrew access gets no schema, prune or receipt.
+      try { guard(); usage = candidates(0); } catch { finish(); return; }
       try { for (const entryId of ids) recordMemoryUse(usage, { project, entryId, deliveryId, session }, { rendered: 1 }, { allowed: permitted, assertCurrent: guard }); }
       finally { finish(); }
     };

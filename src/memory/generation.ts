@@ -92,6 +92,7 @@ function selectorSnapshot(memoryDir: string, deadline: number): { selector?: Pro
 export function readSelector(memoryDir: string, absoluteDeadline?: number): { selector?: ProfileSelector; revision: string } {
   const deadline = Math.min(absoluteDeadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
   for (let attempt = 0; attempt < 6 && Date.now() <= deadline; attempt++) {
+    const markers = selectorMarkers(memoryDir);
     try {
       const result = selectorSnapshot(memoryDir, deadline); assertNoPublicPruneIntent(memoryDir, deadline);
       const current = readProfileJSON(join(memoryDir, "profile.json"));
@@ -100,12 +101,23 @@ export function readSelector(memoryDir: string, absoluteDeadline?: number): { se
       if (safeProfileLockMessage(error)) throw error;
       if (error instanceof SyncPlacementRuntimeError) throw profileLockRecoveryError(memoryDir) ?? error;
       if (error instanceof Error && error.message === "public prune view unavailable") throw profileLockRecoveryError(memoryDir) ?? error; // A spent wait budget is never restarted.
-      if (!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) && !lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) throw error;
+      if (!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) && !lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) {
+        // #893: a pair read torn by a writer that already finished: the markers moved, so read again within the same attempts
+        // and deadline. Stable invalid metadata still refuses.
+        if (selectorMarkers(memoryDir) !== markers) continue;
+        throw error;
+      }
       try { waitForPublicPruneWriter(memoryDir, deadline); } catch (failure) { throw profileLockRecoveryError(memoryDir) ?? failure; }
     }
   }
   const diagnostic=profileLockRecoveryError(memoryDir);if(diagnostic)throw diagnostic;
   return unavailable();
+}
+
+/** Raw bytes of the selector pair, to tell a torn read from stable metadata. Not a revision; never shown. */
+function selectorMarkers(memoryDir: string): string {
+  const raw = (name: string) => { try { return readFileSync(join(memoryDir, name)).toString("base64"); } catch (error) { return `!${(error as NodeJS.ErrnoException).code ?? "error"}`; } };
+  return `${raw("profile.json")}\n${raw("shards.json")}`;
 }
 
 export const selectorRevision = (memoryDir: string): string => readSelector(memoryDir).revision;

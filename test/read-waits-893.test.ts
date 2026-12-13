@@ -1,6 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import * as raceFs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -8,12 +9,13 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
-import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, openShardStore } from "../src/memory/store.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { shardDir } from "../src/memory/shard.ts";
-import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
 
 // #893 PR 2 (items 4, 5, 7): waits and refusals around a read. Reproductions first.
 const BOUNDED_WAIT_LIMIT_MS = 2500;
@@ -106,4 +108,65 @@ test("#893 item 4: an admission wait bounds only that registration; a nested one
   root();
   // Release kept the lease's default wait and removed its file.
   expect(readdirSync(join(h.f.home, "readers")).filter(name => name.includes(String(process.pid)))).toEqual([]);
+}, 120_000);
+
+test("#893 review 2: a held candidates.db does not delay a CLI search with a hit, its usage receipt or review list", async () => {
+  const h = await home();
+  { const c = new CandidateStore({ memoryDir: h.f.home }); c.close(); }
+  const release = h.hold(join(h.f.home, "candidates.db"));
+  try {
+    let rendered: (() => boolean) | undefined, ids: readonly string[] = [];
+    const started = performance.now();
+    const out = await runCli(["search", "inventory", "--json"], { cwd: h.cwd, env: {}, stdinTTY: true, onOutputReady: receipt => { rendered = receipt.rendered; ids = receipt.ids; } });
+    expect(ids.length).toBeGreaterThan(0); expect(out.length).toBeGreaterThan(0);
+    // The real receipt callback: no wait, and a lost receipt is reported as not recorded.
+    expect(rendered!()).toBe(false);
+    expect(performance.now() - started).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+    for (const marked of [false, true]) {
+      const r = await h.cli(["review", "list", "--json"], marked);
+      expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+      if (!r.ok) expect(r.out).toContain("[cause: read_busy]");
+    }
+  } finally { release(); }
+}, 120_000);
+
+test("#893 review 3: usage after an answer is dropped, without opening candidates.db, once the host withdraws access", async () => {
+  const h = await home(); let allowed = true;
+  rmSync(join(h.f.home, "candidates.db"), { force: true });
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project, allowed: () => allowed });
+  try {
+    const value = await mcp.tools.amem_search({ query: "inventory", limit: 1 });
+    expect(JSON.stringify(value)).toContain("inventory");
+    allowed = false;
+    mcp.onEmitted("amem_search", 1, value);
+    expect(existsSync(join(h.f.home, "candidates.db"))).toBe(false);
+  } finally { mcp.close(); }
+}, 120_000);
+
+test("#893 review 5: a plan file named like a lock error keeps its own refusal, as a person and marked", async () => {
+  const h = await home();
+  for (const env of [{}, { CLAUDECODE: "1" }] as Record<string, string>[]) {
+    const out = await runCli(["spool", "replay", "--apply", "--plan", "SQLITE_BUSY.json"], { cwd: h.cwd, env, stdinTTY: true }).then(() => "answered", (error: Error) => error.message);
+    expect(out).not.toBe(CALL_BUSY_MESSAGE); expect(out).not.toContain("part of it may have been saved");
+  }
+}, 120_000);
+
+test("#893 review 6: a session start spends one read budget across admission and its first store open", async () => {
+  const h = await home();
+  // The project's index put behind its log, as a raw writer leaves it, with BEGIN IMMEDIATE held: the open must wait.
+  const index = join(shardDir(h.f.home, h.project), indexFileName(true)), kept = join(h.cwd, "kept.db"); copyFileSync(index, kept);
+  { const w = openShardStore({ memoryDir: h.f.home, project: h.project, deferPromotions: true }); try { w.note(note("a later inventory note for the index", h.project)); } finally { w.close(); } }
+  copyFileSync(kept, index);
+  const release = h.hold(index);
+  const original = raceFs.mkdirSync; let slowed = false;
+  const spy = spyOn(raceFs, "mkdirSync").mockImplementation(((...args: Parameters<typeof original>) => {
+    if (!slowed && args[0] === h.f.home) { slowed = true; const until = performance.now() + 400; while (performance.now() < until) { /* admission is slow */ } }
+    return Reflect.apply(original, raceFs, args);
+  }) as typeof original);
+  const started = performance.now();
+  try {
+    try { createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project }).close(); } catch (error) { expect(failureText(error)).toBe(RECALL_BUSY_MESSAGE); }
+  } finally { spy.mockRestore(); release(); }
+  expect(slowed).toBe(true);
+  expect(performance.now() - started).toBeLessThan(800);
 }, 120_000);

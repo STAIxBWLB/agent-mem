@@ -851,7 +851,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const base = realPath(memoryHome()), assertCurrent = commandBinding(base, project), deliveryId = `cli:${randomUUID()}`, selected = [...new Set(ids)].slice(0, 256);
     context.onOutputReady({ project, ids: selected, rendered: () => {
       let candidates: CandidateStore | undefined;
-      try { assertCurrent(); candidates = new CandidateStore({ memoryDir: base }); let known = true;
+      // #893: the usage receipt follows emitted output and never waits on a lock; a lost receipt is acceptable.
+      try { assertCurrent(); candidates = new CandidateStore({ memoryDir: base, busyTimeoutMs: 0 }); let known = true;
         for (const entryId of selected) known = recordMemoryUse(candidates, { project, entryId, deliveryId }, { rendered: 1 }, { assertCurrent }) && known;
         return known;
       } catch { return false; } finally { try { candidates?.close(); } catch { /* optional telemetry cannot fail emitted output */ } }
@@ -1429,7 +1430,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const { ModelReviewStore, assertReviewImportFloor, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
     if (sub === "import") assertReviewImportFloor(memoryHome());
-    const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore(aliases.length ? { reconcile: { canonical: project, aliases } } : {});
+    const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore({
+      // #893: the display-only listing waits within the read budget; accept, decide, walk and import keep the default wait.
+      ...(sub === "list" ? { busyTimeoutMs: READ_BUDGET_MS } : {}),
+      ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
     let overlapStore: MemoryStore | undefined;
     let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
     const recordKindLabelFailure = async (candidateId: string, outcome: "accepted" | "rejected"): Promise<number> => {

@@ -293,7 +293,12 @@ export class CallBusyError extends Error {
 export function rawStoreLock(error: unknown): boolean {
   if (!(error instanceof Error) || error instanceof RecallBusyError) return false;
   if (error.constructor !== Error && error.name !== "SQLiteError") return false;
-  return readContention(error) !== undefined;
+  // SQLite's own identity or code only, also as a cause: a message that merely contains the words (a file name) is no lock.
+  for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)/.test(code)) return true;
+  }
+  return false;
 }
 export class RecallBusyError extends Error {
   readonly cause = "read_busy" as const;
