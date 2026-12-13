@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { canonicalJSON, hashJSON } from "./generation.ts";
 import { mutationDatabase } from "./mutation.ts";
-import { canonicalPath } from "./platform.ts";
+import { canonicalPath, realPath } from "./platform.ts";
 import { looksSecret } from "./screen.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { ensureShardDescriptor, resolveAlias, shardDir } from "./shard.ts";
@@ -43,6 +43,15 @@ function regular(path: string, directory = false): void {
     const stat = lstatSync(path);
     if (stat.isSymbolicLink() || !(directory ? stat.isDirectory() : stat.isFile())) throw new Error("work log path is invalid");
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+}
+interface WorkDirIdentity { path: string; dev: number; ino: number }
+function workDirIdentity(dir: string): WorkDirIdentity {
+  const stat = lstatSync(dir);
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    // refusal-by-design: operator-knowledge reopen the WorkListStore only after its project work directory is regular and present.
+    throw new Error("work-list directory unavailable");
+  }
+  return { path: realPath(dir), dev: stat.dev, ino: stat.ino };
 }
 function fieldsOf(input: unknown): WorkListFields {
   if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length > 64 || Object.keys(input).length === 0) return invalid();
@@ -186,8 +195,9 @@ export class WorkListStore {
   readonly dir: string;
   readonly project: string;
   private readonly base: string;
-  private readonly db: Database;
-  private readonly mutation: Database;
+  private db: Database;
+  private mutation: Database;
+  private directoryIdentity: WorkDirIdentity | undefined;
   private readonly machine: string;
   private readonly policy: WorkListPolicy;
   private readonly now: () => number;
@@ -232,6 +242,7 @@ export class WorkListStore {
       mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
     }
     if (!this.ephemeral && (lstatSync(this.dir).isSymbolicLink() || lstatSync(join(this.dir, "log")).isSymbolicLink())) throw new Error("work log directory is invalid");
+    if (!this.ephemeral) this.directoryIdentity = workDirIdentity(this.dir);
     this.checkBudget();
     this.machine = machineId(base).id;
     this.policy = options.policy; this.briefPolicyOptions = options.briefPolicyOptions; this.now = options.now ?? Date.now;
@@ -242,46 +253,7 @@ export class WorkListStore {
       this.checkBudget();
       this.db = openedDb = this.ephemeral ? new Database(":memory:") : new Database(join(this.dir, "index.db"), { create: true });
       if (!this.ephemeral) chmodSync(join(this.dir, "index.db"), 0o600);
-      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); boundWal(this.db);
-      const needsSetup = (): boolean => {
-        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
-        const operations = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-        const heads = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
-        const indexes = this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[];
-        return mode?.toLowerCase() !== "wal" || !["id", "at", "machine", "payload", "receipt", "position", "replay"].every(name => operations.some(column => column.name === name))
-          || !["file", "bytes", "hash"].every(name => heads.some(column => column.name === name))
-          || !indexes.some(index => index.name === "work_receipts") || !indexes.some(index => index.name === "work_replay");
-      };
-      // The separate existing mutation lock serializes first-open WAL/schema setup. Without it, two first writers can
-      // both open index.db and SQLite can return SQLITE_BUSY while they race to enable WAL, before append serialization begins.
-      if (needsSetup()) this.mutation.transaction(() => {
-        if (!needsSetup()) return;
-        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
-        if (mode?.toLowerCase() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
-        // The index is disposable. An older derived schema is replayed without changing a log row.
-        this.checkBudget();
-        const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-        const headColumns = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
-        const opsNeedRebuild = columns.length > 0 && !["id", "at", "machine", "payload", "receipt", "position"].every(name => columns.some(column => column.name === name));
-        const headsNeedRebuild = headColumns.length > 0 && !["file", "bytes", "hash"].every(name => headColumns.some(column => column.name === name));
-        const tablePresenceDiffers = Boolean(columns.length) !== Boolean(headColumns.length);
-        if (opsNeedRebuild || headsNeedRebuild || tablePresenceDiffers) { this.db.run("DROP TABLE IF EXISTS work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
-        this.db.run("CREATE TABLE IF NOT EXISTS work_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT, position INTEGER NOT NULL, replay TEXT NOT NULL DEFAULT '')");
-        this.db.run("CREATE INDEX IF NOT EXISTS work_receipts ON work_ops(receipt)");
-        this.db.run("CREATE TABLE IF NOT EXISTS work_heads (file TEXT PRIMARY KEY, bytes INTEGER NOT NULL, hash TEXT NOT NULL)");
-        // Take the write transaction only when the replay column or its index is missing, so an ordinary open never
-        // waits on another process's refresh or rebuild (#383). The check repeats inside the transaction.
-        const migrated = () => (this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[]).some(column => column.name === "replay")
-          && (this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[]).some(index => index.name === "work_replay");
-        this.checkBudget();
-        if (!migrated()) this.db.transaction(() => {
-          this.checkBudget();
-          const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-          if (!columns.some(column => column.name === "replay")) this.db.run("ALTER TABLE work_ops ADD COLUMN replay TEXT NOT NULL DEFAULT ''");
-          this.db.run("CREATE INDEX IF NOT EXISTS work_replay ON work_ops(replay)");
-        }).immediate();
-        this.checkBudget();
-      }).immediate();
+      this.initializeIndex();
       for (const alias of options.exact === true ? [] : options.aliases ?? []) {
         this.checkBudget();
         if (alias === this.project || !existsSync(join(shardDir(base, alias), "work", "log"))) continue;
@@ -298,6 +270,101 @@ export class WorkListStore {
     preparedWriters.set(this, prepared => this.appendPrepared(prepared));
   }
 
+  private initializeIndex(): void {
+    this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); boundWal(this.db);
+    const needsSetup = (): boolean => {
+      const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+      const operations = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+      const heads = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+      const indexes = this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[];
+      return mode?.toLowerCase() !== "wal" || !["id", "at", "machine", "payload", "receipt", "position", "replay"].every(name => operations.some(column => column.name === name))
+        || !["file", "bytes", "hash"].every(name => heads.some(column => column.name === name))
+        || !indexes.some(index => index.name === "work_receipts") || !indexes.some(index => index.name === "work_replay");
+    };
+    // The separate existing mutation lock serializes first-open WAL/schema setup. Without it, two first writers can
+    // both open index.db and SQLite can return SQLITE_BUSY while they race to enable WAL, before append serialization begins.
+    if (needsSetup()) this.mutation.transaction(() => {
+      if (!needsSetup()) return;
+      const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+      if (mode?.toLowerCase() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
+      // The index is disposable. An older derived schema is replayed without changing a log row.
+      this.checkBudget();
+      const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+      const headColumns = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+      const opsNeedRebuild = columns.length > 0 && !["id", "at", "machine", "payload", "receipt", "position"].every(name => columns.some(column => column.name === name));
+      const headsNeedRebuild = headColumns.length > 0 && !["file", "bytes", "hash"].every(name => headColumns.some(column => column.name === name));
+      const tablePresenceDiffers = Boolean(columns.length) !== Boolean(headColumns.length);
+      if (opsNeedRebuild || headsNeedRebuild || tablePresenceDiffers) { this.db.run("DROP TABLE IF EXISTS work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
+      this.db.run("CREATE TABLE IF NOT EXISTS work_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT, position INTEGER NOT NULL, replay TEXT NOT NULL DEFAULT '')");
+      this.db.run("CREATE INDEX IF NOT EXISTS work_receipts ON work_ops(receipt)");
+      this.db.run("CREATE TABLE IF NOT EXISTS work_heads (file TEXT PRIMARY KEY, bytes INTEGER NOT NULL, hash TEXT NOT NULL)");
+      // Take the write transaction only when the replay column or its index is missing, so an ordinary open never
+      // waits on another process's refresh or rebuild (#383). The check repeats inside the transaction.
+      const migrated = () => (this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[]).some(column => column.name === "replay")
+        && (this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[]).some(index => index.name === "work_replay");
+      this.checkBudget();
+      if (!migrated()) this.db.transaction(() => {
+        this.checkBudget();
+        const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+        if (!columns.some(column => column.name === "replay")) this.db.run("ALTER TABLE work_ops ADD COLUMN replay TEXT NOT NULL DEFAULT ''");
+        this.db.run("CREATE INDEX IF NOT EXISTS work_replay ON work_ops(replay)");
+      }).immediate();
+      this.checkBudget();
+    }).immediate();
+  }
+
+  private directoryMatches(): boolean {
+    if (this.ephemeral || !this.directoryIdentity) return true;
+    try {
+      const current = workDirIdentity(this.dir);
+      return current.path === this.directoryIdentity.path && current.dev === this.directoryIdentity.dev && current.ino === this.directoryIdentity.ino;
+    } catch { return false; }
+  }
+
+  /** Rebind to a replacement work directory only after the old lock transaction has rolled back. */
+  private reopenChangedDirectory(): void {
+    if (this.ephemeral) {
+      // refusal-by-design: operator-knowledge reopen the store from the current project shard before retrying a work-list operation.
+      throw new Error("work-list directory changed; reopen the store");
+    }
+    let identity: WorkDirIdentity;
+    const mutationFile = join(this.dir, "mutation-lock.db"), indexFile = join(this.dir, "index.db");
+    try {
+      identity = workDirIdentity(this.dir);
+      const log = lstatSync(join(this.dir, "log"));
+      for (const path of [mutationFile, indexFile]) {
+        const stat = lstatSync(path);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+          // refusal-by-design: operator-knowledge restore a regular work database, then reopen the store from the current project shard.
+          throw new Error("replacement database is not a regular file");
+        }
+      }
+      if (log.isSymbolicLink() || !log.isDirectory()) {
+        // refusal-by-design: operator-knowledge restore the project's work/log directory, then reopen the store.
+        throw new Error("replacement work log is unavailable");
+      }
+    } catch (error) {
+      // refusal-by-design: operator-knowledge restore the current project shard, then retry the work-list operation with a new store.
+      throw new Error("work-list directory changed; reopen the store", { cause: error });
+    }
+    for (const close of [...this.readers]) close();
+    try { this.db.close(); } catch { /* the path identity already changed; do not mutate the moved index */ }
+    try { this.mutation.close(); } catch { /* the path identity already changed; do not mutate the moved lock */ }
+    let mutation: Database | undefined, db: Database | undefined;
+    try {
+      mutation = new Database(mutationFile, { readwrite: true, create: false });
+      mutation.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
+      db = new Database(indexFile, { readwrite: true, create: false });
+      this.mutation = mutation; this.db = db; this.directoryIdentity = identity;
+      this.initializeIndex();
+    } catch (error) {
+      try { db?.close(); } catch { /* preserve the open failure */ }
+      try { mutation?.close(); } catch { /* preserve the open failure */ }
+      // refusal-by-design: operator-knowledge restore the current project shard, then retry the work-list operation with a new store.
+      throw new Error("work-list directory changed; reopen the store", { cause: error });
+    }
+  }
+
   private checkBudget(): void {
     if (this.timeRemaining) {
       const remaining = this.timeRemaining();
@@ -309,15 +376,36 @@ export class WorkListStore {
     if (this.closed) return;
     this.closed = true;
     let failure: unknown;
-    for (const close of [...this.readers, () => { if (!this.ephemeral) truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
+    for (const close of [...this.readers, () => { if (!this.ephemeral && this.directoryMatches()) truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
       try { close(); } catch (error) { failure ??= error; }
     }
     if (failure !== undefined) throw failure;
   }
   private locked<T>(run: () => T): T {
     if (this.closed) throw new Error("work-list store is closed");
-    this.checkBudget();
-    return this.mutation.transaction(() => { const result = run(); this.checkBudget(); return result; }).immediate();
+    for (let attempt = 0; ; attempt++) {
+      this.checkBudget();
+      let started = false;
+      try {
+        return this.mutation.transaction(() => {
+          if (!this.directoryMatches()) {
+            // refusal-by-design: operator-knowledge re-open the store after its project work directory is replaced.
+            throw new Error("work-list directory changed before operation");
+          }
+          started = true;
+          const result = run();
+          if (!this.directoryMatches()) {
+            // refusal-by-design: operator-knowledge re-open the store after its project work directory changes during an operation.
+            throw new Error("work-list directory changed during operation; reopen the store");
+          }
+          this.checkBudget();
+          return result;
+        }).immediate();
+      } catch (error) {
+        if (!started && attempt === 0 && !this.directoryMatches()) { this.reopenChangedDirectory(); continue; }
+        throw error;
+      }
+    }
   }
   private decode(text: string): WorkRow {
     try {
