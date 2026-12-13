@@ -43,7 +43,7 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
     ({ text: "capture rows were dropped recently", next: ["amem doctor --json"] }),
   "pending hook spool needs attention: capture can be dropped when both tiers fill; supported orphan recovery is pending": () =>
     ({ text: "the hook spool is nearly full; capture is dropped when both tiers fill", next: [] }),
-  "sync has failed repeatedly; amem sync --force shows why": () => ({ text: "sync has failed 3 or more times in a row", next: ["amem sync --force"] }),
+  "sync has failed repeatedly. Run amem sync to retry now.": () => ({ text: "sync has failed 3 or more times in a row", next: ["amem sync"] }),
   "no recent successful sync: run amem sync": () => ({ text: "no recent successful sync", next: ["amem sync"] }),
   "run amem review walk": section => ({ text: `${section.dueWithin7Days} candidates expire within 7 days`, next: ["amem review walk"] }),
 };
