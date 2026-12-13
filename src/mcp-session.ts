@@ -50,7 +50,7 @@ export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
   if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
   // #887: the one MCP contention decision, from positive evidence only (store.ts readContention). The read tools'
-  // wrapper turns a lock into RecallBusyError; any other tool that meets a lock gets the text that nothing was stored.
+  // wrapper turns a lock into RecallBusyError; the other tools' wrapper turns their locks into McpCallBusyError, whose text says the call did not finish and part of it may have been saved.
   if (error instanceof McpCallBusyError) return MCP_WRITE_BUSY_MESSAGE;
   if (readContention(error)) return RECALL_BUSY_MESSAGE;
   if (error instanceof SessionCapacityError) return "MCP backend is closing or at capacity. Retry when the backend is available.";

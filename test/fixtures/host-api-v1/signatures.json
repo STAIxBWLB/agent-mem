@@ -1196,6 +1196,45 @@
       ],
       "constructors": []
     },
+    "RecallBusyError": {
+      "type": "typeof RecallBusyError",
+      "calls": [],
+      "constructors": [
+        "(reason: string): RecallBusyError"
+      ],
+      "members": {
+        "cause": {
+          "type": "\"read_busy\"",
+          "calls": [],
+          "constructors": []
+        },
+        "message": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "name": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "reason": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "stack": {
+          "type": "string | undefined",
+          "calls": [],
+          "constructors": []
+        }
+      }
+    },
+    "RECALL_BUSY_MESSAGE": {
+      "type": "\"Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.\"",
+      "calls": [],
+      "constructors": []
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],
