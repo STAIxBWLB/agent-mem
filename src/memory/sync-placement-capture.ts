@@ -395,17 +395,23 @@ function capture(home: string, port: PlacementCapturePort, selected?: readonly P
   const attestation = memoryPolicySnapshot(port.attest()) ?? fail(), policyVersion = port.policyVersion?.();
   if (port.policyVersion && typeof policyVersion !== "string") fail();
   const source = sourcePreview(home, selected, pending, policyVersion, ownerProof);
-  return captureFromSource(port, source, attestation, policyVersion);
+  return captureFromSource(port, source, attestation, policyVersion).snapshot;
 }
-function captureFromSource(port: PlacementCapturePort, source: PlacementSourcePreview, attestation: ReturnType<PlacementCapturePort["attest"]>, policyVersion: string | undefined): Omit<PlacementCapture, "assertCurrent"> {
+
+type WriterAttestation = ReturnType<PlacementCapturePort["attest"]>;
+interface TransportCapture extends PlacementCapture {
+  /** Only the detached measurement just checked by the transport in this same synchronous proof. */
+  assertTransportUnchanged(measured: WriterAttestation): void;
+}
+function captureFromSource(port: PlacementCapturePort, source: PlacementSourcePreview, attestation: WriterAttestation, policyVersion: string | undefined) {
   const context: SyncPlacementActivationContext = { ...source.base, writers: attestation.writers, legacySyncQuiesced: attestation.legacySyncQuiesced };
   const validated = planSyncPlacementActivation(context, "0".repeat(64));
   context.writers = validated.writers; context.realms = validated.realms;
   const writerInventory=source.activeHead&&writerInventoryEvidence(source.home,source.activeHead)?readEffectiveSyncPlacementWriters(source.home):undefined;
   if(writerInventory&&canonicalJSON(context.writers)!==canonicalJSON(writerInventory.writers))fail();
-  const assertUnchanged = () => {
+  const check = (read: PlacementCapturePort["attest"]) => {
     try {
-      const currentAttestation = memoryPolicySnapshot(port.attest()), currentVersion = port.policyVersion?.();
+      const currentAttestation = memoryPolicySnapshot(read()), currentVersion = port.policyVersion?.();
       if (!currentAttestation) fail();
       const checked = planSyncPlacementActivation({ ...context, writers: currentAttestation.writers, legacySyncQuiesced: currentAttestation.legacySyncQuiesced }, "0".repeat(64));
       if (canonicalJSON(checked.writers) !== canonicalJSON(context.writers) || currentVersion !== policyVersion) fail();
@@ -414,9 +420,10 @@ function captureFromSource(port: PlacementCapturePort, source: PlacementSourcePr
       source.assertSourcesUnchanged();
     } catch { fail(); }
   };
-  return { home: source.home, context, assertUnchanged, ...(source.activeHead ? { activeHead: source.activeHead } : {}),
+  const snapshot = { home: source.home, context, assertUnchanged: () => check(() => port.attest()), ...(source.activeHead ? { activeHead: source.activeHead } : {}),
     ...(writerInventory?{writerInventory}:{}),markerHash: source.markerHash, fingerprint: hashJSON({ context, markerHash: source.markerHash,...(writerInventory?.revisionSequence?{writerRevisionHash:writerInventory.revisionHash}:{}) }), directories: source.directories,
     prefixes: source.prefixes, rows: source.rows, specialRows: source.specialRows, sourceRowsByRealm: source.sourceRowsByRealm };
+  return { snapshot, assertTransportUnchanged: (measured: WriterAttestation) => check(() => measured) };
 }
 
 function captureInput(selected: readonly PlacementRealm[] | undefined, pendingInput: readonly PlacementPendingSource[]) {
@@ -450,13 +457,13 @@ export function captureSyncPlacementContext(home: string, port: PlacementCapture
   } catch (error) { return captureFailure(error); }
 }
 /** Transport-only cooperative capture; host callbacks and the synchronous activation API remain unchanged. */
-export async function captureSyncPlacementContextAsync(home: string, port: PlacementCapturePort, selected?: readonly PlacementRealm[], pendingInput: readonly PlacementPendingSource[] = []): Promise<PlacementCapture> {
+export async function captureSyncPlacementContextAsync(home: string, port: PlacementCapturePort, selected?: readonly PlacementRealm[], pendingInput: readonly PlacementPendingSource[] = []): Promise<TransportCapture> {
   try {
     const { selection, pending } = captureInput(selected, pendingInput), attestation = memoryPolicySnapshot(port.attest()) ?? fail(), policyVersion = port.policyVersion?.();
     if (port.policyVersion && typeof policyVersion !== "string") fail();
     const source = await sourcePreviewAsync(home, selection, pending, policyVersion);
-    const before = captureFromSource(port, source, attestation, policyVersion);
-    return { ...before, assertCurrent: () => { try { if (capture(home, port, selection, pending).fingerprint !== before.fingerprint) fail(); } catch { fail(); } } };
+    const { snapshot: before, assertTransportUnchanged } = captureFromSource(port, source, attestation, policyVersion);
+    return { ...before, assertTransportUnchanged, assertCurrent: () => { try { if (capture(home, port, selection, pending).fingerprint !== before.fingerprint) fail(); } catch { fail(); } } };
   } catch (error) { return captureFailure(error); }
 }
 

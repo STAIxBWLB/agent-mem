@@ -19,7 +19,7 @@ import { memoryPolicySnapshot } from "./policy.ts";
 import { outboundPolicyEvaluator, rowScreenIdentity } from "./sync-screen.ts";
 import { readActivePlacementBinding, withPlacementFenceMemo } from "./sync-placement-active.ts";
 import { readPlacementRuntimeMarkers, readPlacementRuntimeMarkerSnapshots } from "./sync-placement-guard.ts";
-import { captureSyncPlacementContextAsync, placementCaptureContextHash, previewSyncPlacementSources, type PlacementCapture, type PlacementPendingSource } from "./sync-placement-capture.ts";
+import { captureSyncPlacementContextAsync, placementCaptureContextHash, previewSyncPlacementSources, type PlacementPendingSource } from "./sync-placement-capture.ts";
 import { readEffectiveSyncPlacementWriters, type EffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { SharedWriterRevisionError } from "./sync-placement-writer-revision-format.ts";
 import { types } from "node:util";
@@ -252,7 +252,7 @@ class PlacementTransport {
   readonly store: MemoryStore; readonly opts: SyncOptions; readonly phase?: Phase; readonly testOnlyError?: (error:unknown)=>void; readonly home: string; readonly root: string; readonly cache: string;
   readonly releases: (() => void)[] = []; readonly temporary: string[] = []; readonly refs: string[] = [];
   releaseCurated?: () => void;
-  targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: PlacementCapture;
+  targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: Awaited<ReturnType<typeof captureSyncPlacementContextAsync>>;
   machineId = ""; url = ""; revision = ""; accepted = false; factual = false; attempted = false; lastPolicyCheckUnixMs?: number; lastPolicyHash?: string; policyCheckSource?: "live"|"durable-intent"; attemptHash?: string;
   evaluator?: ReturnType<typeof outboundPolicyEvaluator>; applications?: ShardSyncApplications; current?: Materialized; recovered = false;
   writerInventory?:EffectiveSyncPlacementWriters;
@@ -270,13 +270,14 @@ class PlacementTransport {
   private assertRebind(): void {
     if (this.rebind && readSuccessorRebind(this.home, this.epochHash)?.seal !== this.rebind.seal) refuse("source-selection");
   }
-  attest(): void {
+  attest() {
     if (!this.opts.placementAttestation || this.opts.screen && !this.opts.policyVersion) refuse("policy");
     const value = memoryPolicySnapshot(this.opts.placementAttestation());
     if (!value || value.legacySyncQuiesced !== true || !Array.isArray(value.writers)) refuse("writer-pin");
     const writers = [...value.writers].sort((a,b) => a.writerId.localeCompare(b.writerId));
     if(!this.writerInventory||canonicalJSON(writers)!==canonicalJSON(this.writerInventory.writers))refuse("writer-pin");
     this.writerInventory.assertCurrent();
+    return value;
   }
   metadata(): void {
     this.assertRebind();
@@ -300,7 +301,11 @@ class PlacementTransport {
     if (this.factual) { this.progress?.alive(); return; }
     if (this.opts.signal?.aborted) refuse();
     if (complete) {
-      this.provedAt = undefined; this.attest(); this.capture?.assertUnchanged(); this.provedAt = this.clock();
+      this.provedAt = undefined;
+      // #878: a single fresh observation for both writer sets. No yield or effect between the two comparisons.
+      const measured = this.attest();
+      this.capture?.assertTransportUnchanged(measured);
+      this.provedAt = this.clock();
       if(this.capture){this.lastPolicyHash=this.capture.context.policyHash;this.lastPolicyCheckUnixMs=Date.now();this.policyCheckSource="live";}
     }
     // The host policy version is a cheap callback: compare it on every check, not only on complete proofs.

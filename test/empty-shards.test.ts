@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -9,6 +9,7 @@ import { FORMATS_FILE } from "../src/memory/formats.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
+import { WorkListStore } from "../src/memory/work-lists.ts";
 
 // #778: retirement runs against a temporary memory home only.
 const roots: string[] = [];
@@ -25,6 +26,21 @@ function age(dir: string, ms: number) {
   const visit = (path: string) => { for (const entry of readdirSync(path, { withFileTypes: true })) { const full = join(path, entry.name); if (entry.isDirectory()) visit(full); utimesSync(full, when, when); } utimesSync(path, when, when); };
   visit(dir);
 }
+function treeBytes(dir: string): Array<[string, string]> {
+  const files: Array<[string, string]> = [];
+  const walk = (path: string, prefix = "") => {
+    for (const entry of readdirSync(path, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name, full = join(path, entry.name);
+      if (entry.isDirectory()) walk(full, relative);
+      else if (!/(?:-wal|-shm)$/.test(entry.name)) files.push([relative, readFileSync(full).toString("base64")]);
+    }
+  };
+  walk(dir); return files;
+}
+
+function work(base: string, project: string): WorkListStore {
+  return new WorkListStore({ base, project, policy: () => true });
+}
 
 test("#778: preview changes nothing; --confirm removes only empty idle local-key shards", () => {
   const base = home();
@@ -35,7 +51,11 @@ test("#778: preview changes nothing; --confirm removes only empty idle local-key
   const preview = retireEmptyShards(base);
   expect(preview.dryRun).toBe(true);
   expect(preview.candidates.map(row => row.hash)).toEqual([shardKeyHash("launch@0000aaaa")]);
-  expect(preview.skipped).toEqual([{ hash: shardKeyHash("spool@0000eeee"), reason: "pending spool" }]);
+  expect(preview.skipped).toHaveLength(2);
+  expect(preview.skipped).toEqual(expect.arrayContaining([
+    { hash: shardKeyHash("notes@0000dddd"), reason: "unknown file" },
+    { hash: shardKeyHash("spool@0000eeee"), reason: "pending spool" },
+  ]));
   expect(JSON.stringify(preview)).not.toContain("launch@");
   for (const dir of [empty, full, recent, named, curated, spooled]) expect(existsSync(dir)).toBe(true);
   const applied = retireEmptyShards(base, { confirm: true });
@@ -169,6 +189,128 @@ test("#778: a pending purge or a too-new capture floor refuses preview, retireme
   expect(() => retireEmptyShards(base, { confirm: true, now: later })).toThrow("format floor");
   expect(existsSync(join(dir, "project.json"))).toBe(true);
   expect(tombstones()).toEqual(before);
+});
+
+test("#863 S2: empty work-only shards retire without a machine directory; any work-log byte keeps them", async () => {
+  const base = home(), key = "work@0000cccd", store = work(base, key), dir = store.dir;
+  store.close();
+  const segment = join(dir, "log", "0123456789abcdef.jsonl");
+  writeFileSync(segment, "");
+  age(shardDir(base, key), 2 * DAY);
+  const preview = retireEmptyShards(base);
+  expect(preview.candidates).toEqual([{ hash: shardKeyHash(key), bytes: expect.any(Number) }]);
+  writeFileSync(segment, "{malformed\n"); age(shardDir(base, key), 2 * DAY);
+  const refused = retireEmptyShards(base, { confirm: true });
+  expect(refused.retired).toEqual([]);
+  expect(refused.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "work log data" });
+  expect(existsSync(join(shardDir(base, key), "machine"))).toBe(false);
+  expect(existsSync(segment)).toBe(true);
+  rmSync(segment); age(shardDir(base, key), 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+  expect(swept.removed).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  expect(swept.removed.find(row => row.hash === shardKeyHash(key))!.bytes).toBeGreaterThan(0);
+  expect(existsSync(shardDir(base, key))).toBe(false);
+});
+
+test("#863 S2: an empty log cannot hide operations retained in the work index", async () => {
+  const base = home(), key = "index@0000cdcd", store = work(base, key), dir = store.dir;
+  await store.write("list", { status: "todo" });
+  store.close();
+  const segment = join(dir, "log", readdirSync(join(dir, "log"))[0]!);
+  writeFileSync(segment, "");
+  const machine = readdirSync(join(shardDir(base, key), "machine"))[0]!;
+  rmSync(join(shardDir(base, key), "machine", machine, "brief-work.json"), { force: true });
+  age(shardDir(base, key), 2 * DAY);
+  const result = retireEmptyShards(base, { confirm: true });
+  expect(result.retired).toEqual([]);
+  expect(result.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "not empty" });
+  expect(existsSync(segment)).toBe(true);
+});
+
+test("#863 S2: work-log bytes added at the rename seam and during grace are restored", () => {
+  const base = home(), key = "latework@0000dede", store = work(base, key), dir = shardDir(base, key), workDir = store.dir;
+  store.close(); age(dir, 2 * DAY);
+  const segment = join(workDir, "log", "0123456789abcdef.jsonl");
+  const raced = retireEmptyShards(base, { confirm: true, beforeRename: () => writeFileSync(segment, "x") });
+  expect(raced.retired).toEqual([]);
+  expect(raced.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "busy" });
+  expect(existsSync(dir)).toBe(true);
+  rmSync(segment); age(dir, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toHaveLength(1);
+  const tombstone = join(base, "retired-shards", readdirSync(join(base, "retired-shards"))[0]!);
+  writeFileSync(join(tombstone, "work", "log", "0123456789abcdef.jsonl"), "malformed\n");
+  const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+  expect(swept.removed).toEqual([]);
+  expect(swept.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "restored" });
+  expect(readFileSync(join(dir, "work", "log", "0123456789abcdef.jsonl"), "utf8")).toBe("malformed\n");
+});
+
+test("#863 S2: an idle WorkListStore in another process keeps the shard busy without changing durable bytes", async () => {
+  const base = home(), key = "held@0000ddde", dir = shard(base, key), ready = join(base, "holder-ready");
+  const moduleUrl = new URL("../src/memory/work-lists.ts", import.meta.url).href;
+  const script = `import { writeFileSync } from "node:fs"; const { WorkListStore } = await import(${JSON.stringify(moduleUrl)}); const store = new WorkListStore({ base: ${JSON.stringify(base)}, project: ${JSON.stringify(key)}, policy: () => true }); writeFileSync(${JSON.stringify(ready)}, "ready"); await new Promise(resolve => process.stdin.once("data", resolve)); store.close();`;
+  const child = Bun.spawn([process.execPath, "--eval", script], { stdin: "pipe", stdout: "ignore", stderr: "pipe" });
+  try {
+    const deadline = Date.now() + 5_000;
+    while (!existsSync(ready) && Date.now() < deadline) await Bun.sleep(10);
+    expect(existsSync(ready)).toBe(true);
+    age(dir, 2 * DAY);
+    const before = treeBytes(dir);
+    const held = retireEmptyShards(base, { confirm: true });
+    expect(held.retired).toEqual([]);
+    expect(held.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "busy" });
+    // SQLite transient WAL/shm lock metadata changes while the exclusive claim is attempted; durable files stay byte-identical.
+    expect(treeBytes(dir)).toEqual(before);
+    const index = new Database(join(dir, "work", "index.db"), { readonly: true });
+    try { expect(index.query("SELECT 1 FROM work_ops LIMIT 1").get()).toBeNull(); } finally { index.close(); }
+    child.stdin.write("close\n"); child.stdin.end();
+    expect(await child.exited).toBe(0);
+    age(dir, 2 * DAY);
+    expect(retireEmptyShards(base, { confirm: true }).retired).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+    expect(existsSync(dir)).toBe(false);
+  } finally {
+    if (child.exitCode === null) { child.kill("SIGKILL"); await child.exited; }
+  }
+});
+
+test("#863 S2: a store surviving directory replacement reopens against the live shard before writing", async () => {
+  const base = home(), key = "replace@0000eeef", old = work(base, key), oldDir = old.dir;
+  const moved = `${oldDir}-moved`;
+  renameSync(oldDir, moved);
+  const replacement = work(base, key);
+  try {
+    const result = await old.write("live", { status: "todo", detail: "written after replacement" });
+    expect(result.already).toBe(false);
+    const liveLog = join(oldDir, "log", `${readdirSync(join(oldDir, "log"))[0]}`);
+    expect(readFileSync(liveLog, "utf8")).toContain("written after replacement");
+    expect(readdirSync(join(moved, "log"))).toEqual([]);
+  } finally { old.close(); replacement.close(); }
+});
+
+test("#863 S2: supported WAL sidecars without an open holder do not keep an empty capture shard", () => {
+  const base = home(), key = "wal@0000ffff", dir = shard(base, key), machine = readdirSync(join(dir, "machine"))[0]!;
+  writeFileSync(join(dir, "machine", machine, "capture.db-wal"), "");
+  writeFileSync(join(dir, "machine", machine, "capture.db-shm"), "");
+  age(dir, 2 * DAY);
+  const result = retireEmptyShards(base, { confirm: true });
+  expect(result.retired).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  expect(existsSync(dir)).toBe(false);
+});
+
+test("#863 S2: unsupported import state, brief captures and a shard-root lock are reported and kept", () => {
+  const base = home(), keys = ["import@0000abab", "brief@0000baba", "rootlock@0000caca"];
+  const dirs = keys.map(key => shard(base, key));
+  writeFileSync(join(dirs[0]!, "import-state.json"), "{}\n");
+  const machine = readdirSync(join(dirs[1]!, "machine"))[0]!;
+  writeFileSync(join(dirs[1]!, "machine", machine, "brief-capture.json"), "{}\n");
+  writeFileSync(join(dirs[2]!, "mutation-lock.db"), "");
+  for (const dir of dirs) age(dir, 2 * DAY);
+  const result = retireEmptyShards(base, { confirm: true });
+  expect(result.retired).toEqual([]);
+  expect(result.skipped.filter(row => keys.some(key => row.hash === shardKeyHash(key)))).toHaveLength(3);
+  expect(result.skipped).toEqual(expect.arrayContaining(keys.map(key => ({ hash: shardKeyHash(key), reason: "unknown file" }))));
+  for (const dir of dirs) expect(existsSync(dir)).toBe(true);
 });
 
 test("#778: a purge recorded at the final-check-to-rename seam keeps the shard in place", () => {
