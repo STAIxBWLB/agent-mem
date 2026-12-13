@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
-import { acquireMutation } from "../src/memory/mutation.ts";
+import { acquireImportFence, acquireMutation, importFenceHeld } from "../src/memory/mutation.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
+import { openShardStore, RecallBusyError } from "../src/memory/store.ts";
 import { shardDir } from "../src/memory/shard.ts";
-import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
 
 // #866: a placement batch that holds the user overlay's mutation lock must not block safe reads of an unrelated project.
 afterEach(closeInventoryFixtures);
@@ -41,5 +44,59 @@ test("#866 control: a held project-only batch on another project leaves this pro
     try { during = await timedSearch(mcp, "inventory"); } finally { other(); }
     console.log(`#866 control search wait while another project's batch is held: ${Math.round(during.ms)} ms`);
     expect(during.ok).toBe(true);
+  } finally { mcp.close(); }
+}, 120_000);
+
+test("#866 an unfenced read refuses while an import fence or a purge intent exists, and serves again after", async () => {
+  const f = await inventoryFixture(2), project = f.projects[1]!, store = f.entry();
+  mkdirSync(join(f.home, "shard-sync-placement"), { recursive: true, mode: 0o700 });
+  const projectStore = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+  try {
+    expect(() => projectStore.beginRecallRead({ fenced: false })()).not.toThrow();
+    // Import fence taken before the read starts: refused at once, content-free and retryable.
+    let release = acquireImportFence(join(f.home, "shard-sync-placement"))!;
+    const started = performance.now();
+    try { expect(() => projectStore.beginRecallRead({ fenced: false })).toThrow(RecallBusyError); } finally { release(); }
+    expect(performance.now() - started).toBeLessThan(1000);
+    // Import begins after the read was prepared: the closing check refuses the result.
+    const current = projectStore.beginRecallRead({ fenced: false });
+    release = acquireImportFence(join(f.home, "shard-sync-placement"))!;
+    try { expect(current).toThrow(RecallBusyError); } finally { release(); }
+    expect(() => projectStore.beginRecallRead({ fenced: false })()).not.toThrow();
+    // Parallel reader probes never report each other as a held fence.
+    expect(() => { const a = projectStore.beginRecallRead({ fenced: false }), b = store.beginRecallRead({ fenced: false }); a(); b(); }).not.toThrow();
+    // A purge intent present at start, or appearing mid-read, refuses with the purge refusal.
+    const intent = join(f.home, PURGE_INTENT_FILE), mid = projectStore.beginRecallRead({ fenced: false });
+    writeFileSync(intent, "{}\n");
+    try {
+      expect(mid).toThrow(PURGE_PENDING);
+      expect(() => projectStore.beginRecallRead({ fenced: false })).toThrow(PURGE_PENDING);
+    } finally { rmSync(intent); }
+    expect(() => projectStore.beginRecallRead({ fenced: false })()).not.toThrow();
+  } finally { projectStore.close(); }
+}, 120_000);
+
+test("#866 a killed import-fence holder releases the fence", async () => {
+  const f = await inventoryFixture(1), root = join(f.home, "shard-sync-placement");
+  mkdirSync(root, { recursive: true, mode: 0o700 });
+  const src = JSON.stringify(new URL("../src/memory/mutation.ts", import.meta.url).pathname), ready = join(f.root, "fence-held");
+  const holder = Bun.spawn(["bun", "-e", `import { acquireImportFence } from ${src}; import { writeFileSync } from "node:fs"; const r = acquireImportFence(${JSON.stringify(root)}); if (!r) process.exit(3); writeFileSync(${JSON.stringify(ready)}, ""); setInterval(() => r, 1000);`], { stdout: "ignore", stderr: "pipe" });
+  for (let tries = 0; !existsSync(ready); tries++) { if (tries > 3000 || holder.exitCode !== null) throw Error("holder never took the fence"); await Bun.sleep(10); }
+  expect(importFenceHeld(f.home)).toBe(true);
+  holder.kill("SIGKILL"); await holder.exited;
+  expect(importFenceHeld(f.home)).toBe(false);
+}, 60_000);
+
+test("#866 a user index behind its segments is refreshed by an unfenced read while the user fence is held", async () => {
+  const f = await inventoryFixture(2), project = f.projects[1]!;
+  const writer = openShardStore({ memoryDir: f.home, user: true, deferPromotions: true });
+  try { writer.note(note("a later shared fact for the user overlay", project, "shared")); } finally { writer.close(); }
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.home, project });
+  try {
+    const held = acquireMutation(join(f.home, "user"), f.home); if (!held) throw Error("fixture user lock unavailable");
+    let during: Awaited<ReturnType<typeof timedSearch>>;
+    try { during = await timedSearch(mcp, "later shared fact"); } finally { held(); }
+    expect(during.ok).toBe(true);
+    expect(JSON.stringify(during.value)).toContain("a later shared fact for the user overlay");
   } finally { mcp.close(); }
 }, 120_000);

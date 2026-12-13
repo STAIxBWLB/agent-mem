@@ -1679,9 +1679,9 @@ export class MemoryStore {
     if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
     return () => { consistent(); if (this.recallRevision() !== captured) throw new RecallBusyError("recall inputs changed"); };
   }
-  /** #866: no pending purge and no placement import in progress; either is a retryable, content-free refusal. */
+  /** #866: no pending purge (its own refusal, as under the fence) and no import in progress (retryable read_busy). */
   private assertReadConsistent(): void {
-    try { assertNoPendingPurge(this.profile.home); } catch { throw new RecallBusyError("purge pending"); }
+    assertNoPendingPurge(this.profile.home);
     if (importFenceHeld(this.profile.home)) throw new RecallBusyError("placement import in progress");
   }
   /** Generation stores unfenced; each legacy store under its own fence, all within one READ_BUDGET_MS deadline. */
