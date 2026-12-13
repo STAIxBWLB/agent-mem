@@ -595,6 +595,7 @@
   {"file":"src/memory/store.ts","message":"recall shard binding changed"},
   {"file":"src/memory/store.ts","message":"recall alias binding changed"},
   {"file":"src/memory/store.ts","message":"recall refresh unavailable"},
+  {"file":"src/memory/store.ts","message":"recall inputs changed"},
   {"file":"src/memory/store.ts","message":"invalid intent snapshot scope or limit"},
   {"file":"src/memory/store.ts","message":"historical recall requires authenticated person intent from the host"},
   {"file":"src/memory/store.ts","message":"recall project does not match the bound store"},
