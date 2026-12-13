@@ -184,7 +184,12 @@ test("doctor reports the sync cadence: no remote, then a due remote, stale and f
   expect(await report()).toMatchObject({ status: "attention", hint: expect.stringContaining("no recent successful sync") });
   const now = new Date().toISOString();
   writeFileSync(join(r.memory, SYNC_STATE_FILE), JSON.stringify({ lastAttemptAt: now, lastOkAt: now, failures: 3 }));
-  expect(await report()).toMatchObject({ status: "attention", hint: expect.stringContaining("failed repeatedly") });
+  expect(await report()).toMatchObject({ status: "attention", hint: "sync has failed repeatedly. Run amem sync to retry now." });
+  const text = await r.run(["doctor"], false);
+  expect(text).toMatch(/^\s*-> amem sync\s*$/m);
+  expect(text).not.toContain("amem sync --force");
+  expect(await r.run(["sync"])).toContain("synced"); // The suggested command runs during backoff on the local test remote.
+  expect(r.stamp().failures).toBe(0);
 });
 
 test("a failed sync reported through --json is stamped as a failure, not a success (review finding 4)", async () => {
