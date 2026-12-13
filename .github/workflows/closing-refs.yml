@@ -10,4 +10,4 @@ permissions:
 
 jobs:
   closing-refs:
-    uses: STAIxBWLB/repo-tools/.github/workflows/closing-refs.yml@82424e6db25023884254f7dd2325189b8e6b931f
+    uses: STAIxBWLB/repo-tools/.github/workflows/closing-refs.yml@29b687288ffd78e0139cc13cf0a2fd488a137a3e
