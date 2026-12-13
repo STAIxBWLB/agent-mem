@@ -1614,7 +1614,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
           if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project);
-          const sourceCurrent = overlapStore?.beginRecallRead();
+          const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.
           assertCurrent();

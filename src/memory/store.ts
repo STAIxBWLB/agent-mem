@@ -16,7 +16,7 @@ import { isAbsolute, join, normalize } from "node:path";
 import { isDenied, realPath } from "./platform.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { looksSecret } from "./screen.ts";
-import { mutationDatabase } from "./mutation.ts";
+import { MUTATION_BUSY_TIMEOUT_MS, importFenceHeld, mutationDatabase } from "./mutation.ts";
 import { memoryHome } from "./home.ts";
 import { machineId, type Machine } from "./machine.ts";
 import { assertProjectActive, lifecycleResolver } from "./lifecycle.ts";
@@ -273,6 +273,16 @@ const CURATED_RECOVERY_LIMIT = 2;
 /** #424: a project-scope, non-preference row appears only in its own project's prebuilt curated brief (the preference slot also reads shared rows). */
 const curatedLocal = (row: { scope?: string; kind?: string }): boolean => row.scope === "project" && row.kind !== "preference";
 let publishingCurated = false;
+
+/** #866: one total deadline for a display read to prove a consistent source; past it the read is refused, never stale. */
+export const READ_BUDGET_MS = 500;
+/** #866: a display read could not prove a consistent source in time (a writer, an import or a purge). Retryable. */
+export const RECALL_BUSY_MESSAGE = "Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.";
+export class RecallBusyError extends Error {
+  readonly cause = "read_busy" as const;
+  /** `reason` is a fixed internal label for tests and diagnostics; it is never shown and never carries content. */
+  constructor(readonly reason: string) { super(RECALL_BUSY_MESSAGE); this.name = "RecallBusyError"; }
+}
 
 export class MemoryStore {
   private curatedParent?: MemoryStore;
@@ -1647,25 +1657,60 @@ export class MemoryStore {
       }
     }
   }
-  /** Strict preparation once; callers release the fences before awaiting policy or optional overlays. */
-  beginRecallRead(): () => void {
-    return this.withStoreFences(stores => {
-      const before = this.recallFingerprint(false);
-      this.prepareRecallRead(stores);
-      for (const store of stores) store.prune(); // readPage performs this too; settle its derived writes before the revision.
-      const captured = this.recallRevision();
-      if (this.recallFingerprint(false) !== before) throw Error("recall inputs changed during preparation");
-      return () => { if (this.recallRevision() !== captured) throw Error("recall inputs changed"); };
-    });
+  /**
+   * Strict preparation once; callers release the fences before awaiting policy or optional overlays.
+   * `fenced` (the default) takes every opened store's writer fence, as before; a caller that goes on to write or decide
+   * keeps it. `fenced: false` (#866) is for display reads: a generation store prepares without the writer fence, because
+   * its index refresh is frontier-checked inside its own immediate transaction and it has no read-time prune; a legacy
+   * store keeps its fence. Purge intent, the import fence and the source fingerprint and revision decide whether the read
+   * is consistent; when that cannot be proved within READ_BUDGET_MS the read fails closed with RecallBusyError.
+   */
+  beginRecallRead(options: { fenced?: boolean } = {}): () => void {
+    if (options.fenced !== false) return this.withStoreFences(stores => this.captureRecallRead(stores, () => { /* fenced: the writer fences guard */ }));
+    return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => this.captureRecallRead(stores, () => this.assertReadConsistent())));
+  }
+  private captureRecallRead(stores: readonly MemoryStore[], consistent: () => void): () => void {
+    consistent(); // purge and import fence first, then F0, then both again: an import between them is caught here
+    const before = this.recallFingerprint(false);
+    consistent();
+    this.prepareRecallRead(stores);
+    for (const store of stores) store.prune(); // readPage performs this too; settle its derived writes before the revision.
+    const captured = this.recallRevision();
+    if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
+    return () => { consistent(); if (this.recallRevision() !== captured) throw new RecallBusyError("recall inputs changed"); };
+  }
+  /** #866: no pending purge and no placement import in progress; either is a retryable, content-free refusal. */
+  private assertReadConsistent(): void {
+    try { assertNoPendingPurge(this.profile.home); } catch { throw new RecallBusyError("purge pending"); }
+    if (importFenceHeld(this.profile.home)) throw new RecallBusyError("placement import in progress");
+  }
+  /** Generation stores unfenced; each legacy store under its own fence, all within one READ_BUDGET_MS deadline. */
+  private unfencedRecallRead<T>(work: (stores: readonly MemoryStore[]) => T): T {
+    const unique = new Map<string, MemoryStore>();
+    for (const store of this.readStores()) { const dir = realPath(store.dir); if (!unique.has(dir)) unique.set(dir, store); }
+    const stores = [...unique.keys()].sort().map(dir => unique.get(dir)!), legacy = stores.filter(store => !store.generationIndex);
+    const deadline = performance.now() + READ_BUDGET_MS;
+    const lock = (index: number): T => index === legacy.length ? work(stores)
+      : legacy[index]!.withMutationWithin(Math.max(0, Math.floor(deadline - performance.now())), () => lock(index + 1));
+    return lock(0);
+  }
+  private withMutationWithin<T>(budgetMs: number, work: () => T): T {
+    this.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(budgetMs, MUTATION_BUSY_TIMEOUT_MS)}`);
+    try { return this.withMutation(work); }
+    catch (error) { if (/SQLITE_BUSY|database is locked/i.test(String((error as { code?: unknown }).code ?? "") + (error as Error).message)) throw new RecallBusyError("store busy"); throw error; }
+    finally { this.mutationDb.run(`PRAGMA busy_timeout = ${MUTATION_BUSY_TIMEOUT_MS}`); }
   }
   /** One lifecycle fold for a bounded exact-project set of useful intent-brief genres. */
   intentSnapshot(project: string, limit = 5000): { rows: View[]; truncated: boolean; assertCurrent(): void } {
     if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || !projectScopeMatches(this, this.profile, project)) throw Error("invalid intent snapshot scope or limit");
-    return this.withStoreFences(stores => {
+    // #866: a display read; the same unfenced path and consistency closure as beginRecallRead({ fenced: false }).
+    return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => {
+      this.assertReadConsistent();
       const before = this.recallFingerprint(false);
+      this.assertReadConsistent();
       assertProjectActive(this.profile.home, project); this.prepareRecallRead(stores);
       const revision = this.recallRevision(), ids = new Map<string, { id: string; at: string }>();
-      if (this.recallFingerprint(false) !== before) throw Error("recall inputs changed during preparation");
+      if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
       for (const store of stores) {
         const rows = store.db.query("SELECT id,at FROM entries WHERE project IN (SELECT value FROM json_each(?)) AND kind IN ('fail','decision','contract') ORDER BY at DESC,id LIMIT ?").all(JSON.stringify(this.scopeKeys(project)), limit + 1) as { id: string; at: string }[];
         for (const row of rows) ids.set(row.id, row);
@@ -1673,9 +1718,9 @@ export class MemoryStore {
       const refs = [...ids.values()].sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id)), selected = refs.slice(0, limit);
       const rows = selected.length ? this.views(false, { project, ids: selected.map(row => row.id) }).filter(view => view.project === project && !view.supersededBy && Number.isFinite(Date.parse(view.at))) : [];
       const order = new Map(selected.map((row, index) => [row.id, index])); rows.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
-      const assertCurrent = () => { if (this.recallRevision() !== revision) throw Error("recall inputs changed"); };
+      const assertCurrent = () => { this.assertReadConsistent(); if (this.recallRevision() !== revision) throw new RecallBusyError("recall inputs changed"); };
       assertCurrent(); return { rows, truncated: refs.length > limit, assertCurrent };
-    });
+    }));
   }
 
   /** The same injected clock used by validity, expiry and projection; callers must not substitute wall time. */

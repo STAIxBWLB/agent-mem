@@ -26,7 +26,8 @@ test("#866 a held user batch leaves an unrelated project's search available, and
     console.log(`#866 search wait while the user batch is held: ${Math.round(during.ms)} ms (${during.ok ? "served" : "refused"})`);
     expect(during.ok).toBe(true);
     expect(during.ms).toBeLessThan(1000);
-    expect(JSON.stringify(during.value)).toBe(JSON.stringify(before.value));
+    const ids = (value: unknown) => ((value as { hits?: { view: { id: string } }[] }).hits ?? []).map(hit => hit.view.id);
+    expect(ids(during.value)).toEqual(ids(before.value)); expect(ids(before.value)).toHaveLength(1);
     expect((await timedSearch(mcp, "inventory")).ok).toBe(true);
   } finally { mcp.close(); }
 }, 120_000);

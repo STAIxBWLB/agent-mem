@@ -52,7 +52,7 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
   if (realPath(candidates.dir) !== realPath(store.profile.home)) throw Error("consolidation requires its own candidate home");
   const project = options.project, version = options.policyVersion(), policy = options.policy();
   if (!project.trim() || typeof version !== "string") throw Error("consolidation context unavailable");
-  const sourceCurrent = store.beginRecallRead();
+  const sourceCurrent = store.beginRecallRead({ fenced: true });
   const check = () => {
     if (options.actor !== actor || options.project !== project || options.allowed?.() === false || options.policyVersion() !== version) throw Error("consolidation context changed");
     options.assertCurrent?.(); sourceCurrent();

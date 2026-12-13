@@ -33,7 +33,7 @@ function candidateText(input: CandidateInput, target?: View): Pick<View, "title"
 export async function candidateOverlapsBatch(candidates: readonly OverlapCandidate[], store: MemoryStore, options: OverlapOptions): Promise<CandidateOverlap[][]> {
   const inputs = candidates.map(candidate => candidate.status === "pending" && resolveAlias(store.profile.home, candidate.input.project) === options.project ? stripPrivateDeep(candidate.input) : undefined);
   if (!inputs.some(Boolean)) return candidates.map(() => []);
-  const revision = options.policyVersion(), policy = options.policy(), sourceCurrent = store.beginRecallRead();
+  const revision = options.policyVersion(), policy = options.policy(), sourceCurrent = store.beginRecallRead({ fenced: false });
   const check = () => {
     options.assertCurrent?.(); sourceCurrent();
     if (options.policyVersion() !== revision) throw Error("overlap policy changed");
