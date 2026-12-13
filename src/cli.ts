@@ -34,7 +34,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { DEFAULT_TTL_MS, MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { DEFAULT_TTL_MS, MemoryStore, RecallBusyError, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -474,6 +474,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
+    // #866: contention on a read is the fixed, content-free retryable read_busy message, never read_failed.
+    if (marked && error instanceof RecallBusyError) throw new RecallBusyError(error.reason);
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
     if (remotePurge) throw remotePurge;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
@@ -1614,7 +1616,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
           if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project);
-          const sourceCurrent = overlapStore?.beginRecallRead();
+          const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.
           assertCurrent();

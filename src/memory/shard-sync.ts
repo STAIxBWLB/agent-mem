@@ -14,7 +14,7 @@ import { constants, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstat
 import { join } from "node:path";
 import { canonicalJSON, fsyncDirectory, hashJSON, readProfileJSON, readSelector, rebindPublicPruneProfile, legacyProfileMarkerShape, type ProfileSelector } from "./generation.ts";
 import { generationSyncLock } from "./generation-sync.ts";
-import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { realPath } from "./platform.ts";
 import { reducePruneRows, validatePrunePlan, validatePruneRow, type PrunePlan, type PruneRow, type PruneSnapshot, type PruneSourceRow } from "./prune.ts";
 import { assertCuratedShardPaths, isLocalKey, resolveStrictShardProfile } from "./shard.ts";
@@ -749,14 +749,18 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
         // No selected ordinary/native imports can precede durable receipts for every foreign prune.
         for (const target of targets) for (const hold of target.holds) installHold(root, hold, testOnlyPhase);
         check();
-        await installApplications();
-        for (const target of targets) {
-          assertCuratedShardPaths(target.store.profile.home, target.realm.scope === "user" ? { user: true } : { project: target.realm.key });
-          importRows(target);
-          target.pending=[];target.selectorChecks=[];
-          if(v2)selectorRetention(target,false,true);
-          testOnlyPhase?.("imported");
-        }
+        // #866: the same import fence as placement sync, held only while curated stores change.
+        const releaseImport = acquireImportFence(root); if (!releaseImport) refuse("shard sync import fence busy: the push succeeded but the local import did not run; run amem sync again to complete it");
+        try {
+          await installApplications();
+          for (const target of targets) {
+            assertCuratedShardPaths(target.store.profile.home, target.realm.scope === "user" ? { user: true } : { project: target.realm.key });
+            importRows(target);
+            target.pending=[];target.selectorChecks=[];
+            if(v2)selectorRetention(target,false,true);
+            testOnlyPhase?.("imported");
+          }
+        } finally { releaseImport(); }
         for (const target of targets) await required(["update-ref", "--no-deref", shardSyncRef(target.realm), target.commit!, target.local ?? zero], "shard sync cached ref changed concurrently");
         const warning = holdWarning(targets, root);
         if(v2){application.nativeApplied=targets.reduce((n,target)=>n+[...target.rows.values()].filter(row=>row.op==="prune"&&row.generation===target.generation).length,0);application.phase="complete";application.transport="durable";}

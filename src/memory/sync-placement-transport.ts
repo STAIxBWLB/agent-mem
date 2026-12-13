@@ -13,7 +13,7 @@ import { canonicalJSON, hashJSON, readSelector } from "./generation.ts";
 import { generationSyncLock, generationSyncLockWithContention } from "./generation-sync.ts";
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
-import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { MUTATION_BUSY_TIMEOUT_MS, acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { isLocalKey, localKeyOptInMessage, PlacementRealmRefusal, resolveShardProfile } from "./shard.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { outboundPolicyEvaluator, rowScreenIdentity } from "./sync-screen.ts";
@@ -809,15 +809,21 @@ class PlacementTransport {
       } else { target.rows.clear(); target.fetched.clear(); target.candidate = emptyHistory(); }
     }
     await this.preflight(false);this.enter("import");
-    const applications=await this.applicationCoordinator();await applications.prepare();
-    for(const target of this.targets)for(const hold of target.holds)shardInstallHold(this.root,hold);
-    await applications.install();
-    for(const target of this.targets){
-      shardImportRows(target);target.pending=[];target.selectorChecks=[];shardSelectorRetention(target,false,true);
-    }
-    applications.application.nativeApplied=this.targets.reduce((sum,target)=>sum+[...target.rows.values()].filter(row=>row.op==="prune"&&row.generation===target.generation).length,0);
-    applications.application.transport="durable";applications.application.phase="complete";
-    await this.observe("imported");this.metadata();
+    // #866: the import fence covers every curated-store change of this import (application install, packs, refresh,
+    // prune plans and appends for every target), taken after all mutation locks and released when the import ends, so
+    // a display read never returns one realm without the other or a row without its prune. A crash releases it.
+    const releaseImport=acquireImportFence(this.root);if(!releaseImport)refuse("lock");
+    try{
+      const applications=await this.applicationCoordinator();await applications.prepare();
+      for(const target of this.targets)for(const hold of target.holds)shardInstallHold(this.root,hold);
+      await applications.install();
+      for(const target of this.targets){
+        shardImportRows(target);target.pending=[];target.selectorChecks=[];shardSelectorRetention(target,false,true);
+      }
+      applications.application.nativeApplied=this.targets.reduce((sum,target)=>sum+[...target.rows.values()].filter(row=>row.op==="prune"&&row.generation===target.generation).length,0);
+      applications.application.transport="durable";applications.application.phase="complete";
+      await this.observe("imported");this.metadata();
+    }finally{releaseImport();}
     for(const target of this.targets)ensurePublisherBoundary(target.store.profile,target.mutation!);
     for(const [index,target]of this.targets.entries())if(root.targets[index]!.publish){
       const planned=root.targets[index]!, ref=this.refFor(target.realm), existing=await this.git(["rev-parse","--verify","--quiet",ref]);

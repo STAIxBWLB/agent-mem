@@ -43,7 +43,7 @@ export async function proposeModelConsolidations(store: MemoryStore, candidates:
     guard.check();
     if (realPath(candidates.dir) !== realPath(store.profile.home)) throw Error("model consolidation home mismatch");
     if (types.isProxy(rows) || !Array.isArray(rows) || rows.length > 256) throw Error("model consolidation source bound exceeded");
-    const project = guard.project, sourceCurrent = store.beginRecallRead(), sources: ModelConsolidationNote[] = [], seen = new Set<string>();
+    const project = guard.project, sourceCurrent = store.beginRecallRead({ fenced: true }), sources: ModelConsolidationNote[] = [], seen = new Set<string>();
     const check = (batch: readonly ModelConsolidationNote[]) => {
       guard.check(); sourceCurrent();
       if (guard.project !== project) throw Error("model consolidation context changed");
