@@ -2141,7 +2141,10 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
       catch (error) { if (error instanceof PlacementRealmRefusal) continue; throw error; }
     } else if (key === undefined && project) assertCuratedShardPaths(home, profileOpts);
     assertMissingShardCanInitialize(home, profileOpts);
-    if (shardHasCuratedFiles(dir)) throw new Error("curated shard data exists without generation metadata");
+    if (shardHasCuratedFiles(dir)) {
+      // refusal-by-design: world-action restore or reconcile missing generation metadata before treating this data as absent.
+      throw new Error("curated shard data exists without generation metadata");
+    }
   }
   if (!existing.size) return undefined;
   // Match openShardStore's admission window: migration or purge cannot switch the generation between resolving a profile and
@@ -2151,8 +2154,15 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   const profileFor = (key?: string): BoundProfile | undefined => {
     if (!existing.has(key)) return undefined;
     const dir = dirFor(key), marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
-    if (!stat) { assertMissingShardCanInitialize(home, profileOptions(key)); throw new Error("curated shard generation marker changed while opening"); }
-    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("curated shard generation marker unavailable");
+    if (!stat) {
+      assertMissingShardCanInitialize(home, profileOptions(key));
+      // refusal-by-design: world-action reopen against the current shard after a concurrent generation switch.
+      throw new Error("curated shard generation marker changed while opening");
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      // refusal-by-design: world-action restore a regular generation.json before opening this curated shard.
+      throw new Error("curated shard generation marker unavailable");
+    }
     return resolveShardProfile(home, profileOptions(key));
   };
   const profile = profileFor(project) ?? (project ? aliases.map(alias => profileFor(alias)).find((candidate): candidate is BoundProfile => !!candidate) : undefined);

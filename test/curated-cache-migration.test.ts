@@ -107,15 +107,24 @@ test("shared user writes cannot create a missing project generation or cache aft
   expect(f.cache()).toBeUndefined();
   expect(sourceSegmentBytes(base)).toEqual(sourceBefore);
 
-  // A normal off-hook read can initialize this v1 project through the existing source API.
+  // An off-hook read remains complete from shared rows but does not materialize the absent v1 project shard.
   const brief = await sessionStartBrief({ cwd: f.home, base, project: f.project, repository: false });
   expect(brief.coverage.curated).toBe("complete");
-  expect(existsSync(join(projectDirectory, "generation.json"))).toBe(true);
+  expect(brief.context).toContain("user row for missing project");
+  expect(existsSync(join(projectDirectory, "generation.json"))).toBe(false);
   expect(f.cache()).toBeUndefined();
   expect(sourceSegmentBytes(base)).toEqual(sourceBefore);
+
+  const projectStore = openShardStore({ memoryDir: base, project: f.project, deferPromotions: true });
+  try {
+    projectStore.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", peer: "fixture", source: "person", text: "first project write", about: [] });
+  } finally { projectStore.close(); }
+  expect(existsSync(join(projectDirectory, "generation.json"))).toBe(true);
+  prepareCuratedBriefCache(base, f.project);
+  expect(f.texts()).toEqual(expect.arrayContaining(["user row for missing project", "first project write"]));
 });
 
-test("ordinary library brief may initialize a v1 project cache and include shared user rows", async () => {
+test("ordinary library brief leaves an absent v1 project unmaterialized until a write", async () => {
   const f = fixture();
   seed(f.home, f.project, "shared", "v1 shared user source");
   const sourceBefore = sourceSegmentBytes(f.base), projectDirectory = shardDir(f.base, f.project);
@@ -126,14 +135,17 @@ test("ordinary library brief may initialize a v1 project cache and include share
 
   const brief = await sessionStartBrief({ cwd: f.home, base: f.base, project: f.project, repository: false });
   expect(brief.coverage.curated).toBe("complete");
-  expect(existsSync(join(projectDirectory, "project.json"))).toBe(true);
+  expect(brief.context).toContain("v1 shared user source");
+  expect(existsSync(projectDirectory)).toBe(false);
   expect(f.cache()).toBeUndefined();
   expect(sourceSegmentBytes(f.base)).toEqual(sourceBefore);
 
+  seed(f.home, f.project, "project", "first v1 project write");
+  expect(existsSync(join(projectDirectory, "project.json"))).toBe(true);
   prepareCuratedBriefCache(f.base, f.project);
   expect(existsSync(join(f.directory(), "brief-curated.json"))).toBe(true);
-  expect(f.texts()).toContain("v1 shared user source");
-  expect(sourceSegmentBytes(f.base)).toEqual(sourceBefore);
+  expect(f.texts()).toEqual(expect.arrayContaining(["v1 shared user source", "first v1 project write"]));
+  expect(sourceSegmentBytes(f.base)).not.toEqual(sourceBefore);
 });
 
 test("writes publish both native caches in an aliased generation without explicit preparation", async () => {

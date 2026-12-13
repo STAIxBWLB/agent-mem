@@ -188,18 +188,25 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const candidates = new CandidateStore({ memoryDir: base, ...(reconcile ? { reconcile } : {}) }); closers.push(() => candidates.close());
     const workPolicy = async (row: unknown) => { const permitted = await screenPolicy().screen(row); guard(); return permitted; };
     const workOptions = { base, project, aliases, briefPolicyOptions: policyOptions, policy: workPolicy };
-    let workWriter: WorkListStore | undefined;
+    let workWriter: WorkListStore | undefined; const workReaders = new Set<WorkListStore>();
     const work = {
       async read(list?: string, includeClosed = false) {
         const reader = openWorkListStoreIfPresent(workOptions);
         if (!reader) return [];
-        try { return await reader.read(list, includeClosed); } finally { reader.close(); }
+        workReaders.add(reader);
+        try { return await reader.read(list, includeClosed); } finally { workReaders.delete(reader); reader.close(); }
       },
       async write(list: string, fields: WorkListFields) {
         workWriter ??= new WorkListStore(workOptions);
         return workWriter.write(list, fields);
       },
-      close() { workWriter?.close(); },
+      close() {
+        let failure: unknown;
+        for (const reader of workReaders) try { reader.close(); } catch (error) { failure ??= error; }
+        workReaders.clear();
+        try { workWriter?.close(); } catch (error) { failure ??= error; }
+        if (failure !== undefined) throw failure;
+      },
     };
     closers.push(() => work.close());
     const fullGuard = () => {

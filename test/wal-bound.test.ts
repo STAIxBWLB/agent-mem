@@ -74,7 +74,15 @@ test("#687: truncateWal never blocks or throws on a busy WAL and restores busy_t
 test("#687: every writer bounds its WAL on open, and capture never checkpoints", () => {
   for (const file of ["store", "capture", "search-fts", "candidates", "work-lists"]) {
     const source = readFileSync(new URL(`../src/memory/${file}.ts`, import.meta.url), "utf8");
-    expect(source.match(/PRAGMA journal_mode = WAL"\)\)?;?\s*(\/\/[^\n]*\n\s*)*boundWal\((this\.)?db\)/g)?.length ?? 0).toBeGreaterThan(0);
+    if (file === "work-lists") {
+      const walBound = source.indexOf("boundWal(this.db)");
+      const setupLock = source.indexOf("if (needsSetup()) this.mutation.transaction(() => {");
+      expect(walBound).toBeGreaterThanOrEqual(0);
+      expect(walBound).toBeLessThan(setupLock);
+      expect(source).toContain('if (mode?.toLowerCase() !== "wal") this.db.run("PRAGMA journal_mode = WAL");');
+    } else {
+      expect(source.match(/PRAGMA journal_mode = WAL"\)\)?;?\s*(\/\/[^\n]*\n\s*)*boundWal\((this\.)?db\)/g)?.length ?? 0).toBeGreaterThan(0);
+    }
   }
   expect(readFileSync(new URL("../src/memory/capture.ts", import.meta.url), "utf8")).not.toContain("truncateWal");
 });

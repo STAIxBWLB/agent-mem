@@ -276,7 +276,7 @@ function curatedStoreForRead(project: string, opts: StoreOptions, reconciled = t
   if (existing) return existing;
   const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
   if (user) return user;
-  throw new Error("curated memory is unavailable for this project; inspect the selected shard inventory before continuing");
+  throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
 }
 
 /** The same store `curatedStore` opens, on another base: doctor's private scratch copy. No lifecycle gate here, the copy carries the home's lifecycle log and doctor read it already. */
@@ -288,7 +288,7 @@ function curatedStoreAt(base: string, project: string, opts: StoreOptions): Memo
     if (existing) return existing;
     const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
     if (user) return user;
-    throw new Error("curated memory is unavailable for this project; inspect the selected shard inventory before continuing");
+    throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
   }
   return new MemoryStore({ ...withAliases, memoryDir: base });
 }

@@ -413,7 +413,10 @@ export class WorkListStore {
   }
 
   async write(rawList: string, input: WorkListFields, source?: WorkListSource): Promise<{ id: string; already: boolean }> {
-    if (this.existingOnly) throw new Error("work-list reader cannot write");
+    if (this.existingOnly) {
+      // refusal-by-design: operator-knowledge this existing-only work-list handle cannot perform writes.
+      throw new Error("work-list reader cannot write");
+    }
     if (!bounded(rawList, 300)) return invalid();
     // The list NAME is text too: a `<private>` span in it is never stored (a name that is nothing but a span is invalid), and the MCP write and the claude-mem import both land here.
     const list = stripPrivateSpans(rawList).trim();   // trimmed so "queue <private>x</private>" and "queue" are one list

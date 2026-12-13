@@ -6,7 +6,7 @@ import { memoryBase } from "./home.ts";
 import { effectiveAliases, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
 import { readProfileJSON, validGeneration } from "./generation.ts";
 import { captureShardStats, readCaptureConfig } from "./capture.ts";
-import { openExistingShardStore } from "./store.ts";
+import { openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver, type LifecycleState } from "./lifecycle.ts";
 import { placementSelectorRefusal } from "./sync-placement-guard.ts";
 
@@ -58,7 +58,7 @@ function curatedStats(base: string, key: string, captured: boolean): { entries: 
   // In an active shard inventory, openExistingShardStore performs the stricter damaged-shard check.
   if (!existsSync(join(base, "shards.json")) && !existsSync(join(dir, "generation.json")) && !existsSync(join(dir, "generation-seal.json"))) return { entries: 0, lastAt: null };
   // A capture-only descriptor is not permission to initialize a curated store while listing the catalog.
-  const store = openExistingShardStore({ memoryDir: base, project: key, deferPromotions: true, lifecycle: "ignore" });
+  const store = openCuratedForRead(base, key);
   if (!store) return { entries: 0, lastAt: null };
   try {
     const db = new Database(join(store.profile.dir, indexFileName(!!store.profile.foreignPruneFormat)), { readonly: true });
