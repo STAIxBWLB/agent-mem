@@ -399,6 +399,23 @@ function markedReadOnly(parsed: ReturnType<typeof parseCommand>): boolean {
     && !(parsed.path[0] === "project" && parsed.path[1] === "export");
 }
 
+/**
+ * #893 item 3: the one CLI contention decision treats a confirm command's preview (no --confirm) as a read. Preview commands:
+ * gc, project import, project forget, project keep-separate, repo attributes, review decide, formats raise, purge and purge
+ * remote. `purge --resume` recovers an interrupted purge without --confirm and writes, so it is never a read here. Writing
+ * the --out preview file or the review `shown` stamp is not a curated write and does not count.
+ */
+function contentionRead(parsed: ReturnType<typeof parseCommand>): boolean {
+  return markedReadOnly(parsed) || parsed.definition.mutates === "confirm" && parsed.options["--confirm"] !== true && parsed.options["--resume"] !== true;
+}
+
+/** #893 item 1: a project display read's store with its read check (purge, F0, import-fence probe, preparation) begun. */
+function openDisplayRead(open: () => MemoryStore): { store: MemoryStore; closeRead: () => void } {
+  const store = open();
+  try { return { store, closeRead: store.beginRecallRead({ fenced: false }) }; }
+  catch (error) { store.close(); throw error; }
+}
+
 class ReadOnlyShowRefusal extends Error {}
 class ReadPolicyWithheld extends Error {
   constructor() { super("Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy."); }
@@ -496,7 +513,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // command (consolidate raises it from its fenced read); only the conversion of a raw lock is limited to read commands.
     if (marked && error instanceof RecallBusyError) throw error;
     let readCommand = false;
-    try { readCommand = markedReadOnly(parseCommand(argv)); } catch { /* usage errors keep their text */ }
+    try { readCommand = contentionRead(parseCommand(argv)); } catch { /* usage errors keep their text */ }
     const busy = readCommand ? readContention(error) : undefined;
     if (busy) throw new RecallBusyError(busy.reason);
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
@@ -2229,12 +2246,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const markers = readPlacementRuntimeMarkers(syncHome);
       if (!readActivePlacementBinding(syncHome, markers.profile, markers.shards)) throw Error("sync placement activation metadata unavailable or changed; inspect the retained activation before continuing");
     }
-    output = await withRepoRows(await rawMemoryCommand(memoryArgs, cwd, { person: true, rankedSearch: !legacySearch, ...(identity.actor === "agent" ? { screenGraph: true } : {}), ...(explainSearch ? { explainSearch: true } : {}), ...(options["--json"] !== true ? { [CLI_MEMORY_RENDER]: { render: { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), ...(context.now ? { now: context.now() } : {}) }, ...(actor === "agent" ? { renderLegacy: (legacy: string, formatted: string) => { priorRead = legacy; return sub === "sync" ? screenedReceipt(legacy, formatted) : screenedReadPair(legacy, formatted); } } : {}) } } : {}), project: boundProject(), open: sub === "sync" && placementWriters ? () => openShardStore({ memoryDir: syncHome, user: true, deferPromotions: true }) : open, readable: notes => identity.actor === "person" ? notes : notes.filter(view => view.project === boundProject() && policyOf().screenStandalone(view)), stale: createRecallStalenessProbe({ cwd: recallRoot ?? cwd, rootConfirmed, policy: () => configured }), outputReady: notes => outputReady(notes.map(view => view.id)), importPolicy: () => text => configured.declinesPersonal(text),
+    // #893 item 1: a project display read (search, list, show, graph; person or the marked fallback) takes the same check
+    // as the MCP reads: open, beginRecallRead, the read and its formatting, the closing check, then close. Repo rows are
+    // added after the check; the store, readable filter and rendering are unchanged, so person output stays unscreened.
+    const recall = readOnlyProjectCommand && !goal && ["search", "list", "show", "graph"].includes(sub) ? openDisplayRead(open) : undefined;
+    try {
+    output = await withRepoRows(await (async () => { const raw = await rawMemoryCommand(memoryArgs, cwd, { ...(recall ? { store: recall.store } : {}), person: true, rankedSearch: !legacySearch, ...(identity.actor === "agent" ? { screenGraph: true } : {}), ...(explainSearch ? { explainSearch: true } : {}), ...(options["--json"] !== true ? { [CLI_MEMORY_RENDER]: { render: { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), ...(context.now ? { now: context.now() } : {}) }, ...(actor === "agent" ? { renderLegacy: (legacy: string, formatted: string) => { priorRead = legacy; return sub === "sync" ? screenedReceipt(legacy, formatted) : screenedReadPair(legacy, formatted); } } : {}) } } : {}), project: boundProject(), open: sub === "sync" && placementWriters ? () => openShardStore({ memoryDir: syncHome, user: true, deferPromotions: true }) : open, readable: notes => identity.actor === "person" ? notes : notes.filter(view => view.project === boundProject() && policyOf().screenStandalone(view)), stale: createRecallStalenessProbe({ cwd: recallRoot ?? cwd, rootConfirmed, policy: () => configured }), outputReady: notes => outputReady(notes.map(view => view.id)), importPolicy: () => text => configured.declinesPersonal(text),
       // #578 Q2: the CLI sync (also --if-due) is eligible; the home opt-in still decides whether a checkpoint can run.
       sync: { ...(attestPlacement ? { placementAttestation: attestPlacement, placementCheckpoint: true, [syncCliWriterRefused]: () => writerRefusal !== undefined } : {}), ...(progress ? { progress } : {}), screen: deterministicRowScreen(configuredPolicyOptions(memoryHome(), policyCwd)), policyVersion: policyVersionReader(memoryHome, policyCwd), ...(stop ? { signal: stop.signal, [syncStopCause]: stop.cause } : {}) },   // the repository-narrowed policy binds what sync publishes too
       onBridgeStatus: status => { receipt.bridgeStatus = status; },
       // #188: ids-only listing of nearby machine-local rows; policy-refused rows are neither listed nor counted.
-      forgetNearby: note => forgetNearby({ base: memoryHome(), project: note.project, text: note.text, title: note.title, screen: value => configured.screenStandalone(value) }) }));
+      forgetNearby: note => forgetNearby({ base: memoryHome(), project: note.project, text: note.text, title: note.title, screen: value => configured.screenStandalone(value) }) }); recall?.closeRead(); return raw; })());
+    } finally { recall?.store.close(); }
   } catch (error) {
     if (sub === "sync") progress?.finish(stop?.cause() ? "cancelled" : "failed", stop?.cause() ? "cancelled" : "unavailable", writerRefusal ? "writer-pin" : undefined);
     const failure = sub === "sync" && placementWriters?.lastRefusal ? (await import("./sync-placement-writer-context.ts")).placementSyncFailure(placementWriters.lastRefusal, error) : error;

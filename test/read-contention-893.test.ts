@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as purge from "../src/memory/purge-generation.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -120,4 +122,40 @@ test("#893 item 2: vault-candidates --all-projects and --project refuse while an
     for (const argv of [["vault-candidates", "--all-projects", "--json"], ["vault-candidates", "--project", h.project, "--json"]])
       expect({ argv, ...(await h.cli(argv, false)) }).toMatchObject({ argv, ok: false, out: RECALL_BUSY_MESSAGE });
   } finally { release(); }
+}, 180_000);
+
+test("#893 item 3: purge --resume writes without --confirm, so a lock there is never reported as read_busy", async () => {
+  const h = await home();
+  const locked = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+  const resume = spyOn(purge, "resumePurge").mockImplementation(locked as never);
+  let r: Awaited<ReturnType<typeof h.cli>>;
+  try { r = await h.cli(["purge", "--resume", "--json"], false); } finally { resume.mockRestore(); }
+  expect(r.ok).toBe(false); expect(r.out).not.toBe(RECALL_BUSY_MESSAGE); expect(r.out).not.toContain("read_busy");
+}, 120_000);
+
+test("#893 item 1: --explain, --filter and --history reads take the same check and keep their output", async () => {
+  const h = await home();
+  const id = firstId((await h.cli(["list", "--json"], false)).out);
+  const reads = [["search", "inventory", "--explain", "--json"], ["search", "inventory", "--filter", "--json"], ["list", "--history", "--json"], ["show", id, "--history", "--json"]];
+  const before: string[] = [];
+  for (const argv of reads) { const r = await h.cli(argv, false); expect({ argv, ...r }).toMatchObject({ argv, ok: true }); before.push(r.out); }
+  const release = holdImportFence(h.f.home);
+  try { for (const argv of reads) expect({ argv, ...(await h.cli(argv, false)) }).toMatchObject({ argv, ok: false, out: RECALL_BUSY_MESSAGE }); } finally { release(); }
+  // --explain scores carry a recency factor that moves with the clock, and a --history answer starts with its read time.
+  const stable = (out: string) => out.replace(/"(recencyFactor|finalScore)": [-0-9.e]+/g, '"$1": 0').replace(/^\{\n  "at": "[^"]+"/, '{\n  "at": ""');
+  for (const [index, argv] of reads.entries()) expect(stable((await h.cli(argv, false)).out)).toBe(stable(before[index]!));
+}, 180_000);
+
+test("#893 controls: a corrupt index and a pending purge keep their own refusals on person and cross-project reads", async () => {
+  const h = await home();
+  writeFileSync(join(h.f.home, PURGE_INTENT_FILE), "{}\n");
+  try {
+    for (const argv of [["search", "inventory", "--json"], ["search", "--all-projects", "inventory", "--json"], ["vault-candidates", "--all-projects", "--json"]]) {
+      const r = await h.cli(argv, false);
+      expect({ argv, ok: r.ok }).toEqual({ argv, ok: false }); expect(r.out).toContain(PURGE_PENDING);
+    }
+  } finally { rmSync(join(h.f.home, PURGE_INTENT_FILE)); }
+  for (const suffix of ["-wal", "-shm"]) rmSync(h.index + suffix, { force: true });
+  writeFileSync(h.index, "this is not an sqlite database, it is corrupt on purpose".repeat(200));
+  for (const argv of [["search", "inventory", "--json"], ["list", "--json"], ["search", "--all-projects", "inventory", "--json"]]) expect({ argv, out: (await h.cli(argv, false)).out }).not.toEqual({ argv, out: RECALL_BUSY_MESSAGE });
 }, 180_000);

@@ -5,7 +5,8 @@ import { walkShards } from "./catalog.ts";
 import { assertCuratedCatalogReadable, openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import type { MemoryPolicy } from "./policy.ts";
-import type { SearchHit, View } from "./store.ts";
+import { READ_BUDGET_MS, readContention, type MemoryStore, type SearchHit, type View } from "./store.ts";
+import { PURGE_PENDING } from "./purge-intent.ts";
 import { validateVaultSelection } from "./vault-selection.ts";
 import { vaultCandidates } from "./vault.ts";
 
@@ -20,6 +21,19 @@ import { vaultCandidates } from "./vault.ts";
  *
  * Both are person reads at the CLI: agents reach memory through MCP, which stays bound to one project and has no all-projects argument (D4).
  */
+
+/**
+ * #893 item 2: one project's curated store for a display read: a fresh READ_BUDGET_MS deadline for this shard's open, then
+ * its read check (purge, input fingerprint, import-fence probe, preparation). The caller runs `closeRead` after this
+ * shard's rows are read and before it keeps them. The answer is consistent per project, not one snapshot over all
+ * projects. Contention on any shard ends the whole command with read_busy: a busy project never silently drops out.
+ */
+function openShardForDisplay(base: string, key: string): { store: MemoryStore; closeRead: () => void } | undefined {
+  const store = openCuratedForRead(base, key, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
+  if (!store) return undefined;
+  try { return { store, closeRead: store.beginRecallRead({ fenced: false }) }; }
+  catch (error) { store.close(); throw error; }
+}
 
 export interface CrossHit extends SearchHit { project: string }
 export interface CrossSearchResult { crossedProjects: true; projects: string[]; hits: CrossHit[]; engine: "fts5" | "substring" }
@@ -37,14 +51,15 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
   let engine: "fts5" | "substring" = "fts5";
   for (const shard of readableProjects(base, opts)) {
     projects.push(shard.key);
-    const store = openCuratedForRead(base, shard.key);
+    const read = openShardForDisplay(base, shard.key);
     try {
-      if (store) {
-        const found = store.search(query, { project: shard.key, includeCapture: false, limit });
+      if (read) {
+        const found = read.store.search(query, { project: shard.key, includeCapture: false, limit });
+        read.closeRead();
         if (found.engine === "substring") engine = "substring";
         for (const hit of found.hits) if (hit.view && hit.view.project === shard.key) hits.push({ ...hit, project: shard.key });
       }
-    } finally { store?.close(); }
+    } finally { read?.store.close(); }
     if (opts.includeCapture !== false) {
       // #196 fixes selected-project store/MCP capture slots; this separate cross-project merge keeps its legacy cohort.
       for (const dir of shard.machineDirs) {
@@ -79,14 +94,17 @@ export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPol
   for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
     floor.assertCurrent();
     try {
-      const store = openCuratedForRead(base, shard.key);
-      if (!store) continue;
+      const read = openShardForDisplay(base, shard.key);
+      if (!read) continue;
       let candidates: View[];
-      try { candidates = await vaultCandidates(store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); }
-      finally { store.close(); }
+      try { candidates = await vaultCandidates(read.store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); read.closeRead(); }
+      finally { read.store.close(); }
       if (candidates.length) projects.push({ project: shard.key, candidates });
     } catch (error) {
       if (error instanceof HostPolicyFloorError) throw error;
+      // #893: contention ends the whole listing with read_busy; only another failure is this project's curated-unavailable.
+      const busy = readContention(error); if (busy) throw busy;
+      if (error instanceof Error && error.message === PURGE_PENDING) throw error;
       skipped.push({ project: shard.key, cause: "curated-unavailable", remedy: "Open this project and run amem doctor." });
     }
   }
