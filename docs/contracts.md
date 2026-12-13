@@ -1415,7 +1415,7 @@ The shared-v1 contract suites run the published 0.1.1 reader and compare all six
 
 See [the contract and coverage tables](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/contracts.md) for the fixtures, host-owned rows and declared ceilings. These are automated synthetic checks, not proof of the separate multi-machine or managed-agent live legs.
 
-## Capture shard creation and empty-shard retirement (#778)
+## Capture and work shard creation and empty-shard retirement (#778, #863)
 
 MCP startup and reads, the library SessionStart brief, and reads of work lists or capture do not create a missing project shard. Curated shards are opened only when their generation marker already exists; capture reads require an existing capture database, and work-list reads check the canonical and aliased log directories on each call. An absent shard is not cached as absent, so the first admitted writer in this process or another process becomes visible to later reads. A read-call telemetry sample by itself never creates a project shard. Existing aliased work logs remain readable while the canonical project folder is absent.
 
@@ -1424,12 +1424,14 @@ MCP startup and reads, the library SessionStart brief, and reads of work lists o
 `amem gc --empty-shards` previews, and `--confirm` retires, a shard only when all of these hold:
 - its descriptor names a local key that no alias or lifecycle op names;
 - the placement view is verified: the home is not placement-v3, or its activated inventory is proven and does not admit the key. An unproved v3 binding keeps every shard;
-- it holds only `project.json` and, per machine, `capture.db` with an empty `-wal` and its `-shm`, `config.json`, a spool holding at most an empty `.writing` directory, and ingest cursor files;
-- `capture.db` has no row, no cursor or rotation lease is held, and nothing in it changed in the last 24 hours.
+- it holds only `project.json` and, per machine, `capture.db` with its `-wal` and `-shm`, `config.json`, a spool holding at most an empty `.writing` directory, and ingest cursor files. It may also hold `work/` with `work/log/`, empty 16-hex `.jsonl` segments, `index.db` with its `-wal` and `-shm`, and `mutation-lock.db`. A rollback journal is busy, and a work log containing any byte blocks retirement, even when the line is malformed. Unknown files (including import state, brief-capture files and a stray top-level mutation lock) keep the shard and are reported with a skip reason;
+- no capture row or work operation exists, no cursor or rotation lease is held, and durable shard files have been idle for 24 hours. SQLite WAL and shared-memory sidecars are excluded from the age check because an idle open can touch them.
 
-Confirmation takes each capture database's write lock (`BEGIN IMMEDIATE` within the capture busy timeout) and re-proves the conditions, placement included, under it. A busy shard is kept with reason `busy`. The shard is then renamed to a tombstone under `<home>/retired-shards/`, outside `projects/`.
+Confirmation claims the capture databases in sorted path order, then the work mutation lock, then the work index. Capture and work indexes use SQLite WAL `locking_mode=EXCLUSIVE` before `BEGIN EXCLUSIVE`; this detects a live store that has its database open even while it is idle. The work mutation lock uses `BEGIN IMMEDIATE`. Counts are read through the claimed connections, and the full tree and placement proof are rechecked while all claims are held. A shard held by a running session is skipped as `busy`; a later run can retire it after that session closes. The shard is then renamed to a tombstone under `<home>/retired-shards/`, outside `projects/`.
 
-The SQLite lock does not fence spool writers. A tombstone whose spool gained a segment by the time of the rename is therefore put back at once. The same complete proof (capture-only file tree, no held lease, empty spools, and a local-key descriptor that no alias, lifecycle op or unverified placement protects) runs on the tombstone right after the rename. A later `--confirm`, at least 10 minutes after the rename, runs it again under the tombstone's write lock before deleting it. A tombstone that gained data is restored to its path, or kept and reported as `conflict` when that path was recreated.
+The SQLite claims do not fence capture spool writers. A tombstone whose spool gained a segment by the time of the rename is therefore put back at once. Any work-log byte found at the tombstone proof also restores the shard. The same complete proof (capture and work files, no work operations or held cursor lease, empty spools, and a local-key descriptor that no alias, lifecycle op or unverified placement protects) runs on the tombstone right after the rename. A later `--confirm`, at least 10 minutes after the rename, runs it again under the same claims before deleting it. A tombstone that gained data is restored to its path, or kept and reported as `conflict` when that path was recreated.
+
+An older process that opened a work database but had not acquired its SQLite lock at the instant of rename is the remaining race ceiling: its path-based append either fails because the old path is gone or reaches the tombstone and is recovered by the next proof/sweep. Removing that ceiling requires descriptor-relative work-log appends shared by every writer version.
 
 No log line is written or rewritten. Preview and `--json` print shard hashes, counts and bytes only, and `amem doctor` reports the count. Plain `amem gc` is unchanged.
 
