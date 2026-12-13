@@ -1,7 +1,7 @@
 /** Effective same-epoch realm inventory; serialized evidence is not fresh writer or policy authority. */
 import { canonicalJSON } from "./generation.ts";
 import { readPlacementWriterJournalAnchors, placementWriterJournalToken } from "./sync-placement-journal-storage.ts";
-import { readWriterHistory } from "./sync-placement-writer-history.ts";
+import { readProfileWriterAnchors, readWriterHistory } from "./sync-placement-writer-history.ts";
 import { writerInventoryGenesis } from "./sync-placement-writer-revision-format.ts";
 import { readRealmExtensionHistory } from "./sync-placement-realm-extension-storage.ts";
 import { attributeTornRealmAppend } from "./sync-placement-realm-attribution.ts";
@@ -28,10 +28,19 @@ export function retainedAdmissionCoversEmptyLog(home: string, epochHash: string,
 }
 /** Validate the complete extension chain against both immutable activation and committed historical prefixes. */
 export function readEffectiveRealmInventory(home: string, active: ActivePlacementBinding): EffectiveRealmInventory {
-  return readEffectiveRealmInventoryFor(home, { epochHash: active.profile.placementHead, activationHash: active.activation.seal,
-    homeHash: active.epoch.homeHash, generation: active.epoch.generation, realms: active.activation.realms });
+  return readEffectiveRealmInventoryFor(home, bindingFor(active));
+}
+export function readSealedProfileRealmInventory(home: string, active: ActivePlacementBinding): EffectiveRealmInventory {
+  return validatedInventory(home, bindingFor(active), readProfileWriterAnchors);
+}
+function bindingFor(active: ActivePlacementBinding): EffectiveRealmBinding {
+  return { epochHash: active.profile.placementHead, activationHash: active.activation.seal,
+    homeHash: active.epoch.homeHash, generation: active.epoch.generation, realms: active.activation.realms };
 }
 export function readEffectiveRealmInventoryFor(home: string, binding: EffectiveRealmBinding): EffectiveRealmInventory {
+  return validatedInventory(home, binding, readWriterHistory);
+}
+function validatedInventory(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors): EffectiveRealmInventory {
   try {
     const { epochHash, activationHash, homeHash, generation, realms: activated } = binding;
     const initialProjectHashes = activated.flatMap(realm => realm.scope === "project" ? [realm.keyHash] : []);
@@ -44,7 +53,7 @@ export function readEffectiveRealmInventoryFor(home: string, binding: EffectiveR
     if (!extensions.records.length) return { realms: activated, extensionHead: realmExtensionGenesis(epochHash, activationHash), assertCurrent: extensions.assertCurrent };
     const token = placementWriterJournalToken(home, epochHash), journal = readPlacementWriterJournalAnchors(home, epochHash);
     if (journal.epoch.homeHash !== homeHash || journal.activation.seal !== activationHash) return fail();
-    const writers = readWriterHistory(home, { epochHash, activationHash, homeHash, generation });
+    const writers = readAnchors(home, { epochHash, activationHash, homeHash, generation });
     const writerHeads = [writerInventoryGenesis(epochHash, activationHash), ...writers.commits.map(commit => commit.seal)];
     let priorWriter = 0;
     for (const record of extensions.records) {

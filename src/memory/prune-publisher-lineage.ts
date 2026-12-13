@@ -7,7 +7,7 @@ import { assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { realPath } from "./platform.ts";
 import { validatePruneRow, type PruneRow } from "./prune.ts";
 import type { PublicPruneLineage } from "./public-prune-witness.ts";
-import { resolveShardProfile } from "./shard.ts";
+import { resolveStrictShardProfile } from "./shard.ts";
 import { SYNC_SCREEN_MAX_BYTES, SYNC_SCREEN_MAX_ROWS } from "./sync-screen.ts";
 
 export interface PublisherBoundaryV1 {
@@ -31,14 +31,14 @@ function bytes(file: string, limit: number, links = 1): Buffer {
 }
 function publisherContext(profile: BoundProfile): { machine: string; sealHash: string; log: string; file: string; local: string } {
   guard(profile.kind === "generation" && profile.sharded && profile.foreignPruneFormat === "agent-mem.public-prune-witness/v1");
-  const current = resolveShardProfile(profile.home, profile.shardUser ? { user: true } : { project: profile.shardKey });
+  const current = resolveStrictShardProfile(profile.home, profile.shardUser ? { user: true } : { project: profile.shardKey });
   guard(current.generation === profile.generation && current.foreignPruneFormat === profile.foreignPruneFormat
     && current.selectorRevision === profile.selectorRevision && realPath(current.dir) === realPath(profile.dir));
   for (const dir of [profile.home, profile.dir, join(profile.dir, "local"), join(profile.dir, "log")]) owned(lstatSync(dir), true);
   const rootMachine = JSON.parse(bytes(join(profile.home, "machine.json"), 4096).toString("utf8")) as { id?: unknown };
   const shardMachine = JSON.parse(bytes(join(profile.dir, "machine.json"), 4096).toString("utf8")) as { id?: unknown };
   guard(typeof rootMachine.id === "string" && /^[a-f0-9]{16}$/.test(rootMachine.id) && rootMachine.id === shardMachine.id);
-  // resolveShardProfile checks descriptor/sourceDigest; hash the original complete seal bytes too.
+  // resolveStrictShardProfile checks descriptor/sourceDigest; hash the original complete seal bytes too.
   const sealHash = createHash("sha256").update(bytes(join(profile.dir, "generation-seal.json"), 4096)).digest("hex");
   bytes(join(profile.dir, "generation.json"), 4096); bytes(join(profile.dir, "migration-sources.json"), 262144);
   const machine = rootMachine.id, local = join(profile.dir, "local");

@@ -6,7 +6,7 @@ import { indexFileName } from "./index-file.ts";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJSON, fsyncDirectory, hashJSON, readSelector, withProfileLock, writeProfileJSON, type BoundProfile } from "./generation.ts";
-import { readShardDescriptor, resolveShardProfile, shardDir, shardKeyHash, userShardDir, SHARDED_V2_FIELDS } from "./shard.ts";
+import { readShardDescriptor, resolveStrictShardProfile, shardDir, shardKeyHash, userShardDir, SHARDED_V2_FIELDS } from "./shard.ts";
 import { acquireMutation } from "./mutation.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";
 import { aliasLogPath } from "./aliases.ts";
@@ -64,10 +64,10 @@ function enumerate(home: string): { key: string; profile: BoundProfile }[] {
       guard(hex(hash, 16)); const dir = join(projects, hash); owned(dir, true);
       if (!lstatSync(join(dir, "generation.json"), { throwIfNoEntry: false })) continue;
       const descriptor = readShardDescriptor(home, hash); guard(descriptor && shardKeyHash(descriptor.key) === hash);
-      result.push({ key: `project:${descriptor.key}`, profile: resolveShardProfile(home, { project: descriptor.key }) });
+      result.push({ key: `project:${descriptor.key}`, profile: resolveStrictShardProfile(home, { project: descriptor.key }) });
     }
   }
-  if (lstatSync(join(userShardDir(home), "generation.json"), { throwIfNoEntry: false })) result.push({ key: "user", profile: resolveShardProfile(home, { user: true }) });
+  if (lstatSync(join(userShardDir(home), "generation.json"), { throwIfNoEntry: false })) result.push({ key: "user", profile: resolveStrictShardProfile(home, { user: true }) });
   guard(result.length > 0); return result.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 }
 function realmBinding(home: string, realms: Realm[]): void {

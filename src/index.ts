@@ -15,7 +15,14 @@ export type { ScoreFactors } from "./memory/search-score.ts";
 export * from "./memory/capture.ts";
 export { fts5Available, ftsTerms, SearchIndex, captureSearch } from "./memory/search-fts.ts";
 export type { CuratedDoc, RankedRef } from "./memory/search-fts.ts";
-export * from "./memory/shard.ts";
+export {
+  SHARD_SCHEMA, aliasLogPath, appendAlias, appendUnalias, listAliases, effectiveAliases, resolveAlias, aliasedKeys, type AliasOp, type UnaliasOp, type AliasLogOp,
+  shardKeyHash, isLocalKey, type PlacementRealmGap, localKeyOptInMessage, shardDir,
+  shardMachineDir, type ShardDescriptor, ensureShardDescriptor, readShardDescriptor, captureShardDir,
+  SHARDED_SCHEMA, SHARDED_V2_SCHEMA, SHARDED_V2_FIELDS, type ShardedSelection, userShardDir,
+  legacyShardMarkerShape, readShardedSelection, PlacementRealmRefusal, assertCuratedShardLayout, assertCuratedShardPaths,
+  type PlacementRealmView, placementRealmView, placementRealmGap, resolveShardProfile,
+} from "./memory/shard.ts";
 export * from "./memory/catalog.ts";
 export * from "./memory/capacity.ts";
 export { capacityApplyText, capacitySplitText, capacityText } from "./memory/capacity-text.ts";

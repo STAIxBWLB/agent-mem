@@ -17,7 +17,7 @@ import { generationSyncLock } from "./generation-sync.ts";
 import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { realPath } from "./platform.ts";
 import { reducePruneRows, validatePrunePlan, validatePruneRow, type PrunePlan, type PruneRow, type PruneSnapshot, type PruneSourceRow } from "./prune.ts";
-import { assertCuratedShardPaths, isLocalKey, resolveShardProfile } from "./shard.ts";
+import { assertCuratedShardPaths, isLocalKey, resolveStrictShardProfile } from "./shard.ts";
 import { decodeShardPack, encodeShardPacks, encodeShardPacksSteps, decodeShardDescriptor, decodeShardManifest, encodeShardManifest, isShardManifestPath, SHARD_PACK_MAX_BYTES, ShardSyncFormatError, shardSyncDescriptor, shardSyncLabel, shardSyncRef, type ShardSyncRealm, type ShardSyncRow } from "./shard-sync-format.ts";
 import { cooperativeYield, drainSteps, drainStepsAsync, type CooperativeYield } from "./sync-placement-yield.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, shardSyncBinding, shardSyncSourceBinding, type SyncOptions, type SyncResult } from "./sync.ts";
@@ -510,7 +510,7 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
       for(const pending of target.pending)pending.selectorCheck?.();
       for(const check of target.selectorChecks??[])check();
       const profile = target.store.profile;
-      const current = resolveShardProfile(profile.home, target.realm.scope === "user" ? { user: true } : { project: target.realm.key });
+      const current = resolveStrictShardProfile(profile.home, target.realm.scope === "user" ? { user: true } : { project: target.realm.key });
       if (current.dir !== profile.dir || current.generation !== target.generation || current.selectorRevision !== expectedRevision) refuse(`${shardSyncLabel(target.realm)}: selected profile changed`);
     }
   };

@@ -1,7 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON } from "../src/memory/generation.ts";
+import { openExistingShardStore, openShardStore } from "../src/memory/store.ts";
 import { assertCuratedShardPaths, resolveShardProfile } from "../src/memory/shard.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
@@ -107,5 +108,47 @@ test("#874: a complete pending commit cannot serve as an extension anchor", asyn
   const forged = createRealmExtension({ ...body, writerHash: intent.commit.seal });
   expect(forged.seal).not.toBe(seal);
   writeFileSync(file, canonicalJSON(forged) + "\n");
+  expect(read).toThrow();
+}, 60_000);
+
+test("#874: search and note listing retain the independent lease fence and recover after renewal", async () => {
+  const { home, projects, options } = await setup(true);
+  const project = projects[0]!;
+  const store = openShardStore({ memoryDir: home, project, deferPromotions: true });
+  try {
+    const search = () => store.search("inventory", { project }).hits.map(hit => hit.view?.id);
+    const notes = () => store.list({ project }).map(row => row.id);
+    const before = { hits: search(), notes: notes() };
+    expect(before.hits.length).toBeGreaterThan(0);
+    expect(before.notes.length).toBeGreaterThan(0);
+    const results = new Map<string, { hits: unknown; notes: unknown }>();
+    await activateSyncPlacement({ ...options, renewalCheckpoint(phase) {
+      if (phases.includes(phase)) results.set(phase, { hits: observe(search), notes: observe(notes) });
+    } });
+    expect([...results.keys()]).toEqual(phases);
+    // Lease verification checks profile.lock even after intent cleanup, until the renewal returns.
+    for (const [phase, value] of results) {
+      for (const error of [value.hits, value.notes]) {
+        expect(error, phase).toBeInstanceOf(Error);
+        expect((error as Error).message, phase).toMatch(/profile[. ]lock/);
+      }
+    }
+    expect({ hits: search(), notes: notes() }).toEqual(before);
+  } finally { store.close(); }
+}, 60_000);
+
+test("#874: unpublished staging never authorizes a store open or an ambiguous profile", async () => {
+  const { home, read, projects, options } = await setup(true);
+  const before = read();
+  await expect(activateSyncPlacement({ ...options, renewalCheckpoint(phase) {
+    if (phase === "intent-started") throw Error("fixture interruption");
+  } })).rejects.toThrow();
+  expect(read()).toEqual(before);
+  for (const open of [openShardStore, openExistingShardStore]) {
+    expect(() => open({ memoryDir: home, project: projects[0]! })?.close()).toThrow();
+  }
+  const staged = readdirSync(home).find(name => name.startsWith(WRITER_RENEWAL_INTENT_FILE + ".pending-"))!;
+  const last = staged.endsWith("0") ? "1" : "0";
+  writeFileSync(join(home, staged.slice(0, -1) + last), "{", { flag: "wx", mode: 0o600 });
   expect(read).toThrow();
 }, 60_000);

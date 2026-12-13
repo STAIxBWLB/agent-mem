@@ -17,7 +17,7 @@ import { placementDecisionOwners } from "./sync-placement-journal-storage.ts";
 import { placementPublicationEventSteps } from "./sync-placement-publication-events.ts";
 import { drainSteps } from "./sync-placement-yield.ts";
 import { outboundPolicyEvaluator } from "./sync-screen.ts";
-import { resolveShardProfile } from "./shard.ts";
+import { resolveStrictShardProfile } from "./shard.ts";
 import { readPublicPruneViewForActivation } from "./public-prune-view.ts";
 import { reducePublicPruneInputs } from "./public-prune-inputs.ts";
 import { reducePruneRows, type PruneRow } from "./prune.ts";
@@ -60,7 +60,7 @@ export async function checkpointProspective(home: string): Promise<{ value: Chec
   let largest: { slots: number; reservedJournalChunks: number } | undefined;
   for (const batch of batches) {
     const selected = batch.map(realm), source = previewSelectedSyncPlacementSources(home, selected);
-    const targets = batch.map(item => ({ realm: shard(item), profile: resolveShardProfile(home, item.scope === "user" ? { user: true } : { project: item.key }) }));
+    const targets = batch.map(item => ({ realm: shard(item), profile: resolveStrictShardProfile(home, item.scope === "user" ? { user: true } : { project: item.key }) }));
     let heads: (string | undefined)[];
     try { heads = targets.map(target => objects.ref(target.realm)); }
     catch (error) {

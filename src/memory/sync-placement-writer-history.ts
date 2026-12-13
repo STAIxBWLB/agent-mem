@@ -143,10 +143,18 @@ function intentTemps(p:Paths):string[]{
     if(item.name.startsWith(WRITER_RENEWAL_INTENT_FILE+".pending-")){if(!isWriterRenewalIntentTempName(item.name))fail();if(out.length>=256)fail("bound");out.push(item.name);}
   }}finally{iterator.closeSync();}return out.sort();
 }
-function readIntent(p:Paths,checks:(()=>void)[],expected?:WriterRenewalIntent,ignoreUnpublishedStaging=false):{file?:FileRead;intent?:WriterRenewalIntent;temp?:string}{
-  const names=intentTemps(p);if(!ignoreUnpublishedStaging)checks.push(()=>{if(canonicalJSON(intentTemps(p))!==canonicalJSON(names))fail("changed");});
+function readIntent(p:Paths,checks:(()=>void)[],expected?:WriterRenewalIntent,stagingMode: "strict" | "abandon" | "profile" = "strict"):{file?:FileRead;intent?:WriterRenewalIntent;temp?:string}{
+  const names=intentTemps(p);if(stagingMode !== "abandon")checks.push(()=>{if(canonicalJSON(intentTemps(p))!==canonicalJSON(names))fail("changed");});
   const final=read(p.intent,WRITER_RENEWAL_INTENT_MAX_BYTES,checks,[1n,2n]);
-  if(!final&&names.length){if(ignoreUnpublishedStaging)return{};fail("staging");}
+  if (!final && names.length) {
+    if (stagingMode === "abandon") return {};
+    if (stagingMode !== "profile" || names.length !== 1) fail("staging");
+    // Only the already committed prefix can be used. The staging file may be a single byte.
+    // Pin its identity as well as the name set and final-file absence. Never use it as authority.
+    const staged = read(join(p.home, names[0]!), WRITER_RENEWAL_INTENT_MAX_BYTES, checks);
+    if (!staged) fail("changed");
+    return {};
+  }
   if(names.length>1)fail();const temp=names[0]?join(p.home,names[0]):undefined;
   const staging=temp?read(temp,WRITER_RENEWAL_INTENT_MAX_BYTES,checks,[1n,2n]):undefined;
   if(!final&&!staging)return{};
@@ -173,13 +181,13 @@ function publishIntent(p:Paths,intent:WriterRenewalIntent,opts:WriterHistoryOpti
   if(stamp(lstatSync(p.intent,{bigint:true}))!==stamp(final.stat))fail("changed");
 }
 interface Snapshot { result:WriterHistoryRead; paths:Paths; log:Buffer; intentBytes?:Buffer }
-function snapshot(home:string,b:WriterHistoryBinding,allowPending:boolean,expected?:WriterRenewalIntent,ignoreUnpublishedStaging=false):Snapshot {
+function snapshot(home:string,b:WriterHistoryBinding,allowPending:boolean,expected?:WriterRenewalIntent,stagingMode: "strict" | "abandon" | "profile" = "strict"):Snapshot {
   const p=paths(home,b), checks:(()=>void)[]=[], names=manifest(p);
   for(const [dir,stat]of p.dirs)checks.push(()=>{if(identity(checkedDir(dir))!==identity(stat))fail("changed");});
   // A checkpoint that starts, commits or abandons between two reads leaves the old window's files untouched; its token does not.
   checks.push(()=>{let token:string;try{token=placementWindowToken(p.home,b.epochHash);}catch{fail("changed");}if(token!==p.window.token)fail("changed");});
   checks.push(()=>{if(canonicalJSON(manifest(p))!==canonicalJSON(names))fail("changed");});
-  const intentRead=readIntent(p,checks,expected,ignoreUnpublishedStaging),intentFile=intentRead.file;let pending=intentRead.intent;
+  const intentRead=readIntent(p,checks,expected,stagingMode),intentFile=intentRead.file;let pending=intentRead.intent;
   if(pending){if(!allowPending)fail("pending");if(pending.home!==p.home)fail();boundRevision(pending.revision,b);}
   else if(expected)fail("pending");
   const logFile=read(p.log,WRITER_COMMIT_MAX_BYTES,checks), log=logFile?.bytes??Buffer.alloc(0);
@@ -226,6 +234,16 @@ function snapshot(home:string,b:WriterHistoryBinding,allowPending:boolean,expect
 function committedPrefixLength(log:Buffer,count:number):number {let at=0;for(let n=0;n<count;n++){const lf=log.indexOf(10,at);if(lf<0)fail();at=lf+1;}return at;}
 export function readWriterHistory(home:string,input:WriterHistoryBinding,options:{allowPending?:boolean}={}):WriterHistoryRead {
   return safe(()=>snapshot(home,binding(input),options.allowPending===true).result);
+}
+/** Historical anchors for an existing profile only. Never return current or pending writer authority. */
+export function readProfileWriterAnchors(home: string, input: WriterHistoryBinding) {
+  return safe(() => {
+    const history = snapshot(home, binding(input), true, undefined, "profile").result;
+    // A complete line already appears in commits at commit-fsync, before intent cleanup.
+    const pending = history.pending?.commit.seal;
+    const count = pending && history.commits.at(-1)?.seal === pending ? history.commits.length - 1 : history.commits.length;
+    return { commits: history.commits.slice(0, count), anchors: history.anchors.slice(0, count), assertCurrent: history.assertCurrent };
+  });
 }
 function proof(p:Paths,opts:WriterHistoryOptions):void {
   assertMutationHandle(opts.mutation,p.home);opts.assertCurrent();assertMutationHandle(opts.mutation,p.home);
@@ -312,7 +330,7 @@ export function abandonUnpublishedWriterStaging(home:string,input:WriterHistoryB
   return safe(()=>{
     const b=binding(input),p=paths(home,b);proof(p,opts);
     if(lstatSync(p.intent,{throwIfNoEntry:false}))fail("pending");
-    const before=snapshot(home,b,false,undefined,true);before.result.assertCurrent();
+    const before=snapshot(home,b,false,undefined,"abandon");before.result.assertCurrent();
     const guarded:WriterHistoryOptions={...opts,assertCurrent(){opts.assertCurrent();opts.assertCommittedHistory?.(before.result);}};
     proof(p,guarded);
     const members=new Map<string,{stat:BigIntStats;hash:string}>();
