@@ -23,7 +23,7 @@ import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile, writeCaptureConfigFile } from "../memory/capture.ts";
 import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
-import { openCuratedForRead, openCuratedForReadExact, requireShard } from "../memory/curated-read.ts";
+import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
 import { applyDecay, assertExactDecayForget, decayPreview, DECAY_DEFAULT_DAYS, readDecayCounters } from "../memory/decay-review.ts";
 import { DECAY_DAYS_ERROR, validDecayWindow } from "../memory/decay-input.ts";
 import { planGc, runGc } from "../memory/gc.ts";
@@ -418,7 +418,7 @@ export const plugin = {
           const days = input.days === undefined ? DECAY_DEFAULT_DAYS : Number(input.days);
           if (!validDecayWindow(days, Date.now())) return { ok: false, error: DECAY_DAYS_ERROR };
           const aliases = aliasedKeys(base, project);
-          const store = openCuratedForRead(base, project);
+          const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true });
           if (!store) return { ok: true, message: "No eligible notes" };
           try {
             const current = { days, aliases, counters: () => readDecayCounters(base, [project, ...aliases]), screen: (view: View) => policy().screenStandalone(view) };

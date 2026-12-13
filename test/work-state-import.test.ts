@@ -17,9 +17,13 @@ function fixture(synced = true) {
     db.query(`INSERT INTO work_state_entries (project, list_name, fields, created_at_epoch${synced ? ", origin_device_id, origin_local_id" : ""}) VALUES (?, ?, ?, ?${synced ? ", ?, ?" : ""})`)
       .run(project, list, JSON.stringify(fields), at, ...(synced ? [origin?.[0] ?? null, origin?.[1] ?? null] : []));
   };
+  const addRaw = (project: string, list: string, fields: string, at = 100) => {
+    db.query(`INSERT INTO work_state_entries (project, list_name, fields, created_at_epoch${synced ? ", origin_device_id, origin_local_id" : ""}) VALUES (?, ?, ?, ?${synced ? ", NULL, NULL" : ""})`)
+      .run(project, list, fields, at);
+  };
   const alias = (name = "old/app") => appendAlias(base, { alias: name, key: "github.com/o/app", actor: "person", machine: "fixture" });
   const opts = { base, project: "github.com/o/app", policy: () => true, db: file };
-  return { base, file, db, add, alias, opts };
+  return { base, file, db, add, addRaw, alias, opts };
 }
 
 test("work-state import leaves an absent project shard alone when no row is admitted", async () => {
@@ -36,6 +40,21 @@ test("work-state import leaves an absent project shard alone when no row is admi
   invalid.add("old/app", "queue", { first: "x".repeat(6000), second: "y".repeat(6000), third: "z".repeat(6000) }); invalid.db.close();
   expect(await importClaudeMemWorkState(invalid.opts)).toMatchObject({ read: 1, added: 0, skipped: { invalid: 1, policy: 0 } });
   expect(existsSync(shardDir(invalid.base, invalid.opts.project))).toBe(false);
+});
+
+test("work-state import scans skipped pages until a row is admitted, then finishes an all-invalid source without a shard", async () => {
+  const admitted = fixture(); admitted.alias();
+  admitted.addRaw("old/app", "queue", "{"); admitted.addRaw("old/app", "queue", "not-json");
+  admitted.add("old/app", "queue", { task: "ship", status: "doing" }); admitted.db.close();
+  expect(await importClaudeMemWorkState({ ...admitted.opts, limit: 1 })).toMatchObject({ read: 3, added: 1, skipped: { invalid: 2, policy: 0 }, cursor: 3 });
+  expect(existsSync(shardDir(admitted.base, admitted.opts.project))).toBe(true);
+  const store = new WorkListStore(admitted.opts);
+  try { expect(await store.read()).toEqual([{ list: "queue", fields: {}, items: [{ task: "ship", fields: { status: "doing" } }], closed: false }]); } finally { store.close(); }
+
+  const skipped = fixture(); skipped.alias();
+  skipped.addRaw("old/app", "queue", "{"); skipped.addRaw("old/app", "queue", "not-json"); skipped.db.close();
+  expect(await importClaudeMemWorkState({ ...skipped.opts, limit: 1 })).toMatchObject({ read: 2, added: 0, skipped: { invalid: 2, policy: 0 }, more: false, cursor: 2 });
+  expect(existsSync(shardDir(skipped.base, skipped.opts.project))).toBe(false);
 });
 
 test("work_state import requires reviewed D2 aliases, reduces scalar/null updates, preserves source bytes and append receipts", async () => {

@@ -48,6 +48,16 @@ async function absentProject() {
   return { root, base, project, currentDir: shardDir(base, project), context: { cwd: root, env: {}, stdinTTY: true } };
 }
 
+async function absentProjectWithSharedNote() {
+  const f = await absentProject(), oldAt = Date.now() - 400 * 86400_000;
+  const user = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true, now: () => oldAt });
+  const id = user.note({ op: "note", project: f.project, scope: "shared", tier: "long", kind: "contract", peer: "person", source: "person",
+    title: "Shared deployment retention rule", text: "Keep the shared deployment retention rule available to this project.", about: [] });
+  user.close();
+  expect(existsSync(f.currentDir)).toBe(false);
+  return { ...f, id };
+}
+
 test("an alias-primary reconciled store serves MCP, history and console reads without creating the canonical shard", async () => {
   const f = await aliasOnly();
   const assertCanonicalAbsent = () => expect(existsSync(f.currentDir)).toBe(false);
@@ -153,6 +163,34 @@ test("decay, person vault candidates and prune dry-run leave an absent project f
   try { await runCli(["prune", "--cutoff", "2999-01-01T00:00:00.000Z", "--dry-run", "--json"], f.context); } catch (error) { futurePruneError = String(error); }
   expect(futurePruneError).toContain("amem prune cutoff must be canonical UTC and no later than now");
   expect(existsSync(f.currentDir)).toBe(false);
+});
+
+test("decay previews, vault candidates and console decay read shared user-shard notes without creating a project shard", async () => {
+  const f = await absentProjectWithSharedNote(), absent = () => expect(existsSync(f.currentDir)).toBe(false);
+  for (const args of [["decay", "--days", "1", "--json"], ["decay", "--days", "1", "--forget", "--json"]]) {
+    const plan = JSON.parse(await runCli(args, f.context)) as { entries: { target: { id: string } }[] };
+    expect(plan.entries.map(entry => entry.target.id)).toContain(f.id); absent();
+  }
+  const candidates = JSON.parse(await runCli(["vault-candidates", "--json"], f.context)) as { id: string }[];
+  expect(candidates.map(row => row.id)).toContain(f.id); absent();
+
+  const provider = await plugin.open({ home: f.root, log: () => {} }); providers.push(provider);
+  const preview = await provider.action({ action: "decay_apply", project: f.project, days: 1 }) as { needsConfirm: boolean; preview: string[] };
+  expect(preview.needsConfirm).toBe(true); expect(preview.preview.join("\n")).toContain("Shared deployment retention rule"); absent();
+});
+
+test("confirmed decay reads an existing shared store and never creates a missing project shard", async () => {
+  const empty = await absentProject();
+  expect(JSON.parse(await runCli(["decay", "--days", "1", "--apply", "--confirm", "--json"], empty.context)))
+    .toEqual({ action: "demote", ids: [] });
+  expect(existsSync(empty.currentDir)).toBe(false);
+
+  const f = await absentProjectWithSharedNote();
+  const applied = JSON.parse(await runCli(["decay", "--days", "1", "--apply", "--confirm", "--json"], f.context)) as { action: string; ids: string[] };
+  expect(applied).toMatchObject({ action: "demote", ids: [f.id] });
+  expect(existsSync(f.currentDir)).toBe(false);
+  const user = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true });
+  try { expect(user.get(f.id, f.project)?.tier).toBe("short"); } finally { user.close(); }
 });
 
 test("CLI decay, vault-candidates and prune restore archive and forget refusals for people and agents", async () => {

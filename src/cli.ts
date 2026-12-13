@@ -40,7 +40,7 @@ import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/
 import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
-import { openCuratedForRead, openCuratedForReadExact } from "./memory/curated-read.ts";
+import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
 import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
@@ -284,30 +284,25 @@ function curatedStore(project: string, opts: StoreOptions, reconciled = true): M
 }
 
 /** Open a project read without adding a missing project or user shard to the migrated inventory. */
-function curatedStoreForRead(project: string, opts: StoreOptions, reconciled = true, base = memoryHome()): MemoryStore {
+function curatedStoreForRead(project: string, opts: StoreOptions, base = memoryHome()): MemoryStore {
   assertProjectActive(base, project);
-  const aliases = reconciled ? aliasedKeys(base, project) : [];
-  const withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
-  if (!existsSync(join(base, "shards.json"))) return new MemoryStore({ ...withAliases, memoryDir: base });
-  readShardedSelection(base);
-  const existing = openExistingShardStore({ ...withAliases, memoryDir: base, project });
+  if (!existsSync(join(base, "shards.json"))) {
+    const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
+    return new MemoryStore({ ...withAliases, memoryDir: base });
+  }
+  const existing = openCuratedForReadWithUserFallback(base, project, opts);
   if (existing) return existing;
-  const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
-  if (user) return user;
   throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
 }
 
 /** The same store `curatedStore` opens, on another base: doctor's private scratch copy. No lifecycle gate here, the copy carries the home's lifecycle log and doctor read it already. */
 function curatedStoreAt(base: string, project: string, opts: StoreOptions): MemoryStore {
-  const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
   if (existsSync(join(base, "shards.json"))) {
-    readShardedSelection(base);
-    const existing = openExistingShardStore({ ...withAliases, memoryDir: base, project });
+    const existing = openCuratedForReadWithUserFallback(base, project, opts);
     if (existing) return existing;
-    const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
-    if (user) return user;
     throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
   }
+  const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
   return new MemoryStore({ ...withAliases, memoryDir: base });
 }
 
@@ -1269,11 +1264,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (!validDecayWindow(days, now)) throw Error(DECAY_DAYS_ERROR);
     const selected = parsed.positionals.length ? normalizeDecayIds(parsed.positionals) : undefined;
     if (parsed.positionals.length && !selected) throw Error(DECAY_IDS_ERROR);
-    const store = applying
-      ? curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" })
-      : openCuratedForRead(base, project);
+    const store = openCuratedForReadWithUserFallback(base, project, { deferPromotions: true, onlyWithProjectRows: true });
     if (!store) {
       if (options["--propose"] === true) return options["--json"] ? JSON.stringify({ unusedInjection: 0 }) : "queued 0 unused-injection decay candidates; review with amem review list";
+      if (applying) return options["--json"] ? JSON.stringify({ action: options["--forget"] === true ? "forget" : "demote", ids: [] })
+        : screenedReadPair("no eligible notes to apply", reports.decayReportText({ kind: "empty" }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
       const counters = readDecayCounters(base, [project, ...aliases]);
       const emptyPlan = administrative({ project, profile: hashJSON({ kind: "absent-project-shard/v1", project, selectorRevision: readSelector(base).revision }), days,
         at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), demoteExpiresAt: new Date(now + DEFAULT_TTL_MS).toISOString(),
@@ -1675,7 +1670,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();
     assertProjectActive(base, project);
-    const store = openCuratedForRead(base, project);
+    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true });
     try {
       const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));

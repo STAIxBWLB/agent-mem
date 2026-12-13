@@ -197,6 +197,20 @@ test("claude-mem capture import leaves an absent project shard alone when no row
   expect(existsSync(shardDir(screened.base, screened.opts.project))).toBe(false);
 });
 
+test("claude-mem capture import scans skipped pages until a row is admitted, then keeps an all-skipped source shard-free", async () => {
+  const admitted = captureFixture(); admitted.alias();
+  admitted.addObservation("old/app", ""); admitted.addObservation("old/app", ""); admitted.addObservation("old/app", "valid after skipped pages"); admitted.db.close();
+  expect(await importClaudeMemCapture({ ...admitted.opts, limit: 1 })).toMatchObject({ read: 3, added: 1, skipped: 2 });
+  expect(existsSync(shardDir(admitted.base, admitted.opts.project))).toBe(true);
+  const capture = admitted.openCapture();
+  try { expect(capture.rows().map(row => row.excerpt)).toEqual(["valid after skipped pages"]); } finally { capture.close(); }
+
+  const skipped = captureFixture(); skipped.alias();
+  skipped.addObservation("old/app", ""); skipped.addObservation("old/app", ""); skipped.addObservation("old/app", ""); skipped.db.close();
+  expect(await importClaudeMemCapture({ ...skipped.opts, limit: 1 })).toMatchObject({ read: 3, added: 0, skipped: 3, more: false });
+  expect(existsSync(shardDir(skipped.base, skipped.opts.project))).toBe(false);
+});
+
 test("claude-mem capture import preserves archive and forget refusals before opening a store", async () => {
   for (const op of ["archive", "forget"] as const) {
     const f = captureFixture(); f.alias();

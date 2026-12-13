@@ -31,7 +31,7 @@ const CLAUDE_MEM_CAPTURE_KINDS = [
 ] as const;
 type ClaudeMemCaptureKind = typeof CLAUDE_MEM_CAPTURE_KINDS[number];
 interface ClaudeMemCaptureContext {
-  db: Database; ensureStore: () => CaptureStore; policy: ReturnType<typeof createStandalonePolicy>;
+  db: Database; ensureStore: () => CaptureStore; hasStore: () => boolean; policy: ReturnType<typeof createStandalonePolicy>;
   aliases: string[]; project: string; sourceMachine: string; cutoff: number; limit: number;
 }
 
@@ -61,14 +61,17 @@ async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: 
   const origin = columns.has("origin_device_id") && columns.has("origin_local_id"), where = `project IN (${context.aliases.map(() => "?").join(",")})`;
   const max = context.db.query(`SELECT MAX(id) AS id FROM ${kind.table} WHERE ${where}`).get(...context.aliases) as { id: number | null };
   let cursor = (max.id ?? 0) < initial ? 0 : initial; onCursor(cursor);
-  const rows = context.db.query(`SELECT ${kind.columns}${origin ? ", origin_device_id, origin_local_id" : ", NULL AS origin_device_id, NULL AS origin_local_id"} FROM ${kind.table} WHERE ${where} AND created_at_epoch >= ? AND id > ? ORDER BY id LIMIT ?`)
-    .all(...context.aliases, context.cutoff, cursor, context.limit) as ClaudeMemCaptureRow[];
-  result.read = rows.length; result.more = rows.length === context.limit;
-  for (const row of rows) {
-    result[await appendClaudeMemCapture(row, kind, context)]++;
-    cursor = row.id; onCursor(cursor);
+  while (true) {
+    const rows = context.db.query(`SELECT ${kind.columns}${origin ? ", origin_device_id, origin_local_id" : ", NULL AS origin_device_id, NULL AS origin_local_id"} FROM ${kind.table} WHERE ${where} AND created_at_epoch >= ? AND id > ? ORDER BY id LIMIT ?`)
+      .all(...context.aliases, context.cutoff, cursor, context.limit) as ClaudeMemCaptureRow[];
+    result.read += rows.length;
+    for (const row of rows) {
+      result[await appendClaudeMemCapture(row, kind, context)]++;
+      cursor = row.id; onCursor(cursor);
+    }
+    if (context.hasStore()) result.more = rows.length === context.limit;
+    if (context.hasStore() || rows.length < context.limit) return result;
   }
-  return result;
 }
 
 /** Import only reviewed aliases into machine-local capture. ponytail: --limit is per source table; a merged cursor could add one combined ceiling. */
@@ -95,7 +98,7 @@ export async function importClaudeMemCapture(opts: { base: string; project: stri
       if (!store) { store = new CaptureStore({ memoryDir: opts.base, project, cwd: opts.cwd, now: () => now }); state = join(store.dir, "import-state.json"); }
       return store;
     };
-    const context: ClaudeMemCaptureContext = { db, ensureStore, aliases, project, limit,
+    const context: ClaudeMemCaptureContext = { db, ensureStore, hasStore: () => store !== undefined, aliases, project, limit,
       sourceMachine: createHash("sha256").update(realPath(file)).digest("hex"), cutoff: Math.max(0, now - opts.days * 86_400_000),
       policy: createStandalonePolicy(configuredPolicyOptions(opts.base, opts.cwd, opts.policy)) };
     const cursors = state ? readCursors(state) : {};
@@ -150,30 +153,34 @@ export async function importClaudeMemWorkState(opts: { base: string; project: st
     const where = `project IN (${aliases.map(() => "?").join(",")})`;
     const max = db.query(`SELECT MAX(id) AS id FROM work_state_entries WHERE ${where}`).get(...aliases) as { id: number | null };
     if ((max.id ?? 0) < cursor) cursor = 0;
-    const rows = db.query(`SELECT id, list_name, fields, created_at_epoch${origin ? ", origin_device_id, origin_local_id" : ", NULL AS origin_device_id, NULL AS origin_local_id"} FROM work_state_entries WHERE ${where} AND id > ? ORDER BY id LIMIT ?`)
-      .all(...aliases, cursor, limit) as { id: number; list_name: string; fields: string; created_at_epoch: number; origin_device_id: string | null; origin_local_id: string | null }[];
-    result.read = rows.length; result.more = rows.length === limit;
-    for (const row of rows) {
-      try {
-        let fields: WorkListFields;
-        try { fields = JSON.parse(row.fields) as WorkListFields; } catch { result.skipped.invalid++; cursor = row.id; continue; }
-        const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
-        const source = { source: "claude-mem/work_state", id: synced ? row.origin_local_id! : String(row.id), machine: synced ? row.origin_device_id! : sourceMachine, at: row.created_at_epoch };
-        if (!store) {
-          if (!validWorkListWriteInput(row.list_name, fields, source, project)) { result.skipped.invalid++; cursor = row.id; continue; }
-          const screened = { project, list: row.list_name, fields, at: row.created_at_epoch, source };
-          let allowed = false;
-          try { allowed = !looksSecret(JSON.stringify(screened)) && await opts.policy(screened) === true; } catch { /* A failed pre-screen is a skip, never a reason to initialize a shard. */ }
-          if (!allowed) { result.skipped.policy++; cursor = row.id; continue; }
+    while (true) {
+      const rows = db.query(`SELECT id, list_name, fields, created_at_epoch${origin ? ", origin_device_id, origin_local_id" : ", NULL AS origin_device_id, NULL AS origin_local_id"} FROM work_state_entries WHERE ${where} AND id > ? ORDER BY id LIMIT ?`)
+        .all(...aliases, cursor, limit) as { id: number; list_name: string; fields: string; created_at_epoch: number; origin_device_id: string | null; origin_local_id: string | null }[];
+      result.read += rows.length;
+      for (const row of rows) {
+        try {
+          let fields: WorkListFields;
+          try { fields = JSON.parse(row.fields) as WorkListFields; } catch { result.skipped.invalid++; cursor = row.id; continue; }
+          const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
+          const source = { source: "claude-mem/work_state", id: synced ? row.origin_local_id! : String(row.id), machine: synced ? row.origin_device_id! : sourceMachine, at: row.created_at_epoch };
+          if (!store) {
+            if (!validWorkListWriteInput(row.list_name, fields, source, project)) { result.skipped.invalid++; cursor = row.id; continue; }
+            const screened = { project, list: row.list_name, fields, at: row.created_at_epoch, source };
+            let allowed = false;
+            try { allowed = !looksSecret(JSON.stringify(screened)) && await opts.policy(screened) === true; } catch { /* A failed pre-screen is a skip, never a reason to initialize a shard. */ }
+            if (!allowed) { result.skipped.policy++; cursor = row.id; continue; }
+          }
+          const written = await ensureStore().write(row.list_name, fields, source);
+          if (!written.already) result.added++;
+        } catch (error) {
+          if (error instanceof Error && error.message === "invalid work-list input") result.skipped.invalid++;
+          else if (error instanceof Error && error.message === "work-list privacy policy refused the write") result.skipped.policy++;
+          else throw error; // Do not advance a receipt conflict or a failed append.
         }
-        const written = await ensureStore().write(row.list_name, fields, source);
-        if (!written.already) result.added++;
-      } catch (error) {
-        if (error instanceof Error && error.message === "invalid work-list input") result.skipped.invalid++;
-        else if (error instanceof Error && error.message === "work-list privacy policy refused the write") result.skipped.policy++;
-        else throw error; // Do not advance a receipt conflict or a failed append.
+        cursor = row.id;
       }
-      cursor = row.id;
+      result.more = !!store && rows.length === limit;
+      if (store || rows.length < limit) break;
     }
   } finally {
     db.close();
