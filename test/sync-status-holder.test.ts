@@ -4,8 +4,9 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { generationSyncLock } from "../src/memory/generation-sync.ts";
+import * as checkpointStorage from "../src/memory/sync-placement-checkpoint-storage.ts";
 import * as inventory from "../src/memory/sync-placement-inventory.ts";
-import { syncMemory } from "../src/memory/sync.ts";
+import { syncMemory, type SyncResult } from "../src/memory/sync.ts";
 import { readSyncStatus, SYNC_PROGRESS_DIR } from "../src/memory/sync-progress.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
@@ -90,17 +91,27 @@ test("#868 one busy host skip leaves exactly one terminal record", async () => {
   expect(after.some(row => row.state === "running")).toBe(false);
 }, 300_000);
 
-test("#868 a host inventory that returns early or throws still leaves a terminal record, never a running one", async () => {
+test("#868 a host run refused before any work (checkpoint pending) leaves no status record", async () => {
   const f = await inventoryFixture(1), remote = bareRemote();
-  const early = spyOn(inventory, "syncPlacementInventory").mockImplementation(async () =>
-    ({ ok: false, pushed: false, entries: 0, error: "checkpoint pending", failure: { cause: "checkpoint-pending" }, placementRealms: [] }));
+  const pending = spyOn(checkpointStorage, "placementCheckpointPending").mockReturnValue(true);
   try { expect(await syncMemory(f.entry(), f.opts(remote))).toMatchObject({ ok: false, failure: { cause: "checkpoint-pending" } }); }
-  finally { early.mockRestore(); }
-  const thrown = spyOn(inventory, "syncPlacementInventory").mockImplementation(async (_home, opts) => { opts.progress?.deferFinish(true); throw Error("fixture inventory failure"); });
-  try { await expect(syncMemory(f.entry(), f.opts(remote))).rejects.toThrow("fixture inventory failure"); }
-  finally { thrown.mockRestore(); }
+  finally { pending.mockRestore(); }
+  expect(existsSync(join(f.home, SYNC_PROGRESS_DIR)) ? sidecars(f.home) : []).toEqual([]);
+}, 300_000);
+
+test("#868 a throw after the host reporter exists leaves one failed record and none running", async () => {
+  const f = await inventoryFixture(1);
+  const bound: SyncResult = { ok: false, pushed: false, entries: 0, error: "bounded", failure: { cause: "bound" },
+    placementPublication: { outcome: "not-needed", withheld: 0, exported: 0, bound: { kind: "journal-objects" } } as unknown as SyncResult["placementPublication"] };
+  const opened: { close(): void }[] = [];
+  await expect(inventory.syncPlacementInventory(f.home, {}, {
+    open: realm => { const store = f.entry(); opened.push(store); void realm; return store; },
+    close: () => {},
+    publish: async () => bound,
+    checkpointOnBound: async () => { throw Error("fixture checkpoint failure"); },
+  })).rejects.toThrow("fixture checkpoint failure");
   const rows = sidecars(f.home);
-  expect(rows).toHaveLength(2);
-  expect(rows.every(row => row.state === "failed")).toBe(true);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]!.state).toBe("failed");
   expect(readSyncStatus(f.home).operations.some(op => op.state === "running")).toBe(false);
 }, 300_000);

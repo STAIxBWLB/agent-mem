@@ -24,6 +24,7 @@ import { SyncPlacementJournalError, type PlacementRealm } from "./sync-placement
 import type { SyncOptions, SyncResult } from "./sync.ts";
 import { bindPlacementAdvertisement, releasePlacementRun } from "./sync-placement-advertisement.ts";
 import { PLACEMENT_RETAINED_STOP_MESSAGE, placementStoppedMessage } from "./sync-placement-refusal.ts";
+import { SyncProgress, syncProgressSidecar } from "./sync-progress.ts";
 import type { MemoryStore } from "./store.ts";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -105,7 +106,14 @@ export async function syncPlacementInventory(home: string, callerOpts: SyncOptio
   // #656: the same scope keeps the visibility answer and the placement storage memos across batches; both end here, on every path.
   const opts: SyncOptions = bindPlacementAdvertisement({ ...callerOpts });
   try { return await runPlacementInventory(home, opts, ports); }
-  finally { releasePlacementRun(opts); releasePlacementStorageCaches(); }
+  finally {
+    // #868: a reporter this run created (the caller passed none) always ends, on return or throw; a no-op once terminal.
+    if (!callerOpts.progress && opts.progress) {
+      const aborted = opts.signal?.aborted === true;
+      opts.progress.deferFinish(false); opts.progress.finish(aborted ? "cancelled" : "failed", aborted ? "cancelled" : "unavailable");
+    }
+    releasePlacementRun(opts); releasePlacementStorageCaches();
+  }
 }
 async function runPlacementInventory(home: string, opts: SyncOptions, ports: PlacementInventoryPorts): Promise<SyncResult & { placementRealms: PlacementRealmResult[] }> {
   let local: InventoryRealm[], missing: string[], inactive: string[], retained: string[] | undefined;
@@ -135,6 +143,9 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   }
   const batches = resumed ? [order.slice(0, resumed.length), ...placementInventoryBatches(order.slice(resumed.length))] : placementInventoryBatches(order);
   const realms: PlacementRealmResult[] = [...missing.map(realm => ({ realm, outcome: "not-local" as const })), ...inactive.map(realm => ({ realm, outcome: "inactive" as const })), ...held.map(realm => ({ realm: label(realm), outcome: "held" as const }))];
+  // #868: a host caller without a progress callback gets one content-free status record, created only after every
+  // pre-work refusal above has passed (a refused run leaves no record), so `amem sync --status` shows the running holder.
+  if (!opts.progress) { try { opts.progress = new SyncProgress({ sink: syncProgressSidecar(home) }); } catch { /* telemetry never fails the sync */ } }
   const progress = opts.progress, total = batches.filter(batch => batch.length).length;
   // One reporter for the whole run: each publication reports its phases, but only this driver reports the terminal state.
   const report = (completed: number) => progress?.inventory({ publications: total, completed, realms: order.length,

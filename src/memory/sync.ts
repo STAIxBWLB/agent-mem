@@ -311,36 +311,17 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
     const [{ syncPlacementInventory }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
-    // #868: a host caller without a progress callback still gets one content-free sidecar record from the operation's
-    // start, so `amem sync --status` shows the running holder. Telemetry never fails the sync.
-    let hostProgress: SyncProgress | undefined;
-    if (!opts.progress) {
-      try { const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts"); hostProgress = new SyncProgress({ sink: syncProgressSidecar(home) }); transportOptions.progress = hostProgress; }
-      catch { hostProgress = undefined; }
-    }
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
-    let result: Awaited<ReturnType<typeof syncPlacementInventory>> | undefined;
-    try {
-      result = await syncPlacementInventory(home, transportOptions, {
+    // #868: without a caller callback the inventory creates its own status reporter once its pre-work refusals pass.
+    const result = await syncPlacementInventory(home, transportOptions, {
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
-    } finally {
-      // #868: always end the reporter this call created (never a caller's). The inventory normally reports the terminal
-      // state; an early return or a throw (which can leave finish deferred) still ends here. finish is a no-op once terminal.
-      if (hostProgress) {
-        hostProgress.deferFinish(false);
-        const aborted = opts.signal?.aborted === true;
-        if (result?.skipped === "busy") hostProgress.skipBusy();
-        else if (result?.ok) hostProgress.finish("succeeded");
-        else hostProgress.finish(aborted ? "cancelled" : "failed", aborted ? "cancelled" : "unavailable");
-      }
-    }
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
       || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";
