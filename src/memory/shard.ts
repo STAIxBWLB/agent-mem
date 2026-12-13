@@ -1,10 +1,10 @@
-import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
+import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, selectorMarkers, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertNoPublicPruneIntent, readPublicPruneView } from "./public-prune-view.ts";
 import { indexFileName } from "./index-file.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, opendirSync, readFileSync, rmSync, writeFileSync, type Dir } from "node:fs";
 import { join } from "node:path";
-import { canonicalJSON, generationDescriptor, hashJSON, readProfileJSON, readSelector, selectorMarkers, validGeneration, PROFILE_LOCK_TIMEOUT_MS, type BoundProfile, type GenerationSeal } from "./generation.ts";
+import { canonicalJSON, generationDescriptor, hashJSON, readProfileJSON, readSelector, validGeneration, PROFILE_LOCK_TIMEOUT_MS, type BoundProfile, type GenerationSeal } from "./generation.ts";
 import { SHARD_SCHEMA, resolveAlias } from "./aliases.ts";
 import { profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
 import { lazyModule } from "./lazy-module.ts";

@@ -1,5 +1,5 @@
 import { validatePlacementProfile, type PlacementProfile } from "./sync-placement-format.ts";
-import { placementSelectorRefusal, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
+import { placementSelectorRefusal, selectorMarkers, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertNoPublicPruneIntent, readPublicPruneView, waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT } from "./public-prune-view.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { types } from "node:util";
@@ -116,15 +116,6 @@ export function readSelector(memoryDir: string, absoluteDeadline?: number): { se
   return unavailable();
 }
 
-/** No-follow lstat stamps of the selector pair, to tell a torn read from stable metadata: every publication replaces a
- * marker by rename, so a finished writer changes its inode. Reads no content and follows no link. Not a revision; never shown. */
-export function selectorMarkers(memoryDir: string): string {
-  const stamp = (name: string) => {
-    try { const s = lstatSync(join(memoryDir, name), { bigint: true }); return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; }
-    catch (error) { return `!${(error as NodeJS.ErrnoException).code ?? "error"}`; }
-  };
-  return `${stamp("profile.json")}\n${stamp("shards.json")}`;
-}
 
 export const selectorRevision = (memoryDir: string): string => readSelector(memoryDir).revision;
 /** Refresh the same shared profile object only across proved monotone same-generation v2 views.
