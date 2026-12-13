@@ -1,44 +1,30 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
-import { migrateShards } from "../src/memory/shard-migration.ts";
-import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
-import { createMemoryMcp } from "../src/mcp-memory.ts";
-import { failureText, MCP_WRITE_BUSY_MESSAGE } from "../src/mcp-session.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
-import { acquireImportFence, acquireMutation } from "../src/memory/mutation.ts";
+import { acquireImportFence } from "../src/memory/mutation.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
-import { resolveShardProfile, shardDir } from "../src/memory/shard.ts";
-import { MemoryStore, openExistingShardStore, openShardStore, readContention, RECALL_BUSY_MESSAGE, RecallBusyError } from "../src/memory/store.ts";
+import { shardDir } from "../src/memory/shard.ts";
+import { openShardStore, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
 import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
 
 // #893: the remaining display reads under the read_busy contract (PR 1: person reads, cross-project reads, confirm previews).
 const BOUNDED_WAIT_LIMIT_MS = 2500; // separates the bounded wait (READ_BUDGET_MS plus overhead) from the 3000 ms default busy timeouts
-/** A migrated home in which the project has only a shared note: its reads open the user shard (the fallback). */
-async function withoutOwnShard(cwd: string, project: string) {
-  const home = join(cwd, "memory"), seed = new MemoryStore({ memoryDir: home, deferPromotions: true });
-  try { seed.note(note("inventory note for another project", "example.test/placement/inventory-other")); seed.note(note("inventory shared note of a project without a shard", project, "shared")); } finally { seed.close(); }
-  await migrateShards({ memoryDir: home, generation: "9".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
-  await activatePublicPruneView({ memoryDir: home, mode: "apply", authorizedPerson: true, tty: true });
-  expect(openExistingShardStore({ memoryDir: home, project })).toBeUndefined();
-  return { home };
-}
 const saved = process.env.AMEM_HOME, dirs: string[] = [];
 afterEach(() => { closeInventoryFixtures(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });
 
-async function home(ownShard = true) {
+async function home() {
   const cwd = mkdtempSync(join(tmpdir(), "amem-893-")), project = memoryProjectKey(cwd); dirs.push(cwd);
-  const f = ownShard ? await inventoryFixture(2, ["example.test/placement/inventory-other", project]) : await withoutOwnShard(cwd, project); process.env.AMEM_HOME = f.home;
-  const index = ownShard ? join(shardDir(f.home, project), indexFileName(true)) : join(resolveShardProfile(f.home, { user: true }).dir, indexFileName(true));
+  const f = await inventoryFixture(2, ["0-earlier.test/placement/inventory-other", project]); process.env.AMEM_HOME = f.home;
+  const index = join(shardDir(f.home, project), indexFileName(true));
   /** The read's active index, put behind its log (as a raw writer would leave it), with BEGIN IMMEDIATE held by another connection. */
   const lockBehindIndex = () => {
     const kept = join(cwd, "kept.db"); copyFileSync(index, kept);
-    const w = openShardStore({ memoryDir: f.home, ...(ownShard ? { project } : { user: true }), deferPromotions: true }); try { w.note(note("a later note for the index", project, ownShard ? undefined : "shared")); } finally { w.close(); }
+    const w = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { w.note(note("a later note for the index", project)); } finally { w.close(); }
     copyFileSync(kept, index);
     const db = new Database(index); db.run("BEGIN IMMEDIATE");
     return () => { db.run("ROLLBACK"); db.close(); };
@@ -48,12 +34,7 @@ async function home(ownShard = true) {
     try { return { ok: true, out: await runCli(argv, { cwd, env: marked ? { AGENTHUB_PEER_ID: "fixture" } : {}, stdinTTY: true }), ms: performance.now() - started }; }
     catch (error) { return { ok: false, out: (error as Error).message, ms: performance.now() - started }; }
   };
-  const mcpCall = async (call: (mcp: ReturnType<typeof createMemoryMcp>) => Promise<unknown>) => {
-    const started = performance.now();
-    try { const mcp = createMemoryMcp({ cwd, base: f.home, project }); try { return { ok: true, out: JSON.stringify(await call(mcp)), ms: performance.now() - started }; } finally { mcp.close(); } }
-    catch (error) { return { ok: false, out: failureText(error) ?? (error as Error).message, ms: performance.now() - started }; }
-  };
-  return { f, cwd, project, index, lockBehindIndex, cli, mcpCall };
+  return { f, cwd, project, index, lockBehindIndex, cli };
 }
 
 
@@ -76,7 +57,10 @@ test("#893 item 1: a person's search, list, show and graph give read_busy while 
 }, 180_000);
 
 test("#893 item 2: with one project's index locked, search --all-projects and vault-candidates --all-projects refuse as a whole within the budget", async () => {
-  const h = await home(), unlock = h.lockBehindIndex();
+  const h = await home();
+  // The locked project is read after another one: nothing from the earlier shard may come back.
+  expect(h.project.localeCompare("0-earlier.test/placement/inventory-other")).toBeGreaterThan(0);
+  const unlock = h.lockBehindIndex();
   try {
     for (const argv of [["search", "--all-projects", "inventory", "--json"], ["vault-candidates", "--all-projects", "--json"]]) {
       const r = await h.cli(argv, false);
@@ -106,8 +90,12 @@ test("#893 item 2: a real read failure keeps curated-unavailable in vault-candid
   for (const suffix of ["-wal", "-shm"]) rmSync(h.index + suffix, { force: true });
   writeFileSync(h.index, "this is not an sqlite database, it is corrupt on purpose".repeat(200));
   const r = await h.cli(["vault-candidates", "--all-projects", "--json"], false);
-  expect(r.out).not.toBe(RECALL_BUSY_MESSAGE);
-  if (r.ok) expect(JSON.parse(r.out)).toMatchObject({ skipped: [{ project: h.project, cause: "curated-unavailable" }] });
+  expect(r).toMatchObject({ ok: true });
+  const result = JSON.parse(r.out) as { projects: { project: string; candidates: unknown[] }[]; skipped?: { project: string; cause: string }[] };
+  expect(result.skipped).toEqual([expect.objectContaining({ project: h.project, cause: "curated-unavailable" })]);
+  // The readable second project is still answered.
+  expect(result.projects.map(row => row.project)).toEqual(["0-earlier.test/placement/inventory-other"]);
+  expect(result.projects[0]!.candidates.length).toBeGreaterThan(0);
 }, 180_000);
 
 test("#893 item 3: review decide without --confirm gives read_busy under the index lock, for a person and a marked session", async () => {
@@ -122,4 +110,14 @@ test("#893 item 3: review decide without --confirm gives read_busy under the ind
       expect({ marked, ...r }).toMatchObject({ marked, ok: false }); expect(r.out).toContain("[cause: read_busy]");
     }
   } finally { unlock(); }
+}, 180_000);
+
+test("#893 item 2: vault-candidates --all-projects and --project refuse while an import holds its fence", async () => {
+  const h = await home();
+  for (const argv of [["vault-candidates", "--all-projects", "--json"], ["vault-candidates", "--project", h.project, "--json"]]) expect((await h.cli(argv, false)).ok).toBe(true);
+  const release = holdImportFence(h.f.home);
+  try {
+    for (const argv of [["vault-candidates", "--all-projects", "--json"], ["vault-candidates", "--project", h.project, "--json"]])
+      expect({ argv, ...(await h.cli(argv, false)) }).toMatchObject({ argv, ok: false, out: RECALL_BUSY_MESSAGE });
+  } finally { release(); }
 }, 180_000);
