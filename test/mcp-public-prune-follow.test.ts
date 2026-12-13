@@ -133,3 +133,42 @@ test("#887 path 1: an advance landing while a search is in flight is read_busy a
     expect((await call(mcp)).ok).toBe(true);
   } finally { mcp.close(); }
 });
+
+test("#893 item 6: an advance between the session's binding reads leaves later calls answering", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  // The advance lands after the selector revision is read and before the sharded selection and the profile to follow.
+  const original = raceFs.readFileSync; let profileReads = 0, fired = false, busy = false;
+  const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+    const file = args[0];
+    if (!busy && !fired && file === join(f.memoryDir, "profile.json")) profileReads++;
+    if (!busy && !fired && profileReads >= 2 && file === join(f.memoryDir, "shards.json")) { busy = true; try { publishChained(f, first.inputSetHash); } finally { busy = false; } fired = true; }
+    return Reflect.apply(original, raceFs, args);
+  }) as typeof original);
+  let mcp: ReturnType<typeof createMemoryMcp>;
+  try { mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project }); } finally { reader.mockRestore(); }
+  try {
+    expect(fired).toBe(true);
+    expect((await call(mcp)).ok).toBe(true); expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
+
+test("#893 item 6: an advance between followSelector and the guard's later checks does not give the generic refusal", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project });
+  try {
+    expect((await call(mcp)).ok).toBe(true);
+    // fullGuard reads the alias log after followSelector settles; the advance lands there.
+    const original = raceFs.readFileSync; let fired = false, busy = false;
+    const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+      if (!busy && !fired && typeof args[0] === "string" && args[0] === join(f.memoryDir, "aliases.jsonl")) { busy = true; try { publishChained(f, first.inputSetHash); } finally { busy = false; } fired = true; }
+      return Reflect.apply(original, raceFs, args);
+    }) as typeof original);
+    let during: Awaited<ReturnType<typeof call>>;
+    try { during = await call(mcp); } finally { reader.mockRestore(); }
+    expect(fired).toBe(true);
+    expect(during).not.toEqual({ ok: false, text: "memory operation unavailable" });
+    expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
