@@ -11,8 +11,8 @@ import { processLiveness } from "./platform.ts";
 import { isLocalKey, placementRealmView, shardKeyHash } from "./shard.ts";
 
 /**
- * #778: retirement of empty, idle, capture-only local-key shards. A shard qualifies only when every proof holds; any unknown file, an unreadable
- * database or a proof that cannot be completed keeps it. Retirement re-proves emptiness under the capture write lock and renames the shard to a
+ * #778: retirement of empty, idle local-key shards with capture or work state. A shard qualifies only when every proof holds; any unknown file, an unreadable
+ * database or a proof that cannot be completed keeps it. Retirement re-proves emptiness under the capture and work claims and renames the shard to a
  * tombstone; a later run past the grace period deletes it only if it is still empty. Nothing is appended to any log: the shard held no entries.
  */
 // ponytail: a fixed 24 h idle window and a 256-entry walk per shard; make them configurable if real homes need other bounds.
@@ -25,12 +25,52 @@ const cursorFile = /^(?:\.rotation-[a-z]+\.db|[0-9a-f]{64}\.db|[0-9a-f]{64}\.tit
 export interface EmptyShard { hash: string; bytes: number }
 export interface EmptyShardSkip { hash: string; reason: string }
 
-type Proof = { ok: true; bytes: number; databases: string[]; cursors: string[] } | { ok: false; reason: string };
+interface WorkFiles { dir: string; index?: string; mutation?: string }
+type Proof = { ok: true; bytes: number; databases: string[]; cursors: string[]; work?: WorkFiles } | { ok: false; reason: string };
 
-/** Every file under the shard must be a known capture-only file, none newer than the idle bound, no WAL/journal frames, no spool segment. */
+/** Every work file must be known and idle; every log segment must be empty. */
+function inspectWork(dir: string, now: number, idleMs: number): { ok: true; bytes: number; entries: number; files: WorkFiles } | { ok: false; reason: string } {
+  let bytes = 0, entries = 0;
+  const files: WorkFiles = { dir };
+  const fresh = (mtimeMs: number) => now - mtimeMs < idleMs;
+  const root = lstatSync(dir);
+  if (root.isSymbolicLink() || !root.isDirectory()) return { ok: false, reason: "unknown file" };
+  let recent = false; // Closing the index can unlink derived WAL sidecars and update this directory's mtime.
+  for (const name of readdirSync(dir)) {
+    if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
+    const path = join(dir, name), stat = lstatSync(path);
+    if (stat.isSymbolicLink()) return { ok: false, reason: "unknown file" };
+    if (name === "log" && stat.isDirectory()) {
+      recent ||= fresh(stat.mtimeMs);
+      for (const segment of readdirSync(path)) {
+        if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
+        const file = join(path, segment), row = lstatSync(file);
+        if (row.isSymbolicLink() || !row.isFile() || !/^[a-f0-9]{16}\.jsonl$/.test(segment)) return { ok: false, reason: "unknown file" };
+        recent ||= fresh(row.mtimeMs);
+        if (row.size > 0) return { ok: false, reason: "work log data" };
+      }
+      continue;
+    }
+    if (!stat.isFile()) return { ok: false, reason: "unknown file" };
+    if (name === "index.db") { if (files.index) return { ok: false, reason: "unknown file" }; files.index = path; bytes += stat.size; recent ||= fresh(stat.mtimeMs); continue; }
+    if (name === "mutation-lock.db") { if (files.mutation) return { ok: false, reason: "unknown file" }; files.mutation = path; bytes += stat.size; recent ||= fresh(stat.mtimeMs); continue; }
+    if (name === "index.db-wal" || name === "index.db-shm" || name === "index.db-journal") {
+      if (name === "index.db-journal") return { ok: false, reason: "busy" };
+      // The derived WAL/shared-memory sidecars may change on an idle open; work-log bytes and the claimed index carry the durable proof.
+      bytes += stat.size; continue;
+    }
+    if (name === "mutation-lock.db-journal") return { ok: false, reason: "busy" };
+    return { ok: false, reason: "unknown file" };
+  }
+  if (recent) return { ok: false, reason: "recent" };
+  return { ok: true, bytes, entries, files };
+}
+
 function inspect(dir: string, now: number, idleMs: number): Proof {
   let bytes = 0, entries = 0;
   const databases: string[] = [], cursors: string[] = [];
+  let work: WorkFiles | undefined;
+  let recent = false;
   const fresh = (mtimeMs: number) => now - mtimeMs < idleMs;
   const top = lstatSync(dir);
   if (!top.isDirectory() || top.isSymbolicLink()) return { ok: false, reason: "not a directory" };
@@ -38,7 +78,14 @@ function inspect(dir: string, now: number, idleMs: number): Proof {
     if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
     const path = join(dir, name), stat = lstatSync(path);
     if (stat.isSymbolicLink()) return { ok: false, reason: "unknown file" };
-    if (name === "project.json" && stat.isFile()) { bytes += stat.size; if (fresh(stat.mtimeMs)) return { ok: false, reason: "recent" }; continue; }
+    if (name === "project.json" && stat.isFile()) { bytes += stat.size; recent ||= fresh(stat.mtimeMs); continue; }
+    if (name === "work" && stat.isDirectory()) {
+      const checked = inspectWork(path, now, idleMs);
+      if (!checked.ok) return checked;
+      entries += checked.entries;
+      if (entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
+      bytes += checked.bytes; work = checked.files; continue;
+    }
     if (name !== "machine" || !stat.isDirectory()) return { ok: false, reason: "unknown file" };
     for (const machine of readdirSync(path)) {
       const mdir = join(path, machine), mstat = lstatSync(mdir);
@@ -49,19 +96,18 @@ function inspect(dir: string, now: number, idleMs: number): Proof {
         if (cstat.isSymbolicLink()) return { ok: false, reason: "unknown file" };
         // A closed WAL database keeps an empty -wal and its -shm; readers touch both, so only frames in the WAL or a rollback journal count as busy.
         if (cstat.isFile() && child === "capture.db-shm") continue;
-        if (cstat.isFile() && child === "capture.db-wal") { if (cstat.size > 0) return { ok: false, reason: "busy" }; continue; }
+        if (cstat.isFile() && child === "capture.db-wal") continue;
         if (cstat.isFile() && child === "capture.db-journal") return { ok: false, reason: "busy" };
-        if (fresh(cstat.mtimeMs)) return { ok: false, reason: "recent" };
-        if (cstat.isFile() && machineFile.test(child)) { bytes += cstat.size; if (child === "capture.db") databases.push(file); continue; }
-        if (cstat.isDirectory() && child === "spool") { if (!spoolEmpty(file)) return { ok: false, reason: "pending spool" }; continue; }
+        if (cstat.isFile() && machineFile.test(child)) { bytes += cstat.size; if (child === "capture.db") databases.push(file); recent ||= fresh(cstat.mtimeMs); continue; }
+        if (cstat.isDirectory() && child === "spool") { if (!spoolEmpty(file)) return { ok: false, reason: "pending spool" }; recent ||= fresh(cstat.mtimeMs); continue; }
         if (cstat.isDirectory() && child === "ingest") {
           for (const cursor of readdirSync(file)) {
             if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
             const cfile = join(file, cursor), s = lstatSync(cfile);
             if (!s.isFile() || s.isSymbolicLink()) return { ok: false, reason: "unknown file" };
-            if (fresh(s.mtimeMs)) return { ok: false, reason: "recent" };
             if (/\.db-(?:wal|shm|journal)$/.test(cursor)) return { ok: false, reason: "busy" };
             if (!cursorFile.test(cursor)) return { ok: false, reason: "unknown file" };
+            recent ||= fresh(s.mtimeMs);
             bytes += s.size; if (cursor.endsWith(".db")) cursors.push(cfile);
           }
           continue;
@@ -70,7 +116,8 @@ function inspect(dir: string, now: number, idleMs: number): Proof {
       }
     }
   }
-  return { ok: true, bytes, databases, cursors };
+  if (recent) return { ok: false, reason: "recent" };
+  return { ok: true, bytes, databases: databases.sort(), cursors, ...(work ? { work } : {}) };
 }
 
 /** A cursor or rotation lease whose owner is not proven gone keeps the shard. */
@@ -90,6 +137,108 @@ function rowCount(file: string): number | undefined {
     db = new Database(file, { readwrite: true, create: false });
     return (db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n;
   } catch { return undefined; } finally { db?.close(); }
+}
+
+function workIndexCount(file: string): 0 | 1 | undefined {
+  let db: Database | undefined;
+  try { db = new Database(file, { readwrite: true, create: false }); return workOperationCount(db); }
+  catch { return undefined; } finally { db?.close(); }
+}
+
+type ShardClaims = { captures: Map<string, Database>; mutation?: Database; workIndex?: Database; files: Proof & { ok: true } };
+type ClaimResult = { claims: ShardClaims } | { reason: string };
+
+function beginMutationClaim(file: string): Database {
+  const db = new Database(file, { readwrite: true, create: false });
+  try {
+    db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+    db.run("BEGIN IMMEDIATE");
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+/** WAL locking_mode=EXCLUSIVE detects an idle, long-lived store connection as well as an active transaction. */
+function beginExclusiveClaim(file: string): Database {
+  const db = new Database(file, { readwrite: true, create: false });
+  try {
+    const mode = db.query("PRAGMA locking_mode = EXCLUSIVE").get() as { locking_mode?: string } | null;
+    if (mode?.locking_mode?.toLowerCase() !== "exclusive") {
+      // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm needs an exclusive reader claim before it can retire this file.
+      throw new Error("exclusive mode unavailable");
+    }
+    db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+    db.run("BEGIN EXCLUSIVE");
+    return db;
+  } catch (error) { db.close(); throw error; }
+}
+
+function tableNames(db: Database): Set<string> {
+  return new Set((db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map(row => row.name));
+}
+
+/** 0 means no work operations; undefined means the derived index cannot prove that safely. */
+function workOperationCount(db: Database): 0 | 1 | undefined {
+  try {
+    const tables = tableNames(db);
+    if (tables.size === 0) return 0;
+    if (tables.size !== 2 || !tables.has("work_ops") || !tables.has("work_heads")) return undefined;
+    return (db.query("SELECT 1 AS present FROM work_ops LIMIT 1").get() as { present: number } | null) ? 1 : 0;
+  } catch { return undefined; }
+}
+
+function captureHasRows(db: Database): boolean | undefined {
+  try {
+    if (!tableNames(db).has("rows")) return undefined;
+    return Boolean(db.query("SELECT 1 AS present FROM rows LIMIT 1").get());
+  } catch { return undefined; }
+}
+
+function acquireShardClaims(files: Proof & { ok: true }): ClaimResult {
+  const captures = new Map<string, Database>();
+  let mutation: Database | undefined, workIndex: Database | undefined;
+  try {
+    for (const file of files.databases) {
+      const db = beginExclusiveClaim(file); captures.set(file, db);
+      const hasRows = captureHasRows(db);
+      if (hasRows === undefined) {
+        // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm keeps an unreadable capture database for review.
+        throw new Error("unreadable capture database");
+      }
+      if (hasRows) {
+        // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm keeps every shard that still has capture rows.
+        throw new Error("not empty");
+      }
+    }
+    // Lock order is capture databases by path, then the work mutation lock, then its WAL index witness.
+    if (files.work?.mutation) mutation = beginMutationClaim(files.work.mutation);
+    if (files.work?.index) {
+      workIndex = beginExclusiveClaim(files.work.index);
+      if (workOperationCount(workIndex) !== 0) {
+        // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm keeps a shard with work operations or an unreadable index.
+        throw new Error("work operations or unreadable index");
+      }
+    }
+    return { claims: { captures, ...(mutation ? { mutation } : {}), ...(workIndex ? { workIndex } : {}), files } };
+  } catch (error) {
+    for (const db of [...captures.values(), ...(mutation ? [mutation] : []), ...(workIndex ? [workIndex] : [])]) closeClaim(db);
+    const code = (error as { code?: string }).code;
+    const message = error instanceof Error ? error.message : "";
+    return { reason: message === "not empty" || message === "work operations or unreadable index" ? "not empty" : code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" ? "busy" : "unavailable" };
+  }
+}
+
+function closeClaim(db: Database): void {
+  try { db.run("ROLLBACK"); } catch { /* no active transaction */ }
+  try { db.close(); } catch { /* preserve the caller's result */ }
+}
+
+function closeClaims(claims: ShardClaims): void {
+  for (const db of [...claims.captures.values(), ...(claims.mutation ? [claims.mutation] : []), ...(claims.workIndex ? [claims.workIndex] : [])]) closeClaim(db);
+}
+
+function claimsProveEmpty(claims: ShardClaims): boolean {
+  for (const db of claims.captures.values()) if (captureHasRows(db) !== false) return false;
+  return !claims.workIndex || workOperationCount(claims.workIndex) === 0;
 }
 
 /** A grace period after the tombstone rename: a writer that opened the shard before it can still finish, and the sweep then finds its data. */
@@ -147,9 +296,16 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
     const dir = join(base, "projects", shard.hash);
     let proof: Proof;
     try { proof = inspect(dir, now, idleMs); } catch { proof = { ok: false, reason: "unreadable" }; }
-    if (!proof.ok) { if (proof.reason === "busy" || proof.reason === "pending spool") report.skipped.push({ hash: shard.hash, reason: proof.reason }); continue; }
+    if (!proof.ok) {
+      if (["busy", "pending spool", "unknown file", "unreadable", "too many entries", "work log data"].includes(proof.reason)) report.skipped.push({ hash: shard.hash, reason: proof.reason });
+      continue;
+    }
     if (proof.cursors.some(leaseHeld)) { report.skipped.push({ hash: shard.hash, reason: "busy" }); continue; }
     if (proof.databases.some(file => rowCount(file) !== 0)) continue;
+    if (proof.work?.index) {
+      const count = workIndexCount(proof.work.index);
+      if (count !== 0) { report.skipped.push({ hash: shard.hash, reason: count === undefined ? "busy" : "not empty" }); continue; }
+    }
     report.candidates.push({ hash: shard.hash, bytes: proof.bytes });
     if (report.dryRun) continue;
     const reason = retireOne(base, shard.hash, shard.key, dir, now, idleMs, opts.beforeRename);
@@ -158,21 +314,18 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
   return report;
 }
 
-/** Re-proves under each capture database's write lock, then renames the shard to a tombstone. Returns a skip reason, or undefined when retired. */
+/** Re-proves under capture and work claims, then renames the whole shard to a tombstone. */
 function retireOne(base: string, hash: string, key: string, dir: string, now: number, idleMs: number, beforeRename?: (dir: string) => void): string | undefined {
   const first = (() => { try { return inspect(dir, now, idleMs); } catch { return { ok: false as const, reason: "unreadable" }; } })();
   if (!first.ok) return first.reason;
-  const locks: Database[] = [];
+  const acquired = acquireShardClaims(first);
+  if ("reason" in acquired) return acquired.reason;
+  const { claims } = acquired;
   try {
-    for (const file of first.databases) {
-      const db = new Database(file); locks.push(db);
-      db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
-      try { db.run("BEGIN IMMEDIATE"); } catch { return "busy"; }
-      if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) return "not empty";
-    }
-    // Under the lock: no spool segment, no WAL frames beyond our own connection's, no live lease, nothing new, and placement still allows it.
-    const again = (() => { try { return inspectLocked(dir, now, idleMs); } catch { return { ok: false as const, reason: "unreadable" }; } })();
+    const again = (() => { try { return inspectLocked(dir, now); } catch { return { ok: false as const, reason: "unreadable" }; } })();
     if (!again.ok) return again.reason;
+    if (!sameProofPaths(first, again)) return "busy";
+    if (!claimsProveEmpty(claims)) return "not empty";
     if (again.cursors.some(leaseHeld)) return "busy";
     if (!placementAllows(base, key)) return "placement unproved";
     beforeRename?.(dir);
@@ -180,22 +333,33 @@ function retireOne(base: string, hash: string, key: string, dir: string, now: nu
     const root = join(base, RETIRED); mkdirSync(root, { recursive: true, mode: 0o700 });
     const tombstone = join(root, `${hash}-${String(now).padStart(13, "0")}-${randomUUID()}`);
     renameSync(dir, tombstone);
-    // Nothing but the SQLite lock fences other writers: anything published after the final check (a spool segment, a curated or generation file)
-    // is now in the tombstone, so the whole tree is proven again and the tombstone goes back unless it is still a capture-only empty shard.
-    if (!tombstoneEmpty(base, hash, tombstone)) return restore(tombstone, dir) ? "busy" : "conflict";
+    // ponytail: a pre-versioned process that opened a database but had not acquired SQLite's lock at rename can fail
+    // its path-based append with ENOENT, or reach the tombstone and be restored by the next proof/sweep. Eliminating
+    // that ceiling requires descriptor-relative log appends shared by every writer version.
+    if (!tombstoneEmpty(base, hash, tombstone, claims)) return restore(tombstone, dir) ? "busy" : "conflict";
     return undefined;
   } catch { return "unavailable"; }
-  finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
+  finally { closeClaims(claims); }
 }
 
-/**
- * The complete proof on a tombstone: the same capture-only file tree (idle bound aside: our own locking touched it), no held cursor lease, empty
- * spools, and a descriptor whose local key still hashes to this name and that no alias, lifecycle op or unverified placement protects.
- */
-function tombstoneEmpty(base: string, hash: string, tombstone: string): boolean {
+function sameProofPaths(left: Proof & { ok: true }, right: Proof & { ok: true }): boolean {
+  return left.databases.length === right.databases.length
+    && left.databases.every((file, index) => file === right.databases[index])
+    && left.work?.index === right.work?.index && left.work?.mutation === right.work?.mutation;
+}
+
+function sameProofShape(left: Proof & { ok: true }, right: Proof & { ok: true }): boolean {
+  return left.databases.length === right.databases.length
+    && Boolean(left.work) === Boolean(right.work)
+    && Boolean(left.work?.index) === Boolean(right.work?.index)
+    && Boolean(left.work?.mutation) === Boolean(right.work?.mutation);
+}
+
+/** The complete tombstone proof is repeated while every existing capture and work database remains claimed. */
+function tombstoneEmpty(base: string, hash: string, tombstone: string, claims: ShardClaims): boolean {
   try {
-    const proof = inspect(tombstone, Date.now(), 0);
-    if (!proof.ok || proof.cursors.some(leaseHeld) || !spoolsEmpty(tombstone)) return false;
+    const proof = inspectLocked(tombstone, Date.now());
+    if (!proof.ok || !sameProofShape(claims.files, proof) || !claimsProveEmpty(claims) || proof.cursors.some(leaseHeld) || !spoolsEmpty(tombstone)) return false;
     const descriptor = JSON.parse(readFileSync(join(tombstone, "project.json"), "utf8")) as { key?: unknown; local?: unknown };
     const key = descriptor?.key;
     if (typeof key !== "string" || descriptor.local !== true || !isLocalKey(key) || shardKeyHash(key) !== hash) return false;
@@ -226,55 +390,35 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
     if (!match) continue;
     const hash = match[1]!, tombstone = join(root, name), dir = join(base, "projects", hash);
     if (now - Number(match[2]) < graceMs) continue;
-    const locks: Database[] = [];
     let verdict: "empty" | "busy" | "data" = "empty", bytes = 0;
+    let claims: ShardClaims | undefined;
     try {
-      for (const machine of existsSync(join(tombstone, "machine")) ? readdirSync(join(tombstone, "machine")) : []) {
-        const file = join(tombstone, "machine", machine, "capture.db");
-        if (!existsSync(file)) continue;
-        bytes += lstatSync(file).size;
-        const db = new Database(file); locks.push(db);
-        db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
-        try { db.run("BEGIN IMMEDIATE"); } catch { verdict = "busy"; break; }
-        if ((db.query("SELECT COUNT(*) AS n FROM (SELECT 1 FROM rows LIMIT 1)").get() as { n: number }).n !== 0) { verdict = "data"; break; }
+      let proof: Proof;
+      try { proof = inspect(tombstone, now, 0); } catch { proof = { ok: false, reason: "unreadable" }; }
+      if (!proof.ok) verdict = "data";
+      else {
+        bytes = proof.bytes;
+        const acquired = acquireShardClaims(proof);
+        if ("reason" in acquired) verdict = acquired.reason === "busy" ? "busy" : "data";
+        else {
+          claims = acquired.claims;
+          const again = inspectLocked(tombstone, now);
+          if (!again.ok || !sameProofPaths(proof, again) || !claimsProveEmpty(claims) || again.cursors.some(leaseHeld)
+            || !tombstoneEmpty(base, hash, tombstone, claims)) verdict = "data";
+        }
       }
-      if (verdict === "empty" && !tombstoneEmpty(base, hash, tombstone)) verdict = "data";
       // A purge or floor recorded since the run began keeps the tombstone exactly where it is: no delete and no restore.
       if (!admitted(base)) { report.skipped.push({ hash, reason: "refused" }); continue; }
       if (verdict === "empty") { rmSync(tombstone, { recursive: true, force: true }); report.removed.push({ hash, bytes }); continue; }
     } catch { verdict = "busy"; }
-    finally { for (const db of locks) { try { db.run("ROLLBACK"); } catch { /* not started */ } db.close(); } }
+    finally { if (claims) closeClaims(claims); }
     if (verdict === "busy") { report.skipped.push({ hash, reason: "busy" }); continue; }
     try { report.skipped.push({ hash, reason: restore(tombstone, dir) ? "restored" : "conflict" }); } catch { report.skipped.push({ hash, reason: "conflict" }); }
   }
 }
 
-/** The same proof, tolerating the WAL and shared-memory files our own locking connection creates (no other connection can write while we hold it). */
-function inspectLocked(dir: string, now: number, idleMs: number): Proof {
-  // The locking connection itself just touched capture.db-wal/-shm; a recent mtime or busy file there is ours, so only the other rules are rechecked.
-  let bytes = 0;
-  const cursors: string[] = [];
-  for (const machine of readdirSync(join(dir, "machine"))) {
-    const mdir = join(dir, "machine", machine);
-    for (const child of readdirSync(mdir)) {
-      const file = join(mdir, child);
-      if (child === "spool") { if (!spoolEmpty(file)) return { ok: false, reason: "pending spool" }; continue; }
-      if (child === "capture.db-wal") { if (lstatSync(file).size > 0) return { ok: false, reason: "busy" }; continue; }
-      if (child === "capture.db-shm" || child === "capture.db-journal") continue;
-      if (child === "ingest") {
-        for (const cursor of readdirSync(file)) {
-          const s = lstatSync(join(file, cursor));
-          if (now - s.mtimeMs < idleMs || !cursorFile.test(cursor)) return { ok: false, reason: "recent" };
-          if (cursor.endsWith(".db")) cursors.push(join(file, cursor));
-        }
-        continue;
-      }
-      if (!machineFile.test(child)) return { ok: false, reason: "unknown file" };
-      bytes += lstatSync(file).size;
-    }
-  }
-  return { ok: true, bytes, databases: [], cursors };
-}
+/** Rechecks the complete tree without applying the idle timestamp to database files opened by our own claims. */
+function inspectLocked(dir: string, now: number): Proof { return inspect(dir, now, 0); }
 
 /** Doctor's count: the preview's candidates, counts only. */
 export function countEmptyShards(base: string, now?: number): number {

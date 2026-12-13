@@ -750,7 +750,7 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
         for (const target of targets) for (const hold of target.holds) installHold(root, hold, testOnlyPhase);
         check();
         // #866: the same import fence as placement sync, held only while curated stores change.
-        const releaseImport = acquireImportFence(root); if (!releaseImport) refuse("shard sync import fence busy");
+        const releaseImport = acquireImportFence(root); if (!releaseImport) refuse("shard sync import fence busy: the push succeeded but the local import did not run; run amem sync again to complete it");
         try {
           await installApplications();
           for (const target of targets) {
