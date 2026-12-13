@@ -205,6 +205,11 @@ test("#863 S2: empty work-only shards retire without a machine directory; any wo
   expect(refused.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "work log data" });
   expect(existsSync(join(shardDir(base, key), "machine"))).toBe(false);
   expect(existsSync(segment)).toBe(true);
+  rmSync(segment); age(shardDir(base, key), 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+  expect(swept.removed).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  expect(existsSync(shardDir(base, key))).toBe(false);
 });
 
 test("#863 S2: an empty log cannot hide operations retained in the work index", async () => {
