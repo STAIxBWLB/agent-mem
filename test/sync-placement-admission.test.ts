@@ -50,21 +50,24 @@ test("#863/#618: local --admit preserves a typed source bound in preview and app
     const target = "example.test/admission/realm-bound";
     const directError = await Promise.resolve().then(() => previewRealmAdmission(f.home, target)).then(() => undefined, caught => caught as Error & { causeClass?: string });
     expect(directError).toMatchObject({ causeClass: "bound" });
-    for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
-      const args = ["migrate", "--sync-placement", "--admit", target, mode, ...(jsonMode ? ["--json"] : [])];
-      if (jsonMode) {
-        let exitCode = 0;
-        const output = await runCli(args, { cwd: f.root, env: {}, onExitCode: code => { exitCode = code; } });
-        expect(exitCode).toBe(1);
-        expect(JSON.parse(output)).toMatchObject({ state: "unavailable", sourceBlocker: { kind: "bound",
-          bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
-          nextStep: expect.stringContaining("amem gc --empty-shards") } });
-      } else {
-        const error = await runCli(args, { cwd: f.root, env: {} }).then(() => undefined,
-          caught => caught as Error & { causeClass?: string; bound?: { kind?: string; observed?: number; limit?: number }; nextStep?: string });
-        expect(error).toMatchObject({ causeClass: "bound", bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
-          nextStep: expect.stringContaining("amem gc --empty-shards") });
-        expect(error?.message).toContain(`observed ${PLACEMENT_PROJECT_ENTRY_LIMIT + 1}, limit ${PLACEMENT_PROJECT_ENTRY_LIMIT}`);
+    for (const { env } of [{ env: {} }, { env: { CLAUDECODE: "1" } }]) {
+      for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
+        const args = ["migrate", "--sync-placement", "--admit", target, mode, ...(jsonMode ? ["--json"] : [])];
+        if (jsonMode) {
+          let exitCode = 0;
+          const output = await runCli(args, { cwd: f.root, env, onExitCode: code => { exitCode = code; } });
+          expect(exitCode).toBe(1);
+          expect(JSON.parse(output)).toMatchObject({ state: "unavailable", sourceBlocker: { kind: "bound",
+            bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+            nextStep: expect.stringContaining("amem gc --empty-shards") } });
+        } else {
+          const error = await runCli(args, { cwd: f.root, env }).then(() => undefined,
+            caught => caught as Error & { causeClass?: string; bound?: { kind?: string; observed?: number; limit?: number }; nextStep?: string });
+          expect(error).toMatchObject({ causeClass: "bound", bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+            nextStep: expect.stringContaining("amem gc --empty-shards") });
+          expect(error?.message).toContain(`observed ${PLACEMENT_PROJECT_ENTRY_LIMIT + 1}, limit ${PLACEMENT_PROJECT_ENTRY_LIMIT}`);
+          expect(error?.message).toContain("amem gc --empty-shards");
+        }
       }
     }
     expect(tree(f.home)).toEqual(before);

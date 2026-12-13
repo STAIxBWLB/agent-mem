@@ -504,7 +504,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #578 Q3: a placement fence refusal is a fixed cause class and next step (no path, pid, row or project).
     if (marked && error instanceof Error && error.name === "PlacementInventoryFenceError" && error instanceof (await import("./memory/sync-placement-activation-locks.ts")).PlacementInventoryFenceError) throw new Error(error.message);
     if (marked && error instanceof Error && error.name === "RealmAdmissionError"
-      && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError && error.causeClass === "busy") throw new Error(error.message);
+      && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError
+      && (error.causeClass === "busy" || (error.causeClass === "bound" && error.bound !== undefined))) throw new Error(error.message);
     const recovery=marked?safeProfileLockMessage(error):undefined;if(recovery)throw new Error(recovery);
     // #520/#551: a placement refusal keeps its fixed data - the receipt case its target and remedy, every other case its
     // category, cause class and remedy - so a marked session prints that instead of the masked line. Every other placement
