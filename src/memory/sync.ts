@@ -311,6 +311,13 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
     const [{ syncPlacementInventory }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
+    // #868: a host caller without a progress callback still gets one content-free sidecar record from the operation's
+    // start, so `amem sync --status` shows the running holder. Telemetry never fails the sync.
+    let hostProgress: SyncProgress | undefined;
+    if (!opts.progress) {
+      try { const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts"); hostProgress = new SyncProgress({ sink: syncProgressSidecar(home) }); transportOptions.progress = hostProgress; }
+      catch { hostProgress = undefined; }
+    }
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
@@ -321,9 +328,11 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
-    if (result.skipped === "busy" && !opts.progress) {
-      const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
-      new SyncProgress({ sink: syncProgressSidecar(home) }).skipBusy();
+    // The inventory reports the terminal state; an early inventory return still gets one here (a no-op otherwise).
+    if (hostProgress) {
+      if (result.skipped === "busy") hostProgress.skipBusy();
+      else if (result.ok) hostProgress.finish("succeeded");
+      else hostProgress.finish(opts.signal?.aborted ? "cancelled" : "failed", opts.signal?.aborted ? "cancelled" : "unavailable");
     }
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"

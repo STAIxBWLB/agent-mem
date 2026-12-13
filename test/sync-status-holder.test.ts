@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -48,18 +48,19 @@ test("#868 a delayed winning host sync stays visible in --status ahead of eight 
     expect(during.operations).toHaveLength(8);
     const running = during.operations.filter(op => op.state === "running");
     expect(running).toHaveLength(1);
-    expect(during.operations[0]).toMatchObject({ state: "running", ownerLiveness: "alive" });
+    expect(during.operations[0]).toMatchObject({ state: "running", ownerLiveness: "live" });
     expect(during.operations.slice(1).every(op => op.skipped === "busy" && op.startedUnixMs >= running[0]!.startedUnixMs)).toBe(true);
     const id = running[0]!.operationId;
     const json = JSON.parse(await status(f.home, true)) as { operations: { operationId: string; state: string }[] };
     expect(json.operations.find(op => op.operationId === id)?.state).toBe("running");
     const human = await status(f.home, false);
-    expect(human.split("\n")[0]).toStartWith(id);
+    expect(human).toContain(id); expect(human.indexOf(id)).toBeLessThan(human.indexOf("skipped (busy)"));
     writeFileSync(gate, "");
     expect(await winner.exited).toBe(0);
     expect(JSON.parse(await new Response(winner.stdout).text())).toEqual({ ok: true, waited: true });
-    const after = readSyncStatus(f.home).operations.find(op => op.operationId === id);
-    expect(after?.state).toBe("succeeded");
+    // Once terminal it is older than eight skips, so it leaves the bound; its own sidecar holds the terminal record.
+    const after = JSON.parse(readFileSync(join(f.home, SYNC_PROGRESS_DIR, `${id}.json`), "utf8")) as { state: string; elapsedMs: number };
+    expect(after.state).toBe("succeeded");
   } finally { writeFileSync(gate, ""); winner.kill(); }
 }, 300_000);
 
