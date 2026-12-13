@@ -138,6 +138,16 @@ test("#734: stdio serves screened capture outside the placement inventory and ke
     const graph = await call("amem_graph", { start: "mem:" + "a".repeat(32) });
     expect(graph.isError).toBe(true);
     checkRefusal(graph.content[0].text);
+    for (const [name, args] of [
+      ["amem_evidence", { question: "placement capture" }],
+      ["amem_show", { id: "mem:" + "a".repeat(32) }],
+      ["amem_brief", { intent: "placement capture" }],
+      ["amem_vault_candidates", {}],
+    ] as const) {
+      const result = await call(name, args);
+      expect(result.isError).toBe(true);
+      checkRefusal(result.content[0].text);
+    }
     const proposal = await call("amem_remember", { text: "placement candidate fixture" });
     expect(proposal.isError).toBe(true);
     checkRefusal(proposal.content[0].text);

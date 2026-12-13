@@ -71,7 +71,7 @@ function editText(input: CandidateInput): string | null {
   return input.noteKind === "fail" && !hasFailLabel(input.text) ? `Approach: ${input.text}\nSymptom: \nCause: \nEvidence: \nRetry when: \n` : input.text;
 }
 
-/** The CLI's curatedStore on an explicit home (src/cli.ts keeps its own copy; cli.ts is not a library module). */
+/** Explicit note-write path for accept, edit and undo actions. Read-only previews use openCuratedForRead below. */
 function openCurated(base: string, project: string, opts: StoreOptions, reconciled = true): MemoryStore {
   assertProjectActive(base, project);
   const aliases = reconciled ? aliasedKeys(base, project) : [];
@@ -416,7 +416,8 @@ export const plugin = {
           const days = input.days === undefined ? DECAY_DEFAULT_DAYS : Number(input.days);
           if (!Number.isSafeInteger(days) || days < 1) return { ok: false, error: "days must be a positive whole number" };
           const aliases = aliasedKeys(base, project);
-          const store = openCurated(base, project, { deferPromotions: true, screen: note => policy().screenStandalone(note) ? "promote" : "keep" });
+          const store = openCuratedForRead(base, project);
+          if (!store) return { ok: true, message: "No eligible notes" };
           try {
             const current = { days, aliases, counters: () => readDecayCounters(base, [project, ...aliases]), screen: (view: View) => policy().screenStandalone(view) };
             const plan = decayPreview(store, project, current), action = forget ? "forget" : "demote";
@@ -436,7 +437,8 @@ export const plugin = {
         case "prune": {
           const project = projectArg(input), cutoff = str(input.cutoff);
           if (!cutoff) return { ok: false, error: "cutoff is required (UTC time)" };
-          const store = openCurated(base, project, { deferPromotions: true }, false);
+          const store = openCuratedForRead(base, project);
+          if (!store) return { ok: true, message: "No eligible notes" };
           try {
             const auth = { project, actor: ACTOR, authorize: () => true }, port = store.prunePort();
             // A plan carries its authoring time inside the seal, so a new plan never matches the previewed one. The confirmed call applies

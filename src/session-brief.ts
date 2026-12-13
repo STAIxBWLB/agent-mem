@@ -402,7 +402,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           const effective = effectivePolicy;
           const revision = workPolicyRevision(effective), homeRevision = workPolicyRevision(configuredPolicyOptions(base));
           const segments = workLogSegments(base, project, aliases);
-          const snapshot = typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine) && segments ? readWorkBrief({ base, project, machine, ...(revision !== homeRevision ? { revision } : {}) }) : undefined;
+          const snapshots = typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine) && segments
+            ? [project, ...aliases].map(cacheProject => readWorkBrief({ base, project: cacheProject, machine, ...(revision !== homeRevision ? { revision } : {}) }))
+            : [];
+          const snapshot = snapshots.find(candidate => candidate && candidate.policy === revision && JSON.stringify(candidate.segments) === JSON.stringify(segments))
+            ?? snapshots.find((candidate): candidate is NonNullable<typeof candidate> => candidate !== undefined);
           if (!snapshot) { coverage.work = "unavailable"; reasons.work = "work cache missing; use amem_work_state_read"; return; }
           if (!segments || JSON.stringify(snapshot.segments) !== JSON.stringify(segments)
             || snapshot.policy !== revision) {

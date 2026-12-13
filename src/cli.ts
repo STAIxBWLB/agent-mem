@@ -34,7 +34,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { MemoryStore, looksSecret, machineId, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -265,10 +265,31 @@ function curatedStore(project: string, opts: StoreOptions, reconciled = true): M
   return new MemoryStore(withAliases);
 }
 
+/** Open a project read without adding a missing project or user shard to the migrated inventory. */
+function curatedStoreForRead(project: string, opts: StoreOptions, reconciled = true, base = memoryHome()): MemoryStore {
+  assertProjectActive(base, project);
+  const aliases = reconciled ? aliasedKeys(base, project) : [];
+  const withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
+  if (!existsSync(join(base, "shards.json"))) return new MemoryStore({ ...withAliases, memoryDir: base });
+  readShardedSelection(base);
+  const existing = openExistingShardStore({ ...withAliases, memoryDir: base, project });
+  if (existing) return existing;
+  const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
+  if (user) return user;
+  throw new Error("curated memory is unavailable for this project; inspect the selected shard inventory before continuing");
+}
+
 /** The same store `curatedStore` opens, on another base: doctor's private scratch copy. No lifecycle gate here, the copy carries the home's lifecycle log and doctor read it already. */
 function curatedStoreAt(base: string, project: string, opts: StoreOptions): MemoryStore {
   const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
-  if (existsSync(join(base, "shards.json"))) { readShardedSelection(base); return openShardStore({ ...withAliases, memoryDir: base, project }); }
+  if (existsSync(join(base, "shards.json"))) {
+    readShardedSelection(base);
+    const existing = openExistingShardStore({ ...withAliases, memoryDir: base, project });
+    if (existing) return existing;
+    const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: opts.deferPromotions });
+    if (user) return user;
+    throw new Error("curated memory is unavailable for this project; inspect the selected shard inventory before continuing");
+  }
   return new MemoryStore({ ...withAliases, memoryDir: base });
 }
 
@@ -2018,7 +2039,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   const configured = policyOf(), recallRoot = boundRepoRoot(cwd, memoryHome(), boundProject());
   const rootConfirmed = recallRoot !== undefined || boundProject().startsWith("local:") && resolveAlias(memoryHome(), memoryProjectKey(cwd)) === boundProject();
   // Reads can trigger held-note reconciliation. Defer it unless this command is one that moves notes across the boundary (promote, sync, import, review accept), and then the configured policy decides each note.
-  const open = () => curatedStore(boundProject(), { ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: note => !crosses ? "skip" : configured.screenStandalone(note) ? "promote" : "keep" });
+  const readOnlyProjectCommand = goal ? ["list", "show"].includes(sub) : ["list", "search", "show", "graph"].includes(sub);
+  const open = () => {
+    const project = boundProject(), opts = { ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
+    return readOnlyProjectCommand ? curatedStoreForRead(project, opts) : curatedStore(project, opts);
+  };
   // A person's reads are unscreened. A write is screened by the configured policy, which includes the built-in secret screen.
   if (goal && actor === "agent") {
     const ids = sub === "new" ? repeated(argv, "--depends") : parsed.positionals.slice(0, 1);

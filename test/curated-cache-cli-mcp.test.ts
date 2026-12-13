@@ -107,7 +107,7 @@ test("CLI brief backfills native work from existing aliased generation logs unde
   writeFileSync(join(f.root, ".amem", "config"), JSON.stringify({ piiPatterns: ["repository-hidden"] }));
   const revision = workPolicyRevision(configuredPolicyOptions(f.base, f.root));
   expect(revision).not.toBe(workPolicyRevision(configuredPolicyOptions(f.base)));
-  const scoped = workBriefFile({ base: f.base, project: f.project, machine, revision });
+  const scoped = workBriefFile({ base: f.base, project: alias, machine, revision });
   const native = () => sessionStartBrief({ cwd: f.root, base: f.base, project: alias,
     nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 1000 });
   expect((await native()).context).toContain("work cache missing");

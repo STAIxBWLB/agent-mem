@@ -1,20 +1,26 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { openCaptureStoreIfPresent } from "../src/memory/capture-open.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
-import { MemoryStore, openExistingShardStore } from "../src/memory/store.ts";
+import { machineId, MemoryStore, openExistingShardStore, openShardStore } from "../src/memory/store.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { processSignature } from "../src/memory/platform.ts";
+import { sessionStartBrief } from "../src/session-brief.ts";
+import { prepareWorkBriefCache } from "../src/work-brief-preparation.ts";
+import { readWorkBrief } from "../src/brief-work.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), "amem-empty-project-shard-")); roots.push(root);
-  const base = join(root, "memory"), project = "github.com/fixture/empty-project";
+  const base = join(root, "memory"), project = memoryProjectKey(root);
   const legacy = new MemoryStore({ memoryDir: base }); legacy.close();
   await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
   return { root, base, project, shard: shardDir(base, project) };
@@ -39,6 +45,68 @@ test("S1 opening and reading an absent sharded project creates no project direct
   const { sessionStartBrief } = await import("../src/session-brief.ts");
   await sessionStartBrief({ cwd: f.root, base: f.base, project: f.project, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
   expect(existsSync(f.shard)).toBe(false);
+});
+
+test("S1 real amem mcp initialize does not create an absent project shard", async () => {
+  const f = await fixture();
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../bin/amem.js"), "mcp"], {
+    cwd: f.root, env: { ...process.env, HOME: f.root, AMEM_HOME: f.base }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "empty-shard", version: "1" } } }) + "\n");
+  child.stdin.end();
+  const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(exit).toBe(0); expect(stderr).toBe("");
+  expect(JSON.parse(stdout.trim())).toMatchObject({ id: 1, result: { serverInfo: { name: "amem" } } });
+  expect(existsSync(f.shard)).toBe(false);
+});
+
+test("S1 CLI search, list and graph reads do not materialize a new project realm", async () => {
+  const f = await fixture(), bin = join(import.meta.dir, "../bin/amem.js"), env = { ...process.env, HOME: f.root, AMEM_HOME: f.base };
+  for (const args of [["search", "not present"], ["list", "--json"], ["graph", `mem:${"a".repeat(32)}`]]) {
+    Bun.spawnSync([process.execPath, bin, ...args], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+    expect(existsSync(f.shard)).toBe(false);
+  }
+});
+
+test("S1 reads existing alias curated rows without creating the canonical shard", async () => {
+  const f = await fixture(), alias = "local:historic-alias";
+  const writer = openShardStore({ memoryDir: f.base, project: alias });
+  const note = writer.note({ op: "note", project: alias, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: "historic alias curated marker", about: [] });
+  writer.close();
+  appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
+  expect(existsSync(f.shard)).toBe(false);
+
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project });
+  try {
+    const search = await mcp.tools.amem_search({ query: "historic alias curated" }) as { hits: { view?: { id: string } }[] };
+    expect(search.hits.some(hit => hit.view?.id === note)).toBe(true);
+    expect(await mcp.tools.amem_show({ id: note })).toMatchObject({ id: note, text: "historic alias curated marker", project: f.project });
+    expect(await mcp.tools.amem_timeline({ id: note })).toContainEqual(expect.objectContaining({ id: note }));
+  } finally { mcp.close(); }
+
+  const brief = await sessionStartBrief({ cwd: f.root, base: f.base, project: f.project });
+  expect(brief.context).toContain("historic alias curated marker");
+  expect(existsSync(f.shard)).toBe(false);
+});
+
+test("S1 refuses a curated shard with rows after its generation marker is removed", async () => {
+  const f = await fixture(), writer = openShardStore({ memoryDir: f.base, project: f.project });
+  writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: "damaged curated marker", about: [] });
+  writer.close();
+  rmSync(join(f.shard, "generation.json"));
+  expect(() => openExistingShardStore({ memoryDir: f.base, project: f.project })).toThrow("curated shard data exists without generation metadata");
+});
+
+test("S1 refuses capture data with an invalid project descriptor or machine identity", async () => {
+  const first = await fixture(), capture = new CaptureStore({ memoryDir: first.base, project: first.project });
+  capture.close();
+  writeFileSync(join(first.shard, "project.json"), "invalid descriptor");
+  expect(() => openCaptureStoreIfPresent({ memoryDir: first.base, project: first.project })).toThrow("holds no valid shard descriptor");
+
+  const second = await fixture(), capture2 = new CaptureStore({ memoryDir: second.base, project: second.project });
+  capture2.close();
+  writeFileSync(join(second.base, "machine.json"), JSON.stringify({ id: "bad" }));
+  expect(() => openCaptureStoreIfPresent({ memoryDir: second.base, project: second.project })).toThrow("capture machine identity unavailable");
 });
 
 test("S1 a later work write in this MCP process is visible, while an external first write is discovered on the next read", async () => {
@@ -68,11 +136,17 @@ test("S1 aliased work logs remain readable when the canonical project's folder i
   try { await writer.write("queue", { task: "aliased work", status: "todo" }); } finally { writer.close(); }
   appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
   expect(existsSync(f.shard)).toBe(false);
+  await prepareWorkBriefCache(f.base, f.project, f.root);
+  expect(existsSync(f.shard)).toBe(false);
+  expect(readWorkBrief({ base: f.base, project: alias, machine: machineId(f.base).id })?.rows[0]?.source.items[0]?.task).toBe("aliased work");
   const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project });
   try {
     expect(await mcp.tools.amem_work_state_read({})).toMatchObject([{ list: "queue", items: [{ task: "aliased work" }] }]);
     expect(existsSync(f.shard)).toBe(false);
   } finally { mcp.close(); }
+  const brief = await sessionStartBrief({ cwd: f.root, base: f.base, project: f.project,
+    nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
+  expect(brief.context).toContain("aliased work");
 });
 
 test("S1 concurrent first work writes from two processes both survive", async () => {
@@ -82,8 +156,9 @@ test("S1 concurrent first work writes from two processes both survive", async ()
     return Bun.spawn([process.execPath, "-e", script], { cwd: f.root, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   };
   const a = child("first process"), b = child("second process");
-  expect(await Promise.all([a.exited, b.exited])).toEqual([0, 0]);
-  expect(await Promise.all([new Response(a.stderr).text(), new Response(b.stderr).text()])).toEqual(["", ""]);
+  const [codes, errors] = await Promise.all([Promise.all([a.exited, b.exited]), Promise.all([new Response(a.stderr).text(), new Response(b.stderr).text()])]);
+  expect(errors).toEqual(["", ""]);
+  expect(codes).toEqual([0, 0]);
   const reader = new WorkListStore({ base: f.base, project: f.project, policy: () => true });
   try { expect(await reader.read("queue", true)).toMatchObject([{ list: "queue", items: [{ task: "first process" }, { task: "second process" }] }]); }
   finally { reader.close(); }

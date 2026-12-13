@@ -3,8 +3,8 @@ import { readSelector } from "./generation.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { MemoryStore, machineId, openShardStore } from "./store.ts";
-import { aliasedKeys, readShardedSelection, resolveAlias, shardDir, shardKeyHash, readShardDescriptor } from "./shard.ts";
+import { MemoryStore, machineId, openExistingShardStore } from "./store.ts";
+import { aliasedKeys, readShardedSelection, resolveAlias, shardKeyHash, readShardDescriptor } from "./shard.ts";
 
 /** Validate home-wide curated admission before a caller isolates individual shard failures. */
 export function assertCuratedCatalogReadable(base: string): void {
@@ -23,8 +23,7 @@ export function openCuratedForRead(base: string, key: string, scratch?: typeof R
   const aliases = aliasedKeys(base, key), reconcile = aliases.length ? { canonical: key, aliases } : undefined;
   if (existsSync(join(base, "shards.json"))) {
     readShardedSelection(base);
-    if (!existsSync(join(shardDir(base, key), "generation.json"))) return undefined;
-    return openShardStore({ ...internal, memoryDir: base, project: key, deferPromotions: true, lifecycle: "ignore", ...(reconcile ? { reconcile } : {}) });
+    return openExistingShardStore({ ...internal, memoryDir: base, project: key, deferPromotions: true, lifecycle: "ignore", ...(reconcile ? { reconcile } : {}) });
   }
   if (!existsSync(join(base, "log")) && !existsSync(join(base, "local")) && !existsSync(join(base, "generations"))) return undefined;
   return new MemoryStore({ ...internal, memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) });

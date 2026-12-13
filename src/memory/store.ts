@@ -2083,6 +2083,21 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   } finally { admission(); }
 }
 
+function shardHasCuratedFiles(dir: string): boolean {
+  for (const name of ["generation-seal.json", "migration-sources.json", "machine.json", "prune-translations.jsonl",
+    "index.db", "index-v2.db", indexFileName(false), indexFileName(true), "search.db"]) {
+    if (lstatSync(join(dir, name), { throwIfNoEntry: false })) return true;
+  }
+  const walk = (path: string): boolean => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || stat.isFile() || !stat.isDirectory()) return true;
+    for (const entry of readdirSync(path, { withFileTypes: true })) if (walk(join(path, entry.name))) return true;
+    return false;
+  };
+  return ["log", "local", "legacy", "legacy-main"].some(name => walk(join(dir, name)));
+}
+
 /** Open a sealed shard only when it is already present. Read paths use this instead of initializing a new realm. */
 export function openExistingShardStore(opts: StoreOptions & { project?: string; user?: boolean; memoryDir?: string }): MemoryStore | undefined {
   if (opts.user === true && opts.project !== undefined || opts.user !== true && !opts.project) throw new Error("choose exactly one project or the user shard");
@@ -2090,11 +2105,45 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   const home = opts.memoryDir ?? (opts.home === undefined ? memoryHome() : join(opts.home, "memory"));
   assertFormatFloor(home, "curated");
   assertCuratedShardPaths(home, opts);
-  const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
-  const marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
-  if (!stat) return undefined;
-  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("curated shard generation marker unavailable");
-  return openShardStore(opts);
+  const project = opts.user === true ? undefined : opts.project!;
+  if (project && opts.lifecycle !== "ignore") assertProjectActive(home, project);
+  readShardedSelection(home);
+  const aliases = project
+    ? opts.reconcile?.canonical === project ? opts.reconcile.aliases : aliasedKeys(home, project)
+    : [];
+  const effectiveOpts = project && aliases.length && opts.reconcile?.canonical !== project
+    ? { ...opts, reconcile: { canonical: project, aliases } }
+    : opts;
+  const dirFor = (key?: string) => key === undefined ? userShardDir(home) : shardDir(home, key);
+  const profileFor = (key?: string): BoundProfile | undefined => {
+    const dir = dirFor(key), marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
+    if (!stat) {
+      if (shardHasCuratedFiles(dir)) throw new Error("curated shard data exists without generation metadata");
+      return undefined;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("curated shard generation marker unavailable");
+    return resolveShardProfile(home, key === undefined ? { user: true } : { project: key });
+  };
+  const profile = profileFor(project) ?? (project ? aliases.map(alias => profileFor(alias)).find((candidate): candidate is BoundProfile => !!candidate) : undefined);
+  if (!profile) return undefined;
+
+  const { reconcile: _reconcile, home: _home, ...plainOptions } = effectiveOpts;
+  const plain = { ...plainOptions, memoryDir: home };
+  const userProfile = project ? profileFor() : undefined;
+  const userOverlay = userProfile ? new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: userProfile, authoring: true }) : undefined;
+  const aliasStores: MemoryStore[] = [];
+  try {
+    if (project) for (const alias of aliases) {
+      if (alias === profile.shardKey) continue;
+      const aliasProfile = profileFor(alias);
+      if (aliasProfile) aliasStores.push(new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: aliasProfile, authoring: true }));
+    }
+    return new MemoryStore(effectiveOpts, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
+  } catch (error) {
+    for (const store of aliasStores) store.close();
+    userOverlay?.close();
+    throw error;
+  }
 }
 
 /** Administrative migration receipt; this inspector reads raw rows without opening a store or writing any index. */
