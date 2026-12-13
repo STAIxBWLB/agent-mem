@@ -62,20 +62,47 @@ function sourceOf(input: unknown): WorkListSource | undefined {
   if (!bounded(source.source, 500) || !bounded(source.id, 500) || source.machine !== undefined && !bounded(source.machine, 300) || source.at !== undefined && (!Number.isSafeInteger(source.at) || source.at < 0)) return invalid();
   return { source: source.source, id: source.id, ...(source.machine === undefined ? {} : { machine: source.machine }), ...(source.at === undefined ? {} : { at: source.at }) };
 }
-/** Pure preflight for importers: lets them reject invalid rows before opening a store that would create a shard. */
-export function validWorkListWriteInput(rawList: unknown, input: unknown, source: unknown, project: string): boolean {
+const preparedRows = new WeakMap<object, { row: WorkRow; policy: WorkListPolicy }>();
+const preparedWriters = new WeakMap<WorkListStore, (prepared: object) => Promise<{ id: string; already: boolean }>>();
+
+export type WorkListPreparation = { status: "invalid" } | { status: "policy" } | { status: "ready"; prepared: object };
+
+/** Build and screen the complete immutable row before an importer opens a store that would create a shard. */
+export async function prepareWorkListWrite(options: { rawList: unknown; input: unknown; source?: unknown; project: string; machine: string; at: number; nonce: string; policy: WorkListPolicy; check?: () => void }): Promise<WorkListPreparation> {
+  options.check?.();
+  let row: WorkRow;
   try {
-    if (!bounded(rawList, 300) || !bounded(project, 1000)) return false;
-    const list = stripPrivateSpans(rawList).trim();
-    if (!bounded(list, 300)) return false;
-    const fields = fieldsOf(stripPrivateDeep(input)), origin = sourceOf(source);
-    // Work-state imports know their source timestamp before opening a store. Use fixed-size machine/nonce
-    // values to reject a row that WorkListStore.write would refuse for exceeding ROW_BYTES.
-    const body: Omit<WorkRow, "id"> = { schema: SCHEMA, project, machine: "0".repeat(16), at: origin?.at ?? Number.MAX_SAFE_INTEGER,
-      nonce: "0".repeat(32), list, fields, ...(origin ? { source: origin } : {}) };
-    return Buffer.byteLength(canonicalJSON({ ...body, id: hashJSON(body) })) <= ROW_BYTES;
-  } catch { return false; }
+    if (!bounded(options.rawList, 300) || !bounded(options.project, 1000) || !/^[a-f0-9]{16}$/.test(options.machine)
+      || !Number.isSafeInteger(options.at) || options.at < 0 || !/^[a-f0-9]{32}$/.test(options.nonce)) return { status: "invalid" };
+    const list = stripPrivateSpans(options.rawList).trim();
+    if (!bounded(list, 300)) return { status: "invalid" };
+    const fields = fieldsOf(stripPrivateDeep(options.input)), origin = sourceOf(options.source);
+    const body: Omit<WorkRow, "id"> = { schema: SCHEMA, project: options.project, machine: options.machine, at: options.at,
+      nonce: options.nonce, list, fields, ...(origin ? { source: origin } : {}) };
+    row = { ...body, id: hashJSON(body) };
+    if (Buffer.byteLength(canonicalJSON(row)) > ROW_BYTES) return { status: "invalid" };
+    Object.freeze(row.fields); if (row.source) Object.freeze(row.source); Object.freeze(row);
+  } catch { return { status: "invalid" }; }
+  let allowed = false;
+  if (!looksSecret(canonicalJSON(row))) {
+    try { allowed = await options.policy(row) === true; } catch { /* Refusal remains a refusal. */ }
+  }
+  options.check?.();
+  if (!allowed) return { status: "policy" };
+  const prepared = Object.freeze({});
+  preparedRows.set(prepared, { row, policy: options.policy });
+  return { status: "ready", prepared };
 }
+
+export function writePreparedWorkListRow(store: WorkListStore, prepared: object): Promise<{ id: string; already: boolean }> {
+  const write = preparedWriters.get(store);
+  if (!write) {
+    // refusal-by-design: operator-knowledge retry amem import claude-mem with the prepared row's originating store.
+    throw new Error("work-list store is unavailable for a prepared write");
+  }
+  return write(prepared);
+}
+
 const receipt = (row: Pick<WorkRow, "source">): string | null => row.source ? hashJSON({ source: row.source.source, id: row.source.id, machine: row.source.machine ?? null }) : null;
 const importPayload = (row: Pick<WorkRow, "list" | "fields" | "source">): string => hashJSON({ list: row.list, fields: row.fields, source: row.source });
 /** SQLite BINARY sorts UTF-8, unlike the existing JS UTF-16 replay order. Hex code units retain that order,
@@ -268,6 +295,7 @@ export class WorkListStore {
       try { openedMutation?.close(); } catch { /* Preserve the construction failure. */ }
       throw error;
     }
+    preparedWriters.set(this, prepared => this.appendPrepared(prepared));
   }
 
   private checkBudget(): void {
@@ -431,21 +459,31 @@ export class WorkListStore {
       // refusal-by-design: operator-knowledge this existing-only work-list handle cannot perform writes.
       throw new Error("work-list reader cannot write");
     }
-    if (!bounded(rawList, 300)) return invalid();
-    // The list NAME is text too: a `<private>` span in it is never stored (a name that is nothing but a span is invalid), and the MCP write and the claude-mem import both land here.
-    const list = stripPrivateSpans(rawList).trim();   // trimmed so "queue <private>x</private>" and "queue" are one list
-    if (!bounded(list, 300)) return invalid();
-    const fields = fieldsOf(stripPrivateDeep(input)), origin = sourceOf(source);   // `<private>` spans are never stored
+    const origin = sourceOf(source);
     const at = origin?.at ?? this.locked(() => {
       this.refresh();
       const previous = this.db.query("SELECT max(at) AS at FROM work_ops WHERE machine = ?").get(this.machine) as { at: number | null };
       return Math.max(this.now(), (previous.at ?? -1) + 1);
     });
     if (!Number.isSafeInteger(at) || at < 0) return invalid();
-    const body: Omit<WorkRow, "id"> = { schema: SCHEMA, project: this.project, machine: this.machine, at, nonce: randomBytes(16).toString("hex"), list, fields, ...(origin ? { source: origin } : {}) };
-    const row: WorkRow = { ...body, id: hashJSON(body) };
-    if (Buffer.byteLength(canonicalJSON(row)) > ROW_BYTES) return invalid();
-    if (!await this.permitted(row)) throw new Error("work-list privacy policy refused the write");
+    const prepared = await prepareWorkListWrite({ rawList, input, source: origin, project: this.project, machine: this.machine, at,
+      nonce: randomBytes(16).toString("hex"), policy: this.policy, check: () => this.checkBudget() });
+    if (prepared.status === "invalid") return invalid();
+    if (prepared.status === "policy") throw new Error("work-list privacy policy refused the write");
+    return writePreparedWorkListRow(this, prepared.prepared);
+  }
+
+  private async appendPrepared(prepared: object): Promise<{ id: string; already: boolean }> {
+    if (this.existingOnly) {
+      // refusal-by-design: operator-knowledge this existing-only work-list handle cannot perform writes.
+      throw new Error("work-list reader cannot write");
+    }
+    const value = preparedRows.get(prepared);
+    if (!value || value.policy !== this.policy || value.row.project !== this.project || value.row.machine !== this.machine) {
+      // refusal-by-design: operator-knowledge retry amem import claude-mem after the prepared row and store bindings agree.
+      throw new Error("prepared work-list row does not match this store");
+    }
+    const row = value.row;
     const log = join(this.dir, "log", `${this.machine}.jsonl`);
     let frame: WriteFrame | undefined;
     const stored = this.locked(() => {

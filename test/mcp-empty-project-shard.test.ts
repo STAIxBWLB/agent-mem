@@ -61,11 +61,22 @@ test("S1 real amem mcp initialize does not create an absent project shard", asyn
 });
 
 test("S1 CLI search, list and graph reads do not materialize a new project realm", async () => {
-  const f = await fixture(), bin = join(import.meta.dir, "../bin/amem.js"), env = { ...process.env, HOME: f.root, AMEM_HOME: f.base };
-  for (const args of [["search", "not present"], ["list", "--json"], ["graph", `mem:${"a".repeat(32)}`]]) {
-    Bun.spawnSync([process.execPath, bin, ...args], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
-    expect(existsSync(f.shard)).toBe(false);
-  }
+  const f = await fixture(), bin = join(import.meta.dir, "../bin/amem.js"), env: Record<string, string | undefined> = { ...process.env, HOME: f.root, AMEM_HOME: f.base };
+  delete env.AGENTHUB_PEER_ID;
+  const search = Bun.spawnSync([process.execPath, bin, "search", "not present"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+  expect(search.exitCode).toBe(0); expect(Buffer.from(search.stderr).toString()).toBe("");
+  expect(Buffer.from(search.stdout).toString()).toContain("No entries.");
+  expect(existsSync(f.shard)).toBe(false);
+
+  const list = Bun.spawnSync([process.execPath, bin, "list", "--json"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+  expect(list.exitCode).toBe(0); expect(Buffer.from(list.stderr).toString()).toBe("");
+  expect(JSON.parse(Buffer.from(list.stdout).toString())).toEqual([]);
+  expect(existsSync(f.shard)).toBe(false);
+
+  const graph = Bun.spawnSync([process.execPath, bin, "graph", "a".repeat(32), "--json"], { cwd: f.root, env, stdout: "pipe", stderr: "pipe" });
+  expect(graph.exitCode).toBe(1);
+  expect(Buffer.from(graph.stdout).toString() + Buffer.from(graph.stderr).toString()).toContain("no memory entry");
+  expect(existsSync(f.shard)).toBe(false);
 });
 
 test("S1 reads existing alias curated rows without creating the canonical shard", async () => {

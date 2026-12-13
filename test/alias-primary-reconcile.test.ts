@@ -13,6 +13,8 @@ import { memoryProjectKey } from "../src/memory/project.ts";
 import { appendLifecycle, assertProjectActive, projectState } from "../src/memory/lifecycle.ts";
 import { memoryHome } from "../src/memory/home.ts";
 import { plugin } from "../src/ui/plugin.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { openCuratedForReadWithUserFallback } from "../src/memory/curated-read.ts";
 
 const roots: string[] = [], providers: Array<Awaited<ReturnType<typeof plugin.open>>> = [];
 const savedAmem = process.env.AMEM_HOME;
@@ -56,6 +58,28 @@ async function absentProjectWithSharedNote() {
   user.close();
   expect(existsSync(f.currentDir)).toBe(false);
   return { ...f, id };
+}
+
+async function absentProjectWithCanonicalAndAliasSharedNotes() {
+  const f = await absentProject(), alias = "github.com/fixture/renamed-shared-project", oldAt = Date.now() - 400 * 86400_000;
+  appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
+  const user = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true, now: () => oldAt });
+  const canonicalId = user.note({ op: "note", project: f.project, scope: "shared", tier: "long", kind: "contract", peer: "person", source: "person",
+    title: "Canonical shared deployment marker", text: "The canonical shared deployment marker stays visible after the project shard is omitted.", about: [] });
+  const aliasId = user.note({ op: "note", project: alias, scope: "shared", tier: "long", kind: "contract", peer: "person", source: "person",
+    title: "Alias shared deployment marker", text: "The alias shared deployment marker keeps its content under the canonical project key.", about: [] });
+  user.close();
+  const captureOnlyProject = "github.com/fixture/capture-only-row";
+  const capture = new CaptureStore({ memoryDir: f.base, project: captureOnlyProject }); capture.close();
+  return { ...f, alias, canonicalId, aliasId, captureOnlyProject };
+}
+
+function cliProcess(root: string, base: string, args: string[], actor: "person" | "agent" = "person") {
+  const env: Record<string, string | undefined> = { ...process.env, HOME: root, AMEM_HOME: base };
+  delete env.AGENTHUB_PEER_ID;
+  if (actor === "agent") env.AGENTHUB_PEER_ID = "fixture";
+  const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../bin/amem.js"), ...args], { cwd: root, env, stdout: "pipe", stderr: "pipe" });
+  return { exitCode: result.exitCode, stdout: Buffer.from(result.stdout).toString(), stderr: Buffer.from(result.stderr).toString() };
 }
 
 test("an alias-primary reconciled store serves MCP, history and console reads without creating the canonical shard", async () => {
@@ -177,6 +201,94 @@ test("decay previews, vault candidates and console decay read shared user-shard 
   const provider = await plugin.open({ home: f.root, log: () => {} }); providers.push(provider);
   const preview = await provider.action({ action: "decay_apply", project: f.project, days: 1 }) as { needsConfirm: boolean; preview: string[] };
   expect(preview.needsConfirm).toBe(true); expect(preview.preview.join("\n")).toContain("Shared deployment retention rule"); absent();
+});
+
+test("one reconciled user-shard opener serves every project read when the project generation is absent", async () => {
+  const f = await absentProjectWithCanonicalAndAliasSharedNotes();
+  const projectGeneration = join(f.currentDir, "generation.json"), captureGeneration = join(shardDir(f.base, f.captureOnlyProject), "generation.json");
+  const ids = [f.canonicalId, f.aliasId], texts = ["Canonical shared deployment marker", "Alias shared deployment marker"];
+  const assertNoGeneration = () => { expect(existsSync(projectGeneration)).toBe(false); expect(existsSync(captureGeneration)).toBe(false); };
+  const cliCases: Array<{ args: string[]; actor?: "person" | "agent"; ids: string[]; texts: string[] }> = [
+    { args: ["list", "--json"], ids, texts }, { args: ["list", "--json"], actor: "agent", ids, texts },
+    { args: ["search", "shared deployment marker", "--json"], ids, texts }, { args: ["search", "shared deployment marker", "--json"], actor: "agent", ids, texts },
+    { args: ["show", f.canonicalId, "--json"], ids: [f.canonicalId], texts: [texts[0]!] },
+    { args: ["show", f.canonicalId, "--json"], actor: "agent", ids: [f.canonicalId], texts: [texts[0]!] },
+    { args: ["show", f.aliasId, "--json"], ids: [f.aliasId], texts: [texts[1]!] },
+    { args: ["show", f.aliasId, "--json"], actor: "agent", ids: [f.aliasId], texts: [texts[1]!] },
+  ];
+  for (const { args, actor, ids: expectedIds, texts: expectedTexts } of cliCases) {
+    const result = cliProcess(f.root, f.base, args, actor);
+    expect(result.exitCode, `${actor ?? "person"} amem ${args[0]} stderr: ${result.stderr}`).toBe(0);
+    const value = JSON.parse(result.stdout) as unknown;
+    const encoded = JSON.stringify(value);
+    expect(encoded).toContain(f.project);
+    for (const id of expectedIds) expect(encoded).toContain(id);
+    for (const text of expectedTexts) expect(encoded).toContain(text);
+    assertNoGeneration();
+  }
+
+  for (const args of [["decay", "--days", "1", "--json"], ["decay", "--days", "1", "--forget", "--json"]]) {
+    const result = cliProcess(f.root, f.base, args);
+    expect(result.exitCode).toBe(0);
+    const value = JSON.parse(result.stdout) as { project: string; entries: { target: { id: string }; view: { project: string } }[] };
+    expect(value.project).toBe(f.project);
+    expect(value.entries.map(entry => entry.target.id)).toEqual(expect.arrayContaining(ids));
+    expect(value.entries.every(entry => entry.view.project === f.project)).toBe(true);
+    assertNoGeneration();
+  }
+  for (const actor of ["person", "agent"] as const) {
+    const result = cliProcess(f.root, f.base, ["vault-candidates", "--json"], actor);
+    expect(result.exitCode).toBe(0);
+    const rows = JSON.parse(result.stdout) as { id: string; project: string }[];
+    expect(rows.filter(row => ids.includes(row.id)).map(row => row.project)).toEqual([f.project, f.project]);
+    assertNoGeneration();
+  }
+
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project });
+  try {
+    const search = await mcp.tools.amem_search({ query: "shared deployment marker" });
+    const show = await mcp.tools.amem_show({ id: f.aliasId });
+    const encoded = JSON.stringify({ search, show });
+    expect(encoded).toContain(f.project);
+    for (const id of ids) expect(encoded).toContain(id);
+    for (const text of texts) expect(encoded).toContain(text);
+    assertNoGeneration();
+  } finally { mcp.close(); }
+
+  const brief = await (await import("../src/session-brief.ts")).sessionStartBrief({ cwd: f.root, base: f.base, project: f.project });
+  for (const text of texts) expect(brief.context).toContain(text);
+  assertNoGeneration();
+
+  const appliedResult = cliProcess(f.root, f.base, ["decay", "--days", "1", "--apply", "--confirm", "--json"]);
+  expect(appliedResult.exitCode).toBe(0);
+  const applied = JSON.parse(appliedResult.stdout) as { ids: string[] };
+  expect(applied.ids).toEqual(expect.arrayContaining(ids));
+  assertNoGeneration();
+
+  const oldAt = Date.now() - 400 * 86400_000, user = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true, now: () => oldAt });
+  const consoleId = user.note({ op: "note", project: f.alias, scope: "shared", tier: "long", kind: "contract", peer: "person", source: "person",
+    title: "Console alias shared marker", text: "The console can demote a shared row under its aliased project key.", about: [] }); user.close();
+  const provider = await plugin.open({ home: f.root, log: () => {} }); providers.push(provider);
+  const action = { action: "decay_apply", project: f.project, days: 1 };
+  const preview = await provider.action(action) as { needsConfirm: boolean; fingerprint: string; preview: string[] };
+  expect(preview.needsConfirm).toBe(true); expect(preview.preview.join("\n")).toContain("Console alias shared marker"); assertNoGeneration();
+  expect(await provider.action({ ...action, confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ ok: true, message: "demote: 1 notes" });
+  const userRead = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true, reconcile: { canonical: f.project, aliases: [f.alias] } });
+  try { expect(userRead.get(consoleId, f.project)?.project).toBe(f.project); expect(userRead.get(consoleId, f.project)?.tier).toBe("short"); }
+  finally { userRead.close(); }
+  assertNoGeneration();
+});
+
+test("onlyWithProjectRows counts reconciled alias rows in the shared user shard", async () => {
+  const f = await absentProject(), alias = "github.com/fixture/only-alias-shared";
+  appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
+  const user = openShardStore({ memoryDir: f.base, user: true, deferPromotions: true });
+  const id = user.note({ op: "note", project: alias, scope: "shared", tier: "long", kind: "contract", peer: "person", source: "person", text: "alias-only shared row", about: [] }); user.close();
+  const read = openCuratedForReadWithUserFallback(f.base, f.project, { onlyWithProjectRows: true });
+  expect(read).toBeDefined();
+  try { expect(read!.list({ project: f.project }).map(row => row.id)).toContain(id); expect(read!.get(id, f.project)?.project).toBe(f.project); }
+  finally { read?.close(); }
+  expect(existsSync(f.currentDir)).toBe(false);
 });
 
 test("confirmed decay reads an existing shared store and never creates a missing project shard", async () => {

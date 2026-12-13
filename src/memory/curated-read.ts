@@ -3,7 +3,7 @@ import { readSelector } from "./generation.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { MemoryStore, machineId, openExistingShardStore, type StoreOptions } from "./store.ts";
+import { MemoryStore, machineId, openExistingShardStore, openExistingUserShardForProject, type StoreOptions } from "./store.ts";
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardKeyHash, readShardDescriptor } from "./shard.ts";
 
 /** Validate home-wide curated admission before a caller isolates individual shard failures. */
@@ -47,14 +47,8 @@ export function openCuratedForReadExact(base: string, key: string): MemoryStore 
 export function openCuratedForReadWithUserFallback(base: string, key: string, options: Pick<StoreOptions, "deferPromotions" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
   const project = openCuratedForReadMode(base, key, undefined, false, options);
   if (project || !existsSync(join(base, "shards.json"))) return project;
-  const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions: options.deferPromotions, lifecycle: "ignore" });
-  if (user && options.onlyWithProjectRows) {
-    let hasRows: boolean;
-    try { hasRows = user.list({ project: key, limit: 1 }).length > 0; }
-    catch (error) { user.close(); throw error; }
-    if (!hasRows) { user.close(); return undefined; }
-  }
-  return user;
+  return openExistingUserShardForProject(base, resolveAlias(base, key), options.deferPromotions ?? true,
+    { lifecycle: "ignore", ...(options.screen ? { screen: options.screen } : {}), ...(options.onlyWithProjectRows ? { onlyWithProjectRows: true } : {}) });
 }
 
 /** The canonical key of `key`, refused unless a shard of it exists. */

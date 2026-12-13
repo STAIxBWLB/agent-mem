@@ -481,10 +481,10 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         const store = options.measureOnly!.curated;
         if (store) await recent("curated", window => store.readPage(window), noteDisplay);   // no store: no curated notes, an empty and complete section
       }); else await run("curated", async () => {
-        const { MemoryStore, openExistingShardStore } = await import("./memory/store.ts");
+        const { MemoryStore, openExistingShardStore, openExistingUserShardForProject } = await import("./memory/store.ts");
         const store = sharded
           ? openExistingShardStore({ memoryDir: base, project, deferPromotions: true, ...(reconcile ? { reconcile } : {}) })
-            ?? openExistingShardStore({ memoryDir: base, user: true, deferPromotions: true })
+            ?? openExistingUserShardForProject(base, project, true)
           : new MemoryStore({ memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) });
         if (!store) return;
         closers.push(() => store.close());

@@ -42,6 +42,31 @@ test("work-state import leaves an absent project shard alone when no row is admi
   expect(existsSync(shardDir(invalid.base, invalid.opts.project))).toBe(false);
 });
 
+test("work-state import screens the exact complete frozen row before creating the project shard", async () => {
+  const f = fixture(); f.alias();
+  f.add("old/app", "queue", { task: "refused", status: "todo" });
+  f.add("old/app", "queue", { task: "kept", status: "doing" }); f.db.close();
+  let refusedBeforeCreation = false, fullRowChecks = 0;
+  const policy = (input: unknown) => {
+    const row = input as Record<string, unknown>;
+    const full = ["schema", "project", "machine", "at", "nonce", "list", "fields", "id"].every(key => Object.hasOwn(row, key));
+    if (full) {
+      fullRowChecks++;
+      if (row.source && (row.source as { id?: string }).id === "1") {
+        refusedBeforeCreation = !existsSync(shardDir(f.base, f.opts.project)) && Object.isFrozen(row) && Object.isFrozen(row.fields);
+        return false;
+      }
+    }
+    return true;
+  };
+  expect(await importClaudeMemWorkState({ ...f.opts, policy })).toMatchObject({ read: 2, added: 1, skipped: { invalid: 0, policy: 1 }, cursor: 2 });
+  expect(fullRowChecks).toBeGreaterThanOrEqual(2);
+  expect(refusedBeforeCreation).toBe(true);
+  const store = new WorkListStore({ ...f.opts, policy });
+  try { expect(await store.read("queue", true)).toEqual([{ list: "queue", fields: {}, items: [{ task: "kept", fields: { status: "doing" } }], closed: false }]); }
+  finally { store.close(); }
+});
+
 test("work-state import scans skipped pages until a row is admitted, then finishes an all-invalid source without a shard", async () => {
   const admitted = fixture(); admitted.alias();
   admitted.addRaw("old/app", "queue", "{"); admitted.addRaw("old/app", "queue", "not-json");

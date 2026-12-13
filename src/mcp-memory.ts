@@ -26,7 +26,7 @@ import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from 
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, openExistingShardStore, type Graph, type View } from "./memory/store.ts";
+import { MemoryStore, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -147,7 +147,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingShardStore({ memoryDir: base, user: true, deferPromotions: true }));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
@@ -158,7 +158,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           placementRefusal = error;
         }
       }
-      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingShardStore({ memoryDir: base, user: true, deferPromotions: true }));
+      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
       return store ?? userStore;
     };
     const readStore = (partial = false): MemoryStore | undefined => {

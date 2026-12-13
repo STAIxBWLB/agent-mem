@@ -2191,6 +2191,21 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   } finally { admission(); }
 }
 
+/** Read a project's shared notes from the user shard only after its curated project shard is absent. */
+export function openExistingUserShardForProject(base: string, project: string, deferPromotions: boolean,
+  options: Pick<StoreOptions, "lifecycle" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
+  const aliases = aliasedKeys(base, project);
+  const { onlyWithProjectRows, ...storeOptions } = options;
+  const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions, ...storeOptions,
+    ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
+  if (!user || !onlyWithProjectRows) return user;
+  try {
+    if (user.list({ project, limit: 1 }).length) return user;
+    user.close();
+    return undefined;
+  } catch (error) { user.close(); throw error; }
+}
+
 /** Administrative migration receipt; this inspector reads raw rows without opening a store or writing any index. */
 export function summarizeRawExpiry(rawLines: string[], now: number, tailBytes: number): import("./migrate.ts").MigrationCounts {
   const bytes = Buffer.from(rawLines.filter(Boolean).join("\n") + (rawLines.length ? "\n" : ""));

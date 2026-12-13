@@ -7,8 +7,10 @@ import { join } from "node:path";
 import { KINDS, looksSecret, type Kind, type MemoryStore } from "./store.ts";
 import { aliasedKeys, resolveAlias, shardDir } from "./shard.ts";
 import { openCaptureStoreIfPresent } from "./capture-open.ts";
-import { WorkListStore, validWorkListWriteInput, type WorkListFields, type WorkListPolicy } from "./work-lists.ts";
+import { prepareWorkListWrite, WorkListStore, writePreparedWorkListRow, type WorkListFields, type WorkListPolicy } from "./work-lists.ts";
 import { CaptureStore, type CaptureInput } from "./capture.ts";
+import { machineId } from "./machine.ts";
+import { canonicalPath } from "./platform.ts";
 import { CAPTURE_MAX_EXCERPT } from "./capture-input.ts";
 import { configuredPolicyOptions } from "./config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./policy.ts";
@@ -150,6 +152,8 @@ export async function importClaudeMemWorkState(opts: { base: string; project: st
       if (!store) { store = new WorkListStore({ base: opts.base, project, policy: opts.policy }); state = join(store.dir, "import-state.json"); }
       return store;
     };
+    let importMachine: string | undefined;
+    const machine = () => importMachine ??= machineId(canonicalPath(opts.base)).id;
     const where = `project IN (${aliases.map(() => "?").join(",")})`;
     const max = db.query(`SELECT MAX(id) AS id FROM work_state_entries WHERE ${where}`).get(...aliases) as { id: number | null };
     if ((max.id ?? 0) < cursor) cursor = 0;
@@ -164,14 +168,16 @@ export async function importClaudeMemWorkState(opts: { base: string; project: st
           const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
           const source = { source: "claude-mem/work_state", id: synced ? row.origin_local_id! : String(row.id), machine: synced ? row.origin_device_id! : sourceMachine, at: row.created_at_epoch };
           if (!store) {
-            if (!validWorkListWriteInput(row.list_name, fields, source, project)) { result.skipped.invalid++; cursor = row.id; continue; }
-            const screened = { project, list: row.list_name, fields, at: row.created_at_epoch, source };
-            let allowed = false;
-            try { allowed = !looksSecret(JSON.stringify(screened)) && await opts.policy(screened) === true; } catch { /* A failed pre-screen is a skip, never a reason to initialize a shard. */ }
-            if (!allowed) { result.skipped.policy++; cursor = row.id; continue; }
+            const prepared = await prepareWorkListWrite({ rawList: row.list_name, input: fields, source, project,
+              machine: machine(), at: row.created_at_epoch, nonce: randomBytes(16).toString("hex"), policy: opts.policy });
+            if (prepared.status === "invalid") { result.skipped.invalid++; cursor = row.id; continue; }
+            if (prepared.status === "policy") { result.skipped.policy++; cursor = row.id; continue; }
+            const written = await writePreparedWorkListRow(ensureStore(), prepared.prepared);
+            if (!written.already) result.added++;
+          } else {
+            const written = await store.write(row.list_name, fields, source);
+            if (!written.already) result.added++;
           }
-          const written = await ensureStore().write(row.list_name, fields, source);
-          if (!written.already) result.added++;
         } catch (error) {
           if (error instanceof Error && error.message === "invalid work-list input") result.skipped.invalid++;
           else if (error instanceof Error && error.message === "work-list privacy policy refused the write") result.skipped.policy++;
