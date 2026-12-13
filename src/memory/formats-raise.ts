@@ -87,9 +87,9 @@ function bunEntry(argv: string[]): { main: string; preloads: string[] } | undefi
   }
 }
 
-/** Keep the original conservative scan for ambiguous invocations. Include inline flags for deleted-bundle checks. */
-function scriptArguments(argv: string[]): string[] {
-  return argv.map(arg => preloadFlag.exec(arg)?.[1] ?? arg).filter(arg => arg.startsWith("/"));
+/** Inline options remain evidence for floor checks but never compete with plain main-script arguments. */
+function inlinePreloads(argv: string[]): string[] {
+  return argv.map(arg => preloadFlag.exec(arg)?.[1]).filter((arg): arg is string => !!arg?.startsWith("/"));
 }
 
 /** Resolve the main script first. Preloads still count for the format floor, even after removal. */
@@ -102,7 +102,7 @@ export function runningAmemRoots(table: () => string, embedded: (dir: string) =>
     const match = /^\s*(\d+)\s+(.*)$/.exec(line); if (!match) continue;
     const pid = Number(match[1]); if (pid === process.pid) continue;
     const argv = match[2]!.split(/\s+/), entry = bunEntry(argv);
-    const scripts = entry ? [entry.main] : scriptArguments(argv);
+    const scripts = entry ? [entry.main] : argv.filter(arg => arg.startsWith("/"));
     const cli = scripts.map(cliRoot).find(Boolean);
     if (cli) mains.push({ pid, root: cli });
     else for (const host of scripts) {
@@ -111,7 +111,7 @@ export function runningAmemRoots(table: () => string, embedded: (dir: string) =>
       mains.push({ pid, root, host }); break;
     }
     if (mains.length > MAX_WRITERS) break;
-    for (const host of entry?.preloads ?? []) {
+    for (const host of entry?.preloads ?? inlinePreloads(argv)) {
       if (preloads.length >= MAX_WRITERS) { truncated = true; break; }
       const root = cliRoot(host) ?? library(host);
       if (root) preloads.push({ pid, root, host, ...(installAbsent(host) ? { missingPreload: true } : {}) });
@@ -130,7 +130,10 @@ export function planFormatRaise(home: string, surface: string, minReader: string
   const live = new Set(inventory.writers.filter(writer => writer.source === "running" || writer.source === "library-host" || writer.source === "self").map(writer => writer.root));
   // A deleted bundle can still be loaded by a surviving host: an argument under the root, or a host script whose bounded
   // ancestor layout (the one discovery uses) places this root as its embedded bundle, keeps it counted.
-  const scripts = inventory.processArgs?.flatMap(line => scriptArguments(line.split(/\s+/))) ?? [];
+  const scripts = inventory.processArgs?.flatMap(line => {
+    const argv = line.split(/\s+/);
+    return [...argv.filter(arg => arg.startsWith("/")), ...inlinePreloads(argv)];
+  }) ?? [];
   const referenced = (root: string) => inventory.processArgs!.some(line => line.includes(`${root}/`))
     || scripts.some(script => embeddedAmemRoot(script, dir => join(dir, "node_modules", "@staix", "agent-mem") === root) === root);
   const absent = inventory.processArgs === undefined ? [] : inventory.writers.filter(writer => (writer.source === "setup" || writer.source === "sync-placement") && writer.version === null

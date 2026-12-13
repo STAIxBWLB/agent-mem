@@ -115,3 +115,11 @@ test("#875: preload rows cannot crowd out later main scripts or silently truncat
   expect(preview.incomplete).toContain("running writer limit exceeded");
   expect(preview.ready).toBe(false);
 }, 60_000);
+
+test("#875: fallback inline preloads never shadow the host in ambiguous Bun or Node commands", () => {
+  for (const args of ["node --require=/old/capture.js", "node --import=/old/capture.mjs", "bun --inspect --preload=/old/capture.js"]) {
+    const rows = runningAmemRoots(() => `5712 ${args} /release/main.js`, dir => dir === "/old" || dir === "/release");
+    expect(rows.map(row => row.root)).toEqual(["/release/node_modules/@staix/agent-mem", "/old/node_modules/@staix/agent-mem"]);
+    expect(rows[0]?.host).toBe("/release/main.js");
+  }
+});
