@@ -95,8 +95,8 @@ function admitReader(memoryDir: string): void {
 
 /** One lease per process/physical home/namespace, reference-counted across handles.
  * Shard scope shares root admission and native identity; it grants no authority.
- * An unref'd timer does not keep the process resident. */
-/** `admissionTimeoutMs` (#893) bounds only this registration's admission wait, never below what `busyTimeoutMs` fixes for the
+ * An unref'd timer does not keep the process resident.
+ * `admissionTimeoutMs` (#893) bounds only this registration's admission wait, never below what `busyTimeoutMs` fixes for the
  * lease: renewal and release keep the lease's own wait, so a display read's short budget cannot shorten them. */
 export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?: number; admissionTimeoutMs?: number; signature?: string; scope?: "shard" } = {}): ReaderLease {
   if (options.scope !== undefined && options.scope !== "shard") throw new Error("invalid reader lease scope");

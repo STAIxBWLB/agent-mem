@@ -169,13 +169,13 @@ function counterKey(key: CounterKey): CounterKey {
 }
 
 /** Explicitly opened machine-local data. Importing this module never opens a store or registers a consumer. */
-/** Run `work`, retrying only SQLite's "database is locked" for at most about two seconds; any other error, or the last lock error, is thrown. */
 /** Internal callers only: a wait is an integer from 0 to the default, never longer. */
 function clampBusyTimeout(ms: number): number {
   return Number.isFinite(ms) ? Math.max(0, Math.min(CANDIDATE_DB_BUSY_TIMEOUT_MS, Math.floor(ms))) : CANDIDATE_DB_BUSY_TIMEOUT_MS;
 }
 
-function retryLocked(work: () => void, budgetMs = 2000): void {
+/** Run `work`, retrying only SQLite's "database is locked" for at most `budgetMs` (about two seconds by default); any other error, or the last lock error, is thrown. */
+function retryLocked(budgetMs: number, work: () => void): void {
   const until = Date.now() + budgetMs;
   for (let delay = 5;; delay = Math.min(delay * 2, 100)) {
     try { work(); return; }
@@ -302,17 +302,17 @@ export class CandidateStore {
     // `journal_mode = WAL` takes a lock that busy_timeout does not always wait for, so several processes opening a brand-new home at once (every `amem mcp` builds this store at
     // startup) can see "database is locked". It is retried for a bounded time: the first caller switches the mode, the others then find it already WAL.
     try {
-    retryLocked(() => this.db.run("PRAGMA journal_mode = WAL"), Math.min(2000, busyTimeoutMs));
-    boundWal(this.db);
-    this.db.run("CREATE TABLE IF NOT EXISTS candidates (id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note_id TEXT)");
-    // F7 / AC4: when a candidate was first shown to the person. In place and nullable: an older database gains it here, and a reader without it treats every row as unshown.
-    // Several processes open this store at once (every `amem mcp` builds it at startup), so the check and the ALTER are one immediate transaction: the loser waits, then sees the column.
-    if (!hasShownColumn(this.db)) this.db.transaction(() => { if (!hasShownColumn(this.db)) this.db.run("ALTER TABLE candidates ADD COLUMN shown_at INTEGER"); }).immediate();
-    // #323: the origin ids, in place and nullable like shown_at. Outside the hashed payload, so ids are unchanged and an older reader never sees it.
-    if (!hasColumn(this.db, "origin")) this.db.transaction(() => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }).immediate();
-    this.db.run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
-    this.db.run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
-    this.prune();
+      retryLocked(Math.min(2000, busyTimeoutMs), () => this.db.run("PRAGMA journal_mode = WAL"));
+      boundWal(this.db);
+      this.db.run("CREATE TABLE IF NOT EXISTS candidates (id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note_id TEXT)");
+      // F7 / AC4: when a candidate was first shown to the person. In place and nullable: an older database gains it here, and a reader without it treats every row as unshown.
+      // Several processes open this store at once (every `amem mcp` builds it at startup), so the check and the ALTER are one immediate transaction: the loser waits, then sees the column.
+      if (!hasShownColumn(this.db)) this.db.transaction(() => { if (!hasShownColumn(this.db)) this.db.run("ALTER TABLE candidates ADD COLUMN shown_at INTEGER"); }).immediate();
+      // #323: the origin ids, in place and nullable like shown_at. Outside the hashed payload, so ids are unchanged and an older reader never sees it.
+      if (!hasColumn(this.db, "origin")) this.db.transaction(() => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }).immediate();
+      this.db.run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
+      this.db.run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
+      this.prune();
     } catch (error) { this.db.close(); throw error; }
   }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */

@@ -151,6 +151,7 @@ test("#893 review 5: a plan file named like a lock error keeps its own refusal, 
   }
 }, 120_000);
 
+const SLOW_ADMISSION_MS = 700;
 test("#893 review 6: a session start spends one read budget across admission and its first store open", async () => {
   const h = await home();
   // The project's index put behind its log, as a raw writer leaves it, with BEGIN IMMEDIATE held: the open must wait.
@@ -160,7 +161,7 @@ test("#893 review 6: a session start spends one read budget across admission and
   const release = h.hold(index);
   const original = raceFs.mkdirSync; let slowed = false;
   const spy = spyOn(raceFs, "mkdirSync").mockImplementation(((...args: Parameters<typeof original>) => {
-    if (!slowed && args[0] === h.f.home) { slowed = true; const until = performance.now() + 400; while (performance.now() < until) { /* admission is slow */ } }
+    if (!slowed && args[0] === h.f.home) { slowed = true; const until = performance.now() + SLOW_ADMISSION_MS; while (performance.now() < until) { /* admission spends more than the whole budget */ } }
     return Reflect.apply(original, raceFs, args);
   }) as typeof original);
   const started = performance.now();
@@ -168,5 +169,60 @@ test("#893 review 6: a session start spends one read budget across admission and
     try { createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project }).close(); } catch (error) { expect(failureText(error)).toBe(RECALL_BUSY_MESSAGE); }
   } finally { spy.mockRestore(); release(); }
   expect(slowed).toBe(true);
-  expect(performance.now() - started).toBeLessThan(800);
+  // The admission spent the whole start budget, so the open's remaining wait is 0: a fresh budget would add READ_BUDGET_MS (500 ms).
+  expect(performance.now() - started).toBeLessThan(SLOW_ADMISSION_MS + 250);
+}, 120_000);
+
+test("#893 review: an allowed usage receipt meets a locked candidates.db without waiting, and the session proposes after unlock", async () => {
+  const h = await home();
+  { const c = new CandidateStore({ memoryDir: h.f.home }); c.close(); }
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project });
+  try {
+    const value = await mcp.tools.amem_search({ query: "inventory", limit: 1 });
+    expect(JSON.stringify(value)).toContain("inventory");
+    const release = h.hold(join(h.f.home, "candidates.db"));
+    const started = performance.now();
+    try { mcp.onEmitted("amem_search", 1, value); } finally { release(); }
+    expect(performance.now() - started).toBeLessThan(250);
+    const proposed = await mcp.tools.amem_remember!({ text: "a proposal after the lock was released" }) as { id: string };
+    expect(proposed.id).toMatch(/^[a-f0-9]{64}$/);
+  } finally { mcp.close(); }
+}, 120_000);
+
+async function pendingCandidate(h: Awaited<ReturnType<typeof home>>): Promise<string> {
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project });
+  try { return (await mcp.tools.amem_remember!({ text: "a pending inventory candidate for review" }) as { id: string }).id; } finally { mcp.close(); }
+}
+function staleLockedIndex(h: Awaited<ReturnType<typeof home>>): () => void {
+  const index = join(shardDir(h.f.home, h.project), indexFileName(true)), kept = join(h.cwd, "kept-review.db"); copyFileSync(index, kept);
+  { const w = openShardStore({ memoryDir: h.f.home, project: h.project, deferPromotions: true }); try { w.note(note("another inventory note behind the index", h.project)); } finally { w.close(); } }
+  copyFileSync(kept, index);
+  return h.hold(index);
+}
+
+test("#893 review round 2: review decide --confirm keeps the call-busy text from its delegated accept, as a person and marked", async () => {
+  const h = await home(), id = await pendingCandidate(h);
+  for (const env of [{}, { CLAUDECODE: "1" }] as Record<string, string>[]) {
+    const release = acquireMutation(shardDir(h.f.home, h.project), h.f.home)!;
+    let out: string;
+    try { out = await runCli(["review", "decide", id, "accept", "--confirm"], { cwd: h.cwd, env, stdinTTY: true }).then(() => "answered", (error: Error) => error.message); }
+    finally { release(); }
+    expect(out).toBe(CALL_BUSY_MESSAGE);
+  }
+}, 120_000);
+
+test("#893 review round 2: review list --json spends one read budget across the candidate store and the overlap open", async () => {
+  const h = await home(); await pendingCandidate(h);
+  const release = staleLockedIndex(h);
+  const original = raceFs.mkdirSync; let slowed = false;
+  const spy = spyOn(raceFs, "mkdirSync").mockImplementation(((...args: Parameters<typeof original>) => {
+    if (!slowed && args[0] === h.f.home) { slowed = true; const until = performance.now() + SLOW_ADMISSION_MS; while (performance.now() < until) { /* the candidate step spends the whole budget */ } }
+    return Reflect.apply(original, raceFs, args);
+  }) as typeof original);
+  let r: Awaited<ReturnType<typeof h.cli>>;
+  try { r = await h.cli(["review", "list", "--json"], false); } finally { spy.mockRestore(); release(); }
+  expect(slowed).toBe(true);
+  // A fresh overlap budget would add READ_BUDGET_MS (500 ms) after the slow step.
+  expect(r.ms).toBeLessThan(SLOW_ADMISSION_MS + 250);
+  if (!r.ok) expect(r.out).toContain("[cause: read_busy]");
 }, 120_000);

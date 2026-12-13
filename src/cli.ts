@@ -513,6 +513,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // read_busy message, never read_failed or a raw lock error. A marked session keeps an existing RecallBusyError on every
     // command (consolidate raises it from its fenced read); only the conversion of a raw lock is limited to read commands.
     if (marked && error instanceof RecallBusyError) throw error;
+    // #893: a nested command (review decide --confirm delegating to accept) already decided its call-busy text; keep it.
+    if (error instanceof CallBusyError) throw error;
     let readCommand = false;
     try { readCommand = contentionRead(parseCommand(argv)); } catch { /* usage errors keep their text */ }
     const busy = readCommand ? readContention(error) : undefined;
@@ -1430,9 +1432,12 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const { ModelReviewStore, assertReviewImportFloor, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
     if (sub === "import") assertReviewImportFloor(memoryHome());
+    // #893: the display-only listing spends one read budget across every wait (candidate store open and reads, overlap open);
+    // accept, decide, walk and import keep the default wait.
+    const listDeadline = sub === "list" ? performance.now() + READ_BUDGET_MS : undefined;
+    const listRemaining = () => Math.max(0, Math.floor(listDeadline! - performance.now()));
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore({
-      // #893: the display-only listing waits within the read budget; accept, decide, walk and import keep the default wait.
-      ...(sub === "list" ? { busyTimeoutMs: READ_BUDGET_MS } : {}),
+      ...(listDeadline === undefined ? {} : { busyTimeoutMs: listRemaining() }),
       ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
     let overlapStore: MemoryStore | undefined;
     let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
@@ -1451,7 +1456,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
       : text + shadowLabelNote(failed);
     try {
-      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import");
+      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import", listDeadline === undefined ? 1000 : listRemaining());
       const withHostTargets = async <T>(run: (bound: import("./memory/review-import.ts").ReviewImportContext) => T | Promise<T>): Promise<T> => {
         const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
         try { return await run({ store, project, screen: value => policyOf().screenStandalone(value), assertCurrent: commandBinding(store.profile.home, project) }); }
@@ -1667,6 +1672,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           + shadowLabelNote(shadowLabelFailed);
       }
       if (sub === "list") {
+        candidates.setBusyTimeout(listRemaining());
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
           ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
         const limit = Number(options["--limit"] ?? 500);
@@ -1677,7 +1683,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         // `--json` may be piped to a program. So `review list` stamps nothing, exactly like the hook; only `review walk`, which prints each candidate before it asks, does.
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
-          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
+          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: listDeadline! });
           const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.

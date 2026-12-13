@@ -99,7 +99,9 @@ export function readSelector(memoryDir: string, absoluteDeadline?: number): { se
       if (result.revision === (current === undefined ? "absent" : hashJSON(current))) return result;
     } catch (error) {
       if (safeProfileLockMessage(error)) throw error;
-      if (error instanceof SyncPlacementRuntimeError) throw profileLockRecoveryError(memoryDir) ?? error;
+      // #893: a placement (v3) pair read torn by a publication that already finished: read again only when the markers
+      // provably moved; a stable refusal (a pending operation, invalid metadata) still refuses.
+      if (error instanceof SyncPlacementRuntimeError) { if (selectorMarkers(memoryDir) !== markers) continue; throw profileLockRecoveryError(memoryDir) ?? error; }
       if (error instanceof Error && error.message === "public prune view unavailable") throw profileLockRecoveryError(memoryDir) ?? error; // A spent wait budget is never restarted.
       if (!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) && !lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) {
         // #893: a pair read torn by a writer that already finished: the markers moved, so read again within the same attempts
@@ -114,10 +116,14 @@ export function readSelector(memoryDir: string, absoluteDeadline?: number): { se
   return unavailable();
 }
 
-/** Raw bytes of the selector pair, to tell a torn read from stable metadata. Not a revision; never shown. */
-function selectorMarkers(memoryDir: string): string {
-  const raw = (name: string) => { try { return readFileSync(join(memoryDir, name)).toString("base64"); } catch (error) { return `!${(error as NodeJS.ErrnoException).code ?? "error"}`; } };
-  return `${raw("profile.json")}\n${raw("shards.json")}`;
+/** No-follow lstat stamps of the selector pair, to tell a torn read from stable metadata: every publication replaces a
+ * marker by rename, so a finished writer changes its inode. Reads no content and follows no link. Not a revision; never shown. */
+export function selectorMarkers(memoryDir: string): string {
+  const stamp = (name: string) => {
+    try { const s = lstatSync(join(memoryDir, name), { bigint: true }); return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; }
+    catch (error) { return `!${(error as NodeJS.ErrnoException).code ?? "error"}`; }
+  };
+  return `${stamp("profile.json")}\n${stamp("shards.json")}`;
 }
 
 export const selectorRevision = (memoryDir: string): string => readSelector(memoryDir).revision;
