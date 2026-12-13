@@ -132,6 +132,37 @@ test("#778: a tombstone that gained rows during the grace period is restored, no
   expect(existsSync(join(dir, "project.json"))).toBe(true);
 });
 
+test("#863: an expired tombstone with a live cursor lease is restored", () => {
+  const base = home(), key = "lease@0000aaaa", dir = shard(base, key); age(dir, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toHaveLength(1);
+  const retiredRoot = join(base, "retired-shards"), tombstone = join(retiredRoot, readdirSync(retiredRoot)[0]!);
+  const machine = readdirSync(join(tombstone, "machine"))[0]!, ingest = join(tombstone, "machine", machine, "ingest");
+  mkdirSync(ingest, { mode: 0o700 });
+  const cursor = new Database(join(ingest, ".rotation-codex.db"));
+  try {
+    cursor.run("CREATE TABLE cursor (id INTEGER PRIMARY KEY, identity TEXT, offset INTEGER, anchor TEXT, scope TEXT, protocol TEXT, cutoff TEXT, skipping INTEGER, token TEXT, pid INTEGER, signature TEXT)");
+    cursor.query("INSERT INTO cursor VALUES (1,'',0,'','unknown','','',0,'live',?,?)").run(process.pid, processSignature(process.pid) ?? null);
+  } finally { cursor.close(); }
+  const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+  expect(swept.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "restored" });
+  expect(existsSync(join(dir, "project.json"))).toBe(true);
+  expect(readdirSync(retiredRoot)).toEqual([]);
+});
+
+test("#863: a busy capture claim keeps an expired tombstone in place", () => {
+  const base = home(), key = "busy-tombstone@0000aaab", dir = shard(base, key); age(dir, 2 * DAY);
+  expect(retireEmptyShards(base, { confirm: true }).retired).toHaveLength(1);
+  const retiredRoot = join(base, "retired-shards"), tombstone = join(retiredRoot, readdirSync(retiredRoot)[0]!);
+  const machine = readdirSync(join(tombstone, "machine"))[0]!, capture = new Database(join(tombstone, "machine", machine, "capture.db"));
+  try {
+    capture.run("BEGIN IMMEDIATE");
+    const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+    expect(swept.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "busy" });
+    expect(existsSync(tombstone)).toBe(true);
+    expect(existsSync(dir)).toBe(false);
+  } finally { try { capture.run("ROLLBACK"); } catch { /* already closed */ } capture.close(); }
+});
+
 test("#778: an unproved placement-v3 binding keeps every shard", () => {
   const base = home();
   const dir = shard(base, "launch@00004444"); age(dir, 2 * DAY);

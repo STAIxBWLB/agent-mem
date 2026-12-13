@@ -470,9 +470,15 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
       ? await import("./memory/sync-placement-realm-admission.ts") : undefined;
     const admissionBound = !!admissionModule && error instanceof admissionModule.RealmAdmissionError && error.causeClass === "bound"
       ? { bound: error.bound, nextStep: error.nextStep } : undefined;
+    const admissionPendingIntent = !!admissionModule && error instanceof admissionModule.RealmAdmissionError && error.causeClass === "pending-intent"
+      ? { nextStep: error.nextStep } : undefined;
     if (admissionBound?.bound && admissionBound.nextStep && argv.includes("--json")) {
       context.onExitCode?.(1);
       return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "bound", bound: admissionBound.bound, nextStep: admissionBound.nextStep } }, null, 2);
+    }
+    if (admissionPendingIntent?.nextStep && argv.includes("--json")) {
+      context.onExitCode?.(1);
+      return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "pending-intent", nextStep: admissionPendingIntent.nextStep } }, null, 2);
     }
     // Preserve the authoritative partial outcome, without exposing a cause or a withheld target.
     if (marked && error instanceof DecayApplyError) {
@@ -505,7 +511,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     if (marked && error instanceof Error && error.name === "PlacementInventoryFenceError" && error instanceof (await import("./memory/sync-placement-activation-locks.ts")).PlacementInventoryFenceError) throw new Error(error.message);
     if (marked && error instanceof Error && error.name === "RealmAdmissionError"
       && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError
-      && (error.causeClass === "busy" || (error.causeClass === "bound" && error.bound !== undefined))) throw new Error(error.message);
+      && (error.causeClass === "busy" || (error.causeClass === "bound" && error.bound !== undefined)
+        || (error.causeClass === "pending-intent" && error.nextStep !== undefined))) throw new Error(error.message);
     const recovery=marked?safeProfileLockMessage(error):undefined;if(recovery)throw new Error(recovery);
     // #520/#551: a placement refusal keeps its fixed data - the receipt case its target and remedy, every other case its
     // category, cause class and remedy - so a marked session prints that instead of the masked line. Every other placement

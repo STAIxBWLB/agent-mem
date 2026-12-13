@@ -284,13 +284,11 @@ test("#863 S4: renewal dry-run reports unreadable source separately with a repai
   const previous = process.env.AMEM_HOME;
   process.env.AMEM_HOME = f.base;
   cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
-  const jsonText = await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } });
-  const result = JSON.parse(jsonText) as { sourceBlocker?: { kind?: string; nextStep?: string } };
-  expect(result.sourceBlocker).toMatchObject({ kind: "unreadable-source" });
-  expect(result.sourceBlocker?.nextStep).toContain("inspect project descriptors and generation markers");
-  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
-  expect(human).toContain('"kind": "unreadable-source"');
-  expect(human).toContain("inspect project descriptors and generation markers");
+  for (const env of [{ PATH: "" }, { PATH: "", CLAUDECODE: "1" }]) for (const jsonMode of [false, true]) {
+    const output = await runCli(["migrate", "--sync-placement", "--dry-run", ...(jsonMode ? ["--json"] : [])], { cwd: f.root, env });
+    expect(output).toContain('"kind": "unreadable-source"');
+    expect(output).toContain("inspect project descriptors and generation markers");
+  }
 });
 
 test("#863 S4: renewal dry-run reports a pending intent separately with its recovery step", async () => {

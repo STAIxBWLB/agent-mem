@@ -388,7 +388,7 @@ function tombstoneEmpty(base: string, hash: string, tombstone: string, claims: S
     if (!proof.ok || !sameProofShape(claims.files, proof)) return "not empty";
     const claimProof = claimsProveEmpty(claims);
     if (claimProof !== "empty") return claimProof;
-    if (proof.cursors.some(leaseHeld)) return "busy";
+    if (proof.cursors.some(leaseHeld)) return "not empty";
     if (!spoolsEmpty(tombstone)) return "not empty";
     const descriptor = JSON.parse(readFileSync(join(tombstone, "project.json"), "utf8")) as { key?: unknown; local?: unknown };
     const key = descriptor?.key;

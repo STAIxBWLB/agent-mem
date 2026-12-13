@@ -17,7 +17,7 @@ import { requireWriterRenewalHomeFloor } from "./sync-placement-prerequisites.ts
 import { resolvePlacementWindow } from "./sync-placement-checkpoint-storage.ts";
 import { withPlacementMutationFences } from "./sync-placement-activation-locks.ts";
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
-import { previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementSourceBoundError } from "./sync-placement-capture.ts";
+import { previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementPendingSourceError, PlacementSourceBoundError } from "./sync-placement-capture.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_REALM_LIMIT } from "./sync-placement-project-directories.ts";
 import { SyncPlacementJournalError } from "./sync-placement-journal-format.ts";
 import type { InspectionBound } from "./inspection-bound.ts";
@@ -62,6 +62,7 @@ export type PlacementSourceBlocker =
 
 function placementSourceBlocker(error: unknown): PlacementSourceBlocker {
   if (error instanceof PlacementSourceBoundError && error.bound) return { kind: "bound", bound: error.bound, nextStep: error.nextStep };
+  if (error instanceof PlacementPendingSourceError) return { kind: "pending-intent", nextStep: error.nextStep };
   if (error instanceof WriterRenewalError) {
     if (error.causeClass === "pending") return { kind: "pending-intent", nextStep: error.message };
     if (error.causeClass === "prune-plans-bound" || error.causeClass === "selector-history-bound"
@@ -96,7 +97,7 @@ function directories(home:string,a:ActivePlacementBinding):string[]{
 function pendingSources(home:string,owner?:PlacementActivationOwner):()=>void{
   let source: ReturnType<typeof previewSyncPlacementSources>;
   try { source=owner?previewOwnedSyncPlacementSources(home,owner):previewSyncPlacementSources(home); }
-  catch(error){if(error instanceof PlacementSourceBoundError)throw error;throw new WriterRenewalError("source");}
+  catch(error){if(error instanceof PlacementSourceBoundError || error instanceof PlacementPendingSourceError)throw error;throw new WriterRenewalError("source");}
   try{
     const checks=source.directories.map(captureInspectionPendingPrunes);
     for(const dir of source.directories){

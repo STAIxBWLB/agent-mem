@@ -9,6 +9,7 @@ import { validatePlacementBaseV2, validatePlacementProfile, validatePlacementSha
 import { planSyncPlacementActivation, type SyncPlacementActivationContext, type SyncPlacementWriterAttestation } from "./sync-placement-plan.ts";
 import { readPublicPruneViewForActivation, PUBLIC_PRUNE_INTENT } from "./public-prune-view.ts";
 import { realPath, DENY_NAMES, DENY_SEGMENTS } from "./platform.ts";
+import { profileLockRefusal } from "./profile-lock-diagnostic.ts";
 import { loadAmemConfig } from "./config.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { SegmentReader, SegmentReadBudgetError, checkedEntry, completeLines } from "./bridge.ts";
@@ -49,6 +50,22 @@ export class PlacementSourceBoundError extends SyncPlacementJournalError {
     this.message = `Sync placement source capture exceeds its supported ${detail}; no journal, marker or source was changed. This is not journal corruption.${scope} ${this.nextStep}`;
     this.name = "PlacementSourceBoundError";
   }
+}
+
+/** A pending profile/public-prune operation blocks capture without changing the shared journal error code. */
+export class PlacementPendingSourceError extends SyncPlacementJournalError {
+  constructor(readonly nextStep: string) {
+    super("changed");
+    this.message = `Sync placement source capture is blocked by a pending operation. ${nextStep}`;
+    this.name = "PlacementPendingSourceError";
+  }
+}
+
+function pendingSourceError(home: string, name: "profile.lock" | typeof PUBLIC_PRUNE_INTENT): PlacementPendingSourceError {
+  const nextStep = name === "profile.lock"
+    ? profileLockRefusal(home) ?? "Wait for the operation holding the profile lock to finish, then rerun amem migrate --sync-placement --dry-run."
+    : "Resume the retained public-prune operation with amem migrate --public-prune-view --resume, then rerun amem migrate --sync-placement --dry-run.";
+  return new PlacementPendingSourceError(nextStep);
 }
 
 /** Host authentication/compatibility facts are re-read at every effect boundary, never inferred from a session marker. */
@@ -182,10 +199,10 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   const machine = json(join(home, "machine.json"));
   if (machine?.id !== base.shards.machine.id) fail();
   // An in-flight migration/prune is never accepted as a stable placement source.
-  for (const name of ["profile.lock", PUBLIC_PRUNE_INTENT]) {
+  for (const name of ["profile.lock", PUBLIC_PRUNE_INTENT] as const) {
     if (name === "profile.lock" && ownerProof) continue; // The module-private proof validated this exact live owner and sealed intent.
-    if(name==="profile.lock"&&sourceOwner){assertPlacementActivationOwner(sourceOwner,home);continue;}
-    if (lstatSync(join(home,name),{throwIfNoEntry:false})) fail();
+    if (name === "profile.lock" && sourceOwner) { assertPlacementActivationOwner(sourceOwner, home); continue; }
+    if (lstatSync(join(home, name), { throwIfNoEntry: false })) throw pendingSourceError(home, name);
   }
   const reader = new SegmentReader(2 * PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, { maxSourceBytes: PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, maxRows: PLACEMENT_CAPTURE_MAX_ROWS });
   const rows = new Map<string, PlacementSourceRow>(), specialRows = new Map<string, PlacementSpecialSourceRow>(), sourceRowsByRealm = new Map<string, readonly PruneSourceRow[]>();
