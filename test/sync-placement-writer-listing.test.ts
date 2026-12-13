@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symli
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { renewSyncPlacementWriters } from "../src/memory/sync-placement-writer-renewal.ts";
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure } from "../src/memory/sync-placement-writers.ts";
@@ -15,7 +16,8 @@ import { runCli } from "../src/cli.ts";
 import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
 
-import { activePlacementWriterContext, initialPlacementWriterContext } from "../src/sync-placement-writer-context.ts";
+import { activePlacementWriterContext, initialPlacementWriterContext, placementWriterRefusalText, previewActivePlacementWriters, PlacementWriterContextError } from "../src/sync-placement-writer-context.ts";
+import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
 
@@ -54,7 +56,7 @@ test("#639 AC1: the listing reports each source with its state, and its command 
   const { f, own, kept, removed, running, hosted } = await scene();
   const listing = listPlacementWriters(f.base, running);
   expect(listing.schema).toBe("amem.placement-writers/v1");
-  expect(listing.inventory).toEqual([own, kept, removed].sort().map(root => root === removed ? { root, version: null, state: "missing" }
+  expect(listing.inventory).toEqual([own, kept, removed].sort().map(root => root === removed ? { root, version: "0.38.0", state: "removed" }
     : { root, version: root === kept ? "0.39.0" : expect.any(String), state: "present" }));
   expect(listing.running).toEqual({ root: running, version: "0.40.0", inInventory: false });
   expect(listing.receipts).toEqual([{ target: "qwen", root: hosted, state: "present" }]);
@@ -64,11 +66,117 @@ test("#639 AC1: the listing reports each source with its state, and its command 
   expect(listing.command).toContain(`--writer-root ${shellQuote(hosted)}`);
   expect(listing.command).toContain("'\\''");
   expect(listing.command).not.toContain(removed);
+  expect(listing.roots?.find(row => row.root === removed)).toMatchObject({ class: "removed", suggested: false, version: "0.38.0" });
   expect(listing.note).toBe(PLACEMENT_WRITERS_NOTE);
   const declared = { writerRoots: listing.suggestedRoots, ownRoot: running };
   const preview = await previewPlacementCheckpoint(f.base, declared);
   expect(await confirmPlacementCheckpoint(f.base, preview, declared)).toMatchObject({ window: 2, renewed: true });
 }, 300_000);
+
+test("#864 AC2: a proven removed root stays in the sealed attestation, without spending a revision", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),kept=writer(join(f.root,"kept writer"),"0.39.0"),removed=writer(join(f.root,"removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,kept,removed]});
+  const before=readEffectiveSyncPlacementWriters(f.base);
+  rmSync(removed,{recursive:true});
+  const context=activePlacementWriterContext(f.base,own);
+  expect(context.measurement.roots.map(row=>row.root)).toEqual([own,kept].sort());
+  expect(context.measurement.writers).toEqual([...before.writers]);
+  const preview=previewActivePlacementWriters(f.base,own);
+  expect(preview.matches).toBe(true);
+  expect(preview.differences.every(row=>row.state==="unchanged")).toBe(true);
+  const listing = listPlacementWriters(f.base, own, {}, { measure: false });
+  expect(listing.inventoryMatches).toBe(true);
+  expect(listing.suggestedRoots).not.toContain(removed);
+  expect(listing.roots?.find(row => row.root === removed)).toMatchObject({ class: "removed", suggested: false });
+  const after=readEffectiveSyncPlacementWriters(f.base);
+  expect(after.revisionSequence).toBe(before.revisionSequence);
+  expect(after.writers).toEqual(before.writers);
+
+  writer(removed,"0.38.0");
+  expect(context.attest().writers).toEqual([...before.writers]);
+  rmSync(removed,{recursive:true});
+  writer(removed,"0.40.0");
+  expect(()=>context.attest()).toThrow(/writer proof is changed/);
+},300_000);
+
+test("#864 AC2: a root that reappears during measurement is not carried as removed", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),kept=writer(join(f.root,"kept writer"),"0.39.0"),removed=writer(join(f.root,"removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,kept,removed]});
+  rmSync(removed,{recursive:true});
+  const measure=writerMeasurement.measureSyncPlacementWriters;
+  const spy=spyOn(writerMeasurement,"measureSyncPlacementWriters").mockImplementation(roots=>{
+    const result=measure(roots);
+    writer(removed,"0.38.0");
+    return result;
+  });
+  try {
+    expect(()=>activePlacementWriterContext(f.base,own)).toThrow(expect.objectContaining({category:"declared writer",causeClass:"changed"}));
+  } finally { spy.mockRestore(); }
+},300_000);
+
+test("#864 AC2: a running process from a removed copy cannot carry its own root", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),removed=writer(join(f.root,"running removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,removed]});
+  rmSync(removed,{recursive:true});
+  expect(()=>activePlacementWriterContext(f.base,removed)).toThrow(expect.objectContaining({category:"running CLI",causeClass:"unavailable"}));
+},300_000);
+
+test("#864 AC1/AC3: a proved hub release copy runs without changing sealed writers or writer revision", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const inventory=writer(join(f.root,"inventory writer"),"0.39.0");
+  await activateSyncPlacement({...f.options("apply"),ownRoot:activationOwnRoot,writerRoots:[activationOwnRoot,inventory]});
+  const before=readEffectiveSyncPlacementWriters(f.base);
+  rmSync(inventory,{recursive:true});
+
+  const hub=join(f.root,"agenthub"),hubVersion="0.62.0",amemVersion="0.59.0",digest="c".repeat(64),release=join(hub,"releases",hubVersion);
+  const root=writer(join(release,`source-${digest}`,"node_modules","@staix","agent-mem"),amemVersion);
+  mkdirSync(join(release,"registry"),{recursive:true,mode:0o700});
+  writeFileSync(join(release,"registry","verified.json"),JSON.stringify({digest}),{mode:0o600});
+  const prior=process.env.AGENTHUB_HOME,priorAmem=process.env.AMEM_HOME;process.env.AGENTHUB_HOME=hub;process.env.AMEM_HOME=f.base;
+  cleanup.push(()=>{if(prior===undefined)delete process.env.AGENTHUB_HOME;else process.env.AGENTHUB_HOME=prior;if(priorAmem===undefined)delete process.env.AMEM_HOME;else process.env.AMEM_HOME=priorAmem;});
+
+  const context=activePlacementWriterContext(f.base,root);
+  expect(context.measurement.roots.map(row=>row.root)).toEqual([realPath(activationOwnRoot)]);
+  expect(context.measurement.writers).toEqual([...before.writers]);
+  expect(context.attest().writers).toEqual([...before.writers]);
+  const after=readEffectiveSyncPlacementWriters(f.base);
+  expect(after.revisionSequence).toBe(before.revisionSequence);
+  expect(after.writers).toEqual(before.writers);
+
+  const releaseListing=listPlacementWriters(f.base,root,{}, {measure:false});
+  // The running copy stays in the suggestion (an explicit root list must carry it), yet alone asks for no renewal.
+  expect(releaseListing.roots?.find(row=>row.root===root)).toMatchObject({class:"locally-admitted",suggested:true});
+  expect(releaseListing.suggestedRoots).toEqual([realPath(activationOwnRoot),root].sort());
+  expect(releaseListing.inventoryMatches).toBe(true);
+  expect(previewActivePlacementWriters(f.base,root).matches).toBe(true);
+
+  const hostDist=join(release,`source-${digest}`,"node_modules","@staix","agent-hub","dist"),hostScript=join(hostDist,"ahub.js");
+  mkdirSync(hostDist,{recursive:true});writeFileSync(hostScript,"// live hub process\n");
+  const processTable=`4242 /usr/local/bin/bun ${hostScript} daemon\n`;
+  const doctor=JSON.parse(await runCli(["doctor","--json"],{cwd:f.root,env:{AMEM_HOME:f.base,AGENTHUB_HOME:hub,PATH:""},stdinTTY:false,processTable:()=>processTable}));
+  expect(doctor.sections.writers).toMatchObject({status:"ok",writers:2});
+  expect(doctor.sections.writers.liveOutside).toBeUndefined();
+  const dryRun=JSON.parse(await runCli(["migrate","--sync-placement","--dry-run","--json"],{cwd:f.root,env:{AMEM_HOME:f.base,AGENTHUB_HOME:hub,PATH:""},stdinTTY:false,processTable:()=>processTable}));
+  expect(dryRun.writers.matches).toBe(true);
+  expect(dryRun.applyCommand).toBeUndefined();
+  expect(dryRun.writers.roots.map((row: {root:string})=>row.root)).toEqual([realPath(activationOwnRoot)]);
+
+  const unversioned=join(hub,"releases",`source-${"d".repeat(64)}`,"node_modules","@staix","agent-mem");
+  const unversionedRoot=writer(unversioned,amemVersion);
+  let refusal: unknown;
+  try { activePlacementWriterContext(f.base,unversionedRoot); } catch(error) { refusal=error; }
+  expect(refusal).toBeInstanceOf(PlacementWriterContextError);
+  const listing=listPlacementWriters(f.base,unversionedRoot,{}, {measure:false});
+  expect((refusal as Error).message).toContain("(running CLI category)");
+  expect((refusal as Error).message).toContain("amem migrate --sync-placement --writers");
+  expect((refusal as Error).message).not.toContain(listing.renewal!.dryRun);
+  expect((refusal as Error).message).not.toContain(root);
+  expect(placementWriterRefusalText(refusal)).toBe((refusal as Error).message);
+  expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBe(before.revisionSequence);
+},300_000);
 
 test("#639 AC1: a receipt whose install was removed is listed as missing instead of refusing", async () => {
   const { f, hosted, running } = await scene();
@@ -484,3 +592,51 @@ test("#743: Codex ignores unrelated inline hooks and verifies inline amem comman
   live(true, suiteEntry, hook(entryA));
   expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
 });
+
+/** A verified agent-hub release copy (hub version differs from the amem version) with AGENTHUB_HOME and AMEM_HOME set. */
+function hubReleaseCopy(f: Awaited<ReturnType<typeof placementActivationFixture>>): string {
+  const hub = join(f.root, "agenthub"), digest = "e".repeat(64), release = join(hub, "releases", "0.62.0");
+  const root = writer(join(release, `source-${digest}`, "node_modules", "@staix", "agent-mem"), "0.59.0");
+  mkdirSync(join(release, "registry"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(release, "registry", "verified.json"), JSON.stringify({ digest }), { mode: 0o600 });
+  const prior = process.env.AGENTHUB_HOME, priorAmem = process.env.AMEM_HOME; process.env.AGENTHUB_HOME = hub; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AGENTHUB_HOME; else process.env.AGENTHUB_HOME = prior; if (priorAmem === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = priorAmem; });
+  return root;
+}
+
+test("#864 review: from a locally admitted running copy, a changed inventory root gets an applyCommand and the suggested list renews", async () => {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  const kept = writer(join(f.root, "kept writer"), "0.59.0");
+  await activateSyncPlacement({ ...f.options("apply"), ownRoot: activationOwnRoot, writerRoots: [activationOwnRoot, kept] });
+  const before = readEffectiveSyncPlacementWriters(f.base);
+  writeFileSync(join(kept, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.59.1" }), { mode: 0o644 });
+  // The renewal home floor, as a person's `amem formats raise` leaves it.
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.22.0", since: "2026-11-06" }]) + "\n", { mode: 0o600 });
+  const root = hubReleaseCopy(f);
+  const listing = listPlacementWriters(f.base, root, {}, { measure: false });
+  expect(listing.suggestedRoots).toContain(root);
+  expect(listing.inventoryMatches).toBe(true);
+  // Every consumer of the list (printed renew/then commands, the purge refusal's renewal, checkpoint --discovered-writers)
+  // carries the running copy, and the explicit list it names misses no category.
+  expect(listing.renewal?.apply).toContain(root); expect(listing.command).toContain(root);
+  const explicit = previewActivePlacementWriters(f.base, root, listing.suggestedRoots);
+  expect(explicit.complete).toBe(true); expect(explicit.missingCategories).toEqual([]);
+  const preview = await renewSyncPlacementWriters({ memoryDir: f.base, mode: "dry-run", writerRoots: [], ownRoot: root, authorize: () => true }) as { applyCommand?: string; writers: { missingCategories?: string[] } };
+  expect(preview.writers.missingCategories ?? []).not.toContain("running CLI");
+  expect(preview.applyCommand).toBeDefined();
+  expect(await renewSyncPlacementWriters({ memoryDir: f.base, mode: "apply", writerRoots: listing.suggestedRoots, ownRoot: root, authorize: () => true })).toBeDefined();
+  expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBeGreaterThan(before.revisionSequence);
+}, 300_000);
+
+test("#864 review: an absent inventory root whose removal is not strictly proven is not suggested", async () => {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  const parent = join(f.root, "parent"), lost = writer(join(parent, "lost writer"), "0.59.0");
+  await activateSyncPlacement({ ...f.options("apply"), ownRoot: activationOwnRoot, writerRoots: [activationOwnRoot, lost] });
+  rmSync(parent, { recursive: true }); writeFileSync(parent, "not a directory\n");
+  const listing = listPlacementWriters(f.base, activationOwnRoot, {}, { measure: false });
+  expect(listing.inventory.find(row => row.root === lost)?.state).toBe("missing");
+  expect(listing.suggestedRoots).not.toContain(lost);
+  expect(previewActivePlacementWriters(f.base, activationOwnRoot, listing.suggestedRoots).complete).toBe(true);
+  // The ordinary running root: printed commands name it, never the unproven missing root.
+  expect(listing.renewal?.apply).toContain(realPath(activationOwnRoot)); expect(listing.renewal?.apply).not.toContain(lost);
+}, 300_000);

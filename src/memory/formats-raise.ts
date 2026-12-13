@@ -89,7 +89,15 @@ function bunEntry(argv: string[]): { main: string; preloads: string[] } | undefi
 
 /** Inline options remain evidence for floor checks but never compete with plain main-script arguments. */
 function inlinePreloads(argv: string[]): string[] {
-  return argv.map(arg => preloadFlag.exec(arg)?.[1]).filter((arg): arg is string => !!arg?.startsWith("/"));
+  const preloads: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!, flag = preloadFlag.exec(arg);
+    if (flag) {
+      const script = flag[1] ?? argv[++i];
+      if (script?.startsWith("/")) preloads.push(script);
+    } else if (scriptPath(arg)) break;
+  }
+  return preloads;
 }
 
 /** Resolve the main script first. Preloads still count for the format floor, even after removal. */

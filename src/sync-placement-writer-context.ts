@@ -5,14 +5,16 @@ import { canonicalPath, realPath } from "./memory/platform.ts";
 import { canonicalJSON } from "./memory/generation.ts";
 import { readSetupWriterRoots, SETUP_TARGETS, setupReceiptRemedy, SetupWriterRootsError, type SetupTarget } from "./setup-writer-roots.ts";
 import { placementMarkerState } from "./memory/sync-placement-guard.ts";
-import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure, syncPlacementWriterBoundMessage, type SyncPlacementWriterBound, type SyncPlacementWriterFailureDetail, type SyncPlacementWriterMeasurement } from "./memory/sync-placement-writers.ts";
+import { measureSyncPlacementWriters, syncPlacementWriterId, extractSyncPlacementWriterFailure, syncPlacementWriterBoundMessage, type SyncPlacementWriterBound, type SyncPlacementWriterFailureDetail, type SyncPlacementWriterMeasurement } from "./memory/sync-placement-writers.ts";
 import { readEffectiveSyncPlacementWriters } from "./memory/sync-placement-effective-writers.ts";
 import { PlacementHomeFloorError, requirePlacementHomeFloor } from "./memory/sync-placement-prerequisites.ts";
-import { installVersion } from "./memory/formats-raise.ts";
-import { suiteWriterReceipt } from "./setup-suite-wiring.ts";
-import { FormatFloorError, formatVersionBelow, readFormatFloors } from "./memory/formats.ts";
+import { FormatFloorError } from "./memory/formats.ts";
+import { isAdmittedPlacementWriter } from "./memory/sync-placement-writer-admission.ts";
+export { isAdmittedSuitePlacementWriter } from "./memory/sync-placement-writer-admission.ts";
+export { isAdmittedPlacementWriter } from "./memory/sync-placement-writer-admission.ts";
 import type { PlacementCapturePort } from "./memory/sync-placement-capture.ts";
 import { SharedWriterRevisionError } from "./memory/sync-placement-writer-revision-format.ts";
+import { isProvenRemovedWriterRoot } from "./memory/writer-root-presence.ts";
 
 import { WRITER_CAUSE_CLASSES, WRITER_ROOT_CATEGORIES, type PlacementWriterRefusal } from "./memory/sync-placement-refusal-category.ts";
 export type PlacementWriterRootCategory = "running CLI" | "host package" | "setup receipt" | "declared writer" | "active locator" | "home floor" | "writer renewal";
@@ -35,7 +37,7 @@ function writerContextMessage(category:PlacementWriterRootCategory,causeClass:"m
   const receipt=category==="setup receipt"&&setupTarget?setupReceiptRemedy(setupTarget):undefined;
   if(phase==="initial")return `Sync placement initial writer proof is ${causeClass} (${category} category${cause}); ${receipt??(category==="setup receipt"?"upgrade or repair the managed amem install and its host exact pin, then rerun amem setup <target> --apply":"upgrade or repair the amem install and its host exact pin")}. Declare the complete writer roots and rerun amem migrate --sync-placement --dry-run.`;
   if(receipt)return `Sync placement writer proof is ${causeClass} (${category} category${cause}); Placement sync refused [cause: setup_receipt_missing_install]: ${receipt}; then rerun the sync.`;
-  return `Sync placement writer proof is ${causeClass} (${category} category${cause}); restore the inventoried install, or renew it while sessions keep running. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. Run amem migrate --sync-placement --dry-run with the complete --writer-root inventory, then run --apply after the exact apply command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`;
+  return `Sync placement writer proof is ${causeClass} (${category} category${cause}); restore the inventoried install, or renew it while sessions keep running. Run amem migrate --sync-placement --writers to print the exact renewal preview and apply commands, including their --writer-root arguments. Review the exact amem migrate --sync-placement --dry-run and --apply commands before applying, and run the printed --apply only after the exact apply command is approved. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`;
 }
 /** #702: a typed writer measurement bound with the refused root's position in the --writers listing; never a path. */
 export type PlacementWriterBound = SyncPlacementWriterBound & { rootIndex?: number };
@@ -104,11 +106,12 @@ function placementWriterRefusal(error: unknown): PlacementWriterContextError | u
   if (typeof category !== "string" || !(WRITER_ROOT_CATEGORIES as readonly string[]).includes(category)) return undefined;
   if (typeof causeClass !== "string" || !(WRITER_CAUSE_CLASSES as readonly string[]).includes(causeClass)) return undefined;
   const detail = fields.detail?.value, state = fields.renewalState?.value, target = fields.setupTarget?.value;
-  return new PlacementWriterContextError(category as PlacementWriterRootCategory, causeClass as PlacementWriterContextError["causeClass"],
+  const result = new PlacementWriterContextError(category as PlacementWriterRootCategory, causeClass as PlacementWriterContextError["causeClass"],
     fields.phase?.value === "initial" ? "initial" : "active",
     typeof detail === "string" && Object.hasOwn(failureDetails, detail) ? detail as SyncPlacementWriterFailureDetail : undefined,
     state === "staging" || state === "pending" || state === "checkpoint-pending" ? state : undefined,
-    typeof target === "string" && (SETUP_TARGETS as readonly string[]).includes(target) ? target as SetupTarget : undefined);
+    typeof target === "string" && (SETUP_TARGETS as readonly string[]).includes(target) ? target as SetupTarget : undefined, placementWriterBound(error));
+  return result;
 }
 /** Closed data projection for progress telemetry. Shaped errors from other module copies do not qualify. */
 export function placementWriterRefusalDetail(error: unknown): PlacementWriterRefusal | undefined {
@@ -163,8 +166,9 @@ function safeRefusal(error: unknown, category: PlacementWriterRootCategory,phase
       && typeof causeClass==="string" && (WRITER_CAUSE_CLASSES as readonly string[]).includes(causeClass)) {
       const ownDetail=detail&&"value"in detail&&typeof detail.value==="string"&&Object.hasOwn(failureDetails,detail.value)?detail.value as SyncPlacementWriterFailureDetail:undefined;
       const state=fields.renewalState?.value,target=fields.setupTarget?.value;
-      return new PlacementWriterContextError(category as PlacementWriterRootCategory,causeClass as PlacementWriterContextError["causeClass"],phase,ownDetail,state==="staging"||state==="pending"||state==="checkpoint-pending"?state:undefined,
+      const result = new PlacementWriterContextError(category as PlacementWriterRootCategory,causeClass as PlacementWriterContextError["causeClass"],phase,ownDetail,state==="staging"||state==="pending"||state==="checkpoint-pending"?state:undefined,
         typeof target==="string"&&(SETUP_TARGETS as readonly string[]).includes(target)?target as SetupTarget:undefined,placementWriterBound(error));
+      return result;
     }
   }
   return new PlacementWriterContextError(category,"unavailable",phase);
@@ -189,26 +193,9 @@ function measurementRefusal(error:unknown,roots:readonly string[],needed:ReturnT
   return new PlacementWriterContextError(rootCategory(root,needed),detail?.code==="changed"?"changed":"unavailable",phase,detail?.detail??"unreadable",undefined,undefined,
     detail?.bound?{...detail.bound,...(detail.rootIndex===undefined?{}:{rootIndex:detail.rootIndex})}:undefined);
 }
-/** Admission is local proof. It never adds a writer to the sealed inventory. */
-export function isAdmittedSuitePlacementWriter(home: string, root: string, env = process.env): boolean {
-  try {
-    const floor = requirePlacementHomeFloor(home);
-    const floors = readFormatFloors(home) ?? [];
-    const version = installVersion(root);
-    if (version === null || floors.some(row => ["home", "curated", "sync"].includes(row.surface)
-      && formatVersionBelow(version, row.minReader))) return false;
-    const receipt = suiteWriterReceipt(root, version, env);
-    if (!receipt) return false;
-    const current = measureSyncPlacementWriters([root]).roots[0]!;
-    return current.root === root && current.version === version
-      && suiteWriterReceipt(root, version, env) === receipt
-      && requirePlacementHomeFloor(home) === floor;
-  } catch { return false; }
-}
-
 function measureComplete(home: string, roots: readonly string[], ownRoot: string,phase:PlacementWriterContextPhase="active", admitted: (root: string) => boolean = () => false): SyncPlacementWriterMeasurement {
   const before = required(home,ownRoot,phase);let result: SyncPlacementWriterMeasurement;
-  try { result = measureSyncPlacementWriters(roots); } catch(error) { throw measurementRefusal(error,roots,before,phase); }
+  try { result = roots.length ? measureSyncPlacementWriters(roots) : { roots: [], writers: [] }; } catch(error) { throw measurementRefusal(error,roots,before,phase); }
   if (!result.roots.some(row => row.root === before.own) && !admitted(before.own)) fail("running CLI","missing",phase);
   if (before.receipt.some(root => !result.roots.some(row => row.root === root) && !admitted(root))) fail("setup receipt","missing",phase);
   let after: ReturnType<typeof required>;
@@ -255,15 +242,32 @@ export function activePlacementWriterContext(home: string, ownRoot: string): Pla
     catch (error) { if (unprovenWriterHistory(error)) throw new UnprovenWriterInventory(); throw safeRefusal(error,"active locator"); }
     const roots=effective.roots;if(!roots)return fail("active locator","unavailable");
     const needed = required(home,ownRoot);
+    const removed: string[] = [], present: string[] = [];
+    for (const root of roots) {
+      if (isProvenRemovedWriterRoot(root)) {
+        if (root === needed.own || needed.receipt.includes(root)) fail(rootCategory(root,needed),"missing","active");
+        removed.push(root);
+      } else present.push(root);
+    }
     const admitted = new Map<string, boolean>();
-    const measurement = measureComplete(home, roots, ownRoot, "active", root => {
-      if (!admitted.has(root)) admitted.set(root, isAdmittedSuitePlacementWriter(home, root));
+    const measured = measureComplete(home, present, ownRoot, "active", root => {
+      if (!admitted.has(root)) admitted.set(root, isAdmittedPlacementWriter(home, root));
       return admitted.get(root) === true;
     });
-    if (canonicalJSON(measurement.writers) !== canonicalJSON(effective.writers)) {
+    const carried = removed.map(root => {
+      const writerId = syncPlacementWriterId(root), sealed = effective.writers.find(row => row.writerId === writerId);
+      if (!sealed) return fail("declared writer","changed","active","changed");
+      return sealed;
+    });
+    const measurement: SyncPlacementWriterMeasurement = { ...measured,
+      writers: [...measured.writers, ...carried].sort((a,b)=>a.writerId.localeCompare(b.writerId)) };
+    if (canonicalJSON([...measurement.writers].sort((a,b)=>a.writerId.localeCompare(b.writerId)))
+      !== canonicalJSON([...effective.writers].sort((a,b)=>a.writerId.localeCompare(b.writerId)))) {
       const changed=measurement.roots.find(row=>!effective.writers.some(old=>old.writerId===row.writerId&&old.version===row.version&&old.pin===row.pin));
       return fail(rootCategory(changed?.root,needed),"changed","active","changed");
     }
+    if (removed.some(root => !isProvenRemovedWriterRoot(root)) || present.some(root => isProvenRemovedWriterRoot(root)))
+      fail("declared writer","changed","active","changed");
     effective.assertCurrent();
     return measurement;
   };
@@ -287,7 +291,10 @@ export function createPlacementAttestation(home: string): PlacementCapturePort["
       return context.attest();
     } catch (error) {
       const refusal = safeRefusal(error, "active locator");
-      if (refusal.category === "running CLI") throw new PlacementWriterContextError("host package", refusal.causeClass, refusal.phase, refusal.detail, refusal.renewalState);
+      if (refusal.category === "running CLI") {
+        const wrapped = new PlacementWriterContextError("host package", refusal.causeClass, refusal.phase, refusal.detail, refusal.renewalState);
+        throw wrapped;
+      }
       throw refusal;
     }
   };
@@ -296,10 +303,12 @@ export function createPlacementAttestation(home: string): PlacementCapturePort["
 /** Person preview only: incomplete measurements remain explicit and never become an attestation. */
 export function previewActivePlacementWriters(home: string, ownRoot: string, requested: readonly string[] = []) {
   const effective=readEffectiveSyncPlacementWriters(home),mapped=effective.roots;if(!mapped)return fail("active locator","unavailable");
-  const selected = requested.length ? [...requested] : mapped;
+  const needed = required(home,ownRoot), removed = requested.length ? [] : mapped.filter(root => isProvenRemovedWriterRoot(root)
+    && root !== needed.own && !needed.receipt.includes(root));
+  const selected = requested.length ? [...requested] : mapped.filter(root => !removed.includes(root));
   const expected = effective.writers;
   let measurement: SyncPlacementWriterMeasurement;
-  try { measurement = measureSyncPlacementWriters(selected); }
+  try { measurement = selected.length ? measureSyncPlacementWriters(selected) : { roots: [], writers: [] }; }
   catch (error) {
     // #702 AC2: a typed bound is returned as its cause, not hidden behind an empty, all-unverified preview.
     const failure=extractSyncPlacementWriterFailure(error);
@@ -310,17 +319,22 @@ export function previewActivePlacementWriters(home: string, ownRoot: string, req
     }
     return { complete:false, matches:false, roots:[] as SyncPlacementWriterMeasurement["roots"], expected, missingCategories:["declared writer"] as PlacementWriterRootCategory[], differences:expected.map(row=>({writerId:row.writerId,state:"unverified" as const})),refusalCategory:"declared writer" as PlacementWriterRootCategory }; 
   }
-  const needed = required(home,ownRoot), missingCategories: PlacementWriterRootCategory[] = [];
-  if (!measurement.roots.some(row=>row.root===needed.own) && (requested.length || !isAdmittedSuitePlacementWriter(home,needed.own))) missingCategories.push("running CLI");
-  if (needed.receipt.some(root=>!measurement.roots.some(row=>row.root===root) && (requested.length || !isAdmittedSuitePlacementWriter(home,root)))) missingCategories.push("setup receipt");
+  const missingCategories: PlacementWriterRootCategory[] = [];
+  if (!measurement.roots.some(row=>row.root===needed.own) && (requested.length || !isAdmittedPlacementWriter(home,needed.own))) missingCategories.push("running CLI");
+  if (needed.receipt.some(root=>!measurement.roots.some(row=>row.root===root) && (requested.length || !isAdmittedPlacementWriter(home,root)))) missingCategories.push("setup receipt");
+  const carried = removed.map(root => expected.find(row => row.writerId === syncPlacementWriterId(root))).filter((row): row is SyncPlacementWriterMeasurement["writers"][number] => !!row);
+  if (carried.length !== removed.length || removed.some(root => !isProvenRemovedWriterRoot(root))
+    || selected.some(root => isProvenRemovedWriterRoot(root))) fail("declared writer","changed","active","changed");
+  const completeWriters = [...measurement.writers, ...carried].sort((a,b)=>a.writerId.localeCompare(b.writerId));
   const differences = expected.map(row=>{
-    const actual = measurement.writers.find(value=>value.writerId===row.writerId);
+    const actual = completeWriters.find(value=>value.writerId===row.writerId);
     return {writerId:row.writerId,state:!actual?"missing":canonicalJSON(row)===canonicalJSON(actual)?"unchanged":"changed"};
   });
   for (const row of measurement.writers) if (!expected.some(value=>value.writerId===row.writerId)) differences.push({writerId:row.writerId,state:"added"});
   const matches=missingCategories.length===0&&differences.every(row=>row.state==="unchanged");
   const changed=measurement.roots.find(row=>{const old=expected.find(value=>value.writerId===row.writerId);return !old||old.pin!==row.pin||old.version!==row.version;});
   const changedCategory:PlacementWriterRootCategory|undefined=changed?(changed.root===needed.own?"running CLI":needed.receipt.includes(changed.root)?"setup receipt":"declared writer"):undefined;
+  effective.assertCurrent();
   // #567 AC4: a complete inventory with no missing category is not a refusal; the first changed root's category is
   // informational `changedCategory`. `refusalCategory` keeps its meaning and appears only when a category is missing.
   return {complete:true,matches,roots:measurement.roots,expected,missingCategories,differences,

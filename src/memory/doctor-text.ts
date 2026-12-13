@@ -80,6 +80,12 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 }
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
+  if (name === "writers" && Array.isArray(detail.roots)) return detail.roots.flatMap(value => {
+    if (!value || typeof value !== "object") return [];
+    const row = value as { class?: unknown; version?: unknown; root?: unknown };
+    return typeof row.class === "string" && typeof row.root === "string"
+      ? [`${row.class} ${typeof row.version === "string" ? row.version : "unknown version"} ${row.root}`] : [];
+  });
   if (name === "retiredIndexes") return retiredIndexLines(detail as unknown as RetiredIndexReport);
   if (name === "placementSource") return typeof detail.entries === "number"
     ? [`${detail.entries}${detail.entriesLowerBound ? "+ or more" : ""} of ${detail.entryLimit} project entries; ${typeof detail.realms === "number" ? detail.realms : "unknown"} of ${detail.realmLimit} realms`]

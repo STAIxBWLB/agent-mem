@@ -35,6 +35,7 @@ import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
+import type { PlacementWriterListing } from "./sync-placement-writer-listing.ts";
 
 /**
  * F15, `amem doctor`: one report over the memory home. It writes nothing into the home. Every check that needs a store (the notes, the brief, the index proof) runs on a
@@ -513,7 +514,7 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
-  const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { isAdmittedPlacementWriter, isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
   const { shellQuote } = await import("./sync-placement-writer-listing.ts");
   let retireReceipts: { target: string; preview: string; confirm: string }[] = [];
   try {
@@ -526,19 +527,23 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   } catch { /* Writer verification reports an unavailable receipt inventory. */ }
   const advice = retireReceipts.length ? { retireReceipts } : {};
   const result = placementWriterVerification(options.home, fileURLToPath(new URL("../../", import.meta.url)));
-  if (result.refusal) return { ...advice, status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
-  if (result.unverified) return { ...advice, status: "unavailable", reason: result.unverified };
-  if (options.writerDiscovery) {
+  let listing: PlacementWriterListing | undefined;
+  try {
+    const { listPlacementWriters } = await import("./sync-placement-writer-listing.ts");
+    listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
+  } catch { /* Writer verification keeps the refusal when the listing cannot establish its evidence. */ }
+  if (result.refusal) return { ...advice, ...(listing?.roots ? { roots: listing.roots } : {}), status: "attention", category: result.refusal.category, cause: result.refusal.causeClass, phase: result.refusal.phase, reason: result.refusal.message };
+  if (result.unverified) return { ...advice, ...(listing?.roots ? { roots: listing.roots } : {}), status: "unavailable", reason: result.unverified };
+  if (options.writerDiscovery && listing) {
     // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
-    const { listPlacementWriters, omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
+    const { omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
     let liveOutside: string[] = [];
-    try { const listing = listPlacementWriters(options.home, fileURLToPath(new URL("../../", import.meta.url)), options.writerDiscovery, { measure: false });
-      liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
-        .filter(root => !isAdmittedSuitePlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
-    if (liveOutside.length) return { ...advice, status: "attention", writers: result.writers, liveOutside,
+    try { liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
+        .filter(root => !isAdmittedPlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
+    if (liveOutside.length) return { ...advice, roots: listing.roots, status: "attention", writers: result.writers, liveOutside,
       reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
   }
-  return { ...advice, status: "ok", writers: result.writers };
+  return { ...advice, ...(listing?.roots ? { roots: listing.roots } : {}), status: "ok", writers: result.writers };
 }
 
 const PLACEMENT_SOURCE_NEAR_BOUND = "placement source inventory is nearing its entry or realm limit";

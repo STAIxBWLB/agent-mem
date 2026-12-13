@@ -10,6 +10,9 @@ import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure, SYNC_PL
 import { embeddedAmemRoot, installAbsent, installVersion, runningAmemRoots } from "./formats-raise.ts";
 import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { readSetupWriterLaunchers, type SetupTarget } from "../setup-writer-roots.ts";
+import { isProvenRemovedWriterRoot } from "./writer-root-presence.ts";
+import { syncPlacementWriterId } from "./sync-placement-writers.ts";
+import { placementWriterAdmissionKind } from "./sync-placement-writer-admission.ts";
 
 export const PLACEMENT_WRITERS_LISTING = "amem migrate --sync-placement --writers";
 export const PLACEMENT_WRITERS_SCHEMA = "amem.placement-writers/v1";
@@ -17,7 +20,7 @@ export const PLACEMENT_WRITERS_NOTE = "Installs bundled inside other tools (agen
 
 export interface PlacementWriterListing {
   schema: typeof PLACEMENT_WRITERS_SCHEMA;
-  inventory: { root: string; version: string | null; state: "present" | "missing" }[];
+  inventory: { root: string; version: string | null; state: "present" | "missing" | "removed" }[];
   running: { root: string; version: string | null; inInventory: boolean };
   receipts: { target: SetupTarget; root: string; state: "present" | "missing" }[];
   /** #660, additive: amem roots loaded by a live process (`pid`) or behind ahub/vmem on PATH (`host` is the entry script). */
@@ -46,7 +49,7 @@ export interface PlacementWriterListing {
 export function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
-export type PlacementWriterRootClass = "required" | "live" | "present-only" | "unproven";
+export type PlacementWriterRootClass = "required" | "locally-admitted" | "live" | "present-only" | "unproven" | "removed";
 export interface PlacementWriterRootRow {
   root: string; version: string | null; class: PlacementWriterRootClass; evidence: string[]; suggested: boolean;
   files?: number; bytes?: number; entries?: number; bound?: SyncPlacementWriterBound;
@@ -120,38 +123,58 @@ export function omittedLiveRootsText(roots: readonly string[]): string {
 }
 
 export function listPlacementWriters(home: string, ownRoot: string, discovery: PlacementWriterDiscovery = {}, options: { measure?: boolean } = {}): PlacementWriterListing {
-  const inventory = (readEffectiveSyncPlacementWriters(home).roots ?? []).map(root => {
-    const state = installAbsent(root) ? "missing" as const : "present" as const;
-    return { root, version: state === "present" ? installVersion(root) : null, state };
+  const effective = readEffectiveSyncPlacementWriters(home), expected = new Map(effective.writers.map(row => [row.writerId, row]));
+  const inventory = (effective.roots ?? []).map(root => {
+    const state = isProvenRemovedWriterRoot(root) ? "removed" as const : installAbsent(root) ? "missing" as const : "present" as const;
+    const sealed = expected.get(syncPlacementWriterId(root));
+    return { root, version: state === "present" ? installVersion(root) : state === "removed" ? sealed?.version ?? null : null, state };
   });
   const own = realPath(ownRoot);
   const running = { root: own, version: installVersion(own), inInventory: inventory.some(row => row.root === own) };
   const receipts = readSetupWriterLaunchers(home), { runningHosts, missingPreloads } = discoverHosts(own, discovery);
   const present = new Set<string>([own]);
-  for (const row of [...inventory, ...receipts]) if (row.state === "present") present.add(realPath(row.root));
+  // A missing row (absent, removal not strictly proven) is neither present nor suggested, as before #864.
+  for (const row of inventory) if (row.state === "present") {
+    try { present.add(realPath(row.root)); } catch { present.add(row.root); }
+  }
+  for (const row of receipts) if (row.state === "present") present.add(realPath(row.root));
   for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) present.add(row.root);
   // #702 AC3: classify each present candidate by its evidence; only a superseded root with no use is left out of the suggestion.
   const evidence = new Map<string, { class: PlacementWriterRootClass; evidence: string[] }>();
   const note = (root: string, cls: PlacementWriterRootClass, why: string) => {
-    const row = evidence.get(root), rank = { required: 0, live: 1, unproven: 2, "present-only": 3 } as const;
+    const row = evidence.get(root), rank = { "locally-admitted": 0, required: 1, live: 2, unproven: 3, "present-only": 4, removed: 5 } as const;
     if (!row) { evidence.set(root, { class: cls, evidence: [why] }); return; }
     row.evidence.push(why); if (rank[cls] < rank[row.class]) row.class = cls;
   };
   note(own, "required", "running CLI");
   for (const row of receipts) if (row.state === "present") note(realPath(row.root), "required", row.suiteManaged ? `agent-suite wiring ${row.target}` : `setup receipt ${row.target}`);
   for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) note(row.root, "live", row.pid !== undefined ? `process ${row.pid}` : `PATH ${row.host ?? ""}`.trim());
+  const inventoried = new Set(inventory.map(row => row.root));
+  for (const root of present) {
+    if (inventoried.has(root) || receipts.some(row => row.state === "present" && row.root === root)) continue;
+    const admission = placementWriterAdmissionKind(home, root);
+    if (admission) note(root, "locally-admitted", `${admission} local proof`);
+  }
   const versions = new Map<string, string | null>([...present].map(root => [root, installVersion(root)]));
   for (const root of present) if (!evidence.has(root)) {
     const version = versions.get(root) ?? null, family = hostFamily(root);
     const newerInUse = !missingPreloads.has(root) && version !== null && [...evidence].some(([other, row]) => row.class !== "present-only" && row.class !== "unproven" && hostFamily(other) === family && versions.get(other) && newer(versions.get(other)!, version));
     note(root, newerInUse ? "present-only" : "unproven", newerInUse ? "superseded by a newer install of the same host in use" : "in the inventory; no process, PATH entry or receipt found");
   }
-  const suggestedRoots = [...present].filter(root => evidence.get(root)?.class !== "present-only").sort();
+  // #864: the running CLI stays in the suggestion even when locally admitted: an explicit root list must still carry it.
+  const suggestedRoots = [...present].filter(root => root === own || !["present-only", "locally-admitted"].includes(evidence.get(root)?.class ?? "")).sort();
   const order = [...suggestedRoots, ...[...present].filter(root => !suggestedRoots.includes(root)).sort()];
   const roots: PlacementWriterRootRow[] = order.map(root => ({ root, version: versions.get(root) ?? null, class: evidence.get(root)!.class, evidence: evidence.get(root)!.evidence,
     suggested: suggestedRoots.includes(root), ...(options.measure === false ? {} : measuredSize(root)) }));
+  for (const row of inventory.filter(item => item.state === "removed")) {
+    const sealed = expected.get(syncPlacementWriterId(row.root));
+    roots.push({ root: row.root, version: sealed?.version ?? null, class: "removed", evidence: ["absent under a readable canonical parent chain"], suggested: false });
+  }
   const presentInventory = new Set(inventory.filter(row => row.state === "present").map(row => realPath(row.root)));
-  const inventoryMatches = inventory.every(row => row.state === "present") && presentInventory.size === suggestedRoots.length && suggestedRoots.every(root => presentInventory.has(root));
+  // A locally admitted running root outside the inventory does not by itself ask for a renewal (AC3).
+  const comparedRoots = suggestedRoots.filter(root => !(root === own && evidence.get(own)?.class === "locally-admitted" && !presentInventory.has(own)));
+  const inventoryMatches = inventory.every(row => row.state === "present" || row.state === "removed")
+    && presentInventory.size === comparedRoots.length && comparedRoots.every(root => presentInventory.has(root));
   const limits = { files: SYNC_PLACEMENT_WRITER_LIMITS.files, bytes: SYNC_PLACEMENT_WRITER_LIMITS.bytes, entries: SYNC_PLACEMENT_WRITER_LIMITS["namespace-entries"] };
   return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running,
     ...(missingPreloads.size ? { missingPreloads: [...missingPreloads].map(([root, pid]) => ({ root, pid })) } : {}),

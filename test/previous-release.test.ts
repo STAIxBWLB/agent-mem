@@ -551,6 +551,40 @@ try{console.log(JSON.stringify({allowed:store.get(${JSON.stringify(active.allowe
     expect(inspectionFilesystemSnapshot(join(active.base,"sync-placement"))).toEqual(placementBefore);expect(reachableInspectionRowIds(remote)).toEqual([active.allowed]);
   },120_000);
 
+  test("#864 AC4: N-1 reads a publication made while the current writer carries a removed root", async () => {
+    const runner=fixture(),active=await placementActivationFixture();clean.push(active.close);
+    const removed=join(active.root,"removed placement writer");
+    for(const dir of [removed,join(removed,"src"),join(removed,"bin")])mkdirSync(dir,{mode:0o755});
+    writeFileSync(join(removed,"package.json"),canonicalJSON({name:"@staix/agent-mem",version:currentVersion})+"\n",{mode:0o644});
+    writeFileSync(join(removed,"src","index.ts"),"// N-1 removed writer fixture\n",{mode:0o644});
+    writeFileSync(join(removed,"bin","amem.js"),"// measured only, never executed\n",{mode:0o755});
+    const activation=active.options("apply");activation.writerRoots=[activationOwnRoot,removed];await activateSyncPlacement(activation);
+    const sealed=readEffectiveSyncPlacementWriters(active.base);rmSync(removed,{recursive:true});
+    const remote=createInspectionRemote(active.root,"n1-removed-writer.git"),store=openShardStore({memoryDir:active.base,project:active.project,deferPromotions:true});
+    let published="";
+    try {
+      published=store.note({op:"note",project:active.project,scope:"project",tier:"long",kind:"finding",peer:"person",source:"person",text:"N-1 accepts publication with removed writer",about:[]});
+      const result=await syncMemory(store,{remote,visibility:async()=>"private",placementAttestation:()=>activePlacementWriterContext(active.base,activationOwnRoot).attest()});
+      expect(result.ok,JSON.stringify(result)).toBe(true);
+    } finally { store.close(); }
+    expect(reachableInspectionRowIds(remote)).toContain(published);
+    expect(readEffectiveSyncPlacementWriters(active.base).writers).toEqual([...sealed.writers]);
+
+    const native={...runner,env:{...runner.env,AMEM_HOME:active.base,AGENTHUB_HOME:active.root}};
+    const observed=JSON.parse(run(native,`const {readPlacementPublication}=await import(${JSON.stringify(prev("src/memory/sync-placement-publication-storage.ts"))});
+const {readPlacementJournal}=await import(${JSON.stringify(prev("src/memory/sync-placement-journal-storage.ts"))});
+const {readEffectiveSyncPlacementWriters}=await import(${JSON.stringify(prev("src/memory/sync-placement-effective-writers.ts"))});
+const {readdirSync}=await import('node:fs');
+const {join}=await import('node:path');
+const home=${JSON.stringify(active.base)},epoch=${JSON.stringify(sealed.epochHash)},dir=join(home,'sync-placement','epochs',epoch);
+const attempts=readdirSync(dir).map(name=>/^publication-([a-f0-9]{64})-root\\.json$/.exec(name)?.[1]).filter(Boolean);
+const reads=attempts.map(attempt=>readPlacementPublication(home,epoch,attempt));
+const journal=readPlacementJournal(home,epoch),effective=readEffectiveSyncPlacementWriters(home);
+console.log(JSON.stringify({attempts,phases:reads.map(read=>read.phase),sequence:journal.sequence,roots:effective.roots,writers:effective.writers}));`));
+    expect(observed.attempts).toHaveLength(1);expect(observed.phases).toEqual(["completed"]);expect(observed.sequence).toBeGreaterThan(0);
+    expect(observed.roots).toContain(removed);expect(observed.writers).toEqual([...sealed.writers]);
+  },120_000);
+
   for (const reader of ["previous", "current"] as const) test(`without a new floor, ${reader} may read unrenewed v3 but refuses an unknown future epoch member before publication`,async()=>{
     const runner=fixture(),active=await createPlacementInspectionFixture();clean.push(active.close);
     const native={...runner,env:{...runner.env,AMEM_HOME:active.home,AGENTHUB_HOME:active.root}};
