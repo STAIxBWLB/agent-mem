@@ -218,6 +218,9 @@ export function assertCuratedShardLayout(memoryDir: string, opts: { project?: st
  * ponytail: same-user concurrent parent replacement needs descriptor-relative opens; fixed preflight does not claim that fence.
  */
 export function assertCuratedShardPaths(memoryDir: string, opts: { project?: string; user?: boolean }, origin: "cwd binding" | "remote" | "local binding" = "local binding"): void {
+  checkShardPaths(memoryDir, opts, origin, "strict");
+}
+function checkShardPaths(memoryDir: string, opts: { project?: string; user?: boolean }, origin: "cwd binding" | "remote" | "local binding" = "local binding", purpose: "strict" | "profile"): void {
   assertPlacementRuntime(memoryDir);
   const selector = readShardMarker(join(memoryDir, "profile.json"));
   let recheckInventory: (() => void) | undefined;
@@ -226,7 +229,9 @@ export function assertCuratedShardPaths(memoryDir: string, opts: { project?: str
     const active = scratch ?? placementActive().readActivePlacementBinding(memoryDir, selector, readShardMarker(join(memoryDir, "shards.json")));
     const keyHash = opts.user ? undefined : createHash("sha256").update(opts.project!).digest("hex");
     // An appended same-epoch extension is part of the inventory a curated write may open (#448); a realm it does not name stays refused.
-    const inventory = scratch ? doctorScratchInventory(memoryDir) : active ? realmEffective().readEffectiveRealmInventory(memoryDir, active) : undefined;
+    const inventory = scratch ? doctorScratchInventory(memoryDir) : !active ? undefined
+      : purpose === "profile" ? realmEffective().readSealedProfileRealmInventory(memoryDir, active)
+      : realmEffective().readEffectiveRealmInventory(memoryDir, active);
     if (!inventory?.realms.some(realm => opts.user ? realm.scope === "user" : realm.scope === "project" && realm.keyHash === keyHash))
       throw new PlacementRealmRefusal(opts.user ? "user" : "project", keyHash, origin, opts.user ? undefined : placementRealmGap(memoryDir, opts.project!, inventoryView(inventory)));
     inventory.assertCurrent();
@@ -350,8 +355,15 @@ function captureMarker(base: string, key: string): "present" | "absent" | "unrea
 
 /** Open one already-sealed shard without consulting the legacy home or the catalog. */
 export function resolveShardProfile(memoryDir: string, opts: { project?: string; user?: boolean }, origin?: "cwd binding" | "remote" | "local binding"): BoundProfile {
+  return resolveProfile(memoryDir, opts, origin, "profile");
+}
+/** Internal. Store admission and effect paths require strict inventory evidence. */
+export const resolveStrictShardProfile: typeof resolveShardProfile = (memoryDir, opts, origin) =>
+  resolveProfile(memoryDir, opts, origin, "strict");
+
+function resolveProfile(memoryDir: string, opts: { project?: string; user?: boolean }, origin: Parameters<typeof resolveShardProfile>[2], purpose: "strict" | "profile"): BoundProfile {
   if (opts.user === true && opts.project !== undefined || opts.user !== true && !opts.project) throw new Error("choose exactly one project or the user shard");
-  assertCuratedShardPaths(memoryDir, opts, origin);
+  checkShardPaths(memoryDir, opts, origin, purpose);
   const deadline = Date.now() + PROFILE_LOCK_TIMEOUT_MS, initial = shardSnapshot(memoryDir, deadline), generation = initial.journal.generation;
   const dir = opts.user === true ? userShardDir(memoryDir) : shardDir(memoryDir, opts.project!);
   if (opts.project !== undefined && readShardDescriptor(memoryDir, shardKeyHash(opts.project))?.key !== opts.project) throw new Error("curated shard project identity mismatch");

@@ -24,7 +24,7 @@ export { machineId, type Machine } from "./machine.ts";
 import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, searchFileName } from "./search-fts.ts";
-import { assertCuratedShardPaths, ensureShardDescriptor, PlacementRealmRefusal, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
+import { assertCuratedShardPaths, ensureShardDescriptor, PlacementRealmRefusal, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveStrictShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
 import { SESSION_KEY } from "./capture-input.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { assertSharedV1Op } from "./ops-contract.ts";
@@ -2077,7 +2077,7 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   const missing = !existsSync(join(dir, "generation.json"));
   if (missing) assertMissingShardCanInitialize(home, opts);
   if (missing) initializeShard(home, opts);
-  const profile = resolveShardProfile(home, opts);
+  const profile = resolveStrictShardProfile(home, opts);
   const { reconcile, ...plain } = opts;
   const userOverlay = opts.user === true ? undefined : openShardStore({ ...plain, project: undefined, user: true });
   const aliasStores: MemoryStore[] = [];
@@ -2088,7 +2088,7 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
         if (alias === opts.project || !opts.createAliases && !existsSync(join(shardDir(home, alias), "generation.json"))) continue;
         assertCuratedShardPaths(home, { project: alias });
         aliasStores.push(opts.createAliases ? openShardStore({ ...plain, project: alias })
-          : new MemoryStore(plain, { token: MIGRATION_BOOTSTRAP, profile: resolveShardProfile(home, { project: alias }), authoring: true }));
+          : new MemoryStore(plain, { token: MIGRATION_BOOTSTRAP, profile: resolveStrictShardProfile(home, { project: alias }), authoring: true }));
       }
     }
     return new MemoryStore(opts, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
@@ -2166,7 +2166,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
       // refusal-by-design: world-action restore a regular generation.json before opening this curated shard.
       throw new Error("curated shard generation marker unavailable; run amem doctor --json to inspect the selected shard inventory before continuing");
     }
-    return resolveShardProfile(home, profileOptions(key));
+    return resolveStrictShardProfile(home, profileOptions(key));
   };
   const profile = profileFor(project) ?? (project ? aliases.map(alias => profileFor(alias)).find((candidate): candidate is BoundProfile => !!candidate) : undefined);
   if (!profile) return undefined;
