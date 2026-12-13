@@ -60,7 +60,7 @@ export type { McpHandlers, McpOptions, McpToolName } from "./mcp.ts";
 export * from "./mcp-memory.ts";
 export * from "./memory/policy.ts";
 export { configuredPolicy, recordsEnabled } from "./memory/config.ts";
-export * from "./memory/work-lists.ts";
+export { WorkListStore, type WorkListFields, type WorkListPolicy, type WorkListSource, type WorkListView } from "./memory/work-lists.ts";
 export * from "./memory/vault.ts";
 
 export * from "./hooks.ts";

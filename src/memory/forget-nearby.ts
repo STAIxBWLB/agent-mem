@@ -7,7 +7,7 @@ import { captureShardDir, shardDir } from "./shard.ts";
 import { CandidateStore, type Candidate } from "./candidates.ts";
 import { overlapWords, wordOverlap } from "./consolidation-clusters.ts";
 import { aliasedKeys } from "./aliases.ts";
-import { WorkListStore } from "./work-lists.ts";
+import { openWorkListStoreIfPresent } from "./work-lists.ts";
 
 /** #188: ids per tier in a forget receipt; the total keeps counting past this. */
 export const FORGET_NEARBY_CAP = 20;
@@ -69,8 +69,8 @@ export async function forgetNearby(opts: { base: string; project: string; text: 
   }
   if (needle && [opts.project, ...aliasedKeys(opts.base, opts.project)].some(key => existsSync(join(shardDir(opts.base, key), "work", "log")))) {
     try {
-      const store = new WorkListStore({ base: opts.base, project: opts.project, aliases: aliasedKeys(opts.base, opts.project), policy: async row => !!await opts.screen(row) });
-      try {
+      const store = openWorkListStoreIfPresent({ base: opts.base, project: opts.project, aliases: aliasedKeys(opts.base, opts.project), policy: async row => !!await opts.screen(row) });
+      if (store) try {
         const lower = needle.toLowerCase();
         for (const list of await store.read(undefined, true)) for (const item of list.items) {
           const haystack = [list.list, item.task, ...Object.values(item.fields).filter((value): value is string => typeof value === "string")].join("\n").toLowerCase();

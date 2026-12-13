@@ -2083,6 +2083,20 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   } finally { admission(); }
 }
 
+/** Open a sealed shard only when it is already present. Read paths use this instead of initializing a new realm. */
+export function openExistingShardStore(opts: StoreOptions & { project?: string; user?: boolean; memoryDir?: string }): MemoryStore | undefined {
+  if (opts.user === true && opts.project !== undefined || opts.user !== true && !opts.project) throw new Error("choose exactly one project or the user shard");
+  if (opts.memoryDir !== undefined && (opts.home !== undefined || typeof opts.memoryDir !== "string" || !opts.memoryDir.trim())) throw new Error("choose a memory home or one explicit memory directory");
+  const home = opts.memoryDir ?? (opts.home === undefined ? memoryHome() : join(opts.home, "memory"));
+  assertFormatFloor(home, "curated");
+  assertCuratedShardPaths(home, opts);
+  const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
+  const marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
+  if (!stat) return undefined;
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("curated shard generation marker unavailable");
+  return openShardStore(opts);
+}
+
 /** Administrative migration receipt; this inspector reads raw rows without opening a store or writing any index. */
 export function summarizeRawExpiry(rawLines: string[], now: number, tailBytes: number): import("./migrate.ts").MigrationCounts {
   const bytes = Buffer.from(rawLines.filter(Boolean).join("\n") + (rawLines.length ? "\n" : ""));

@@ -11,8 +11,8 @@ import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import type { NoteEntry } from "./store.ts";
 import { looksSecret } from "./screen.ts";
-import { aliasedKeys, shardDir } from "./shard.ts";
-import { WorkListStore } from "./work-lists.ts";
+import { aliasedKeys } from "./shard.ts";
+import { openWorkListStoreIfPresent } from "./work-lists.ts";
 
 /**
  * #15 T5 / D3 and F17: `amem project export <key> --to <file>`. One project's capture rows, curated notes, goals and work lists as a portable JSON bundle,
@@ -209,8 +209,8 @@ export async function exportProject(base: string, key: string, opts: { to: strin
     begin(`],"workLists":[`, "workLists", "Work lists");
     // The bundle holds what the project's own reads show: the canonical work log and that of every key aliased to it (the same reconciliation the CLI, MCP and brief use).
     const workKeys = [project, ...aliasedKeys(base, project)];
-    if (workKeys.some(key => existsSync(join(shardDir(base, key), "work")))) {
-      const work = new WorkListStore({ base, project, policy: allowed, aliases: workKeys.slice(1) });
+    const work = openWorkListStoreIfPresent({ base, project, policy: allowed, aliases: workKeys.slice(1) });
+    if (work) {
       stores.push({ close: () => work.close() });
       for (const list of await work.read(undefined, true)) { emit(list); counts.workLists++; }
     }

@@ -19,6 +19,7 @@ import { configuredPolicyOptions } from "./config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./policy.ts";
 
 const SCHEMA = "agent-mem.work-list/v1", ROW_BYTES = 16_384;
+const EXISTING_ONLY: unique symbol = Symbol("existing work-list reader");
 /** The size of this store's own log segment at one point in time. */
 type SegmentSize = { bytes: number; mtimeMs: number };
 /** What one append changed: the frontier before and after it, and whether it is the last row the replay would apply. */
@@ -27,6 +28,10 @@ export type WorkListFields = Record<string, string | number | boolean | null>;
 export type WorkListPolicy = (row: unknown) => boolean | Promise<boolean>;
 export interface WorkListSource { source: string; id: string; machine?: string; at?: number }
 export interface WorkListView { list: string; fields: WorkListFields; items: { task: string; fields: WorkListFields }[]; closed: boolean }
+interface WorkListStoreOptions {
+  base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number;
+  aliases?: readonly string[]; exact?: boolean; timeRemaining?: () => number; busyTimeoutMs?: number; [EXISTING_ONLY]?: true;
+}
 interface WorkRow { schema: typeof SCHEMA; project: string; machine: string; at: number; nonce: string; list: string; fields: WorkListFields; source?: WorkListSource; id: string }
 interface IndexedRow { row: WorkRow; position: number; order: string }
 interface Head { file: string; bytes: number; hash: string }
@@ -147,6 +152,8 @@ export class WorkListStore {
   private readonly now: () => number;
   private readonly timeRemaining: (() => number) | undefined;
   private readonly busyTimeoutMs: number;
+  private readonly existingOnly: boolean;
+  private readonly ephemeral: boolean;
   private readonly readers = new Set<() => void>();
   private closed = false;
   // ponytail: retry after a possible shrink, at most every 128 writes, or after 1024 writes; a size-aware index could refine this.
@@ -155,7 +162,7 @@ export class WorkListStore {
   /** #27: the work logs of keys aliased to this project that already have one; read beside this log through their own snapshot cursors, never written. */
   private readonly aliased: WorkListStore[] = [];
 
-  constructor(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; exact?: boolean; timeRemaining?: () => number; busyTimeoutMs?: number }) {
+  constructor(options: WorkListStoreOptions) {
     if (!bounded(options.project, 1000) || typeof options.policy !== "function") throw new Error("invalid work-list input");
     this.timeRemaining = options.timeRemaining;
     this.busyTimeoutMs = options.busyTimeoutMs ?? 3000;
@@ -166,23 +173,31 @@ export class WorkListStore {
     this.base = base;
     assertFormatFloor(base, "work-lists");
     this.project = options.exact === true ? options.project : resolveAlias(base, options.project);
+    this.existingOnly = options[EXISTING_ONLY] === true;
+    const logDir = join(shardDir(base, this.project), "work", "log");
+    const logStat = lstatSync(logDir, { throwIfNoEntry: false });
+    if (logStat && (logStat.isSymbolicLink() || !logStat.isDirectory())) throw new Error("work log path is invalid");
+    this.ephemeral = this.existingOnly && !logStat;
     regular(join(base, "projects"), true); regular(shardDir(base, this.project), true);
     this.checkBudget();
-    ensureShardDescriptor(base, this.project);
+    if (!this.existingOnly) ensureShardDescriptor(base, this.project);
     this.dir = join(shardDir(base, this.project), "work");
     regular(this.dir, true); regular(join(this.dir, "log"), true);
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
-    mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
-    if (lstatSync(this.dir).isSymbolicLink() || lstatSync(join(this.dir, "log")).isSymbolicLink()) throw new Error("work log directory is invalid");
+    if (!this.existingOnly) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
+      mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
+    }
+    if (!this.ephemeral && (lstatSync(this.dir).isSymbolicLink() || lstatSync(join(this.dir, "log")).isSymbolicLink())) throw new Error("work log directory is invalid");
     this.checkBudget();
     this.machine = machineId(base).id;
     this.policy = options.policy; this.briefPolicyOptions = options.briefPolicyOptions; this.now = options.now ?? Date.now;
-    for (const name of ["mutation-lock.db", "index.db", "index.db-wal", "index.db-shm"]) regular(join(this.dir, name));
+    if (!this.ephemeral) for (const name of ["mutation-lock.db", "index.db", "index.db-wal", "index.db-shm"]) regular(join(this.dir, name));
     let openedMutation: Database | undefined, openedDb: Database | undefined;
     try {
-      this.mutation = openedMutation = mutationDatabase(this.dir, this.busyTimeoutMs);
+      this.mutation = openedMutation = this.ephemeral ? new Database(":memory:") : mutationDatabase(this.dir, this.busyTimeoutMs);
       this.checkBudget();
-      this.db = openedDb = new Database(join(this.dir, "index.db"), { create: true }); chmodSync(join(this.dir, "index.db"), 0o600);
+      this.db = openedDb = this.ephemeral ? new Database(":memory:") : new Database(join(this.dir, "index.db"), { create: true });
+      if (!this.ephemeral) chmodSync(join(this.dir, "index.db"), 0o600);
       this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); this.db.run("PRAGMA journal_mode = WAL"); boundWal(this.db);
       // The index is disposable. An older derived schema is replayed without changing a log row.
       this.checkBudget();
@@ -207,7 +222,7 @@ export class WorkListStore {
         this.checkBudget();
         if (alias === this.project || !existsSync(join(shardDir(base, alias), "work", "log"))) continue;
         this.aliased.push(new WorkListStore({ base, project: alias, policy: options.policy, ...(options.now ? { now: options.now } : {}), exact: true,
-          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs }));
+          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs, ...(this.existingOnly ? { [EXISTING_ONLY]: true as const } : {}) }));
       }
       this.checkBudget();
     } catch (error) {
@@ -229,7 +244,7 @@ export class WorkListStore {
     if (this.closed) return;
     this.closed = true;
     let failure: unknown;
-    for (const close of [...this.readers, () => { truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
+    for (const close of [...this.readers, () => { if (!this.ephemeral) truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
       try { close(); } catch (error) { failure ??= error; }
     }
     if (failure !== undefined) throw failure;
@@ -260,6 +275,7 @@ export class WorkListStore {
   }
   private refresh(force = false): void {
     this.checkBudget();
+    if (this.ephemeral) return;
     const files = readdirSync(join(this.dir, "log")).sort((a, b) => { this.checkBudget(); return a < b ? -1 : a > b ? 1 : 0; });
     if (files.some(file => !/^[a-f0-9]{16}\.jsonl$/.test(file))) throw new Error("work log has an invalid segment name");
     const heads = new Map((this.db.query("SELECT file, bytes, hash FROM work_heads").all() as Head[]).map(head => [head.file, head]));
@@ -301,6 +317,7 @@ export class WorkListStore {
   /** An ordered, stable read snapshot. The separate read-only connection never holds the mutation lock across
    * a host policy await, so a concurrent append succeeds without changing this read's history frontier. */
   private operations(): IterableIterator<IndexedRow> {
+    if (this.ephemeral) return [][Symbol.iterator]();
     let opened: Database | undefined;
     let state: { db: Database; rows: IterableIterator<{ payload: string; position: number; replay: string }>; first: IteratorResult<{ payload: string; position: number; replay: string }> };
     try { state = this.locked(() => {
@@ -373,6 +390,7 @@ export class WorkListStore {
   }
 
   async write(rawList: string, input: WorkListFields, source?: WorkListSource): Promise<{ id: string; already: boolean }> {
+    if (this.existingOnly) throw new Error("work-list reader cannot write");
     if (!bounded(rawList, 300)) return invalid();
     // The list NAME is text too: a `<private>` span in it is never stored (a name that is nothing but a span is invalid), and the MCP write and the claude-mem import both land here.
     const list = stripPrivateSpans(rawList).trim();   // trimmed so "queue <private>x</private>" and "queue" are one list
@@ -530,4 +548,18 @@ export class WorkListStore {
     this.checkBudget();
     return result;
   }
+}
+
+/** Open work history only when this project or one of its aliases already has a log directory. Reads of an absent
+ * project remain in memory and never write its descriptor or create its work folder. */
+export function openWorkListStoreIfPresent(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; timeRemaining?: () => number; busyTimeoutMs?: number }): WorkListStore | undefined {
+  const base = canonicalPath(options.base), project = resolveAlias(base, options.project);
+  const keys = [project, ...(options.aliases ?? []).filter(alias => alias !== project)];
+  const present = keys.some(key => {
+    const path = join(shardDir(base, key), "work", "log"), stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("work log path is invalid");
+    return true;
+  });
+  return present ? new WorkListStore({ ...options, project, [EXISTING_ONLY]: true }) : undefined;
 }
