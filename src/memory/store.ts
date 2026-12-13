@@ -250,7 +250,10 @@ export type PromotionScreen = (v: View) => "promote" | "keep" | "skip";
  * `screen`: applied to every promotion. Without one, automatic promotions (a settlement, a held note whose replacement
  * went) wait for a process that has one; a person's explicit promote goes through.
  */
-export interface StoreOptions { home?: string; memoryDir?: string; ttlMs?: number; now?: () => number; log?: (line: string) => void; screen?: PromotionScreen; deferPromotions?: boolean; profile?: ProfileInput;
+export interface StoreOptions {
+  /** #887: a display read's absolute deadline (performance.now() time): index-lock waits while the store opens stay within it. */
+  readDeadline?: number;
+  home?: string; memoryDir?: string; ttlMs?: number; now?: () => number; log?: (line: string) => void; screen?: PromotionScreen; deferPromotions?: boolean; profile?: ProfileInput;
   /** A trusted host's processSignature(process.pid) for this process, measured outside a sandbox that cannot run ps. */
   readerLeaseSignature?: string;
   /** #15 T5: `openShardStore` refuses a project the person archived or forgot unless the caller says `ignore` (the catalog, `--include-archived` reads and export do, on purpose). */
@@ -274,7 +277,7 @@ const CURATED_RECOVERY_LIMIT = 2;
 const curatedLocal = (row: { scope?: string; kind?: string }): boolean => row.scope === "project" && row.kind !== "preference";
 let publishingCurated = false;
 
-/** #866: one total deadline for a display read to prove a consistent source; past it the read is refused, never stale. */
+/** #866/#887: the bound on lock waits of a display read (store open, legacy fences, index preparation); past it the read is refused, never stale. An import in progress or a changed input is refused at once, without waiting. */
 export const READ_BUDGET_MS = 500;
 /** #866: a display read could not prove a consistent source in time (a writer, an import or a purge). Retryable. */
 export const RECALL_BUSY_MESSAGE = "Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.";
@@ -282,6 +285,18 @@ export class RecallBusyError extends Error {
   readonly cause = "read_busy" as const;
   /** `reason` is a fixed internal label for tests and diagnostics; it is never shown and never carries content. */
   constructor(readonly reason: string) { super(RECALL_BUSY_MESSAGE); this.name = "RecallBusyError"; }
+}
+/**
+ * #887: the one contention decision each surface makes where an error becomes the caller's text. Positive evidence only:
+ * a RecallBusyError, or SQLite's own busy/locked refusal (also as a cause). Corruption, unreadable files, a pending purge
+ * and policy or binding changes are never contention, whenever they happen.
+ */
+export function readContention(error: unknown): RecallBusyError | undefined {
+  for (let current = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
+    if (current instanceof RecallBusyError) return current;
+    if (lockedDatabase(current)) return new RecallBusyError("store busy");
+  }
+  return undefined;
 }
 
 export class MemoryStore {
@@ -353,7 +368,9 @@ export class MemoryStore {
       }
       const db = openedDb = new Database(indexFile, { create: true });
       if (this.profile.foreignPruneFormat) chmodSync(indexFile, 0o600);
-      db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
+      // #887: a display read's open waits on the index lock only within its read deadline, then reports read_busy.
+      const openWait = opts.readDeadline === undefined ? MEMORY_DB_BUSY_TIMEOUT_MS : Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(opts.readDeadline - performance.now())));
+      db.run(`PRAGMA busy_timeout = ${openWait}`);
       db.run("PRAGMA journal_mode = WAL");
       boundWal(db);
       if ((db.query("PRAGMA user_version").get() as { user_version: number }).user_version !== INDEX_VERSION) {
@@ -389,6 +406,7 @@ export class MemoryStore {
         },
         ...(bootstrap ? { limits: bootstrap.limits } : {}), ...(bootstrap?.commit ? { commit: bootstrap.commit } : {}) });
       this.refresh();
+      if (opts.readDeadline !== undefined) this.db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
     } catch (error) {
       for (const handle of [openedSearch, openedMutation, openedDb]) { try { handle?.close(); } catch { /* preserve the opening failure */ } }
       const release = this.releaseReaderLease;
@@ -630,9 +648,18 @@ export class MemoryStore {
   }
 
   /** Off-hook preparation; callers never invoke this from native SessionStart. */
-  prepareCuratedBriefs(projects?: readonly string[]): void {
+  /**
+   * `bestEffort` (#887, the `amem brief --for` hook path): every wait of the publication (index refresh, writer fences) is
+   * 0 ms, so a held lock skips the publication and keeps its recorded failure instead of delaying the brief. The explicit
+   * off-hook preparation (curated-brief-cache.ts) keeps its full wait.
+   */
+  prepareCuratedBriefs(projects?: readonly string[], options: { bestEffort?: boolean } = {}): void {
+    const stores = options.bestEffort ? this.readStores() : [];
+    const wait = (ms: number) => { for (const store of stores) { try { store.db.run(`PRAGMA busy_timeout = ${ms}`); store.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(ms, MUTATION_BUSY_TIMEOUT_MS)}`); } catch { /* a closed handle waits on nothing */ } } };
+    wait(0);
     try { this.curatedRebuildAll = projects === undefined; this.publishCurated(new Set(projects ?? []), projects?.length === 1 ? this : undefined); }
     catch { recordBriefPublicationFailure(this.profile.home, "curated", "source_unavailable"); }
+    finally { wait(MEMORY_DB_BUSY_TIMEOUT_MS); }
   }
 
   private publishCurated(input: ReadonlySet<string>, opened?: MemoryStore, openOnMiss = false): void {
@@ -2263,7 +2290,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
 
 /** Read a project's shared notes from the user shard only after its curated project shard is absent. */
 export function openExistingUserShardForProject(base: string, project: string, deferPromotions: boolean,
-  options: Pick<StoreOptions, "lifecycle" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
+  options: Pick<StoreOptions, "lifecycle" | "screen" | "readDeadline"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
   const aliases = aliasedKeys(base, project);
   const { onlyWithProjectRows, ...storeOptions } = options;
   const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions, ...storeOptions,

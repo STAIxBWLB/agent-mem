@@ -91,10 +91,15 @@ test("#866 a killed import-fence holder releases the fence", async () => {
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const src = JSON.stringify(new URL("../src/memory/mutation.ts", import.meta.url).pathname), ready = join(f.root, "fence-held");
   const holder = Bun.spawn(["bun", "-e", `import { acquireImportFence } from ${src}; import { writeFileSync } from "node:fs"; const r = acquireImportFence(${JSON.stringify(root)}); if (!r) process.exit(3); writeFileSync(${JSON.stringify(ready)}, ""); setInterval(() => r, 1000);`], { stdout: "ignore", stderr: "pipe" });
-  for (let tries = 0; !existsSync(ready); tries++) { if (tries > 3000 || holder.exitCode !== null) throw Error("holder never took the fence"); await Bun.sleep(10); }
-  expect(importFenceHeld(f.home)).toBe(true);
-  holder.kill("SIGKILL"); await holder.exited;
-  expect(importFenceHeld(f.home)).toBe(false);
+  // The child is ended on every path (success, failure or timeout), so a failed run never leaves a fence holder behind.
+  let killed = false;
+  const end = async () => { if (killed) return; killed = true; holder.kill("SIGKILL"); await holder.exited; };
+  try {
+    for (let tries = 0; !existsSync(ready); tries++) { if (tries > 3000 || holder.exitCode !== null) throw Error("holder never took the fence"); await Bun.sleep(10); }
+    expect(importFenceHeld(f.home)).toBe(true);
+    await end();
+    expect(importFenceHeld(f.home)).toBe(false);
+  } finally { await end(); }
 }, 60_000);
 
 test("#866 a user index behind its segments is refreshed by an unfenced read while the user fence is held", async () => {

@@ -14,7 +14,7 @@ import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { type CaptureRow, type CaptureStore } from "./memory/capture.ts";
 import { openCaptureStoreIfPresent } from "./memory/capture-open.ts";
-import { hashJSON, readSelector } from "./memory/generation.ts";
+import { hashJSON, readSelector, rebindPublicPruneProfile, type BoundProfile } from "./memory/generation.ts";
 import { memoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, recordMcpGap, type PeakTracker } from "./memory/metrics.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
@@ -23,10 +23,10 @@ import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
-import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias } from "./memory/shard.ts";
+import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { MemoryStore, READ_BUDGET_MS, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -65,6 +65,8 @@ export interface MemoryMcpOptions {
   origin?: () => { session?: string; peer?: string; turn?: string } | undefined;
   cwd: string; base?: string; project?: string; policy?: StandalonePolicyOptions; allowed?: () => boolean; policyVersion?: () => string; assertCurrent?: () => void; peaks?: PeakTracker; boundSearchResults?: true }
 export interface MemoryMcp { tools: McpHandlers; close(): void; onEmitted: NonNullable<McpOptions["onEmitted"]> }
+/** #887: a non-read MCP tool met a locked store; failureText gives it MCP_WRITE_BUSY_MESSAGE, never the read text. */
+export class McpCallBusyError extends Error { constructor() { super("mcp call busy"); this.name = "McpCallBusyError"; } }
 const unavailable = (): never => { throw new Error("memory operation unavailable"); };
 const bound = (args: Record<string, unknown>, keys: string[]) => { if (Object.keys(args).some(key => !keys.includes(key))) unavailable(); };
 const limitOf = (args: Record<string, unknown>): number => args.limit === undefined ? 20 : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= 100 ? Number(args.limit) : unavailable();
@@ -127,38 +129,64 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const closers: (() => void)[] = [release]; let closed = false;
   const close = () => { if (closed) return; closed = true; let failure: unknown; for (const closer of closers.reverse()) { try { closer(); } catch (error) { failure ??= error; } } if (failure) throw failure; };
   try {
-    const selection = readSelector(base).revision;
+    let selection = readSelector(base).revision;
     const sharded = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-    const shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
+    let shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
+    // #887: the binding follows a public-prune advance the stores follow too, proved by the same rebindPublicPruneProfile;
+    // a generation, format, placement head, alias or project-state change still refuses. Without this, every later call
+    // of a session was refused after one advance, until the client reconnected.
+    let followProfile: BoundProfile | undefined;
+    if (sharded) try { const profile = resolveShardProfile(base, { user: true }); if (profile.foreignPruneFormat) followProfile = structuredClone(profile); } catch { followProfile = undefined; }
+    // The kept profile, selection and shardSelection change together, only after every check passed: a clone is rebound,
+    // so a throw or a second advance mid-check leaves the session bound to the last proven revision. One retry when the
+    // selector moved again during the checks; a selector still moving after it is contention, read_busy.
+    const followSelector = () => {
+      for (let attempt = 0; ; attempt++) {
+        const current = readSelector(base).revision;
+        if (current === selection) return;
+        if (!followProfile || followProfile.selectorRevision !== selection) return unavailable();
+        const fixed = JSON.parse(shardSelection!) as ShardedSelection;
+        const candidate = structuredClone(followProfile);
+        rebindPublicPruneProfile(candidate);
+        const next = readShardedSelection(base), settled = readSelector(base).revision;
+        if (next.schema !== fixed.schema || next.generation !== fixed.generation || next.phase !== fixed.phase) return unavailable();
+        if (candidate.selectorRevision === settled && next.selectorRevision === settled) {
+          followProfile = candidate; selection = settled; shardSelection = JSON.stringify(next); return;
+        }
+        if (attempt >= 1) throw new RecallBusyError("selector-moving");
+      }
+    };
     // #27: the project filter covers the canonical key and every key aliased to it; the keys are fixed with the project, so a later alias change fails the guard below.
     const aliases = aliasedKeys(base, project), reconcile = aliases.length ? { canonical: project, aliases } : undefined;
     let store: MemoryStore | undefined;
     let userStore: MemoryStore | undefined;
     let placementRefusal: PlacementRealmRefusal | undefined;
     const storeOptions = { memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
+    // #887: each open waits on an index lock only within a fresh read budget, then reports read_busy.
+    const openOptions = () => ({ ...storeOptions, readDeadline: performance.now() + READ_BUDGET_MS });
     const keepStore = (opened: MemoryStore | undefined): MemoryStore | undefined => {
       if (opened) closers.push(() => opened.close());
       return opened;
     };
     try {
-      store = keepStore(sharded ? openExistingShardStore({ ...storeOptions, project }) : new MemoryStore(storeOptions));
+      store = keepStore(sharded ? openExistingShardStore({ ...openOptions(), project }) : new MemoryStore(openOptions()));
     } catch (error) {
       if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
-        try { store = keepStore(openExistingShardStore({ ...storeOptions, project })); }
+        try { store = keepStore(openExistingShardStore({ ...openOptions(), project })); }
         catch (error) {
           if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
             || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
           placementRefusal = error;
         }
       }
-      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
+      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
       return store ?? userStore;
     };
     const readStore = (partial = false): MemoryStore | undefined => {
@@ -213,6 +241,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!permitted()) unavailable();
       if (closed) unavailable(); options.assertCurrent?.();
       release.verify();
+      if (sharded) followSelector();
       if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || readSelector(base).revision !== selection || projectState(base, project) !== "active") unavailable();
       const split = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
       if (split !== sharded || split && JSON.stringify(readShardedSelection(base)) !== shardSelection) unavailable();
@@ -569,7 +598,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const ended = window === undefined ? undefined : peaks.end(window); window = undefined;
           if (ended?.peakKB !== undefined && (ended.raised || ended.shared)) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: `failed:${name}`, wallMs: performance.now() - started, rssMB: ended.peakKB / 1024, peakRaised: ended.raised, ...(ended.shared ? { shared: true } : {}) }]);
         } catch { /* observational only */ }
-        throw error;
+        // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
+        throw readContention(error) ?? error;
       }
     };
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
@@ -591,11 +621,13 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const call = exposed[name];
       exposed[name] = async args => {
         const finish = observeMcpPhase(base, peaks, name);
-        try { return await call(args); } finally { finish(); }
+        // #887: any lock met by these tools, a RecallBusyError from a proposal's overlap read included, is this call's busy.
+        try { return await call(args); } catch (error) { if (readContention(error)) throw new McpCallBusyError(); throw error; } finally { finish(); }
       };
     }
     return { tools: exposed, close, onEmitted };
-  } catch (error) { close(); throw error; }
+  // #887: construction only opens stores to read them; a lock here stored nothing and is read_busy.
+  } catch (error) { close(); throw readContention(error) ?? error; }
 }
 
 /** Build only from screened project rows; even an absent starting node does not leak its label. */

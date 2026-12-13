@@ -7,8 +7,8 @@ import { resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { withMemorySessionPlatform } from "./memory/platform.ts";
 import { PlacementRealmRefusal } from "./memory/shard.ts";
-import { RECALL_BUSY_MESSAGE, RecallBusyError } from "./memory/store.ts";
-import { createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
+import { RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
+import { McpCallBusyError, createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
 import { MCP_TOOLS, type ContextualMcpOptions, type McpOptions } from "./mcp.ts";
 
 export const MCP_SESSION_ENV = [
@@ -42,10 +42,17 @@ function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
   });
 }
 
-const failureText: NonNullable<McpOptions["failureText"]> = error => {
+/** #887: a non-read tool (a write, or a work-state or capacity call) that met a locked store. A work-state row can be durable
+ * before a later index refresh meets the lock, so the text promises neither that nothing was stored nor that a repeat is safe. */
+export const MCP_WRITE_BUSY_MESSAGE = "Memory is busy: another process holds a store this call needs, and the call did not finish; part of it may have been saved. Check the current state before you repeat it.";
+
+export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
   if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
-  if (error instanceof RecallBusyError) return RECALL_BUSY_MESSAGE;
+  // #887: the one MCP contention decision, from positive evidence only (store.ts readContention). The read tools'
+  // wrapper turns a lock into RecallBusyError; the other tools' wrapper turns their locks into McpCallBusyError, whose text says the call did not finish and part of it may have been saved.
+  if (error instanceof McpCallBusyError) return MCP_WRITE_BUSY_MESSAGE;
+  if (readContention(error)) return RECALL_BUSY_MESSAGE;
   if (error instanceof SessionCapacityError) return "MCP backend is closing or at capacity. Retry when the backend is available.";
 };
 
