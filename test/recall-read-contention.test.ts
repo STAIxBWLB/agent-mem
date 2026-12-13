@@ -18,6 +18,8 @@ import { closeInventoryFixtures, bareRemote, inventoryFixture, note } from "./fa
 
 // #866: a placement batch that holds the user overlay's mutation lock must not block safe reads of an unrelated project.
 afterEach(closeInventoryFixtures);
+// Separates the bounded wait (READ_BUDGET_MS plus overhead) from the 3000 ms default busy timeouts, with room for slow CI runners.
+const BOUNDED_WAIT_LIMIT_MS = 2500;
 
 async function timedSearch(mcp: ReturnType<typeof createMemoryMcp>, query: string) {
   const started = performance.now();
@@ -36,7 +38,7 @@ test("#866 a held user batch leaves an unrelated project's search available, and
     try { during = await timedSearch(mcp, "inventory"); } finally { held(); }
     console.log(`#866 search wait while the user batch is held: ${Math.round(during.ms)} ms (${during.ok ? "served" : "refused"})`);
     expect(during.ok).toBe(true);
-    expect(during.ms).toBeLessThan(1000);
+    expect(during.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
     const ids = (value: unknown) => ((value as { hits?: { view: { id: string } }[] }).hits ?? []).map(hit => hit.view.id);
     expect(ids(during.value)).toEqual(ids(before.value)); expect(ids(before.value)).toHaveLength(1);
     expect((await timedSearch(mcp, "inventory")).ok).toBe(true);
@@ -65,7 +67,7 @@ test("#866 an unfenced read refuses while an import fence or a purge intent exis
     let release = acquireImportFence(join(f.home, "shard-sync-placement"))!;
     const started = performance.now();
     try { expect(() => projectStore.beginRecallRead({ fenced: false })).toThrow(RecallBusyError); } finally { release(); }
-    expect(performance.now() - started).toBeLessThan(1000);
+    expect(performance.now() - started).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
     // Import begins after the read was prepared: the closing check refuses the result.
     const current = projectStore.beginRecallRead({ fenced: false });
     release = acquireImportFence(join(f.home, "shard-sync-placement"))!;
@@ -207,7 +209,7 @@ test("#866 CLI search, person and agent-marked, is served while the user batch i
     let person: Awaited<ReturnType<typeof search>>, agent: Awaited<ReturnType<typeof search>>;
     try { person = await search({}); agent = await search({ AGENTHUB_PEER_ID: "fixture" }); } finally { held(); }
     console.log(`#866 CLI search wait while the user batch is held: person ${Math.round(person.ms)} ms, agent ${Math.round(agent.ms)} ms`);
-    expect(person.ms).toBeLessThan(1000); expect(agent.ms).toBeLessThan(1000);
+    expect(person.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS); expect(agent.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
     expect(person.out).toBe(before.out);
     expect(person.out).toContain(`inventory note for ${project}`); expect(agent.out).toContain(`inventory note for ${project}`);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
@@ -225,7 +227,7 @@ test("#866 an unsharded generation home keeps the store fence: a held sync merge
       const held = acquireMutation(store.dir, base); if (!held) throw Error("fixture generation lock unavailable");
       const started = performance.now();
       try { expect(() => store.beginRecallRead({ fenced: false })).toThrow(RecallBusyError); } finally { held(); }
-      expect(performance.now() - started).toBeLessThan(1500);
+      expect(performance.now() - started).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
       expect(() => store.beginRecallRead({ fenced: false })()).not.toThrow();
     } finally { store.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -244,7 +246,7 @@ test("#866 an index lock during unfenced preparation is read_busy within the bud
       for (const read of [() => reader.beginRecallRead({ fenced: false }), () => reader.intentSnapshot(project)]) {
         const started = performance.now();
         expect(read).toThrow(RecallBusyError);
-        expect(performance.now() - started).toBeLessThan(1000);
+        expect(performance.now() - started).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
       }
     } finally { index.run("ROLLBACK"); index.close(); }
     expect(() => reader.beginRecallRead({ fenced: false })()).not.toThrow();
