@@ -22,14 +22,17 @@ export interface PlacementWriterListing {
   receipts: { target: SetupTarget; root: string; state: "present" | "missing" }[];
   /** #660, additive: amem roots loaded by a live process (`pid`) or behind ahub/vmem on PATH (`host` is the entry script). */
   runningHosts?: { pid?: number; root: string; version: string | null; host?: string }[];
+  /** #875: absent Bun preload scripts are references only, never new live evidence. */
+  missingPreloads?: { root: string; pid: number }[];
   suggestedRoots: string[];
   /** #732, additive: the present inventory roots equal suggestedRoots as a set (a missing inventory root or an unlisted suggestion is false). */
   inventoryMatches?: boolean;
   /**
    * #702, additive: every candidate root with its class and evidence, suggested roots first in `--writer-root` order. An over-bound
    * root carries `bound` here, so a refusal's measured position never has to be matched against this order. required: the running CLI or a setup receipt; live: a process or a PATH entry
-   * uses it; present-only: nothing uses it and a newer install of the same host supersedes it; unproven: nothing proved in use,
-   * nothing supersedes it, so it stays suggested for the person to review. Measured per-root totals sit against the per-root bounds.
+   * uses it; present-only: nothing uses it and a newer install of the same host supersedes it; unproven: an existing pin
+   * with no proof of use stays suggested. A missing preload alone is listed for review without suggesting a new pin.
+   * Measured per-root totals sit against the per-root bounds.
    */
   roots?: PlacementWriterRootRow[];
   limits?: { files: number; bytes: number; entries: number };
@@ -72,7 +75,8 @@ export function placementWriterCommand(roots: readonly string[]): string {
 
 /** #660 discovery seams: the `pid args` process table, the embedded-package probe and the PATH to resolve ahub/vmem on. */
 export interface PlacementWriterDiscovery { table?: () => string; embedded?: (dir: string) => boolean; path?: string }
-function discoverHosts(own: string, discovery: PlacementWriterDiscovery): NonNullable<PlacementWriterListing["runningHosts"]> {
+function discoverHosts(own: string, discovery: PlacementWriterDiscovery) {
+  const missingPreloads = new Map<string, number>();
   const out: NonNullable<PlacementWriterListing["runningHosts"]> = [], seen = new Set<string>();
   const add = (root: string, extra: { pid?: number; host?: string }) => {
     let canonical: string; try { canonical = realPath(root); } catch { return; }
@@ -81,7 +85,13 @@ function discoverHosts(own: string, discovery: PlacementWriterDiscovery): NonNul
   };
   // ponytail: a failed process listing finds no live hosts, and runningAmemRoots splits `ps` args on whitespace, so a script path
   // with a space is missed; the PATH check and an explicit --writer-root still cover them. Upgrade: read argv per pid.
-  if (discovery.table) try { for (const row of runningAmemRoots(discovery.table, discovery.embedded)) add(row.root, { pid: row.pid, ...(row.host ? { host: row.host } : {}) }); } catch { /* no live hosts */ }
+  if (discovery.table) try {
+    for (const row of runningAmemRoots(discovery.table, discovery.embedded)) {
+      if (row.missingPreload) {
+        try { missingPreloads.set(realPath(row.root), row.pid); } catch { /* unavailable install */ }
+      } else add(row.root, { pid: row.pid, ...(row.host ? { host: row.host } : {}) });
+    }
+  } catch { /* no live hosts */ }
   for (const dir of (discovery.path ?? "").split(":")) {
     if (!dir.startsWith("/")) continue;
     for (const name of ["ahub", "vmem"]) {
@@ -92,7 +102,7 @@ function discoverHosts(own: string, discovery: PlacementWriterDiscovery): NonNul
     let amem: string | undefined; try { amem = realPath(join(dir, "amem")); } catch { /* not on this PATH entry */ }
     if (amem && basename(amem) === "amem.js" && basename(dirname(amem)) === "bin" && installVersion(dirname(dirname(amem))) !== null) add(dirname(dirname(amem)), { host: amem });
   }
-  return out;
+  return { runningHosts: out, missingPreloads };
 }
 
 /**
@@ -116,7 +126,7 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   });
   const own = realPath(ownRoot);
   const running = { root: own, version: installVersion(own), inInventory: inventory.some(row => row.root === own) };
-  const receipts = readSetupWriterLaunchers(home), runningHosts = discoverHosts(own, discovery);
+  const receipts = readSetupWriterLaunchers(home), { runningHosts, missingPreloads } = discoverHosts(own, discovery);
   const present = new Set<string>([own]);
   for (const row of [...inventory, ...receipts]) if (row.state === "present") present.add(realPath(row.root));
   for (const row of runningHosts) if (row.version !== null && !installAbsent(row.root)) present.add(row.root);
@@ -133,7 +143,7 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   const versions = new Map<string, string | null>([...present].map(root => [root, installVersion(root)]));
   for (const root of present) if (!evidence.has(root)) {
     const version = versions.get(root) ?? null, family = hostFamily(root);
-    const newerInUse = version !== null && [...evidence].some(([other, row]) => row.class !== "present-only" && row.class !== "unproven" && hostFamily(other) === family && versions.get(other) && newer(versions.get(other)!, version));
+    const newerInUse = !missingPreloads.has(root) && version !== null && [...evidence].some(([other, row]) => row.class !== "present-only" && row.class !== "unproven" && hostFamily(other) === family && versions.get(other) && newer(versions.get(other)!, version));
     note(root, newerInUse ? "present-only" : "unproven", newerInUse ? "superseded by a newer install of the same host in use" : "in the inventory; no process, PATH entry or receipt found");
   }
   const suggestedRoots = [...present].filter(root => evidence.get(root)?.class !== "present-only").sort();
@@ -143,7 +153,9 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   const presentInventory = new Set(inventory.filter(row => row.state === "present").map(row => realPath(row.root)));
   const inventoryMatches = inventory.every(row => row.state === "present") && presentInventory.size === suggestedRoots.length && suggestedRoots.every(root => presentInventory.has(root));
   const limits = { files: SYNC_PLACEMENT_WRITER_LIMITS.files, bytes: SYNC_PLACEMENT_WRITER_LIMITS.bytes, entries: SYNC_PLACEMENT_WRITER_LIMITS["namespace-entries"] };
-  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running, receipts: receipts.map(({ target, root, state }) => ({ target, root, state })), runningHosts, suggestedRoots, inventoryMatches, roots, limits, renewal: placementWriterRenewalCommands(suggestedRoots),
+  return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running,
+    ...(missingPreloads.size ? { missingPreloads: [...missingPreloads].map(([root, pid]) => ({ root, pid })) } : {}),
+    receipts: receipts.map(({ target, root, state }) => ({ target, root, state })), runningHosts, suggestedRoots, inventoryMatches, roots, limits, renewal: placementWriterRenewalCommands(suggestedRoots),
     command: placementWriterCommand(suggestedRoots), note: PLACEMENT_WRITERS_NOTE };
 }
 
@@ -158,6 +170,7 @@ export function placementWritersText(listing: PlacementWriterListing): string {
   lines.push("library hosts:");
   for (const row of listing.runningHosts ?? []) lines.push(`  ${row.version ?? "unknown"} ${row.root}${row.pid !== undefined ? ` (pid ${row.pid})` : " (on PATH)"}`);
   if (!listing.runningHosts?.length) lines.push("  (none found)");
+  for (const row of listing.missingPreloads ?? []) lines.push(`missing preload reference (pid ${row.pid}, usage unverified): ${row.root}`);
   lines.push("roots to declare:");
   if (listing.roots && listing.limits) {
     // #702: [n] is the position in the printed --writer-root list; an over-bound root is marked here by path, since a sync's
@@ -168,7 +181,7 @@ export function placementWritersText(listing: PlacementWriterListing): string {
         : row.files !== undefined ? `files ${row.files}/${limits.files}, bytes ${row.bytes}/${limits.bytes}, entries ${row.entries}/${limits.entries}` : "not measured";
       lines.push(`  ${row.suggested ? `[${index}]` : "[--]"} ${row.class} ${row.version ?? "unknown"} ${row.root} (${row.evidence.join("; ")}; ${size})`);
     });
-    const omitted = listing.roots.filter(row => !row.suggested);
+    const omitted = listing.roots.filter(row => row.class === "present-only");
     if (omitted.length) lines.push(`left out (${omitted.length}): present-only roots superseded by a newer install in use; check no process still runs from them before dropping them for good`);
   } else for (const root of listing.suggestedRoots) lines.push(`  ${root}`);
   if (listing.inventoryMatches) lines.push("the inventory already matches these roots; no renewal is needed");

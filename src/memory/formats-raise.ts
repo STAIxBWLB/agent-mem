@@ -1,6 +1,6 @@
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, renameSync, rmSync, writeFileSync, fsyncSync } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { FORMAT_SURFACES, FORMATS_FILE, readFormatFloors, type FormatFloor } from "./formats.ts";
 import { acquireMutation } from "./mutation.ts";
 import { realPath } from "./platform.ts";
@@ -67,23 +67,59 @@ export function embeddedAmemRoot(script: string, embedded: (dir: string) => bool
   }
   return null;
 }
-export function runningAmemRoots(table: () => string, embedded: (dir: string) => boolean = defaultEmbedded): { pid: number; root: string; host?: string }[] {
-  const out: { pid: number; root: string; host?: string }[] = [], memo = new Map<string, string | null>();
+interface RunningRoot { pid: number; root: string; host?: string; missingPreload?: true }
+
+const scriptPath = (arg: string) => arg.startsWith("/") && /\.[cm]?[jt]s$/.test(arg);
+const preloadFlag = /^(?:-r|--preload|--require|--import)(?:=(.*))?$/;
+
+/** ps loses argument boundaries. Only demote a reference when the complete Bun prefix is understood. */
+function bunEntry(argv: string[]): { main: string; preloads: string[] } | undefined {
+  if (basename(argv[0]!) !== "bun") return;
+  const preloads: string[] = [];
+  for (let i = 1; i < argv.length; i++) {
+    const arg = argv[i]!, flag = preloadFlag.exec(arg);
+    if (flag) {
+      const script = flag[1] ?? argv[++i];
+      if (!script || !scriptPath(script)) return;
+      preloads.push(script);
+    } else if (scriptPath(arg)) return { main: arg, preloads };
+    else if (!["run", "--smol", "--bun", "--silent", "--no-install", "--watch", "--hot"].includes(arg)) return;
+  }
+}
+
+/** Keep the original conservative scan for ambiguous invocations. Include inline flags for deleted-bundle checks. */
+function scriptArguments(argv: string[]): string[] {
+  return argv.map(arg => preloadFlag.exec(arg)?.[1] ?? arg).filter(arg => arg.startsWith("/"));
+}
+
+/** Resolve the main script first. Preloads still count for the format floor, even after removal. */
+export function runningAmemRoots(table: () => string, embedded: (dir: string) => boolean = defaultEmbedded, overflow?: () => void): RunningRoot[] {
+  const mains: RunningRoot[] = [], preloads: RunningRoot[] = [], memo = new Map<string, string | null>();
   const library = (script: string) => embeddedAmemRoot(script, embedded, memo);
+  const cliRoot = (script: string) => /^(\/.+)\/(?:bin\/amem\.js|src\/cli\.ts)$/.exec(script)?.[1];
+  let truncated = false;
   for (const line of table().split("\n")) {
     const match = /^\s*(\d+)\s+(.*)$/.exec(line); if (!match) continue;
     const pid = Number(match[1]); if (pid === process.pid) continue;
-    const tokens = match[2]!.split(/\s+/);
-    const cli = tokens.map(token => /^(\/.+)\/(?:bin\/amem\.js|src\/cli\.ts)$/.exec(token)).find(Boolean);
-    if (cli) out.push({ pid, root: cli[1]! });
-    else for (const token of tokens) {
-      if (!token.startsWith("/") || !/\.(?:[cm]?[jt]s)$/.test(token)) continue;
-      const root = library(token); if (!root) continue;
-      out.push({ pid, root, host: token }); break;
+    const argv = match[2]!.split(/\s+/), entry = bunEntry(argv);
+    const scripts = entry ? [entry.main] : scriptArguments(argv);
+    const cli = scripts.map(cliRoot).find(Boolean);
+    if (cli) mains.push({ pid, root: cli });
+    else for (const host of scripts) {
+      if (!scriptPath(host)) continue;
+      const root = library(host); if (!root) continue;
+      mains.push({ pid, root, host }); break;
     }
-    if (out.length >= MAX_WRITERS) break;
+    if (mains.length > MAX_WRITERS) break;
+    for (const host of entry?.preloads ?? []) {
+      if (preloads.length >= MAX_WRITERS) { truncated = true; break; }
+      const root = cliRoot(host) ?? library(host);
+      if (root) preloads.push({ pid, root, host, ...(installAbsent(host) ? { missingPreload: true } : {}) });
+    }
   }
-  return out;
+  // Several rows can share one pid. Prioritize all main scripts and refuse a floor raise on incomplete evidence.
+  if (truncated || mains.length + preloads.length > MAX_WRITERS) overflow?.();
+  return [...mains, ...preloads].slice(0, MAX_WRITERS);
 }
 
 export function planFormatRaise(home: string, surface: string, minReader: string, inventory: FormatWriterInventory, now: () => Date = () => new Date()): FormatRaisePlan {
@@ -94,7 +130,7 @@ export function planFormatRaise(home: string, surface: string, minReader: string
   const live = new Set(inventory.writers.filter(writer => writer.source === "running" || writer.source === "library-host" || writer.source === "self").map(writer => writer.root));
   // A deleted bundle can still be loaded by a surviving host: an argument under the root, or a host script whose bounded
   // ancestor layout (the one discovery uses) places this root as its embedded bundle, keeps it counted.
-  const scripts = inventory.processArgs?.flatMap(line => line.split(/\s+/).filter(token => token.startsWith("/"))) ?? [];
+  const scripts = inventory.processArgs?.flatMap(line => scriptArguments(line.split(/\s+/))) ?? [];
   const referenced = (root: string) => inventory.processArgs!.some(line => line.includes(`${root}/`))
     || scripts.some(script => embeddedAmemRoot(script, dir => join(dir, "node_modules", "@staix", "agent-mem") === root) === root);
   const absent = inventory.processArgs === undefined ? [] : inventory.writers.filter(writer => (writer.source === "setup" || writer.source === "sync-placement") && writer.version === null

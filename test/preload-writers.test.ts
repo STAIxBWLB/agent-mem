@@ -36,7 +36,8 @@ test("#875: Bun recovery preload cannot shadow the actual host or silently drop 
   expect(missing.suggestedRoots).not.toContain(old);
   expect(omittedLiveRoots(missing, [activationOwnRoot])).toEqual([host]);
   expect(placementWritersText(missing)).toContain(old);
-  expect(missing.roots?.find(row => row.root === old)).toMatchObject({ class: "unproven", suggested: false });
+  expect(missing.missingPreloads).toEqual([{ pid: 5712, root: old }]);
+  expect(missing.roots?.some(row => row.root === old)).toBe(false);
   expect(missing.renewal?.apply).not.toContain(old);
   const prior = process.env.AMEM_HOME;
   process.env.AMEM_HOME = f.base;
@@ -83,4 +84,34 @@ test("#875: a vanished preload alone cannot drop an existing pin", async () => {
   expect(listing.roots?.find(row => row.root === pinned)).toMatchObject({ class: "unproven", suggested: true });
   expect(listing.inventoryMatches).toBe(true);
   expect(omittedLiveRoots(listing, [activationOwnRoot])).toEqual([]);
+}, 60_000);
+
+test("#875: all Bun preload spellings retain floor evidence without hiding the main entry", () => {
+  const seen = (args: string) => runningAmemRoots(() => "5712 bun " + args, dir => ["/one", "/two", "/release"].includes(dir));
+  for (const flag of ["-r", "--preload", "--require", "--import"]) for (const sep of [" ", "="]) {
+    const rows = seen(`--smol ${flag}${sep}/one/setup.js /release/main.js /two/src/cli.ts`);
+    expect(rows.map(row => row.host)).toEqual(["/release/main.js", "/one/setup.js"]);
+    expect(rows[1]?.missingPreload).toBe(true);
+  }
+  expect(seen("--preload /one/setup.js --unknown value /release/main.js")[0]).toMatchObject({ host: "/one/setup.js" });
+  expect(seen("--preload /one/setup.js /release/path with spaces.js")[0]?.missingPreload).toBeUndefined();
+  expect(seen("/release/main.js /two/bin/amem.js --preload /one/setup.js").map(row => row.host)).toEqual(["/release/main.js"]);
+});
+
+test("#875: preload rows cannot crowd out later main scripts or silently truncate a floor preview", async () => {
+  const flags = Array.from({ length: 256 }, (_, i) => `--preload /app${i}/init.ts`).join(" ");
+  const table = () => `5712 bun ${flags} /host/main.ts\n5713 bun /cli/bin/amem.js mcp`;
+  const rows = runningAmemRoots(table, () => true);
+  expect(rows).toHaveLength(256);
+  expect(rows.slice(0, 2).map(row => row.pid)).toEqual([5712, 5713]);
+  const f = await placementActivationFixture();
+  cleanup.push(f.close);
+  const prior = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; });
+  const preview = JSON.parse(await runCli(["formats", "raise", "home", "0.50.0", "--json"], {
+    cwd: f.root, env: {}, processTable: table, embeddedAmem: () => true,
+  }));
+  expect(preview.incomplete).toContain("running writer limit exceeded");
+  expect(preview.ready).toBe(false);
 }, 60_000);
