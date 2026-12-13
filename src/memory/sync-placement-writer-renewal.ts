@@ -19,6 +19,7 @@ import { withPlacementMutationFences } from "./sync-placement-activation-locks.t
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 import { previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementSourceBoundError } from "./sync-placement-capture.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_REALM_LIMIT } from "./sync-placement-project-directories.ts";
+import { SyncPlacementJournalError } from "./sync-placement-journal-format.ts";
 import type { InspectionBound } from "./inspection-bound.ts";
 import { captureInspectionPendingPrunes } from "./sync-placement-inspection-pending.ts";
 import { validatePrunePlan } from "./prune.ts";
@@ -27,11 +28,19 @@ import { initialPlacementWriterContext, isAdmittedSuitePlacementWriter, previewA
 import type { PlacementActivationOptions } from "./sync-placement-activation.ts";
 
 export class WriterRenewalError extends Error{
-  constructor(readonly causeClass:"pending"|"source"|"candidate"|"changed"|"capacity"|"authorization",details=""){
+  constructor(readonly causeClass:"pending"|"source"|"prune-plans-bound"|"selector-history-bound"|"unreadable-prune-plans"|"unreadable-journal"|"candidate"|"changed"|"capacity"|"authorization",details=""){
     super(causeClass==="pending"
       ? "Writer renewal refuses an outstanding append, publication, reservation or source-recovery intent; if a precommit renewal is retained, run amem migrate --sync-placement --abandon first. Then restore the inventoried install (for example dot ai rollback amem or the host's previous pin), run amem sync to finish the exact attempt, then preview and apply renewal."
       :causeClass==="source"
         ? "Writer renewal could not read a stable project source inventory; inspect project descriptors and generation markers, correct unreadable or changed metadata, then rerun amem migrate --sync-placement --dry-run."
+      :causeClass==="prune-plans-bound"
+        ? "Writer renewal could not inspect the retained prune-plan inventory within its supported bound; keep every plan and request a reviewed bounded inventory procedure before retrying amem migrate --sync-placement --dry-run."
+      :causeClass==="selector-history-bound"
+        ? "Writer renewal could not inspect selector history within its supported bound; keep the retained history and request a reviewed bounded history procedure before retrying amem migrate --sync-placement --dry-run."
+      :causeClass==="unreadable-prune-plans"
+        ? "Writer renewal could not verify retained prune-plan evidence; preserve it, restore any missing or unreadable evidence, then rerun amem migrate --sync-placement --dry-run."
+      :causeClass==="unreadable-journal"
+        ? "Writer renewal could not read the placement journal; preserve the active epoch, restore verified journal evidence or request reviewed recovery, then rerun amem migrate --sync-placement --dry-run."
       :causeClass==="candidate"
         ? "Writer renewal requires an explicit complete --writer-root inventory of 0.22.0-or-later installs; upgrade the CLI/host pins, refresh managed setup receipts and run amem migrate --sync-placement --dry-run before applying."
         :causeClass==="capacity"
@@ -45,11 +54,20 @@ export class WriterRenewalError extends Error{
 export type PlacementSourceBlocker =
   | { kind: "bound"; bound: InspectionBound; nextStep: string }
   | { kind: "unreadable-source"; nextStep: string }
+  | { kind: "prune-plans-bound"; nextStep: string }
+  | { kind: "selector-history-bound"; nextStep: string }
+  | { kind: "unreadable-prune-plans"; nextStep: string }
+  | { kind: "unreadable-journal"; nextStep: string }
   | { kind: "pending-intent"; nextStep: string };
 
 function placementSourceBlocker(error: unknown): PlacementSourceBlocker {
   if (error instanceof PlacementSourceBoundError && error.bound) return { kind: "bound", bound: error.bound, nextStep: error.nextStep };
-  if (error instanceof WriterRenewalError && error.causeClass === "pending") return { kind: "pending-intent", nextStep: error.message };
+  if (error instanceof WriterRenewalError) {
+    if (error.causeClass === "pending") return { kind: "pending-intent", nextStep: error.message };
+    if (error.causeClass === "prune-plans-bound" || error.causeClass === "selector-history-bound"
+      || error.causeClass === "unreadable-prune-plans" || error.causeClass === "unreadable-journal")
+      return { kind: error.causeClass, nextStep: error.message };
+  }
   return { kind: "unreadable-source", nextStep: new WriterRenewalError("source").message };
 }
 function active(home:string):ActivePlacementBinding{
@@ -85,28 +103,35 @@ function pendingSources(home:string,owner?:PlacementActivationOwner):()=>void{
       const history=join(dir,"prune-plans","selector-history");if(!lstatSync(history,{throwIfNoEntry:false}))continue;
       const seen=new Set<string>();
       for(const name of list(history,128)){
-        const m=/^([a-f0-9]{64})\.json(\.pending)?$/.exec(name);if(!m||m[2])throw new WriterRenewalError("pending");seen.add(m[1]!);
-        if(seen.size>64)throw new SharedWriterRevisionError("bound");
-        const stat=lstatSync(join(history,name));if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.uid!==process.getuid?.()||(stat.mode&0o077)!==0||stat.size>262144)throw new WriterRenewalError("pending");
+        const m=/^([a-f0-9]{64})\.json(\.pending)?$/.exec(name);if(!m)throw new WriterRenewalError("unreadable-prune-plans");if(m[2])throw new WriterRenewalError("pending");seen.add(m[1]!);
+        if(seen.size>64)throw new WriterRenewalError("selector-history-bound");
+        const stat=lstatSync(join(history,name));if(!stat.isFile()||stat.isSymbolicLink()||stat.nlink!==1||stat.uid!==process.getuid?.()||(stat.mode&0o077)!==0||stat.size>262144)throw new WriterRenewalError("unreadable-prune-plans");
         const plan=validatePrunePlan(readProfileJSON(join(dir,"prune-plans",m[1]+".json")));
-        if(plan.seal!==m[1]||plan.rows.length!==1)throw new WriterRenewalError("pending");
-        const prior=readProfileJSON(join(history,name));if(!prior||typeof prior!=="object"||hashJSON(prior)!==plan.selectorRevision)throw new WriterRenewalError("pending");
-        if((prior as {schema?:unknown}).schema==="agent-mem.profile/v3")validatePlacementProfile(prior);else if(!legacyProfileMarkerShape(prior))throw new WriterRenewalError("pending");
+        if(plan.seal!==m[1]||plan.rows.length!==1)throw new WriterRenewalError("unreadable-prune-plans");
+        const prior=readProfileJSON(join(history,name));if(!prior||typeof prior!=="object"||hashJSON(prior)!==plan.selectorRevision)throw new WriterRenewalError("unreadable-prune-plans");
+        if((prior as {schema?:unknown}).schema==="agent-mem.profile/v3")validatePlacementProfile(prior);else if(!legacyProfileMarkerShape(prior))throw new WriterRenewalError("unreadable-prune-plans");
         const row=plan.rows[0]!.payload;
         if(![...source.specialRows.values()].some(item=>item.row.id===row.id&&hashJSON(item.row)===hashJSON(row)
-          &&(dir===home||basename(dir)==="user"&&item.key.realm.scope==="user"||item.key.realm.scope==="project"&&item.key.realm.keyHash.slice(0,16)===basename(dir))))throw new WriterRenewalError("pending");
+          &&(dir===home||basename(dir)==="user"&&item.key.realm.scope==="user"||item.key.realm.scope==="project"&&item.key.realm.keyHash.slice(0,16)===basename(dir))))throw new WriterRenewalError("unreadable-prune-plans");
       }
     }
     return()=>{source.assertSourcesUnchanged();for(const check of checks)check();};
   }catch(error){
     if(error instanceof WriterRenewalError)throw error;
-    if(error instanceof SharedWriterRevisionError&&error.code==="bound")throw new WriterRenewalError("source");
-    throw new WriterRenewalError("pending");
+    if(error instanceof SharedWriterRevisionError&&error.code==="bound")throw new WriterRenewalError("selector-history-bound");
+    if(error instanceof SyncPlacementJournalError){
+      if(error.code==="bound")throw new WriterRenewalError("prune-plans-bound");
+      if(error.code==="pending")throw new WriterRenewalError("pending");
+    }
+    throw new WriterRenewalError("unreadable-prune-plans");
   }
 }
 function journalClear(home:string,epochHash:string):void{
   let journal: ReturnType<typeof readPlacementJournal>;
-  try{journal=readPlacementJournal(home,epochHash);}catch{throw new WriterRenewalError("source");}
+  try{journal=readPlacementJournal(home,epochHash);}catch(error){
+    if(error instanceof SyncPlacementJournalError&&error.code==="pending")throw new WriterRenewalError("pending");
+    throw new WriterRenewalError("unreadable-journal");
+  }
   if(journal.pending||journal.publicationReservation)throw new WriterRenewalError("pending");
 }
 function supported(version:string):boolean{const p=version.split(".").map(Number);return p[0]!>0||p[0]===0&&p[1]!>=22;}

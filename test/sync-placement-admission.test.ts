@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
@@ -10,14 +10,17 @@ import { activatePublicPruneView } from "../src/memory/public-prune-activation.t
 import { advancePublicPruneView, type PublicPruneAdvanceStage } from "../src/memory/public-prune-advance.ts";
 import { readPublicPruneViewForActivation, publicPruneViewHash, PUBLIC_PRUNE_INTENT } from "../src/memory/public-prune-view.ts";
 import { preparePublicPruneInput, persistPublicPruneInput } from "../src/memory/public-prune-inputs.ts";
-import { readShardedSelection, resolveShardProfile } from "../src/memory/shard.ts";
+import { readShardedSelection, resolveShardProfile, shardKeyHash } from "../src/memory/shard.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { captureSyncPlacementContext } from "../src/memory/sync-placement-capture.ts";
 import { planPlacementJournal, preparePlacementJournal, type PlacementJournalPort } from "../src/memory/sync-placement-journal.ts";
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { previewRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { PLACEMENT_PROJECT_ENTRY_LIMIT } from "../src/memory/sync-placement-project-directories.ts";
 import { closeInventoryFixtures, installSyntheticRealm, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { runCli } from "../src/cli.ts";
 
 const PROJECT = "placement-admission", G = "e".repeat(32), roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); closeInventoryFixtures(); });
@@ -33,6 +36,56 @@ function tree(dir: string): Record<string, string> {
   };
   walk(dir, ""); return out;
 }
+
+test("#863/#618: local --admit preserves a typed source bound in preview and apply errors, with or without --json", async () => {
+  const f = await inventoryFixture(1), projects = join(f.home, "projects"), names = new Set(readdirSync(projects));
+  for (let i = 0; names.size <= PLACEMENT_PROJECT_ENTRY_LIMIT; i++) {
+    const name = i.toString(16).padStart(16, "0");
+    if (names.has(name)) continue;
+    mkdirSync(join(projects, name), { mode: 0o700 }); names.add(name);
+  }
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const before = tree(f.home);
+    const target = "example.test/admission/realm-bound";
+    const directError = await Promise.resolve().then(() => previewRealmAdmission(f.home, target)).then(() => undefined, caught => caught as Error & { causeClass?: string });
+    expect(directError).toMatchObject({ causeClass: "bound" });
+    for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
+      const args = ["migrate", "--sync-placement", "--admit", target, mode, ...(jsonMode ? ["--json"] : [])];
+      if (jsonMode) {
+        let exitCode = 0;
+        const output = await runCli(args, { cwd: f.root, env: {}, onExitCode: code => { exitCode = code; } });
+        expect(exitCode).toBe(1);
+        expect(JSON.parse(output)).toMatchObject({ state: "unavailable", sourceBlocker: { kind: "bound",
+          bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+          nextStep: expect.stringContaining("amem gc --empty-shards") } });
+      } else {
+        const error = await runCli(args, { cwd: f.root, env: {} }).then(() => undefined,
+          caught => caught as Error & { causeClass?: string; bound?: { kind?: string; observed?: number; limit?: number }; nextStep?: string });
+        expect(error).toMatchObject({ causeClass: "bound", bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+          nextStep: expect.stringContaining("amem gc --empty-shards") });
+        expect(error?.message).toContain(`observed ${PLACEMENT_PROJECT_ENTRY_LIMIT + 1}, limit ${PLACEMENT_PROJECT_ENTRY_LIMIT}`);
+      }
+    }
+    expect(tree(f.home)).toEqual(before);
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
+
+test("#618: a real metadata failure remains a metadata refusal for local --admit", async () => {
+  const f = await inventoryFixture(1), shard = join(f.home, "projects", shardKeyHash(f.projects[0]!));
+  const descriptor = join(shard, "project.json"); rmSync(descriptor); symlinkSync(join(f.home, "machine.json"), descriptor);
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const target = "example.test/admission/metadata";
+    for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
+      const error = await runCli(["migrate", "--sync-placement", "--admit", target, mode, ...(jsonMode ? ["--json"] : [])], { cwd: f.root, env: {} })
+        .then(() => undefined, caught => caught as Error & { causeClass?: string });
+      expect(error).toMatchObject({ causeClass: "metadata" });
+      expect(error?.message).toContain("Sync placement realm admission is metadata");
+      expect(error?.message).not.toContain("source bound");
+    }
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
 async function fixture(active = true) {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-placement-admission-"))); roots.push(root);
   const home = join(root, "memory"), original = new MemoryStore({ memoryDir: home, deferPromotions: true });
@@ -66,7 +119,7 @@ function refusedWithoutEffects(home: string): void {
 }
 
 for (const stage of ["after-intent", "after-metadata", "after-proof", "after-append"] as const)
-  test(`#863 comment 2: an existing admitted project stays readable at ${stage}`, async () => {
+  test(`#863 comment 2: selectors resolve an existing admitted project at ${stage}`, async () => {
     const f = await inventoryFixture(1, [PROJECT], true);
     const target = "example.test/placement/admission-target", existing = f.projects[0]!;
     installSyntheticRealm(f.home, json(join(f.home, "profile.json")).generation as string, target);
@@ -80,6 +133,25 @@ for (const stage of ["after-intent", "after-metadata", "after-proof", "after-app
     } })).rejects.toThrow();
     expect(observed).toBe(true);
   });
+
+test("#863 comment 2: --admit preview warns that store opens are refused during admission", async () => {
+  const f = await inventoryFixture(1, undefined, true);
+  const target = "example.test/placement/admission-preview-note";
+  installSyntheticRealm(f.home, json(join(f.home, "profile.json")).generation as string, target);
+  const prior = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.home;
+  try {
+    const args = ["migrate", "--sync-placement", "--admit", target, "--dry-run"];
+    const before = tree(f.home);
+    const preview = await runCli([...args, "--json"], { cwd: f.root, env: { PATH: "" } });
+    const jsonResult = JSON.parse(preview) as { state?: string; admissionNote?: string };
+    expect(jsonResult).toMatchObject({ state: "admissible", admissionNote: "New store opens are refused while realm admission runs. A running hub using this memory home may need a restart after admission completes." });
+    expect(await runCli(args, { cwd: f.root, env: { PATH: "" } })).toContain(jsonResult.admissionNote!);
+    expect(tree(f.home)).toEqual(before);
+  } finally {
+    if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior;
+  }
+});
 
 test("complete matching epoch, activation and active fence admit ordinary v3 reads/writes with unchanged original rows and indexes", async () => {
   const f = await fixture(), store = openShardStore({ memoryDir: f.home, project: PROJECT, deferPromotions: true });

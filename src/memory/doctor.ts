@@ -5,7 +5,7 @@ import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
 import { currentSuccessorBinding } from "./purge-rebind.ts";
 import { PEER_PURGE_NEXT, REBIND_PURGE_NEXT, readPeerPurgeStatus, type PeerPurgeStatus } from "./purge-peer.ts";
 import { placementMarkerState, placementRuntimeRefusal, withDoctorPlacementScratch } from "./sync-placement-guard.ts";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, type BigIntStats } from "node:fs";
 import { indexFileName } from "./index-file.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { tmpdir } from "node:os";
@@ -124,7 +124,7 @@ export interface DoctorReport {
     writers?: Section;
     /** #863 S4: placement-home project-entry and admitted-realm usage, with a warning before either bound. */
     placementSource?: Section<{ entries: number; entryLimit: number; realms: number | null; realmLimit: number; entriesLowerBound?: boolean; hint?: string }>
-      | Section<{ reason: string }>;
+      | Section<{ reason: string; nextStep: string }>;
     /** #581, additive: present only when this working root last resolved to a different, unjoined key. Read-only. */
     transition?: Section;
   };
@@ -542,19 +542,37 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
 }
 
 const PLACEMENT_SOURCE_NEAR_BOUND = "placement source inventory is nearing its entry or realm limit";
+function placementStatToken(value: BigIntStats): string {
+  return JSON.stringify([String(value.dev), String(value.ino), String(value.mode), String(value.uid), String(value.gid),
+    String(value.nlink), String(value.size), String(value.mtimeNs), String(value.ctimeNs)]);
+}
 function placementSourceSection(home: string): DoctorReport["sections"]["placementSource"] {
   if (placementMarkerState(home) === "not placement") return undefined;
   try {
     const snapshot = projectDirectorySnapshot(join(home, "projects"));
+    const userDirPath = join(home, "user"), userMarkerPath = join(userDirPath, "generation.json"), owner = BigInt(process.getuid!());
+    const userDir = lstatSync(userDirPath, { bigint: true }), userMarker = lstatSync(userMarkerPath, { bigint: true });
+    if (!userDir.isDirectory() || userDir.isSymbolicLink() || userDir.uid !== owner || (userDir.mode & 0o022n) !== 0n
+      || !userMarker.isFile() || userMarker.isSymbolicLink() || userMarker.nlink !== 1n || userMarker.uid !== owner || (userMarker.mode & 0o022n) !== 0n) {
+      // refusal-by-design: operator-knowledge user realm inventory needs manual inspection
+      throw new Error("user realm inventory is not private and stable");
+    }
+    const userDirToken = placementStatToken(userDir), userMarkerToken = placementStatToken(userMarker);
+    const entries = snapshot.entries.length, realms = snapshot.entries.filter(entry => entry.hasGeneration).length + 1;
+    const userDirAfter = lstatSync(userDirPath, { bigint: true }), userMarkerAfter = lstatSync(userMarkerPath, { bigint: true });
+    if (placementStatToken(userDirAfter) !== userDirToken || placementStatToken(userMarkerAfter) !== userMarkerToken) {
+      // refusal-by-design: operator-knowledge user realm inventory needs manual inspection
+      throw new Error("user realm inventory changed");
+    }
     snapshot.assertUnchanged();
-    const entries = snapshot.entries.length, realms = snapshot.entries.filter(entry => entry.hasGeneration).length;
     const nearBound = placementProjectInventoryNearBound(entries, realms);
     return { status: nearBound ? "attention" : "ok", entries, entryLimit: PLACEMENT_PROJECT_ENTRY_LIMIT, realms, realmLimit: PLACEMENT_REALM_LIMIT,
       ...(nearBound ? { hint: PLACEMENT_SOURCE_NEAR_BOUND } : {}) };
   } catch (error) {
     if (error instanceof ProjectDirectoryBoundError) return { status: "attention", entries: error.observed, entryLimit: error.limit, realms: null, realmLimit: PLACEMENT_REALM_LIMIT,
       entriesLowerBound: true, hint: PLACEMENT_SOURCE_NEAR_BOUND };
-    return { status: "unavailable", reason: "project source inventory could not be checked" };
+    return { status: "unavailable", reason: "project source inventory could not be checked",
+      nextStep: "Inspect the inventory with amem migrate --sync-placement --dry-run, correct the unavailable metadata, then rerun amem doctor." };
   }
 }
 

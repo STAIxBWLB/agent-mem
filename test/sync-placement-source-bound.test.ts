@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 // The fixture is imported before the capture module so the journal error base class initializes first.
@@ -82,6 +83,15 @@ test("#863: the captured realm bound remains 256 after the project-entry cap is 
   const f = await createPlacementInspectionFixture(); fixtures.push(f);
   grow(f.home, 255, 0);
   let error: unknown; try { previewSyncPlacementSources(f.home); } catch (caught) { error = caught; }
+  expect(error).toBeInstanceOf(PlacementSourceBoundError);
+  expect((error as PlacementSourceBoundError).bound).toEqual({ kind: "source-files", limit: 256, observed: 257 });
+});
+
+test("#863 AC3: selected capture still counts every activated project realm and the user realm", async () => {
+  const f = await createPlacementInspectionFixture(); fixtures.push(f);
+  grow(f.home, 255, 0);
+  const selection = [{ scope: "project" as const, keyHash: createHash("sha256").update(f.project).digest("hex") }];
+  let error: unknown; try { previewSelectedSyncPlacementSources(f.home, selection); } catch (caught) { error = caught; }
   expect(error).toBeInstanceOf(PlacementSourceBoundError);
   expect((error as PlacementSourceBoundError).bound).toEqual({ kind: "source-files", limit: 256, observed: 257 });
 });

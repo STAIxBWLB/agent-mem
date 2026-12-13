@@ -81,7 +81,9 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
   if (name === "retiredIndexes") return retiredIndexLines(detail as unknown as RetiredIndexReport);
-  if (name === "placementSource") return [`${detail.entries}${detail.entriesLowerBound ? "+ or more" : ""} of ${detail.entryLimit} project entries; ${typeof detail.realms === "number" ? detail.realms : "unknown"} of ${detail.realmLimit} realms`];
+  if (name === "placementSource") return typeof detail.entries === "number"
+    ? [`${detail.entries}${detail.entriesLowerBound ? "+ or more" : ""} of ${detail.entryLimit} project entries; ${typeof detail.realms === "number" ? detail.realms : "unknown"} of ${detail.realmLimit} realms`]
+    : [];
   if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
     ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
@@ -179,7 +181,11 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
         ? coverage.bySource.map(row => `${row.source}: ${row.withSession}/${row.total} (${(100 * row.share).toFixed(1)}%) over ${coverage.windowDays} days`)
         : [`no notes in the last ${coverage.windowDays} days`]
       : writerRefusal ? [] : sectionFact(name, detail, now);
+    const placementUnavailable = name === "placementSource" && status === "unavailable";
+    const nextStep = placementUnavailable && typeof section.nextStep === "string"
+      ? `; next: ${singleLine(section.nextStep)}` : "";
     const fact = writerRefusal ? `${section.cause} (${section.category} category); see Attention`
+      : placementUnavailable ? `${singleLine(reason ?? "project source inventory could not be checked")}${nextStep}`
       : [...facts, ...(reason ? [singleLine(reason)] : [])].join("; ") || (status === "ok" ? "nothing to report" : SECTION_TITLE[name]);
     return [{ state: status, name: name === "sessionCoverage" ? "sessions" : name, fact }];
   });

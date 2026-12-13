@@ -23,7 +23,8 @@ import { assertPlacementActivationOwner, type PlacementActivationOwner } from ".
 import { placementFenceDirectories } from "./sync-placement-writer-renewal.ts";
 import { withPlacementMutationFences, PlacementInventoryFenceError } from "./sync-placement-activation-locks.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { PlacementSourceBoundError, previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import type { InspectionBound } from "./inspection-bound.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readPlacementWriterJournalAnchors } from "./sync-placement-journal-storage.ts";
 import { resolvePlacementWindow } from "./sync-placement-checkpoint-storage.ts";
@@ -74,8 +75,11 @@ export interface RealmAdmissionResult {
   realm: string; sequence?: number; headHash?: string; created?: boolean; discarded?: number; staged?: number; nextStep?: string;
 }
 export class RealmAdmissionError extends Error {
-  constructor(readonly causeClass: "readers" | "busy" | "changed" | "pending" | "committed" | "metadata", readonly retainedRealm?: string) {
-    super(`Sync placement realm admission is ${causeClass === "readers" ? "blocked by live readers" : causeClass}${retainedRealm ? `; retained realm keyHash=${retainedRealm}` : ""}; the existing activated realms keep syncing. ${action(causeClass)}`);
+  constructor(readonly causeClass: "readers" | "busy" | "changed" | "pending" | "committed" | "metadata" | "bound",
+    readonly retainedRealm?: string, readonly bound?: InspectionBound, readonly nextStep?: string) {
+    super(causeClass === "bound" && bound
+      ? `Sync placement realm admission is refused by the ${bound.kind} source bound (observed ${bound.observed}, limit ${bound.limit}); the existing activated realms keep syncing. ${nextStep ?? action(causeClass)}`
+      : `Sync placement realm admission is ${causeClass === "readers" ? "blocked by live readers" : causeClass}${retainedRealm ? `; retained realm keyHash=${retainedRealm}` : ""}; the existing activated realms keep syncing. ${action(causeClass)}`);
     this.name = "RealmAdmissionError";
   }
 }
@@ -85,6 +89,7 @@ function action(causeClass: RealmAdmissionError["causeClass"]): string {
   if (causeClass === "changed") return "Re-read the home with amem migrate --sync-placement --admit <project> --dry-run and apply the reviewed append.";
   if (causeClass === "metadata") return "Inspect the local placement and curated metadata it names, then run amem migrate --sync-placement --admit <project> --dry-run.";
   if (causeClass === "busy") return "Wait for the operation holding the lock (amem sync --status), then run amem migrate --sync-placement --admit <project> --dry-run.";
+  if (causeClass === "bound") return "Retain the inputs and request a reviewed bounded placement source capture before retrying amem migrate --sync-placement --admit <project> --dry-run.";
   return "Close cooperating readers and writers, then run amem migrate --sync-placement --admit <project> --dry-run.";
 }
 function fail(causeClass: RealmAdmissionError["causeClass"]): never { throw new RealmAdmissionError(causeClass); }
@@ -96,6 +101,7 @@ function assertNoPendingAdmission(home: string, ownRealm?: string): void {
 }
 function rethrow(error: unknown): never {
   if (error instanceof RealmAdmissionError || error instanceof RealmExtensionFormatError || error instanceof SyncPlacementJournalError && error.code === "checkpoint-pending") throw error;
+  if (error instanceof PlacementSourceBoundError && error.bound) throw new RealmAdmissionError("bound", undefined, error.bound, error.nextStep);
   if (error instanceof PlacementInventoryFenceError) fail(error.causeClass);
   if (error instanceof Error && error.message === "profile lock held by a live or unknown owner") fail("busy");
   return fail("metadata");
@@ -271,7 +277,9 @@ export async function applyRealmAdmission(homeInput: string, project: string, op
     } catch (error) { return rethrow(error); }
   }
   if (options.mode === "apply") assertNoPendingAdmission(home);
-  const planned = options.mode === "apply" ? inspectRealmAdmission(home, project) : undefined;
+  let planned: RealmAdmissionPreview | undefined;
+  try { planned = options.mode === "apply" ? inspectRealmAdmission(home, project) : undefined; }
+  catch (error) { return rethrow(error); }
   if (planned?.state === "already-admitted") return { mode: options.mode, state: "already-admitted", realm };
   if (planned?.state === "unavailable") fail("metadata");
   if (options.mode === "resume" && !readRealmIntent(home, realm)) {

@@ -11,6 +11,7 @@ import { syncMemory } from "../src/memory/sync.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
 import { readPlacementJournal } from "../src/memory/sync-placement-journal-storage.ts";
+import { SYNC_SCREEN_MAX_ROWS } from "../src/memory/sync-screen.ts";
 import { readPlacementProjection, holdPlacementRow, releasePlacementHold } from "../src/memory/sync-placement-journal.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { readSyncPlacementWriterRoots } from "../src/memory/sync-placement-writer-roots.ts";
@@ -309,6 +310,53 @@ test("#863 S4: renewal dry-run reports a pending intent separately with its reco
   const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
   expect(human).toContain('"kind": "pending-intent"');
   expect(human).toContain("--abandon first");
+});
+
+test("#863 S4: renewal reports a prune-plan inventory bound separately from pending intent", async () => {
+  const f = await fixture(), plans = join(f.base, "projects", shardKeyHash(f.project), "prune-plans");
+  mkdirSync(plans, { mode: 0o700 });
+  for (let i = 0; i <= SYNC_SCREEN_MAX_ROWS; i++) mkdirSync(join(plans, `d${i.toString(16).padStart(5, "0")}`), { mode: 0o700 });
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const result = JSON.parse(await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } })) as { sourceBlocker?: { kind?: string; nextStep?: string } };
+  expect(result.sourceBlocker).toMatchObject({ kind: "prune-plans-bound" });
+  expect(result.sourceBlocker?.nextStep).toContain("keep every plan");
+  expect(result.sourceBlocker?.nextStep).not.toContain("outstanding append");
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "prune-plans-bound"');
+  expect(human).toContain("keep every plan");
+});
+
+test("#863 S4: renewal reports selector-history capacity separately", async () => {
+  const f = await fixture(), history = join(f.base, "projects", shardKeyHash(f.project), "prune-plans", "selector-history");
+  mkdirSync(history, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 129; i++) writeFileSync(join(history, `${i.toString(16).padStart(64, "0")}.json`), "{}\n", { mode: 0o600 });
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const result = JSON.parse(await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } })) as { sourceBlocker?: { kind?: string; nextStep?: string } };
+  expect(result.sourceBlocker).toMatchObject({ kind: "selector-history-bound" });
+  expect(result.sourceBlocker?.nextStep).toContain("selector history");
+  expect(result.sourceBlocker?.nextStep).not.toContain("project source inventory");
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "selector-history-bound"');
+  expect(human).toContain("selector history");
+});
+
+test("#863 S4: renewal reports an unreadable placement journal with a journal-specific next step", async () => {
+  const f = await fixture(), journal = resolvePlacementWindow(f.base, f.epoch).dir;
+  writeFileSync(join(journal, "records-00000.jsonl"), "not-json\n", { mode: 0o600 });
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const result = JSON.parse(await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } })) as { sourceBlocker?: { kind?: string; nextStep?: string } };
+  expect(result.sourceBlocker).toMatchObject({ kind: "unreadable-journal" });
+  expect(result.sourceBlocker?.nextStep).toContain("placement journal");
+  expect(result.sourceBlocker?.nextStep).not.toContain("project descriptors");
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "unreadable-journal"');
+  expect(human).toContain("placement journal");
 });
 
 

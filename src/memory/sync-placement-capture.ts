@@ -317,6 +317,8 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   }
   facts.push(...projectDirectorySourceFacts(projectSnapshot));
   sourceChecks.push(() => projectSnapshot.assertUnchanged());
+  const homeRealmCount = projectSnapshot.entries.filter(entry => entry.hasGeneration).length + 1;
+  if (homeRealmCount > PLACEMENT_REALM_LIMIT) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_REALM_LIMIT, observed: homeRealmCount });
   for (const { name, dir, hasGeneration } of projectSnapshot.entries) {
     yield;
     if (!/^[a-f0-9]{16}$/.test(name)) fail();
