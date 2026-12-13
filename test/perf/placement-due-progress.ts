@@ -67,7 +67,7 @@ function activate(f: Fixture, roots: string[]) {
 }
 
 interface Realm { realm: string; outcome: string; publication?: number }
-interface Row { scenario: string; run: string; load: string; ms: number; ok: boolean | "skipped"; pairsDone: number; pairs: number; newPairs: number; cumulative: number; positions: string; resumed: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string }
+interface Row { scenario: string; run: string; load: string; ms: number; ok: boolean | "skipped"; pairsDone: number; pairs: number; newPairs: number; cumulative: number; positions: string; resumed: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string; phases: string; perPublication: string; proofs: string }
 // Cumulative canonical coverage per scenario. `publication` in the JSON is the position inside that run, and a retained
 // (resumed) reservation runs first, so each realm is mapped to its canonical pair here: the user realm first, then project
 // key hashes in byte order, two per pair (placementInventoryBatches). Only pair ordinals are printed.
@@ -86,26 +86,37 @@ function record(scenario: string, label: string, r: ReturnType<typeof run>, base
   const done = Array.from({ length: pairs }, (_, index) => index + 1).filter(pairDone);
   const fresh = done.filter(pair => !covered.has(pair)); for (const pair of done) covered.add(pair);
   // Progress events: a publication (run position) that evaluated policy rows revalidated; one that did not was a no-op cache hit.
-  const events = r.stderr.split("\n").filter(line => line.startsWith("{")).map(line => { try { return JSON.parse(line) as { phase?: string; inventory?: { completed: number } }; } catch { return {}; } });
+  const events = r.stderr.split("\n").filter(line => line.startsWith("{")).map(line => { try { return JSON.parse(line) as { phase?: string; elapsedMs?: number; proofs?: { complete: number; fence: number }; inventory?: { completed: number } }; } catch { return {}; } });
   let current = 0; const evaluated = new Set<number>();
   for (const event of events) { if (event.inventory) current = event.inventory.completed + 1; if (event.phase === "policy-evaluation") evaluated.add(current); }
   const runPositionOf = new Map(local.filter(realm => realm.publication !== undefined).map(realm => [pairOf.get(realm.realm)!, realm.publication!]));
   const revalidated = done.filter(pair => evaluated.has(runPositionOf.get(pair) ?? -1)).length;
+  // Time per phase group: the gap between consecutive progress events goes to the earlier event's phase (a phase change is
+  // always emitted at once). Bound: writer measurements also run inside later phases (the capture re-check), and fence
+  // checks are interleaved with plan, journal and publication, so "wv" is the writer-verification phase, not all writer
+  // work, and fences are not separable from the phase they guard.
+  const groups: Record<string, string> = { "writer-verification": "wv", "remote-verification": "rv", "source-capture": "cap", "policy-evaluation": "pol", "dependency-decisions": "plan", "artifact-construction": "plan", "publication-plan": "plan", journal: "jrnl", publication: "push", acknowledgment: "push", import: "push", receipt: "push" };
+  const spent: Record<string, number> = { wv: 0, rv: 0, cap: 0, pol: 0, plan: 0, jrnl: 0, push: 0 };
+  const timed = events.filter(event => typeof event.elapsedMs === "number" && event.phase);
+  for (let at = 1; at < timed.length; at++) { const group = groups[timed[at - 1]!.phase!]; if (group) spent[group]! += timed[at]!.elapsedMs! - timed[at - 1]!.elapsedMs!; }
+  const proofs = [...events].reverse().find(event => event.proofs)?.proofs;
+  const attempted = new Set(local.filter(realm => realm.publication !== undefined && realm.outcome !== "not-run").map(realm => realm.publication!)).size;
   const state = readSyncState(base) as { failures?: number; lastOkAt?: string };
   const lastPhase = [...events].reverse().find(event => event.phase)?.phase ?? "-";
   const symbol = (outcomes: string[]) => outcomes.every(o => o === "committed" || o === "not-needed") ? (outcomes.includes("committed") ? "C" : "N") : outcomes.includes("unknown") ? "?" : outcomes.includes("failed") ? "F" : ".";
   return { scenario, run: label, load: load.toFixed(1), ms: r.ms, ok: json.skipped ? "skipped" : json.ok === true, pairsDone: done.length, pairs, newPairs: fresh.length, cumulative: covered.size,
     positions: Array.from({ length: pairs }, (_, index) => symbol(outcomeOf.get(index + 1) ?? [])).join(""), resumed: resumedPairs.length ? resumedPairs.join("+") : "-",
-    revalidated, cacheHits: done.length - revalidated, failures: state.failures ?? 0, lastOk: state.lastOkAt ? "set" : "none", stop: json.ok ? "-" : `${json.failure?.cause ?? "?"}/${lastPhase}` };
+    revalidated, cacheHits: done.length - revalidated, failures: state.failures ?? 0, lastOk: state.lastOkAt ? "set" : "none", stop: json.ok ? "-" : `${json.failure?.cause ?? "?"}/${lastPhase}`,
+    phases: Object.values(spent).map(ms => (ms / 1000).toFixed(1)).join("/"), perPublication: attempted ? (r.ms / attempted / 1000).toFixed(1) : "-", proofs: proofs ? `${proofs.complete}/${proofs.fence}` : "-" };
 }
-const header = "| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop |\n|---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---:|---|---|";
-const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.load} | ${row.ms} | ${row.ok} | ${row.pairsDone}/${row.pairs} | ${row.newPairs} | ${row.cumulative}/${row.pairs} | \`${row.positions}\` | ${row.resumed} | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} |`;
+const header = "| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop | s per attempted publication | phase s wv/rv/cap/pol/plan/jrnl/push | proofs complete/fence |\n|---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---:|---|---|---:|---|---|";
+const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.load} | ${row.ms} | ${row.ok} | ${row.pairsDone}/${row.pairs} | ${row.newPairs} | ${row.cumulative}/${row.pairs} | \`${row.positions}\` | ${row.resumed} | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} | ${row.perPublication} | ${row.phases} | ${row.proofs} |`;
 const due = (f: Fixture, url: string) => ["sync", "--if-due", "--force", "--remote", url, "--json", "--progress", "json"];
-const timed = (scenario: string, label: string, f: Fixture, args: string[]) => { const load = loadavg()[0]!; return record(scenario, label, run(f, args), f.base, load); };
+const timedRun = (scenario: string, label: string, f: Fixture, args: string[]) => { const load = loadavg()[0]!; return record(scenario, label, run(f, args), f.base, load); };
 
 async function dueUntilOk(scenario: string, f: Fixture, url: string) {
   covered.clear();
-  for (let attempt = 1; attempt <= MAX_DUE; attempt++) { const row = timed(scenario, `due ${attempt}`, f, due(f, url)); emit(line(row)); if (row.ok === true) return; }
+  for (let attempt = 1; attempt <= MAX_DUE; attempt++) { const row = timedRun(scenario, `due ${attempt}`, f, due(f, url)); emit(line(row)); if (row.ok === true) return; }
 }
 async function main() {
   emit(`# #878 due-run progress, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
@@ -116,14 +127,14 @@ async function main() {
     try {
       activate(f, roots); const { url } = localRemote(f);
       await dueUntilOk(`cold #${repeat}`, f, url);
-      covered.clear(); emit(line(timed(`cold #${repeat}`, "plain control", f, ["sync", "--remote", url, "--json", "--progress", "json"])));
-      covered.clear(); for (let i = 1; i <= 3; i++) emit(line(timed(`warm #${repeat}`, `due ${i}`, f, due(f, url))));
+      covered.clear(); emit(line(timedRun(`cold #${repeat}`, "plain control", f, ["sync", "--remote", url, "--json", "--progress", "json"])));
+      covered.clear(); for (let i = 1; i <= 3; i++) emit(line(timedRun(`warm #${repeat}`, `due ${i}`, f, due(f, url))));
       roots.push(syntheticRoot(f, SYNTHETIC + repeat)); activate(f, roots); await dueUntilOk(`writer+1 #${repeat}`, f, url);
     } finally { f.close(); }
   }
   for (let repeat = 1; repeat <= REPEATS; repeat++) {
     const { f, roots } = await build();
-    try { activate(f, roots); const { url } = localRemote(f); covered.clear(); emit(line(timed(`cold plain #${repeat}`, "plain", f, ["sync", "--remote", url, "--json", "--progress", "json"]))); } finally { f.close(); }
+    try { activate(f, roots); const { url } = localRemote(f); covered.clear(); emit(line(timedRun(`cold plain #${repeat}`, "plain", f, ["sync", "--remote", url, "--json", "--progress", "json"]))); } finally { f.close(); }
   }
 }
 await main();
