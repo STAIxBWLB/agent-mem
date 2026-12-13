@@ -30,6 +30,19 @@ test("a second store opens while another connection holds a long write on the in
   expect(performance.now() - started).toBeLessThan(1000);
 });
 
+test("an ordinary open skips a held work mutation lock when the index is current (#383)", async () => {
+  const base = home(), policy = () => true;
+  const first = new WorkListStore({ base, project: "fixture/mutation-open", policy });
+  cleanup.push(() => first.close());
+  await first.write("plan", { status: "doing" });
+  const writer = new Database(join(first.dir, "mutation-lock.db"));
+  writer.run("PRAGMA busy_timeout = 0");
+  writer.run("BEGIN IMMEDIATE");
+  cleanup.push(() => { try { writer.run("ROLLBACK"); } catch { /* already ended */ } writer.close(); });
+  const second = new WorkListStore({ base, project: "fixture/mutation-open", policy, busyTimeoutMs: 0 });
+  cleanup.push(() => second.close());
+});
+
 test("a COMMIT failure after the snapshot opens closes the read-only connection (#383)", async () => {
   const base = home();
   const store = new WorkListStore({ base, project: "fixture/commit", policy: () => true });

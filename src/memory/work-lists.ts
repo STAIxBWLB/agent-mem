@@ -201,14 +201,30 @@ export class WorkListStore {
       this.checkBudget();
       this.db = openedDb = this.ephemeral ? new Database(":memory:") : new Database(join(this.dir, "index.db"), { create: true });
       if (!this.ephemeral) chmodSync(join(this.dir, "index.db"), 0o600);
+      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); boundWal(this.db);
+      const needsSetup = (): boolean => {
+        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+        const operations = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+        const heads = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+        const indexes = this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[];
+        return mode?.toLowerCase() !== "wal" || !["id", "at", "machine", "payload", "receipt", "position", "replay"].every(name => operations.some(column => column.name === name))
+          || !["file", "bytes", "hash"].every(name => heads.some(column => column.name === name))
+          || !indexes.some(index => index.name === "work_receipts") || !indexes.some(index => index.name === "work_replay");
+      };
       // The separate existing mutation lock serializes first-open WAL/schema setup. Without it, two first writers can
       // both open index.db and SQLite can return SQLITE_BUSY while they race to enable WAL, before append serialization begins.
-      this.mutation.transaction(() => {
-        this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); this.db.run("PRAGMA journal_mode = WAL"); boundWal(this.db);
+      if (needsSetup()) this.mutation.transaction(() => {
+        if (!needsSetup()) return;
+        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+        if (mode?.toLowerCase() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
         // The index is disposable. An older derived schema is replayed without changing a log row.
         this.checkBudget();
         const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-        if (columns.length && !columns.some(column => column.name === "position")) { this.db.run("DROP TABLE work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
+        const headColumns = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+        const opsNeedRebuild = columns.length > 0 && !["id", "at", "machine", "payload", "receipt", "position"].every(name => columns.some(column => column.name === name));
+        const headsNeedRebuild = headColumns.length > 0 && !["file", "bytes", "hash"].every(name => headColumns.some(column => column.name === name));
+        const tablePresenceDiffers = Boolean(columns.length) !== Boolean(headColumns.length);
+        if (opsNeedRebuild || headsNeedRebuild || tablePresenceDiffers) { this.db.run("DROP TABLE IF EXISTS work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
         this.db.run("CREATE TABLE IF NOT EXISTS work_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT, position INTEGER NOT NULL, replay TEXT NOT NULL DEFAULT '')");
         this.db.run("CREATE INDEX IF NOT EXISTS work_receipts ON work_ops(receipt)");
         this.db.run("CREATE TABLE IF NOT EXISTS work_heads (file TEXT PRIMARY KEY, bytes INTEGER NOT NULL, hash TEXT NOT NULL)");

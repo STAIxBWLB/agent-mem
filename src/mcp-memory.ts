@@ -371,7 +371,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           };
           if (args.includeCapture !== false) {
             for await (const row of permittedRows(window => {
-              const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }) ?? { rows: [], engine: "substring" as const };
+              const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }) ?? { rows: [] };
               captureState.engine ??= page.engine; return page;
             }, { since, order: "id" }, (row, engine) => index.available && engine === "fts5" || words.every(word => `${row.excerpt}\n${row.paths.join(" ")}\n${row.event}`.toLowerCase().includes(word)))) {
               append({ source: "capture", evidence: false, capture: row });
