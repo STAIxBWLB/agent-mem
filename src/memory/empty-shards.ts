@@ -159,6 +159,9 @@ function beginMutationClaim(file: string): Database {
   const db = new Database(file, { readwrite: true, create: false });
   try {
     db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+    // On an empty mutex BEGIN IMMEDIATE can create the very rollback journal that
+    // inspectWork must reject. This connection only holds the lock and rolls back.
+    if (lstatSync(file).size === 0) db.run("PRAGMA journal_mode = MEMORY");
     db.run("BEGIN IMMEDIATE");
     return db;
   } catch (error) { db.close(); throw error; }
