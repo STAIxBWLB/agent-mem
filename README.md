@@ -33,7 +33,7 @@ amem --version
 
 Keep `$HOME/.local/bin` on `PATH`. Check `command -v amem` and compare `amem --version` with `asuite list`. If the installer kept a standalone copy, check its owner before switching. Use `asuite update amem` for the Suite-managed copy.
 
-Host setup is optional. To let Suite manage Claude's MCP entry, preview `asuite sync --tools amem --hosts claude` and add `--apply` after review. For capture hooks, first verify the live entry runs `asuite mcp-shim amem`. Then preview `amem setup claude` and use `amem setup claude --apply` only after checking that the plan leaves MCP with Suite. Running setup before sync can create a direct entry. See [setup](docs/setup.md) for other hosts.
+For [optional host setup](docs/setup.md#install-the-cli), sync the MCP entry with `asuite sync` before using `amem setup` for capture hooks.
 
 ### Standalone host setup
 

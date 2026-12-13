@@ -4,9 +4,12 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 ## Install the CLI
 
-Choose one route. For a standalone install with Bun 1.4.2 or later, run `bun add -g @staix/agent-mem` and `amem --version`. For [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) with Bun 1.4.4 or later, run `asuite install amem --dry-run`, then `asuite install amem` and `amem --version`.
+Choose one route and set up your shell before installation.
 
-Keep the directory printed by `bun pm bin -g` on `PATH` for a standalone install. For Suite, put `$HOME/.local/bin` first on `PATH` before installation. Verify the selected executable with `command -v amem`.
+- Standalone. With Bun 1.4.2 or later, keep the directory printed by `bun pm bin -g` on `PATH` and run `bun add -g @staix/agent-mem`.
+- [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install). With Bun 1.4.4 or later, put `$HOME/.local/bin` first on `PATH`. Preview with `asuite install amem --dry-run`, then run `asuite install amem`.
+
+Verify the selected executable with `command -v amem` and `amem --version`.
 
 For optional Suite-managed MCP and capture hooks, use this order. The example uses Codex.
 
