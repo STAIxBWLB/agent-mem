@@ -23,7 +23,9 @@ import { assertPlacementActivationOwner, type PlacementActivationOwner } from ".
 import { placementFenceDirectories } from "./sync-placement-writer-renewal.ts";
 import { withPlacementMutationFences, PlacementInventoryFenceError } from "./sync-placement-activation-locks.ts";
 import { readActivePlacementBinding, type ActivePlacementBinding } from "./sync-placement-active.ts";
-import { previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { PlacementPendingSourceError, PlacementSourceBoundError, previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT } from "./sync-placement-project-directories.ts";
+import type { InspectionBound } from "./inspection-bound.ts";
 import { readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readPlacementWriterJournalAnchors } from "./sync-placement-journal-storage.ts";
 import { resolvePlacementWindow } from "./sync-placement-checkpoint-storage.ts";
@@ -74,17 +76,24 @@ export interface RealmAdmissionResult {
   realm: string; sequence?: number; headHash?: string; created?: boolean; discarded?: number; staged?: number; nextStep?: string;
 }
 export class RealmAdmissionError extends Error {
-  constructor(readonly causeClass: "readers" | "busy" | "changed" | "pending" | "committed" | "metadata", readonly retainedRealm?: string) {
-    super(`Sync placement realm admission is ${causeClass === "readers" ? "blocked by live readers" : causeClass}${retainedRealm ? `; retained realm keyHash=${retainedRealm}` : ""}; the existing activated realms keep syncing. ${action(causeClass)}`);
+  constructor(readonly causeClass: "readers" | "busy" | "changed" | "pending" | "pending-intent" | "committed" | "metadata" | "bound",
+    readonly retainedRealm?: string, readonly bound?: InspectionBound, readonly nextStep?: string) {
+    super(causeClass === "bound" && bound
+      ? `Sync placement realm admission is refused by the ${bound.kind} source bound (observed ${bound.observed}, limit ${bound.limit}); the existing activated realms keep syncing. ${nextStep ?? action(causeClass)}`
+      : causeClass === "pending-intent" && nextStep
+        ? `Sync placement realm admission is blocked by a pending source operation; the existing activated realms keep syncing. ${nextStep}`
+        : `Sync placement realm admission is ${causeClass === "readers" ? "blocked by live readers" : causeClass}${retainedRealm ? `; retained realm keyHash=${retainedRealm}` : ""}; the existing activated realms keep syncing. ${action(causeClass)}`);
     this.name = "RealmAdmissionError";
   }
 }
 function action(causeClass: RealmAdmissionError["causeClass"]): string {
   if (causeClass === "pending") return "An admission intent is retained: run amem migrate --sync-placement --admit <project> --resume, or review amem migrate --sync-placement --admit <project> --abandon before confirming it.";
+  if (causeClass === "pending-intent") return "Complete or review the operation blocking placement source capture, then rerun amem migrate --sync-placement --admit <project> --dry-run.";
   if (causeClass === "committed") return "The extension chain no longer matches the frozen intent: run amem migrate --sync-placement --admit <project> --resume to complete or clean up the retained attempt, and keep --abandon --confirm for an append that never committed.";
   if (causeClass === "changed") return "Re-read the home with amem migrate --sync-placement --admit <project> --dry-run and apply the reviewed append.";
   if (causeClass === "metadata") return "Inspect the local placement and curated metadata it names, then run amem migrate --sync-placement --admit <project> --dry-run.";
   if (causeClass === "busy") return "Wait for the operation holding the lock (amem sync --status), then run amem migrate --sync-placement --admit <project> --dry-run.";
+  if (causeClass === "bound") return "Retain the inputs and request a reviewed bounded placement source capture before retrying amem migrate --sync-placement --admit <project> --dry-run.";
   return "Close cooperating readers and writers, then run amem migrate --sync-placement --admit <project> --dry-run.";
 }
 function fail(causeClass: RealmAdmissionError["causeClass"]): never { throw new RealmAdmissionError(causeClass); }
@@ -94,10 +103,22 @@ function assertNoPendingAdmission(home: string, ownRealm?: string): void {
   const other = pending.hashes.find(key => key !== ownRealm);
   if (other) throw new RealmAdmissionError("pending", other);
 }
-function rethrow(error: unknown): never {
-  if (error instanceof RealmAdmissionError || error instanceof RealmExtensionFormatError || error instanceof SyncPlacementJournalError && error.code === "checkpoint-pending") throw error;
-  if (error instanceof PlacementInventoryFenceError) fail(error.causeClass);
-  if (error instanceof Error && error.message === "profile lock held by a live or unknown owner") fail("busy");
+const RETAINED_ADMISSION_BOUND_NEXT = "Preview eligible empty shards with amem gc --empty-shards, then run amem gc --empty-shards --confirm. After the home is within the placement cap, run amem migrate --sync-placement --admit <project> --resume or review and confirm amem migrate --sync-placement --admit <project> --abandon --confirm.";
+function rethrow(error: unknown, home?: string, project?: string): never {
+  if (error instanceof PlacementPendingSourceError) throw new RealmAdmissionError("pending-intent", undefined, undefined, error.nextStep);
+  const sourceError = error instanceof ProjectDirectoryBoundError
+    ? new PlacementSourceBoundError({ kind: error.kind, observed: error.observed, limit: error.limit }) : error;
+  if (sourceError instanceof RealmAdmissionError || sourceError instanceof RealmExtensionFormatError || sourceError instanceof SyncPlacementJournalError && sourceError.code === "checkpoint-pending") throw sourceError;
+  if (sourceError instanceof PlacementSourceBoundError && sourceError.bound) {
+    let retained = false;
+    if (home && project) try { retained = readRealmIntent(home, digest(project)) !== undefined; } catch { /* Keep the original bound if a retained intent is unreadable. */ }
+    const nextStep = retained && sourceError.bound.kind === "source-files"
+      && (sourceError.bound.limit === PLACEMENT_PROJECT_ENTRY_LIMIT || sourceError.bound.limit === PLACEMENT_REALM_LIMIT)
+      ? RETAINED_ADMISSION_BOUND_NEXT : sourceError.nextStep;
+    throw new RealmAdmissionError("bound", undefined, sourceError.bound, nextStep);
+  }
+  if (sourceError instanceof PlacementInventoryFenceError) fail(sourceError.causeClass);
+  if (sourceError instanceof Error && sourceError.message === "profile lock held by a live or unknown owner") fail("busy");
   return fail("metadata");
 }
 
@@ -131,6 +152,25 @@ function inForce(home: string, realm: string): boolean {
   catch { return false; }
 }
 
+/** Refuse a realm admission before any write when its prospective directory listing or realm count is over cap. */
+function assertAdmissionCapacity(home: string, project: string): void {
+  const directoryError = (error: unknown): unknown => error instanceof ProjectDirectoryBoundError
+    ? new PlacementSourceBoundError({ kind: error.kind, observed: error.observed, limit: error.limit }) : error;
+  let snapshot: ReturnType<typeof projectDirectorySnapshot>;
+  try { snapshot = projectDirectorySnapshot(join(home, "projects")); }
+  catch (error) { throw directoryError(error); }
+  const target = snapshot.entries.find(entry => entry.name === digest(project).slice(0, 16));
+  const entries = snapshot.entries.length + (target ? 0 : 1);
+  const realms = snapshot.entries.filter(entry => entry.hasGeneration).length + 1 + (target?.hasGeneration ? 0 : 1);
+  try { snapshot.assertUnchanged(); } catch (error) { throw directoryError(error); }
+  if (entries > PLACEMENT_PROJECT_ENTRY_LIMIT) {
+    throw new PlacementSourceBoundError({ kind: "source-files", observed: entries, limit: PLACEMENT_PROJECT_ENTRY_LIMIT });
+  }
+  if (realms > PLACEMENT_REALM_LIMIT) {
+    throw new PlacementSourceBoundError({ kind: "source-files", observed: realms, limit: PLACEMENT_REALM_LIMIT });
+  }
+}
+
 /** Every realm identity is a hash here, so only identifiers leave this module. */
 function inspectRealmAdmission(home: string, project: string, owner?: PlacementActivationOwner): RealmAdmissionPreview {
   const realm = digest(project), active = activeBinding(home), binding = realmBinding(active);
@@ -144,6 +184,7 @@ function inspectRealmAdmission(home: string, project: string, owner?: PlacementA
   const descriptor = readShardDescriptor(home, realm.slice(0, 16));
   if (descriptor && digest(descriptor.key) !== realm) return { realm, state: "unavailable" };
   const curated = descriptor !== undefined && existsSync(join(shardDir(home, descriptor.key), "generation.json"));
+  assertAdmissionCapacity(home, project);
   // Strict: an unattributed or torn chain is not something a preview or an intent may append over.
   let history: RealmExtensionHistory;
   try { history = readRealmExtensionHistory(home, binding, { allowEmptyLog: emptyLogAllowed(home, binding) }); } catch { return { realm, state: "unavailable" }; }
@@ -169,7 +210,7 @@ function inspectRealmAdmission(home: string, project: string, owner?: PlacementA
 export function previewRealmAdmission(homeInput: string, project: string): RealmAdmissionPreview {
   const home = realPath(homeInput);
   activeBinding(home); // a home without active placement keeps its own message instead of a metadata class
-  try { return inspectRealmAdmission(home, project); } catch (error) { return rethrow(error); }
+  try { return inspectRealmAdmission(home, project); } catch (error) { return rethrow(error, home, project); }
 }
 /** Person abandon preview: what a confirmed abandon would remove, and whether the append already committed. */
 export function planRealmAbandon(homeInput: string, project: string): RealmAbandonPlan {
@@ -268,10 +309,12 @@ export async function applyRealmAdmission(homeInput: string, project: string, op
         return { mode: "abandon" as const, state: "abandoned" as const, realm, sequence: intent.sequence, discarded,
           nextStep: "amem migrate --sync-placement --admit <project> --dry-run" };
       }, { surface: "admit" });
-    } catch (error) { return rethrow(error); }
+    } catch (error) { return rethrow(error, home, project); }
   }
   if (options.mode === "apply") assertNoPendingAdmission(home);
-  const planned = options.mode === "apply" ? inspectRealmAdmission(home, project) : undefined;
+  let planned: RealmAdmissionPreview | undefined;
+  try { planned = options.mode === "apply" ? inspectRealmAdmission(home, project) : undefined; }
+  catch (error) { return rethrow(error, home, project); }
   if (planned?.state === "already-admitted") return { mode: options.mode, state: "already-admitted", realm };
   if (planned?.state === "unavailable") fail("metadata");
   if (options.mode === "resume" && !readRealmIntent(home, realm)) {
@@ -323,6 +366,7 @@ export async function applyRealmAdmission(homeInput: string, project: string, op
       // A new realm's intent has no sourceHash; a partial proof cannot prove the original source snapshot after restart.
       if (options.mode === "resume" && frozen.mode === "new" && hasRealmProofStage(home, frozen)) fail("pending");
       current();
+      assertAdmissionCapacity(home, project);
       const created = ensureCuratedRealmMetadata(home, project, binding.generation, machineIdentity(home)).created;
       await options.checkpoint?.("after-metadata");
       const source = previewOwnedSyncPlacementSources(home, owner);
@@ -347,7 +391,7 @@ export async function applyRealmAdmission(homeInput: string, project: string, op
       clearRealmIntent(home, frozen, proof);
       return { mode: options.mode, state: "admitted" as const, realm, sequence: frozen.sequence, headHash: record.seal, created };
     }, { surface: "admit" });
-  } catch (error) { return rethrow(error); }
+  } catch (error) { return rethrow(error, home, project); }
 }
 function directories(home: string, projectPrefix: string): string[] {
   const realmDir = join(home, "projects", projectPrefix);

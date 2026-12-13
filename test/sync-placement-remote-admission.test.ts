@@ -40,6 +40,8 @@ test("remote-only realm is explicitly previewed and admitted without changing ex
     const dry = await invoke(["migrate", "--sync-placement", "--admit", target, "--from-remote", "--dry-run", "--json"]);
     const preview = JSON.parse(dry); expect(preview.state).toBe("preview"); expect(preview.omitted).toBe(0); expect(preview.remoteHead).toMatch(/^[a-f0-9]{40}$/);
     expect(preview.nextStep).toBe("amem migrate --sync-placement --admit <project> --from-remote --apply");
+    expect(preview.admissionNote).toBe("New store opens are refused while realm admission runs. A running hub using this memory home may need a restart after admission completes.");
+    expect(await invoke(["migrate", "--sync-placement", "--admit", target, "--from-remote", "--dry-run"])).toContain(preview.admissionNote);
     expect(dry).not.toContain(target); expect(dry).not.toContain(remote); expect(existsSync(join(project, "generation.json"))).toBe(false);
     const mcp = createMemoryMcp({ cwd: b.root, base: b.home, project: shared });
     const reader = openShardStore({ memoryDir: b.home, project: shared, deferPromotions: true });

@@ -631,7 +631,6 @@
   {"file":"src/memory/sync-placement-realm-discovery.ts","message":"Remote placement realm listing is unavailable or exceeds its bound; inspect the remote before continuing."},
   {"file":"src/memory/sync-placement-remote-adoption-format.ts","message":"Remote placement adoption evidence is invalid or exceeds its bound; retain it for inspection."},
   {"file":"src/memory/sync-placement-remote-materialization.ts","message":"Remote placement realm cannot be materialized from complete verified proof within the source bounds."},
-  {"file":"src/memory/sync-placement-writer-renewal.ts","message":""},
   {"file":"src/memory/sync-policy-inspection.ts","message":"metadata unavailable"},
   {"file":"src/memory/sync-policy-inspection.ts","message":"host policy unavailable"},
   {"file":"src/memory/sync-policy-inspection.ts","message":"policy unavailable"},

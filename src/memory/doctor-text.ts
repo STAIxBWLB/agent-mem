@@ -12,6 +12,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   duplicates: "duplicate notes", stale: "stale path references", candidates: "review candidates", capture: "capture per CLI", brief: "session brief",
   index: "index equals rebuild", readers: "reader leases", policy: "policy in effect", cadence: "ingest and sync cadence", drops: "recent capture drops",
   writers: "placement writers",
+  placementSource: "placement source inventory",
   spool: "pending hook spool",
   retiredIndexes: "retired index files",
   curatedLookup: "curated lookup freshness",
@@ -45,6 +46,10 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
     ({ text: "the hook spool is nearly full; capture is dropped when both tiers fill", next: [] }),
   "sync has failed repeatedly. Run amem sync to retry now.": () => ({ text: "sync has failed 3 or more times in a row", next: ["amem sync"] }),
   "no recent successful sync: run amem sync": () => ({ text: "no recent successful sync", next: ["amem sync"] }),
+  "placement source inventory is nearing its entry or realm limit": section => ({
+    text: `placement source inventory is nearing its bound (${section.entries} project entries${typeof section.realms === "number" ? `, ${section.realms} realms` : ", realm count unavailable"})`,
+    next: ["amem migrate --sync-placement --dry-run", "amem gc --empty-shards"],
+  }),
   "run amem review walk": section => ({ text: `${section.dueWithin7Days} candidates expire within 7 days`, next: ["amem review walk"] }),
 };
 /** Capture hints name a CLI; each maps to a finding and the commands for that CLI. */
@@ -76,6 +81,9 @@ export function writerFinding(section: Record<string, unknown>): Finding {
 
 function sectionFact(name: string, detail: Record<string, unknown>, now: number): string[] {
   if (name === "retiredIndexes") return retiredIndexLines(detail as unknown as RetiredIndexReport);
+  if (name === "placementSource") return typeof detail.entries === "number"
+    ? [`${detail.entries}${detail.entriesLowerBound ? "+ or more" : ""} of ${detail.entryLimit} project entries; ${typeof detail.realms === "number" ? detail.realms : "unknown"} of ${detail.realmLimit} realms`]
+    : [];
   if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
     ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
@@ -173,7 +181,11 @@ export function doctorText(report: DoctorReport, s: Style = PLAIN, opts: ReportT
         ? coverage.bySource.map(row => `${row.source}: ${row.withSession}/${row.total} (${(100 * row.share).toFixed(1)}%) over ${coverage.windowDays} days`)
         : [`no notes in the last ${coverage.windowDays} days`]
       : writerRefusal ? [] : sectionFact(name, detail, now);
+    const placementUnavailable = name === "placementSource" && status === "unavailable";
+    const nextStep = placementUnavailable && typeof section.nextStep === "string"
+      ? `; next: ${singleLine(section.nextStep)}` : "";
     const fact = writerRefusal ? `${section.cause} (${section.category} category); see Attention`
+      : placementUnavailable ? `${singleLine(reason ?? "project source inventory could not be checked")}${nextStep}`
       : [...facts, ...(reason ? [singleLine(reason)] : [])].join("; ") || (status === "ok" ? "nothing to report" : SECTION_TITLE[name]);
     return [{ state: status, name: name === "sessionCoverage" ? "sessions" : name, fact }];
   });

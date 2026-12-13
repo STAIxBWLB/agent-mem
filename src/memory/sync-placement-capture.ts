@@ -2,13 +2,14 @@ import type { PlacementPublicationSource } from "./sync-placement-publication-pl
 import { validatePlacementKey, type PlacementRealm } from "./sync-placement-journal-format.ts";
 import { types } from "node:util";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readFileSync, readSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readSync, type BigIntStats } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON, generationDescriptor, hashJSON, validateVaultLinkRow, type BoundProfile, type VaultLinkRow } from "./generation.ts";
 import { validatePlacementBaseV2, validatePlacementProfile, validatePlacementShards, PLACEMENT_PROFILE_SCHEMA } from "./sync-placement-format.ts";
 import { planSyncPlacementActivation, type SyncPlacementActivationContext, type SyncPlacementWriterAttestation } from "./sync-placement-plan.ts";
 import { readPublicPruneViewForActivation, PUBLIC_PRUNE_INTENT } from "./public-prune-view.ts";
 import { realPath, DENY_NAMES, DENY_SEGMENTS } from "./platform.ts";
+import { profileLockRefusal } from "./profile-lock-diagnostic.ts";
 import { loadAmemConfig } from "./config.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { SegmentReader, SegmentReadBudgetError, checkedEntry, completeLines } from "./bridge.ts";
@@ -27,18 +28,44 @@ import { SharedWriterRevisionError } from "./sync-placement-writer-revision-form
 import { inspectionBoundReceipt, type InspectionBound } from "./inspection-bound.ts";
 import { PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_SOURCE_MAX_ROWS } from "./sync-placement-bound.ts";
 import { cooperativeYield } from "./sync-placement-yield.ts";
+import { projectDirectorySnapshot, projectDirectorySourceFacts, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, ProjectDirectoryBoundError } from "./sync-placement-project-directories.ts";
 
 /** Home-wide source capture ceilings. Every file is read twice (bytes, then a stable recheck), so the read budget is 2x. */
 export const PLACEMENT_CAPTURE_MAX_SOURCE_BYTES = PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_CAPTURE_MAX_ROWS = PLACEMENT_SOURCE_MAX_ROWS;
 /** Source capture refusal before any effect. Code stays "bound" for existing callers; the message names the phase and bound. */
 export class PlacementSourceBoundError extends SyncPlacementJournalError {
+  readonly nextStep: string;
   constructor(readonly bound?: InspectionBound) {
     super("bound");
     const detail = bound ? `${bound.kind} bound (observed ${bound.observed}, limit ${bound.limit})` : "read bound";
-    this.message = `Sync placement source capture exceeds its supported ${detail}; no journal, marker or source was changed. This is not journal corruption; retain the inputs and report this bound.`
-      + (bound?.kind === "source-files" ? " Each project shard directory and the user realm hold at most 16 metadata objects, and the home at most 4096; no file was skipped to fit." : "");
+    this.nextStep = bound?.kind === "source-files" && bound.limit === PLACEMENT_PROJECT_ENTRY_LIMIT
+      ? "Review the project inventory, preview eligible empty shards with amem gc --empty-shards, then rerun amem migrate --sync-placement --dry-run; retain every other input."
+      : "Retain the inputs and request a reviewed chunked placement capture before retrying.";
+    const scope = bound?.kind !== "source-files" ? ""
+      : bound.limit === PLACEMENT_PROJECT_ENTRY_LIMIT ? ` The project-directory enumeration cap is ${PLACEMENT_PROJECT_ENTRY_LIMIT}; the realm bound remains 256.`
+      : bound.limit === 256 ? " The selected and captured realm inventory remains capped at 256."
+      : bound.limit === 16 ? " Each project shard and the user realm hold at most 16 metadata objects."
+      : bound.limit === 4096 ? " The home-wide metadata-object cap is 4096."
+      : "";
+    this.message = `Sync placement source capture exceeds its supported ${detail}; no journal, marker or source was changed. This is not journal corruption.${scope} ${this.nextStep}`;
     this.name = "PlacementSourceBoundError";
   }
+}
+
+/** A pending profile/public-prune operation blocks capture without changing the shared journal error code. */
+export class PlacementPendingSourceError extends SyncPlacementJournalError {
+  constructor(readonly nextStep: string) {
+    super("changed");
+    this.message = `Sync placement source capture is blocked by a pending operation. ${nextStep}`;
+    this.name = "PlacementPendingSourceError";
+  }
+}
+
+function pendingSourceError(home: string, name: "profile.lock" | typeof PUBLIC_PRUNE_INTENT): PlacementPendingSourceError {
+  const nextStep = name === "profile.lock"
+    ? profileLockRefusal(home) ?? "Wait for the operation holding the profile lock to finish, then rerun amem migrate --sync-placement --dry-run."
+    : "Resume the retained public-prune operation with amem migrate --public-prune-view --resume, then rerun amem migrate --sync-placement --dry-run.";
+  return new PlacementPendingSourceError(nextStep);
 }
 
 /** Host authentication/compatibility facts are re-read at every effect boundary, never inferred from a session marker. */
@@ -98,15 +125,15 @@ export const PLACEMENT_METADATA_OBJECTS_PER_SCOPE = 16;
 /** Whole-home safety cap on metadata objects; the 8 MiB metadata-bytes cap below bounds the metadata file bytes read. */
 export const PLACEMENT_METADATA_OBJECTS_TOTAL = 4096;
 /** ponytail: capture holds the whole home in memory, capped at 16 metadata objects per scope, 4096 and 8 MiB of
- * metadata across the home, 256 entries per listed directory (so at most 256 project shards and 256 selected
- * realms) and 64 MiB/20000 source rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
+ * metadata across the home, 2048 project directory entries, 256 captured/selected realms and 64 MiB/20000 source
+ * rows across all realms (#414 raised 8 MiB; a 23 MB/10,248-row home was refused).
  * #550 measured 250 activated realms (about 2,250 objects) at 257 ms and +15 MB RSS. Larger homes need a reviewed
  * chunked/streaming activation proof; no input is silently omitted at this ceiling. */
 function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRealm[], pending: readonly PlacementPendingSource[] = [], policyVersion?: string, ownerProof?: PlacementActivationCaptureProof, sourceOwner?:PlacementActivationOwner, retainReplaySegment?: RetainReplaySegment): Generator<void, PlacementSourcePreview, void> {
   let selection: PlacementRealm[] | undefined;
   if (selected !== undefined) {
     if (!Array.isArray(selected) || types.isProxy(selected)) fail();
-    if (selected.length > 256) throw new PlacementSourceBoundError({ kind: "source-files", limit: 256, observed: selected.length });
+    if (selected.length > PLACEMENT_REALM_LIMIT) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_REALM_LIMIT, observed: selected.length });
     const copied = memoryPolicySnapshot(selected); if (!copied) fail();
     selection = copied.map(realm => validatePlacementKey({ realm, id: "0".repeat(32), rowHash: "0".repeat(64) }).realm);
     if (!selection.length || new Set(selection.map(realm => canonicalJSON(realm))).size !== selection.length) fail();
@@ -172,25 +199,15 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
   const machine = json(join(home, "machine.json"));
   if (machine?.id !== base.shards.machine.id) fail();
   // An in-flight migration/prune is never accepted as a stable placement source.
-  for (const name of ["profile.lock", PUBLIC_PRUNE_INTENT]) {
+  for (const name of ["profile.lock", PUBLIC_PRUNE_INTENT] as const) {
     if (name === "profile.lock" && ownerProof) continue; // The module-private proof validated this exact live owner and sealed intent.
-    if(name==="profile.lock"&&sourceOwner){assertPlacementActivationOwner(sourceOwner,home);continue;}
-    if (lstatSync(join(home,name),{throwIfNoEntry:false})) fail();
+    if (name === "profile.lock" && sourceOwner) { assertPlacementActivationOwner(sourceOwner, home); continue; }
+    if (lstatSync(join(home, name), { throwIfNoEntry: false })) throw pendingSourceError(home, name);
   }
   const reader = new SegmentReader(2 * PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, { maxSourceBytes: PLACEMENT_CAPTURE_MAX_SOURCE_BYTES, maxRows: PLACEMENT_CAPTURE_MAX_ROWS });
   const rows = new Map<string, PlacementSourceRow>(), specialRows = new Map<string, PlacementSpecialSourceRow>(), sourceRowsByRealm = new Map<string, readonly PruneSourceRow[]>();
   const directories = [home], prefixes: PlacementPublicationSource[] = [];
   const realms: SyncPlacementActivationContext["realms"][number][] = [];
-  const listing = (dir: string, optional = false): string[] => {
-    const s = lstatSync(dir, { throwIfNoEntry: false });
-    if (!s) { if (!optional) fail(); facts.push([dir, null]); sourceChecks.push(() => {if(lstatSync(dir,{throwIfNoEntry:false}))fail();}); return []; }
-    directoryFact(dir); const listStamp = lstatSync(dir,{bigint:true});
-    sourceChecks.push(() => { if(!same(listStamp,lstatSync(dir,{bigint:true}))) fail(); });
-    const iterator = opendirSync(dir), names: string[] = [];
-    try { for (;;) { const item = iterator.readSync(); if (!item) break; if (names.length >= 256) throw new PlacementSourceBoundError({ kind: "source-files", limit: 256, observed: names.length + 1 }); names.push(item.name); } }
-    finally { iterator.closeSync(); }
-    names.sort(); facts.push([dir, names]); return names;
-  };
   const realm = function* (dir: string, identity: PlacementKey["realm"], project?: string): Generator<void, void, void> {
     directories.push(dir);
     const beforeFacts = facts.length; directoryFact(dir);
@@ -308,19 +325,31 @@ function* sourcePreviewSteps(homeInput: string, selected?: readonly PlacementRea
     realms.push({ ...identity, bindingHash });
   };
   if (!selection || selection.some(item => item.scope === "user")) { scopeObjects = 0; yield* realm(join(home, "user"), { scope: "user" }); }
-  for (const name of listing(join(home, "projects"), true)) {
+  const projectsDir = join(home, "projects");
+  let projectSnapshot: ReturnType<typeof projectDirectorySnapshot>;
+  try { projectSnapshot = projectDirectorySnapshot(projectsDir); }
+  catch (error) {
+    if (error instanceof ProjectDirectoryBoundError) throw new PlacementSourceBoundError({ kind: error.kind, limit: error.limit, observed: error.observed });
+    throw error;
+  }
+  facts.push(...projectDirectorySourceFacts(projectSnapshot));
+  sourceChecks.push(() => projectSnapshot.assertUnchanged());
+  const homeRealmCount = projectSnapshot.entries.filter(entry => entry.hasGeneration).length + 1;
+  if (homeRealmCount > PLACEMENT_REALM_LIMIT) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_REALM_LIMIT, observed: homeRealmCount });
+  for (const { name, dir, hasGeneration } of projectSnapshot.entries) {
     yield;
     if (!/^[a-f0-9]{16}$/.test(name)) fail();
     if (selection && !selection.some(item => item.scope === "project" && item.keyHash.slice(0,16) === name)) continue;
     scopeObjects = 0;
-    const dir = join(home, "projects", name), project = json(join(dir, "project.json"));
+    const project = json(join(dir, "project.json"));
     if (typeof project?.key !== "string" || shardKeyHash(project.key) !== name) fail();
     // Capture scaffolds are not curated realms, but their identity still binds this inventory.
-    if (!lstatSync(join(dir, "generation.json"), { throwIfNoEntry: false })) continue;
+    if (!hasGeneration) continue;
     const keyHash = digest(project.key);
     if (selection && !selection.some(item => item.scope === "project" && item.keyHash === keyHash)) fail();
     yield* realm(dir, { scope: "project", keyHash }, project.key);
   }
+  if (realms.length > PLACEMENT_REALM_LIMIT) throw new PlacementSourceBoundError({ kind: "source-files", limit: PLACEMENT_REALM_LIMIT, observed: realms.length });
   if (selection && realms.length !== selection.length) fail();
   const defaults = memoryPolicySnapshot({ names: DENY_NAMES, segments: DENY_SEGMENTS }); if (!defaults) fail();
   const configuration = loadAmemConfig(home).config;

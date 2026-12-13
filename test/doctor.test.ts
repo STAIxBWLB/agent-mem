@@ -19,6 +19,7 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import { PLACEMENT_PROJECT_ENTRY_WARNING_AT } from "../src/memory/sync-placement-project-directories.ts";
 import { readSetupWriterRoots } from "../src/setup.ts";
 
 const cleanup: (() => void)[] = [];
@@ -646,6 +647,68 @@ test("#453: doctor checks a valid placement home through a private snapshot with
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
+
+test("#863 S4: doctor warns when the project-entry inventory reaches its early warning threshold", async () => {
+  const r = rig();
+  const { createPlacementInspectionFixture } = await import("./fakes/sync-placement-inspection.ts");
+  const f = await createPlacementInspectionFixture({ project: r.project }); cleanup.push(f.close);
+  const projects = join(f.home, "projects"), names = new Set(readdirSync(projects));
+  for (let i = 0; names.size < PLACEMENT_PROJECT_ENTRY_WARNING_AT; i++) {
+    const name = `e${i.toString(16).padStart(15, "0")}`;
+    if (names.has(name)) continue;
+    mkdirSync(join(projects, name), { mode: 0o700 }); names.add(name);
+  }
+  const before = tree(f.home), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const json = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
+    expect(json.sections.placementSource).toMatchObject({ status: "attention", entries: PLACEMENT_PROJECT_ENTRY_WARNING_AT,
+      entryLimit: 2048, realms: 2, realmLimit: 256, hint: "placement source inventory is nearing its entry or realm limit" });
+    const human = await runCli(["doctor"], { cwd: r.cwd, env: {}, stdinTTY: false });
+    expect(human).toContain("placement source inventory is nearing its bound");
+    expect(human).toContain("amem migrate --sync-placement --dry-run");
+    expect(tree(f.home)).toEqual(before);
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
+
+test("#863 S4: doctor counts the user realm at both sides of the 80% realm warning boundary", async () => {
+  const { createPlacementInspectionFixture } = await import("./fakes/sync-placement-inspection.ts");
+  for (const [projectMarkers, expectedStatus] of [[203, "ok"], [204, "attention"]] as const) {
+    const r = rig(), f = await createPlacementInspectionFixture({ project: r.project }); cleanup.push(f.close);
+    const projects = join(f.home, "projects"), names = new Set(readdirSync(projects));
+    let markers = [...names].filter(name => existsSync(join(projects, name, "generation.json"))).length;
+    for (let i = 0; markers < projectMarkers; i++) {
+      const name = `e${i.toString(16).padStart(15, "0")}`;
+      if (names.has(name)) continue;
+      const dir = join(projects, name); mkdirSync(dir, { mode: 0o700 });
+      writeFileSync(join(dir, "generation.json"), "{}\n", { mode: 0o600 });
+      names.add(name); markers++;
+    }
+    const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+    try {
+      const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
+      expect(report.sections.placementSource).toMatchObject({ status: expectedStatus, entries: projectMarkers,
+        entryLimit: 2048, realms: projectMarkers + 1, realmLimit: 256 });
+    } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+  }
+});
+
+test("#863 S4: unavailable placement inventory shows its reason and next step without placeholder counts", async () => {
+  const r = rig();
+  const { createPlacementInspectionFixture } = await import("./fakes/sync-placement-inspection.ts");
+  const f = await createPlacementInspectionFixture({ project: r.project }); cleanup.push(f.close);
+  const marker = join(f.home, "projects", readdirSync(join(f.home, "projects"))[0]!, "generation.json");
+  rmSync(marker); symlinkSync(join(f.home, "machine.json"), marker);
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const json = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
+    expect(json.sections.placementSource).toMatchObject({ status: "unavailable", reason: "project source inventory could not be checked",
+      nextStep: expect.stringContaining("amem migrate --sync-placement --dry-run") });
+    const human = await runCli(["doctor"], { cwd: r.cwd, env: {}, stdinTTY: false });
+    expect(human).toContain("project source inventory could not be checked");
+    expect(human).toContain("next: Inspect the inventory with amem migrate --sync-placement --dry-run");
+    expect(human).not.toContain("undefined of undefined");
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
 
 test("#448: doctor checks an admitted realm through its private snapshot without changing the live home", async () => {
   const r = rig();

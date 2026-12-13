@@ -215,12 +215,13 @@ function resolveAdmissionProject(home: string, cwd: string, input: string): stri
   return input;
 }
 
+const REALM_ADMISSION_READ_NOTE = "New store opens are refused while realm admission runs. A running hub using this memory home may need a restart after admission completes.";
 function realmAdmissionDetail(result: { state: string; next?: { sequence: number; mode: "new" | "existing" }; sequence?: number; headHash?: string; created?: boolean; discarded?: number; discards?: number; staged?: number; nextStep?: string }): string {
   if (result.staged) return `; ${result.state === "abandoned" ? "removed" : "would remove"} ${result.staged} private intent stage(s), ${result.discarded ?? result.discards ?? 0} bytes${result.state === "abandoned" ? "" : "; rerun with --confirm"}`;
   if (result.state === "admitted") return `; appended record ${result.sequence} ${result.headHash}${result.created ? "; wrote the realm's empty curated metadata first" : ""}`;
   if (result.state === "already-admitted") return result.nextStep ? `; ${result.nextStep}` : "; the realm is already in the effective inventory and nothing was appended";
   if (result.state === "abandoned") return `; removed the retained intent for record ${result.sequence} and discarded ${result.discarded ?? 0} incomplete bytes`;
-  if (result.next) return `; would append record ${result.next.sequence} over the ${result.next.mode} realm's curated metadata; writes nothing until --apply`;
+  if (result.next) return `; would append record ${result.next.sequence} over the ${result.next.mode} realm's curated metadata; writes nothing until --apply; ${REALM_ADMISSION_READ_NOTE}`;
   if (result.state === "abandonable" || result.state === "retained") return `; would remove the retained intent for record ${result.sequence} and discard ${result.discards ?? result.discarded ?? 0} incomplete bytes; rerun with --confirm`;
   return result.nextStep ? `; ${result.nextStep}` : `; no change`;
 }
@@ -465,6 +466,20 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     }
     return output;
   }).catch(async (error: unknown) => {
+    const admissionModule = error instanceof Error && error.name === "RealmAdmissionError"
+      ? await import("./memory/sync-placement-realm-admission.ts") : undefined;
+    const admissionBound = !!admissionModule && error instanceof admissionModule.RealmAdmissionError && error.causeClass === "bound"
+      ? { bound: error.bound, nextStep: error.nextStep } : undefined;
+    const admissionPendingIntent = !!admissionModule && error instanceof admissionModule.RealmAdmissionError && error.causeClass === "pending-intent"
+      ? { nextStep: error.nextStep } : undefined;
+    if (admissionBound?.bound && admissionBound.nextStep && argv.includes("--json")) {
+      context.onExitCode?.(1);
+      return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "bound", bound: admissionBound.bound, nextStep: admissionBound.nextStep } }, null, 2);
+    }
+    if (admissionPendingIntent?.nextStep && argv.includes("--json")) {
+      context.onExitCode?.(1);
+      return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "pending-intent", nextStep: admissionPendingIntent.nextStep } }, null, 2);
+    }
     // Preserve the authoritative partial outcome, without exposing a cause or a withheld target.
     if (marked && error instanceof DecayApplyError) {
       let readable = false;
@@ -495,7 +510,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #578 Q3: a placement fence refusal is a fixed cause class and next step (no path, pid, row or project).
     if (marked && error instanceof Error && error.name === "PlacementInventoryFenceError" && error instanceof (await import("./memory/sync-placement-activation-locks.ts")).PlacementInventoryFenceError) throw new Error(error.message);
     if (marked && error instanceof Error && error.name === "RealmAdmissionError"
-      && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError && error.causeClass === "busy") throw new Error(error.message);
+      && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError
+      && (error.causeClass === "busy" || (error.causeClass === "bound" && error.bound !== undefined)
+        || (error.causeClass === "pending-intent" && error.nextStep !== undefined))) throw new Error(error.message);
     const recovery=marked?safeProfileLockMessage(error):undefined;if(recovery)throw new Error(recovery);
     // #520/#551: a placement refusal keeps its fixed data - the receipt case its target and remedy, every other case its
     // category, cause class and remedy - so a marked session prints that instead of the masked line. Every other placement
@@ -969,15 +986,17 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           const result = await remoteRealmAdmission(memoryHome(), project, { mode: options["--apply"] === true ? "apply" : options["--resume"] === true ? "resume" : options["--abandon"] === true ? "abandon" : "dry-run",
             ...(options["--confirm"] === true ? { confirm: true } : {}), ...(context.visibility ? { visibility: context.visibility } : {}) });
           if (result.state === "preview") result.nextStep = "amem migrate --sync-placement --admit <project> --from-remote --apply";
-          if (options["--json"] === true) return JSON.stringify(result, null, 2);
-          return `sync placement remote admission: ${result.state}; realm ${result.realm}${result.remoteHead ? `; remote head ${result.remoteHead}` : ""}${result.omitted !== undefined ? `; omitted ${result.omitted}` : ""}${result.nextStep ? `; next ${result.nextStep}` : ""}\n`;
+          const output = result.state === "preview" ? { ...result, admissionNote: REALM_ADMISSION_READ_NOTE } : result;
+          if (options["--json"] === true) return JSON.stringify(output, null, 2);
+          return `sync placement remote admission: ${result.state}; realm ${result.realm}${result.remoteHead ? `; remote head ${result.remoteHead}` : ""}${result.omitted !== undefined ? `; omitted ${result.omitted}` : ""}${result.nextStep ? `; next ${result.nextStep}` : ""}${result.state === "preview" ? `; ${REALM_ADMISSION_READ_NOTE}` : ""}\n`;
         }
         const result = options["--apply"] === true ? await applyRealmAdmission(memoryHome(), project, { mode: "apply" })
           : options["--resume"] === true ? await applyRealmAdmission(memoryHome(), project, { mode: "resume" })
           : options["--abandon"] === true ? options["--confirm"] === true ? await applyRealmAdmission(memoryHome(), project, { mode: "abandon", confirm: true })
             : planRealmAbandon(memoryHome(), project)
           : previewRealmAdmission(memoryHome(), project);
-        if (options["--json"] === true) return JSON.stringify(result, null, 2);
+        const output = "next" in result && result.next ? { ...result, admissionNote: REALM_ADMISSION_READ_NOTE } : result;
+        if (options["--json"] === true) return JSON.stringify(output, null, 2);
         // Identifiers and counts only: the named project key never reaches output.
         return `sync placement realm admission: ${result.state}; realm ${result.realm}${realmAdmissionDetail(result)}\n`;
       }
@@ -1829,7 +1848,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ? [`preview (nothing removed; add --confirm): ${result.candidates.length} empty shards idle over ${result.idleHours} h, ${bytes(result.candidates)} bytes`]
       : [`retired ${result.retired.length} empty shards (${bytes(result.retired)} bytes; deleted by a later --confirm once still empty), deleted ${result.removed.length} earlier retired shards (${bytes(result.removed)} bytes)`];
     for (const row of result.dryRun ? result.candidates : result.retired) lines.push(`  ${row.hash} ${row.bytes} bytes`);
-    for (const row of result.skipped) lines.push(`  kept ${row.hash}: ${row.reason}`);
+    for (const row of result.skipped) lines.push(`  kept ${row.hash}: ${row.reason}${row.nextStep ? `; next: ${row.nextStep}` : ""}`);
     if (result.dryRun && result.candidates.length) lines.push("next: amem gc --empty-shards --confirm");
     return lines.join("\n");
   }
