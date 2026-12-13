@@ -1,9 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { generationSyncLock } from "../src/memory/generation-sync.ts";
+import * as inventory from "../src/memory/sync-placement-inventory.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { readSyncStatus, SYNC_PROGRESS_DIR } from "../src/memory/sync-progress.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
@@ -72,4 +73,34 @@ test("#868 a failing telemetry sink changes neither the host sync result nor its
   const lock = generationSyncLock(root); expect(lock).toBeTruthy(); lock!();
   expect(readSyncStatus(f.home)).toEqual({ operations: [], malformed: 0 });
   expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
+}, 300_000);
+
+const sidecars = (home: string) => readdirSync(join(home, SYNC_PROGRESS_DIR)).filter(name => /^[a-f0-9]{16}\.json$/.test(name))
+  .map(name => JSON.parse(readFileSync(join(home, SYNC_PROGRESS_DIR, name), "utf8")) as { state: string; skipped?: string });
+
+test("#868 one busy host skip leaves exactly one terminal record", async () => {
+  const f = await inventoryFixture(1), remote = bareRemote();
+  expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
+  const before = sidecars(f.home).length;
+  const release = generationSyncLock(join(f.home, "shard-sync-placement")); if (!release) throw Error("fixture lock unavailable");
+  try { expect(await syncMemory(f.entry(), f.opts(remote))).toMatchObject({ skipped: "busy" }); } finally { release(); }
+  const after = sidecars(f.home);
+  expect(after).toHaveLength(before + 1);
+  expect(after.filter(row => row.skipped === "busy")).toHaveLength(1);
+  expect(after.some(row => row.state === "running")).toBe(false);
+}, 300_000);
+
+test("#868 a host inventory that returns early or throws still leaves a terminal record, never a running one", async () => {
+  const f = await inventoryFixture(1), remote = bareRemote();
+  const early = spyOn(inventory, "syncPlacementInventory").mockImplementation(async () =>
+    ({ ok: false, pushed: false, entries: 0, error: "checkpoint pending", failure: { cause: "checkpoint-pending" }, placementRealms: [] }));
+  try { expect(await syncMemory(f.entry(), f.opts(remote))).toMatchObject({ ok: false, failure: { cause: "checkpoint-pending" } }); }
+  finally { early.mockRestore(); }
+  const thrown = spyOn(inventory, "syncPlacementInventory").mockImplementation(async (_home, opts) => { opts.progress?.deferFinish(true); throw Error("fixture inventory failure"); });
+  try { await expect(syncMemory(f.entry(), f.opts(remote))).rejects.toThrow("fixture inventory failure"); }
+  finally { thrown.mockRestore(); }
+  const rows = sidecars(f.home);
+  expect(rows).toHaveLength(2);
+  expect(rows.every(row => row.state === "failed")).toBe(true);
+  expect(readSyncStatus(f.home).operations.some(op => op.state === "running")).toBe(false);
 }, 300_000);

@@ -321,18 +321,25 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
-    const result = await syncPlacementInventory(home, transportOptions, {
+    let result: Awaited<ReturnType<typeof syncPlacementInventory>> | undefined;
+    try {
+      result = await syncPlacementInventory(home, transportOptions, {
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
       publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets),
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
-    // The inventory reports the terminal state; an early inventory return still gets one here (a no-op otherwise).
-    if (hostProgress) {
-      if (result.skipped === "busy") hostProgress.skipBusy();
-      else if (result.ok) hostProgress.finish("succeeded");
-      else hostProgress.finish(opts.signal?.aborted ? "cancelled" : "failed", opts.signal?.aborted ? "cancelled" : "unavailable");
+    } finally {
+      // #868: always end the reporter this call created (never a caller's). The inventory normally reports the terminal
+      // state; an early return or a throw (which can leave finish deferred) still ends here. finish is a no-op once terminal.
+      if (hostProgress) {
+        hostProgress.deferFinish(false);
+        const aborted = opts.signal?.aborted === true;
+        if (result?.skipped === "busy") hostProgress.skipBusy();
+        else if (result?.ok) hostProgress.finish("succeeded");
+        else hostProgress.finish(aborted ? "cancelled" : "failed", aborted ? "cancelled" : "unavailable");
+      }
     }
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
