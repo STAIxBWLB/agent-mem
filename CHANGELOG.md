@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Marked `amem list --json` returns `{ entries, curatedUnavailable }` instead of an array when the bound project is outside the activated inventory. Refs #867.
 - MCP and SessionStart reads no longer create absent project shards. Work-list reads also retain access to existing aliased logs and detect a shard created by a later writer. Claude-mem imports page past skipped rows without creating a shard or cursor for an all-skipped source. Decay and vault-candidate reads retain shared notes from the user shard when the project shard is absent; confirmed decay applies there. Refs #863.
 
 ## 0.60.0
