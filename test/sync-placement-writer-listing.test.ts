@@ -6,6 +6,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, symli
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { renewSyncPlacementWriters } from "../src/memory/sync-placement-writer-renewal.ts";
 import { releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { measureSyncPlacementWriters, extractSyncPlacementWriterFailure } from "../src/memory/sync-placement-writers.ts";
@@ -146,8 +147,9 @@ test("#864 AC1/AC3: a proved hub release copy runs without changing sealed write
   expect(after.writers).toEqual(before.writers);
 
   const releaseListing=listPlacementWriters(f.base,root,{}, {measure:false});
-  expect(releaseListing.roots?.find(row=>row.root===root)).toMatchObject({class:"locally-admitted",suggested:false});
-  expect(releaseListing.suggestedRoots).toEqual([realPath(activationOwnRoot)]);
+  // The running copy stays in the suggestion (an explicit root list must carry it), yet alone asks for no renewal.
+  expect(releaseListing.roots?.find(row=>row.root===root)).toMatchObject({class:"locally-admitted",suggested:true});
+  expect(releaseListing.suggestedRoots).toEqual([realPath(activationOwnRoot),root].sort());
   expect(releaseListing.inventoryMatches).toBe(true);
   expect(previewActivePlacementWriters(f.base,root).matches).toBe(true);
 
@@ -590,3 +592,44 @@ test("#743: Codex ignores unrelated inline hooks and verifies inline amem comman
   live(true, suiteEntry, hook(entryA));
   expect(list().roots?.filter(row => row.class === "required").map(row => row.root)).toEqual([own, rootA].sort());
 });
+
+/** A verified agent-hub release copy (hub version differs from the amem version) with AGENTHUB_HOME and AMEM_HOME set. */
+function hubReleaseCopy(f: Awaited<ReturnType<typeof placementActivationFixture>>): string {
+  const hub = join(f.root, "agenthub"), digest = "e".repeat(64), release = join(hub, "releases", "0.62.0");
+  const root = writer(join(release, `source-${digest}`, "node_modules", "@staix", "agent-mem"), "0.59.0");
+  mkdirSync(join(release, "registry"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(release, "registry", "verified.json"), JSON.stringify({ digest }), { mode: 0o600 });
+  const prior = process.env.AGENTHUB_HOME, priorAmem = process.env.AMEM_HOME; process.env.AGENTHUB_HOME = hub; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AGENTHUB_HOME; else process.env.AGENTHUB_HOME = prior; if (priorAmem === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = priorAmem; });
+  return root;
+}
+
+test("#864 review: from a locally admitted running copy, a changed inventory root gets an applyCommand and the suggested list renews", async () => {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  const kept = writer(join(f.root, "kept writer"), "0.59.0");
+  await activateSyncPlacement({ ...f.options("apply"), ownRoot: activationOwnRoot, writerRoots: [activationOwnRoot, kept] });
+  const before = readEffectiveSyncPlacementWriters(f.base);
+  writeFileSync(join(kept, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.59.1" }), { mode: 0o644 });
+  // The renewal home floor, as a person's `amem formats raise` leaves it.
+  writeFileSync(join(f.base, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.22.0", since: "2026-11-06" }]) + "\n", { mode: 0o600 });
+  const root = hubReleaseCopy(f);
+  const listing = listPlacementWriters(f.base, root, {}, { measure: false });
+  expect(listing.suggestedRoots).toContain(root);
+  expect(listing.inventoryMatches).toBe(true);
+  const preview = await renewSyncPlacementWriters({ memoryDir: f.base, mode: "dry-run", writerRoots: [], ownRoot: root, authorize: () => true }) as { applyCommand?: string; writers: { missingCategories?: string[] } };
+  expect(preview.writers.missingCategories ?? []).not.toContain("running CLI");
+  expect(preview.applyCommand).toBeDefined();
+  expect(await renewSyncPlacementWriters({ memoryDir: f.base, mode: "apply", writerRoots: listing.suggestedRoots, ownRoot: root, authorize: () => true })).toBeDefined();
+  expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBeGreaterThan(before.revisionSequence);
+}, 300_000);
+
+test("#864 review: an absent inventory root whose removal is not strictly proven is not suggested", async () => {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  const parent = join(f.root, "parent"), lost = writer(join(parent, "lost writer"), "0.59.0");
+  await activateSyncPlacement({ ...f.options("apply"), ownRoot: activationOwnRoot, writerRoots: [activationOwnRoot, lost] });
+  rmSync(parent, { recursive: true }); writeFileSync(parent, "not a directory\n");
+  const listing = listPlacementWriters(f.base, activationOwnRoot, {}, { measure: false });
+  expect(listing.inventory.find(row => row.root === lost)?.state).toBe("missing");
+  expect(listing.suggestedRoots).not.toContain(lost);
+  expect(previewActivePlacementWriters(f.base, activationOwnRoot, listing.suggestedRoots).complete).toBe(true);
+}, 300_000);

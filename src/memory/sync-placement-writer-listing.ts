@@ -133,7 +133,8 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
   const running = { root: own, version: installVersion(own), inInventory: inventory.some(row => row.root === own) };
   const receipts = readSetupWriterLaunchers(home), { runningHosts, missingPreloads } = discoverHosts(own, discovery);
   const present = new Set<string>([own]);
-  for (const row of inventory) if (row.state !== "removed") {
+  // A missing row (absent, removal not strictly proven) is neither present nor suggested, as before #864.
+  for (const row of inventory) if (row.state === "present") {
     try { present.add(realPath(row.root)); } catch { present.add(row.root); }
   }
   for (const row of receipts) if (row.state === "present") present.add(realPath(row.root));
@@ -160,7 +161,8 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
     const newerInUse = !missingPreloads.has(root) && version !== null && [...evidence].some(([other, row]) => row.class !== "present-only" && row.class !== "unproven" && hostFamily(other) === family && versions.get(other) && newer(versions.get(other)!, version));
     note(root, newerInUse ? "present-only" : "unproven", newerInUse ? "superseded by a newer install of the same host in use" : "in the inventory; no process, PATH entry or receipt found");
   }
-  const suggestedRoots = [...present].filter(root => !["present-only", "locally-admitted"].includes(evidence.get(root)?.class ?? "")).sort();
+  // #864: the running CLI stays in the suggestion even when locally admitted: an explicit root list must still carry it.
+  const suggestedRoots = [...present].filter(root => root === own || !["present-only", "locally-admitted"].includes(evidence.get(root)?.class ?? "")).sort();
   const order = [...suggestedRoots, ...[...present].filter(root => !suggestedRoots.includes(root)).sort()];
   const roots: PlacementWriterRootRow[] = order.map(root => ({ root, version: versions.get(root) ?? null, class: evidence.get(root)!.class, evidence: evidence.get(root)!.evidence,
     suggested: suggestedRoots.includes(root), ...(options.measure === false ? {} : measuredSize(root)) }));
@@ -169,8 +171,10 @@ export function listPlacementWriters(home: string, ownRoot: string, discovery: P
     roots.push({ root: row.root, version: sealed?.version ?? null, class: "removed", evidence: ["absent under a readable canonical parent chain"], suggested: false });
   }
   const presentInventory = new Set(inventory.filter(row => row.state === "present").map(row => realPath(row.root)));
+  // A locally admitted running root outside the inventory does not by itself ask for a renewal (AC3).
+  const comparedRoots = suggestedRoots.filter(root => !(root === own && evidence.get(own)?.class === "locally-admitted" && !presentInventory.has(own)));
   const inventoryMatches = inventory.every(row => row.state === "present" || row.state === "removed")
-    && presentInventory.size === suggestedRoots.length && suggestedRoots.every(root => presentInventory.has(root));
+    && presentInventory.size === comparedRoots.length && comparedRoots.every(root => presentInventory.has(root));
   const limits = { files: SYNC_PLACEMENT_WRITER_LIMITS.files, bytes: SYNC_PLACEMENT_WRITER_LIMITS.bytes, entries: SYNC_PLACEMENT_WRITER_LIMITS["namespace-entries"] };
   return { schema: PLACEMENT_WRITERS_SCHEMA, inventory, running,
     ...(missingPreloads.size ? { missingPreloads: [...missingPreloads].map(([root, pid]) => ({ root, pid })) } : {}),
