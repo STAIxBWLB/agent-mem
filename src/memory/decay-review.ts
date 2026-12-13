@@ -67,7 +67,7 @@ function citedIds(project: string, aliases: readonly string[], counters: readonl
 /** Age/goal selection is independent of telemetry; retained positive citations may only exempt entries. */
 export function decayPreview(store: MemoryStore, project: string, options: DecayOptions = {}): DecayPlan {
   options.assertCurrent?.();
-  if (!project.trim() || store.profile.sharded && !store.profile.shardUser && store.profile.shardKey !== project) throw Error("decay project does not match the bound store");
+  if (!project.trim() || !store.projectScopeMatches(project)) throw Error("decay project does not match the bound store");
   const now = (options.now ?? Date.now)(), days = options.days ?? DECAY_DEFAULT_DAYS, cutoff = now - days * 86400_000;
   if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now) || !Number.isFinite(cutoff) || Math.abs(cutoff) > 8_640_000_000_000_000) throw Error("decay days are outside the supported range");
   const requested = options.ids === undefined ? undefined : idsOf(options.ids);

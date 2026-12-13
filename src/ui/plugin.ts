@@ -23,7 +23,7 @@ import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile, writeCaptureConfigFile } from "../memory/capture.ts";
 import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
-import { openCuratedForRead, requireShard } from "../memory/curated-read.ts";
+import { openCuratedForRead, openCuratedForReadExact, requireShard } from "../memory/curated-read.ts";
 import { applyDecay, assertExactDecayForget, decayPreview, DECAY_DEFAULT_DAYS, readDecayCounters } from "../memory/decay-review.ts";
 import { planGc, runGc } from "../memory/gc.ts";
 import { gcText } from "../memory/gc-text.ts";
@@ -437,7 +437,7 @@ export const plugin = {
         case "prune": {
           const project = projectArg(input), cutoff = str(input.cutoff);
           if (!cutoff) return { ok: false, error: "cutoff is required (UTC time)" };
-          const store = openCuratedForRead(base, project);
+          const store = openCuratedForReadExact(base, project);
           if (!store) return { ok: true, message: "No eligible notes" };
           try {
             const auth = { project, actor: ACTOR, authorize: () => true }, port = store.prunePort();

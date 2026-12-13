@@ -40,7 +40,7 @@ import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/
 import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
-import { openCuratedForRead } from "./memory/curated-read.ts";
+import { openCuratedForRead, openCuratedForReadExact } from "./memory/curated-read.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
@@ -1209,7 +1209,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     }
     const store = options["--user"] === true
       ? openShardStore({ memoryDir: memoryHome(), user: true, deferPromotions: true })
-      : curatedStore(project, { deferPromotions: true }, false);
+      : applying ? curatedStore(project, { deferPromotions: true }, false) : openCuratedForReadExact(memoryHome(), project);
+    if (!store) return options["--json"] ? JSON.stringify({ message: "No eligible notes" }, null, 2) : "No eligible notes";
     try {
       const auth = { project, actor, authorize: () => true };
       const port = store.prunePort();
@@ -1230,11 +1231,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (options["--confirm"] === true && options["--apply"] !== true) throw new Error("decay --confirm requires --apply");
     const { decayPreview, applyDecay, readDecayCounters, DECAY_DEFAULT_DAYS, assertExactDecayForget, unusedInjectionTargets } = await import("./memory/decay-review.ts");
     const project = boundProject(), base = memoryHome(), aliases = aliasedKeys(base, project);
-    const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
+    if (options["--propose"] === true && (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length)) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
+    const store = applying
+      ? curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" })
+      : openCuratedForRead(base, project);
+    if (!store) {
+      if (options["--propose"] === true) return options["--json"] ? JSON.stringify({ unusedInjection: 0 }) : "queued 0 unused-injection decay candidates; review with amem review list";
+      return options["--json"] ? JSON.stringify({ entries: [] }, null, 2)
+        : screenedReadPair("no eligible notes", reports.decayReportText({ kind: "empty" }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+    }
     try {
       const assertCurrent = commandBinding(store.profile.home, project);
       if (options["--propose"] === true) {
-        if (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
         const { readReviewSnapshot, REVIEW_DEFAULTS } = await import("./memory/review-targets.ts");
         const settings = loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review;
         const candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
@@ -1626,11 +1634,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
   }
   if (sub === "vault-candidates") {
-    const project = boundProject(), store = curatedStore(project, { deferPromotions: true });
+    const project = boundProject(), store = openCuratedForRead(memoryHome(), project);
     try {
-      const result = await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
+      const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
-    } finally { store.close(); }
+    } finally { store?.close(); }
   }
   if (sub === "eval") {
     // F13: read-only. A set with entries is scored against a throwaway store seeded with them (touches no memory home); one without scores the bound project's real entries.

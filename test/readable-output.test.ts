@@ -503,6 +503,8 @@ test("vault and migration previews remain available without person/TTY gates", a
   const h = home();
   expect(await readableCommand(h, ["vault-candidates"])).toBe(" amem Vault candidates  none");
   expect(await readableCommand(h, ["vault-candidates", "--json"], true)).toBe("[]");
+  // The reads above must not initialize a home; create the legacy identity explicitly for migration.
+  const initialized = new MemoryStore({ memoryDir: h.memory, deferPromotions: true }); initialized.close();
   await readableCommand(h, ["migrate", "--apply"], false);
   const previews: [string[], string][] = [
     [["migrate", "--dry-run"], " amem Migration  "],

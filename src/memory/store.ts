@@ -399,7 +399,7 @@ export class MemoryStore {
 
   /** Read-only project views, bounded before bodies or hashes; never promotes or authors a prune. */
   vaultEntries(project: string): VaultEntry[] {
-    if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
+    if (!project.trim() || !this.projectScopeMatches(project)) throw new Error("vault project does not match the bound store");
     this.withDeferredPromotions(() => this.ensureFresh());
     const views = this.views(false, { project, tier: "long", vaultOnly: true }).filter(view => view.project === project);
     const witnesses = new Map<string, string>();
@@ -418,7 +418,7 @@ export class MemoryStore {
   }
   vaultLinks(project: string): VaultLink[] {
     this.ensureFresh();
-    if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
+    if (!project.trim() || !this.projectScopeMatches(project)) throw new Error("vault project does not match the bound store");
     return [...this.scopeKeys(project).flatMap(key => this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(project) ?? []), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
   }
   /** Exact id/hash recheck under the existing mutation fence; never follows promoted/superseded aliases. */
@@ -641,6 +641,7 @@ export class MemoryStore {
         // Cache preparation cannot replace project admission with a user-only view.
         // The ordinary off-hook read may initialize a missing shard only where the source API permits it.
         if (sharded && !existsSync(join(shardDir(this.profile.home, project), "generation.json"))) continue;
+        // A reconciled alias-primary handle is never a cache target when its canonical shard is absent; the guard above skips that case.
         const reusable = opened && (!sharded || opened.profile.shardKey === project)
           && (aliases.length ? opened.reconcile?.canonical === project && opened.reconcile.aliases.join("\n") === aliases.join("\n") : !opened.reconcile);
         if (opened && !reusable && !openOnMiss) continue; // Explicit single-project preparation never retries with a second store.
@@ -1225,6 +1226,11 @@ export class MemoryStore {
   private readStores(): MemoryStore[] { return [this, ...(this.userOverlay ? [this.userOverlay] : []), ...this.aliasStores]; }
   /** #27: the keys a project filter covers: the project, and with a reconciled read every key aliased to it. */
   private scopeKeys(project: string): string[] { return this.reconcile && project === this.reconcile.canonical ? [project, ...this.reconcile.aliases] : [project]; }
+  /** Whether a project-scoped API may label this store's primary shard as `project`. */
+  projectScopeMatches(project: string): boolean {
+    if (!this.profile.sharded || this.profile.shardUser || this.profile.shardKey === project) return true;
+    return this.reconcile?.canonical === project && this.profile.shardKey !== undefined && this.reconcile.aliases.includes(this.profile.shardKey);
+  }
   private inScope(rowProject: string, project: string): boolean { return this.scopeKeys(project).includes(rowProject); }
   /** The key a row was written under. A reconciled read labels aliased rows with the canonical key, but every write that copies a row keeps its own key (#27). */
   private rawProject(view: View): string {
@@ -1657,7 +1663,7 @@ export class MemoryStore {
   }
   /** One lifecycle fold for a bounded exact-project set of useful intent-brief genres. */
   intentSnapshot(project: string, limit = 5000): { rows: View[]; truncated: boolean; assertCurrent(): void } {
-    if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw Error("invalid intent snapshot scope or limit");
+    if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || !this.projectScopeMatches(project)) throw Error("invalid intent snapshot scope or limit");
     return this.withStoreFences(stores => {
       const before = this.recallFingerprint(false);
       assertProjectActive(this.profile.home, project); this.prepareRecallRead(stores);
@@ -1681,7 +1687,7 @@ export class MemoryStore {
   /** Person historical recall over verified retained rows. Current removals always override past state. */
   recallState(project: string, options: RecallStateOptions = {}): RetainedRecallState {
     if ((options.history || options.asOf !== undefined) && options.person !== true) throw Error("historical recall requires authenticated person intent from the host");
-    if (!project.trim() || project.length > 400 || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw Error("recall project does not match the bound store");
+    if (!project.trim() || project.length > 400 || !this.projectScopeMatches(project)) throw Error("recall project does not match the bound store");
     const maximumRows = options.maxRows ?? 50_000, maximumBytes = options.maxBytes ?? 32 * 1024 * 1024, present = this.now();
     if (!Number.isSafeInteger(maximumRows) || maximumRows < 1 || maximumRows > 50_000 || !Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || maximumBytes > 32 * 1024 * 1024) throw Error("invalid retained recall budget");
     let time = present;
