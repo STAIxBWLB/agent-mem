@@ -114,9 +114,13 @@ export class SyncProgress {
       ...(outcomes.length ? { outcomes: outcomes.slice(0, MAX_REALM_OUTCOMES).map(item => ({ ...item })) } : {}), ...(outcomes.length > MAX_REALM_OUTCOMES || value.truncated ? { truncated: true } : {}) };
     this.work = this.aliveAt = this.now(); this.emit(true);
   }
-  /** #450: an inventory driver records all realm outcomes before the first terminal state is emitted. */
+  /**
+   * #450: an inventory driver records outcomes before the terminal state. Setting `deferred` to true starts a fresh
+   * attempt and discards a queued terminal from the superseded attempt.
+   */
   deferFinish(deferred: boolean): void {
     this.finishDeferred = deferred;
+    if (deferred) { this.pendingTerminal = undefined; return; }
     if (!deferred && this.pendingTerminal) {
       const pending = this.pendingTerminal; this.pendingTerminal = undefined;
       this.finishTerminal(pending.state, pending.cause, pending.category, pending.skipped);

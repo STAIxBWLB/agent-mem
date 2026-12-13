@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -7,6 +7,7 @@ import { generationSyncLock } from "../src/memory/generation-sync.ts";
 import * as checkpointStorage from "../src/memory/sync-placement-checkpoint-storage.ts";
 import * as inventory from "../src/memory/sync-placement-inventory.ts";
 import { syncMemory, type SyncResult } from "../src/memory/sync.ts";
+import { shardDir, userShardDir } from "../src/memory/shard.ts";
 import { readSyncStatus, SYNC_PROGRESS_DIR } from "../src/memory/sync-progress.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
@@ -102,7 +103,7 @@ test("#868 a failing telemetry sink changes neither the host sync result nor its
   expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
 }, 300_000);
 
-const sidecars = (home: string) => readdirSync(join(home, SYNC_PROGRESS_DIR)).filter(name => /^[a-f0-9]{16}\.json$/.test(name))
+const sidecars = (home: string) => (existsSync(join(home, SYNC_PROGRESS_DIR)) ? readdirSync(join(home, SYNC_PROGRESS_DIR)) : []).filter(name => /^[a-f0-9]{16}\.json$/.test(name))
   .map(name => JSON.parse(readFileSync(join(home, SYNC_PROGRESS_DIR, name), "utf8")) as { state: string; skipped?: string });
 
 test("#868 one busy host skip leaves exactly one terminal record", async () => {
@@ -140,4 +141,75 @@ test("#868 a throw after the host reporter exists leaves one failed record and n
   expect(rows).toHaveLength(1);
   expect(rows[0]!.state).toBe("failed");
   expect(readSyncStatus(f.home).operations.some(op => op.state === "running")).toBe(false);
+}, 300_000);
+
+test("#868 a successful checkpoint clears the first attempt's deferred failure", async () => {
+  const f = await inventoryFixture(1);
+  const bound: SyncResult = { ok: false, pushed: false, entries: 0, error: "bounded", failure: { cause: "bound" },
+    placementPublication: { outcome: "not-needed", withheld: 0, exported: 0, bound: { kind: "journal-objects" } } as unknown as SyncResult["placementPublication"] };
+  let attempts = 0;
+  const result = await inventory.syncPlacementInventory(f.home, {}, {
+    open: () => f.entry(), close: () => {},
+    publish: async (_primary, _targets, options) => {
+      attempts++;
+      options.progress?.phase("journal", "objects", 10);
+      if (attempts === 1) { options.progress?.finish("failed", "bound", "size-bound"); return bound; }
+      return { ok: true, pushed: true, entries: 0 };
+    },
+    checkpointOnBound: async () => ({ ok: true, window: 1, objectsBefore: 10, objectsAfter: 2 }),
+  });
+  expect(result).toMatchObject({ ok: true, checkpoint: { window: 1 } });
+  expect(attempts).toBe(2);
+  expect(sidecars(f.home)).toHaveLength(1);
+  expect(sidecars(f.home)[0]!.state).toBe("succeeded");
+}, 300_000);
+
+test("#868 a failed checkpoint retry records the retry failure", async () => {
+  const f = await inventoryFixture(1);
+  const bound: SyncResult = { ok: false, pushed: false, entries: 0, error: "bounded", failure: { cause: "bound" },
+    placementPublication: { outcome: "not-needed", withheld: 0, exported: 0, bound: { kind: "journal-objects" } } as unknown as SyncResult["placementPublication"] };
+  const retried: SyncResult = { ok: false, pushed: false, entries: 0, error: "remote failed", failure: { cause: "remote" } };
+  let attempts = 0;
+  const result = await inventory.syncPlacementInventory(f.home, {}, {
+    open: () => f.entry(), close: () => {},
+    publish: async (_primary, _targets, options) => {
+      attempts++;
+      options.progress?.phase("journal", "objects", 10);
+      if (attempts === 1) { options.progress?.finish("failed", "bound", "size-bound"); return bound; }
+      options.progress?.finish("failed", "unavailable", "remote"); return retried;
+    },
+    checkpointOnBound: async () => ({ ok: true, window: 1, objectsBefore: 10, objectsAfter: 2 }),
+  });
+  expect(result).toMatchObject({ ok: false, failure: { cause: "remote" } });
+  expect(attempts).toBe(2);
+  expect(sidecars(f.home)).toHaveLength(1);
+  expect(sidecars(f.home)[0]).toMatchObject({ state: "failed", cause: "unavailable", category: "remote" });
+}, 300_000);
+
+test("#868 a refused checkpoint retains the first attempt failure", async () => {
+  const f = await inventoryFixture(1);
+  const bound: SyncResult = { ok: false, pushed: false, entries: 0, error: "bounded", failure: { cause: "bound" },
+    placementPublication: { outcome: "not-needed", withheld: 0, exported: 0, bound: { kind: "journal-objects" } } as unknown as SyncResult["placementPublication"] };
+  const result = await inventory.syncPlacementInventory(f.home, {}, {
+    open: () => f.entry(), close: () => {},
+    publish: async (_primary, _targets, options) => { options.progress?.phase("journal", "objects", 10); options.progress?.finish("failed", "bound", "size-bound"); return bound; },
+    checkpointOnBound: async () => ({ ok: false, cause: "fence", message: "refused" }),
+  });
+  expect(result).toMatchObject({ ok: false, failure: { cause: "checkpoint-refused" } });
+  expect(sidecars(f.home)).toHaveLength(1);
+  expect(sidecars(f.home)[0]).toMatchObject({ state: "failed", cause: "bound", category: "size-bound" });
+}, 300_000);
+
+test("#868 a successful host run with only not-local realms still records success", async () => {
+  const f = await inventoryFixture(1);
+  rmSync(join(userShardDir(f.home), "generation.json"));
+  for (const project of f.projects) rmSync(join(shardDir(f.home, project), "generation.json"));
+  expect(existsSync(join(f.home, SYNC_PROGRESS_DIR))).toBe(false);
+  const result = await inventory.syncPlacementInventory(f.home, {}, {
+    open: () => { throw Error("no local realm should be opened"); }, close: () => {},
+    publish: async () => { throw Error("there should be no publication"); },
+  });
+  expect(result).toMatchObject({ ok: true, pushed: false });
+  expect(sidecars(f.home)).toHaveLength(1);
+  expect(sidecars(f.home)[0]!.state).toBe("succeeded");
 }, 300_000);

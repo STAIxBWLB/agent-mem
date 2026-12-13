@@ -153,7 +153,7 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     try {
       const sidecar = syncProgressSidecar(home); let armed = false;
       opts.progress = new SyncProgress({ sink: snapshot => {
-        if (!armed && snapshot.phase === "writer-verification" && snapshot.skipped !== "busy") return;
+        if (!armed && snapshot.phase === "writer-verification" && snapshot.skipped !== "busy" && snapshot.state !== "succeeded") return;
         armed = true; sidecar(snapshot);
       } });
     } catch { /* telemetry never fails the sync */ }
@@ -194,7 +194,12 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     if (!result.ok && !checkpointTried && ports.checkpointOnBound && result.placementPublication?.bound?.kind === "journal-objects") {
       checkpointTried = true;
       const ran = await ports.checkpointOnBound();
-      if (ran.ok) { checkpoint = { window: ran.window, objectsBefore: ran.objectsBefore, objectsAfter: ran.objectsAfter }; result = await attempt(batch); }
+      if (ran.ok) {
+        // The checkpoint makes a successful retry a new attempt; discard only the superseded failure, while keeping
+        // terminal deferral so the retry can report its own failure after inventory outcomes are complete.
+        progress?.deferFinish(true);
+        checkpoint = { window: ran.window, objectsBefore: ran.objectsBefore, objectsAfter: ran.objectsAfter }; result = await attempt(batch);
+      }
       else result = { ...result, error: [result.error, ran.message].filter(Boolean).join(" "), failure: { cause: "checkpoint-refused" } };
     }
     results.push(result);
