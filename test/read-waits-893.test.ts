@@ -226,3 +226,22 @@ test("#893 review round 2: review list --json spends one read budget across the 
   expect(r.ms).toBeLessThan(SLOW_ADMISSION_MS + 250);
   if (!r.ok) expect(r.out).toContain("[cause: read_busy]");
 }, 120_000);
+
+test("#893 review round 3: once the session has opened candidates.db, an allowed receipt under a lock still does not wait", async () => {
+  const h = await home();
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project });
+  try {
+    // One proposal opens the session's candidate store with the default wait.
+    await mcp.tools.amem_remember!({ text: "a first proposal that opens the candidate store" });
+    const value = await mcp.tools.amem_search({ query: "inventory", limit: 1 });
+    expect(JSON.stringify(value)).toContain("inventory");
+    const release = h.hold(join(h.f.home, "candidates.db"));
+    const started = performance.now();
+    try { mcp.onEmitted("amem_search", 1, value); } finally { release(); }
+    expect(performance.now() - started).toBeLessThan(250);
+    const c = new CandidateStore({ memoryDir: h.f.home });
+    try { expect(c.counters(h.project)).toEqual([]); } finally { c.close(); }
+    const proposed = await mcp.tools.amem_remember!({ text: "a proposal after the lock was released" }) as { id: string };
+    expect(proposed.id).toMatch(/^[a-f0-9]{64}$/);
+  } finally { mcp.close(); }
+}, 120_000);
