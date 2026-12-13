@@ -84,13 +84,13 @@ const IMPORT_FENCE_ROOTS = ["shard-sync-placement", "shard-sync"] as const;
 function assertRegularFence(file: string): void {
   for (const suffix of ["", "-wal", "-shm", "-journal"]) {
     const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
-    if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw new Error("import fence is not a regular file");
+    if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw new Error(/* refusal-by-design: operator-knowledge a replaced lock file needs the person to inspect the transport root */ "import fence is not a regular file");
   }
 }
 /** Writer side: BEGIN EXCLUSIVE, waiting out short reader probes; undefined when it cannot be taken in time. */
 export function acquireImportFence(transportRoot: string, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS): (() => void) | undefined {
   const file = join(transportRoot, IMPORT_FENCE_FILE);
-  if (!existsSync(transportRoot)) throw new Error("import fence transport root unavailable");
+  if (!existsSync(transportRoot)) throw new Error(/* refusal-by-design: operator-knowledge a caller programming error: the transport root exists before any import */ "import fence transport root unavailable");
   assertRegularFence(file);
   const db = new Database(file, { create: true });
   try {
