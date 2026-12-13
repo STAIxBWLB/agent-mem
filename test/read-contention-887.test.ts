@@ -8,7 +8,7 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
-import { failureText } from "../src/mcp-session.ts";
+import { failureText, MCP_WRITE_BUSY_MESSAGE } from "../src/mcp-session.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireImportFence, acquireMutation } from "../src/memory/mutation.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
@@ -149,4 +149,18 @@ test("#887: review list --json opens its overlap store within the budget and ans
     const r = await h.cli(["review", "list", "--json"], false);
     expect(r).toMatchObject({ ok: false, out: RECALL_BUSY_MESSAGE }); expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
   } finally { unlock(); }
+}, 120_000);
+
+test("#887: an MCP write that hits a locked candidates.db says nothing was stored, never the read_busy text", async () => {
+  const h = await home();
+  { const sidecar = new CandidateStore({ memoryDir: h.f.home }); sidecar.close(); }
+  // The session is open first; the write tool then meets the lock (a lock while the session opens is a read's, read_busy).
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project });
+  const db = new Database(join(h.f.home, "candidates.db")); db.run("BEGIN IMMEDIATE");
+  let text: string | undefined;
+  try { await mcp.tools.amem_remember({ text: "a finding written while the candidate store is locked" }); }
+  catch (error) { text = failureText(error) ?? (error as Error).message; }
+  finally { db.run("ROLLBACK"); db.close(); mcp.close(); }
+  expect(text).not.toBe(RECALL_BUSY_MESSAGE);
+  expect(text).toBe(MCP_WRITE_BUSY_MESSAGE);
 }, 120_000);

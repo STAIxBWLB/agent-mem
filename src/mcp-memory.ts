@@ -26,7 +26,7 @@ import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from 
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, READ_BUDGET_MS, RecallBusyError, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { MemoryStore, READ_BUDGET_MS, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -596,7 +596,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const ended = window === undefined ? undefined : peaks.end(window); window = undefined;
           if (ended?.peakKB !== undefined && (ended.raised || ended.shared)) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: `failed:${name}`, wallMs: performance.now() - started, rssMB: ended.peakKB / 1024, peakRaised: ended.raised, ...(ended.shared ? { shared: true } : {}) }]);
         } catch { /* observational only */ }
-        throw error;
+        // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
+        throw readContention(error) ?? error;
       }
     };
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
@@ -622,7 +623,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       };
     }
     return { tools: exposed, close, onEmitted };
-  } catch (error) { close(); throw error; }
+  // #887: construction only opens stores to read them; a lock here stored nothing and is read_busy.
+  } catch (error) { close(); throw readContention(error) ?? error; }
 }
 
 /** Build only from screened project rows; even an absent starting node does not leak its label. */

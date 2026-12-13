@@ -7,7 +7,7 @@ import { resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { withMemorySessionPlatform } from "./memory/platform.ts";
 import { PlacementRealmRefusal } from "./memory/shard.ts";
-import { RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
+import { RECALL_BUSY_MESSAGE, RecallBusyError, readContention } from "./memory/store.ts";
 import { createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
 import { MCP_TOOLS, type ContextualMcpOptions, type McpOptions } from "./mcp.ts";
 
@@ -42,11 +42,16 @@ function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
   });
 }
 
+/** #887: a non-read tool (a write, or a work-state or capacity call) that met a locked store; it states that nothing was stored. */
+export const MCP_WRITE_BUSY_MESSAGE = "Memory is busy: another process holds a store this call needs, and nothing was stored. Retry in a moment.";
+
 export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
   if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
-  // #887: the one MCP contention decision, from positive evidence only (store.ts readContention).
-  if (readContention(error)) return RECALL_BUSY_MESSAGE;
+  // #887: the one MCP contention decision, from positive evidence only (store.ts readContention). The read tools'
+  // wrapper turns a lock into RecallBusyError; any other tool that meets a lock gets the text that nothing was stored.
+  if (error instanceof RecallBusyError) return RECALL_BUSY_MESSAGE;
+  if (readContention(error)) return MCP_WRITE_BUSY_MESSAGE;
   if (error instanceof SessionCapacityError) return "MCP backend is closing or at capacity. Retry when the backend is available.";
 };
 
