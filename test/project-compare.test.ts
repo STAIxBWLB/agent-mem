@@ -1,13 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { appendAlias } from "../src/memory/aliases.ts";
+import { aliasLogPath, appendAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
-import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { appendLifecycle, lifecyclePath } from "../src/memory/lifecycle.ts";
 import { compareProjectKeys, type ProjectKeyComparison } from "../src/memory/project-compare.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -83,6 +83,7 @@ test("reused names and unrelated repositories are never joined by inference", as
   const lonely = h.compare("github.com/alice/tool", "github.com/carol/tool");
   expect(lonely.new).toMatchObject({ folder: false, curated: "absent", capture: "absent" });
   expect(lstatSync(shardDir(h.base, "github.com/carol/tool"), { throwIfNoEntry: false })).toBeUndefined();
+  expect(lonely.outcome).toBe("unknown-key"); expect(lonely.next.commands).toEqual([]); expect(lonely.effect).toContain("The new key github.com/carol/tool");
 });
 
 test("old key already has aliases: remove, join, then re-add each onto the new key", async () => {
@@ -170,3 +171,60 @@ test("placement membership comes from the active realm inventory, by key hash", 
     expect(readdirSync(f.home).sort().join("\n")).toBe(before);
   } finally { closeInventoryFixtures(); }
 }, 120_000);
+
+const retry = `amem alias compare ${OLD} ${NEW}`;
+const removeIndexes = (dir: string) => { for (const name of readdirSync(dir)) if (/^index.*\.db(-wal|-shm|-journal)?$/.test(name)) rmSync(join(dir, name)); };
+
+test("#1 a folder with curated notes but no current index cannot decide; an old index file never decides the count", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1); h.capture(NEW, 1);
+  const dir = shardDir(h.base, NEW), current = join(dir, indexFileName(false));
+  copyFileSync(current, join(h.root, "kept-index.db")); removeIndexes(dir);
+  let c = h.compare(OLD, NEW);
+  expect(c).toMatchObject({ outcome: "cannot-decide", new: { curated: "unavailable" } });
+  expect(c.next.commands).toEqual([retry]); expect(c.next.reason).toContain("ordinary read");
+  // #3: an index of another version or prune format left in the folder is not the active profile's index.
+  copyFileSync(join(h.root, "kept-index.db"), join(dir, indexFileName(true))); copyFileSync(join(h.root, "kept-index.db"), join(dir, "index.db"));
+  c = h.compare(OLD, NEW);
+  expect(c).toMatchObject({ outcome: "cannot-decide", new: { curated: "unavailable" } });
+});
+
+test("#2 one unknown or mistyped key gets unknown-key and no alias add", async () => {
+  const h = await home(); h.curated(OLD, 1);
+  const c = h.compare(OLD, "github.com/acme/new-nmae");
+  expect(c.outcome).toBe("unknown-key"); expect(c.next.commands).toEqual([]); expect(c.effect).toContain("The new key github.com/acme/new-nmae");
+  const d = h.compare("github.com/acme/old-nmae", OLD);
+  expect(d.outcome).toBe("unknown-key"); expect(d.effect).toContain("The old key github.com/acme/old-nmae");
+});
+
+test("#4 an unreadable alias log, lifecycle log or project folder cannot decide", async () => {
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
+  appendAlias(h.base, { alias: "github.com/acme/older", key: OLD, actor: "person", machine: "m" });
+  h.curated("github.com/acme/elsewhere", 1); appendLifecycle(h.base, { op: "archive", key: "github.com/acme/elsewhere", actor: "person", machine: "m" });
+  for (const [file, label] of [[aliasLogPath(h.base), "alias log"], [lifecyclePath(h.base), "lifecycle log"], [join(h.base, "projects"), "old folder"]] as const) {
+    chmodSync(file, 0);
+    try {
+      const c = compareProjectKeys(h.base, OLD, NEW);
+      expect(c.outcome).toBe("cannot-decide"); expect(c.effect).toContain(label); expect(c.next.commands).toEqual([retry]);
+    } finally { chmodSync(file, lstatSync(file).isDirectory() ? 0o700 : 0o600); }
+  }
+  expect(h.compare(OLD, NEW).outcome).toBe("old-has-aliases");
+});
+
+test("#5 a leftover capture -wal never blocks the decision; it shows unavailable and stays present", async () => {
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
+  const machines = join(shardDir(h.base, NEW), "machine"), db = new Database(join(machines, readdirSync(machines)[0]!, "capture.db"));
+  db.run("PRAGMA wal_autocheckpoint = 0"); db.run("CREATE TABLE leftover_871(x)");
+  try {
+    const c = h.compare(OLD, NEW);
+    expect(c.new.capture).toBe("unavailable");
+    expect(c.outcome).toBe("alias-ready"); expect(c.next.commands).toEqual([add]); expect(c.effect).toContain("capture count could not be read");
+    expect(h.compare(OLD, "github.com/acme/absent").outcome).toBe("unknown-key");
+  } finally { db.run("DROP TABLE leftover_871"); db.close(); }
+});
+
+test("nits: an archived side is reported before old-has-aliases; typed keys are trimmed", async () => {
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
+  appendAlias(h.base, { alias: "github.com/acme/older", key: OLD, actor: "person", machine: "m" });
+  appendLifecycle(h.base, { op: "archive", key: OLD, actor: "person", machine: "m" });
+  expect(h.compare(` ${OLD} `, `${NEW}\n`)).toMatchObject({ outcome: "archived", old: { key: OLD }, new: { key: NEW } });
+});

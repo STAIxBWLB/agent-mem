@@ -6,12 +6,13 @@
  */
 import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { lstatSync, readdirSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { aliasedKeys, effectiveAliases } from "./aliases.ts";
+import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
 import { indexFileName } from "./index-file.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
+import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
+import { readSelector } from "./generation.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
 import { shardDir } from "./shard.ts";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
@@ -76,18 +77,29 @@ function countIn(file: string, sql: string, ...params: string[]): CompareCount {
   finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
-/** Curated project notes of `key`: its shard's own index, else a shared-v1 home's single index (as roots.ts curatedCount). */
+/** Curated source a shard folder holds: its generation markers or a log/local segment directory. */
+function curatedSource(dir: string): boolean {
+  return ["generation.json", "generation-seal.json", "log", "local"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false }) !== undefined);
+}
+/**
+ * Curated project notes of `key`, counted as the catalog does (catalog.ts curatedCount): the index of the version and prune
+ * format the active profile uses, excluding generation targets in the foreign prune format. A folder that holds curated
+ * source but no current index is unavailable, never absent: its notes exist and only an ordinary read rebuilds the index.
+ * A shared-v1 home (no shards.json) counts its single home index.
+ */
 function curatedOf(home: string, key: string): CompareCount {
-  const sql = "SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?";
-  let seen: CompareCount = "absent", sharded: boolean;
-  try { sharded = lstatSync(join(home, "shards.json"), { throwIfNoEntry: false }) !== undefined; } catch { return "unavailable"; }
-  // A sharded home's own index is retained legacy state, not this key's notes: only a shared-v1 home falls back to it.
-  for (const file of [indexFileName(false), indexFileName(true)].flatMap(name => [join(shardDir(home, key), name), ...(sharded ? [] : [join(home, name)])])) {
-    const count = countIn(file, sql, key);
-    if (typeof count === "number") return count;
-    if (count === "unavailable") seen = "unavailable";
-  }
-  return seen;
+  const base = "SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?";
+  try {
+    if (!lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) {
+      for (const name of [indexFileName(false), indexFileName(true)]) { const count = countIn(join(home, name), base, key); if (count !== "absent") return count; }
+      return "absent";
+    }
+    const selected = readSelector(home).selector as { schema?: unknown; foreignPruneFormat?: unknown } | undefined;
+    const foreign = (selected?.schema === "agent-mem.profile/v2" || selected?.schema === "agent-mem.profile/v3") && !!selected.foreignPruneFormat;
+    const dir = shardDir(home, key), count = countIn(join(dir, indexFileName(foreign)), base + (foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : ""), key);
+    if (count !== "absent") return count;
+    return lstatSync(dir, { throwIfNoEntry: false }) && curatedSource(dir) ? "unavailable" : "absent";
+  } catch { return "unavailable"; }
 }
 
 /** Capture rows of `key` across its machine scopes; absent when it has none, unavailable when any could not be read. */
@@ -127,15 +139,29 @@ const removeCommand = (key: string) => `amem alias remove ${shellWord(key)}`;
 const compareCommand = (a: string, b: string) => `amem alias compare ${shellWord(a)} ${shellWord(b)}`;
 const has = (count: CompareCount) => typeof count === "number" && count > 0;
 
-export function compareProjectKeys(home: string, oldKey: string, newKey: string): ProjectKeyComparison {
-  const aliases = effectiveAliases(home), own = lifecycleStates(home), state = lifecycleResolver(home), placement = placementReader(home);
-  const side = (key: string): ProjectKeySide => {
+/** A log the decision depends on: absent is fine (no ops), present but unreadable is not. */
+function logReadable(file: string): boolean {
+  try { if (!lstatSync(file, { throwIfNoEntry: false })) return true; closeSync(openSync(file, "r")); return true; } catch { return false; }
+}
+
+export function compareProjectKeys(home: string, oldInput: string, newInput: string): ProjectKeyComparison {
+  const oldKey = oldInput.trim(), newKey = newInput.trim(), add = aliasCommandFor(oldKey, newKey), retry = compareCommand(oldKey, newKey);
+  // Evidence that could not be read is named and blocks advice; it is never read as "none".
+  const unreadable: string[] = [];
+  if (!logReadable(aliasLogPath(home))) unreadable.push("alias log");
+  let own = new Map<string, LifecycleState>(), state: (key: string) => LifecycleState = () => "active";
+  try { own = lifecycleStates(home); state = lifecycleResolver(home); } catch { unreadable.push("lifecycle log"); }
+  const aliases = effectiveAliases(home), placement = placementReader(home);
+  const side = (key: string, label: string): ProjectKeySide => {
     let folder = false;
-    try { folder = lstatSync(shardDir(home, key), { throwIfNoEntry: false })?.isDirectory() === true; } catch { folder = false; }
-    return { key, canonical: aliases.get(key) ?? key, aliasesIn: aliasedKeys(home, key), folder, ownState: own.get(key) ?? "active", state: state(key),
+    try { folder = lstatSync(shardDir(home, key), { throwIfNoEntry: false })?.isDirectory() === true; } catch { unreadable.push(`${label} folder`); }
+    const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: aliasedKeys(home, key), folder, ownState: own.get(key) ?? "active", state: state(key),
       placement: placement(key), curated: curatedOf(home, key), capture: captureOf(home, key) };
+    if (result.placement === "unavailable") unreadable.push(`${label} placement`);
+    if (result.curated === "unavailable") unreadable.push(`${label} curated index`);
+    return result;
   };
-  const a = side(oldKey), b = side(newKey), joined = a.canonical === b.canonical;
+  const a = side(oldKey, "old"), b = side(newKey, "new"), joined = a.canonical === b.canonical;
   const conflicts: string[] = [];
   if (oldKey === newKey) conflicts.push("same-key");
   if (b.canonical !== newKey) conflicts.push("target-is-alias");
@@ -145,12 +171,16 @@ export function compareProjectKeys(home: string, oldKey: string, newKey: string)
   for (const s of [a, b]) if (s.state === "archived") conflicts.push(`archived-side:${s === a ? "old" : "new"}`);
   const result = (outcome: CompareOutcome, effect: string, reason: string, commands: string[] = []): ProjectKeyComparison =>
     ({ old: a, new: b, joined, outcome, conflicts, effect, next: { commands, reason } });
-  const add = aliasCommandFor(oldKey, newKey);
+  const realm = (s: ProjectKeySide) => has(s.curated) || s.placement === "admitted";
+  const twoRealms = "An alias joins recall on this machine only: both realms keep syncing separately, and no rows are merged or moved.";
 
   if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
-  const unreadable = [a, b].some(s => s.placement === "unavailable" || s.curated === "unavailable" || s.capture === "unavailable");
-  if (unreadable) return result("cannot-decide", "Some evidence could not be read now (a writer may be mid-change), so no join advice is given.",
-    "Retry after running syncs and writers finish; if it persists, run amem doctor.", [compareCommand(oldKey, newKey)]);
+  if (unreadable.length) {
+    const index = unreadable.some(item => item.endsWith("curated index"));
+    return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
+      index ? "A project folder holds curated notes but no current readable index: open that project with an ordinary read (for example amem list --limit 1 in its checkout), then compare again."
+        : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
+  }
   if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
     "No join is possible; keep the keys apart.");
   if (joined) return result("already-joined", "Recall of either key already covers both through the existing alias; sync is unchanged.", "Nothing to do.");
@@ -158,23 +188,25 @@ export function compareProjectKeys(home: string, oldKey: string, newKey: string)
     "Compare the old key's canonical key with the new key instead, then decide.", [compareCommand(a.canonical, newKey)]);
   if (b.canonical !== newKey) return result("target-is-alias", `The new key is an alias of ${b.canonical}; an alias cannot target another alias.`,
     "Compare against the new key's canonical key.", [compareCommand(oldKey, b.canonical)]);
-  if (a.aliasesIn.length) return result("old-has-aliases", "Keys already alias onto the old key, and an alias target cannot become an alias, so amem alias add is refused until they are moved.",
-    "Manual reconciliation: remove each alias onto the old key, join the old key, then alias each removed key onto the new key again.",
-    [...a.aliasesIn.map(removeCommand), add, ...a.aliasesIn.map(key => aliasCommandFor(key, newKey))]);
+  // An unreadable capture database still shows the key exists.
+  const present = (s: ProjectKeySide) => s.folder || has(s.curated) || s.capture === "unavailable" || has(s.capture) || s.placement === "admitted";
+  const missing = [a, b].filter(s => !present(s));
+  if (missing.length) return result("unknown-key", `${missing.map(s => s === a ? `The old key ${s.key}` : `The new key ${s.key}`).join(" and ")} has no folder, curated notes, capture rows or placement realm here.`,
+    "Check the key spelling (amem alias list, amem status) and compare again; no join is advised for a key that does not exist here.");
   if (a.state === "archived" || b.state === "archived") {
     const which = [a, b].filter(s => s.state === "archived").map(s => s.key);
     return result("archived", "A join takes the worse lifecycle state, so joining with an archived key makes the joined project archived and out of default recall.",
       "Decide first: unarchive the archived key to keep the joined project in recall, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
   }
-  const present = (s: ProjectKeySide) => s.folder || has(s.curated) || has(s.capture) || s.placement === "admitted";
-  if (!present(a) && !present(b)) return result("unknown-key", "Neither key has a folder, curated notes, capture rows or a placement realm here.", "Check both key spellings (amem alias list, amem status).");
-  const realm = (s: ProjectKeySide) => has(s.curated) || s.placement === "admitted";
-  if (realm(a) && realm(b)) return result("both-active-realms",
-    "An alias joins recall on this machine only: both realms keep syncing separately, and no rows are merged or moved.",
+  if (a.aliasesIn.length) return result("old-has-aliases", `Keys already alias onto the old key, and an alias target cannot become an alias, so amem alias add is refused until they are moved.${realm(a) && realm(b) ? ` ${twoRealms}` : ""}`,
+    "Manual reconciliation: remove each alias onto the old key, join the old key, then alias each removed key onto the new key again.",
+    [...a.aliasesIn.map(removeCommand), add, ...a.aliasesIn.map(key => aliasCommandFor(key, newKey))]);
+  if (realm(a) && realm(b)) return result("both-active-realms", twoRealms,
     "Manual reconciliation: both keys hold curated notes or a placement realm. Joining with amem alias add gives local recall of both; settle which realm keeps syncing before relying on it.", [add]);
   if (!has(b.curated) && b.placement !== "admitted" && has(b.capture)) return result("capture-only-successor",
     "The new key has capture only; aliasing the old key onto it makes recall from the new checkout include the old key's curated notes, and sync is unchanged.",
     "Join the old key onto the new key.", [add]);
-  return result("alias-ready", "Aliasing the old key onto the new key makes recall of the new key include the old key's notes; sync of each realm is unchanged.",
+  const captureNote = b.capture === "unavailable" ? " The new key's capture count could not be read; it does not change this advice." : "";
+  return result("alias-ready", `Aliasing the old key onto the new key makes recall of the new key include the old key's notes; sync of each realm is unchanged.${captureNote}`,
     "Join the old key onto the new key.", [add]);
 }
