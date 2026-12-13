@@ -9,10 +9,9 @@ import { Database } from "bun:sqlite";
 import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
-import { indexFileName } from "./index-file.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { countProjectCuratedNotes } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
-import { readSelector } from "./generation.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
 import { shardDir } from "./shard.ts";
 import { readActivePlacementBinding } from "./sync-placement-active.ts";
@@ -77,30 +76,8 @@ function countIn(file: string, sql: string, ...params: string[]): CompareCount {
   finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
-/** Curated source a shard folder holds: its generation markers or a log/local segment directory. */
-function curatedSource(dir: string): boolean {
-  return ["generation.json", "generation-seal.json", "log", "local"].some(name => lstatSync(join(dir, name), { throwIfNoEntry: false }) !== undefined);
-}
-/**
- * Curated project notes of `key`, counted as the catalog does (catalog.ts curatedCount): the index of the version and prune
- * format the active profile uses, excluding generation targets in the foreign prune format. A folder that holds curated
- * source but no current index is unavailable, never absent: its notes exist and only an ordinary read rebuilds the index.
- * A shared-v1 home (no shards.json) counts its single home index.
- */
-function curatedOf(home: string, key: string): CompareCount {
-  const base = "SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?";
-  try {
-    if (!lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) {
-      for (const name of [indexFileName(false), indexFileName(true)]) { const count = countIn(join(home, name), base, key); if (count !== "absent") return count; }
-      return "absent";
-    }
-    const selected = readSelector(home).selector as { schema?: unknown; foreignPruneFormat?: unknown } | undefined;
-    const foreign = (selected?.schema === "agent-mem.profile/v2" || selected?.schema === "agent-mem.profile/v3") && !!selected.foreignPruneFormat;
-    const dir = shardDir(home, key), count = countIn(join(dir, indexFileName(foreign)), base + (foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : ""), key);
-    if (count !== "absent") return count;
-    return lstatSync(dir, { throwIfNoEntry: false }) && curatedSource(dir) ? "unavailable" : "absent";
-  } catch { return "unavailable"; }
-}
+/** Curated project notes of `key`, proved fresh against its logs by the read-only curated reader. */
+const curatedOf = (home: string, key: string): CompareCount => countProjectCuratedNotes(home, key);
 
 /** Capture rows of `key` across its machine scopes; absent when it has none, unavailable when any could not be read. */
 function captureOf(home: string, key: string): CompareCount {
@@ -183,6 +160,8 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   }
   if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
     "No join is possible; keep the keys apart.");
+  if (joined && state(a.canonical) === "archived") return result("already-joined", `The keys are already joined, but their canonical project ${a.canonical} is archived, so both are out of default recall.`,
+    "Unarchive the canonical project to bring both keys back into recall, or leave it archived.", [`amem project unarchive ${shellWord(a.canonical)}`]);
   if (joined) return result("already-joined", "Recall of either key already covers both through the existing alias; sync is unchanged.", "Nothing to do.");
   if (a.canonical !== oldKey) return result("old-is-alias", `The old key is already an alias of ${a.canonical}; amem alias add would silently retarget it and drop that join.`,
     "Compare the old key's canonical key with the new key instead, then decide.", [compareCommand(a.canonical, newKey)]);

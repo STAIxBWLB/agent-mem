@@ -12,6 +12,7 @@ import { compareProjectKeys, type ProjectKeyComparison } from "../src/memory/pro
 import { shardDir } from "../src/memory/shard.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import { migrate } from "../src/memory/migrate.ts";
 import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 // #871: `amem alias compare` reads two operator-named keys and writes nothing.
@@ -227,4 +228,46 @@ test("nits: an archived side is reported before old-has-aliases; typed keys are 
   appendAlias(h.base, { alias: "github.com/acme/older", key: OLD, actor: "person", machine: "m" });
   appendLifecycle(h.base, { op: "archive", key: OLD, actor: "person", machine: "m" });
   expect(h.compare(` ${OLD} `, `${NEW}\n`)).toMatchObject({ outcome: "archived", old: { key: OLD }, new: { key: NEW } });
+});
+
+async function plainHome(generation: boolean) {
+  const root = mkdtempSync(join(tmpdir(), "amem-871-plain-")); roots.push(root);
+  const base = join(root, "memory");
+  new MemoryStore({ memoryDir: base, deferPromotions: true }).close();
+  if (generation) await migrate({ memoryDir: base, generation: "c".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  try {
+    for (const [project, n] of [[OLD, 2], [NEW, 1]] as const) for (let i = 0; i < n; i++)
+      store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", peer: "person", source: "person", text: `${BODY} ${i}`, about: [] });
+  } finally { store.close(); }
+  const tree = () => readdirSync(base, { recursive: true }).map(String).sort().map(name => { const st = lstatSync(join(base, name)); return `${name} ${st.size} ${st.mtimeMs}`; }).join("\n");
+  const compare = () => { const before = tree(), c = compareProjectKeys(base, OLD, NEW); expect(tree()).toBe(before); expect(JSON.stringify(c)).not.toContain(BODY); return c; };
+  return { base, compare };
+}
+
+test("an unsharded home counts from its index, and without it cannot decide", async () => {
+  const h = await plainHome(false);
+  expect(h.compare()).toMatchObject({ outcome: "both-active-realms", old: { curated: 2 }, new: { curated: 1 } });
+  removeIndexes(h.base);
+  expect(h.compare()).toMatchObject({ outcome: "cannot-decide", old: { curated: "unavailable" }, new: { curated: "unavailable" } });
+});
+
+test("an unsharded generation home counts from its generation folder", async () => {
+  const h = await plainHome(true);
+  expect(h.compare()).toMatchObject({ outcome: "both-active-realms", old: { curated: 2 }, new: { curated: 1 } });
+});
+
+test("a sharded index behind its log cannot decide", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const index = join(shardDir(h.base, NEW), indexFileName(false)), kept = join(h.root, "behind.db");
+  copyFileSync(index, kept); h.curated(NEW, 2); copyFileSync(kept, index);
+  expect(h.compare(OLD, NEW)).toMatchObject({ outcome: "cannot-decide", new: { curated: "unavailable" } });
+});
+
+test("joined keys under an archived canonical project say so and print the unarchive command", async () => {
+  const h = await home(); h.curated(OLD, 1); h.curated(NEW, 1);
+  appendAlias(h.base, { alias: OLD, key: NEW, actor: "person", machine: "m" });
+  appendLifecycle(h.base, { op: "archive", key: NEW, actor: "person", machine: "m" });
+  const c = h.compare(OLD, NEW);
+  expect(c.outcome).toBe("already-joined"); expect(c.effect).toContain("archived"); expect(c.next.commands).toEqual([`amem project unarchive ${NEW}`]);
 });
