@@ -1,7 +1,7 @@
 import type { PurgeRecovery } from "./purge-generation.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { Database } from "bun:sqlite";
-import { chmodSync, lstatSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { realPath } from "./platform.ts";
 
@@ -69,4 +69,51 @@ export function readerAdmissionDatabase(dir: string, busyTimeoutMs = MUTATION_BU
   const db = new Database(file, { create: true });
   try { chmodSync(file, 0o600); db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`); return db; }
   catch (error) { db.close(); throw error; }
+}
+
+/**
+ * #866 import fence: held by a placement or shard sync only while it writes imported rows into curated stores (pack
+ * install, refresh, prune plan and prune append for every target), so a display read never returns one realm without
+ * the other or a row without its prune. An SQLite lock in its own small file beside the transport root: a crash
+ * releases it, and it stores no data. Only the writer creates the file; a reader that finds it absent treats the fence
+ * as free and creates nothing.
+ */
+export const IMPORT_FENCE_FILE = "import-fence.db";
+/** The fence lives in the transport root that imports: placement sync (`shard-sync-placement`) or shard sync (`shard-sync`). */
+const IMPORT_FENCE_ROOTS = ["shard-sync-placement", "shard-sync"] as const;
+function assertRegularFence(file: string): void {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
+    if (stat && (stat.isSymbolicLink() || !stat.isFile())) throw new Error(/* refusal-by-design: operator-knowledge a replaced lock file needs the person to inspect the transport root */ "import fence is not a regular file");
+  }
+}
+/** Writer side: BEGIN EXCLUSIVE, waiting out short reader probes; undefined when it cannot be taken in time. */
+export function acquireImportFence(transportRoot: string, busyTimeoutMs = MUTATION_BUSY_TIMEOUT_MS): (() => void) | undefined {
+  const file = join(transportRoot, IMPORT_FENCE_FILE);
+  if (!existsSync(transportRoot)) throw new Error(/* refusal-by-design: operator-knowledge a caller programming error: the transport root exists before any import */ "import fence transport root unavailable");
+  assertRegularFence(file);
+  const db = new Database(file, { create: true });
+  try {
+    chmodSync(file, 0o600); db.run(`PRAGMA busy_timeout = ${Math.min(Math.max(0, busyTimeoutMs), MUTATION_BUSY_TIMEOUT_MS)}`);
+    db.run("CREATE TABLE IF NOT EXISTS fence(held INTEGER)");
+    try { db.run("BEGIN EXCLUSIVE"); } catch { db.close(); return undefined; }
+    let open = true;
+    return () => { if (!open) return; open = false; try { db.run("COMMIT"); } finally { db.close(); } };
+  } catch (error) { db.close(); throw error; }
+}
+/** Reader side: one read-only probe, no wait. Absent file: free. SQLITE_BUSY or any other failure: held (fail closed). */
+export function importFenceHeld(home: string): boolean {
+  return IMPORT_FENCE_ROOTS.some(root => importFileHeld(join(home, root, IMPORT_FENCE_FILE)));
+}
+function importFileHeld(file: string): boolean {
+  if (!existsSync(file)) return false;
+  let db: Database | undefined;
+  try {
+    assertRegularFence(file);
+    db = new Database(file, { readonly: true });
+    db.run("PRAGMA busy_timeout = 0");
+    db.query("SELECT count(*) AS n FROM sqlite_master").get();
+    return false;
+  } catch { return true; }
+  finally { db?.close(); }
 }

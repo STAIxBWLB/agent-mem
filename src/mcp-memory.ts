@@ -553,7 +553,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const configured = policyOptions(), revision = policyKey(configured), snapshot = createStandalonePolicy(configured);
         const finishPrepare = observeMcpPhase(base, peaks, "recall-prepare", window);
         let sourceCurrent: (() => void) | undefined;
-        try { sourceCurrent = currentStore()?.beginRecallRead(); } finally { finishPrepare(); }
+        try { sourceCurrent = currentStore()?.beginRecallRead({ fenced: false }); } finally { finishPrepare(); }
         if (policyKey(policyOptions()) !== revision) return unavailable();
         const result = await calls.run({ policy: snapshot, revision, configured }, async () => {
           const value = await tools[name](args);

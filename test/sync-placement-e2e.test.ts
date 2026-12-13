@@ -155,18 +155,21 @@ test("#806: library cadence is home-wide and contended placement passes report b
     if (!held) throw Error("fixture could not hold the home mutation lock");
     try {
       let proofCalls = 0;
+      const statusNow = Date.now(), statusBefore = readSyncStatus(f.home, statusNow);
       const recent = await syncMemory(other, {
         ...f.opts(), ifRecentOkWithinMs: 60_000, placementAttestation: () => { proofCalls++; return f.opts().placementAttestation!(); },
       });
       expect(recent).toEqual({ ok: true, pushed: false, entries: 0, skipped: "recent-success" });
       expect(proofCalls).toBe(0);
-      expect(readSyncStatus(f.home).operations).toHaveLength(0);
+      // #868: earlier attempted host syncs leave terminal records; a recent-success call adds or changes none.
+      expect(readSyncStatus(f.home, statusNow)).toEqual(statusBefore);
 
       const busy = await syncMemory(other, f.opts());
       expect(busy).toMatchObject({ ok: true, pushed: false, entries: 0, skipped: "busy" });
       expect(busy.failure).toBeUndefined();
       expect(readFileSync(state)).toEqual(stamp);
-      expect(readSyncStatus(f.home).operations).toEqual([expect.objectContaining({ state: "cancelled", skipped: "busy" })]);
+      const statusAfter = readSyncStatus(f.home).operations, known = new Set(statusBefore.operations.map(op => op.operationId));
+      expect(statusAfter.filter(op => !known.has(op.operationId))).toEqual([expect.objectContaining({ state: "cancelled", skipped: "busy" })]);
     } finally { held(); }
 
     const lockDir = join(f.home, "shard-sync-placement"), releaseSync = generationSyncLock(lockDir);

@@ -119,6 +119,43 @@ function curatedSources(base: string, includeArchived: boolean): { list: Source[
   return { list, incomplete };
 }
 
+/** #871: a one-off whole-key count may prove a larger log than the per-source lookup budget (a real log already passed 16 MiB). */
+export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
+/**
+ * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
+ * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
+ * missing, of another version, behind its logs, holds pending WAL frames or changes during the read. Writes nothing.
+ */
+export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): number | "absent" | "unavailable" {
+  let source: Source;
+  try {
+    if (!existsSync(join(base, "shards.json"))) {
+      const selected = readSelector(base).selector;
+      if (selected?.kind === "generation" && selected.generation) source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
+      else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) source = { dir: base, generation: false, foreign: false };
+      else return "absent";
+    } else {
+      const dir = shardDir(base, key);
+      if (!existsSync(join(dir, "generation.json"))) return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
+      source = { dir, key, generation: true, foreign: !!resolveShardProfile(base, { project: key }).foreignPruneFormat };
+    }
+  } catch { return "unavailable"; }
+  const file = join(source.dir, indexFileName(source.foreign));
+  try {
+    const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+    if (pending && pending.size > 0) return "unavailable";
+    const before = indexStamp(file), db = openIndex(file);
+    if (!db) return "unavailable";
+    let count: number;
+    try {
+      if (!indexFresh(db, source, { bytes: freshnessBytes })) return "unavailable";
+      count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
+    } finally { db.close(); }
+    const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+    return wal && wal.size > 0 || indexStamp(file) !== before ? "unavailable" : count;
+  } catch { return "unavailable"; }
+}
+
 type FreshnessEstimate =
   | { status: "ok"; requiredBytes: number; limitBytes: number }
   | { status: "unavailable"; limitBytes: number };

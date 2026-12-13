@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry, type NoteInput, type OpEntry } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, RecallBusyError, type NoteEntry, type NoteInput, type OpEntry } from "../src/memory/store.ts";
 import { SegmentReader } from "../src/memory/bridge.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -164,15 +164,15 @@ test("promotion uncertainty follows emitted rows after query, cap, show selectio
 
 for (const mode of ["legacy", "generation", "shards"] as const) test(`${mode}: intent snapshot detects same-handle, other-handle and raw appended forget without stale bodies`, async () => {
   const f = await fixture(mode), own = f.note("own writer target"), peer = f.note("other writer target"), raw = f.note("raw writer target"), first = f.store.intentSnapshot(f.project);
-  first.assertCurrent(); f.store.forget(own, "person", f.project); expect(() => first.assertCurrent()).toThrow("changed");
+  first.assertCurrent(); f.store.forget(own, "person", f.project); expect(() => first.assertCurrent()).toThrow(RecallBusyError);
   const second = f.store.intentSnapshot(f.project); expect(second.rows.some(view => view.id === own)).toBe(false);
   const opts = { memoryDir: f.base, deferPromotions: true, now: f.clock }, other = mode === "shards" ? openShardStore({ ...opts, project: f.project }) : new MemoryStore(opts);
   try { other.forget(peer, "person", f.project); } finally { other.close(); }
-  expect(() => second.assertCurrent()).toThrow("changed");
+  expect(() => second.assertCurrent()).toThrow(RecallBusyError);
   const third = f.store.intentSnapshot(f.project); expect(third.rows.some(view => view.id === peer)).toBe(false);
   const body: Omit<OpEntry, "id"> = { schema: MEMORY_SCHEMA, op: "forget", at: f.iso(), machine: f.store.machine.id, target: raw, actor: "person" };
   appendFileSync(join(f.store.dir, "log", `${f.store.machine.id}.jsonl`), JSON.stringify({ ...body, id: entryId(body) }) + "\n");
-  expect(() => third.assertCurrent()).toThrow("changed"); expect(f.store.intentSnapshot(f.project).rows).toEqual([]);
+  expect(() => third.assertCurrent()).toThrow(RecallBusyError); expect(f.store.intentSnapshot(f.project).rows).toEqual([]);
 });
 test("intent snapshot selects genre/project refs before bodies despite 5001 newer findings and foreign shares", async () => {
   const f = await fixture("legacy"), first = f.note("first eligible contract"); f.advance(1000); const second = f.note("second eligible fail", { kind: "fail" }); f.advance(1000); const third = f.note("third eligible decision", { kind: "decision" });
@@ -218,7 +218,7 @@ test("intent source prepares only one snapshot, preserves truncation, and expose
   const snapshot = f.store.intentSnapshot.bind(f.store); f.store.intentSnapshot = (...args) => { calls++; return snapshot(...args); };
   const source = createIntentBriefSource(f.store, f.project); expect(() => source.assertCurrent()).toThrow("not been prepared");
   const first = source.notes(); expect(source.notes()).toBe(first); expect(first.map(view => view.id)).toEqual([id]); expect(calls).toBe(1); expect(source.truncated()).toBe(false); source.assertCurrent();
-  f.store.forget(id, "person", f.project); expect(() => source.assertCurrent()).toThrow("changed"); expect(calls).toBe(1);
+  f.store.forget(id, "person", f.project); expect(() => source.assertCurrent()).toThrow(RecallBusyError); expect(calls).toBe(1);
 });
 test("prepared paged recall prunes derived expired cache before capturing its revision", async () => {
   const f = await fixture("legacy"); f.note("expired cached row", { tier: "short", expires: new Date(f.clock() + 1000).toISOString() }); const live = f.note("current paged row"); f.advance(2000);

@@ -13,13 +13,13 @@ import { canonicalJSON, hashJSON, readSelector } from "./generation.ts";
 import { generationSyncLock, generationSyncLockWithContention } from "./generation-sync.ts";
 import { placementAdvertisement, placementStorageCacheScope, placementVisibility } from "./sync-placement-advertisement.ts";
 import { generationSyncGit, generationSyncGitBytes, remoteVisibility, type SyncFailureCause, type SyncOptions, type SyncResult } from "./sync.ts";
-import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
+import { MUTATION_BUSY_TIMEOUT_MS, acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { isLocalKey, localKeyOptInMessage, PlacementRealmRefusal, resolveShardProfile } from "./shard.ts";
 import { memoryPolicySnapshot } from "./policy.ts";
 import { outboundPolicyEvaluator, rowScreenIdentity } from "./sync-screen.ts";
 import { readActivePlacementBinding, withPlacementFenceMemo } from "./sync-placement-active.ts";
 import { readPlacementRuntimeMarkers, readPlacementRuntimeMarkerSnapshots } from "./sync-placement-guard.ts";
-import { captureSyncPlacementContextAsync, placementCaptureContextHash, previewSyncPlacementSources, type PlacementCapture, type PlacementPendingSource } from "./sync-placement-capture.ts";
+import { captureSyncPlacementContextAsync, placementCaptureContextHash, previewSyncPlacementSources, type PlacementPendingSource } from "./sync-placement-capture.ts";
 import { readEffectiveSyncPlacementWriters, type EffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { SharedWriterRevisionError } from "./sync-placement-writer-revision-format.ts";
 import { types } from "node:util";
@@ -252,7 +252,7 @@ class PlacementTransport {
   readonly store: MemoryStore; readonly opts: SyncOptions; readonly phase?: Phase; readonly testOnlyError?: (error:unknown)=>void; readonly home: string; readonly root: string; readonly cache: string;
   readonly releases: (() => void)[] = []; readonly temporary: string[] = []; readonly refs: string[] = [];
   releaseCurated?: () => void;
-  targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: PlacementCapture;
+  targets: Target[] = []; homeMutation?: MutationHandle; rootMutation?: MutationHandle; cacheIdentity?: {dev:number;ino:number}; cacheConfigIdentity?: string; epochHash = ""; journal!: PlacementJournalRead; capture?: Awaited<ReturnType<typeof captureSyncPlacementContextAsync>>;
   machineId = ""; url = ""; revision = ""; accepted = false; factual = false; attempted = false; lastPolicyCheckUnixMs?: number; lastPolicyHash?: string; policyCheckSource?: "live"|"durable-intent"; attemptHash?: string;
   evaluator?: ReturnType<typeof outboundPolicyEvaluator>; applications?: ShardSyncApplications; current?: Materialized; recovered = false;
   writerInventory?:EffectiveSyncPlacementWriters;
@@ -270,13 +270,14 @@ class PlacementTransport {
   private assertRebind(): void {
     if (this.rebind && readSuccessorRebind(this.home, this.epochHash)?.seal !== this.rebind.seal) refuse("source-selection");
   }
-  attest(): void {
+  attest() {
     if (!this.opts.placementAttestation || this.opts.screen && !this.opts.policyVersion) refuse("policy");
     const value = memoryPolicySnapshot(this.opts.placementAttestation());
     if (!value || value.legacySyncQuiesced !== true || !Array.isArray(value.writers)) refuse("writer-pin");
     const writers = [...value.writers].sort((a,b) => a.writerId.localeCompare(b.writerId));
     if(!this.writerInventory||canonicalJSON(writers)!==canonicalJSON(this.writerInventory.writers))refuse("writer-pin");
     this.writerInventory.assertCurrent();
+    return value;
   }
   metadata(): void {
     this.assertRebind();
@@ -300,7 +301,11 @@ class PlacementTransport {
     if (this.factual) { this.progress?.alive(); return; }
     if (this.opts.signal?.aborted) refuse();
     if (complete) {
-      this.provedAt = undefined; this.attest(); this.capture?.assertUnchanged(); this.provedAt = this.clock();
+      this.provedAt = undefined;
+      // #878: a single fresh observation for both writer sets. No yield or effect between the two comparisons.
+      const measured = this.attest();
+      this.capture?.assertTransportUnchanged(measured);
+      this.provedAt = this.clock();
       if(this.capture){this.lastPolicyHash=this.capture.context.policyHash;this.lastPolicyCheckUnixMs=Date.now();this.policyCheckSource="live";}
     }
     // The host policy version is a cheap callback: compare it on every check, not only on complete proofs.
@@ -400,6 +405,9 @@ class PlacementTransport {
       const handle = acquireMutation(dir, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
+    // #868: from here this run holds the root, sync and store locks; report the remote phase now so a host status
+    // record exists for the whole time the locks are held (cache setup and attestation below included).
+    this.enter("remote-verification");
     // #450: each explicitly selected realm tracks and republishes its own curated cache.
     const curated = (this.selected ?? [this.store]).map(item => item.beginCuratedCacheUpdate());
     this.releaseCurated = () => { for (const release of curated.reverse()) release(); };
@@ -413,7 +421,7 @@ class PlacementTransport {
       if (await this.required(args) !== this.url) refuse("remote");
     const reservation = this.journal.publicationReservation;
     const pending = reservation ? readPlacementPublication(this.home, this.epochHash, reservation.attemptHash) : undefined;
-    if (!pending || pending.bundle.root.remoteHash === digest(this.url)) { this.enter("remote-verification"); await this.fetch(); }
+    if (!pending || pending.bundle.root.remoteHash === digest(this.url)) await this.fetch();
   }
   async rawHistoryObject(object:string,type:"commit"|"tree"):Promise<Buffer>{
     // One process per object (#420): the typed SHA-1 below proves type, size and bytes, so no -t/-s preflight is needed.
@@ -801,15 +809,21 @@ class PlacementTransport {
       } else { target.rows.clear(); target.fetched.clear(); target.candidate = emptyHistory(); }
     }
     await this.preflight(false);this.enter("import");
-    const applications=await this.applicationCoordinator();await applications.prepare();
-    for(const target of this.targets)for(const hold of target.holds)shardInstallHold(this.root,hold);
-    await applications.install();
-    for(const target of this.targets){
-      shardImportRows(target);target.pending=[];target.selectorChecks=[];shardSelectorRetention(target,false,true);
-    }
-    applications.application.nativeApplied=this.targets.reduce((sum,target)=>sum+[...target.rows.values()].filter(row=>row.op==="prune"&&row.generation===target.generation).length,0);
-    applications.application.transport="durable";applications.application.phase="complete";
-    await this.observe("imported");this.metadata();
+    // #866: the import fence covers every curated-store change of this import (application install, packs, refresh,
+    // prune plans and appends for every target), taken after all mutation locks and released when the import ends, so
+    // a display read never returns one realm without the other or a row without its prune. A crash releases it.
+    const releaseImport=acquireImportFence(this.root);if(!releaseImport)refuse("lock");
+    try{
+      const applications=await this.applicationCoordinator();await applications.prepare();
+      for(const target of this.targets)for(const hold of target.holds)shardInstallHold(this.root,hold);
+      await applications.install();
+      for(const target of this.targets){
+        shardImportRows(target);target.pending=[];target.selectorChecks=[];shardSelectorRetention(target,false,true);
+      }
+      applications.application.nativeApplied=this.targets.reduce((sum,target)=>sum+[...target.rows.values()].filter(row=>row.op==="prune"&&row.generation===target.generation).length,0);
+      applications.application.transport="durable";applications.application.phase="complete";
+      await this.observe("imported");this.metadata();
+    }finally{releaseImport();}
     for(const target of this.targets)ensurePublisherBoundary(target.store.profile,target.mutation!);
     for(const [index,target]of this.targets.entries())if(root.targets[index]!.publish){
       const planned=root.targets[index]!, ref=this.refFor(target.realm), existing=await this.git(["rev-parse","--verify","--quiet",ref]);

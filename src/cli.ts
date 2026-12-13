@@ -34,7 +34,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { DEFAULT_TTL_MS, MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { DEFAULT_TTL_MS, MemoryStore, RecallBusyError, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -42,7 +42,9 @@ import { CandidateStore, candidateInputId, candidateTargetRevision, type Candida
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
 import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
-import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { compareProjectKeys } from "./memory/project-compare.ts";
+import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
@@ -474,6 +476,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
+    // #866: contention on a read is the fixed, content-free retryable read_busy message, never read_failed.
+    if (marked && error instanceof RecallBusyError) throw new RecallBusyError(error.reason);
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
     if (remotePurge) throw remotePurge;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
@@ -510,7 +514,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
       if (parsed && markedReadOnly(parsed)) {
         if (error instanceof ReadPolicyWithheld) throw error;
         if (error instanceof Error && error.message === "Memory operation unavailable or refused; no partial result is shown.") throw Error(error.message);
-        if (error instanceof (await import("./memory/shard.ts")).PlacementRealmRefusal) throw new AgentReadFailure(error.message);
+        if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
         throw new AgentReadFailure();
       }
     }
@@ -1044,7 +1048,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       let processArgs: string[] | undefined;
       try {
         const rows = processTable(context)();
-        for (const { pid, root, host } of runningAmemRoots(() => rows, context.embeddedAmem)) add(host ? "library-host" : "running", root, pid, host);
+        // Unlike placement suggestions, the floor must account for possibly loaded, now absent preloads too.
+        const running = runningAmemRoots(() => rows, context.embeddedAmem, () => incomplete.push("running writer limit exceeded"));
+        for (const { pid, root, host } of running) add(host ? "library-host" : "running", root, pid, host);
         processArgs = rows.split("\n");
       } catch { incomplete.push("running processes could not be listed"); }
       return { writers: writers.sort((a, b) => a.source.localeCompare(b.source) || a.root.localeCompare(b.root) || (a.pid ?? 0) - (b.pid ?? 0)), incomplete, ...(processArgs ? { processArgs } : {}) };
@@ -1613,7 +1619,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
           if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project);
-          const sourceCurrent = overlapStore?.beginRecallRead();
+          const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.
           assertCurrent();
@@ -1950,6 +1956,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (!from || !to) throw new Error("usage: amem alias add <from-key> <to-key>");
       const op = appendAlias(memoryHome(), { alias: from, key: to, actor, machine: machineId(memoryHome()).id });
       return options["--json"] ? JSON.stringify(op, null, 2) : `alias ${op.alias} -> ${op.key}`;
+    }
+    if (parsed.path[1] === "compare") {
+      // #871: read-only; the operator names both keys. Nothing here opens a store, takes a lock or creates a folder.
+      const [from, to] = parsed.positionals;
+      if (!from || !to || parsed.positionals.length !== 2) throw new CommandUsageError("usage: amem alias compare <old-key> <new-key>");
+      const comparison = compareProjectKeys(memoryHome(), from, to);
+      assertAgentAdministrative(comparison, configuredPolicy(memoryHome(), context.cwd ?? process.cwd()));
+      return options["--json"] ? JSON.stringify(comparison, null, 2) : projectComparisonText(comparison);
     }
     if (parsed.path[1] === "remove") {
       // #27 option 2: append only, the latest op wins; attribution is not authentication.

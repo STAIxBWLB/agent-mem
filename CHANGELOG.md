@@ -4,11 +4,18 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- `amem alias compare <old-key> <new-key> [--json]` compares two project keys read-only after a repository and its directory were renamed together: aliases, lifecycle, placement membership, curated and capture counts, the conflicts that prevent a join and the next step. It writes nothing and never joins keys by inference. Refs #871.
+
 ### Fixed
 
 - On a capture-only project outside the activated inventory, marked `amem search` returns capture hits with the placement diagnosis and next step. Marked `amem list --json` now returns `{ entries, curatedUnavailable }` where it previously failed with `read_failed`. Refs #867.
 - Marked reads such as `amem graph --as-of` now show the placement diagnosis and next step when the curated shard is outside the activated inventory. Refs #880.
+- Search, brief and overlap reads of a sharded home no longer wait up to 3 s for a placement or shard sync that holds the user overlay; an unrelated project is served at once. A read that cannot be proved consistent within 500 ms (an import in progress, inputs changing, a locked index or a busy legacy or unsharded store) is refused with the retryable `read_busy` message and no partial result; `amem brief --for` keeps its fail-open result and shows an unknown brief instead. Known limits, tracked in #887: the MCP closing guard that runs before the fence probe, and an index lock while a store is being opened (about 3 s), still give the generic refusal. The import fence holds only once every process that imports on the home has this version. Syncs take a new `import-fence.db` lock in their transport folder while they import. Refs #866.
+- `amem gc --empty-shards --confirm` can retire empty, idle local work-list shards as well as capture-only shards, while skipping databases held by a running session. Refs #863.
 - MCP and SessionStart reads no longer create absent project shards. Work-list reads also retain access to existing aliased logs and detect a shard created by a later writer. Claude-mem imports page past skipped rows without creating a shard or cursor for an all-skipped source. Decay and vault-candidate reads retain shared notes from the user shard when the project shard is absent; confirmed decay applies there. Refs #863.
+- After repeated sync failures, `amem doctor` now recommends `amem sync` to retry immediately. The previous command used `--force` without the required `--if-due`. Refs #882.
 
 ## 0.60.0
 

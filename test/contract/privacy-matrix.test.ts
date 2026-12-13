@@ -85,6 +85,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
   { path: "capture export", mode: "one opted-in finished session", outcome: "admin-screened", detail: "ordinary CLI capture export screens each portable row with current policy" },
   { path: "project export", mode: "write bundle outside home", outcome: "refused", detail: "cross-project export is outside MCP" },
   { path: "alias list", mode: "alias history", outcome: "refused", detail: "alias metadata outside MCP" },
+  { path: "alias compare", mode: "read-only comparison of two named keys", outcome: "admin-screened", detail: "person handler; whole comparison screened by assertAgentAdministrative" },
   { path: "list", mode: "--history/--as-of/filters beyond MCP", outcome: "refused", detail: "only the MCP timeline argument subset is exposed" },
   { path: "search", mode: "--history/--as-of/--all-projects/--include-archived/--filter and local kind/peer/machine/tier filters", outcome: "refused", detail: "history and out-of-contract read flags exceed MCP search" },
   { path: "show", mode: "exact IDs with --json --read-only", outcome: "admin-screened", detail: "read immutable current views and screen each before returning its revision" },

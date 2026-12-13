@@ -290,9 +290,9 @@
           "constructors": []
         },
         "beginRecallRead": {
-          "type": "() => () => void",
+          "type": "(options?: { fenced?: boolean | undefined; }) => () => void",
           "calls": [
-            "(): () => void"
+            "(options?: { fenced?: boolean | undefined; }): () => void"
           ],
           "constructors": []
         },
