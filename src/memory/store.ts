@@ -1682,7 +1682,7 @@ export class MemoryStore {
     if (deadline === undefined) prepare(); else this.boundedPreparation(stores, deadline, before, prepare);
     const captured = this.recallRevision();
     if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
-    return () => { consistent(); if (this.recallRevision() !== captured) throw Error("recall inputs changed"); };
+    return () => { consistent(); if (this.recallRevision() !== captured) throw new RecallBusyError("recall inputs changed"); };
   }
   /** #866: no pending purge (its own refusal, as under the fence) and no import in progress (retryable read_busy). */
   private assertReadConsistent(): void {
@@ -1743,7 +1743,7 @@ export class MemoryStore {
       const refs = [...ids.values()].sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id)), selected = refs.slice(0, limit);
       const rows = selected.length ? this.views(false, { project, ids: selected.map(row => row.id) }).filter(view => view.project === project && !view.supersededBy && Number.isFinite(Date.parse(view.at))) : [];
       const order = new Map(selected.map((row, index) => [row.id, index])); rows.sort((a, b) => order.get(a.id)! - order.get(b.id)!);
-      const assertCurrent = () => { this.assertReadConsistent(); if (this.recallRevision() !== revision) throw Error("recall inputs changed"); };
+      const assertCurrent = () => { this.assertReadConsistent(); if (this.recallRevision() !== revision) throw new RecallBusyError("recall inputs changed"); };
       assertCurrent(); return { rows, truncated: refs.length > limit, assertCurrent };
     }));
   }

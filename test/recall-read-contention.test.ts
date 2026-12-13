@@ -9,6 +9,7 @@ import { acquireImportFence, acquireMutation, importFenceHeld } from "../src/mem
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { MemoryStore, openShardStore, RecallBusyError } from "../src/memory/store.ts";
 import { migrate } from "../src/memory/migrate.ts";
+import { CandidateStore } from "../src/memory/candidates.ts";
 import { Database } from "bun:sqlite";
 import { applyPrune, planPrune } from "../src/memory/prune.ts";
 import { shardDir } from "../src/memory/shard.ts";
@@ -268,4 +269,24 @@ test("#866 a held import fence shows the read_busy message through the MCP tool 
     expect(cli).toContain("[cause: read_busy]");
     expect(cli).not.toContain("inventory note for");
   } finally { mcp.close(); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
+}, 180_000);
+
+test("#866 a second writer committing before the closing check gives read_busy, and the next read succeeds; a marked review list shows read_busy", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "amem-866-close-")), project = memoryProjectKey(cwd), saved = process.env.AMEM_HOME;
+  const f = await inventoryFixture(2, ["example.test/placement/inventory-other", project]);
+  process.env.AMEM_HOME = f.home;
+  const reader = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+  try {
+    const close = reader.beginRecallRead({ fenced: false });
+    const writer = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+    try { writer.note(note("a shared note from a second writer", project, "shared")); } finally { writer.close(); }
+    expect(close).toThrow(RecallBusyError);
+    expect(() => reader.beginRecallRead({ fenced: false })()).not.toThrow();
+    // Caller-visible text: a marked review list, whose read is masked otherwise, shows the fixed read_busy message.
+    { const sidecar = new CandidateStore({ memoryDir: f.home }); try { sidecar.put({ project, kind: "memory", text: "a pending candidate fact" }, "public"); } finally { sidecar.close(); } }
+    const release = acquireImportFence((mkdirSync(join(f.home, "shard-sync-placement"), { recursive: true, mode: 0o700 }), join(f.home, "shard-sync-placement")))!;
+    let review: string;
+    try { review = await runCli(["review", "list", "--json"], { cwd, env: { AGENTHUB_PEER_ID: "fixture" }, stdinTTY: true }).catch((error: Error) => error.message); } finally { release(); }
+    expect(review).toContain("[cause: read_busy]");
+  } finally { reader.close(); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
 }, 180_000);
