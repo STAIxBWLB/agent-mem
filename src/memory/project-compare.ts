@@ -5,7 +5,8 @@
  * redirect; the operator names both keys. Diagnosis and guidance only: every remedy is a printed command the person runs.
  */
 import { createHash } from "node:crypto";
-import { Database } from "bun:sqlite";
+// SQLITE_OPEN_URI explicitly: Bun's `{ readonly: true }` omits it, and a Linux SQLite built without SQLITE_USE_URI reads the URI as a file name.
+import { constants as sqlite, Database } from "bun:sqlite";
 import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
@@ -69,7 +70,7 @@ function countIn(file: string, sql: string, ...params: string[]): CompareCount {
   } catch { return "unavailable"; }
   let db: Database | undefined;
   try {
-    db = new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, { readonly: true } as ConstructorParameters<typeof Database>[1]);
+    db = new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, sqlite.SQLITE_OPEN_READONLY | sqlite.SQLITE_OPEN_URI);
     const row = db.query(sql).get(...params) as { n?: unknown } | null;
     return typeof row?.n === "number" && Number.isSafeInteger(row.n) && row.n >= 0 ? row.n : "unavailable";
   } catch { return "unavailable"; }
@@ -153,9 +154,9 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
 
   if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
   if (unreadable.length) {
-    const index = unreadable.some(item => item.endsWith("curated index"));
+    const index = unreadable.some(item => item.endsWith("curated index")), archived = [a, b].some(s => s.state === "archived");
     return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
-      index ? "A project folder holds curated notes but no current readable index: open that project with an ordinary read (for example amem list --limit 1 in its checkout), then compare again."
+      index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
         : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
   }
   if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
@@ -174,12 +175,14 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     "Check the key spelling (amem alias list, amem status) and compare again; no join is advised for a key that does not exist here.");
   if (a.state === "archived" || b.state === "archived") {
     const which = [a, b].filter(s => s.state === "archived").map(s => s.key);
-    return result("archived", "A join takes the worse lifecycle state, so joining with an archived key makes the joined project archived and out of default recall.",
-      "Decide first: unarchive the archived key to keep the joined project in recall, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
+    const effect = b.state === "archived"
+      ? "The new key is the canonical key and it is archived: after the join both keys resolve to an archived project, out of default recall."
+      : "Only the old key is archived: after the join the new key stays active and its recall includes the old key's notes, while the old key's own archived op stays on record.";
+    return result("archived", effect, "Decide first: unarchive the archived key, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
   }
   if (a.aliasesIn.length) return result("old-has-aliases", `Keys already alias onto the old key, and an alias target cannot become an alias, so amem alias add is refused until they are moved.${realm(a) && realm(b) ? ` ${twoRealms}` : ""}`,
-    "Manual reconciliation: remove each alias onto the old key, join the old key, then alias each removed key onto the new key again.",
-    [...a.aliasesIn.map(removeCommand), add, ...a.aliasesIn.map(key => aliasCommandFor(key, newKey))]);
+    `Manual reconciliation: remove each alias onto the old key, join the old key, then alias each removed key onto the new key again.${a.aliasesIn.some(key => state(key) === "forgotten") ? " A forgotten key is left out: amem alias add refuses it." : ""}`,
+    [...a.aliasesIn.map(removeCommand), add, ...a.aliasesIn.filter(key => state(key) !== "forgotten").map(key => aliasCommandFor(key, newKey))]);
   if (realm(a) && realm(b)) return result("both-active-realms", twoRealms,
     "Manual reconciliation: both keys hold curated notes or a placement realm. Joining with amem alias add gives local recall of both; settle which realm keeps syncing before relying on it.", [add]);
   if (!has(b.curated) && b.placement !== "admitted" && has(b.capture)) return result("capture-only-successor",

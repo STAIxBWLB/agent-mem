@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -182,7 +182,7 @@ test("#1 a folder with curated notes but no current index cannot decide; an old 
   copyFileSync(current, join(h.root, "kept-index.db")); removeIndexes(dir);
   let c = h.compare(OLD, NEW);
   expect(c).toMatchObject({ outcome: "cannot-decide", new: { curated: "unavailable" } });
-  expect(c.next.commands).toEqual([retry]); expect(c.next.reason).toContain("ordinary read");
+  expect(c.next.commands).toEqual([retry]); expect(c.next.reason).toContain("amem search --all-projects <words>");
   // #3: an index of another version or prune format left in the folder is not the active profile's index.
   copyFileSync(join(h.root, "kept-index.db"), join(dir, indexFileName(true))); copyFileSync(join(h.root, "kept-index.db"), join(dir, "index.db"));
   c = h.compare(OLD, NEW);
@@ -270,4 +270,44 @@ test("joined keys under an archived canonical project say so and print the unarc
   appendLifecycle(h.base, { op: "archive", key: NEW, actor: "person", machine: "m" });
   const c = h.compare(OLD, NEW);
   expect(c.outcome).toBe("already-joined"); expect(c.effect).toContain("archived"); expect(c.next.commands).toEqual([`amem project unarchive ${NEW}`]);
+});
+
+test("archived direction: an archived new key archives both; an archived old key leaves the new key active", async () => {
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
+  appendLifecycle(h.base, { op: "archive", key: NEW, actor: "person", machine: "m" });
+  let c = h.compare(OLD, NEW);
+  expect(c.outcome).toBe("archived"); expect(c.effect).toContain("both keys resolve to an archived project"); expect(c.next.commands).toEqual([`amem project unarchive ${NEW}`]);
+  appendLifecycle(h.base, { op: "unarchive", key: NEW, actor: "person", machine: "m" });
+  appendLifecycle(h.base, { op: "archive", key: OLD, actor: "person", machine: "m" });
+  c = h.compare(OLD, NEW);
+  expect(c.outcome).toBe("archived"); expect(c.effect).toContain("the new key stays active"); expect(c.effect).not.toContain("both keys resolve");
+});
+
+test("cannot-decide for a curated index prints the by-key rebuild, and that read lets the comparison decide (archived too)", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  for (const archived of [false, true]) {
+    if (archived) appendLifecycle(h.base, { op: "archive", key: OLD, actor: "person", machine: "m" });
+    removeIndexes(shardDir(h.base, OLD));
+    const c = h.compare(OLD, NEW);
+    expect(c.outcome).toBe("cannot-decide");
+    expect(c.next.reason).toContain(`amem search --all-projects${archived ? " --include-archived" : ""} <words>`);
+    expect(c.next.reason).not.toContain("no current readable index");
+    await runCli(["search", "anything", "--all-projects", ...(archived ? ["--include-archived"] : []), "--json"], { cwd: h.root, env: {}, stdinTTY: true });
+    expect(h.compare(OLD, NEW).outcome).toBe(archived ? "archived" : "both-active-realms");
+  }
+});
+
+test("old-has-aliases leaves a forgotten alias key out of the re-add commands", async () => {
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1); h.curated("github.com/acme/gone-alias", 1);
+  appendAlias(h.base, { alias: "github.com/acme/older", key: OLD, actor: "person", machine: "m" });
+  // A key forgotten before it became an alias (an older writer, or a synced log): appendAlias refuses this today.
+  appendLifecycle(h.base, { op: "forget", key: "github.com/acme/gone-alias", actor: "person", machine: "m" });
+  const op = appendAlias(h.base, { alias: "github.com/acme/placeholder", key: OLD, actor: "person", machine: "m" });
+  appendFileSync(aliasLogPath(h.base), JSON.stringify({ ...op, alias: "github.com/acme/gone-alias" }) + "\n");
+  const c = h.compare(OLD, NEW);
+  expect(c.outcome).toBe("old-has-aliases");
+  if (c.outcome === "old-has-aliases") {
+    expect(c.next.commands.filter(cmd => cmd.startsWith("amem alias add github.com/acme/gone-alias"))).toEqual([]);
+    expect(c.next.reason).toContain("forgotten key is left out");
+  } else expect(c.outcome).toBe("forgotten");
 });
