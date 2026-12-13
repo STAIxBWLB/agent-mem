@@ -2290,7 +2290,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
 
 /** Read a project's shared notes from the user shard only after its curated project shard is absent. */
 export function openExistingUserShardForProject(base: string, project: string, deferPromotions: boolean,
-  options: Pick<StoreOptions, "lifecycle" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
+  options: Pick<StoreOptions, "lifecycle" | "screen" | "readDeadline"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
   const aliases = aliasedKeys(base, project);
   const { onlyWithProjectRows, ...storeOptions } = options;
   const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions, ...storeOptions,

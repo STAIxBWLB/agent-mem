@@ -1441,7 +1441,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       }
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
-        overlapStore ??= openCuratedForRead(memoryHome(), project);
+        overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
         if (!overlapStore) return [];
         const assertCurrent = commandBinding(memoryHome(), project); assertCurrent();
         const overlaps = await candidateOverlaps(candidate, overlapStore, { project, policy: policyOf,
@@ -1627,7 +1627,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         // `--json` may be piped to a program. So `review list` stamps nothing, exactly like the hook; only `review walk`, which prints each candidate before it asks, does.
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
-          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project);
+          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
           const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.
@@ -1686,7 +1686,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();
     assertProjectActive(base, project);
-    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true });
+    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: performance.now() + READ_BUDGET_MS });
     try {
       const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));

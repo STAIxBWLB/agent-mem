@@ -4,29 +4,41 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
+import { CandidateStore } from "../src/memory/candidates.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
+import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { acquireImportFence, acquireMutation } from "../src/memory/mutation.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
-import { shardDir } from "../src/memory/shard.ts";
-import { openShardStore, readContention, RECALL_BUSY_MESSAGE, RecallBusyError } from "../src/memory/store.ts";
+import { resolveShardProfile, shardDir } from "../src/memory/shard.ts";
+import { MemoryStore, openExistingShardStore, openShardStore, readContention, RECALL_BUSY_MESSAGE, RecallBusyError } from "../src/memory/store.ts";
 import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
 
 // #887: contention is decided in one place per surface (MCP failureText, the CLI catch) from positive evidence only.
 const BOUNDED_WAIT_LIMIT_MS = 2500; // separates the bounded wait (READ_BUDGET_MS plus overhead) from the 3000 ms default busy timeouts
+/** A migrated home in which the project has only a shared note: its reads open the user shard (the fallback). */
+async function withoutOwnShard(cwd: string, project: string) {
+  const home = join(cwd, "memory"), seed = new MemoryStore({ memoryDir: home, deferPromotions: true });
+  try { seed.note(note("inventory note for another project", "example.test/placement/inventory-other")); seed.note(note("inventory shared note of a project without a shard", project, "shared")); } finally { seed.close(); }
+  await migrateShards({ memoryDir: home, generation: "9".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  await activatePublicPruneView({ memoryDir: home, mode: "apply", authorizedPerson: true, tty: true });
+  expect(openExistingShardStore({ memoryDir: home, project })).toBeUndefined();
+  return { home };
+}
 const saved = process.env.AMEM_HOME, dirs: string[] = [];
 afterEach(() => { closeInventoryFixtures(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });
 
-async function home() {
+async function home(ownShard = true) {
   const cwd = mkdtempSync(join(tmpdir(), "amem-887-")), project = memoryProjectKey(cwd); dirs.push(cwd);
-  const f = await inventoryFixture(2, ["example.test/placement/inventory-other", project]); process.env.AMEM_HOME = f.home;
-  const index = join(shardDir(f.home, project), indexFileName(true));
-  /** The project's active index, put behind its log (as a raw writer would leave it), with BEGIN IMMEDIATE held by another connection. */
+  const f = ownShard ? await inventoryFixture(2, ["example.test/placement/inventory-other", project]) : await withoutOwnShard(cwd, project); process.env.AMEM_HOME = f.home;
+  const index = ownShard ? join(shardDir(f.home, project), indexFileName(true)) : join(resolveShardProfile(f.home, { user: true }).dir, indexFileName(true));
+  /** The read's active index, put behind its log (as a raw writer would leave it), with BEGIN IMMEDIATE held by another connection. */
   const lockBehindIndex = () => {
     const kept = join(cwd, "kept.db"); copyFileSync(index, kept);
-    const w = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { w.note(note("a later note for the index", project)); } finally { w.close(); }
+    const w = openShardStore({ memoryDir: f.home, ...(ownShard ? { project } : { user: true }), deferPromotions: true }); try { w.note(note("a later note for the index", project, ownShard ? undefined : "shared")); } finally { w.close(); }
     copyFileSync(kept, index);
     const db = new Database(index); db.run("BEGIN IMMEDIATE");
     return () => { db.run("ROLLBACK"); db.close(); };
@@ -114,4 +126,27 @@ test("#887: readers honour a shard-sync import fence as read_busy and answer onc
     expect(await h.mcpCall(mcp => mcp.tools.amem_search({ query: "inventory", limit: 1 }) as Promise<unknown>)).toMatchObject({ ok: false, out: RECALL_BUSY_MESSAGE });
   } finally { release(); }
   expect((await h.cli(["search", "inventory", "--json"], true)).ok).toBe(true);
+}, 120_000);
+
+test("#887: a project without its own shard reads the user shard within the budget: MCP and person CLI give read_busy under its index lock", async () => {
+  const h = await home(false);
+  expect(await h.cli(["search", "inventory", "--json"], false)).toMatchObject({ ok: true });
+  const unlock = h.lockBehindIndex();
+  try {
+    for (const r of [await h.cli(["search", "inventory", "--json"], false), await h.cli(["search", "inventory", "--json"], true),
+      await h.mcpCall(mcp => mcp.tools.amem_search({ query: "inventory", limit: 1 }) as Promise<unknown>)]) {
+      expect(r).toMatchObject({ ok: false, out: RECALL_BUSY_MESSAGE }); expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+    }
+  } finally { unlock(); }
+}, 120_000);
+
+test("#887: review list --json opens its overlap store within the budget and answers read_busy under the index lock", async () => {
+  const h = await home();
+  { const sidecar = new CandidateStore({ memoryDir: h.f.home }); try { sidecar.put({ project: h.project, kind: "memory", text: "a pending inventory candidate" }, "public"); } finally { sidecar.close(); } }
+  expect((await h.cli(["review", "list", "--json"], false)).ok).toBe(true);
+  const unlock = h.lockBehindIndex();
+  try {
+    const r = await h.cli(["review", "list", "--json"], false);
+    expect(r).toMatchObject({ ok: false, out: RECALL_BUSY_MESSAGE }); expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+  } finally { unlock(); }
 }, 120_000);

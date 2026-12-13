@@ -26,7 +26,7 @@ import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from 
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, READ_BUDGET_MS, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { MemoryStore, READ_BUDGET_MS, RecallBusyError, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -135,17 +135,24 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     // of a session was refused after one advance, until the client reconnected.
     let followProfile: BoundProfile | undefined;
     if (sharded) try { const profile = resolveShardProfile(base, { user: true }); if (profile.foreignPruneFormat) followProfile = structuredClone(profile); } catch { followProfile = undefined; }
+    // The kept profile, selection and shardSelection change together, only after every check passed: a clone is rebound,
+    // so a throw or a second advance mid-check leaves the session bound to the last proven revision. One retry when the
+    // selector moved again during the checks; a selector still moving after it is contention, read_busy.
     const followSelector = () => {
-      const current = readSelector(base).revision;
-      if (current === selection) return;
-      const profile = followProfile;
-      if (!profile || profile.selectorRevision !== selection) return unavailable();
-      const fixed = JSON.parse(shardSelection!) as ShardedSelection;
-      rebindPublicPruneProfile(profile);
-      const next = readShardedSelection(base);
-      if (profile.selectorRevision !== current || readSelector(base).revision !== current || next.schema !== fixed.schema || next.generation !== fixed.generation
-        || next.phase !== fixed.phase || next.selectorRevision !== current) unavailable();
-      selection = current; shardSelection = JSON.stringify(next);
+      for (let attempt = 0; ; attempt++) {
+        const current = readSelector(base).revision;
+        if (current === selection) return;
+        if (!followProfile || followProfile.selectorRevision !== selection) return unavailable();
+        const fixed = JSON.parse(shardSelection!) as ShardedSelection;
+        const candidate = structuredClone(followProfile);
+        rebindPublicPruneProfile(candidate);
+        const next = readShardedSelection(base), settled = readSelector(base).revision;
+        if (next.schema !== fixed.schema || next.generation !== fixed.generation || next.phase !== fixed.phase) return unavailable();
+        if (candidate.selectorRevision === settled && next.selectorRevision === settled) {
+          followProfile = candidate; selection = settled; shardSelection = JSON.stringify(next); return;
+        }
+        if (attempt >= 1) throw new RecallBusyError("selector-moving");
+      }
     };
     // #27: the project filter covers the canonical key and every key aliased to it; the keys are fixed with the project, so a later alias change fails the guard below.
     const aliases = aliasedKeys(base, project), reconcile = aliases.length ? { canonical: project, aliases } : undefined;
@@ -166,7 +173,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
@@ -177,7 +184,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           placementRefusal = error;
         }
       }
-      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true));
+      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
       return store ?? userStore;
     };
     const readStore = (partial = false): MemoryStore | undefined => {

@@ -5,21 +5,20 @@ import { failureText } from "../src/mcp-session.ts";
 import { acquireImportFence } from "../src/memory/mutation.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
 import { RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
-import { mkdirSync } from "node:fs";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as raceFs from "node:fs";
 import { tmpdir } from "node:os";
-import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
+import { MemoryStore, type NoteInput } from "../src/memory/store.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { advancePublicPruneView } from "../src/memory/public-prune-advance.ts";
-import { canonicalJSON, hashJSON, PROFILE_LOCK_TIMEOUT_MS, readSelector, withProfileLock, writeProfileJSON } from "../src/memory/generation.ts";
-import { readShardedSelection, resolveShardProfile } from "../src/memory/shard.ts";
+import { canonicalJSON, hashJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
+import { resolveShardProfile } from "../src/memory/shard.ts";
 import { acquireMutation, type MutationHandle } from "../src/memory/mutation.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
-import { PUBLIC_PRUNE_INTENT, publicPruneViewHash, type PublicPruneViewV1 } from "../src/memory/public-prune-view.ts";
+import { publicPruneViewHash, type PublicPruneViewV1 } from "../src/memory/public-prune-view.ts";
 import { publicPruneGraph } from "./fixtures/public-prune-graph.ts";
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -83,5 +82,54 @@ test("#887 path 5 control: an alias change still refuses the session after an ad
     appendAlias(f.memoryDir, { alias: "github.com/fixture/older-name", key: f.project, actor: "person", machine: "m" });
     const refused = await call(mcp);
     expect(refused.ok).toBe(false); expect(refused).not.toEqual({ ok: false, text: RECALL_BUSY_MESSAGE });
+  } finally { mcp.close(); }
+});
+
+/** Publish a valid chained public-prune advance synchronously, as a completed writer leaves it. */
+const publishChained = (f: Awaited<ReturnType<typeof fixture>>, previous: string) => {
+  const next = f.prepare(f.graph, f.project, previous), view = f.view({ [`project:${f.project}`]: next.inputSetHash }), hash = publicPruneViewHash(view);
+  writeFileSync(join(f.memoryDir, "public-prune-input-sets", hash + ".json"), canonicalJSON(view) + "\n", { mode: 0o600 });
+  const profile = { ...readSelector(f.memoryDir).selector!, pruneInputSetHash: hash }, shards = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8"));
+  writeProfileJSON(join(f.memoryDir, "shards.json"), { ...shards, selectorRevision: hashJSON(profile) }); writeProfileJSON(join(f.memoryDir, "profile.json"), profile);
+  return hashJSON(profile);
+};
+
+test("#887 path 5: two close advances, with the first selector read stale once, leave the session bound to the newest and answering", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project });
+  try {
+    expect((await call(mcp)).ok).toBe(true);
+    const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+    const stale = { profile: readFileSync(join(f.memoryDir, "profile.json")), shards: readFileSync(join(f.memoryDir, "shards.json")) };
+    const newest = publishChained(f, first.inputSetHash);
+    // The session's first selector read sees the first advance; the second has already landed when it rebinds.
+    const original = raceFs.readFileSync; let profileReads = 0;
+    const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+      const file = args[0];
+      if (profileReads < 2 && file === join(f.memoryDir, "profile.json")) { profileReads++; return args[1] ? stale.profile.toString("utf8") : stale.profile; }
+      if (profileReads < 2 && file === join(f.memoryDir, "shards.json")) return args[1] ? stale.shards.toString("utf8") : stale.shards;
+      return Reflect.apply(original, raceFs, args);
+    }) as typeof original);
+    let during: Awaited<ReturnType<typeof call>>;
+    try { during = await call(mcp); } finally { reader.mockRestore(); }
+    expect(profileReads).toBe(2);
+    expect(during.ok).toBe(true);
+    expect(readSelector(f.memoryDir).revision).toBe(newest);
+    expect((await call(mcp)).ok).toBe(true); expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
+
+test("#887 path 1: an advance landing while a search is in flight is read_busy at the closing guard, and the session answers next", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  let armed = false, versions = 0;
+  // The host policy revision is read at the call's start, before the tool runs and at its end: the second read moves the selector mid-call.
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project, policyVersion: () => { if (armed && ++versions === 2) publishChained(f, first.inputSetHash); return "host-policy"; } });
+  try {
+    expect((await call(mcp)).ok).toBe(true);
+    armed = true;
+    expect(await call(mcp)).toEqual({ ok: false, text: RECALL_BUSY_MESSAGE });
+    expect(versions).toBeGreaterThanOrEqual(2); armed = false;
+    expect((await call(mcp)).ok).toBe(true);
   } finally { mcp.close(); }
 });
