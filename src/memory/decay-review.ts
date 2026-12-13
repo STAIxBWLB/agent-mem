@@ -6,7 +6,7 @@ import { candidateTargetRevision, type CandidateTarget, type Counter } from "./c
 export { UNUSED_INJECTION_REASON } from "./candidates.ts";
 import { MemoryStore, type View } from "./store.ts";
 import { projectScopeMatches } from "./store-project-scope.ts";
-import { DECAY_PREVIEW_LIMIT, normalizeDecayIds } from "./decay-input.ts";
+import { DECAY_PREVIEW_LIMIT, normalizeDecayIds, validDecayWindow } from "./decay-input.ts";
 import { reviewUse, type ReviewSnapshot } from "./review-targets.ts";
 
 /** Select proposals only; caller must explicitly queue and accept them. */
@@ -72,7 +72,7 @@ export function decayPreview(store: MemoryStore, project: string, options: Decay
   options.assertCurrent?.();
   if (!project.trim() || !projectScopeMatches(store, store.profile, project)) throw Error("decay project does not match the bound store");
   const now = (options.now ?? Date.now)(), days = options.days ?? DECAY_DEFAULT_DAYS, cutoff = now - days * 86400_000;
-  if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now) || !Number.isFinite(cutoff) || Math.abs(cutoff) > 8_640_000_000_000_000) throw Error("decay days are outside the supported range");
+  if (!validDecayWindow(days, now)) throw Error("decay days are outside the supported range");
   const requested = options.ids === undefined ? undefined : idsOf(options.ids);
   return store.withDeferredPromotions(() => {
     const goals = store.goals(project).filter(goal => ["open", "active", "blocked"].includes(goal.state));

@@ -25,6 +25,7 @@ import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, requireShard } from "../memory/curated-read.ts";
 import { applyDecay, assertExactDecayForget, decayPreview, DECAY_DEFAULT_DAYS, readDecayCounters } from "../memory/decay-review.ts";
+import { DECAY_DAYS_ERROR, validDecayWindow } from "../memory/decay-input.ts";
 import { planGc, runGc } from "../memory/gc.ts";
 import { gcText } from "../memory/gc-text.ts";
 import { memoryHome } from "../memory/home.ts";
@@ -32,6 +33,7 @@ import { appendLifecycle, assertProjectActive, projectState } from "../memory/li
 import { hasFailLabel, noteAdd, parseFailTemplate } from "../memory/note-add.ts";
 import type { StandalonePolicy } from "../memory/policy.ts";
 import { applyPrune, planPrune } from "../memory/prune.ts";
+import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "../memory/prune-input.ts";
 import { pruneText } from "../memory/prune-text.ts";
 import { aliasedKeys, PlacementRealmRefusal, placementRealmGap, placementRealmView, readShardedSelection, resolveAlias, type PlacementRealmGap, type PlacementRealmView } from "../memory/shard.ts";
 import { machineId, MemoryStore, openShardStore, type StoreOptions, type View } from "../memory/store.ts";
@@ -414,7 +416,7 @@ export const plugin = {
         case "decay_apply": {
           const project = projectArg(input), forget = input.forget === true || input.forget === "true";
           const days = input.days === undefined ? DECAY_DEFAULT_DAYS : Number(input.days);
-          if (!Number.isSafeInteger(days) || days < 1) return { ok: false, error: "days must be a positive whole number" };
+          if (!validDecayWindow(days, Date.now())) return { ok: false, error: DECAY_DAYS_ERROR };
           const aliases = aliasedKeys(base, project);
           const store = openCuratedForRead(base, project);
           if (!store) return { ok: true, message: "No eligible notes" };
@@ -437,6 +439,7 @@ export const plugin = {
         case "prune": {
           const project = projectArg(input), cutoff = str(input.cutoff);
           if (!cutoff) return { ok: false, error: "cutoff is required (UTC time)" };
+          if (!validPruneCutoff(cutoff, Date.now())) return { ok: false, error: PRUNE_CUTOFF_ERROR };
           const store = openCuratedForReadExact(base, project);
           if (!store) return { ok: true, message: "No eligible notes" };
           try {

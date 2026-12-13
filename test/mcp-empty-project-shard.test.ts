@@ -1,12 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { openCaptureStoreIfPresent } from "../src/memory/capture-open.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { appendAlias, shardDir } from "../src/memory/shard.ts";
+import { appendAlias, SHARD_SCHEMA, shardDir } from "../src/memory/shard.ts";
 import { machineId, MemoryStore, openExistingShardStore, openShardStore } from "../src/memory/store.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
@@ -94,19 +94,37 @@ test("S1 refuses a curated shard with rows after its generation marker is remove
   writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: "damaged curated marker", about: [] });
   writer.close();
   rmSync(join(f.shard, "generation.json"));
-  expect(() => openExistingShardStore({ memoryDir: f.base, project: f.project })).toThrow("curated shard data exists without generation metadata");
+  expect(() => openExistingShardStore({ memoryDir: f.base, project: f.project })).toThrow("curated shard data exists without generation metadata; run amem doctor --json");
 });
 
 test("S1 refuses capture data with an invalid project descriptor or machine identity", async () => {
   const first = await fixture(), capture = new CaptureStore({ memoryDir: first.base, project: first.project });
   capture.close();
   writeFileSync(join(first.shard, "project.json"), "invalid descriptor");
-  expect(() => openCaptureStoreIfPresent({ memoryDir: first.base, project: first.project })).toThrow("holds no valid shard descriptor");
+  expect(() => openCaptureStoreIfPresent({ memoryDir: first.base, project: first.project })).toThrow("holds no valid shard descriptor; restore a valid project.json before retrying");
 
   const second = await fixture(), capture2 = new CaptureStore({ memoryDir: second.base, project: second.project });
   capture2.close();
   writeFileSync(join(second.base, "machine.json"), JSON.stringify({ id: "bad" }));
-  expect(() => openCaptureStoreIfPresent({ memoryDir: second.base, project: second.project })).toThrow("capture machine identity unavailable");
+  expect(() => openCaptureStoreIfPresent({ memoryDir: second.base, project: second.project })).toThrow("capture machine identity unavailable; run amem doctor --json");
+
+  const identityMismatch = await fixture(), captureMismatch = new CaptureStore({ memoryDir: identityMismatch.base, project: identityMismatch.project });
+  captureMismatch.close();
+  writeFileSync(join(identityMismatch.shard, "project.json"), JSON.stringify({ schema: SHARD_SCHEMA, key: "other/project", local: false }));
+  expect(() => openCaptureStoreIfPresent({ memoryDir: identityMismatch.base, project: identityMismatch.project })).toThrow("capture project identity mismatch; restore a project.json for the resolved project key and retry");
+
+  const nullIdentity = await fixture(), capture3 = new CaptureStore({ memoryDir: nullIdentity.base, project: nullIdentity.project });
+  capture3.close(); writeFileSync(join(nullIdentity.base, "machine.json"), "null");
+  expect(() => openCaptureStoreIfPresent({ memoryDir: nullIdentity.base, project: nullIdentity.project })).toThrow("capture machine identity unavailable; run amem doctor --json");
+
+  const badMachineDir = await fixture(), capture4 = new CaptureStore({ memoryDir: badMachineDir.base, project: badMachineDir.project });
+  capture4.close(); rmSync(join(badMachineDir.shard, "machine"), { recursive: true, force: true });
+  rmSync(join(badMachineDir.base, "machine.json")); writeFileSync(join(badMachineDir.shard, "machine"), "not a directory");
+  expect(() => openCaptureStoreIfPresent({ memoryDir: badMachineDir.base, project: badMachineDir.project })).toThrow("capture machine directory unavailable; restore a regular machine directory");
+
+  const badDb = await fixture(), capture5 = new CaptureStore({ memoryDir: badDb.base, project: badDb.project }), database = join(capture5.dir, "capture.db");
+  capture5.close(); rmSync(database); mkdirSync(database);
+  expect(() => openCaptureStoreIfPresent({ memoryDir: badDb.base, project: badDb.project })).toThrow("capture database unavailable; run amem doctor --json");
 });
 
 test("S1 a later work write in this MCP process is visible, while an external first write is discovered on the next read", async () => {

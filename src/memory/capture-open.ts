@@ -17,7 +17,7 @@ export function openCaptureStoreIfPresent(opts: CaptureOptions): CaptureStore | 
   const key = resolveAlias(base, opts.project), projectDir = join(base, "projects", shardKeyHash(key));
   const unavailableMachineDirectory = (): never => {
     // refusal-by-design: world-action repair the machine directory and its entries before reading capture data.
-    throw new Error("capture machine directory unavailable");
+    throw new Error("capture machine directory unavailable; restore a regular machine directory and retry");
   };
   const hasAnyCaptureDatabase = (): boolean => {
     const root = join(projectDir, "machine"), rootStat = lstatSync(root, { throwIfNoEntry: false });
@@ -33,7 +33,7 @@ export function openCaptureStoreIfPresent(opts: CaptureOptions): CaptureStore | 
   const descriptorFile = join(projectDir, "project.json"), descriptorStat = lstatSync(descriptorFile, { throwIfNoEntry: false });
   const invalidDescriptor = (): never => {
     // refusal-by-design: world-action restore a valid project.json before reading capture data from this shard.
-    throw new Error(`${descriptorFile} holds no valid shard descriptor`);
+    throw new Error(`${descriptorFile} holds no valid shard descriptor; restore a valid project.json before retrying`);
   };
   let descriptor: ReturnType<typeof readShardDescriptor> = undefined;
   if (descriptorStat) {
@@ -42,21 +42,21 @@ export function openCaptureStoreIfPresent(opts: CaptureOptions): CaptureStore | 
     if (!descriptor) return invalidDescriptor();
     if (descriptor.key !== key) {
       // refusal-by-design: world-action restore the project key that matches this shard descriptor.
-      throw new Error("capture project identity mismatch");
+      throw new Error("capture project identity mismatch; restore a project.json for the resolved project key and retry");
     }
   }
   const machineFile = join(base, "machine.json"), machineStat = lstatSync(machineFile, { throwIfNoEntry: false });
   const unavailableMachineIdentity = (): never => {
     // refusal-by-design: world-action restore a valid home machine.json identity before reading capture data.
-    throw new Error("capture machine identity unavailable");
+    throw new Error("capture machine identity unavailable; run amem doctor --json to inspect capture status, then restore a valid machine.json and retry");
   };
   let homeMachine: string | undefined;
   if (machineStat) {
     if (!machineStat.isFile() || machineStat.isSymbolicLink() || machineStat.size > 4096) unavailableMachineIdentity();
-    let value: { id?: unknown };
-    try { value = JSON.parse(readFileSync(machineFile, "utf8")) as { id?: unknown }; } catch { return unavailableMachineIdentity(); }
-    if (typeof value.id !== "string" || !/^[a-f0-9]{16}$/.test(value.id)) return unavailableMachineIdentity();
-    homeMachine = value.id;
+    let value: unknown;
+    try { value = JSON.parse(readFileSync(machineFile, "utf8")) as unknown; } catch { return unavailableMachineIdentity(); }
+    if (!value || typeof value !== "object" || Array.isArray(value) || typeof (value as { id?: unknown }).id !== "string" || !/^[a-f0-9]{16}$/.test((value as { id: string }).id)) return unavailableMachineIdentity();
+    homeMachine = (value as { id: string }).id;
   } else if (!opts.machine && hasAnyCaptureDatabase()) unavailableMachineIdentity();
   const machine = opts.machine ?? homeMachine;
   if (machine !== undefined && !/^[a-f0-9]{16}$/.test(machine)) unavailableMachineIdentity();
@@ -69,7 +69,7 @@ export function openCaptureStoreIfPresent(opts: CaptureOptions): CaptureStore | 
   if (!stat) return undefined;
   if (!stat.isFile() || stat.isSymbolicLink()) {
     // refusal-by-design: world-action restore a regular capture.db before reading this capture shard.
-    throw new Error("capture database unavailable");
+    throw new Error("capture database unavailable; run amem doctor --json to inspect capture status, then restore a regular capture.db and retry");
   }
   return new CaptureStore({ ...opts, memoryDir: base, machine });
 }

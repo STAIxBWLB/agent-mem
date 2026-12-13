@@ -2146,7 +2146,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
     assertMissingShardCanInitialize(home, profileOpts);
     if (shardHasCuratedFiles(dir)) {
       // refusal-by-design: world-action restore or reconcile missing generation metadata before treating this data as absent.
-      throw new Error("curated shard data exists without generation metadata");
+      throw new Error("curated shard data exists without generation metadata; run amem doctor --json to inspect the selected shard inventory before continuing");
     }
   }
   if (!existing.size) return undefined;
@@ -2160,11 +2160,11 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
     if (!stat) {
       assertMissingShardCanInitialize(home, profileOptions(key));
       // refusal-by-design: world-action reopen against the current shard after a concurrent generation switch.
-      throw new Error("curated shard generation marker changed while opening");
+      throw new Error("curated shard generation marker changed while opening; retry the read against the current shard");
     }
     if (!stat.isFile() || stat.isSymbolicLink()) {
       // refusal-by-design: world-action restore a regular generation.json before opening this curated shard.
-      throw new Error("curated shard generation marker unavailable");
+      throw new Error("curated shard generation marker unavailable; run amem doctor --json to inspect the selected shard inventory before continuing");
     }
     return resolveShardProfile(home, profileOptions(key));
   };

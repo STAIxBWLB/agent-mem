@@ -41,7 +41,7 @@ import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead, openCuratedForReadExact } from "./memory/curated-read.ts";
-import { normalizeDecayIds } from "./memory/decay-input.ts";
+import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
@@ -60,6 +60,7 @@ import { migrationText } from "./memory/migrate-text.ts";
 import { migrateShards, shardMigrationStatus } from "./memory/shard-migration.ts";
 import { shardMigrationText } from "./memory/shard-migration-text.ts";
 import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES, type PruneStorePort } from "./memory/prune.ts";
+import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "./memory/prune-input.ts";
 import { pruneText } from "./memory/prune-text.ts";
 import { readCatalogFresh } from "./memory/catalog.ts";
 import { appendLifecycle, assertProjectActive, projectState } from "./memory/lifecycle.ts";
@@ -263,7 +264,7 @@ function emptyProjectPrunePort(base: string): PruneStorePort {
     snapshot: () => ({ rows: [], expiries: [] }),
     withMutation: work => work(),
     persistPrunePlan: () => {},
-    appendPrune: () => { throw Error("amem prune unavailable: empty project plan cannot append a row"); },
+    appendPrune: () => { throw Error("amem prune unavailable: an empty-project plan cannot append a row; preview a project with eligible rows before applying"); },
     refresh: () => {},
   };
 }
@@ -1226,6 +1227,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     }
     const base = memoryHome();
     if (options["--user"] !== true) assertProjectActive(base, project);
+    if (!applying && !validPruneCutoff(String(options["--cutoff"]), Date.now())) throw Error(PRUNE_CUTOFF_ERROR);
     const store = options["--user"] === true
       ? openShardStore({ memoryDir: base, user: true, deferPromotions: true })
       : openCuratedForReadExact(base, project);
@@ -1240,7 +1242,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       return options["--json"] ? JSON.stringify(plan, null, 2) : screenedReadPair(pruneText(plan, outputStyle(context, options)), reports.pruneReportText(plan, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
     }
     try {
-      assertProjectActive(base, project);
+      if (options["--user"] !== true) assertProjectActive(base, project);
       const port = store.prunePort();
       let plan: ReturnType<typeof planPrune>;
       if (applying) { try { plan = JSON.parse(input!) as ReturnType<typeof planPrune>; } catch { throw Error("prune plan unavailable or oversized"); } }
@@ -1264,9 +1266,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
     const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
     const now = Date.now(), cutoff = now - days * 86400_000;
-    if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now) || !Number.isFinite(cutoff) || Math.abs(cutoff) > 8_640_000_000_000_000) throw Error("amem decay requires days within the supported range");
+    if (!validDecayWindow(days, now)) throw Error(DECAY_DAYS_ERROR);
     const selected = parsed.positionals.length ? normalizeDecayIds(parsed.positionals) : undefined;
-    if (parsed.positionals.length && !selected) throw Error("amem decay requires up to 64 distinct exact entry IDs");
+    if (parsed.positionals.length && !selected) throw Error(DECAY_IDS_ERROR);
     const store = applying
       ? curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" })
       : openCuratedForRead(base, project);

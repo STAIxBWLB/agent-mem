@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { importClaudeMemWorkState } from "../src/memory/import.ts";
-import { appendAlias } from "../src/memory/shard.ts";
+import { appendAlias, shardDir } from "../src/memory/shard.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 
 const dirs: string[] = [];
@@ -21,6 +21,22 @@ function fixture(synced = true) {
   const opts = { base, project: "github.com/o/app", policy: () => true, db: file };
   return { base, file, db, add, alias, opts };
 }
+
+test("work-state import leaves an absent project shard alone when no row is admitted", async () => {
+  const empty = fixture(); empty.alias(); empty.db.close();
+  expect(await importClaudeMemWorkState(empty.opts)).toMatchObject({ read: 0, added: 0, cursor: 0 });
+  expect(existsSync(shardDir(empty.base, empty.opts.project))).toBe(false);
+
+  const screened = fixture(); screened.alias(); screened.add("old/app", "queue", { status: "withheld" }); screened.db.close();
+  expect(await importClaudeMemWorkState({ ...screened.opts, policy: row => !JSON.stringify(row).includes("withheld") }))
+    .toMatchObject({ read: 1, added: 0, skipped: { invalid: 0, policy: 1 } });
+  expect(existsSync(shardDir(screened.base, screened.opts.project))).toBe(false);
+
+  const invalid = fixture(); invalid.alias();
+  invalid.add("old/app", "queue", { first: "x".repeat(6000), second: "y".repeat(6000), third: "z".repeat(6000) }); invalid.db.close();
+  expect(await importClaudeMemWorkState(invalid.opts)).toMatchObject({ read: 1, added: 0, skipped: { invalid: 1, policy: 0 } });
+  expect(existsSync(shardDir(invalid.base, invalid.opts.project))).toBe(false);
+});
 
 test("work_state import requires reviewed D2 aliases, reduces scalar/null updates, preserves source bytes and append receipts", async () => {
   const f = fixture();
@@ -49,6 +65,7 @@ test("work_state import requires reviewed D2 aliases, reduces scalar/null update
 
 test("bounded work import advances invalid and policy skips without leaking another project", async () => {
   const f = fixture(false); f.alias();
+  const existingStore = new WorkListStore(f.opts); existingStore.close();
   f.add("other/app", "hidden", { status: "doing" });
   f.add("old/app", "release", { nested: { invalid: true } });
   f.add("old/app", "release", { detail: "withheld" });

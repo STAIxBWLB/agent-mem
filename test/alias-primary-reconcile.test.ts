@@ -140,12 +140,18 @@ test("decay, person vault candidates and prune dry-run leave an absent project f
   let decayError = "";
   try { await runCli(["decay", "--days", "abc", "--json"], f.context); } catch (error) { decayError = String(error); }
   expect(decayError).toContain("decay days must be a positive decimal integer");
+  let decayRangeError = "";
+  try { await runCli(["decay", "--days", "999999999", "--json"], f.context); } catch (error) { decayRangeError = String(error); }
+  expect(decayRangeError).toContain("amem decay days are outside the supported range");
   let decayIdsError = "";
   try { await runCli(["decay", "mem:not-an-entry-id", "--json"], f.context); } catch (error) { decayIdsError = String(error); }
-  expect(decayIdsError).toContain("amem decay requires up to 64 distinct exact entry IDs");
+  expect(decayIdsError).toContain("amem decay accepts at most 64 distinct exact entry IDs");
   let pruneError = "";
   try { await runCli(["prune", "--cutoff", "nonsense", "--dry-run", "--json"], f.context); } catch (error) { pruneError = String(error); }
-  expect(pruneError).toContain("prune unavailable: invalid, unavailable or withheld request");
+  expect(pruneError).toContain("amem prune cutoff must be canonical UTC and no later than now");
+  let futurePruneError = "";
+  try { await runCli(["prune", "--cutoff", "2999-01-01T00:00:00.000Z", "--dry-run", "--json"], f.context); } catch (error) { futurePruneError = String(error); }
+  expect(futurePruneError).toContain("amem prune cutoff must be canonical UTC and no later than now");
   expect(existsSync(f.currentDir)).toBe(false);
 });
 
@@ -173,5 +179,25 @@ test("CLI decay, vault-candidates and prune restore archive and forget refusals 
       expect(message).toContain(env.AGENTHUB_PEER_ID !== undefined ? "Memory operation unavailable or refused"
         : state === "archive" ? "is archived: amem project unarchive brings it back" : "is forgotten: it is out of recall for good");
     }
+    const userPrune = JSON.parse(await runCli(["prune", "--user", "--cutoff", "2026-12-12T00:00:00.000Z", "--dry-run", "--json"], f.context)) as { rows: unknown[] };
+    expect(userPrune.rows).toEqual([]);
   }
+});
+
+test("console no-store decay and prune validate days and cutoffs before returning an empty result", async () => {
+  const f = await absentProject(), provider = await plugin.open({ home: f.root, log: () => {} }); providers.push(provider);
+  const folder = () => expect(existsSync(f.currentDir)).toBe(false);
+  for (const days of ["not-a-number", 999999999]) {
+    const result = await provider.action({ action: "decay_apply", project: f.project, days });
+    expect(result).toMatchObject({ ok: false, error: "amem decay days are outside the supported range; use a smaller positive whole number and retry" });
+    folder();
+  }
+  for (const cutoff of ["nonsense", "2999-01-01T00:00:00.000Z"]) {
+    const result = await provider.action({ action: "prune", project: f.project, cutoff });
+    expect(result).toMatchObject({ ok: false, error: "amem prune cutoff must be canonical UTC and no later than now; provide a valid cutoff and retry" });
+    folder();
+  }
+  expect(await provider.action({ action: "decay_apply", project: f.project, days: 1 })).toEqual({ ok: true, message: "No eligible notes" });
+  expect(await provider.action({ action: "prune", project: f.project, cutoff: "2026-12-12T00:00:00.000Z" })).toEqual({ ok: true, message: "No eligible notes" });
+  folder();
 });

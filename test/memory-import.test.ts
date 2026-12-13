@@ -7,7 +7,9 @@ import { join } from "node:path";
 import { importClaudeMem, importClaudeMemCapture } from "../src/memory/import.ts";
 import { MemoryStore, type NoteInput } from "../src/memory/store.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { appendAlias } from "../src/memory/shard.ts";
+import { appendAlias, shardDir } from "../src/memory/shard.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { machineId } from "../src/memory/machine.ts";
 
 // #258 phase 3: claude-mem import, model-suggested edges kept out of evidence, and the measurement inputs.
 
@@ -183,6 +185,30 @@ function captureFixture() {
   const openCapture = () => new CaptureStore({ memoryDir: base, project: opts.project, cwd, now: () => CAPTURE_NOW });
   return { base, cwd, sourceDir, file, db, addObservation, addSummary, opts, alias, openCapture };
 }
+
+test("claude-mem capture import leaves an absent project shard alone when no row is admitted", async () => {
+  const empty = captureFixture(); empty.alias(); empty.db.close();
+  expect(await importClaudeMemCapture(empty.opts)).toMatchObject({ read: 0, added: 0, skipped: 0 });
+  expect(existsSync(shardDir(empty.base, empty.opts.project))).toBe(false);
+
+  const screened = captureFixture(); screened.alias(); screened.addObservation("old/app", "withheld capture"); screened.db.close();
+  expect(await importClaudeMemCapture({ ...screened.opts, policy: { piiPatterns: ["withheld"] } }))
+    .toMatchObject({ read: 1, added: 0, skipped: 1 });
+  expect(existsSync(shardDir(screened.base, screened.opts.project))).toBe(false);
+});
+
+test("claude-mem capture import preserves archive and forget refusals before opening a store", async () => {
+  for (const op of ["archive", "forget"] as const) {
+    const f = captureFixture(); f.alias();
+    const capture = f.openCapture(); capture.close();
+    appendLifecycle(f.base, { op, key: f.opts.project, actor: "person", machine: machineId(f.base).id });
+    f.db.close();
+    let error: unknown;
+    try { await importClaudeMemCapture(f.opts); } catch (caught) { error = caught; }
+    expect(String(error)).toContain(op === "archive" ? "is archived" : "is forgotten");
+    expect(existsSync(shardDir(f.base, f.opts.project))).toBe(true);
+  }
+});
 
 test("claude-mem capture import uses reviewed aliases, bounds days and pages, preserves bytes and rebuilds equal indexes", async () => {
   const f = captureFixture();
