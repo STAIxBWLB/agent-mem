@@ -113,8 +113,15 @@ export function mcpSessionOptions(options: {
   // only by their own construct phase, so they never count earlier calls or idle time or claim the existing peak.
   let startup: ReturnType<typeof measureStartup> | undefined = measureStartup();
   let preloaded: Promise<unknown> | undefined;
+  // #869: the one shared preload is measured as the `preload` phase at the first caller's home, as the stdio path does;
+  // a caller whose session cannot bind still waits for the same preload, unmeasured.
+  const preload = (context: SessionContext): Promise<unknown> => {
+    let finish: (() => void) | undefined;
+    try { const bound = bindMcpSession(context); finish = bound.run(() => observeMcpPhase(bound.base, peaks, "preload")); } catch { finish = undefined; }
+    return (async () => { try { return await options.preload(); } finally { try { finish?.(); } catch { /* telemetry is optional */ } } })();
+  };
   const get = async (context: SessionContext): Promise<Session> => {
-    await (preloaded ??= options.preload());
+    await (preloaded ??= preload(context));
     if (closing) throw new SessionCapacityError();
     const prior = byContext.get(context);
     if (prior) return prior;

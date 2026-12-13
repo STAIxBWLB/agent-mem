@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SessionContext } from "@staix/mcp-stdio";
 import { mcpSessionOptions } from "../src/mcp-session.ts";
+import { capacityReport } from "../src/memory/capacity.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { inspectionGit } from "./fakes/sync-placement-inspection.ts";
@@ -33,6 +34,11 @@ test("#869 a shared backend records startup once across two contexts, a reused c
     // A later session never reports the existing lifetime peak as a raised startup peak.
     const raised = readMetrics(home).filter(row => row.kind === "mcp-phase" && row.peakRaised === true && Date.parse(row.at) >= Date.now() - (performance.now() - secondStarted));
     expect(raised.some(row => row.tool === "startup")).toBe(false);
+    // Capacity reports a measured phase: the startup peak it can name is the single process sample, never a per-session one.
+    const peak = capacityReport({ memoryDir: home }).metrics.mcpPhasePeak;
+    expect(peak).not.toBeNull();
+    if (peak!.phase === "startup") expect(peak!.wallMs).toBe(startup[0]!.wallMs!);
+    expect(readMetrics(home).filter(row => row.kind === "mcp-phase" && row.tool === "preload").length).toBeLessThanOrEqual(1);
   } finally {
     await options.close?.();
     rmSync(root, { recursive: true, force: true });
