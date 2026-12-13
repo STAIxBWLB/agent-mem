@@ -23,7 +23,7 @@ const machineFile = /^(?:capture\.db|config\.json)$/;
 const cursorFile = /^(?:\.rotation-[a-z]+\.db|[0-9a-f]{64}\.db|[0-9a-f]{64}\.title|[a-z]+-[0-9a-f]{32}\.json)$/;
 
 export interface EmptyShard { hash: string; bytes: number }
-export interface EmptyShardSkip { hash: string; reason: string }
+export interface EmptyShardSkip { hash: string; reason: string; nextStep?: string }
 
 interface WorkFiles { dir: string; index?: string; mutation?: string }
 type Proof = { ok: true; bytes: number; databases: string[]; cursors: string[]; work?: WorkFiles } | { ok: false; reason: string };
@@ -139,10 +139,17 @@ function rowCount(file: string): number | undefined {
   } catch { return undefined; } finally { db?.close(); }
 }
 
-function workIndexCount(file: string): 0 | 1 | undefined {
+type WorkIndexCount = "empty" | "not empty" | "busy" | "unreadable";
+function sqliteBusy(error: unknown): boolean {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  return code === "SQLITE_BUSY" || code === "SQLITE_LOCKED";
+}
+
+function workIndexCount(file: string): WorkIndexCount {
   let db: Database | undefined;
   try { db = new Database(file, { readwrite: true, create: false }); return workOperationCount(db); }
-  catch { return undefined; } finally { db?.close(); }
+  catch (error) { return sqliteBusy(error) ? "busy" : "unreadable"; }
+  finally { db?.close(); }
 }
 
 type ShardClaims = { captures: Map<string, Database>; mutation?: Database; workIndex?: Database; files: Proof & { ok: true } };
@@ -176,14 +183,14 @@ function tableNames(db: Database): Set<string> {
   return new Set((db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all() as { name: string }[]).map(row => row.name));
 }
 
-/** 0 means no work operations; undefined means the derived index cannot prove that safely. */
-function workOperationCount(db: Database): 0 | 1 | undefined {
+/** Keep lock contention separate from an index whose schema or contents cannot prove it empty. */
+function workOperationCount(db: Database): WorkIndexCount {
   try {
     const tables = tableNames(db);
-    if (tables.size === 0) return 0;
-    if (tables.size !== 2 || !tables.has("work_ops") || !tables.has("work_heads")) return undefined;
-    return (db.query("SELECT 1 AS present FROM work_ops LIMIT 1").get() as { present: number } | null) ? 1 : 0;
-  } catch { return undefined; }
+    if (tables.size === 0) return "unreadable";
+    if (tables.size !== 2 || !tables.has("work_ops") || !tables.has("work_heads")) return "unreadable";
+    return (db.query("SELECT 1 AS present FROM work_ops LIMIT 1").get() as { present: number } | null) ? "not empty" : "empty";
+  } catch (error) { return sqliteBusy(error) ? "busy" : "unreadable"; }
 }
 
 function captureHasRows(db: Database): boolean | undefined {
@@ -213,17 +220,19 @@ function acquireShardClaims(files: Proof & { ok: true }): ClaimResult {
     if (files.work?.mutation) mutation = beginMutationClaim(files.work.mutation);
     if (files.work?.index) {
       workIndex = beginExclusiveClaim(files.work.index);
-      if (workOperationCount(workIndex) !== 0) {
-        // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm keeps a shard with work operations or an unreadable index.
-        throw new Error("work operations or unreadable index");
-      }
+      const count = workOperationCount(workIndex);
+      if (count === "not empty") throw new Error(/* refusal-by-design: operator-knowledge amem gc --empty-shards --confirm retains every work-list operation. */ "work data");
+      if (count === "unreadable") throw new Error(/* refusal-by-design: operator-knowledge restore or repair the index, then rerun amem gc --empty-shards. */ "unreadable work index");
+      if (count === "busy") throw new Error(/* refusal-by-design: operator-knowledge close the work-list holder, then retry amem gc --empty-shards. */ "busy work index");
     }
     return { claims: { captures, ...(mutation ? { mutation } : {}), ...(workIndex ? { workIndex } : {}), files } };
   } catch (error) {
     for (const db of [...captures.values(), ...(mutation ? [mutation] : []), ...(workIndex ? [workIndex] : [])]) closeClaim(db);
     const code = (error as { code?: string }).code;
     const message = error instanceof Error ? error.message : "";
-    return { reason: message === "not empty" || message === "work operations or unreadable index" ? "not empty" : code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" ? "busy" : "unavailable" };
+    return { reason: message === "not empty" || message === "work data" ? "not empty"
+      : message === "unreadable work index" ? "unreadable work index"
+      : message === "busy work index" || code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" ? "busy" : "unavailable" };
   }
 }
 
@@ -236,9 +245,16 @@ function closeClaims(claims: ShardClaims): void {
   for (const db of [...claims.captures.values(), ...(claims.mutation ? [claims.mutation] : []), ...(claims.workIndex ? [claims.workIndex] : [])]) closeClaim(db);
 }
 
-function claimsProveEmpty(claims: ShardClaims): boolean {
-  for (const db of claims.captures.values()) if (captureHasRows(db) !== false) return false;
-  return !claims.workIndex || workOperationCount(claims.workIndex) === 0;
+function claimsProveEmpty(claims: ShardClaims): ClaimProof {
+  for (const db of claims.captures.values()) {
+    const rows = captureHasRows(db);
+    if (rows === true) return "not empty";
+    if (rows === undefined) return "unreadable capture database";
+  }
+  if (!claims.workIndex) return "empty";
+  const work = workOperationCount(claims.workIndex);
+  return work === "empty" ? "empty" : work === "not empty" ? "not empty"
+    : work === "busy" ? "busy" : "unreadable work index";
 }
 
 /** A grace period after the tombstone rename: a writer that opened the shard before it can still finish, and the sweep then finds its data. */
@@ -246,6 +262,8 @@ function claimsProveEmpty(claims: ShardClaims): boolean {
 export const RETIRED_GRACE_MS = 10 * 60_000;
 const RETIRED = "retired-shards";
 const tombstoneName = /^([0-9a-f]{16})-(\d{13})-[0-9a-f-]{36}$/;
+const UNREADABLE_WORK_INDEX_NEXT = "Restore or repair the work index, then rerun amem gc --empty-shards; the shard was kept for review.";
+type ClaimProof = "empty" | "not empty" | "busy" | "unreadable capture database" | "unreadable work index";
 
 /** Only a verified placement view counts: a non-v3 home (`none`) or an inventory that does not admit the key. Anything unproved keeps the shard. */
 function placementAllows(base: string, key: string): boolean {
@@ -304,12 +322,18 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
     if (proof.databases.some(file => rowCount(file) !== 0)) continue;
     if (proof.work?.index) {
       const count = workIndexCount(proof.work.index);
-      if (count !== 0) { report.skipped.push({ hash: shard.hash, reason: count === undefined ? "busy" : "not empty" }); continue; }
+      if (count !== "empty") {
+        const unreadable = count === "unreadable";
+        report.skipped.push({ hash: shard.hash, reason: unreadable ? "unreadable work index" : count === "busy" ? "busy" : "not empty",
+          ...(unreadable ? { nextStep: UNREADABLE_WORK_INDEX_NEXT } : {}) });
+        continue;
+      }
     }
     report.candidates.push({ hash: shard.hash, bytes: proof.bytes });
     if (report.dryRun) continue;
     const reason = retireOne(base, shard.hash, shard.key, dir, now, idleMs, opts.beforeRename);
-    if (reason) report.skipped.push({ hash: shard.hash, reason }); else report.retired.push({ hash: shard.hash, bytes: proof.bytes });
+    if (reason) report.skipped.push({ hash: shard.hash, reason, ...(reason === "unreadable work index" ? { nextStep: UNREADABLE_WORK_INDEX_NEXT } : {}) });
+    else report.retired.push({ hash: shard.hash, bytes: proof.bytes });
   }
   return report;
 }
@@ -325,7 +349,8 @@ function retireOne(base: string, hash: string, key: string, dir: string, now: nu
     const again = (() => { try { return inspectLocked(dir, now); } catch { return { ok: false as const, reason: "unreadable" }; } })();
     if (!again.ok) return again.reason;
     if (!sameProofPaths(first, again)) return "busy";
-    if (!claimsProveEmpty(claims)) return "not empty";
+    const claimProof = claimsProveEmpty(claims);
+    if (claimProof !== "empty") return claimProof;
     if (again.cursors.some(leaseHeld)) return "busy";
     if (!placementAllows(base, key)) return "placement unproved";
     beforeRename?.(dir);
@@ -336,7 +361,8 @@ function retireOne(base: string, hash: string, key: string, dir: string, now: nu
     // ponytail: a pre-versioned process that opened a database but had not acquired SQLite's lock at rename can fail
     // its path-based append with ENOENT, or reach the tombstone and be restored by the next proof/sweep. Eliminating
     // that ceiling requires descriptor-relative log appends shared by every writer version.
-    if (!tombstoneEmpty(base, hash, tombstone, claims)) return restore(tombstone, dir) ? "busy" : "conflict";
+    const tombstoneProof = tombstoneEmpty(base, hash, tombstone, claims);
+    if (tombstoneProof !== "empty") return restore(tombstone, dir) ? tombstoneProof === "unreadable work index" ? tombstoneProof : "busy" : "conflict";
     return undefined;
   } catch { return "unavailable"; }
   finally { closeClaims(claims); }
@@ -356,17 +382,21 @@ function sameProofShape(left: Proof & { ok: true }, right: Proof & { ok: true })
 }
 
 /** The complete tombstone proof is repeated while every existing capture and work database remains claimed. */
-function tombstoneEmpty(base: string, hash: string, tombstone: string, claims: ShardClaims): boolean {
+function tombstoneEmpty(base: string, hash: string, tombstone: string, claims: ShardClaims): ClaimProof {
   try {
     const proof = inspectLocked(tombstone, Date.now());
-    if (!proof.ok || !sameProofShape(claims.files, proof) || !claimsProveEmpty(claims) || proof.cursors.some(leaseHeld) || !spoolsEmpty(tombstone)) return false;
+    if (!proof.ok || !sameProofShape(claims.files, proof)) return "not empty";
+    const claimProof = claimsProveEmpty(claims);
+    if (claimProof !== "empty") return claimProof;
+    if (proof.cursors.some(leaseHeld)) return "busy";
+    if (!spoolsEmpty(tombstone)) return "not empty";
     const descriptor = JSON.parse(readFileSync(join(tombstone, "project.json"), "utf8")) as { key?: unknown; local?: unknown };
     const key = descriptor?.key;
-    if (typeof key !== "string" || descriptor.local !== true || !isLocalKey(key) || shardKeyHash(key) !== hash) return false;
+    if (typeof key !== "string" || descriptor.local !== true || !isLocalKey(key) || shardKeyHash(key) !== hash) return "not empty";
     const aliases = effectiveAliases(base);
-    if ([...aliases.keys(), ...aliases.values()].includes(key) || lifecycleResolver(base)(key) !== "active") return false;
-    return placementAllows(base, key);
-  } catch { return false; }
+    if ([...aliases.keys(), ...aliases.values()].includes(key) || lifecycleResolver(base)(key) !== "active") return "not empty";
+    return placementAllows(base, key) ? "empty" : "not empty";
+  } catch { return "not empty"; }
 }
 
 /** Rechecks the pending-purge barrier and capture format admission immediately before a destructive step. */
@@ -390,7 +420,7 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
     if (!match) continue;
     const hash = match[1]!, tombstone = join(root, name), dir = join(base, "projects", hash);
     if (now - Number(match[2]) < graceMs) continue;
-    let verdict: "empty" | "busy" | "data" = "empty", bytes = 0;
+    let verdict: "empty" | "busy" | "data" | "unreadable work index" = "empty", bytes = 0;
     let claims: ShardClaims | undefined;
     try {
       let proof: Proof;
@@ -399,12 +429,15 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
       else {
         bytes = proof.bytes;
         const acquired = acquireShardClaims(proof);
-        if ("reason" in acquired) verdict = acquired.reason === "busy" ? "busy" : "data";
+        if ("reason" in acquired) verdict = acquired.reason === "busy" ? "busy" : acquired.reason === "unreadable work index" ? "unreadable work index" : "data";
         else {
           claims = acquired.claims;
           const again = inspectLocked(tombstone, now);
-          if (!again.ok || !sameProofPaths(proof, again) || !claimsProveEmpty(claims) || again.cursors.some(leaseHeld)
-            || !tombstoneEmpty(base, hash, tombstone, claims)) verdict = "data";
+          const claimProof = claimsProveEmpty(claims);
+          const tombstoneProof = again.ok ? tombstoneEmpty(base, hash, tombstone, claims) : "not empty";
+          if (claimProof === "unreadable work index" || tombstoneProof === "unreadable work index") verdict = "unreadable work index";
+          else if (claimProof === "busy" || tombstoneProof === "busy") verdict = "busy";
+          else if (!again.ok || !sameProofPaths(proof, again) || claimProof !== "empty" || again.cursors.some(leaseHeld) || tombstoneProof !== "empty") verdict = "data";
         }
       }
       // A purge or floor recorded since the run began keeps the tombstone exactly where it is: no delete and no restore.
@@ -413,6 +446,13 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
     } catch { verdict = "busy"; }
     finally { if (claims) closeClaims(claims); }
     if (verdict === "busy") { report.skipped.push({ hash, reason: "busy" }); continue; }
+    if (verdict === "unreadable work index") {
+      try {
+        const restored = restore(tombstone, dir);
+        report.skipped.push({ hash, reason: restored ? "unreadable work index" : "conflict", ...(restored ? { nextStep: UNREADABLE_WORK_INDEX_NEXT } : {}) });
+      } catch { report.skipped.push({ hash, reason: "conflict" }); }
+      continue;
+    }
     try { report.skipped.push({ hash, reason: restore(tombstone, dir) ? "restored" : "conflict" }); } catch { report.skipped.push({ hash, reason: "conflict" }); }
   }
 }

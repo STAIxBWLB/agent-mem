@@ -26,6 +26,7 @@ import { canonicalJSON } from "../src/memory/generation.ts";
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { measureSyncPlacementWriters } from "../src/memory/sync-placement-writers.ts";
 import { realPath } from "../src/memory/platform.ts";
+import { PLACEMENT_PROJECT_ENTRY_LIMIT } from "../src/memory/sync-placement-project-directories.ts";
 
 const cleanup:(()=>void)[]=[];
 afterEach(()=>{for(const close of cleanup.splice(0).reverse())close();});
@@ -249,6 +250,65 @@ test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of 
     const text = await runCli(["migrate","--sync-placement","--dry-run","--writer-root",activationOwnRoot,"--writer-root",f.extra,"--writer-root",big], { cwd: f.root, env: {} });
     expect(text.split("\n")[1]).toContain("the writer root at measured position 2 (counting from 0 in the measured --writer-root list or stored inventory; amem migrate --sync-placement --writers marks the over-bound root by path) exceeds its files bound (observed 4097, limit 4096)");
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+});
+
+test("#863 S4: renewal dry-run distinguishes a project-entry bound in JSON and human output", async () => {
+  const f = await fixture(), projects = join(f.base, "projects");
+  // One project realm is already present; add exactly the limit so the observed count is limit + 1.
+  for (let i = 0, added = 0; added < PLACEMENT_PROJECT_ENTRY_LIMIT; i++) {
+    const name = `f${i.toString(16).padStart(15, "0")}`, dir = join(projects, name);
+    if (existsSync(dir)) continue;
+    mkdirSync(dir, { mode: 0o700 }); added++;
+  }
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const jsonText = await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } });
+  const result = JSON.parse(jsonText) as { recoveryReady?: boolean; sourceBlocker?: { kind?: string; bound?: { kind?: string; observed?: number; limit?: number }; nextStep?: string } };
+  expect(result.recoveryReady).toBe(false);
+  expect(result.sourceBlocker).toMatchObject({ kind: "bound", bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT } });
+  expect(result.sourceBlocker?.nextStep).toContain("amem gc --empty-shards");
+  expect(jsonText).not.toContain("outstanding append");
+
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "bound"');
+  expect(human).toContain(`"observed": ${PLACEMENT_PROJECT_ENTRY_LIMIT + 1}`);
+  expect(human).toContain("amem gc --empty-shards");
+  expect(human).not.toContain("outstanding append");
+});
+
+test("#863 S4: renewal dry-run reports unreadable source separately with a repair step", async () => {
+  const f = await fixture();
+  writeFileSync(join(f.base, "projects", shardKeyHash(f.project), "project.json"), "{not json\n", { mode: 0o600 });
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const jsonText = await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } });
+  const result = JSON.parse(jsonText) as { sourceBlocker?: { kind?: string; nextStep?: string } };
+  expect(result.sourceBlocker).toMatchObject({ kind: "unreadable-source" });
+  expect(result.sourceBlocker?.nextStep).toContain("inspect project descriptors and generation markers");
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "unreadable-source"');
+  expect(human).toContain("inspect project descriptors and generation markers");
+});
+
+test("#863 S4: renewal dry-run reports a pending intent separately with its recovery step", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const next = install(f.root, "pending writer"), options = f.options("apply");
+  options.writerRoots = [activationOwnRoot, f.extra, next];
+  options.renewalCheckpoint = phase => { if (phase === "revision-fsync") throw Error("isolated pending renewal"); };
+  await expect(activateSyncPlacement(options)).rejects.toThrow();
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const jsonText = await runCli(["migrate", "--sync-placement", "--dry-run", "--json"], { cwd: f.root, env: { PATH: "" } });
+  const result = JSON.parse(jsonText) as { sourceBlocker?: { kind?: string; nextStep?: string } };
+  expect(result.sourceBlocker).toMatchObject({ kind: "pending-intent" });
+  expect(result.sourceBlocker?.nextStep).toContain("--abandon first");
+  const human = await runCli(["migrate", "--sync-placement", "--dry-run"], { cwd: f.root, env: { PATH: "" } });
+  expect(human).toContain('"kind": "pending-intent"');
+  expect(human).toContain("--abandon first");
 });
 
 

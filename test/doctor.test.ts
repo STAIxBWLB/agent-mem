@@ -19,6 +19,7 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
+import { PLACEMENT_PROJECT_ENTRY_WARNING_AT } from "../src/memory/sync-placement-project-directories.ts";
 import { readSetupWriterRoots } from "../src/setup.ts";
 
 const cleanup: (() => void)[] = [];
@@ -646,6 +647,28 @@ test("#453: doctor checks a valid placement home through a private snapshot with
     expect(tree(f.home)).toEqual(before);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);
+
+test("#863 S4: doctor warns when the project-entry inventory reaches its early warning threshold", async () => {
+  const r = rig();
+  const { createPlacementInspectionFixture } = await import("./fakes/sync-placement-inspection.ts");
+  const f = await createPlacementInspectionFixture({ project: r.project }); cleanup.push(f.close);
+  const projects = join(f.home, "projects"), names = new Set(readdirSync(projects));
+  for (let i = 0; names.size < PLACEMENT_PROJECT_ENTRY_WARNING_AT; i++) {
+    const name = `e${i.toString(16).padStart(15, "0")}`;
+    if (names.has(name)) continue;
+    mkdirSync(join(projects, name), { mode: 0o700 }); names.add(name);
+  }
+  const before = tree(f.home), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const json = JSON.parse(await runCli(["doctor", "--json"], { cwd: r.cwd, env: {}, stdinTTY: false }));
+    expect(json.sections.placementSource).toMatchObject({ status: "attention", entries: PLACEMENT_PROJECT_ENTRY_WARNING_AT,
+      entryLimit: 2048, realms: 1, realmLimit: 256, hint: "placement source inventory is nearing its entry or realm limit" });
+    const human = await runCli(["doctor"], { cwd: r.cwd, env: {}, stdinTTY: false });
+    expect(human).toContain("placement source inventory is nearing its bound");
+    expect(human).toContain("amem migrate --sync-placement --dry-run");
+    expect(tree(f.home)).toEqual(before);
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
 
 test("#448: doctor checks an admitted realm through its private snapshot without changing the live home", async () => {
   const r = rig();

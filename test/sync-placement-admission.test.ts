@@ -16,9 +16,11 @@ import { captureSyncPlacementContext } from "../src/memory/sync-placement-captur
 import { planPlacementJournal, preparePlacementJournal, type PlacementJournalPort } from "../src/memory/sync-placement-journal.ts";
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
+import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { closeInventoryFixtures, installSyntheticRealm, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 const PROJECT = "placement-admission", G = "e".repeat(32), roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); closeInventoryFixtures(); });
 function json(file: string) { return JSON.parse(readFileSync(file, "utf8")); }
 function write(file: string, value: unknown) { writeFileSync(file, canonicalJSON(value) + "\n", { mode: 0o600 }); }
 function tree(dir: string): Record<string, string> {
@@ -62,6 +64,22 @@ function refusedWithoutEffects(home: string): void {
   expect(() => openShardStore({ memoryDir: home, project: PROJECT, deferPromotions: true })).toThrow();
   expect(tree(home)).toEqual(before);
 }
+
+for (const stage of ["after-intent", "after-metadata", "after-proof", "after-append"] as const)
+  test(`#863 comment 2: an existing admitted project stays readable at ${stage}`, async () => {
+    const f = await inventoryFixture(1, [PROJECT], true);
+    const target = "example.test/placement/admission-target", existing = f.projects[0]!;
+    installSyntheticRealm(f.home, json(join(f.home, "profile.json")).generation as string, target);
+    let observed = false;
+    await expect(applyRealmAdmission(f.home, target, { mode: "apply", checkpoint(current) {
+      if (current !== stage) return;
+      expect(readShardedSelection(f.home).schema).toBe(PLACEMENT_SHARDS_SCHEMA);
+      expect(resolveShardProfile(f.home, { project: existing }).placementHead).toBe(f.epochHash);
+      observed = true;
+      throw new Error("stop at the requested admission stage");
+    } })).rejects.toThrow();
+    expect(observed).toBe(true);
+  });
 
 test("complete matching epoch, activation and active fence admit ordinary v3 reads/writes with unchanged original rows and indexes", async () => {
   const f = await fixture(), store = openShardStore({ memoryDir: f.home, project: PROJECT, deferPromotions: true });

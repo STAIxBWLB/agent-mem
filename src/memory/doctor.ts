@@ -34,6 +34,7 @@ import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
+import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
 
 /**
  * F15, `amem doctor`: one report over the memory home. It writes nothing into the home. Every check that needs a store (the notes, the brief, the index proof) runs on a
@@ -121,6 +122,9 @@ export interface DoctorReport {
     setup?: Section;
     /** #551, additive: present on a placement home only - the writer verification the next sync performs. */
     writers?: Section;
+    /** #863 S4: placement-home project-entry and admitted-realm usage, with a warning before either bound. */
+    placementSource?: Section<{ entries: number; entryLimit: number; realms: number | null; realmLimit: number; entriesLowerBound?: boolean; hint?: string }>
+      | Section<{ reason: string }>;
     /** #581, additive: present only when this working root last resolved to a different, unjoined key. Read-only. */
     transition?: Section;
   };
@@ -537,6 +541,23 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   return { ...advice, status: "ok", writers: result.writers };
 }
 
+const PLACEMENT_SOURCE_NEAR_BOUND = "placement source inventory is nearing its entry or realm limit";
+function placementSourceSection(home: string): DoctorReport["sections"]["placementSource"] {
+  if (placementMarkerState(home) === "not placement") return undefined;
+  try {
+    const snapshot = projectDirectorySnapshot(join(home, "projects"));
+    snapshot.assertUnchanged();
+    const entries = snapshot.entries.length, realms = snapshot.entries.filter(entry => entry.hasGeneration).length;
+    const nearBound = placementProjectInventoryNearBound(entries, realms);
+    return { status: nearBound ? "attention" : "ok", entries, entryLimit: PLACEMENT_PROJECT_ENTRY_LIMIT, realms, realmLimit: PLACEMENT_REALM_LIMIT,
+      ...(nearBound ? { hint: PLACEMENT_SOURCE_NEAR_BOUND } : {}) };
+  } catch (error) {
+    if (error instanceof ProjectDirectoryBoundError) return { status: "attention", entries: error.observed, entryLimit: error.limit, realms: null, realmLimit: PLACEMENT_REALM_LIMIT,
+      entriesLowerBound: true, hint: PLACEMENT_SOURCE_NEAR_BOUND };
+    return { status: "unavailable", reason: "project source inventory could not be checked" };
+  }
+}
+
 function policySection(options: DoctorOptions): Section {
   try {
     const { config, source } = loadAmemConfig(options.home, repoConfigRoot(options.cwd));
@@ -719,8 +740,9 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
   try {
     await tick();
     const writers = await writersSection(options);
+    const placementSource = placementSourceSection(options.home);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);

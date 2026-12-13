@@ -298,6 +298,35 @@ test("#863 S2: supported WAL sidecars without an open holder do not keep an empt
   expect(existsSync(dir)).toBe(false);
 });
 
+test("#863: an unreadable work index is retained with a repair step, not called busy", () => {
+  const base = home(), key = "corrupt-work@0000aabc", store = work(base, key), workDir = store.dir, dir = shardDir(base, key);
+  store.close();
+  writeFileSync(join(workDir, "index.db"), "not a sqlite database", { mode: 0o600 });
+  age(dir, 2 * DAY);
+  const result = retireEmptyShards(base);
+  expect(result.candidates).toEqual([]);
+  expect(result.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "unreadable work index",
+    nextStep: expect.stringContaining("rerun amem gc --empty-shards") });
+  const confirmed = retireEmptyShards(base, { confirm: true });
+  expect(confirmed.retired).toEqual([]);
+  expect(confirmed.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "unreadable work index",
+    nextStep: expect.stringContaining("rerun amem gc --empty-shards") });
+  expect(existsSync(dir)).toBe(true);
+});
+
+test("#863: a work index with no recognized tables is retained as unreadable", () => {
+  const base = home(), key = "missing-work-schema@0000aabd", store = work(base, key), workDir = store.dir, dir = shardDir(base, key);
+  store.close();
+  const db = new Database(join(workDir, "index.db"), { readwrite: true, create: false });
+  try { db.run("DROP TABLE work_ops"); db.run("DROP TABLE work_heads"); } finally { db.close(); }
+  age(dir, 2 * DAY);
+  const result = retireEmptyShards(base);
+  expect(result.candidates).toEqual([]);
+  expect(result.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "unreadable work index",
+    nextStep: expect.stringContaining("rerun amem gc --empty-shards") });
+  expect(existsSync(dir)).toBe(true);
+});
+
 test("#863 S2: unsupported import state, brief captures and a shard-root lock are reported and kept", () => {
   const base = home(), keys = ["import@0000abab", "brief@0000baba", "rootlock@0000caca"];
   const dirs = keys.map(key => shard(base, key));
