@@ -71,7 +71,7 @@ export function readRootBindings(home: string, maxBytes = READ_BOUND): Map<strin
   return latest;
 }
 
-const shellWord = (word: string) => /^[A-Za-z0-9@%+=:,./_-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
+export const shellWord = (word: string) => /^[A-Za-z0-9@%+=:,./_-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`;
 export const aliasCommandFor = (previousKey: string, key: string) => `amem alias add ${shellWord(previousKey)} ${shellWord(key)}`;
 export const KEEP_COMMAND = "amem project keep-separate";
 
