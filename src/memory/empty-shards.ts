@@ -35,7 +35,7 @@ function inspectWork(dir: string, now: number, idleMs: number): { ok: true; byte
   const fresh = (mtimeMs: number) => now - mtimeMs < idleMs;
   const root = lstatSync(dir);
   if (root.isSymbolicLink() || !root.isDirectory()) return { ok: false, reason: "unknown file" };
-  let recent = fresh(root.mtimeMs);
+  let recent = false; // Closing the index can unlink derived WAL sidecars and update this directory's mtime.
   for (const name of readdirSync(dir)) {
     if (++entries > MAX_ENTRIES) return { ok: false, reason: "too many entries" };
     const path = join(dir, name), stat = lstatSync(path);
@@ -397,7 +397,7 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
       try { proof = inspect(tombstone, now, 0); } catch { proof = { ok: false, reason: "unreadable" }; }
       if (!proof.ok) verdict = "data";
       else {
-        for (const file of proof.databases) bytes += lstatSync(file).size;
+        bytes = proof.bytes;
         const acquired = acquireShardClaims(proof);
         if ("reason" in acquired) verdict = acquired.reason === "busy" ? "busy" : "data";
         else {

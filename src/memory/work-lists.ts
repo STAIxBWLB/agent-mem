@@ -347,7 +347,7 @@ export class WorkListStore {
       // refusal-by-design: operator-knowledge restore the current project shard, then retry the work-list operation with a new store.
       throw new Error("work-list directory changed; reopen the store", { cause: error });
     }
-    for (const close of [...this.readers]) close();
+    // Read-only iterators own stable snapshots. Let in-flight reads finish on the moved inode instead of returning a short success.
     try { this.db.close(); } catch { /* the path identity already changed; do not mutate the moved index */ }
     try { this.mutation.close(); } catch { /* the path identity already changed; do not mutate the moved lock */ }
     let mutation: Database | undefined, db: Database | undefined;
@@ -355,8 +355,9 @@ export class WorkListStore {
       mutation = new Database(mutationFile, { readwrite: true, create: false });
       mutation.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`);
       db = new Database(indexFile, { readwrite: true, create: false });
-      this.mutation = mutation; this.db = db; this.directoryIdentity = identity;
+      this.mutation = mutation; this.db = db;
       this.initializeIndex();
+      this.directoryIdentity = identity;
     } catch (error) {
       try { db?.close(); } catch { /* preserve the open failure */ }
       try { mutation?.close(); } catch { /* preserve the open failure */ }

@@ -209,6 +209,7 @@ test("#863 S2: empty work-only shards retire without a machine directory; any wo
   expect(retireEmptyShards(base, { confirm: true }).retired).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
   const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
   expect(swept.removed).toContainEqual({ hash: shardKeyHash(key), bytes: expect.any(Number) });
+  expect(swept.removed.find(row => row.hash === shardKeyHash(key))!.bytes).toBeGreaterThan(0);
   expect(existsSync(shardDir(base, key))).toBe(false);
 });
 

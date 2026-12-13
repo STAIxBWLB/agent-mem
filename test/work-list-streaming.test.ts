@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -145,4 +145,50 @@ test("closing a store releases a policy-held WAL reader and rejects rather than 
     expect(result.value).toBeUndefined();
     expect(result.error?.message).toContain("closed");
   } finally { release(); await reading; checkpoint.close(); f.close(); }
+});
+
+test("a directory rebind leaves a policy-held read snapshot complete", async () => {
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const allowed = new Promise<boolean>(resolve => { release = () => resolve(true); });
+  const f = fixture();
+  await f.store.write("alpha", { status: "todo" });
+  await f.store.write("beta", { status: "todo" });
+  const moved = `${f.store.dir}-moved`;
+  let replacement: WorkListStore | undefined;
+  const reading = f.store.read(undefined, true, async row => {
+    if ((row as { list: string }).list === "alpha") { enter(); await allowed; }
+    return true;
+  });
+  const reached = Promise.race([entered.then(() => true), reading.then(() => false, () => false)]);
+  try {
+    expect(await reached).toBe(true);
+    renameSync(f.store.dir, moved);
+    replacement = new WorkListStore({ base: f.base, project: f.project, policy: () => true });
+    await f.store.write("gamma", { status: "todo" }); // Rebinds the store while the old read is awaiting policy.
+    release();
+    expect(await reading).toEqual([
+      { list: "alpha", fields: { status: "todo" }, items: [], closed: false },
+      { list: "beta", fields: { status: "todo" }, items: [], closed: false },
+    ]);
+  } finally { release(); await reading.catch(() => {}); replacement?.close(); f.close(); }
+});
+
+test("a failed index rebind does not poison a later retry after repair", async () => {
+  const f = fixture(), moved = `${f.store.dir}-moved`;
+  let replacement: WorkListStore | undefined;
+  try {
+    renameSync(f.store.dir, moved);
+    replacement = new WorkListStore({ base: f.base, project: f.project, policy: () => true });
+    replacement.close(); replacement = undefined;
+    rmSync(join(f.store.dir, "index.db"));
+    rmSync(join(f.store.dir, "index.db-wal"), { force: true });
+    rmSync(join(f.store.dir, "index.db-shm"), { force: true });
+    writeFileSync(join(f.store.dir, "index.db"), "not a sqlite database\n");
+    await expect(f.store.write("retry", { status: "todo" })).rejects.toThrow("work-list directory changed; reopen the store");
+    rmSync(join(f.store.dir, "index.db"));
+    replacement = new WorkListStore({ base: f.base, project: f.project, policy: () => true });
+    replacement.close(); replacement = undefined;
+    await expect(f.store.write("retry", { status: "todo" })).resolves.toMatchObject({ already: false });
+  } finally { replacement?.close(); f.close(); }
 });
