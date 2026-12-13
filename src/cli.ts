@@ -1043,7 +1043,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       let processArgs: string[] | undefined;
       try {
         const rows = processTable(context)();
-        for (const { pid, root, host } of runningAmemRoots(() => rows, context.embeddedAmem)) add(host ? "library-host" : "running", root, pid, host);
+        // Unlike placement suggestions, the floor must account for possibly loaded, now absent preloads too.
+        const running = runningAmemRoots(() => rows, context.embeddedAmem, () => incomplete.push("running writer limit exceeded"));
+        for (const { pid, root, host } of running) add(host ? "library-host" : "running", root, pid, host);
         processArgs = rows.split("\n");
       } catch { incomplete.push("running processes could not be listed"); }
       return { writers: writers.sort((a, b) => a.source.localeCompare(b.source) || a.root.localeCompare(b.root) || (a.pid ?? 0) - (b.pid ?? 0)), incomplete, ...(processArgs ? { processArgs } : {}) };
