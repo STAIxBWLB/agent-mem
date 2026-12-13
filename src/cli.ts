@@ -43,6 +43,8 @@ import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-ov
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
 import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { compareProjectKeys } from "./memory/project-compare.ts";
+import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
@@ -1953,6 +1955,14 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (!from || !to) throw new Error("usage: amem alias add <from-key> <to-key>");
       const op = appendAlias(memoryHome(), { alias: from, key: to, actor, machine: machineId(memoryHome()).id });
       return options["--json"] ? JSON.stringify(op, null, 2) : `alias ${op.alias} -> ${op.key}`;
+    }
+    if (parsed.path[1] === "compare") {
+      // #871: read-only; the operator names both keys. Nothing here opens a store, takes a lock or creates a folder.
+      const [from, to] = parsed.positionals;
+      if (!from || !to || parsed.positionals.length !== 2) throw new CommandUsageError("usage: amem alias compare <old-key> <new-key>");
+      const comparison = compareProjectKeys(memoryHome(), from, to);
+      assertAgentAdministrative(comparison, configuredPolicy(memoryHome(), context.cwd ?? process.cwd()));
+      return options["--json"] ? JSON.stringify(comparison, null, 2) : projectComparisonText(comparison);
     }
     if (parsed.path[1] === "remove") {
       // #27 option 2: append only, the latest op wins; attribution is not authentication.

@@ -322,6 +322,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     list: { description: "List alias ops", examples: ["amem alias list --json"], options: json("the alias ops") },
     add: { description: "Map one key onto its canonical key", details: "An append-only op.", examples: ["amem alias add old@1234abcd new@5678abcd"], options: json("the alias op"), args: [{ name: "from-key" }, { name: "to-key" }], mutates: true },
     remove: { description: "Make an alias key resolve to itself again", details: "An append-only op; the latest op wins.", examples: ["amem alias remove old@1234abcd"], options: json("the alias op"), args: [{ name: "alias-key" }], mutates: true },
+    compare: { description: "Compare two project keys before joining them (read-only)", details: "For a repository whose remote and directory were renamed together. Shows each key's alias targets, lifecycle, placement and curated and capture counts, the conflicts that prevent a join, and the next step. Writes nothing; never infers a join from a basename, symlink or redirect.", examples: ["amem alias compare github.com/acme/old-name github.com/acme/new-name --json"], options: json("the comparison"), args: [{ name: "old-key" }, { name: "new-key" }] },
   } },
   completion: { group: "setup", description: "Print static shell completion", examples: ["amem completion zsh"], args: [{ name: "shell", values: ["zsh", "bash", "fish"] }] },
   help: { group: "setup", description: "Show help for a command", examples: ["amem help status"], args: [{ name: "command", variadic: true, optional: true }] },

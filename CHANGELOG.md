@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- `amem alias compare <old-key> <new-key> [--json]` compares two project keys read-only after a repository and its directory were renamed together: aliases, lifecycle, placement membership, curated and capture counts, the conflicts that prevent a join and the next step. It writes nothing and never joins keys by inference. Refs #871.
+
 ### Fixed
 
 - Marked `amem list --json` returns `{ entries, curatedUnavailable }` instead of an array when the bound project is outside the activated inventory. Refs #867.
