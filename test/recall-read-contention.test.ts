@@ -1,10 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { acquireImportFence, acquireMutation, importFenceHeld } from "../src/memory/mutation.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { openShardStore, RecallBusyError } from "../src/memory/store.ts";
+import { applyPrune, planPrune } from "../src/memory/prune.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { closeInventoryFixtures, bareRemote, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
@@ -128,7 +132,7 @@ test("#866 a real placement sync holds the import fence across the import, refus
  * to their pre-call copies (same inodes), then each appended line returns in turn, in both file orders, with an unfenced
  * read after every line. Each state must read cleanly, show no id twice and show only ids visible before or after.
  */
-async function prefixSafety(label: string, setup: (store: ReturnType<typeof openShardStore>, project: string) => string[], write: (store: ReturnType<typeof openShardStore>, ids: string[], project: string) => void) {
+async function prefixSafety(label: string, setup: (store: ReturnType<typeof openShardStore>, project: string) => string[], write: (store: ReturnType<typeof openShardStore>, ids: string[], project: string) => void, writeOptions: { screen?: () => "promote" } = {}) {
   const f = await inventoryFixture(2), project = f.projects[1]!;
   const files = (match: (name: string) => boolean) => {
     const out = new Map<string, Buffer>();
@@ -143,7 +147,7 @@ async function prefixSafety(label: string, setup: (store: ReturnType<typeof open
   let ids: string[];
   { const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { ids = setup(store, project); } finally { store.close(); } }
   const beforeIds = visible(), before = files(isSegment), indexes = files(isIndex);
-  { const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { write(store, ids, project); } finally { store.close(); } }
+  { const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true, ...writeOptions } as never); try { write(store, ids, project); } finally { store.close(); } }
   const afterIds = visible(), after = files(isSegment);
   const appended = [...after].filter(([file, bytes]) => !bytes.equals(before.get(file) ?? Buffer.alloc(0))).map(([file, bytes]) => {
     const prior = before.get(file) ?? Buffer.alloc(0); expect(bytes.subarray(0, prior.length).equals(prior)).toBe(true);
@@ -174,4 +178,34 @@ test("#866 prefix safety: supersede", async () => {
 }, 180_000);
 test("#866 prefix safety: settle releasing several promotions", async () => {
   await prefixSafety("settle", (store, project) => [1, 2, 3].map(n => store.note({ ...note(`settled decision ${n}`, project), kind: "decision", tier: "short", task: `${project}#7` } as never)), (store, _ids, project) => { store.settle(`${project}#7`, "person"); });
+}, 180_000);
+test("#866 prefix safety: durable prune of an expired short note", async () => {
+  await prefixSafety("prune op", (store, project) => [store.note({ ...note("short fact that expires", project), tier: "short", expires: new Date(Date.now() + 300).toISOString() })], (store, [id], project) => {
+    Bun.sleepSync(500);
+    const auth = { project, actor: "person" as const, authorize: () => true }, plan = planPrune(store.prunePort(), { cutoff: new Date().toISOString(), targets: [id!] }, auth);
+    expect(plan.rows).toHaveLength(1); applyPrune(store.prunePort(), plan, auth);
+  });
+}, 180_000);
+test("#866 prefix safety: accepting a shared note into the user overlay", async () => {
+  await prefixSafety("overlay acceptance", () => [], store => { expect(store.withAcceptedNote(note("accepted shared fact", "", "shared"), append => append())).toBeString(); }, { screen: () => "promote" });
+}, 180_000);
+
+test("#866 CLI search, person and agent-marked, is served while the user batch is held", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "amem-866-cli-")), project = memoryProjectKey(cwd), saved = process.env.AMEM_HOME;
+  const f = await inventoryFixture(2, ["example.test/placement/inventory-other", project]);
+  process.env.AMEM_HOME = f.home;
+  try {
+    const search = async (env: Record<string, string>) => {
+      const started = performance.now(), out = await runCli(["search", "inventory note", "--json"], { cwd, env, stdinTTY: true });
+      return { ms: performance.now() - started, out };
+    };
+    const before = await search({});
+    const held = acquireMutation(join(f.home, "user"), f.home); if (!held) throw Error("fixture user lock unavailable");
+    let person: Awaited<ReturnType<typeof search>>, agent: Awaited<ReturnType<typeof search>>;
+    try { person = await search({}); agent = await search({ AGENTHUB_PEER_ID: "fixture" }); } finally { held(); }
+    console.log(`#866 CLI search wait while the user batch is held: person ${Math.round(person.ms)} ms, agent ${Math.round(agent.ms)} ms`);
+    expect(person.ms).toBeLessThan(1000); expect(agent.ms).toBeLessThan(1000);
+    expect(person.out).toBe(before.out);
+    expect(person.out).toContain(`inventory note for ${project}`); expect(agent.out).toContain(`inventory note for ${project}`);
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
 }, 180_000);
