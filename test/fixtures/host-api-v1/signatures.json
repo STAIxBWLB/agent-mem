@@ -15,7 +15,7 @@
       "type": "typeof CandidateStore",
       "calls": [],
       "constructors": [
-        "(options?: { home?: string | undefined; memoryDir?: string | undefined; now?: (() => number) | undefined; reconcile?: { canonical: string; aliases: readonly string[]; } | undefined; }): CandidateStore"
+        "(options?: { home?: string | undefined; memoryDir?: string | undefined; now?: (() => number) | undefined; reconcile?: { canonical: string; aliases: readonly string[]; } | undefined; busyTimeoutMs?: number | undefined; }): CandidateStore"
       ],
       "members": {
         "accept": {
@@ -109,6 +109,13 @@
           "type": "(id: string, project: string) => ConsolidationReview | undefined",
           "calls": [
             "(id: string, project: string): ConsolidationReview | undefined"
+          ],
+          "constructors": []
+        },
+        "setBusyTimeout": {
+          "type": "(ms: number) => void",
+          "calls": [
+            "(ms: number): void"
           ],
           "constructors": []
         },
