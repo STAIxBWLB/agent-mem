@@ -3,6 +3,7 @@ import { memoryDetailText, memoryRecordText, memoryScoresText, memoryTableText, 
 import type { View } from "./memory/store.ts";
 import { type CapacityReport } from "./memory/capacity.ts";
 import { capacityText } from "./memory/capacity-text.ts";
+import { PlacementRealmRefusal } from "./memory/shard.ts";
 import { createMemoryMcp } from "./mcp-memory.ts";
 import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -10,7 +11,7 @@ import type { ParsedCommand } from "./commands-table.ts";
 
 const UNAVAILABLE = "Memory operation unavailable or refused; no partial result is shown.";
 export const READ_FAILURE = "Memory read failed [cause: read_failed]; no partial result is shown. Ask the person to inspect the command and memory state.";
-export class AgentReadFailure extends Error { constructor() { super(READ_FAILURE); this.name = "AgentReadFailure"; } }
+export class AgentReadFailure extends Error { constructor(message = READ_FAILURE) { super(message); this.name = "AgentReadFailure"; } }
 export class AgentReadAmbiguous extends Error {
   constructor() { super("Memory read unavailable [cause: unavailable]; failure and policy withholding cannot be distinguished. Ask the person to run the same command from their own shell."); this.name = "AgentReadAmbiguous"; }
 }
@@ -146,7 +147,7 @@ export async function agentCliRead(
   let memory: ReturnType<typeof createMemoryMcp> | undefined;
   try {
     const env = context.env ?? process.env;
-    memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base: memoryHome({ ...process.env, ...env }) });
+    memory = createMemoryMcp({ cwd: context.cwd ?? process.cwd(), base: memoryHome({ ...process.env, ...env }), allowUnadmittedProject: true });
     const value = await memory.tools[call.tool](call.args);
     const output = JSON.stringify(value);
     if (output === undefined || Buffer.byteLength(output) > RESULT_BYTES) throw new Error(UNAVAILABLE);
@@ -157,18 +158,25 @@ export async function agentCliRead(
     }
     if (parsed.options["--json"] !== true && ["list", "search", "show"].includes(parsed.path[0] ?? "")) {
       const columns = context.columns ?? 80, style = context.style ?? PLAIN, now = context.now?.();
-      const rows = parsed.path[0] === "list" ? value : object(value)?.hits;
+      const result = object(value);
+      const rows = parsed.path[0] === "list"
+        ? Array.isArray(value) ? value : result?.entries
+        : parsed.path[0] === "search" ? result?.hits : undefined;
       if (parsed.path[0] !== "show" && !Array.isArray(rows)) throw new Error(UNAVAILABLE);
       const render = { columns, style, ...(now === undefined ? {} : { now }) };
       const scores = parsed.path[0] === "search" && parsed.options["--explain"] === true && Array.isArray(rows) ? rows.flatMap(item => { const details = object(object(item)?.scoreDetails); return details ? [{ id: screenedRow(item).id, details }] : []; }) : [];
-      const engine = object(value)?.engine;
-      const shown = parsed.path[0] === "show" ? screenedDetail(value, columns, style, now) : [memoryTableText(Array.isArray(rows) ? rows.map(screenedRow) : [], parsed.path[0] === "search" ? "Search" : "Memory", render, typeof engine === "string" ? `Engine: ${engine}` : undefined), memoryScoresText(scores, render)].filter(Boolean).join("\n\n");
+      const engine = result?.engine;
+      const curatedUnavailable = text(result?.curatedUnavailable);
+      const contextLines = [typeof engine === "string" ? `Engine: ${engine}` : undefined,
+        curatedUnavailable ? `Curated memory unavailable: ${curatedUnavailable}` : undefined].filter((line): line is string => line !== undefined);
+      const shown = parsed.path[0] === "show" ? screenedDetail(value, columns, style, now) : [memoryTableText(Array.isArray(rows) ? rows.map(screenedRow) : [], parsed.path[0] === "search" ? "Search" : "Memory", render, contextLines.join(" | ") || undefined), memoryScoresText(scores, render)].filter(Boolean).join("\n\n");
       if (Buffer.byteLength(shown) > RESULT_BYTES) throw new Error(UNAVAILABLE);
       return shown;
     }
     return output;
   } catch (error) {
     if(safeProfileLockMessage(error))throw error;
+    if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
     // The MCP handler deliberately uses one refusal for policy and operational guards; do not guess which occurred.
     let ambiguous = false;
     try { ambiguous = error instanceof Error && Object.getOwnPropertyDescriptor(error, "message")?.value === "memory operation unavailable"; } catch { /* An opaque error remains a generic failure. */ }
