@@ -5,13 +5,14 @@ Harness: test/perf/placement-due-progress.ts at this commit, run once under `dot
 Reading the columns:
 - **canonical pairs / cumulative:** each run is mapped to canonical pairs (user first, then key-hash order, two per pair). Cumulative counts the canonical pairs that any run of the scenario confirmed.
 - **resumed pair:** a retained reservation that ran first.
+- **s per publication with an outcome:** run time divided by the publications that ended with an outcome other than not-run. A pair that started and was stopped before it had an outcome is not counted, so the value is an upper bound on the cost per publication.
 - **revalidated / cache hits:** whether a confirmed pair evaluated policy rows (revalidated) or not (no-op cache hit).
 - **phase seconds:** time between progress events, charged to the earlier event's phase.
 
 **Bound on the phase columns.** Writer measurement also runs inside later phases (the capture re-check), so `wv` is the writer-verification phase only, not all writer work. Fence checks are interleaved with plan, journal and publication and cannot be separated from the phase they guard. Proofs are the run's complete and fence proof counts.
 
 ## Summary (3 repeats each)
-- **cold** (empty remote, due runs only): cumulative coverage after 8 runs was 9, 10 and 10 of 13. It advanced mainly when a stopped publication was resumed first (the resumed-pair column); no run returned ok.
+- **cold** (empty remote, due runs only): cumulative coverage after 8 runs was 9, 10 and 10 of 13; no run returned ok. After each repeat's first run, 15 pairs were newly confirmed (5+5+5). About half (8) came from a resumed pair that ran first; the other 7 came from cheaper no-op or cache-hit pairs leaving time for new ones (for example cold #2 and #3, due 2 added two pairs and due 3 one, with no resumed pair).
 - **warm** (after a plain sync): every repeat reached 9, then 10, then 10 of 13 and stopped. Each run restarts at pair 1 and spends about 3.0 s per cache-hit pair (policy 0 s). Pairs 11-13 are never reached.
 - **writer+1** (one more verified writer root, renewed): after 8 runs, 10, 10 and 10 of 13. Pairs 11-13 are never reached.
 - **entries2048** (1,800+ empty project directories up to the 2,048-entry cap, #892): every repeat reached 10 of 13 and no more. The directory snapshot adds no visible cost; the stop is the same fixed per-pair cost.
@@ -27,12 +28,12 @@ Reading the columns:
 
   Remote verification and writer measurement dominate the fixed per-pair cost. Cache hits do not remove them.
 
-Conclusion: on this shape no mechanism guarantees progress. Cold runs move only by resuming a stopped pair, and a warm, changed-writer or 2,048-entry home never reaches the last pairs within the due deadline. The reviewed due-only `nextPair` rotation would give eventual coverage. Lowering the per-pair remote-verification cost is a separate lever, to be measured on its own before any change.
+Conclusion: on this shape no mechanism guarantees progress. Cold runs move by resuming a stopped pair (about half the new pairs) or by spending less time on already confirmed pairs (the rest), and a warm, changed-writer or 2,048-entry home never reaches the last pairs within the due deadline. The reviewed due-only `nextPair` rotation would give eventual coverage. Lowering the per-pair remote-verification cost is a separate lever, to be measured on its own before any change.
 
 # #878 due-run progress on main, 25 project realms + user, 16 writer roots (15 synthetic x 290 files x 12288 B), 3 repeats, Bun 1.4.4, 2026-12-13T17:27:31.209Z
 Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one character per canonical pair (user first, then key-hash order). Resumed pair: a retained reservation that ran first. Cumulative: canonical pairs confirmed by any run of this scenario. load1: 1-minute load average at the start of the run.
 
-| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop | s per attempted publication | phase s wv/rv/cap/pol/plan/jrnl/push | proofs complete/fence |
+| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop | s per publication with an outcome | phase s wv/rv/cap/pol/plan/jrnl/push | proofs complete/fence |
 |---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---:|---|---|---:|---|---|
 | cold #1 | due 1 | 6.7 | 30506 | false | 4/13 | 4 | 4/13 | `CCCC?........` | - | 4 | 0 | 1 | none | stopped/publication | 6.1 | 4.4/3.9/1.8/1.6/8.9/1.4/8.1 | 69/1689 |
 | cold #1 | due 2 | 6.5 | 30354 | false | 6/13 | 2 | 6/13 | `NNNNCC?......` | 5 | 6 | 0 | 1 | none | stopped/publication-plan | 4.3 | 6.4/9.0/2.6/2.5/4.8/0.5/4.2 | 61/904 |
