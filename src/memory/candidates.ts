@@ -170,6 +170,11 @@ function counterKey(key: CounterKey): CounterKey {
 
 /** Explicitly opened machine-local data. Importing this module never opens a store or registers a consumer. */
 /** Run `work`, retrying only SQLite's "database is locked" for at most about two seconds; any other error, or the last lock error, is thrown. */
+/** Internal callers only: a wait is an integer from 0 to the default, never longer. */
+function clampBusyTimeout(ms: number): number {
+  return Number.isFinite(ms) ? Math.max(0, Math.min(CANDIDATE_DB_BUSY_TIMEOUT_MS, Math.floor(ms))) : CANDIDATE_DB_BUSY_TIMEOUT_MS;
+}
+
 function retryLocked(work: () => void, budgetMs = 2000): void {
   const until = Date.now() + budgetMs;
   for (let delay = 5;; delay = Math.min(delay * 2, 100)) {
@@ -281,8 +286,7 @@ export class CandidateStore {
   private scope(project: string): string { return JSON.stringify(this.reconcile && project === this.reconcile.canonical ? [project, ...this.reconcile.aliases] : [project]); }
   /** `busyTimeoutMs` (#893) bounds every lock wait while opening; a caller that must not wait passes 0. Later calls keep it until `setBusyTimeout`. */
   constructor(options: { home?: string; memoryDir?: string; now?: () => number; reconcile?: { canonical: string; aliases: readonly string[] }; busyTimeoutMs?: number } = {}) {
-    const busyTimeoutMs = options.busyTimeoutMs ?? CANDIDATE_DB_BUSY_TIMEOUT_MS;
-    if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0 || busyTimeoutMs > CANDIDATE_DB_BUSY_TIMEOUT_MS) throw new Error("invalid candidate store busy timeout");
+    const busyTimeoutMs = clampBusyTimeout(options.busyTimeoutMs ?? CANDIDATE_DB_BUSY_TIMEOUT_MS);
     if (options.reconcile?.aliases.length) this.reconcile = { canonical: options.reconcile.canonical, aliases: [...options.reconcile.aliases] };
     if (options.memoryDir !== undefined && options.home !== undefined) throw new Error("choose a home or an exact memory directory");
     this.dir = options.memoryDir ?? (options.home === undefined ? memoryHome() : join(options.home, "memory"));
@@ -313,8 +317,7 @@ export class CandidateStore {
   }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */
   setBusyTimeout(ms: number): void {
-    if (!Number.isSafeInteger(ms) || ms < 0 || ms > CANDIDATE_DB_BUSY_TIMEOUT_MS) throw new Error("invalid candidate store busy timeout");
-    this.db.run(`PRAGMA busy_timeout = ${ms}`);
+    this.db.run(`PRAGMA busy_timeout = ${clampBusyTimeout(ms)}`);
   }
   close(): void { truncateWal(this.db, false); this.db.close(); }
   /** Keep only identity and disposition after payload retention, never source text or target lists. */
