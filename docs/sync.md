@@ -93,6 +93,8 @@ Hosts retain their own schedules. A caller can pass `ifRecentOkWithinMs` to `syn
 
 If a placement pass encounters lock contention during acquisition, it stops with `skipped: "busy"` and `amem sync --status` displays `skipped (busy)`. Earlier completed publications, if any, remain in the result. A lock error later in the pass is a failure. Failed status rows always name a category, using `writer-pin` for typed writer verification refusals and `other` when a more specific category is unavailable.
 
+A placement sync whose caller passes no progress callback (a host or library call) still writes one content-free status record: running while it works, then a terminal state. A successful inventory with no local publication still writes its `succeeded` record, so `amem sync --status` records the terminal outcome even when there was no publication to show. A run refused before it starts work (a pending checkpoint, a journal refusal, a retained realm that cannot resume, or a transport refusal during writer verification such as a symlinked cache root) writes no record and leaves the home unchanged; a busy skip still writes its one record. `amem sync --status` lists running operations whose owner is alive before newer finished or skipped ones, within its eight-operation bound (#868).
+
 ## Upgrade and renew on an active home
 
 1. **Finish outstanding placement work.** Run `amem sync --status` and `amem doctor` before changing any install. If a publication or source recovery is outstanding, restore the inventoried runtime if necessary and finish it with that runtime. For an interrupted checkpoint, follow the refusal's `--checkpoint --resume` command. Resolve a busy sync, admission or renewal before saving another plan.

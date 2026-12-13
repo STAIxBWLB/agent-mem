@@ -314,6 +314,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
+    // #868: without a caller callback the inventory creates its own status reporter once its pre-work refusals pass.
     const result = await syncPlacementInventory(home, transportOptions, {
       open: realm => reuse(realm) ?? (() => { const fresh = openShardStore({ memoryDir: home, deferPromotions: true, ...(realm.scope === "user" ? { user: true } : { project: realm.key }) }); opened.add(fresh); return fresh; })(),
       close: item => { if (opened.delete(item)) item.close(); },
@@ -321,10 +322,6 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       ...(!rebind && opts.placementCheckpoint === true && opts.placementAttestation && checkpointOnBoundOptIn(home)
         ? { checkpointOnBound: async () => (await import("./sync-placement-checkpoint-person.ts")).checkpointOnBound(home, opts.placementAttestation!, undefined, opts.signal) } : {}),
     });
-    if (result.skipped === "busy" && !opts.progress) {
-      const { SyncProgress, syncProgressSidecar } = await import("./sync-progress.ts");
-      new SyncProgress({ sink: syncProgressSidecar(home) }).skipBusy();
-    }
     const stop = opts[syncStopCause]?.();
     const remoteOutcome = result.ok || stop === "deadline" || result.failure?.cause === "remote"
       || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";

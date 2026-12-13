@@ -24,6 +24,7 @@ import { SyncPlacementJournalError, type PlacementRealm } from "./sync-placement
 import type { SyncOptions, SyncResult } from "./sync.ts";
 import { bindPlacementAdvertisement, releasePlacementRun } from "./sync-placement-advertisement.ts";
 import { PLACEMENT_RETAINED_STOP_MESSAGE, placementStoppedMessage } from "./sync-placement-refusal.ts";
+import { SyncProgress, syncProgressSidecar } from "./sync-progress.ts";
 import type { MemoryStore } from "./store.ts";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -105,7 +106,14 @@ export async function syncPlacementInventory(home: string, callerOpts: SyncOptio
   // #656: the same scope keeps the visibility answer and the placement storage memos across batches; both end here, on every path.
   const opts: SyncOptions = bindPlacementAdvertisement({ ...callerOpts });
   try { return await runPlacementInventory(home, opts, ports); }
-  finally { releasePlacementRun(opts); releasePlacementStorageCaches(); }
+  finally {
+    // #868: a reporter this run created (the caller passed none) always ends, on return or throw; a no-op once terminal.
+    if (!callerOpts.progress && opts.progress) {
+      const aborted = opts.signal?.aborted === true;
+      opts.progress.deferFinish(false); opts.progress.finish(aborted ? "cancelled" : "failed", aborted ? "cancelled" : "unavailable");
+    }
+    releasePlacementRun(opts); releasePlacementStorageCaches();
+  }
 }
 async function runPlacementInventory(home: string, opts: SyncOptions, ports: PlacementInventoryPorts): Promise<SyncResult & { placementRealms: PlacementRealmResult[] }> {
   let local: InventoryRealm[], missing: string[], inactive: string[], retained: string[] | undefined;
@@ -135,6 +143,21 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   }
   const batches = resumed ? [order.slice(0, resumed.length), ...placementInventoryBatches(order.slice(resumed.length))] : placementInventoryBatches(order);
   const realms: PlacementRealmResult[] = [...missing.map(realm => ({ realm, outcome: "not-local" as const })), ...inactive.map(realm => ({ realm, outcome: "inactive" as const })), ...held.map(realm => ({ realm: label(realm), outcome: "held" as const }))];
+  // #868: a host caller without a progress callback gets one content-free status record, created only after every
+  // pre-work refusal above has passed, so `amem sync --status` shows the running holder. The transport has passive
+  // refusals of its own during writer verification (a symlinked cache root), so the sink stays silent until the run
+  // leaves writer verification or ends as a busy skip; once it writes, it keeps writing (latched). A refused run
+  // therefore leaves the home unchanged. Elapsed time counts from this reporter's creation, after the activation,
+  // inventory and reservation reads above, and includes lock contention and every publication.
+  if (!opts.progress) {
+    try {
+      const sidecar = syncProgressSidecar(home); let armed = false;
+      opts.progress = new SyncProgress({ sink: snapshot => {
+        if (!armed && snapshot.phase === "writer-verification" && snapshot.skipped !== "busy" && snapshot.state !== "succeeded") return;
+        armed = true; sidecar(snapshot);
+      } });
+    } catch { /* telemetry never fails the sync */ }
+  }
   const progress = opts.progress, total = batches.filter(batch => batch.length).length;
   // One reporter for the whole run: each publication reports its phases, but only this driver reports the terminal state.
   const report = (completed: number) => progress?.inventory({ publications: total, completed, realms: order.length,
@@ -171,7 +194,12 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     if (!result.ok && !checkpointTried && ports.checkpointOnBound && result.placementPublication?.bound?.kind === "journal-objects") {
       checkpointTried = true;
       const ran = await ports.checkpointOnBound();
-      if (ran.ok) { checkpoint = { window: ran.window, objectsBefore: ran.objectsBefore, objectsAfter: ran.objectsAfter }; result = await attempt(batch); }
+      if (ran.ok) {
+        // The checkpoint makes a successful retry a new attempt; discard only the superseded failure, while keeping
+        // terminal deferral so the retry can report its own failure after inventory outcomes are complete.
+        progress?.deferFinish(true);
+        checkpoint = { window: ran.window, objectsBefore: ran.objectsBefore, objectsAfter: ran.objectsAfter }; result = await attempt(batch);
+      }
       else result = { ...result, error: [result.error, ran.message].filter(Boolean).join(" "), failure: { cause: "checkpoint-refused" } };
     }
     results.push(result);

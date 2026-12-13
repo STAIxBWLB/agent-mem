@@ -114,9 +114,13 @@ export class SyncProgress {
       ...(outcomes.length ? { outcomes: outcomes.slice(0, MAX_REALM_OUTCOMES).map(item => ({ ...item })) } : {}), ...(outcomes.length > MAX_REALM_OUTCOMES || value.truncated ? { truncated: true } : {}) };
     this.work = this.aliveAt = this.now(); this.emit(true);
   }
-  /** #450: an inventory driver records all realm outcomes before the first terminal state is emitted. */
+  /**
+   * #450: an inventory driver records outcomes before the terminal state. Setting `deferred` to true starts a fresh
+   * attempt and discards a queued terminal from the superseded attempt.
+   */
   deferFinish(deferred: boolean): void {
     this.finishDeferred = deferred;
+    if (deferred) { this.pendingTerminal = undefined; return; }
     if (!deferred && this.pendingTerminal) {
       const pending = this.pendingTerminal; this.pendingTerminal = undefined;
       this.finishTerminal(pending.state, pending.cause, pending.category, pending.skipped);
@@ -245,7 +249,9 @@ export function readSyncStatus(home: string, now = Date.now(), liveness: (pid: n
     report.operations.push({ ...read.snapshot, ...(read.snapshot.state === "running" && ownerLiveness === "gone" ? { state: "interrupted" as const } : {}), ownerLiveness,
       lastAliveAgoMs: Math.max(0, now - read.snapshot.lastAliveUnixMs), lastWorkProgressAgoMs: Math.max(0, now - read.snapshot.lastWorkProgressUnixMs) });
   }
-  report.operations.sort((a, b) => b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId));
+  // #868: a live running operation outranks newer terminal records within the same bound; otherwise newest first.
+  const live = (op: SyncOperationStatus) => op.state === "running" ? 0 : 1;
+  report.operations.sort((a, b) => live(a) - live(b) || b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId));
   report.operations.splice(MAX_OPERATIONS); return report;
 }
 export function renderSyncStatus(report: SyncStatusReport, now = Date.now()): string {
