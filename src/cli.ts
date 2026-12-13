@@ -468,16 +468,11 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
   }).catch(async (error: unknown) => {
     const admissionModule = error instanceof Error && error.name === "RealmAdmissionError"
       ? await import("./memory/sync-placement-realm-admission.ts") : undefined;
-    const captureModule = error instanceof Error && error.name === "PlacementSourceBoundError"
-      ? await import("./memory/sync-placement-capture.ts") : undefined;
     const admissionBound = !!admissionModule && error instanceof admissionModule.RealmAdmissionError && error.causeClass === "bound"
       ? { bound: error.bound, nextStep: error.nextStep } : undefined;
-    const sourceBound = !!captureModule && error instanceof captureModule.PlacementSourceBoundError
-      ? { bound: error.bound, nextStep: error.nextStep } : undefined;
-    const bound = admissionBound ?? sourceBound;
-    if (bound?.bound && bound.nextStep && argv.includes("--json")) {
+    if (admissionBound?.bound && admissionBound.nextStep && argv.includes("--json")) {
       context.onExitCode?.(1);
-      return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "bound", bound: bound.bound, nextStep: bound.nextStep } }, null, 2);
+      return JSON.stringify({ state: "unavailable", sourceBlocker: { kind: "bound", bound: admissionBound.bound, nextStep: admissionBound.nextStep } }, null, 2);
     }
     // Preserve the authoritative partial outcome, without exposing a cause or a withheld target.
     if (marked && error instanceof DecayApplyError) {
