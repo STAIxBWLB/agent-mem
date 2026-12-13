@@ -122,4 +122,7 @@ test("#875: fallback inline preloads never shadow the host in ambiguous Bun or N
     expect(rows.map(row => row.root)).toEqual(["/release/node_modules/@staix/agent-mem", "/old/node_modules/@staix/agent-mem"]);
     expect(rows[0]?.host).toBe("/release/main.js");
   }
+  const afterMain = runningAmemRoots(() => "5712 bun --unknown value /release/main.js --preload=/old/late.js", dir => dir === "/old" || dir === "/release");
+  expect(afterMain.map(row => row.root)).toEqual(["/release/node_modules/@staix/agent-mem"]);
+  expect(afterMain[0]?.host).toBe("/release/main.js");
 });

@@ -3,6 +3,7 @@ import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import { amemReaderVersion, assertPurgeFormatFloors, formatFloorAtLeast, formatVersionBelow, readFormatFloors } from "./formats.ts";
 import { canonicalJSON, fsyncDirectory, generationDescriptor, hashJSON, LOCAL_METADATA_MAX_BYTES, readProfileJSON, writeProfileJSON } from "./generation.ts";
@@ -33,9 +34,13 @@ import { rebuildPlacementProjection, type PlacementProjectedState } from "./sync
 import { planSyncPlacementActivation } from "./sync-placement-plan.ts";
 import { planSyncPlacementWriterRoots, SYNC_PLACEMENT_WRITER_ROOTS_FILE, writeSyncPlacementWriterRoots } from "./sync-placement-writer-roots.ts";
 import { readSetupWriterRoots } from "../setup-writer-roots.ts";
-import { measureSyncPlacementWriters } from "./sync-placement-writers.ts";
+import { extractSyncPlacementWriterFailure, measureSyncPlacementWriters, type SyncPlacementWriterMeasurement } from "./sync-placement-writers.ts";
+import type { SyncPlacementWriterAttestation } from "./sync-placement-plan.ts";
+import { readEffectiveSyncPlacementWriters } from "./sync-placement-effective-writers.ts";
 import { acquireMutation, assertMutationHandle } from "./mutation.ts";
 import { assertPlacementActivationOwner, type PlacementActivationOwner } from "./sync-placement-activation-proof.ts";
+import { isProvenRemovedWriterRoot } from "./writer-root-presence.ts";
+import { listPlacementWriters } from "./sync-placement-writer-listing.ts";
 
 const SCHEMA = "agent-mem.purge-intent/v1";
 const LIMIT = 4096;
@@ -49,6 +54,39 @@ class PurgeStageChanged extends Error {
   constructor() { super("Local purge staging changed before sealing; keep the home closed and use amem doctor to check the barrier."); }
 }
 const unavailable = (): never => { throw new Error("Local purge intent is unavailable or invalid; keep the home closed and use amem doctor to check the barrier."); };
+
+type PurgeWriterRefusalCause = "removed" | "changed" | "setup receipt root not listed";
+function purgeWriterRefusal(home: string, cause: PurgeWriterRefusalCause, phase: "before-intent" | "staging" | "install"): Error {
+  if (phase !== "before-intent") {
+    const action = phase === "staging"
+      ? "The purge intent is retained; restore the named writer state and run amem purge --resume, which will discard this incomplete stage."
+      : "The cut is retained; restore the exact named writer state and run amem purge --resume.";
+    return new Error(`Local purge refused during ${phase}: sync placement writer set is ${cause}. ${action}`);
+  }
+  const ownRoot = realPath(fileURLToPath(new URL("../..", import.meta.url)));
+  const renewal = listPlacementWriters(home, ownRoot, {}, { measure: false }).renewal;
+  if (!renewal) return new Error(`Local purge refused: sync placement writer set is ${cause}; inspect amem migrate --sync-placement --writers.`);
+  return new Error(`Local purge refused before continuing: sync placement writer set is ${cause}. Run ${renewal.dryRun}, then ${renewal.apply}. Then make a fresh amem purge preview: writer renewal changes writerRevision, so the saved purge plan no longer matches.`);
+}
+
+/** Purge remains strict: every declared root is present and measured, and every setup receipt root is listed. */
+function assertPurgeWriterSet(home: string, roots: readonly string[], expected: readonly SyncPlacementWriterAttestation[], phase: "before-intent" | "staging" | "install"): SyncPlacementWriterMeasurement {
+  let receiptRoots: string[];
+  try { receiptRoots = readSetupWriterRoots(home); }
+  catch { throw purgeWriterRefusal(home, "setup receipt root not listed", phase); }
+  if (receiptRoots.some(root => !roots.includes(root))) throw purgeWriterRefusal(home, "setup receipt root not listed", phase);
+  let measured: SyncPlacementWriterMeasurement;
+  try { measured = measureSyncPlacementWriters(roots); }
+  catch (error) {
+    const index = extractSyncPlacementWriterFailure(error)?.rootIndex, root = index === undefined ? undefined : roots[index];
+    throw purgeWriterRefusal(home, root && isProvenRemovedWriterRoot(root) ? "removed" : "changed", phase);
+  }
+  const byWriter = (rows: readonly SyncPlacementWriterAttestation[]) => [...rows].sort((a, b) => a.writerId.localeCompare(b.writerId));
+  if (canonicalJSON(byWriter(measured.writers)) !== canonicalJSON(byWriter(expected))) {
+    throw purgeWriterRefusal(home, "changed", phase);
+  }
+  return measured;
+}
 
 interface PurgeBinding {
   generation: string;
@@ -406,9 +444,7 @@ function stageReplacement(root: string, state: PurgeState, current: ReturnType<t
     || [...current.witnesses.values()].some(witness => !verification.specialRows.has(placementKeyId(witness.key)))) return unavailable();
   const writerRoots = current.writers.roots;
   if (!writerRoots) return unavailable();
-  const measured = measureSyncPlacementWriters(writerRoots);
-  const sortWriters = (writers: readonly (typeof measured.writers)[number][]) => [...writers].sort((a, b) => a.writerId.localeCompare(b.writerId));
-  if (canonicalJSON(sortWriters(measured.writers)) !== canonicalJSON(sortWriters(current.writers.writers))) return unavailable();
+  const measured = assertPurgeWriterSet(current.source.home, writerRoots, current.writers.writers, "staging");
   const context = { ...verification.base, homeHash: current.source.base.homeHash, aliasesHash: current.source.base.aliasesHash,
     policyHash: current.source.base.policyHash, writers: measured.writers, legacySyncQuiesced: true as const };
   const normalized = planSyncPlacementActivation(context, "0".repeat(64));
@@ -477,6 +513,10 @@ function assertPurgeSidecarWriterFloors(home: string, writers: readonly { versio
 export function stagePurgeReplay(home: string, approved: PurgePreview, successor: { generation: string }, owner: PlacementActivationOwner,
   beforeSeal?: (root: string) => void, afterIntent?: () => void, announced?: readonly PurgeRow[], proofOptions: PurgeHandleOptions = {}) {
   assertPlacementActivationOwner(owner, home);
+  const initialWriters = readEffectiveSyncPlacementWriters(home);
+  if (!initialWriters.roots) return unavailable();
+  assertPurgeWriterSet(home, initialWriters.roots, initialWriters.writers, "before-intent");
+  if (initialWriters.revisionHash !== approved.source.writerRevision) throw purgeWriterRefusal(home, "changed", "before-intent");
   const reader = amemReaderVersion();
   if (!reader) return unavailable();
   if (approved.sidecars) assertPurgeMatcherPlatform();
@@ -525,6 +565,9 @@ export function stagePurgeReplay(home: string, approved: PurgePreview, successor
   if (Buffer.byteLength(canonicalJSON(manifest)) + 1 > LOCAL_METADATA_MAX_BYTES) return unavailable();
   current.source.assertSourcesUnchanged();
   current.writers.assertCurrent();
+  const declaredRoots = current.writers.roots;
+  if (!declaredRoots) return unavailable();
+  assertPurgeWriterSet(home, declaredRoots, current.writers.writers, "before-intent");
   const state = writePurgeState(home, { source: current.plan.source, successor, planSeal: approved.seal, replaySeal: hashJSON(manifest) }, owner);
   afterIntent?.();
   for (let attempt = 0; ; attempt++) {
@@ -759,10 +802,7 @@ function installReplacement(home: string, state: PurgeState, mutation: MutationH
   verifyEpoch(home, "");
   const locator = readPrivatePurgeText(join(home, SYNC_PLACEMENT_WRITER_ROOTS_FILE), LOCAL_METADATA_MAX_BYTES);
   const roots = (JSON.parse(locator) as { roots: { root: string }[] }).roots.map(row => row.root);
-  if (readSetupWriterRoots(home).some(root => !roots.includes(root))) return unavailable();
-  const measured = measureSyncPlacementWriters(roots);
-  const writerOrder = (writers: typeof binding.activation.writers) => [...writers].sort((a, b) => a.writerId.localeCompare(b.writerId));
-  if (canonicalJSON(writerOrder(measured.writers)) !== canonicalJSON(writerOrder(binding.activation.writers))) return unavailable();
+  const measured = assertPurgeWriterSet(home, roots, binding.activation.writers, "install");
   const identity = { homeHash: binding.epoch.homeHash, epochHash: receipt.epochHash, activationHash: binding.activation.seal };
   const validated = planSyncPlacementWriterRoots({ ...identity, roots: measured.roots }, { ...identity, writers: binding.activation.writers });
   if (locator !== canonicalJSON(validated) + "\n") return unavailable();

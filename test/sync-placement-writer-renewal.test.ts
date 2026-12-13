@@ -85,9 +85,12 @@ test("root retirement renews the same epoch and resumes publication with unchang
     beforeInspection=await inspectSyncPlacement(store,{placementAttestation:attest});expect(beforeInspection.complete).toBe(true);
   }finally{store.close();}
   const old=records(f.base,f.epoch),initialMap=readFileSync(join(f.base,"sync-placement-writer-roots.json")),fence=readFileSync(join(f.base,"sync-placement","active.json"));
-  const previousJournal=readPlacementJournal(f.base,f.epoch),previousProjection=readPlacementProjection(f.base,f.epoch);
+  const previousJournal=readPlacementJournal(f.base,f.epoch),previousProjection=readPlacementProjection(f.base,f.epoch),sealedWriters=readEffectiveSyncPlacementWriters(f.base);
   const next=install(f.root,"upgraded writer");rmSync(f.extra,{recursive:true});
-  expect(()=>activePlacementWriterContext(f.base,activationOwnRoot)).toThrow();
+  const carried=activePlacementWriterContext(f.base,activationOwnRoot);
+  expect(carried.measurement.roots.map(row=>row.root)).toEqual([realPath(activationOwnRoot)]);
+  expect(carried.measurement.writers).toEqual([...sealedWriters.writers]);
+  expect(carried.attest().writers).toEqual([...sealedWriters.writers]);
   floor(f.base);const options=f.options("apply");options.writerRoots=[activationOwnRoot,next];
   expect(await activateSyncPlacement(options)).toMatchObject({active:true,renewed:true,epochHash:f.epoch,sequence:1,remainingRevisions:63});
   expect(records(f.base,f.epoch)).toEqual(old);expect(readPlacementJournal(f.base,f.epoch).records).toEqual(previousJournal.records);expect(readPlacementProjection(f.base,f.epoch)).toEqual(previousProjection);

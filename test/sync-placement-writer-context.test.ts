@@ -1,12 +1,13 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import * as setup from "../src/setup.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { initialPlacementWriterContext, markedSetupReceiptRefusal, placementSyncFailure, placementWriterRefusalDetail, placementWriterRefusalText, PlacementWriterContextError, type PlacementWriterRootCategory } from "../src/sync-placement-writer-context.ts";
 import { PLACEMENT_CHECKPOINT_BUSY_MESSAGE, PlacementInventoryFenceError } from "../src/memory/sync-placement-activation-locks.ts";
 import { SharedWriterRevisionError } from "../src/memory/sync-placement-writer-revision-format.ts";
+import { placementWriterAdmissionKind } from "../src/memory/sync-placement-writer-admission.ts";
 
 const cleanup:(()=>void)[]=[];
 afterEach(()=>{for(const close of cleanup.splice(0).reverse())close();});
@@ -217,6 +218,58 @@ test("active writer remediation retains preview and approval without actor gatin
   expect(text).toContain("amem migrate --sync-placement --dry-run"); expect(text).toContain("--writer-root");
   expect(text).toContain("amem formats raise home 0.22.0"); expect(text).toContain("--confirm");
   expect(text).toContain("exact apply command is approved"); expect(text).not.toMatch(/have the person/i);
+});
+
+test("#864 AC1: agent-hub release proof is exact, floor-aware and fails closed on unsafe evidence", () => {
+  const f=fixture(),rootDir=dirname(f.home),hub=join(rootDir,"agenthub"),digest="a".repeat(64),version="0.60.0";
+  const release=join(hub,"releases",version),source=join(release,`source-${digest}`),root=join(source,"node_modules","@staix","agent-mem");
+  mkdirSync(join(root,"src"),{recursive:true,mode:0o700});mkdirSync(join(root,"bin"),{recursive:true,mode:0o700});
+  writeFileSync(join(root,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(root,"src","index.ts"),"// isolated release runtime\n",{mode:0o600});
+  writeFileSync(join(root,"bin","amem.js"),"// isolated release runtime\n",{mode:0o700});
+  mkdirSync(join(release,"registry"),{recursive:true,mode:0o700});
+  const evidence=join(release,"registry","verified.json");
+  writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
+  const env={AGENTHUB_HOME:hub};
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBe("agent-hub-release");
+
+  writeFileSync(evidence,JSON.stringify({digest:"b".repeat(64)}),{mode:0o600});
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
+  writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
+  unlinkSync(evidence);
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
+  writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
+  chmodSync(evidence,0o620);
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
+  chmodSync(evidence,0o600);
+  writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
+
+  const alias=join(rootDir,"release-alias");symlinkSync(root,alias);
+  expect(placementWriterAdmissionKind(f.home,alias,env)).toBeUndefined();
+  const unversioned=join(hub,"releases",`source-${digest}`,"node_modules","@staix","agent-mem");
+  mkdirSync(join(unversioned,"src"),{recursive:true,mode:0o700});mkdirSync(join(unversioned,"bin"),{recursive:true,mode:0o700});
+  writeFileSync(join(unversioned,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(unversioned,"src","index.ts"),"// isolated release runtime\n",{mode:0o600});
+  writeFileSync(join(unversioned,"bin","amem.js"),"// isolated release runtime\n",{mode:0o700});
+  expect(placementWriterAdmissionKind(f.home,unversioned,env)).toBeUndefined();
+
+  const wrongLayout=join(hub,"releases",version,`source-${digest}`,"node_modules","@else","agent-mem");
+  mkdirSync(join(wrongLayout,"src"),{recursive:true,mode:0o700});mkdirSync(join(wrongLayout,"bin"),{recursive:true,mode:0o700});
+  writeFileSync(join(wrongLayout,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(wrongLayout,"src","index.ts"),"// wrong layout\n",{mode:0o600});
+  writeFileSync(join(wrongLayout,"bin","amem.js"),"// wrong layout\n",{mode:0o700});
+  expect(placementWriterAdmissionKind(f.home,wrongLayout,env)).toBeUndefined();
+
+  writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
+  writeFileSync(join(f.home,"formats.json"),JSON.stringify([{surface:"capture",minReader:"0.61.0",since:"2026-12-14"}]),{mode:0o600});
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
+  writeFileSync(join(f.home,"formats.json"),"not json",{mode:0o600});
+  expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
+
+  if(typeof process.getuid==="function"&&typeof process.getgid==="function"){
+    try { chownSync(join(source,"node_modules","@staix"),process.getuid()+1,process.getgid()); expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined(); }
+    catch { /* This platform does not permit the test process to assign a different owner. */ }
+  }
 });
 
 // The marked surface and a later sync failure reconstruct the same renewal guidance.

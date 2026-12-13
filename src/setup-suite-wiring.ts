@@ -79,6 +79,39 @@ export function suiteWriterReceipt(root: string, version: string, env: SetupEnvi
   } catch { return undefined; }
 }
 
+/** Read the agent-hub release evidence for this exact canonical amem copy. */
+export function agentHubReleaseWriterReceipt(root: string, version: string, env: SetupEnvironment): string | undefined {
+  try {
+    if (!/^\d+\.\d+\.\d+$/.test(version) || realPath(root) !== root) return;
+    const configured = env.AGENTHUB_HOME?.trim() || join(homedir(), ".agenthub");
+    if (!isAbsolute(configured)) return;
+    const home = realPath(configured), homeInfo = lstatSync(home, { bigint: true });
+    if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return;
+    const parts = relative(home, root).split(sep);
+    if (parts.length !== 6 || parts[0] !== "releases" || parts[1] !== version
+      || !/^source-[a-f0-9]{64}$/.test(parts[2] ?? "") || parts[3] !== "node_modules"
+      || parts[4] !== "@staix" || parts[5] !== "agent-mem") return;
+    const uid = BigInt(process.getuid?.() ?? -1), privatePath = (path: string, directory: boolean) => {
+      const stat = lstatSync(path, { bigint: true });
+      if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())
+        || stat.uid !== uid || (stat.mode & 0o022n) !== 0n || realPath(path) !== path) return false;
+      return true;
+    };
+    const release = join(home, "releases"), versionDir = join(release, version), source = join(versionDir, parts[2]!);
+    const packageDir = join(source, "node_modules", "@staix", "agent-mem");
+    for (const directory of [release, versionDir, source, join(source, "node_modules"), join(source, "node_modules", "@staix"), packageDir]) {
+      if (!privatePath(directory, true)) return;
+    }
+    const registry = join(versionDir, "registry"), evidence = join(registry, "verified.json");
+    if (!privatePath(registry, true) || !privatePath(evidence, false)) return;
+    const image = readSuiteConfigImage(evidence, 1024 * 1024);
+    if (typeof image === "string" || image.bytes === null) return;
+    const record: unknown = JSON.parse(Buffer.from(image.bytes, "base64").toString("utf8"));
+    if (!plain(record) || typeof record.digest !== "string" || record.digest !== parts[2]!.slice("source-".length)) return;
+    return image.bytes;
+  } catch { return undefined; }
+}
+
 function suiteAmemBinding(shim: string, env: SetupEnvironment, installVersion: (root: string) => string | null, requireManagedLauncher: boolean) {
   const executable = isAbsolute(shim) ? resolvedPath(shim)
     : env.PATH?.split(delimiter).filter(isAbsolute).map(folder => resolvedPath(join(folder, shim))).find(Boolean);

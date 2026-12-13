@@ -15,7 +15,8 @@ import { runCli } from "../src/cli.ts";
 import { completionScript } from "../src/completion.ts";
 import { commandHelp } from "../src/commands-table.ts";
 
-import { activePlacementWriterContext, initialPlacementWriterContext } from "../src/sync-placement-writer-context.ts";
+import { activePlacementWriterContext, initialPlacementWriterContext, placementWriterRefusalText, previewActivePlacementWriters, PlacementWriterContextError } from "../src/sync-placement-writer-context.ts";
+import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import * as writerMeasurement from "../src/memory/sync-placement-writers.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
 
@@ -54,7 +55,7 @@ test("#639 AC1: the listing reports each source with its state, and its command 
   const { f, own, kept, removed, running, hosted } = await scene();
   const listing = listPlacementWriters(f.base, running);
   expect(listing.schema).toBe("amem.placement-writers/v1");
-  expect(listing.inventory).toEqual([own, kept, removed].sort().map(root => root === removed ? { root, version: null, state: "missing" }
+  expect(listing.inventory).toEqual([own, kept, removed].sort().map(root => root === removed ? { root, version: "0.38.0", state: "removed" }
     : { root, version: root === kept ? "0.39.0" : expect.any(String), state: "present" }));
   expect(listing.running).toEqual({ root: running, version: "0.40.0", inInventory: false });
   expect(listing.receipts).toEqual([{ target: "qwen", root: hosted, state: "present" }]);
@@ -64,11 +65,104 @@ test("#639 AC1: the listing reports each source with its state, and its command 
   expect(listing.command).toContain(`--writer-root ${shellQuote(hosted)}`);
   expect(listing.command).toContain("'\\''");
   expect(listing.command).not.toContain(removed);
+  expect(listing.roots?.find(row => row.root === removed)).toMatchObject({ class: "removed", suggested: false, version: "0.38.0" });
   expect(listing.note).toBe(PLACEMENT_WRITERS_NOTE);
   const declared = { writerRoots: listing.suggestedRoots, ownRoot: running };
   const preview = await previewPlacementCheckpoint(f.base, declared);
   expect(await confirmPlacementCheckpoint(f.base, preview, declared)).toMatchObject({ window: 2, renewed: true });
 }, 300_000);
+
+test("#864 AC2: a proven removed root stays in the sealed attestation, without spending a revision", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),kept=writer(join(f.root,"kept writer"),"0.39.0"),removed=writer(join(f.root,"removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,kept,removed]});
+  const before=readEffectiveSyncPlacementWriters(f.base);
+  rmSync(removed,{recursive:true});
+  const context=activePlacementWriterContext(f.base,own);
+  expect(context.measurement.roots.map(row=>row.root)).toEqual([own,kept].sort());
+  expect(context.measurement.writers).toEqual([...before.writers]);
+  const preview=previewActivePlacementWriters(f.base,own);
+  expect(preview.matches).toBe(true);
+  expect(preview.differences.every(row=>row.state==="unchanged")).toBe(true);
+  const listing = listPlacementWriters(f.base, own, {}, { measure: false });
+  expect(listing.inventoryMatches).toBe(true);
+  expect(listing.suggestedRoots).not.toContain(removed);
+  expect(listing.roots?.find(row => row.root === removed)).toMatchObject({ class: "removed", suggested: false });
+  const after=readEffectiveSyncPlacementWriters(f.base);
+  expect(after.revisionSequence).toBe(before.revisionSequence);
+  expect(after.writers).toEqual(before.writers);
+
+  writer(removed,"0.38.0");
+  expect(context.attest().writers).toEqual([...before.writers]);
+  rmSync(removed,{recursive:true});
+  writer(removed,"0.40.0");
+  expect(()=>context.attest()).toThrow(/writer proof is changed/);
+},300_000);
+
+test("#864 AC2: a root that reappears during measurement is not carried as removed", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),kept=writer(join(f.root,"kept writer"),"0.39.0"),removed=writer(join(f.root,"removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,kept,removed]});
+  rmSync(removed,{recursive:true});
+  const measure=writerMeasurement.measureSyncPlacementWriters;
+  const spy=spyOn(writerMeasurement,"measureSyncPlacementWriters").mockImplementation(roots=>{
+    const result=measure(roots);
+    writer(removed,"0.38.0");
+    return result;
+  });
+  try {
+    expect(()=>activePlacementWriterContext(f.base,own)).toThrow(expect.objectContaining({category:"declared writer",causeClass:"changed"}));
+  } finally { spy.mockRestore(); }
+},300_000);
+
+test("#864 AC2: a running process from a removed copy cannot carry its own root", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const own=realPath(activationOwnRoot),removed=writer(join(f.root,"running removed writer"),"0.38.0");
+  await activateSyncPlacement({...f.options("apply"),writerRoots:[own,removed]});
+  rmSync(removed,{recursive:true});
+  expect(()=>activePlacementWriterContext(f.base,removed)).toThrow(expect.objectContaining({category:"running CLI",causeClass:"unavailable"}));
+},300_000);
+
+test("#864 AC1/AC3: a proved release copy runs without changing sealed writers or writer revision", async () => {
+  const f=await placementActivationFixture();cleanup.push(f.close);
+  const inventory=writer(join(f.root,"inventory writer"),"0.39.0");
+  await activateSyncPlacement({...f.options("apply"),ownRoot:inventory,writerRoots:[inventory]});
+  const before=readEffectiveSyncPlacementWriters(f.base);
+  rmSync(inventory,{recursive:true});
+
+  const hub=join(f.root,"agenthub"),version="0.60.0",digest="c".repeat(64),release=join(hub,"releases",version);
+  const root=writer(join(release,`source-${digest}`,"node_modules","@staix","agent-mem"),version);
+  mkdirSync(join(release,"registry"),{recursive:true,mode:0o700});
+  writeFileSync(join(release,"registry","verified.json"),JSON.stringify({digest}),{mode:0o600});
+  const prior=process.env.AGENTHUB_HOME;process.env.AGENTHUB_HOME=hub;
+  cleanup.push(()=>{if(prior===undefined)delete process.env.AGENTHUB_HOME;else process.env.AGENTHUB_HOME=prior;});
+
+  const context=activePlacementWriterContext(f.base,root);
+  expect(context.measurement.roots).toEqual([]);
+  expect(context.measurement.writers).toEqual([...before.writers]);
+  expect(context.attest().writers).toEqual([...before.writers]);
+  const after=readEffectiveSyncPlacementWriters(f.base);
+  expect(after.revisionSequence).toBe(before.revisionSequence);
+  expect(after.writers).toEqual(before.writers);
+
+  const releaseListing=listPlacementWriters(f.base,root,{}, {measure:false});
+  expect(releaseListing.roots?.find(row=>row.root===root)).toMatchObject({class:"locally-admitted",suggested:false});
+  expect(releaseListing.suggestedRoots).toEqual([]);
+  expect(releaseListing.inventoryMatches).toBe(true);
+  expect(previewActivePlacementWriters(f.base,root).matches).toBe(true);
+
+  const unversioned=join(hub,"releases",`source-${"d".repeat(64)}`,"node_modules","@staix","agent-mem");
+  const unversionedRoot=writer(unversioned,version);
+  let refusal: unknown;
+  try { activePlacementWriterContext(f.base,unversionedRoot); } catch(error) { refusal=error; }
+  expect(refusal).toBeInstanceOf(PlacementWriterContextError);
+  const listing=listPlacementWriters(f.base,unversionedRoot,{}, {measure:false});
+  expect((refusal as Error).message).toContain("local writer proof unavailable");
+  expect((refusal as Error).message).toContain(listing.renewal!.dryRun);
+  expect((refusal as Error).message).toContain(listing.renewal!.apply);
+  expect(placementWriterRefusalText(refusal)).toBe((refusal as Error).message);
+  expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBe(before.revisionSequence);
+},300_000);
 
 test("#639 AC1: a receipt whose install was removed is listed as missing instead of refusing", async () => {
   const { f, hosted, running } = await scene();
