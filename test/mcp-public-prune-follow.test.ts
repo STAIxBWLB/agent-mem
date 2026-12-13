@@ -4,6 +4,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { acquireImportFence } from "../src/memory/mutation.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -170,5 +171,23 @@ test("#893 item 6: an advance between followSelector and the guard's later check
     expect(fired).toBe(true);
     expect(during).not.toEqual({ ok: false, text: "memory operation unavailable" });
     expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
+
+// #893 item 6 controls: reordering the guard keeps each of these a refusal, never followed and never read_busy.
+for (const [name, change] of [
+  ["an archive", (f: Awaited<ReturnType<typeof fixture>>) => { appendLifecycle(f.memoryDir, { op: "archive", key: f.project, actor: "person", machine: "m" }); }],
+  ["a generation change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, generation: "8".repeat(32) }); }],
+  ["a format change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, schema: s.schema === "agent-mem.shards/v3" ? "agent-mem.shards/v2" : "agent-mem.shards/v3" }); }],
+  ["a phase change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, phase: "migrating" }); }],
+] as const) test(`#893 item 6 control: ${name} after an advance still refuses the session`, async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project });
+  try {
+    const registration = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: registration.inputSetHash }));
+    expect((await call(mcp)).ok).toBe(true);
+    change(f);
+    const refused = await call(mcp);
+    expect(refused.ok).toBe(false); expect(refused).not.toEqual({ ok: false, text: RECALL_BUSY_MESSAGE });
   } finally { mcp.close(); }
 });

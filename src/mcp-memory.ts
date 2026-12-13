@@ -133,14 +133,26 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const closers: (() => void)[] = [release]; let closed = false;
   const close = () => { if (closed) return; closed = true; let failure: unknown; for (const closer of closers.reverse()) { try { closer(); } catch (error) { failure ??= error; } } if (failure) throw failure; };
   try {
-    let selection = readSelector(base).revision;
     const sharded = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-    let shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
     // #887: the binding follows a public-prune advance the stores follow too, proved by the same rebindPublicPruneProfile;
     // a generation, format, placement head, alias or project-state change still refuses. Without this, every later call
     // of a session was refused after one advance, until the client reconnected.
-    let followProfile: BoundProfile | undefined;
-    if (sharded) try { const profile = resolveShardProfile(base, { user: true }); if (profile.foreignPruneFormat) followProfile = structuredClone(profile); } catch { followProfile = undefined; }
+    // #893: the selector revision, the sharded selection and the profile to follow are settled against one revision; an
+    // advance between those reads is read once more, then read_busy. A profile that cannot be resolved is not followed.
+    const captureBinding = () => {
+      for (let attempt = 0; ; attempt++) {
+        const before = readSelector(base).revision;
+        const split = sharded ? readShardedSelection(base) : undefined;
+        let profile: BoundProfile | undefined;
+        if (sharded) try { const resolved = resolveShardProfile(base, { user: true }); if (resolved.foreignPruneFormat) profile = structuredClone(resolved); } catch { profile = undefined; }
+        const after = readSelector(base).revision;
+        if (before === after && (!split || split.selectorRevision === after) && (!profile || profile.selectorRevision === after))
+          return { selection: after, shardSelection: split && JSON.stringify(split), followProfile: profile };
+        if (attempt >= 1) throw new RecallBusyError("binding-moving");
+      }
+    };
+    const captured = captureBinding();
+    let selection = captured.selection, shardSelection = captured.shardSelection, followProfile = captured.followProfile;
     // The kept profile, selection and shardSelection change together, only after every check passed: a clone is rebound,
     // so a throw or a second advance mid-check leaves the session bound to the last proven revision. One retry when the
     // selector moved again during the checks; a selector still moving after it is contention, read_busy.
@@ -254,10 +266,15 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!permitted()) unavailable();
       if (closed) unavailable(); options.assertCurrent?.();
       release.verify();
-      if (sharded) followSelector();
-      if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || readSelector(base).revision !== selection || projectState(base, project) !== "active") unavailable();
+      // #893: aliases and project state first, then the split; the selector is followed last, so an advance landing during
+      // these checks is followed (or read_busy), never the generic refusal. A generation, format or phase change still refuses.
+      if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || projectState(base, project) !== "active") unavailable();
       const split = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-      if (split !== sharded || split && JSON.stringify(readShardedSelection(base)) !== shardSelection) unavailable();
+      if (split !== sharded) unavailable();
+      if (!sharded) { if (readSelector(base).revision !== selection) unavailable(); return; }
+      const fixed = JSON.parse(shardSelection!) as ShardedSelection, now = readShardedSelection(base);
+      if (now.schema !== fixed.schema || now.generation !== fixed.generation || now.phase !== fixed.phase) unavailable();
+      followSelector();
     };
     const guard = () => { if (!permitted() || closed) return unavailable(); if (!calls.getStore()) fullGuard(); };
     const emitted = new WeakMap<object, { ids: string[]; deliveryId: string }>(), session = randomUUID(); let sequence = 0;
