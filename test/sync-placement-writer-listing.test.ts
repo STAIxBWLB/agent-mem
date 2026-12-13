@@ -616,6 +616,11 @@ test("#864 review: from a locally admitted running copy, a changed inventory roo
   const listing = listPlacementWriters(f.base, root, {}, { measure: false });
   expect(listing.suggestedRoots).toContain(root);
   expect(listing.inventoryMatches).toBe(true);
+  // Every consumer of the list (printed renew/then commands, the purge refusal's renewal, checkpoint --discovered-writers)
+  // carries the running copy, and the explicit list it names misses no category.
+  expect(listing.renewal?.apply).toContain(root); expect(listing.command).toContain(root);
+  const explicit = previewActivePlacementWriters(f.base, root, listing.suggestedRoots);
+  expect(explicit.complete).toBe(true); expect(explicit.missingCategories).toEqual([]);
   const preview = await renewSyncPlacementWriters({ memoryDir: f.base, mode: "dry-run", writerRoots: [], ownRoot: root, authorize: () => true }) as { applyCommand?: string; writers: { missingCategories?: string[] } };
   expect(preview.writers.missingCategories ?? []).not.toContain("running CLI");
   expect(preview.applyCommand).toBeDefined();
@@ -632,4 +637,6 @@ test("#864 review: an absent inventory root whose removal is not strictly proven
   expect(listing.inventory.find(row => row.root === lost)?.state).toBe("missing");
   expect(listing.suggestedRoots).not.toContain(lost);
   expect(previewActivePlacementWriters(f.base, activationOwnRoot, listing.suggestedRoots).complete).toBe(true);
+  // The ordinary running root: printed commands name it, never the unproven missing root.
+  expect(listing.renewal?.apply).toContain(realPath(activationOwnRoot)); expect(listing.renewal?.apply).not.toContain(lost);
 }, 300_000);
