@@ -65,6 +65,8 @@ export interface MemoryMcpOptions {
   origin?: () => { session?: string; peer?: string; turn?: string } | undefined;
   cwd: string; base?: string; project?: string; policy?: StandalonePolicyOptions; allowed?: () => boolean; policyVersion?: () => string; assertCurrent?: () => void; peaks?: PeakTracker; boundSearchResults?: true }
 export interface MemoryMcp { tools: McpHandlers; close(): void; onEmitted: NonNullable<McpOptions["onEmitted"]> }
+/** #887: a non-read MCP tool met a locked store; failureText gives it MCP_WRITE_BUSY_MESSAGE, never the read text. */
+export class McpCallBusyError extends Error { constructor() { super("mcp call busy"); this.name = "McpCallBusyError"; } }
 const unavailable = (): never => { throw new Error("memory operation unavailable"); };
 const bound = (args: Record<string, unknown>, keys: string[]) => { if (Object.keys(args).some(key => !keys.includes(key))) unavailable(); };
 const limitOf = (args: Record<string, unknown>): number => args.limit === undefined ? 20 : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= 100 ? Number(args.limit) : unavailable();
@@ -619,7 +621,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const call = exposed[name];
       exposed[name] = async args => {
         const finish = observeMcpPhase(base, peaks, name);
-        try { return await call(args); } finally { finish(); }
+        // #887: any lock met by these tools, a RecallBusyError from a proposal's overlap read included, is this call's busy.
+        try { return await call(args); } catch (error) { if (readContention(error)) throw new McpCallBusyError(); throw error; } finally { finish(); }
       };
     }
     return { tools: exposed, close, onEmitted };

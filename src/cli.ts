@@ -477,7 +477,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
     // #866/#887: the one CLI contention decision, for a marked or a person read alike: the fixed, content-free retryable
-    // read_busy message, never read_failed or a raw lock error. A write's busy error keeps its own text.
+    // read_busy message, never read_failed or a raw lock error. A marked session keeps an existing RecallBusyError on every
+    // command (consolidate raises it from its fenced read); only the conversion of a raw lock is limited to read commands.
+    if (marked && error instanceof RecallBusyError) throw error;
     let readCommand = false;
     try { readCommand = markedReadOnly(parseCommand(argv)); } catch { /* usage errors keep their text */ }
     const busy = readCommand ? readContention(error) : undefined;

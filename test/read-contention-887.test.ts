@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -151,7 +151,7 @@ test("#887: review list --json opens its overlap store within the budget and ans
   } finally { unlock(); }
 }, 120_000);
 
-test("#887: an MCP write that hits a locked candidates.db says nothing was stored, never the read_busy text", async () => {
+test("#887: an MCP write that hits a locked candidates.db gets the call-busy text, never the read_busy text", async () => {
   const h = await home();
   { const sidecar = new CandidateStore({ memoryDir: h.f.home }); sidecar.close(); }
   // The session is open first; the write tool then meets the lock (a lock while the session opens is a read's, read_busy).
@@ -162,5 +162,28 @@ test("#887: an MCP write that hits a locked candidates.db says nothing was store
   catch (error) { text = failureText(error) ?? (error as Error).message; }
   finally { db.run("ROLLBACK"); db.close(); mcp.close(); }
   expect(text).not.toBe(RECALL_BUSY_MESSAGE);
+  expect(text).toBe(MCP_WRITE_BUSY_MESSAGE);
+}, 120_000);
+
+const holdImportFence = (home: string) => { mkdirSync(join(home, "shard-sync-placement"), { recursive: true, mode: 0o700 }); return acquireImportFence(join(home, "shard-sync-placement"))!; };
+
+test("#887: a marked consolidate whose fenced read raises RecallBusyError keeps its read_busy refusal", async () => {
+  const h = await home();
+  // consolidate's fenced source read (beginRecallRead) raises RecallBusyError when its revision moved; consolidate is a
+  // mutating command, so only the rethrow of an existing RecallBusyError, not the raw-lock conversion, reaches it.
+  const busy = spyOn(MemoryStore.prototype, "beginRecallRead").mockImplementation(() => { throw new RecallBusyError("source changed"); });
+  let r: Awaited<ReturnType<typeof h.cli>>;
+  try { r = await h.cli(["consolidate", "--json"], true); } finally { busy.mockRestore(); }
+  expect(r).toMatchObject({ ok: false }); expect(r.out).toContain("[cause: read_busy]");
+  expect((await h.cli(["consolidate", "--json"], true)).ok).toBe(true);
+}, 120_000);
+
+test("#887: amem_remember whose overlap read is busy answers with the call text, not the read text", async () => {
+  const h = await home();
+  const mcp = createMemoryMcp({ cwd: h.cwd, base: h.f.home, project: h.project }), release = holdImportFence(h.f.home);
+  let text: string | undefined;
+  try { await mcp.tools.amem_remember({ text: "inventory finding proposed during an import" }); }
+  catch (error) { text = failureText(error) ?? (error as Error).message; }
+  finally { release(); mcp.close(); }
   expect(text).toBe(MCP_WRITE_BUSY_MESSAGE);
 }, 120_000);
