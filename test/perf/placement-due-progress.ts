@@ -2,7 +2,7 @@
 //   dot admit -- bun test/perf/placement-due-progress.ts [--projects 25] [--synthetic-roots 15] [--max-due 8] [--repeats 3]
 // Isolated homes and a local bare Git remote only; the real deadline (30 s), writer checks and policy stay as shipped.
 // The fixture-only --force skips the schedule wait, never the deadline. Output names no realm, path or content.
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadavg } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -60,6 +60,11 @@ async function build() {
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["NEVER_PUBLIC_"] }) + "\n", { mode: 0o600 });
   const roots = [activationOwnRoot, ...Array.from({ length: SYNTHETIC }, (_, i) => syntheticRoot(f, i))];
   return { f, roots };
+}
+/** Empty project directories (no generation.json), as unopened projects leave them, up to `total` entries. */
+function fillProjectEntries(base: string, total: number) {
+  const projects = join(base, "projects"), names = new Set(readdirSync(projects));
+  for (let i = 0; names.size < total; i++) { const name = `e${i.toString(16).padStart(15, "0")}`; if (names.has(name)) continue; mkdirSync(join(projects, name), { mode: 0o700 }); names.add(name); }
 }
 function activate(f: Fixture, roots: string[]) {
   const r = run(f, ["migrate", "--sync-placement", ...roots.flatMap(root => ["--writer-root", root]), "--apply", "--json"]);
@@ -119,7 +124,7 @@ async function dueUntilOk(scenario: string, f: Fixture, url: string) {
   for (let attempt = 1; attempt <= MAX_DUE; attempt++) { const row = timedRun(scenario, `due ${attempt}`, f, due(f, url)); emit(line(row)); if (row.ok === true) return; }
 }
 async function main() {
-  emit(`# #878 due-run progress, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
+  emit(`# #878 due-run progress on main, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
   emit("Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one character per canonical pair (user first, then key-hash order). Resumed pair: a retained reservation that ran first. Cumulative: canonical pairs confirmed by any run of this scenario. load1: 1-minute load average at the start of the run.\n");
   emit(header);
   for (let repeat = 1; repeat <= REPEATS; repeat++) {
@@ -130,6 +135,8 @@ async function main() {
       covered.clear(); emit(line(timedRun(`cold #${repeat}`, "plain control", f, ["sync", "--remote", url, "--json", "--progress", "json"])));
       covered.clear(); for (let i = 1; i <= 3; i++) emit(line(timedRun(`warm #${repeat}`, `due ${i}`, f, due(f, url))));
       roots.push(syntheticRoot(f, SYNTHETIC + repeat)); activate(f, roots); await dueUntilOk(`writer+1 #${repeat}`, f, url);
+      // (e) inventory change: project directories without generations up to the 2,048-entry snapshot cap (#892), then due runs.
+      fillProjectEntries(f.base, 2048); await dueUntilOk(`entries2048 #${repeat}`, f, url);
     } finally { f.close(); }
   }
   for (let repeat = 1; repeat <= REPEATS; repeat++) {
