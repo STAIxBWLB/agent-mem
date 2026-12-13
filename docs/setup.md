@@ -2,6 +2,12 @@
 
 Moved from the README (#514). The [README](../README.md) keeps the overview and links.
 
+## Install the CLI
+
+Choose one route. For a standalone install with Bun 1.4.2 or later, run `bun add -g @staix/agent-mem` and `amem --version`. For [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) with Bun 1.4.4 or later, run `asuite install amem --dry-run`, then `asuite install amem` and `amem --version`.
+
+Use `asuite sync --tools amem --hosts codex` to preview Suite-owned MCP registration. Review the plan before adding `--apply`. The setup commands below manage direct registrations and host-specific capture hooks. Check ownership before changing an existing entry.
+
 ## Setup / plugin
 
 For Orca-managed Claude and Codex homes, setup writes the personal source that Orca copies into new sessions. Claude hooks go to `$HOME/.claude/settings.json` and its MCP entry to `$HOME/.claude.json`, because Orca syncs the personal `mcpServers` over each profile's copy (#243); the profile copies stay untouched. Codex MCP and hooks go to `$HOME/.codex/config.toml` and `hooks.json`. Detection requires an exact managed-home shape under `ORCA_USER_DATA_PATH` (default `~/Library/Application Support/orca`); a similar directory elsewhere is unchanged. Preview lists each redirect and its reason. Start a new Orca session after applying. Existing matching managed-copy receipts migrate on apply; undo restores the files and bytes recorded for that installation. Codex hooks still require the person's native `/hooks` review; setup never grants trust or writes `trusted_hash`.

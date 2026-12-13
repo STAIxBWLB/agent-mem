@@ -8,11 +8,33 @@ Version: 0.60.0. Requires Bun 1.4.2 or later; runtime dependencies: @staix/cli-o
 
 ## Quick start
 
-Install the package, preview setup, then apply it for your client:
+Choose one installation method. The standalone CLI requires Bun 1.4.2 or newer. Suite requires Bun 1.4.4 or newer for npm tools.
+
+### Standalone install
 
 ```sh
 bun add -g @staix/agent-mem
 amem --version
+```
+
+### Install with asuite
+
+With [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) on macOS or Linux, preview the selection, then install and check which executable your shell finds.
+
+```sh
+asuite install amem --dry-run
+asuite install amem
+command -v amem
+amem --version
+```
+
+Keep `$HOME/.local/bin` on `PATH`. If another copy takes precedence, check its location before updating. Use `asuite update amem` for the Suite-managed copy. For Suite-managed MCP entries, preview `asuite sync --tools amem --hosts claude` and add `--apply` after review. See [setup](docs/setup.md) for capture hooks.
+
+### Standalone host setup
+
+For hosts managed directly by `amem`, preview all targets and apply the one you want.
+
+```sh
 amem setup all
 amem setup claude --apply
 ```
