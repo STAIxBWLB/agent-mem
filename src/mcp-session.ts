@@ -54,10 +54,14 @@ function construct(bound: ReturnType<typeof bindMcpSession>, peaks: ReturnType<t
   finally { finish(); }
 }
 
-function recordStartup(base: string): void {
+/** #869: process startup is measured once, from process start to backend ready, before any connection or idle time. */
+function measureStartup(): { wallMs: number; peakKB: number | undefined } {
+  try { return { wallMs: performance.now(), peakKB: processPeakRssKB() }; } catch { return { wallMs: performance.now(), peakKB: undefined }; }
+}
+
+function recordStartup(base: string, measured: { wallMs: number; peakKB: number | undefined }): void {
   try {
-    const peak = processPeakRssKB();
-    if (peak !== undefined) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: "startup", wallMs: performance.now(), rssMB: peak / 1024, peakRaised: true }]);
+    if (measured.peakKB !== undefined) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: "startup", wallMs: measured.wallMs, rssMB: measured.peakKB / 1024, peakRaised: true }]);
   } catch { /* telemetry is optional */ }
 }
 
@@ -67,7 +71,7 @@ export async function stdioMcpSessionOptions(
 ): Promise<McpOptions> {
   const bound = bindMcpSession(context), peaks = createPeakTracker();
   return bound.run(async () => {
-    recordStartup(bound.base);
+    recordStartup(bound.base, measureStartup());
     const finish = observeMcpPhase(bound.base, peaks, "preload");
     try { await options.preload(); } finally { finish(); }
     const memory = construct(bound, peaks);
@@ -105,6 +109,9 @@ export function mcpSessionOptions(options: {
     }
   }, idleMs).unref();
   const peaks = createPeakTracker();
+  // #869: one startup sample per shared process, written at the first session's home; later sessions are described
+  // only by their own construct phase, so they never count earlier calls or idle time or claim the existing peak.
+  let startup: ReturnType<typeof measureStartup> | undefined = measureStartup();
   let preloaded: Promise<unknown> | undefined;
   const get = async (context: SessionContext): Promise<Session> => {
     await (preloaded ??= options.preload());
@@ -114,7 +121,7 @@ export function mcpSessionOptions(options: {
     if (active.size >= maxSessions) throw new SessionCapacityError();
     const bound = bindMcpSession(context);
     const entry = bound.run(() => {
-      recordStartup(bound.base);
+      if (startup) { recordStartup(bound.base, startup); startup = undefined; }
       return { context, bound, memory: construct(bound, peaks), busy: 0, lastUsed: performance.now() };
     });
     byContext.set(context, entry);
