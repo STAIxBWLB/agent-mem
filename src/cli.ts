@@ -510,6 +510,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
       if (parsed && markedReadOnly(parsed)) {
         if (error instanceof ReadPolicyWithheld) throw error;
         if (error instanceof Error && error.message === "Memory operation unavailable or refused; no partial result is shown.") throw Error(error.message);
+        if (error instanceof (await import("./memory/shard.ts")).PlacementRealmRefusal) throw new AgentReadFailure(error.message);
         throw new AgentReadFailure();
       }
     }
