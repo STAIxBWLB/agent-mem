@@ -907,7 +907,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       const settings = () => configuredPolicyOptions(base, policyCwd), policyKey = () => hashJSON(settings()), revision = policyKey(), snapshot = createStandalonePolicy(settings());
       const policy = () => snapshot, policyVersion = () => policyKey();
       if (policyVersion() !== revision) throw Error("brief policy changed before read");
-      await prepareWorkBriefCache(base, project, policyCwd);
+      // #893: a held work-list lock skips preparation instead of delaying this read; writers keep their default wait.
+      await prepareWorkBriefCache(base, project, policyCwd, { busyTimeoutMs: 0 });
       const result = await buildIntentBrief(createIntentBriefSource(store, project),
         { project, cwd: root, repo: project, intent, paths, symbols, maxBytes, policy, policyVersion, assertCurrent, now: () => store.readNow(), stale: createRecallStalenessProbe({ cwd: root, rootConfirmed, policy }) });
       assertCurrent(); outputReady(result.items.map(view => view.id), project);

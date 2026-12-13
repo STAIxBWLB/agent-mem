@@ -9,7 +9,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 import type { McpHandlers, McpOptions } from "./mcp.ts";
-import { CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
+import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
 import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { type CaptureRow, type CaptureStore } from "./memory/capture.ts";
@@ -121,7 +121,11 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const policyKey = (value: StandalonePolicyOptions) => hashJSON({ denyPaths: value.denyPaths ?? [], piiPatterns: value.piiPatterns ?? [], hostRevision: options.policyVersion?.() ?? null });
   const currentPolicy = () => calls.getStore()?.policy ?? createStandalonePolicy(policyOptions());
   const policyRevisionForCall = () => { const revision = policyKey(policyOptions()), active = calls.getStore(); if (active && active.revision !== revision) return unavailable(); return revision; };
-  const policy = currentPolicy(), release = registerReaderLease(base);
+  const policy = currentPolicy();
+  // #893: a held admission fence costs a server start at most one read budget, then reads as read_busy. Renewal and
+  // release keep the lease's default wait.
+  let release: ReturnType<typeof registerReaderLease>;
+  try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readContention(error) ?? error; }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
   // is built per row.
@@ -213,7 +217,16 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const read = await readRepoScope(repoRoot, scoped.policy); guard();
       return read.state === "ok" ? read.views : [];
     };
-    const candidates = new CandidateStore({ memoryDir: base, ...(reconcile ? { reconcile } : {}) }); closers.push(() => candidates.close());
+    // #893: opened on first use, not at start, so a held candidates.db never delays a read. The path that opens it registers
+    // its closer then; a failed open leaves nothing behind and the next use tries again.
+    let candidateStore: CandidateStore | undefined;
+    const candidates = (busyTimeoutMs = CANDIDATE_DB_BUSY_TIMEOUT_MS): CandidateStore => {
+      if (closed) unavailable();
+      if (candidateStore) { candidateStore.setBusyTimeout(busyTimeoutMs); return candidateStore; }
+      const opened = new CandidateStore({ memoryDir: base, busyTimeoutMs, ...(reconcile ? { reconcile } : {}) });
+      candidateStore = opened; closers.push(() => opened.close());
+      return opened;
+    };
     const workPolicy = async (row: unknown) => { const permitted = await screenPolicy().screen(row); guard(); return permitted; };
     const workOptions = { base, project, aliases, briefPolicyOptions: policyOptions, policy: workPolicy };
     let workWriter: WorkListStore | undefined; const workReaders = new Set<WorkListStore>();
@@ -254,7 +267,10 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const receipt = emitted.get(value); emitted.delete(value); if (!receipt?.ids.length) return;
       const { ids, deliveryId } = receipt;
       const finish = observeMcpPhase(base, peaks, "on-emitted");
-      try { for (const entryId of ids) recordMemoryUse(candidates, { project, entryId, deliveryId, session }, { rendered: 1 }, { allowed: permitted, assertCurrent: guard }); }
+      // #893: usage is recorded after the answer and never waits on a lock; a lost record is acceptable.
+      let usage: CandidateStore;
+      try { usage = candidates(0); } catch { finish(); return; }
+      try { for (const entryId of ids) recordMemoryUse(usage, { project, entryId, deliveryId, session }, { rendered: 1 }, { allowed: permitted, assertCurrent: guard }); }
       finally { finish(); }
     };
     const staleRoot = repoRoot ?? cwd, rootConfirmed = repoRoot !== undefined || project.startsWith("local:") && resolveAlias(base, memoryProjectKey(cwd)) === project;
@@ -346,13 +362,13 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!await currentPolicy().screen(completeOf(false))) unavailable();
       check();
       const overlapStore = includeOverlaps ? readStore() : undefined;
-      const overlaps = overlapStore ? (await candidateOverlaps(candidates.get(candidateInputId(input), project) ?? { status: "pending", input }, overlapStore,
+      const overlaps = overlapStore ? (await candidateOverlaps(candidates().get(candidateInputId(input), project) ?? { status: "pending", input }, overlapStore,
         { project, policy: currentPolicy, policyVersion: policyRevisionForCall, assertCurrent: check })).map(row => row.id) : undefined;
       // Config can tighten while the host screen awaits. Its synchronous check fences the final append, origin included.
       if (!currentPolicy().screenStandalone(completeOf(false))) unavailable();
       if (origin && !currentPolicy().screenStandalone(completeOf(true))) origin = undefined;
       check();
-      return { id: candidates.put(input, "public", origin), ...(overlaps === undefined ? {} : { overlaps }) };
+      return { id: candidates().put(input, "public", origin), ...(overlaps === undefined ? {} : { overlaps }) };
     };
     const tools: McpHandlers = {
       async amem_evidence(args) {

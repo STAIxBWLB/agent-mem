@@ -299,6 +299,12 @@ export function readContention(error: unknown): RecallBusyError | undefined {
   return undefined;
 }
 
+/** #893: a bounded read waits for reader admission only for what remains of its deadline; renewal and release keep their default. */
+function readLeaseAdmission(readDeadline: number | undefined): { admissionTimeoutMs?: number } {
+  if (readDeadline === undefined) return {};
+  return { admissionTimeoutMs: Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(readDeadline - performance.now()))) };
+}
+
 export class MemoryStore {
   private curatedParent?: MemoryStore;
   private curatedRebuildAll = false;
@@ -358,7 +364,7 @@ export class MemoryStore {
     this.screen = opts.screen;
     this.deferPromotions = opts.deferPromotions ?? false;
     // Announce before opening derived handles or reading rows; failed admission leaks no database handles.
-    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...readLeaseAdmission(opts.readDeadline), ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
     let openedDb: Database | undefined, openedMutation: Database | undefined, openedSearch: SearchIndex | undefined;
     try {
       const indexFile = join(this.dir, indexFileName(!!this.profile.foreignPruneFormat));
@@ -2168,7 +2174,7 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   // Lifecycle refusal must remain before admission creates any lease/fence file.
   if (opts.user !== true && opts.lifecycle !== "ignore") assertProjectActive(home, opts.project!);
   readShardedSelection(home); // validate the floor before any lazy shard initialization
-  const admission = registerReaderLease(home, {scope:"shard", ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
+  const admission = registerReaderLease(home, {scope:"shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
   try {
   const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
   const missing = !existsSync(join(dir, "generation.json"));
@@ -2249,7 +2255,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   if (!existing.size) return undefined;
   // Match openShardStore's admission window: migration or purge cannot switch the generation between resolving a profile and
   // acquiring each constructed MemoryStore's long-lived reader lease. No lease file is written for an absent shard.
-  const admission = registerReaderLease(home, { scope: "shard", ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+  const admission = registerReaderLease(home, { scope: "shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
   try {
   const profileFor = (key?: string): BoundProfile | undefined => {
     if (!existing.has(key)) return undefined;

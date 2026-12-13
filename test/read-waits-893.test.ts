@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -8,6 +8,9 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
+import { RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import { processSignature } from "../src/memory/platform.ts";
+import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
@@ -49,6 +52,8 @@ test("#893 item 4: a held reader admission fence does not delay an MCP search pa
   let r: Awaited<ReturnType<typeof h.mcpSearch>>;
   try { r = await h.mcpSearch(); } finally { release(); }
   expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+  // Either an answer or exactly the read_busy text, never another refusal.
+  if (!r.ok) expect(r.out).toBe(RECALL_BUSY_MESSAGE);
 }, 120_000);
 
 test("#893 item 5: brief --for answers within the read budget while the work-list store is locked", async () => {
@@ -60,6 +65,8 @@ test("#893 item 5: brief --for answers within the read budget while the work-lis
   let r: Awaited<ReturnType<typeof h.cli>>;
   try { r = await h.cli(["brief", "--for", "inventory", "--json"], true); } finally { release(); }
   expect(r.ok).toBe(true); expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+  expect(r.out).not.toMatch(/unavailable/i);
+  expect(JSON.parse(r.out).state).not.toBe("unknown");
 }, 120_000);
 
 test("#893 item 7: a marked consolidate that meets a raw store lock names the contention", async () => {
@@ -68,4 +75,30 @@ test("#893 item 7: a marked consolidate that meets a raw store lock names the co
   try { r = await h.cli(["consolidate", "--json"], true); } finally { release(); }
   expect(r.ok).toBe(false);
   expect(r.out).not.toBe("Memory operation unavailable or refused; no partial result is shown.");
+}, 120_000);
+
+test("#893 item 4: a CLI search of a sharded home waits for reader admission only within its read deadline", async () => {
+  const h = await home(), release = h.hold(join(h.f.home, "reader-admission.db"));
+  try {
+    for (const marked of [false, true]) {
+      const r = await h.cli(["search", "inventory", "--json"], marked);
+      expect(r.ms).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+      if (!r.ok) expect(r.out).toContain("[cause: read_busy]");
+    }
+  } finally { release(); }
+}, 120_000);
+
+test("#893 item 4: an admission wait bounds only that registration; a nested one takes its own", async () => {
+  const h = await home(), signature = processSignature(process.pid)!;
+  const root = registerReaderLease(h.f.home, { signature, admissionTimeoutMs: 0 });
+  const release = h.hold(join(h.f.home, "reader-admission.db"));
+  try {
+    const started = performance.now();
+    expect(() => registerReaderLease(h.f.home, { signature, admissionTimeoutMs: 0 })).toThrow();
+    expect(performance.now() - started).toBeLessThan(BOUNDED_WAIT_LIMIT_MS);
+    expect(() => registerReaderLease(h.f.home, { admissionTimeoutMs: 3001 })).toThrow("busy timeout");
+  } finally { release(); }
+  root();
+  // Release kept the lease's default wait and removed its file.
+  expect(readdirSync(join(h.f.home, "readers")).filter(name => name.includes(String(process.pid)))).toEqual([]);
 }, 120_000);
