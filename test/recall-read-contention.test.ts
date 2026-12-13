@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { acquireImportFence, acquireMutation, importFenceHeld } from "../src/memory/mutation.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 import { openShardStore, RecallBusyError } from "../src/memory/store.ts";
 import { shardDir } from "../src/memory/shard.ts";
-import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
+import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
+import { closeInventoryFixtures, bareRemote, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
 
 // #866: a placement batch that holds the user overlay's mutation lock must not block safe reads of an unrelated project.
 afterEach(closeInventoryFixtures);
@@ -100,3 +101,77 @@ test("#866 a user index behind its segments is refreshed by an unfenced read whi
     expect(JSON.stringify(during.value)).toContain("a later shared fact for the user overlay");
   } finally { mcp.close(); }
 }, 120_000);
+
+test("#866 a real placement sync holds the import fence across the import, refusing unfenced reads, and releases it after", async () => {
+  const f = await inventoryFixture(2), project = f.projects[1]!, remote = bareRemote();
+  const projectStore = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+  const seen: Record<string, { held: boolean; read: string }> = {};
+  const probe = (at: string) => {
+    let read = "served";
+    try { projectStore.beginRecallRead({ fenced: false })(); } catch (error) { read = error instanceof RecallBusyError ? "busy" : String(error); }
+    seen[at] = { held: importFenceHeld(f.home), read };
+  };
+  try {
+    const result = await syncPlacementMemory(f.entry(), f.opts(remote), async at => { if (at === "acknowledged" || at === "imported" || at === "before-receipt") probe(at); });
+    expect(result.ok).toBe(true);
+    expect(seen).toEqual({
+      acknowledged: { held: false, read: "served" },
+      imported: { held: true, read: "busy" },
+      "before-receipt": { held: false, read: "served" },
+    });
+    expect(() => projectStore.beginRecallRead({ fenced: false })()).not.toThrow();
+  } finally { projectStore.close(); }
+}, 180_000);
+
+/**
+ * Replays one writer call line by line in this home: segments go back to their pre-call bytes and the derived index files
+ * to their pre-call copies (same inodes), then each appended line returns in turn, in both file orders, with an unfenced
+ * read after every line. Each state must read cleanly, show no id twice and show only ids visible before or after.
+ */
+async function prefixSafety(label: string, setup: (store: ReturnType<typeof openShardStore>, project: string) => string[], write: (store: ReturnType<typeof openShardStore>, ids: string[], project: string) => void) {
+  const f = await inventoryFixture(2), project = f.projects[1]!;
+  const files = (match: (name: string) => boolean) => {
+    const out = new Map<string, Buffer>();
+    const walk = (dir: string) => { for (const name of readdirSync(dir)) { const file = join(dir, name), stat = lstatSync(file); if (stat.isDirectory() && name !== "objects.git") walk(file); else if (stat.isFile() && match(name)) out.set(file, readFileSync(file)); } };
+    walk(f.home); return out;
+  };
+  const isSegment = (name: string) => name.endsWith(".jsonl"), isIndex = (name: string) => /^index.*\.db(-wal|-shm|-journal)?$/.test(name);
+  const visible = () => {
+    const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+    try { store.beginRecallRead({ fenced: false })(); return store.list({ limit: 10_000 } as never).map(view => view.id); } finally { store.close(); }
+  };
+  let ids: string[];
+  { const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { ids = setup(store, project); } finally { store.close(); } }
+  const beforeIds = visible(), before = files(isSegment), indexes = files(isIndex);
+  { const store = openShardStore({ memoryDir: f.home, project, deferPromotions: true }); try { write(store, ids, project); } finally { store.close(); } }
+  const afterIds = visible(), after = files(isSegment);
+  const appended = [...after].filter(([file, bytes]) => !bytes.equals(before.get(file) ?? Buffer.alloc(0))).map(([file, bytes]) => {
+    const prior = before.get(file) ?? Buffer.alloc(0); expect(bytes.subarray(0, prior.length).equals(prior)).toBe(true);
+    return { file, prior, lines: bytes.subarray(prior.length).toString("utf8").split("\n").filter(Boolean) };
+  });
+  const total = appended.reduce((sum, file) => sum + file.lines.length, 0), allowed = new Set([...beforeIds, ...afterIds]);
+  expect(total).toBeGreaterThan(0);
+  let states = 0;
+  for (const order of [appended, [...appended].reverse()]) {
+    for (const file of appended) writeFileSync(file.file, file.prior);
+    for (const [file, bytes] of indexes) writeFileSync(file, bytes);
+    for (const file of order) for (const line of file.lines) {
+      appendFileSync(file.file, line + "\n");
+      const seen = visible(); states++;
+      expect(new Set(seen).size).toBe(seen.length);
+      for (const id of seen) expect(allowed.has(id)).toBe(true);
+    }
+    expect(new Set(visible())).toEqual(new Set(afterIds));
+  }
+  console.log(`#866 prefix safety ${label}: ${total} appended line(s) in ${appended.length} file(s), ${states} prefix state(s) read cleanly`);
+}
+
+test("#866 prefix safety: promotion", async () => {
+  await prefixSafety("promotion", (store, project) => [store.note({ ...note("short fact to promote", project), tier: "short" })], (store, [id], project) => { expect(store.promote(id!, "person", project)).toBeString(); });
+}, 180_000);
+test("#866 prefix safety: supersede", async () => {
+  await prefixSafety("supersede", (store, project) => [store.note(note("old fact", project)), store.note(note("new fact", project))], (store, [a, b], project) => { expect(store.supersede(a!, b!, "person", project)).toBe(true); });
+}, 180_000);
+test("#866 prefix safety: settle releasing several promotions", async () => {
+  await prefixSafety("settle", (store, project) => [1, 2, 3].map(n => store.note({ ...note(`settled decision ${n}`, project), kind: "decision", tier: "short", task: `${project}#7` } as never)), (store, _ids, project) => { store.settle(`${project}#7`, "person"); });
+}, 180_000);

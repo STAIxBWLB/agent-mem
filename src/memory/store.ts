@@ -1670,7 +1670,9 @@ export class MemoryStore {
     return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => this.captureRecallRead(stores, () => this.assertReadConsistent())));
   }
   private captureRecallRead(stores: readonly MemoryStore[], consistent: () => void): () => void {
-    consistent(); // purge and import fence first, then F0, then both again: an import between them is caught here
+    // #866 order: purge check, F0, import-fence probe (an import that began before F0 is caught here), preparation,
+    // R, F0 recheck. The result closure repeats the purge check, the probe and R.
+    assertNoPendingPurge(this.profile.home);
     const before = this.recallFingerprint(false);
     consistent();
     this.prepareRecallRead(stores);
@@ -1705,7 +1707,7 @@ export class MemoryStore {
     if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || !projectScopeMatches(this, this.profile, project)) throw Error("invalid intent snapshot scope or limit");
     // #866: a display read; the same unfenced path and consistency closure as beginRecallRead({ fenced: false }).
     return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => {
-      this.assertReadConsistent();
+      assertNoPendingPurge(this.profile.home);
       const before = this.recallFingerprint(false);
       this.assertReadConsistent();
       assertProjectActive(this.profile.home, project); this.prepareRecallRead(stores);
