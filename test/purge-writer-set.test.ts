@@ -61,7 +61,13 @@ async function expectWriterRefusal(cli: (args: string[], env?: Record<string, st
     try { await cli(["--confirm", "--plan", saved], env); } catch (error) { refusal = error; }
     expect(refusal).toBeInstanceOf(Error);
     if (env.CLAUDECODE) {
-      expect((refusal as Error).message).toBe("Memory operation unavailable or refused; no partial result is shown.");
+      const message = (refusal as Error).message;
+      const markedKind = kind === "setup receipt root not listed" ? "unlisted receipt root" : kind;
+      expect(message).toContain(`writer set is ${markedKind}`);
+      expect(message).toContain("amem migrate --sync-placement --writers");
+      expect(message).toContain("fresh amem purge preview");
+      expect(message).not.toContain(renewal.dryRun);
+      expect(message).not.toContain(renewal.apply);
     } else {
       expect((refusal as Error).message).toContain(`writer set is ${kind}`);
       expect((refusal as Error).message).toContain(renewal.dryRun);

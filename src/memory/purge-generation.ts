@@ -11,6 +11,7 @@ import { realPath } from "./platform.ts";
 import { withPlacementActivationFences, withPurgePlacementFences, writePurgePublicationBlock } from "./sync-placement-activation-locks.ts";
 import type { MutationHandle } from "./mutation.ts";
 import { remotePurgeRefusal } from "./purge-remote-refusal.ts";
+import { localPurgeWriterRefusal, type PurgeWriterRefusalKind, type PurgeWriterRefusalPhase } from "./purge-writer-refusal.ts";
 import type { FinishedRemotePurgeLocal } from "./purge-remote-configured.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING, PURGE_PUBLICATION_BLOCK_FILE, PURGE_PUBLICATION_BLOCKED, purgePending, purgePublicationRefusal } from "./purge-intent.ts";
 import { indexFileName } from "./index-file.ts";
@@ -55,18 +56,17 @@ class PurgeStageChanged extends Error {
 }
 const unavailable = (): never => { throw new Error("Local purge intent is unavailable or invalid; keep the home closed and use amem doctor to check the barrier."); };
 
-type PurgeWriterRefusalCause = "removed" | "changed" | "setup receipt root not listed";
-function purgeWriterRefusal(home: string, cause: PurgeWriterRefusalCause, phase: "before-intent" | "staging" | "install"): Error {
+function purgeWriterRefusal(home: string, cause: PurgeWriterRefusalKind, phase: PurgeWriterRefusalPhase): Error {
   if (phase !== "before-intent") {
     const action = phase === "staging"
       ? "The purge intent is retained; restore the named writer state and run amem purge --resume, which will discard this incomplete stage."
       : "The cut is retained; restore the exact named writer state and run amem purge --resume.";
-    return new Error(`Local purge refused during ${phase}: sync placement writer set is ${cause}. ${action}`);
+    return localPurgeWriterRefusal(cause, phase, `Local purge refused during ${phase}: sync placement writer set is ${cause}. ${action}`);
   }
   const ownRoot = realPath(fileURLToPath(new URL("../..", import.meta.url)));
   const renewal = listPlacementWriters(home, ownRoot, {}, { measure: false }).renewal;
-  if (!renewal) return new Error(`Local purge refused: sync placement writer set is ${cause}; inspect amem migrate --sync-placement --writers.`);
-  return new Error(`Local purge refused before continuing: sync placement writer set is ${cause}. Run ${renewal.dryRun}, then ${renewal.apply}. Then make a fresh amem purge preview: writer renewal changes writerRevision, so the saved purge plan no longer matches.`);
+  if (!renewal) return localPurgeWriterRefusal(cause, phase, `Local purge refused: sync placement writer set is ${cause}; inspect amem migrate --sync-placement --writers.`);
+  return localPurgeWriterRefusal(cause, phase, `Local purge refused before continuing: sync placement writer set is ${cause}. Run ${renewal.dryRun}, then ${renewal.apply}. Then make a fresh amem purge preview: writer renewal changes writerRevision, so the saved purge plan no longer matches.`);
 }
 
 /** Purge remains strict: every declared root is present and measured, and every setup receipt root is listed. */

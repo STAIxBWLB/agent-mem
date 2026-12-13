@@ -24,7 +24,8 @@ import type { InspectionBound } from "./inspection-bound.ts";
 import { captureInspectionPendingPrunes } from "./sync-placement-inspection-pending.ts";
 import { validatePrunePlan } from "./prune.ts";
 import { listPlacementWriters, omittedLiveRoots, placementWriterRenewalCommands } from "./sync-placement-writer-listing.ts";
-import { initialPlacementWriterContext, isAdmittedSuitePlacementWriter, previewActivePlacementWriters } from "../sync-placement-writer-context.ts";
+import { initialPlacementWriterContext, previewActivePlacementWriters } from "../sync-placement-writer-context.ts";
+import { isAdmittedPlacementWriter } from "./sync-placement-writer-admission.ts";
 import type { PlacementActivationOptions } from "./sync-placement-activation.ts";
 
 export class WriterRenewalError extends Error{
@@ -174,7 +175,7 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
       try {
         const listing = listPlacementWriters(home, options.ownRoot, options.writerDiscovery, { measure: false });
         const outside = omittedLiveRoots(listing, expected.roots ?? []);
-        if (!writers.matches || outside.some(root => !isAdmittedSuitePlacementWriter(home, root))) {
+        if (!writers.matches || outside.some(root => !isAdmittedPlacementWriter(home, root))) {
           writers = previewActivePlacementWriters(home, options.ownRoot, listing.suggestedRoots);
         }
       } catch { /* Keep the original diagnostic if discovery cannot prove a candidate. */ }

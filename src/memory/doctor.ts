@@ -537,9 +537,10 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   if (options.writerDiscovery && listing) {
     // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
     const { omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
+    const { isAdmittedPlacementWriter } = await import("./sync-placement-writer-admission.ts");
     let liveOutside: string[] = [];
     try { liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
-        .filter(root => !isAdmittedSuitePlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
+        .filter(root => !isAdmittedPlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }
     if (liveOutside.length) return { ...advice, roots: listing.roots, status: "attention", writers: result.writers, liveOutside,
       reason: `a running process loads ${liveOutside.length} writer root(s) outside the active inventory: ${liveOutside.join(", ")}` };
   }

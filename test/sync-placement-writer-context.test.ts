@@ -98,7 +98,7 @@ test("active diagnostics keep restore-or-renew and locator recovery never invent
     const error=new PlacementWriterContextError(category,"changed");
     if(category==="setup receipt")continue;   // #520: a receipt without a target keeps its own sentence below
     // The fixed active refusal gives same-epoch renewal first and tells the reader when to use a checkpoint.
-    expect(error.message).toBe(`Sync placement writer proof is changed (${category} category); restore the inventoried install, or renew it while sessions keep running. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. Run amem migrate --sync-placement --dry-run with the complete --writer-root inventory, then run --apply after the exact apply command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`);
+    expect(error.message).toBe(`Sync placement writer proof is changed (${category} category); restore the inventoried install, or renew it while sessions keep running. Run amem migrate --sync-placement --writers to print the exact renewal preview and apply commands, including their --writer-root arguments. Review the exact amem migrate --sync-placement --dry-run and --apply commands before applying, and run the printed --apply only after the exact apply command is approved. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`);
     expect(error.message.indexOf("--dry-run")).toBeLessThan(error.message.indexOf("--checkpoint --writer-root"));
     expect(error.category).toBe(category);expect(error.causeClass).toBe("changed");expect(error.phase).toBe("active");
     expect(placementWriterRefusalDetail(error)).toEqual({causeClass:"changed",rootCategory:category});
@@ -221,10 +221,10 @@ test("active writer remediation retains preview and approval without actor gatin
 });
 
 test("#864 AC1: agent-hub release proof is exact, floor-aware and fails closed on unsafe evidence", () => {
-  const f=fixture(),rootDir=dirname(f.home),hub=join(rootDir,"agenthub"),digest="a".repeat(64),version="0.60.0";
-  const release=join(hub,"releases",version),source=join(release,`source-${digest}`),root=join(source,"node_modules","@staix","agent-mem");
+  const f=fixture(),rootDir=dirname(f.home),hub=join(rootDir,"agenthub"),digest="a".repeat(64),hubVersion="0.62.0",amemVersion="0.59.0";
+  const release=join(hub,"releases",hubVersion),source=join(release,`source-${digest}`),root=join(source,"node_modules","@staix","agent-mem");
   mkdirSync(join(root,"src"),{recursive:true,mode:0o700});mkdirSync(join(root,"bin"),{recursive:true,mode:0o700});
-  writeFileSync(join(root,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(root,"package.json"),JSON.stringify({name:"@staix/agent-mem",version:amemVersion}),{mode:0o600});
   writeFileSync(join(root,"src","index.ts"),"// isolated release runtime\n",{mode:0o600});
   writeFileSync(join(root,"bin","amem.js"),"// isolated release runtime\n",{mode:0o700});
   mkdirSync(join(release,"registry"),{recursive:true,mode:0o700});
@@ -248,27 +248,32 @@ test("#864 AC1: agent-hub release proof is exact, floor-aware and fails closed o
   expect(placementWriterAdmissionKind(f.home,alias,env)).toBeUndefined();
   const unversioned=join(hub,"releases",`source-${digest}`,"node_modules","@staix","agent-mem");
   mkdirSync(join(unversioned,"src"),{recursive:true,mode:0o700});mkdirSync(join(unversioned,"bin"),{recursive:true,mode:0o700});
-  writeFileSync(join(unversioned,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(unversioned,"package.json"),JSON.stringify({name:"@staix/agent-mem",version:amemVersion}),{mode:0o600});
   writeFileSync(join(unversioned,"src","index.ts"),"// isolated release runtime\n",{mode:0o600});
   writeFileSync(join(unversioned,"bin","amem.js"),"// isolated release runtime\n",{mode:0o700});
   expect(placementWriterAdmissionKind(f.home,unversioned,env)).toBeUndefined();
 
-  const wrongLayout=join(hub,"releases",version,`source-${digest}`,"node_modules","@else","agent-mem");
+  const wrongLayout=join(hub,"releases",hubVersion,`source-${digest}`,"node_modules","@else","agent-mem");
   mkdirSync(join(wrongLayout,"src"),{recursive:true,mode:0o700});mkdirSync(join(wrongLayout,"bin"),{recursive:true,mode:0o700});
-  writeFileSync(join(wrongLayout,"package.json"),JSON.stringify({name:"@staix/agent-mem",version}),{mode:0o600});
+  writeFileSync(join(wrongLayout,"package.json"),JSON.stringify({name:"@staix/agent-mem",version:amemVersion}),{mode:0o600});
   writeFileSync(join(wrongLayout,"src","index.ts"),"// wrong layout\n",{mode:0o600});
   writeFileSync(join(wrongLayout,"bin","amem.js"),"// wrong layout\n",{mode:0o700});
   expect(placementWriterAdmissionKind(f.home,wrongLayout,env)).toBeUndefined();
 
   writeFileSync(evidence,JSON.stringify({digest}),{mode:0o600});
-  writeFileSync(join(f.home,"formats.json"),JSON.stringify([{surface:"capture",minReader:"0.61.0",since:"2026-12-14"}]),{mode:0o600});
+  writeFileSync(join(f.home,"formats.json"),JSON.stringify([
+    {surface:"home",minReader:"0.21.0",since:"2026-11-06"},
+    {surface:"capture",minReader:"0.61.0",since:"2026-12-14"},
+  ]),{mode:0o600});
   expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
   writeFileSync(join(f.home,"formats.json"),"not json",{mode:0o600});
   expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
 
   if(typeof process.getuid==="function"&&typeof process.getgid==="function"){
-    try { chownSync(join(source,"node_modules","@staix"),process.getuid()+1,process.getgid()); expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined(); }
+    let changedOwner = false;
+    try { chownSync(join(source,"node_modules","@staix"),process.getuid()+1,process.getgid()); changedOwner = true; }
     catch { /* This platform does not permit the test process to assign a different owner. */ }
+    if (changedOwner) expect(placementWriterAdmissionKind(f.home,root,env)).toBeUndefined();
   }
 });
 

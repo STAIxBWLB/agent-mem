@@ -80,15 +80,16 @@ export function suiteWriterReceipt(root: string, version: string, env: SetupEnvi
 }
 
 /** Read the agent-hub release evidence for this exact canonical amem copy. */
-export function agentHubReleaseWriterReceipt(root: string, version: string, env: SetupEnvironment): string | undefined {
+export function agentHubReleaseWriterReceipt(root: string, env: SetupEnvironment): string | undefined {
   try {
-    if (!/^\d+\.\d+\.\d+$/.test(version) || realPath(root) !== root) return;
+    if (realPath(root) !== root) return;
     const configured = env.AGENTHUB_HOME?.trim() || join(homedir(), ".agenthub");
     if (!isAbsolute(configured)) return;
     const home = realPath(configured), homeInfo = lstatSync(home, { bigint: true });
     if (homeInfo.isSymbolicLink() || !homeInfo.isDirectory()) return;
     const parts = relative(home, root).split(sep);
-    if (parts.length !== 6 || parts[0] !== "releases" || parts[1] !== version
+    const hubVersion = parts[1];
+    if (parts.length !== 6 || parts[0] !== "releases" || !/^\d+\.\d+\.\d+$/.test(hubVersion ?? "")
       || !/^source-[a-f0-9]{64}$/.test(parts[2] ?? "") || parts[3] !== "node_modules"
       || parts[4] !== "@staix" || parts[5] !== "agent-mem") return;
     const uid = BigInt(process.getuid?.() ?? -1), privatePath = (path: string, directory: boolean) => {
@@ -97,7 +98,7 @@ export function agentHubReleaseWriterReceipt(root: string, version: string, env:
         || stat.uid !== uid || (stat.mode & 0o022n) !== 0n || realPath(path) !== path) return false;
       return true;
     };
-    const release = join(home, "releases"), versionDir = join(release, version), source = join(versionDir, parts[2]!);
+    const release = join(home, "releases"), versionDir = join(release, hubVersion!), source = join(versionDir, parts[2]!);
     const packageDir = join(source, "node_modules", "@staix", "agent-mem");
     for (const directory of [release, versionDir, source, join(source, "node_modules"), join(source, "node_modules", "@staix"), packageDir]) {
       if (!privatePath(directory, true)) return;

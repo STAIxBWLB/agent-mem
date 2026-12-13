@@ -1,5 +1,6 @@
 import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
+import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
 import { assertFormatFloor } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
@@ -518,6 +519,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     if (busy) throw new RecallBusyError(busy.reason);
     const remotePurge = marked ? remotePurgeRefusalForMarkedSession(error) : undefined;
     if (remotePurge) throw remotePurge;
+    const localPurgeWriter = marked ? markedLocalPurgeWriterRefusal(error) : undefined;
+    if (localPurgeWriter) throw localPurgeWriter;
     // The checkpoint pending message is a fixed data-free remedy shared by journal and writer guards.
     if (marked && error instanceof Error && error.message === PLACEMENT_CHECKPOINT_PENDING_MESSAGE) throw new Error(PLACEMENT_CHECKPOINT_PENDING_MESSAGE);
     // #326: the audit score refusal is a fixed cause-class string that names no matched value.

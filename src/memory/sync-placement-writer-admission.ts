@@ -44,11 +44,11 @@ function agentHubReleaseAdmission(home: string, root: string, env: NodeJS.Proces
     const floor = requirePlacementHomeFloor(home), floors = readFormatFloors(home) ?? [];
     const version = installVersion(root);
     if (!version || floors.some(row => formatVersionBelow(version, row.minReader))) return false;
-    const receipt = agentHubReleaseWriterReceipt(root, version, env);
+    const receipt = agentHubReleaseWriterReceipt(root, env);
     if (!receipt) return false;
     const current = measureSyncPlacementWriters([root]).roots[0]!;
     return current.root === root && current.version === version
-      && agentHubReleaseWriterReceipt(root, version, env) === receipt
+      && agentHubReleaseWriterReceipt(root, env) === receipt
       && canonicalJSON(readFormatFloors(home) ?? []) === canonicalJSON(floors)
       && requirePlacementHomeFloor(home) === floor;
   } catch { return false; }

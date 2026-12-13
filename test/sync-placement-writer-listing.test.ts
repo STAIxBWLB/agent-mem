@@ -123,22 +123,22 @@ test("#864 AC2: a running process from a removed copy cannot carry its own root"
   expect(()=>activePlacementWriterContext(f.base,removed)).toThrow(expect.objectContaining({category:"running CLI",causeClass:"unavailable"}));
 },300_000);
 
-test("#864 AC1/AC3: a proved release copy runs without changing sealed writers or writer revision", async () => {
+test("#864 AC1/AC3: a proved hub release copy runs without changing sealed writers or writer revision", async () => {
   const f=await placementActivationFixture();cleanup.push(f.close);
   const inventory=writer(join(f.root,"inventory writer"),"0.39.0");
-  await activateSyncPlacement({...f.options("apply"),ownRoot:inventory,writerRoots:[inventory]});
+  await activateSyncPlacement({...f.options("apply"),ownRoot:activationOwnRoot,writerRoots:[activationOwnRoot,inventory]});
   const before=readEffectiveSyncPlacementWriters(f.base);
   rmSync(inventory,{recursive:true});
 
-  const hub=join(f.root,"agenthub"),version="0.60.0",digest="c".repeat(64),release=join(hub,"releases",version);
-  const root=writer(join(release,`source-${digest}`,"node_modules","@staix","agent-mem"),version);
+  const hub=join(f.root,"agenthub"),hubVersion="0.62.0",amemVersion="0.59.0",digest="c".repeat(64),release=join(hub,"releases",hubVersion);
+  const root=writer(join(release,`source-${digest}`,"node_modules","@staix","agent-mem"),amemVersion);
   mkdirSync(join(release,"registry"),{recursive:true,mode:0o700});
   writeFileSync(join(release,"registry","verified.json"),JSON.stringify({digest}),{mode:0o600});
-  const prior=process.env.AGENTHUB_HOME;process.env.AGENTHUB_HOME=hub;
-  cleanup.push(()=>{if(prior===undefined)delete process.env.AGENTHUB_HOME;else process.env.AGENTHUB_HOME=prior;});
+  const prior=process.env.AGENTHUB_HOME,priorAmem=process.env.AMEM_HOME;process.env.AGENTHUB_HOME=hub;process.env.AMEM_HOME=f.base;
+  cleanup.push(()=>{if(prior===undefined)delete process.env.AGENTHUB_HOME;else process.env.AGENTHUB_HOME=prior;if(priorAmem===undefined)delete process.env.AMEM_HOME;else process.env.AMEM_HOME=priorAmem;});
 
   const context=activePlacementWriterContext(f.base,root);
-  expect(context.measurement.roots).toEqual([]);
+  expect(context.measurement.roots.map(row=>row.root)).toEqual([realPath(activationOwnRoot)]);
   expect(context.measurement.writers).toEqual([...before.writers]);
   expect(context.attest().writers).toEqual([...before.writers]);
   const after=readEffectiveSyncPlacementWriters(f.base);
@@ -147,19 +147,31 @@ test("#864 AC1/AC3: a proved release copy runs without changing sealed writers o
 
   const releaseListing=listPlacementWriters(f.base,root,{}, {measure:false});
   expect(releaseListing.roots?.find(row=>row.root===root)).toMatchObject({class:"locally-admitted",suggested:false});
-  expect(releaseListing.suggestedRoots).toEqual([]);
+  expect(releaseListing.suggestedRoots).toEqual([realPath(activationOwnRoot)]);
   expect(releaseListing.inventoryMatches).toBe(true);
   expect(previewActivePlacementWriters(f.base,root).matches).toBe(true);
 
+  const hostDist=join(release,`source-${digest}`,"node_modules","@staix","agent-hub","dist"),hostScript=join(hostDist,"ahub.js");
+  mkdirSync(hostDist,{recursive:true});writeFileSync(hostScript,"// live hub process\n");
+  const processTable=`4242 /usr/local/bin/bun ${hostScript} daemon\n`;
+  const doctor=JSON.parse(await runCli(["doctor","--json"],{cwd:f.root,env:{AMEM_HOME:f.base,AGENTHUB_HOME:hub,PATH:""},stdinTTY:false,processTable:()=>processTable}));
+  expect(doctor.sections.writers).toMatchObject({status:"ok",writers:2});
+  expect(doctor.sections.writers.liveOutside).toBeUndefined();
+  const dryRun=JSON.parse(await runCli(["migrate","--sync-placement","--dry-run","--json"],{cwd:f.root,env:{AMEM_HOME:f.base,AGENTHUB_HOME:hub,PATH:""},stdinTTY:false,processTable:()=>processTable}));
+  expect(dryRun.writers.matches).toBe(true);
+  expect(dryRun.applyCommand).toBeUndefined();
+  expect(dryRun.writers.roots.map((row: {root:string})=>row.root)).toEqual([realPath(activationOwnRoot)]);
+
   const unversioned=join(hub,"releases",`source-${"d".repeat(64)}`,"node_modules","@staix","agent-mem");
-  const unversionedRoot=writer(unversioned,version);
+  const unversionedRoot=writer(unversioned,amemVersion);
   let refusal: unknown;
   try { activePlacementWriterContext(f.base,unversionedRoot); } catch(error) { refusal=error; }
   expect(refusal).toBeInstanceOf(PlacementWriterContextError);
   const listing=listPlacementWriters(f.base,unversionedRoot,{}, {measure:false});
-  expect((refusal as Error).message).toContain("local writer proof unavailable");
-  expect((refusal as Error).message).toContain(listing.renewal!.dryRun);
-  expect((refusal as Error).message).toContain(listing.renewal!.apply);
+  expect((refusal as Error).message).toContain("(running CLI category)");
+  expect((refusal as Error).message).toContain("amem migrate --sync-placement --writers");
+  expect((refusal as Error).message).not.toContain(listing.renewal!.dryRun);
+  expect((refusal as Error).message).not.toContain(root);
   expect(placementWriterRefusalText(refusal)).toBe((refusal as Error).message);
   expect(readEffectiveSyncPlacementWriters(f.base).revisionSequence).toBe(before.revisionSequence);
 },300_000);

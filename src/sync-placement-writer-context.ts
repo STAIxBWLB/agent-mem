@@ -14,7 +14,6 @@ export { isAdmittedSuitePlacementWriter } from "./memory/sync-placement-writer-a
 import type { PlacementCapturePort } from "./memory/sync-placement-capture.ts";
 import { SharedWriterRevisionError } from "./memory/sync-placement-writer-revision-format.ts";
 import { isProvenRemovedWriterRoot } from "./memory/writer-root-presence.ts";
-import { listPlacementWriters } from "./memory/sync-placement-writer-listing.ts";
 
 import { WRITER_CAUSE_CLASSES, WRITER_ROOT_CATEGORIES, type PlacementWriterRefusal } from "./memory/sync-placement-refusal-category.ts";
 export type PlacementWriterRootCategory = "running CLI" | "host package" | "setup receipt" | "declared writer" | "active locator" | "home floor" | "writer renewal";
@@ -24,13 +23,6 @@ const failureDetails:Record<SyncPlacementWriterFailureDetail,string>={
   "invalid-version":"package version is not a supported plain release", "invalid-inventory":"root inventory is invalid or duplicated", "unsafe-runtime":"runtime files have unsafe types or symlinks",
   "missing-runtime":"required bin/amem.js or src/index.ts is missing",bound:"inventory exceeds a supported bound",changed:"install changed during measurement",
 };
-type RenewalCommands = { dryRun: string; apply: string };
-const renewalRefusals = new WeakMap<PlacementWriterContextError, RenewalCommands>();
-function withRenewal(error: PlacementWriterContextError, renewal: RenewalCommands): PlacementWriterContextError {
-  renewalRefusals.set(error, renewal);
-  Object.defineProperty(error, "message", { value: `Sync placement writer proof is missing (${error.category} category; local writer proof unavailable). Run ${renewal.dryRun}, then ${renewal.apply}.` });
-  return error;
-}
 function writerContextMessage(category:PlacementWriterRootCategory,causeClass:"missing"|"changed"|"unavailable",phase:PlacementWriterContextPhase,detail?:SyncPlacementWriterFailureDetail,renewalState?:"pending"|"staging"|"checkpoint-pending",setupTarget?:SetupTarget):string {
   // #551 AC1: the shared revision text names neither this category nor its cause class, so both are printed here and the
   // shared text (which carries its own remedy) follows. The checkpoint message is still reproduced verbatim, never replaced.
@@ -44,7 +36,7 @@ function writerContextMessage(category:PlacementWriterRootCategory,causeClass:"m
   const receipt=category==="setup receipt"&&setupTarget?setupReceiptRemedy(setupTarget):undefined;
   if(phase==="initial")return `Sync placement initial writer proof is ${causeClass} (${category} category${cause}); ${receipt??(category==="setup receipt"?"upgrade or repair the managed amem install and its host exact pin, then rerun amem setup <target> --apply":"upgrade or repair the amem install and its host exact pin")}. Declare the complete writer roots and rerun amem migrate --sync-placement --dry-run.`;
   if(receipt)return `Sync placement writer proof is ${causeClass} (${category} category${cause}); Placement sync refused [cause: setup_receipt_missing_install]: ${receipt}; then rerun the sync.`;
-  return `Sync placement writer proof is ${causeClass} (${category} category${cause}); restore the inventoried install, or renew it while sessions keep running. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. Run amem migrate --sync-placement --dry-run with the complete --writer-root inventory, then run --apply after the exact apply command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`;
+  return `Sync placement writer proof is ${causeClass} (${category} category${cause}); restore the inventoried install, or renew it while sessions keep running. Run amem migrate --sync-placement --writers to print the exact renewal preview and apply commands, including their --writer-root arguments. Review the exact amem migrate --sync-placement --dry-run and --apply commands before applying, and run the printed --apply only after the exact apply command is approved. If needed, preview amem formats raise home 0.22.0 and add --confirm after the exact command is approved. When the live window needs compaction, save the preview with (umask 077; set -C; amem migrate --sync-placement --checkpoint --writer-root <install root> --json > checkpoint-plan.json), repeating --writer-root for every install root, then run amem migrate --sync-placement --checkpoint --confirm --plan checkpoint-plan.json with the same --writer-root list.`;
 }
 /** #702: a typed writer measurement bound with the refused root's position in the --writers listing; never a path. */
 export type PlacementWriterBound = SyncPlacementWriterBound & { rootIndex?: number };
@@ -112,13 +104,13 @@ function placementWriterRefusal(error: unknown): PlacementWriterContextError | u
   const fields = Object.getOwnPropertyDescriptors(candidate), category = fields.category?.value, causeClass = fields.causeClass?.value;
   if (typeof category !== "string" || !(WRITER_ROOT_CATEGORIES as readonly string[]).includes(category)) return undefined;
   if (typeof causeClass !== "string" || !(WRITER_CAUSE_CLASSES as readonly string[]).includes(causeClass)) return undefined;
-  const detail = fields.detail?.value, state = fields.renewalState?.value, target = fields.setupTarget?.value, renewal = renewalRefusals.get(candidate);
+  const detail = fields.detail?.value, state = fields.renewalState?.value, target = fields.setupTarget?.value;
   const result = new PlacementWriterContextError(category as PlacementWriterRootCategory, causeClass as PlacementWriterContextError["causeClass"],
     fields.phase?.value === "initial" ? "initial" : "active",
     typeof detail === "string" && Object.hasOwn(failureDetails, detail) ? detail as SyncPlacementWriterFailureDetail : undefined,
     state === "staging" || state === "pending" || state === "checkpoint-pending" ? state : undefined,
     typeof target === "string" && (SETUP_TARGETS as readonly string[]).includes(target) ? target as SetupTarget : undefined, placementWriterBound(error));
-  return renewal ? withRenewal(result, renewal) : result;
+  return result;
 }
 /** Closed data projection for progress telemetry. Shaped errors from other module copies do not qualify. */
 export function placementWriterRefusalDetail(error: unknown): PlacementWriterRefusal | undefined {
@@ -172,10 +164,10 @@ function safeRefusal(error: unknown, category: PlacementWriterRootCategory,phase
     if (typeof category==="string" && (WRITER_ROOT_CATEGORIES as readonly string[]).includes(category)
       && typeof causeClass==="string" && (WRITER_CAUSE_CLASSES as readonly string[]).includes(causeClass)) {
       const ownDetail=detail&&"value"in detail&&typeof detail.value==="string"&&Object.hasOwn(failureDetails,detail.value)?detail.value as SyncPlacementWriterFailureDetail:undefined;
-      const state=fields.renewalState?.value,target=fields.setupTarget?.value,renewal=renewalRefusals.get(error);
+      const state=fields.renewalState?.value,target=fields.setupTarget?.value;
       const result = new PlacementWriterContextError(category as PlacementWriterRootCategory,causeClass as PlacementWriterContextError["causeClass"],phase,ownDetail,state==="staging"||state==="pending"||state==="checkpoint-pending"?state:undefined,
         typeof target==="string"&&(SETUP_TARGETS as readonly string[]).includes(target)?target as SetupTarget:undefined,placementWriterBound(error));
-      return renewal ? withRenewal(result,renewal) : result;
+      return result;
     }
   }
   return new PlacementWriterContextError(category,"unavailable",phase);
@@ -257,22 +249,10 @@ export function activePlacementWriterContext(home: string, ownRoot: string): Pla
       } else present.push(root);
     }
     const admitted = new Map<string, boolean>();
-    let measured: SyncPlacementWriterMeasurement;
-    try { measured = measureComplete(home, present, ownRoot, "active", root => {
+    const measured = measureComplete(home, present, ownRoot, "active", root => {
       if (!admitted.has(root)) admitted.set(root, isAdmittedPlacementWriter(home, root));
       return admitted.get(root) === true;
-    }); } catch (error) {
-      if (error instanceof PlacementWriterContextError && error.category === "running CLI" && error.causeClass === "missing"
-        && !present.includes(needed.own) && admitted.get(needed.own) === false) {
-        try {
-          const renewal = listPlacementWriters(home, ownRoot, {}, { measure: false }).renewal;
-          if (renewal) throw withRenewal(new PlacementWriterContextError("running CLI","missing"),renewal);
-        } catch (listingError) {
-          if (listingError instanceof PlacementWriterContextError) throw listingError;
-        }
-      }
-      throw error;
-    }
+    });
     const carried = removed.map(root => {
       const writerId = syncPlacementWriterId(root), sealed = effective.writers.find(row => row.writerId === writerId);
       if (!sealed) return fail("declared writer","changed","active","changed");
@@ -312,8 +292,7 @@ export function createPlacementAttestation(home: string): PlacementCapturePort["
       const refusal = safeRefusal(error, "active locator");
       if (refusal.category === "running CLI") {
         const wrapped = new PlacementWriterContextError("host package", refusal.causeClass, refusal.phase, refusal.detail, refusal.renewalState);
-        const renewal = renewalRefusals.get(refusal);
-        throw renewal ? withRenewal(wrapped, renewal) : wrapped;
+        throw wrapped;
       }
       throw refusal;
     }
