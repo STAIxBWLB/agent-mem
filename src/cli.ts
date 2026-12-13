@@ -35,7 +35,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, looksSecret, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { CALL_BUSY_MESSAGE, DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, looksSecret, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -561,6 +561,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
         throw new AgentReadFailure();
       }
     }
+    // #893 item 7: a command that is not a read and met a raw store lock says so, for a person and a marked session alike:
+    // it did not finish, part of it may have been saved, check the state before repeating. Named refusals were decided above.
+    if (!readCommand && rawStoreLock(error)) throw new Error(withDeadline(CALL_BUSY_MESSAGE));
     // Marked administrative failures must not reveal a target's private state or native errors.
     if (marked) throw Error(withDeadline("Memory operation unavailable or refused; no partial result is shown."));
     throw error;

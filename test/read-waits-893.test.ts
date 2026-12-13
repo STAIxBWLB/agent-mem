@@ -8,7 +8,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
-import { RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
@@ -69,12 +69,17 @@ test("#893 item 5: brief --for answers within the read budget while the work-lis
   expect(JSON.parse(r.out).state).not.toBe("unknown");
 }, 120_000);
 
-test("#893 item 7: a marked consolidate that meets a raw store lock names the contention", async () => {
-  const h = await home(), release = acquireMutation(shardDir(h.f.home, h.project), h.f.home)!;
-  let r: Awaited<ReturnType<typeof h.cli>>;
-  try { r = await h.cli(["consolidate", "--json"], true); } finally { release(); }
-  expect(r.ok).toBe(false);
-  expect(r.out).not.toBe("Memory operation unavailable or refused; no partial result is shown.");
+test("#893 item 7: a consolidate that meets a raw store lock names the contention, as a person and marked", async () => {
+  const h = await home();
+  for (const env of [{}, { AGENTHUB_PEER_ID: "fixture" }, { CLAUDECODE: "1" }] as Record<string, string>[]) {
+    const release = acquireMutation(shardDir(h.f.home, h.project), h.f.home)!;
+    let out: string;
+    try { out = await runCli(["consolidate", "--json"], { cwd: h.cwd, env, stdinTTY: true }).then(() => "answered", (error: Error) => error.message); }
+    finally { release(); }
+    expect(out).toBe(CALL_BUSY_MESSAGE);
+    // It never claims nothing was saved, and names no path.
+    expect(out).toContain("part of it may have been saved"); expect(out).not.toContain(h.f.home);
+  }
 }, 120_000);
 
 test("#893 item 4: a CLI search of a sharded home waits for reader admission only within its read deadline", async () => {

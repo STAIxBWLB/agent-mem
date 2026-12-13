@@ -281,6 +281,15 @@ let publishingCurated = false;
 export const READ_BUDGET_MS = 500;
 /** #866: a display read could not prove a consistent source in time (a writer, an import or a purge). Retryable. */
 export const RECALL_BUSY_MESSAGE = "Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.";
+/** #887/#893: a non-read MCP tool or CLI command met a locked store and did not finish. A part can already be durable, so the
+ * text promises neither that nothing was saved nor that a repeat is safe, and it carries no path or data. */
+export const CALL_BUSY_MESSAGE = "Memory is busy: another process holds a store this call needs, and the call did not finish; part of it may have been saved. Check the current state before you repeat it.";
+/** #893: a raw store lock, not a named refusal that carries its own fixed text (placement fence, checkpoint, realm admission, partial apply). */
+export function rawStoreLock(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof RecallBusyError) return false;
+  if (error.constructor !== Error && error.name !== "SQLiteError") return false;
+  return readContention(error) !== undefined;
+}
 export class RecallBusyError extends Error {
   readonly cause = "read_busy" as const;
   /** `reason` is a fixed internal label for tests and diagnostics; it is never shown and never carries content. */
