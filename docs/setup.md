@@ -4,9 +4,20 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 ## Install the CLI
 
-Choose one route. For a standalone install with Bun 1.4.2 or later, run `bun add -g @staix/agent-mem` and `amem --version`. For [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) with Bun 1.4.4 or later, run `asuite install amem --dry-run`, then `asuite install amem` and `amem --version`.
+Choose one route and set up your shell before installation.
 
-Use `asuite sync --tools amem --hosts codex` to preview Suite-owned MCP registration. Review the plan before adding `--apply`. The setup commands below manage direct registrations and host-specific capture hooks. Check ownership before changing an existing entry.
+- Standalone. With Bun 1.4.2 or later, keep the directory printed by `bun pm bin -g` on `PATH` and run `bun add -g @staix/agent-mem`.
+- [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install). With Bun 1.4.4 or later, put `$HOME/.local/bin` first on `PATH`. Preview with `asuite install amem --dry-run`, then run `asuite install amem`.
+
+Verify the selected executable with `command -v amem` and `amem --version`.
+
+For optional Suite-managed MCP and capture hooks, use this order. The example uses Codex.
+
+- Preview `asuite sync --tools amem --hosts codex`. Review ownership and any conflicts before running `asuite sync --tools amem --hosts codex --apply`.
+- Verify that the live MCP entry runs `asuite mcp-shim amem`. Stop if that entry is missing or points elsewhere. Running setup before sync can create a direct registration.
+- If you want capture hooks, preview `amem setup codex`. Check that MCP stays Suite-managed before running `amem setup codex --apply`. Complete the client's hook-trust review when prompted.
+
+For direct registration, skip Suite sync and follow the host-specific setup below.
 
 ## Setup / plugin
 
