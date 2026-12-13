@@ -59,7 +59,7 @@ function boundedSearchResult<Hit>(result: { engine: string; hits: Hit[]; curated
   return count === result.hits.length ? result : { ...truncated, hits: result.hits.slice(0, prefix) };
 }
 export interface MemoryMcpOptions {
-  /** Stdio CLI only: serve capture when placement refuses this project's curated shard. */
+  /** Stdio MCP and marked CLI reads routed through MCP can serve capture when placement refuses this project's curated shard. */
   allowUnadmittedProject?: boolean;
   /** #323: ids the host knows about the proposing session, read on each proposal; nothing is inferred when absent. */
   origin?: () => { session?: string; peer?: string; turn?: string } | undefined;

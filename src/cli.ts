@@ -42,7 +42,7 @@ import { CandidateStore, candidateInputId, candidateTargetRevision, type Candida
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
 import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
-import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, appendAlias, appendUnalias, listAliases, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { compareProjectKeys } from "./memory/project-compare.ts";
 import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
@@ -520,6 +520,7 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
       if (parsed && markedReadOnly(parsed)) {
         if (error instanceof ReadPolicyWithheld) throw error;
         if (error instanceof Error && error.message === "Memory operation unavailable or refused; no partial result is shown.") throw Error(error.message);
+        if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
         throw new AgentReadFailure();
       }
     }
