@@ -142,6 +142,13 @@ test("an incomplete stage resumes by discarding it, and a post-cut refusal resum
     await expect(applyPurge(f.base, approved, { checkpoint(point) { if (point === "epoch") rmSync(extra, { recursive: true }); } }))
       .rejects.toThrow(/writer set is removed.*amem purge --resume/);
     expect(readPurgeState(f.base)).toBeDefined();
+    let markedRefusal: unknown;
+    try { await runCli(["purge", "--resume"], { cwd: f.cwd, env: { CLAUDECODE: "1" }, stdinTTY: false }); }
+    catch (error) { markedRefusal = error; }
+    expect(markedRefusal).toBeInstanceOf(Error);
+    expect((markedRefusal as Error).message).toContain("writer set is removed");
+    expect((markedRefusal as Error).message).toContain("amem purge --resume");
+    expect((markedRefusal as Error).message).not.toContain(extra);
     await expect(runCli(["purge", "--resume"], { cwd: f.cwd, env: {}, stdinTTY: false }))
       .rejects.toThrow(/writer set is removed/);
     install(extra);

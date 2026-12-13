@@ -514,7 +514,7 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
-  const { isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
+  const { isAdmittedPlacementWriter, isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
   const { shellQuote } = await import("./sync-placement-writer-listing.ts");
   let retireReceipts: { target: string; preview: string; confirm: string }[] = [];
   try {
@@ -537,7 +537,6 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   if (options.writerDiscovery && listing) {
     // #732: liveness only on a verified inventory, with no install-tree measurement; a failed process listing finds nothing.
     const { omittedLiveRoots } = await import("./sync-placement-writer-listing.ts");
-    const { isAdmittedPlacementWriter } = await import("./sync-placement-writer-admission.ts");
     let liveOutside: string[] = [];
     try { liveOutside = omittedLiveRoots(listing, listing.inventory.map(row => row.root))
         .filter(root => !isAdmittedPlacementWriter(options.home, root)); } catch { /* discovery proves nothing */ }

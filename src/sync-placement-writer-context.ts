@@ -11,6 +11,7 @@ import { PlacementHomeFloorError, requirePlacementHomeFloor } from "./memory/syn
 import { FormatFloorError } from "./memory/formats.ts";
 import { isAdmittedPlacementWriter } from "./memory/sync-placement-writer-admission.ts";
 export { isAdmittedSuitePlacementWriter } from "./memory/sync-placement-writer-admission.ts";
+export { isAdmittedPlacementWriter } from "./memory/sync-placement-writer-admission.ts";
 import type { PlacementCapturePort } from "./memory/sync-placement-capture.ts";
 import { SharedWriterRevisionError } from "./memory/sync-placement-writer-revision-format.ts";
 import { isProvenRemovedWriterRoot } from "./memory/writer-root-presence.ts";
