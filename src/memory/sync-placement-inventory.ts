@@ -147,7 +147,8 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   // pre-work refusal above has passed, so `amem sync --status` shows the running holder. The transport has passive
   // refusals of its own during writer verification (a symlinked cache root), so the sink stays silent until the run
   // leaves writer verification or ends as a busy skip; once it writes, it keeps writing (latched). A refused run
-  // therefore leaves the home unchanged, while elapsed time still counts from the operation start.
+  // therefore leaves the home unchanged. Elapsed time counts from this reporter's creation, after the activation,
+  // inventory and reservation reads above, and includes lock contention and every publication.
   if (!opts.progress) {
     try {
       const sidecar = syncProgressSidecar(home); let armed = false;

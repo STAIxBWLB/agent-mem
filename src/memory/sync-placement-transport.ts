@@ -400,6 +400,9 @@ class PlacementTransport {
       const handle = acquireMutation(dir, this.home, undefined, MUTATION_BUSY_TIMEOUT_MS, placementLockBusy); if (!handle) refuse("lock"); this.releases.push(handle); if (dir === this.home) this.homeMutation = handle;
       for (const target of this.targets) if (target.store.dir === dir) target.mutation = handle;
     }
+    // #868: from here this run holds the root, sync and store locks; report the remote phase now so a host status
+    // record exists for the whole time the locks are held (cache setup and attestation below included).
+    this.enter("remote-verification");
     // #450: each explicitly selected realm tracks and republishes its own curated cache.
     const curated = (this.selected ?? [this.store]).map(item => item.beginCuratedCacheUpdate());
     this.releaseCurated = () => { for (const release of curated.reverse()) release(); };
@@ -413,7 +416,7 @@ class PlacementTransport {
       if (await this.required(args) !== this.url) refuse("remote");
     const reservation = this.journal.publicationReservation;
     const pending = reservation ? readPlacementPublication(this.home, this.epochHash, reservation.attemptHash) : undefined;
-    if (!pending || pending.bundle.root.remoteHash === digest(this.url)) { this.enter("remote-verification"); await this.fetch(); }
+    if (!pending || pending.bundle.root.remoteHash === digest(this.url)) await this.fetch();
   }
   async rawHistoryObject(object:string,type:"commit"|"tree"):Promise<Buffer>{
     // One process per object (#420): the typed SHA-1 below proves type, size and bytes, so no -t/-s preflight is needed.

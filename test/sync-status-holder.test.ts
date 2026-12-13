@@ -20,26 +20,52 @@ async function status(home: string, json: boolean): Promise<string> {
   finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }
 
-test("#868 a delayed winning host sync stays visible in --status ahead of eight newer busy skips until it completes", async () => {
-  const f = await inventoryFixture(1), remote = bareRemote(), root = join(f.home, "shard-sync-placement");
-  expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
-  const gate = join(f.root, "release-winner"), held = join(f.root, "winner-holds-lock"), src = (name: string) => JSON.stringify(fileURLToPath(new URL(`../src/memory/${name}`, import.meta.url)));
-  // The winner runs in its own process (a host caller without a progress callback) and holds only once it owns the
-  // sync lock; its policy callout is synchronous, so it waits there without an event loop.
+/** A host winner in its own process that pauses once, while it holds the sync lock, in the named synchronous callout. */
+function spawnWinner(f: Awaited<ReturnType<typeof inventoryFixture>>, remote: string, pauseIn: "policy" | "attest") {
+  const root = join(f.home, "shard-sync-placement"), gate = join(f.root, `release-${pauseIn}`), held = join(f.root, `holds-${pauseIn}`);
+  const src = (name: string) => JSON.stringify(fileURLToPath(new URL(`../src/memory/${name}`, import.meta.url)));
   const winner = Bun.spawn(["bun", "-e", `
     import { existsSync, writeFileSync } from "node:fs";
     import { openShardStore } from ${src("store.ts")}; import { syncMemory } from ${src("sync.ts")}; import { generationSyncLock } from ${src("generation-sync.ts")};
     const pause = new Int32Array(new SharedArrayBuffer(4)); let waited = false;
-    const policyVersion = () => {
+    const hold = kind => {
+      if (kind !== ${JSON.stringify(pauseIn)} || waited) return;
       const probe = generationSyncLock(${JSON.stringify(root)});
-      if (probe) probe(); else if (!waited) { waited = true; writeFileSync(${JSON.stringify(held)}, ""); while (!existsSync(${JSON.stringify(gate)})) Atomics.wait(pause, 0, 0, 20); }
-      return "initial";
+      if (probe) { probe(); return; }
+      waited = true; writeFileSync(${JSON.stringify(held)}, ""); while (!existsSync(${JSON.stringify(gate)})) Atomics.wait(pause, 0, 0, 20);
     };
-    const attest = () => ({ writers: [{ writerId: "1".repeat(64), version: "0.22.0", pin: "2".repeat(64), publicationFormat: "agent-mem.sync-placement/v1", compatible: true }], legacySyncQuiesced: true });
+    const policyVersion = () => { hold("policy"); return "initial"; };
+    const attest = () => { hold("attest"); return { writers: [{ writerId: "1".repeat(64), version: "0.22.0", pin: "2".repeat(64), publicationFormat: "agent-mem.sync-placement/v1", compatible: true }], legacySyncQuiesced: true }; };
     const store = openShardStore({ memoryDir: ${JSON.stringify(f.home)}, user: true, deferPromotions: true });
     const result = await syncMemory(store, { remote: ${JSON.stringify(remote)}, visibility: async () => "private", placementAttestation: attest, policyVersion });
     store.close(); process.stdout.write(JSON.stringify({ ok: result.ok, waited }));
   `], { stdout: "pipe", stderr: "pipe", env: { ...process.env, AMEM_HOME: f.home } });
+  return { gate, held, winner };
+}
+
+test("#868 a host sync paused after taking its locks, before the remote check, is listed as running", async () => {
+  const f = await inventoryFixture(1), remote = bareRemote();
+  expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
+  const { gate, held, winner } = spawnWinner(f, remote, "attest");
+  try {
+    for (let tries = 0; !existsSync(held); tries++) { if (tries > 6000 || winner.exitCode !== null) throw Error(`winner never held the lock: ${await new Response(winner.stderr).text()}`); await Bun.sleep(10); }
+    const running = readSyncStatus(f.home).operations.filter(op => op.state === "running");
+    expect(running).toHaveLength(1);
+    expect(running[0]).toMatchObject({ phase: "remote-verification", ownerLiveness: "live" });
+    const id = running[0]!.operationId;
+    const json = JSON.parse(await status(f.home, true)) as { operations: { operationId: string; state: string }[] };
+    expect(json.operations.find(op => op.operationId === id)?.state).toBe("running");
+    expect(await status(f.home, false)).toContain(id);
+    writeFileSync(gate, "");
+    expect(await winner.exited).toBe(0);
+    expect(JSON.parse(await new Response(winner.stdout).text())).toEqual({ ok: true, waited: true });
+  } finally { writeFileSync(gate, ""); winner.kill(); }
+}, 300_000);
+
+test("#868 a delayed winning host sync stays visible in --status ahead of eight newer busy skips until it completes", async () => {
+  const f = await inventoryFixture(1), remote = bareRemote(), root = join(f.home, "shard-sync-placement");
+  expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
+  const { gate, held, winner } = spawnWinner(f, remote, "policy");
   try {
     for (let tries = 0; !existsSync(held); tries++) { if (tries > 6000 || winner.exitCode !== null) throw Error(`winner never held the lock: ${await new Response(winner.stderr).text()}`); await Bun.sleep(10); }
     for (let index = 0; index < 8; index++) {
