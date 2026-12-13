@@ -12,6 +12,8 @@ Choose one installation method. The standalone CLI requires Bun 1.4.2 or newer. 
 
 ### Standalone install
 
+Keep the directory printed by `bun pm bin -g` on `PATH` in new shells.
+
 ```sh
 bun add -g @staix/agent-mem
 amem --version
@@ -22,13 +24,16 @@ amem --version
 With [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install) on macOS or Linux, preview the selection, then install and check which executable your shell finds.
 
 ```sh
+export PATH="$HOME/.local/bin:$PATH"
 asuite install amem --dry-run
 asuite install amem
 command -v amem
 amem --version
 ```
 
-Keep `$HOME/.local/bin` on `PATH`. If another copy takes precedence, check its location before updating. Use `asuite update amem` for the Suite-managed copy. For Suite-managed MCP entries, preview `asuite sync --tools amem --hosts claude` and add `--apply` after review. See [setup](docs/setup.md) for capture hooks.
+Keep `$HOME/.local/bin` on `PATH`. Check `command -v amem` and compare `amem --version` with `asuite list`. If the installer kept a standalone copy, check its owner before switching. Use `asuite update amem` for the Suite-managed copy.
+
+Host setup is optional. To let Suite manage Claude's MCP entry, preview `asuite sync --tools amem --hosts claude` and add `--apply` after review. For capture hooks, first verify the live entry runs `asuite mcp-shim amem`. Then preview `amem setup claude` and use `amem setup claude --apply` only after checking that the plan leaves MCP with Suite. Running setup before sync can create a direct entry. See [setup](docs/setup.md) for other hosts.
 
 ### Standalone host setup
 
