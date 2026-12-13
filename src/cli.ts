@@ -34,13 +34,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { DEFAULT_TTL_MS, MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
 import { openCuratedForRead, openCuratedForReadExact } from "./memory/curated-read.ts";
+import { normalizeDecayIds } from "./memory/decay-input.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
@@ -58,7 +59,7 @@ import { migrate } from "./memory/migrate.ts";
 import { migrationText } from "./memory/migrate-text.ts";
 import { migrateShards, shardMigrationStatus } from "./memory/shard-migration.ts";
 import { shardMigrationText } from "./memory/shard-migration-text.ts";
-import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES } from "./memory/prune.ts";
+import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES, type PruneStorePort } from "./memory/prune.ts";
 import { pruneText } from "./memory/prune-text.ts";
 import { readCatalogFresh } from "./memory/catalog.ts";
 import { appendLifecycle, assertProjectActive, projectState } from "./memory/lifecycle.ts";
@@ -249,6 +250,22 @@ function assertAgentAdministrative(value: unknown, policy: ReturnType<typeof con
 function shardStatePresent(): boolean {
   try { lstatSync(join(memoryHome(), "shards.json")); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+}
+
+/** Empty sealed prune plans need the active realm generation, but never a newly materialized project shard. */
+function emptyProjectPrunePort(base: string): PruneStorePort {
+  const selected = readShardedSelection(base);
+  return {
+    generation: selected.generation,
+    machine: "0000000000000000", // No row is emitted by an empty snapshot, so this value is never serialized.
+    selectorRevision: () => readShardedSelection(base).selectorRevision,
+    now: Date.now,
+    snapshot: () => ({ rows: [], expiries: [] }),
+    withMutation: work => work(),
+    persistPrunePlan: () => {},
+    appendPrune: () => { throw Error("amem prune unavailable: empty project plan cannot append a row"); },
+    refresh: () => {},
+  };
 }
 
 /** `reconciled` (#27): the project filter also covers every key aliased to `project`; prune and other planners keep the exact key. */
@@ -1207,12 +1224,23 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (!shardStatePresent()) throw new Error("prune --user requires an active curated shard migration; the default prune command selects the current project");
       readShardedSelection(memoryHome());
     }
+    const base = memoryHome();
+    if (options["--user"] !== true) assertProjectActive(base, project);
     const store = options["--user"] === true
-      ? openShardStore({ memoryDir: memoryHome(), user: true, deferPromotions: true })
-      : applying ? curatedStore(project, { deferPromotions: true }, false) : openCuratedForReadExact(memoryHome(), project);
-    if (!store) return options["--json"] ? JSON.stringify({ message: "No eligible notes" }, null, 2) : "No eligible notes";
+      ? openShardStore({ memoryDir: base, user: true, deferPromotions: true })
+      : openCuratedForReadExact(base, project);
+    const auth = { project, actor, authorize: () => true };
+    if (!store) {
+      const port = emptyProjectPrunePort(base);
+      if (applying) {
+        const result = administrative(applyPrune(port, input, auth));
+        return options["--json"] ? JSON.stringify(result, null, 2) : screenedReceipt(pruneText(result, outputStyle(context, options)), reports.pruneReportText(result, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+      }
+      const plan = administrative(planPrune(port, { cutoff: String(options["--cutoff"]) }, auth));
+      return options["--json"] ? JSON.stringify(plan, null, 2) : screenedReadPair(pruneText(plan, outputStyle(context, options)), reports.pruneReportText(plan, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+    }
     try {
-      const auth = { project, actor, authorize: () => true };
+      assertProjectActive(base, project);
       const port = store.prunePort();
       let plan: ReturnType<typeof planPrune>;
       if (applying) { try { plan = JSON.parse(input!) as ReturnType<typeof planPrune>; } catch { throw Error("prune plan unavailable or oversized"); } }
@@ -1232,13 +1260,25 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     const { decayPreview, applyDecay, readDecayCounters, DECAY_DEFAULT_DAYS, assertExactDecayForget, unusedInjectionTargets } = await import("./memory/decay-review.ts");
     const project = boundProject(), base = memoryHome(), aliases = aliasedKeys(base, project);
     if (options["--propose"] === true && (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length)) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
+    assertProjectActive(base, project);
+    if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
+    const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
+    const now = Date.now(), cutoff = now - days * 86400_000;
+    if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now) || !Number.isFinite(cutoff) || Math.abs(cutoff) > 8_640_000_000_000_000) throw Error("amem decay requires days within the supported range");
+    const selected = parsed.positionals.length ? normalizeDecayIds(parsed.positionals) : undefined;
+    if (parsed.positionals.length && !selected) throw Error("amem decay requires up to 64 distinct exact entry IDs");
     const store = applying
       ? curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" })
       : openCuratedForRead(base, project);
     if (!store) {
       if (options["--propose"] === true) return options["--json"] ? JSON.stringify({ unusedInjection: 0 }) : "queued 0 unused-injection decay candidates; review with amem review list";
-      return options["--json"] ? JSON.stringify({ entries: [] }, null, 2)
-        : screenedReadPair("no eligible notes", reports.decayReportText({ kind: "empty" }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+      const counters = readDecayCounters(base, [project, ...aliases]);
+      const emptyPlan = administrative({ project, profile: hashJSON({ kind: "absent-project-shard/v1", project, selectorRevision: readSelector(base).revision }), days,
+        at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), demoteExpiresAt: new Date(now + DEFAULT_TTL_MS).toISOString(),
+        entries: [], withheld: 0, citedExemptions: counters === undefined ? null : 0, truncated: false, citationHistory: "unknown" as const });
+      const action = options["--forget"] === true ? "FORGET" : "demote";
+      const display = [`${action} preview: 0 notes older than ${days} days; citation history unknown (${emptyPlan.citedExemptions ?? "unknown"} observed retained-positive exemptions)`].join("\n");
+      return options["--json"] ? JSON.stringify(emptyPlan, null, 2) : screenedReadPair(display, reports.decayReportText({ kind: "preview", plan: emptyPlan, action }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
     }
     try {
       const assertCurrent = commandBinding(store.profile.home, project);
@@ -1254,9 +1294,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           return options["--json"] ? JSON.stringify(receipt) : `queued ${targets.length} unused-injection decay candidates; review with amem review list`;
         } finally { candidates.close(); }
       }
-      const selected = parsed.positionals.length ? parsed.positionals : undefined;
-      if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
-      const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
       const settings = { days, ...(selected ? { ids: selected } : {}), aliases, counters: () => readDecayCounters(base, [project, ...aliases]) };
       const current = { ...settings, screen: (note: import("./memory/store.ts").View) => policyOf().screenStandalone(note), assertCurrent };
       const preview = administrative(decayPreview(store, project, current)), action = options["--forget"] === true ? "FORGET" : "demote";
@@ -1634,7 +1671,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
   }
   if (sub === "vault-candidates") {
-    const project = boundProject(), store = openCuratedForRead(memoryHome(), project);
+    const project = boundProject(), base = memoryHome();
+    assertProjectActive(base, project);
+    const store = openCuratedForRead(base, project);
     try {
       const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));

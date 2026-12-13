@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runCli } from "../src/cli.ts";
+import { agentMarked, runCli } from "../src/cli.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { appendAlias, shardDir } from "../src/memory/shard.ts";
@@ -10,6 +10,8 @@ import { decayPreview } from "../src/memory/decay-review.ts";
 import { openCuratedForRead } from "../src/memory/curated-read.ts";
 import { MemoryStore, openShardStore } from "../src/memory/store.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
+import { appendLifecycle, assertProjectActive, projectState } from "../src/memory/lifecycle.ts";
+import { memoryHome } from "../src/memory/home.ts";
 import { plugin } from "../src/ui/plugin.ts";
 
 const roots: string[] = [], providers: Array<Awaited<ReturnType<typeof plugin.open>>> = [];
@@ -116,9 +118,60 @@ test("decay, person vault candidates and prune dry-run leave an absent project f
   for (const args of [["decay", "--json"], ["vault-candidates", "--json"], ["prune", "--cutoff", new Date().toISOString(), "--dry-run", "--json"]]) {
     const f = await absentProject();
     const output = await runCli(args, f.context);
-    if (args[0] === "decay") expect(JSON.parse(output).entries).toEqual([]);
+    if (args[0] === "decay") {
+      const plan = JSON.parse(output) as Record<string, unknown>;
+      expect(Object.keys(plan).sort()).toEqual(["at", "citationHistory", "citedExemptions", "cutoff", "days", "demoteExpiresAt", "entries", "profile", "project", "truncated", "withheld"]);
+      expect(plan.project).toBe(f.project); expect(plan.days).toBe(90); expect(plan.entries).toEqual([]);
+      expect(typeof plan.profile).toBe("string"); expect(plan.citationHistory).toBe("unknown");
+    }
     else if (args[0] === "vault-candidates") expect(JSON.parse(output)).toEqual([]);
-    else expect(output).toContain("No eligible notes");
+    else {
+      const plan = JSON.parse(output) as { schema: string; project: string; rows: unknown[]; counts: { eligible: number; selected: number }; seal: string };
+      expect(plan.schema).toBe("agent-mem.prune-plan/v1"); expect(plan.project).toBe(f.project);
+      expect(plan.rows).toEqual([]); expect(plan.counts).toMatchObject({ eligible: 0, selected: 0 }); expect(plan.seal).toMatch(/^[a-f0-9]{64}$/);
+      writeFileSync(join(f.root, "empty-prune-plan.json"), output);
+      const applied = JSON.parse(await runCli(["prune", "--apply", "--plan", join(f.root, "empty-prune-plan.json"), "--json"], f.context)) as { completed: string[] };
+      expect(applied).toEqual({ completed: [] });
+    }
     expect(existsSync(f.currentDir)).toBe(false);
+  }
+
+  const f = await absentProject();
+  let decayError = "";
+  try { await runCli(["decay", "--days", "abc", "--json"], f.context); } catch (error) { decayError = String(error); }
+  expect(decayError).toContain("decay days must be a positive decimal integer");
+  let decayIdsError = "";
+  try { await runCli(["decay", "mem:not-an-entry-id", "--json"], f.context); } catch (error) { decayIdsError = String(error); }
+  expect(decayIdsError).toContain("amem decay requires up to 64 distinct exact entry IDs");
+  let pruneError = "";
+  try { await runCli(["prune", "--cutoff", "nonsense", "--dry-run", "--json"], f.context); } catch (error) { pruneError = String(error); }
+  expect(pruneError).toContain("prune unavailable: invalid, unavailable or withheld request");
+  expect(existsSync(f.currentDir)).toBe(false);
+});
+
+test("CLI decay, vault-candidates and prune restore archive and forget refusals for people and agents", async () => {
+  for (const state of ["archive", "forget"] as const) {
+    const f = await absentProject(), writer = openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true });
+    writer.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract", peer: "person", source: "person",
+      title: `Lifecycle ${state} fixture`, text: "A note for lifecycle preview refusal coverage.", about: [] });
+    const machine = writer.machine.id; writer.close();
+    appendLifecycle(f.base, { op: state, key: f.project, actor: "person", machine });
+    expect(projectState(f.base, f.project)).toBe(state === "archive" ? "archived" : "forgotten");
+    expect(projectState(memoryHome(), f.project)).toBe(state === "archive" ? "archived" : "forgotten");
+    expect(() => assertProjectActive(memoryHome(), f.project)).toThrow(state === "archive" ? /is archived/ : /is forgotten/);
+    const commands: Array<{ args: string[]; env: Record<string, string> }> = [
+      { args: ["prune", "--cutoff", "2026-12-12T00:00:00.000Z", "--dry-run", "--json"], env: {} },
+      { args: ["prune", "--cutoff", "2026-12-12T00:00:00.000Z", "--dry-run", "--json"], env: { AGENTHUB_PEER_ID: "fixture" } },
+      { args: ["decay", "--json"], env: {} },
+      { args: ["vault-candidates", "--json"], env: {} },
+    ];
+    for (const { args, env } of commands) {
+      expect(agentMarked(env)).toBe(Object.hasOwn(env, "AGENTHUB_PEER_ID"));
+      let message = "";
+      try { await runCli(args, { ...f.context, env }); } catch (error) { message = String(error); }
+      expect(message, `${args[0]} ${state}`).not.toBe("");
+      expect(message).toContain(env.AGENTHUB_PEER_ID !== undefined ? "Memory operation unavailable or refused"
+        : state === "archive" ? "is archived: amem project unarchive brings it back" : "is forgotten: it is out of recall for good");
+    }
   }
 });

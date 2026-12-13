@@ -5,6 +5,8 @@ import { hashJSON } from "./generation.ts";
 import { candidateTargetRevision, type CandidateTarget, type Counter } from "./candidates.ts";
 export { UNUSED_INJECTION_REASON } from "./candidates.ts";
 import { MemoryStore, type View } from "./store.ts";
+import { projectScopeMatches } from "./store-project-scope.ts";
+import { DECAY_PREVIEW_LIMIT, normalizeDecayIds } from "./decay-input.ts";
 import { reviewUse, type ReviewSnapshot } from "./review-targets.ts";
 
 /** Select proposals only; caller must explicitly queue and accept them. */
@@ -25,7 +27,8 @@ export function unusedInjectionTargets(store: MemoryStore, project: string, snap
   });
 }
 
-export const DECAY_DEFAULT_DAYS = 90, DECAY_PREVIEW_LIMIT = 64, DECAY_SCAN_LIMIT = 5000;
+export { DECAY_PREVIEW_LIMIT } from "./decay-input.ts";
+export const DECAY_DEFAULT_DAYS = 90, DECAY_SCAN_LIMIT = 5000;
 export interface DecayEntry { target: CandidateTarget; view: View }
 export interface DecayPlan {
   project: string; profile: string; days: number; at: string; cutoff: string; demoteExpiresAt: string;
@@ -38,8 +41,8 @@ export interface DecayOptions {
   screen?: (view: View) => boolean; assertCurrent?: () => void;
 }
 function idsOf(ids: readonly string[]): string[] {
-  const normalized = ids.map(id => id.replace(/^mem:/, ""));
-  if (normalized.length > DECAY_PREVIEW_LIMIT || new Set(normalized).size !== normalized.length || normalized.some(id => !/^[a-f0-9]{32}$/.test(id))) throw Error("name up to 64 distinct exact entry ids");
+  const normalized = normalizeDecayIds(ids);
+  if (!normalized) throw Error("name up to 64 distinct exact entry ids");
   return normalized;
 }
 /** Advisory telemetry without opening/pruning the candidate writer. Unavailable is unknown, never zero. */
@@ -67,7 +70,7 @@ function citedIds(project: string, aliases: readonly string[], counters: readonl
 /** Age/goal selection is independent of telemetry; retained positive citations may only exempt entries. */
 export function decayPreview(store: MemoryStore, project: string, options: DecayOptions = {}): DecayPlan {
   options.assertCurrent?.();
-  if (!project.trim() || !store.projectScopeMatches(project)) throw Error("decay project does not match the bound store");
+  if (!project.trim() || !projectScopeMatches(store, store.profile, project)) throw Error("decay project does not match the bound store");
   const now = (options.now ?? Date.now)(), days = options.days ?? DECAY_DEFAULT_DAYS, cutoff = now - days * 86400_000;
   if (!Number.isSafeInteger(days) || days < 1 || !Number.isFinite(now) || !Number.isFinite(cutoff) || Math.abs(cutoff) > 8_640_000_000_000_000) throw Error("decay days are outside the supported range");
   const requested = options.ids === undefined ? undefined : idsOf(options.ids);
