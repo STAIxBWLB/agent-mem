@@ -1,4 +1,4 @@
-import { assertNoPendingPurge } from "./purge-intent.ts";
+import { assertNoPendingPurge, PURGE_PENDING } from "./purge-intent.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { buildCuratedBriefCache, buildPreferenceBriefCache } from "../brief-curated.ts";
 import { PREFERENCE_SLOT } from "./preference-brief.ts";
@@ -1667,16 +1667,19 @@ export class MemoryStore {
    */
   beginRecallRead(options: { fenced?: boolean } = {}): () => void {
     if (options.fenced !== false) return this.withStoreFences(stores => this.captureRecallRead(stores, () => { /* fenced: the writer fences guard */ }));
-    return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => this.captureRecallRead(stores, () => this.assertReadConsistent())));
+    return this.withDeferredPromotions(() => this.unfencedRecallRead((stores, deadline) => this.captureRecallRead(stores, () => this.assertReadConsistent(), deadline)));
   }
-  private captureRecallRead(stores: readonly MemoryStore[], consistent: () => void): () => void {
+  private captureRecallRead(stores: readonly MemoryStore[], consistent: () => void, deadline?: number): () => void {
     // #866 order: purge check, F0, import-fence probe (an import that began before F0 is caught here), preparation,
     // R, F0 recheck. The result closure repeats the purge check, the probe and R.
     assertNoPendingPurge(this.profile.home);
     const before = this.recallFingerprint(false);
     consistent();
-    this.prepareRecallRead(stores);
-    for (const store of stores) store.prune(); // readPage performs this too; settle its derived writes before the revision.
+    const prepare = () => {
+      this.prepareRecallRead(stores);
+      for (const store of stores) store.prune(); // readPage performs this too; settle its derived writes before the revision.
+    };
+    if (deadline === undefined) prepare(); else this.boundedPreparation(stores, deadline, before, prepare);
     const captured = this.recallRevision();
     if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
     return () => { consistent(); if (this.recallRevision() !== captured) throw new RecallBusyError("recall inputs changed"); };
@@ -1686,13 +1689,33 @@ export class MemoryStore {
     assertNoPendingPurge(this.profile.home);
     if (importFenceHeld(this.profile.home)) throw new RecallBusyError("placement import in progress");
   }
-  /** Generation stores unfenced; each legacy store under its own fence, all within one READ_BUDGET_MS deadline. */
-  private unfencedRecallRead<T>(work: (stores: readonly MemoryStore[]) => T): T {
+  /**
+   * #866 preparation of an unfenced read: index waits are bounded by the read's deadline, and a lock refusal, or any
+   * failure while the inputs moved (fingerprint changed or an import began), is a retryable RecallBusyError. With
+   * unchanged inputs any other error stays as it is, so real corruption still asks for inspection.
+   */
+  private boundedPreparation(stores: readonly MemoryStore[], deadline: number, before: string, work: () => void): void {
+    for (const store of stores) store.db.run(`PRAGMA busy_timeout = ${Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(deadline - performance.now())))}`);
+    try { work(); }
+    catch (error) {
+      if (error instanceof RecallBusyError || error instanceof Error && error.message === PURGE_PENDING) throw error;
+      if (lockedDatabase(error)) throw new RecallBusyError("index busy");
+      let moved = true;
+      try { moved = importFenceHeld(this.profile.home) || this.recallFingerprint(false) !== before; } catch { /* unprovable: treat as moved */ }
+      if (moved) throw new RecallBusyError("recall inputs changed during preparation");
+      throw error;
+    } finally { for (const store of stores) try { store.db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`); } catch { /* closed */ } }
+  }
+  /**
+   * Sharded generation stores unfenced; each legacy store, and each unsharded generation store (whose sync merges its
+   * log files one at a time under that store's fence only), under its own fence, all within one READ_BUDGET_MS deadline.
+   */
+  private unfencedRecallRead<T>(work: (stores: readonly MemoryStore[], deadline: number) => T): T {
     const unique = new Map<string, MemoryStore>();
     for (const store of this.readStores()) { const dir = realPath(store.dir); if (!unique.has(dir)) unique.set(dir, store); }
-    const stores = [...unique.keys()].sort().map(dir => unique.get(dir)!), legacy = stores.filter(store => !store.generationIndex);
+    const stores = [...unique.keys()].sort().map(dir => unique.get(dir)!), legacy = stores.filter(store => !store.generationIndex || !store.profile.sharded);
     const deadline = performance.now() + READ_BUDGET_MS;
-    const lock = (index: number): T => index === legacy.length ? work(stores)
+    const lock = (index: number): T => index === legacy.length ? work(stores, deadline)
       : legacy[index]!.withMutationWithin(Math.max(0, Math.floor(deadline - performance.now())), () => lock(index + 1));
     return lock(0);
   }
@@ -1706,11 +1729,11 @@ export class MemoryStore {
   intentSnapshot(project: string, limit = 5000): { rows: View[]; truncated: boolean; assertCurrent(): void } {
     if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || !projectScopeMatches(this, this.profile, project)) throw Error("invalid intent snapshot scope or limit");
     // #866: a display read; the same unfenced path and consistency closure as beginRecallRead({ fenced: false }).
-    return this.withDeferredPromotions(() => this.unfencedRecallRead(stores => {
+    return this.withDeferredPromotions(() => this.unfencedRecallRead((stores, deadline) => {
       assertNoPendingPurge(this.profile.home);
       const before = this.recallFingerprint(false);
       this.assertReadConsistent();
-      assertProjectActive(this.profile.home, project); this.prepareRecallRead(stores);
+      assertProjectActive(this.profile.home, project); this.boundedPreparation(stores, deadline, before, () => this.prepareRecallRead(stores));
       const revision = this.recallRevision(), ids = new Map<string, { id: string; at: string }>();
       if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
       for (const store of stores) {

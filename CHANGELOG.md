@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Marked `amem list --json` returns `{ entries, curatedUnavailable }` instead of an array when the bound project is outside the activated inventory. Refs #867.
+- Search, brief and overlap reads of a sharded home no longer wait up to 3 s for a placement or shard sync that holds the user overlay; an unrelated project is served at once. A read that cannot be proved consistent within 500 ms (an import in progress, inputs changing, a locked index or a busy legacy or unsharded store) is refused with the retryable `read_busy` message and no partial result. Syncs take a new `import-fence.db` lock in their transport folder while they import. Refs #866.
 - MCP and SessionStart reads no longer create absent project shards. Work-list reads also retain access to existing aliased logs and detect a shard created by a later writer. Claude-mem imports page past skipped rows without creating a shard or cursor for an all-skipped source. Decay and vault-candidate reads retain shared notes from the user shard when the project shard is absent; confirmed decay applies there. Refs #863.
 - After repeated sync failures, `amem doctor` now recommends `amem sync` to retry immediately. The previous command used `--force` without the required `--if-due`. Refs #882.
 

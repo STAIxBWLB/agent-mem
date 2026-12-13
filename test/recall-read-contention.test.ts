@@ -7,7 +7,9 @@ import { memoryProjectKey } from "../src/memory/project.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { acquireImportFence, acquireMutation, importFenceHeld } from "../src/memory/mutation.ts";
 import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
-import { openShardStore, RecallBusyError } from "../src/memory/store.ts";
+import { MemoryStore, openShardStore, RecallBusyError } from "../src/memory/store.ts";
+import { migrate } from "../src/memory/migrate.ts";
+import { Database } from "bun:sqlite";
 import { applyPrune, planPrune } from "../src/memory/prune.ts";
 import { shardDir } from "../src/memory/shard.ts";
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
@@ -208,4 +210,62 @@ test("#866 CLI search, person and agent-marked, is served while the user batch i
     expect(person.out).toBe(before.out);
     expect(person.out).toContain(`inventory note for ${project}`); expect(agent.out).toContain(`inventory note for ${project}`);
   } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
+}, 180_000);
+
+test("#866 an unsharded generation home keeps the store fence: a held sync merge gives read_busy within the budget", async () => {
+  const root = mkdtempSync(join(tmpdir(), "amem-866-gen-")), base = join(root, "memory");
+  try {
+    new MemoryStore({ memoryDir: base, deferPromotions: true }).close();
+    await migrate({ memoryDir: base, generation: "c".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+    const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+    try {
+      store.note(note("generation home fact", "gen-project"));
+      expect(() => store.beginRecallRead({ fenced: false })()).not.toThrow();
+      const held = acquireMutation(store.dir, base); if (!held) throw Error("fixture generation lock unavailable");
+      const started = performance.now();
+      try { expect(() => store.beginRecallRead({ fenced: false })).toThrow(RecallBusyError); } finally { held(); }
+      expect(performance.now() - started).toBeLessThan(1500);
+      expect(() => store.beginRecallRead({ fenced: false })()).not.toThrow();
+    } finally { store.close(); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 120_000);
+
+test("#866 an index lock during unfenced preparation is read_busy within the budget, for search and the intent snapshot", async () => {
+  const f = await inventoryFixture(2), project = f.projects[1]!;
+  const reader = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+  try {
+    expect(() => reader.beginRecallRead({ fenced: false })()).not.toThrow();
+    const writer = openShardStore({ memoryDir: f.home, project, deferPromotions: true });
+    try { writer.note(note("a row another writer added", project)); } finally { writer.close(); }
+    const index = new Database((reader as unknown as { db: Database }).db.filename);
+    index.run("BEGIN IMMEDIATE");
+    try {
+      for (const read of [() => reader.beginRecallRead({ fenced: false }), () => reader.intentSnapshot(project)]) {
+        const started = performance.now();
+        expect(read).toThrow(RecallBusyError);
+        expect(performance.now() - started).toBeLessThan(1000);
+      }
+    } finally { index.run("ROLLBACK"); index.close(); }
+    expect(() => reader.beginRecallRead({ fenced: false })()).not.toThrow();
+  } finally { reader.close(); }
+}, 120_000);
+
+test("#866 a held import fence shows the read_busy message through the MCP tool and a marked CLI read", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "amem-866-busy-")), project = memoryProjectKey(cwd), saved = process.env.AMEM_HOME;
+  const f = await inventoryFixture(2, ["example.test/placement/inventory-other", project]);
+  mkdirSync(join(f.home, "shard-sync-placement"), { recursive: true, mode: 0o700 });
+  process.env.AMEM_HOME = f.home;
+  const mcp = createMemoryMcp({ cwd, base: f.home, project });
+  try {
+    const release = acquireImportFence(join(f.home, "shard-sync-placement"))!;
+    let tool: unknown, cli: string;
+    try {
+      tool = await (mcp.tools.amem_search({ query: "inventory note", limit: 1 }) as Promise<unknown>).catch((error: Error) => ({ thrown: error.message }));
+      cli = await runCli(["search", "inventory note", "--json"], { cwd, env: { AGENTHUB_PEER_ID: "fixture" }, stdinTTY: true }).catch((error: Error) => error.message);
+    } finally { release(); }
+    expect(JSON.stringify(tool)).toContain("[cause: read_busy]");
+    expect(JSON.stringify(tool)).not.toContain("inventory note for");
+    expect(cli).toContain("[cause: read_busy]");
+    expect(cli).not.toContain("inventory note for");
+  } finally { mcp.close(); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; rmSync(cwd, { recursive: true, force: true }); }
 }, 180_000);
