@@ -1,9 +1,10 @@
 // #878 measurement harness, not part of the test suite. Run by hand, one heavy job per repository:
-//   dot admit -- bun test/perf/placement-due-progress.ts [--projects 25] [--synthetic-roots 15] [--max-due 8]
+//   dot admit -- bun test/perf/placement-due-progress.ts [--projects 25] [--synthetic-roots 15] [--max-due 8] [--repeats 3]
 // Isolated homes and a local bare Git remote only; the real deadline (30 s), writer checks and policy stay as shipped.
 // The fixture-only --force skips the schedule wait, never the deadline. Output names no realm, path or content.
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadavg } from "node:os";
 import { fileURLToPath } from "node:url";
 import { hookFixture } from "../fakes/hooks-fixture.ts";
 import { activationOwnRoot } from "../fakes/sync-placement-activation.ts";
@@ -14,7 +15,7 @@ import { activatePublicPruneView } from "../../src/memory/public-prune-activatio
 import { readSyncState } from "../../src/memory/sync-cadence.ts";
 
 const arg = (name: string, fallback: number) => { const at = process.argv.indexOf(name); return at < 0 ? fallback : Number(process.argv[at + 1]); };
-const PROJECTS = arg("--projects", 25), SYNTHETIC = arg("--synthetic-roots", 15), MAX_DUE = arg("--max-due", 8);
+const PROJECTS = arg("--projects", 25), SYNTHETIC = arg("--synthetic-roots", 15), MAX_DUE = arg("--max-due", 8), REPEATS = arg("--repeats", 3);
 const FILES_PER_ROOT = 290, FILE_BYTES = 12 * 1024;
 const cli = fileURLToPath(new URL("../../src/cli.ts", import.meta.url));
 const out = process.env.PERF_OUT;
@@ -66,50 +67,63 @@ function activate(f: Fixture, roots: string[]) {
 }
 
 interface Realm { realm: string; outcome: string; publication?: number }
-interface Row { scenario: string; run: string; ms: number; ok: boolean | "skipped"; confirmed: number; total: number; newlyReached: number; positions: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string }
-const reached = new Set<number>();
-function record(scenario: string, label: string, r: ReturnType<typeof run>, base: string): Row {
+interface Row { scenario: string; run: string; load: string; ms: number; ok: boolean | "skipped"; pairsDone: number; pairs: number; newPairs: number; cumulative: number; positions: string; resumed: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string }
+// Cumulative canonical coverage per scenario. `publication` in the JSON is the position inside that run, and a retained
+// (resumed) reservation runs first, so each realm is mapped to its canonical pair here: the user realm first, then project
+// key hashes in byte order, two per pair (placementInventoryBatches). Only pair ordinals are printed.
+const covered = new Set<number>();
+function record(scenario: string, label: string, r: ReturnType<typeof run>, base: string, load: number): Row {
   let json: { ok?: boolean; skipped?: string; failure?: { cause?: string }; placementRealms?: Realm[] } = {};
   try { json = JSON.parse(r.stdout.trim().split("\n").filter(line => line.startsWith("{") || line.startsWith("  ") || line === "}").join("\n")); } catch { json = {}; }
-  const realms = json.placementRealms ?? [], publications = new Map<number, string>();
-  for (const realm of realms) if (realm.publication !== undefined) publications.set(realm.publication, realm.outcome);
-  const total = Math.max(0, ...realms.map(realm => realm.publication ?? 0), Math.ceil(PROJECTS / 2));
-  const done = [...publications].filter(([, outcome]) => outcome === "committed" || outcome === "not-needed").map(([index]) => index).sort((a, b) => a - b);
-  const fresh = done.filter(index => !reached.has(index)); for (const index of done) reached.add(index);
-  // Progress events: a publication that evaluated policy rows revalidated; one that did not was a no-op cache hit.
+  const local = (json.placementRealms ?? []).filter(realm => realm.outcome !== "inactive" && realm.outcome !== "not-local" && realm.outcome !== "held");
+  const canonical = [...local.filter(realm => realm.realm === "user"), ...local.filter(realm => realm.realm !== "user").sort((a, b) => a.realm < b.realm ? -1 : a.realm > b.realm ? 1 : 0)];
+  const pairOf = new Map(canonical.map((realm, index) => [realm.realm, Math.floor(index / 2) + 1]));
+  const pairs = Math.ceil(canonical.length / 2), outcomeOf = new Map<number, string[]>();
+  for (const realm of local) { const pair = pairOf.get(realm.realm)!; outcomeOf.set(pair, [...(outcomeOf.get(pair) ?? []), realm.outcome]); }
+  const firstRun = local.filter(realm => realm.publication === 1).map(realm => pairOf.get(realm.realm)!);
+  const resumedPairs = firstRun.length && !firstRun.every(pair => pair === 1) ? [...new Set(firstRun)] : [];
+  const pairDone = (pair: number) => (outcomeOf.get(pair) ?? []).every(outcome => outcome === "committed" || outcome === "not-needed") && (outcomeOf.get(pair) ?? []).length > 0;
+  const done = Array.from({ length: pairs }, (_, index) => index + 1).filter(pairDone);
+  const fresh = done.filter(pair => !covered.has(pair)); for (const pair of done) covered.add(pair);
+  // Progress events: a publication (run position) that evaluated policy rows revalidated; one that did not was a no-op cache hit.
   const events = r.stderr.split("\n").filter(line => line.startsWith("{")).map(line => { try { return JSON.parse(line) as { phase?: string; inventory?: { completed: number } }; } catch { return {}; } });
   let current = 0; const evaluated = new Set<number>();
   for (const event of events) { if (event.inventory) current = event.inventory.completed + 1; if (event.phase === "policy-evaluation") evaluated.add(current); }
-  const revalidated = done.filter(index => evaluated.has(index)).length;
+  const runPositionOf = new Map(local.filter(realm => realm.publication !== undefined).map(realm => [pairOf.get(realm.realm)!, realm.publication!]));
+  const revalidated = done.filter(pair => evaluated.has(runPositionOf.get(pair) ?? -1)).length;
   const state = readSyncState(base) as { failures?: number; lastOkAt?: string };
   const lastPhase = [...events].reverse().find(event => event.phase)?.phase ?? "-";
-  return { scenario, run: label, ms: r.ms, ok: json.skipped ? "skipped" : json.ok === true, confirmed: done.length, total, newlyReached: fresh.length,
-    positions: [...publications].sort((a, b) => a[0] - b[0]).map(([, outcome]) => ({ committed: "C", "not-needed": "N", "not-run": ".", unknown: "?", failed: "F" } as Record<string, string>)[outcome] ?? "x").join(""),
+  const symbol = (outcomes: string[]) => outcomes.every(o => o === "committed" || o === "not-needed") ? (outcomes.includes("committed") ? "C" : "N") : outcomes.includes("unknown") ? "?" : outcomes.includes("failed") ? "F" : ".";
+  return { scenario, run: label, load: load.toFixed(1), ms: r.ms, ok: json.skipped ? "skipped" : json.ok === true, pairsDone: done.length, pairs, newPairs: fresh.length, cumulative: covered.size,
+    positions: Array.from({ length: pairs }, (_, index) => symbol(outcomeOf.get(index + 1) ?? [])).join(""), resumed: resumedPairs.length ? resumedPairs.join("+") : "-",
     revalidated, cacheHits: done.length - revalidated, failures: state.failures ?? 0, lastOk: state.lastOkAt ? "set" : "none", stop: json.ok ? "-" : `${json.failure?.cause ?? "?"}/${lastPhase}` };
 }
-const header = "| scenario | run | ms | ok | confirmed/total | newly reached | per publication | revalidated | cache hits | failures | lastOkAt | stop |\n|---|---|---:|---|---:|---:|---|---:|---:|---:|---|---|";
-const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.ms} | ${row.ok} | ${row.confirmed}/${row.total} | ${row.newlyReached} | \`${row.positions}\` | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} |`;
+const header = "| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop |\n|---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---:|---|---|";
+const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.load} | ${row.ms} | ${row.ok} | ${row.pairsDone}/${row.pairs} | ${row.newPairs} | ${row.cumulative}/${row.pairs} | \`${row.positions}\` | ${row.resumed} | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} |`;
+const due = (f: Fixture, url: string) => ["sync", "--if-due", "--force", "--remote", url, "--json", "--progress", "json"];
+const timed = (scenario: string, label: string, f: Fixture, args: string[]) => { const load = loadavg()[0]!; return record(scenario, label, run(f, args), f.base, load); };
 
 async function dueUntilOk(scenario: string, f: Fixture, url: string) {
-  reached.clear();
-  for (let attempt = 1; attempt <= MAX_DUE; attempt++) {
-    const row = record(scenario, `due ${attempt}`, run(f, ["sync", "--if-due", "--force", "--remote", url, "--json", "--progress", "json"]), f.base);
-    emit(line(row)); if (row.ok === true) return;
-  }
+  covered.clear();
+  for (let attempt = 1; attempt <= MAX_DUE; attempt++) { const row = timed(scenario, `due ${attempt}`, f, due(f, url)); emit(line(row)); if (row.ok === true) return; }
 }
 async function main() {
-  emit(`# #878 due-run progress, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), Bun ${Bun.version}, ${new Date().toISOString()}`);
-  emit("Positions: C committed, N not-needed, . not-run, ? unknown, F failed; one character per publication in canonical order.\n");
+  emit(`# #878 due-run progress, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
+  emit("Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one character per canonical pair (user first, then key-hash order). Resumed pair: a retained reservation that ran first. Cumulative: canonical pairs confirmed by any run of this scenario. load1: 1-minute load average at the start of the run.\n");
   emit(header);
-  // (a) Cold publication to an empty remote, due runs only.
-  { const { f, roots } = await build(); try { activate(f, roots); const { url } = localRemote(f); await dueUntilOk("cold", f, url);
-      // (b) warm: after the cycle completes (or a plain sync control), repeated due passes are cache hits.
-      reached.clear(); const plain = record("cold", "plain control", run(f, ["sync", "--remote", url, "--json", "--progress", "json"]), f.base); emit(line(plain));
-      reached.clear(); for (let i = 1; i <= 2; i++) emit(line(record("warm", `due ${i}`, run(f, ["sync", "--if-due", "--force", "--remote", url, "--json", "--progress", "json"]), f.base)));
-      // (c) inventory change: one more verified writer root, renewed by the person, then due runs revalidate.
-      roots.push(syntheticRoot(f, SYNTHETIC)); activate(f, roots); await dueUntilOk("writer+1", f, url);
-    } finally { f.close(); } }
-  // (d) Plain sync from cold, as the canonical control.
-  { const { f, roots } = await build(); try { activate(f, roots); const { url } = localRemote(f); reached.clear(); emit(line(record("cold plain", "plain", run(f, ["sync", "--remote", url, "--json", "--progress", "json"]), f.base))); } finally { f.close(); } }
+  for (let repeat = 1; repeat <= REPEATS; repeat++) {
+    const { f, roots } = await build();
+    try {
+      activate(f, roots); const { url } = localRemote(f);
+      await dueUntilOk(`cold #${repeat}`, f, url);
+      covered.clear(); emit(line(timed(`cold #${repeat}`, "plain control", f, ["sync", "--remote", url, "--json", "--progress", "json"])));
+      covered.clear(); for (let i = 1; i <= 3; i++) emit(line(timed(`warm #${repeat}`, `due ${i}`, f, due(f, url))));
+      roots.push(syntheticRoot(f, SYNTHETIC + repeat)); activate(f, roots); await dueUntilOk(`writer+1 #${repeat}`, f, url);
+    } finally { f.close(); }
+  }
+  for (let repeat = 1; repeat <= REPEATS; repeat++) {
+    const { f, roots } = await build();
+    try { activate(f, roots); const { url } = localRemote(f); covered.clear(); emit(line(timed(`cold plain #${repeat}`, "plain", f, ["sync", "--remote", url, "--json", "--progress", "json"]))); } finally { f.close(); }
+  }
 }
 await main();

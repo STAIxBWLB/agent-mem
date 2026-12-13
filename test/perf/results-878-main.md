@@ -1,5 +1,7 @@
 # #878 due-run progress on main b578a1d
 
+**Superseded reading (2026-12-13 review).** This first table is kept as recorded, but its `per publication` column and `newly reached` count use the position inside each run, not the canonical pair. A retained (resumed) reservation runs first, so a leading `C` after cold run 1 is the resumed pair. Mapped to canonical pairs, the cold runs give cumulative coverage 4, 5, 6, 7, 8, 8, 9, 9 of 13, and the plain control agrees (nine pairs done, four committed). The cold runs advanced, mostly because a publication stopped midway is resumed first. The conclusion that holds: no mechanism guarantees progress. The warm and writer+1 rows have no resumed pair and never reach pairs 11-13. These are single samples without host load; the harness now maps canonical pairs, records the 1-minute load and repeats each scenario three times. Corrected measurements follow in a later section.
+
 Harness: test/perf/placement-due-progress.ts (isolated homes, local bare remote, production 30 s deadline, --force skips only the schedule). One sample per row on an Apple Silicon Mac under `dot admit`; synthetic data, not a live-home estimate.
 
 # #878 due-run progress, 25 project realms + user, 16 writer roots (15 synthetic x 290 files x 12288 B), Bun 1.4.4, 2026-12-13T15:26:08.159Z
