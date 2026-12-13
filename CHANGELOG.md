@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- MCP and SessionStart reads no longer create absent project shards. Work-list reads also retain access to existing aliased logs and detect a shard created by a later writer. Claude-mem imports page past skipped rows without creating a shard or cursor for an all-skipped source. Decay and vault-candidate reads retain shared notes from the user shard when the project shard is absent; confirmed decay applies there. Refs #863.
+
 ## 0.60.0
 
 ### Added

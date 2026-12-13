@@ -19,6 +19,7 @@ import { configuredPolicyOptions } from "./config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./policy.ts";
 
 const SCHEMA = "agent-mem.work-list/v1", ROW_BYTES = 16_384;
+const EXISTING_ONLY: unique symbol = Symbol("existing work-list reader");
 /** The size of this store's own log segment at one point in time. */
 type SegmentSize = { bytes: number; mtimeMs: number };
 /** What one append changed: the frontier before and after it, and whether it is the last row the replay would apply. */
@@ -27,6 +28,10 @@ export type WorkListFields = Record<string, string | number | boolean | null>;
 export type WorkListPolicy = (row: unknown) => boolean | Promise<boolean>;
 export interface WorkListSource { source: string; id: string; machine?: string; at?: number }
 export interface WorkListView { list: string; fields: WorkListFields; items: { task: string; fields: WorkListFields }[]; closed: boolean }
+interface WorkListStoreOptions {
+  base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number;
+  aliases?: readonly string[]; exact?: boolean; briefProject?: string; timeRemaining?: () => number; busyTimeoutMs?: number; [EXISTING_ONLY]?: true;
+}
 interface WorkRow { schema: typeof SCHEMA; project: string; machine: string; at: number; nonce: string; list: string; fields: WorkListFields; source?: WorkListSource; id: string }
 interface IndexedRow { row: WorkRow; position: number; order: string }
 interface Head { file: string; bytes: number; hash: string }
@@ -57,6 +62,47 @@ function sourceOf(input: unknown): WorkListSource | undefined {
   if (!bounded(source.source, 500) || !bounded(source.id, 500) || source.machine !== undefined && !bounded(source.machine, 300) || source.at !== undefined && (!Number.isSafeInteger(source.at) || source.at < 0)) return invalid();
   return { source: source.source, id: source.id, ...(source.machine === undefined ? {} : { machine: source.machine }), ...(source.at === undefined ? {} : { at: source.at }) };
 }
+const preparedRows = new WeakMap<object, { row: WorkRow; policy: WorkListPolicy }>();
+const preparedWriters = new WeakMap<WorkListStore, (prepared: object) => Promise<{ id: string; already: boolean }>>();
+
+export type WorkListPreparation = { status: "invalid" } | { status: "policy" } | { status: "ready"; prepared: object };
+
+/** Build and screen the complete immutable row before an importer opens a store that would create a shard. */
+export async function prepareWorkListWrite(options: { rawList: unknown; input: unknown; source?: unknown; project: string; machine: string; at: number; nonce: string; policy: WorkListPolicy; check?: () => void }): Promise<WorkListPreparation> {
+  options.check?.();
+  let row: WorkRow;
+  try {
+    if (!bounded(options.rawList, 300) || !bounded(options.project, 1000) || !/^[a-f0-9]{16}$/.test(options.machine)
+      || !Number.isSafeInteger(options.at) || options.at < 0 || !/^[a-f0-9]{32}$/.test(options.nonce)) return { status: "invalid" };
+    const list = stripPrivateSpans(options.rawList).trim();
+    if (!bounded(list, 300)) return { status: "invalid" };
+    const fields = fieldsOf(stripPrivateDeep(options.input)), origin = sourceOf(options.source);
+    const body: Omit<WorkRow, "id"> = { schema: SCHEMA, project: options.project, machine: options.machine, at: options.at,
+      nonce: options.nonce, list, fields, ...(origin ? { source: origin } : {}) };
+    row = { ...body, id: hashJSON(body) };
+    if (Buffer.byteLength(canonicalJSON(row)) > ROW_BYTES) return { status: "invalid" };
+    Object.freeze(row.fields); if (row.source) Object.freeze(row.source); Object.freeze(row);
+  } catch { return { status: "invalid" }; }
+  let allowed = false;
+  if (!looksSecret(canonicalJSON(row))) {
+    try { allowed = await options.policy(row) === true; } catch { /* Refusal remains a refusal. */ }
+  }
+  options.check?.();
+  if (!allowed) return { status: "policy" };
+  const prepared = Object.freeze({});
+  preparedRows.set(prepared, { row, policy: options.policy });
+  return { status: "ready", prepared };
+}
+
+export function writePreparedWorkListRow(store: WorkListStore, prepared: object): Promise<{ id: string; already: boolean }> {
+  const write = preparedWriters.get(store);
+  if (!write) {
+    // refusal-by-design: operator-knowledge retry amem import claude-mem with the prepared row's originating store.
+    throw new Error("work-list store is unavailable for a prepared write");
+  }
+  return write(prepared);
+}
+
 const receipt = (row: Pick<WorkRow, "source">): string | null => row.source ? hashJSON({ source: row.source.source, id: row.source.id, machine: row.source.machine ?? null }) : null;
 const importPayload = (row: Pick<WorkRow, "list" | "fields" | "source">): string => hashJSON({ list: row.list, fields: row.fields, source: row.source });
 /** SQLite BINARY sorts UTF-8, unlike the existing JS UTF-16 replay order. Hex code units retain that order,
@@ -147,6 +193,9 @@ export class WorkListStore {
   private readonly now: () => number;
   private readonly timeRemaining: (() => number) | undefined;
   private readonly busyTimeoutMs: number;
+  private readonly existingOnly: boolean;
+  private readonly briefProject: string;
+  private readonly ephemeral: boolean;
   private readonly readers = new Set<() => void>();
   private closed = false;
   // ponytail: retry after a possible shrink, at most every 128 writes, or after 1024 writes; a size-aware index could refine this.
@@ -155,7 +204,7 @@ export class WorkListStore {
   /** #27: the work logs of keys aliased to this project that already have one; read beside this log through their own snapshot cursors, never written. */
   private readonly aliased: WorkListStore[] = [];
 
-  constructor(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; exact?: boolean; timeRemaining?: () => number; busyTimeoutMs?: number }) {
+  constructor(options: WorkListStoreOptions) {
     if (!bounded(options.project, 1000) || typeof options.policy !== "function") throw new Error("invalid work-list input");
     this.timeRemaining = options.timeRemaining;
     this.busyTimeoutMs = options.busyTimeoutMs ?? 3000;
@@ -166,48 +215,78 @@ export class WorkListStore {
     this.base = base;
     assertFormatFloor(base, "work-lists");
     this.project = options.exact === true ? options.project : resolveAlias(base, options.project);
+    this.briefProject = options.briefProject ?? this.project;
+    if (!bounded(this.briefProject, 1000)) throw new Error("invalid work-list input");
+    this.existingOnly = options[EXISTING_ONLY] === true;
+    const logDir = join(shardDir(base, this.project), "work", "log");
+    const logStat = lstatSync(logDir, { throwIfNoEntry: false });
+    if (logStat && (logStat.isSymbolicLink() || !logStat.isDirectory())) throw new Error("work log path is invalid");
+    this.ephemeral = this.existingOnly && !logStat;
     regular(join(base, "projects"), true); regular(shardDir(base, this.project), true);
     this.checkBudget();
-    ensureShardDescriptor(base, this.project);
+    if (!this.existingOnly) ensureShardDescriptor(base, this.project);
     this.dir = join(shardDir(base, this.project), "work");
     regular(this.dir, true); regular(join(this.dir, "log"), true);
-    mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
-    mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
-    if (lstatSync(this.dir).isSymbolicLink() || lstatSync(join(this.dir, "log")).isSymbolicLink()) throw new Error("work log directory is invalid");
+    if (!this.existingOnly) {
+      mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
+      mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
+    }
+    if (!this.ephemeral && (lstatSync(this.dir).isSymbolicLink() || lstatSync(join(this.dir, "log")).isSymbolicLink())) throw new Error("work log directory is invalid");
     this.checkBudget();
     this.machine = machineId(base).id;
     this.policy = options.policy; this.briefPolicyOptions = options.briefPolicyOptions; this.now = options.now ?? Date.now;
-    for (const name of ["mutation-lock.db", "index.db", "index.db-wal", "index.db-shm"]) regular(join(this.dir, name));
+    if (!this.ephemeral) for (const name of ["mutation-lock.db", "index.db", "index.db-wal", "index.db-shm"]) regular(join(this.dir, name));
     let openedMutation: Database | undefined, openedDb: Database | undefined;
     try {
-      this.mutation = openedMutation = mutationDatabase(this.dir, this.busyTimeoutMs);
+      this.mutation = openedMutation = this.ephemeral ? new Database(":memory:") : mutationDatabase(this.dir, this.busyTimeoutMs);
       this.checkBudget();
-      this.db = openedDb = new Database(join(this.dir, "index.db"), { create: true }); chmodSync(join(this.dir, "index.db"), 0o600);
-      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); this.db.run("PRAGMA journal_mode = WAL"); boundWal(this.db);
-      // The index is disposable. An older derived schema is replayed without changing a log row.
-      this.checkBudget();
-      const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-      if (columns.length && !columns.some(column => column.name === "position")) { this.db.run("DROP TABLE work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
-      this.db.run("CREATE TABLE IF NOT EXISTS work_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT, position INTEGER NOT NULL, replay TEXT NOT NULL DEFAULT '')");
-      this.db.run("CREATE INDEX IF NOT EXISTS work_receipts ON work_ops(receipt)");
-      this.db.run("CREATE TABLE IF NOT EXISTS work_heads (file TEXT PRIMARY KEY, bytes INTEGER NOT NULL, hash TEXT NOT NULL)");
-      // Take the write transaction only when the replay column or its index is missing, so an ordinary open never
-      // waits on another process's refresh or rebuild (#383). The check repeats inside the transaction.
-      const migrated = () => (this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[]).some(column => column.name === "replay")
-        && (this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[]).some(index => index.name === "work_replay");
-      this.checkBudget();
-      if (!migrated()) this.db.transaction(() => {
+      this.db = openedDb = this.ephemeral ? new Database(":memory:") : new Database(join(this.dir, "index.db"), { create: true });
+      if (!this.ephemeral) chmodSync(join(this.dir, "index.db"), 0o600);
+      this.db.run(`PRAGMA busy_timeout = ${this.busyTimeoutMs}`); boundWal(this.db);
+      const needsSetup = (): boolean => {
+        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+        const operations = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+        const heads = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+        const indexes = this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[];
+        return mode?.toLowerCase() !== "wal" || !["id", "at", "machine", "payload", "receipt", "position", "replay"].every(name => operations.some(column => column.name === name))
+          || !["file", "bytes", "hash"].every(name => heads.some(column => column.name === name))
+          || !indexes.some(index => index.name === "work_receipts") || !indexes.some(index => index.name === "work_replay");
+      };
+      // The separate existing mutation lock serializes first-open WAL/schema setup. Without it, two first writers can
+      // both open index.db and SQLite can return SQLITE_BUSY while they race to enable WAL, before append serialization begins.
+      if (needsSetup()) this.mutation.transaction(() => {
+        if (!needsSetup()) return;
+        const mode = (this.db.query("PRAGMA journal_mode").get() as { journal_mode?: string } | null)?.journal_mode;
+        if (mode?.toLowerCase() !== "wal") this.db.run("PRAGMA journal_mode = WAL");
+        // The index is disposable. An older derived schema is replayed without changing a log row.
         this.checkBudget();
         const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
-        if (!columns.some(column => column.name === "replay")) this.db.run("ALTER TABLE work_ops ADD COLUMN replay TEXT NOT NULL DEFAULT ''");
-        this.db.run("CREATE INDEX IF NOT EXISTS work_replay ON work_ops(replay)");
+        const headColumns = this.db.query("PRAGMA table_info(work_heads)").all() as { name: string }[];
+        const opsNeedRebuild = columns.length > 0 && !["id", "at", "machine", "payload", "receipt", "position"].every(name => columns.some(column => column.name === name));
+        const headsNeedRebuild = headColumns.length > 0 && !["file", "bytes", "hash"].every(name => headColumns.some(column => column.name === name));
+        const tablePresenceDiffers = Boolean(columns.length) !== Boolean(headColumns.length);
+        if (opsNeedRebuild || headsNeedRebuild || tablePresenceDiffers) { this.db.run("DROP TABLE IF EXISTS work_ops"); this.db.run("DROP TABLE IF EXISTS work_heads"); }
+        this.db.run("CREATE TABLE IF NOT EXISTS work_ops (id TEXT PRIMARY KEY, at INTEGER NOT NULL, machine TEXT NOT NULL, payload TEXT NOT NULL, receipt TEXT, position INTEGER NOT NULL, replay TEXT NOT NULL DEFAULT '')");
+        this.db.run("CREATE INDEX IF NOT EXISTS work_receipts ON work_ops(receipt)");
+        this.db.run("CREATE TABLE IF NOT EXISTS work_heads (file TEXT PRIMARY KEY, bytes INTEGER NOT NULL, hash TEXT NOT NULL)");
+        // Take the write transaction only when the replay column or its index is missing, so an ordinary open never
+        // waits on another process's refresh or rebuild (#383). The check repeats inside the transaction.
+        const migrated = () => (this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[]).some(column => column.name === "replay")
+          && (this.db.query("PRAGMA index_list(work_ops)").all() as { name: string }[]).some(index => index.name === "work_replay");
+        this.checkBudget();
+        if (!migrated()) this.db.transaction(() => {
+          this.checkBudget();
+          const columns = this.db.query("PRAGMA table_info(work_ops)").all() as { name: string }[];
+          if (!columns.some(column => column.name === "replay")) this.db.run("ALTER TABLE work_ops ADD COLUMN replay TEXT NOT NULL DEFAULT ''");
+          this.db.run("CREATE INDEX IF NOT EXISTS work_replay ON work_ops(replay)");
+        }).immediate();
+        this.checkBudget();
       }).immediate();
-      this.checkBudget();
       for (const alias of options.exact === true ? [] : options.aliases ?? []) {
         this.checkBudget();
         if (alias === this.project || !existsSync(join(shardDir(base, alias), "work", "log"))) continue;
         this.aliased.push(new WorkListStore({ base, project: alias, policy: options.policy, ...(options.now ? { now: options.now } : {}), exact: true,
-          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs }));
+          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs, ...(this.existingOnly ? { [EXISTING_ONLY]: true as const } : {}) }));
       }
       this.checkBudget();
     } catch (error) {
@@ -216,6 +295,7 @@ export class WorkListStore {
       try { openedMutation?.close(); } catch { /* Preserve the construction failure. */ }
       throw error;
     }
+    preparedWriters.set(this, prepared => this.appendPrepared(prepared));
   }
 
   private checkBudget(): void {
@@ -229,7 +309,7 @@ export class WorkListStore {
     if (this.closed) return;
     this.closed = true;
     let failure: unknown;
-    for (const close of [...this.readers, () => { truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
+    for (const close of [...this.readers, () => { if (!this.ephemeral) truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
       try { close(); } catch (error) { failure ??= error; }
     }
     if (failure !== undefined) throw failure;
@@ -260,6 +340,7 @@ export class WorkListStore {
   }
   private refresh(force = false): void {
     this.checkBudget();
+    if (this.ephemeral) return;
     const files = readdirSync(join(this.dir, "log")).sort((a, b) => { this.checkBudget(); return a < b ? -1 : a > b ? 1 : 0; });
     if (files.some(file => !/^[a-f0-9]{16}\.jsonl$/.test(file))) throw new Error("work log has an invalid segment name");
     const heads = new Map((this.db.query("SELECT file, bytes, hash FROM work_heads").all() as Head[]).map(head => [head.file, head]));
@@ -301,6 +382,7 @@ export class WorkListStore {
   /** An ordered, stable read snapshot. The separate read-only connection never holds the mutation lock across
    * a host policy await, so a concurrent append succeeds without changing this read's history frontier. */
   private operations(): IterableIterator<IndexedRow> {
+    if (this.ephemeral) return [][Symbol.iterator]();
     let opened: Database | undefined;
     let state: { db: Database; rows: IterableIterator<{ payload: string; position: number; replay: string }>; first: IteratorResult<{ payload: string; position: number; replay: string }> };
     try { state = this.locked(() => {
@@ -373,21 +455,35 @@ export class WorkListStore {
   }
 
   async write(rawList: string, input: WorkListFields, source?: WorkListSource): Promise<{ id: string; already: boolean }> {
-    if (!bounded(rawList, 300)) return invalid();
-    // The list NAME is text too: a `<private>` span in it is never stored (a name that is nothing but a span is invalid), and the MCP write and the claude-mem import both land here.
-    const list = stripPrivateSpans(rawList).trim();   // trimmed so "queue <private>x</private>" and "queue" are one list
-    if (!bounded(list, 300)) return invalid();
-    const fields = fieldsOf(stripPrivateDeep(input)), origin = sourceOf(source);   // `<private>` spans are never stored
+    if (this.existingOnly) {
+      // refusal-by-design: operator-knowledge this existing-only work-list handle cannot perform writes.
+      throw new Error("work-list reader cannot write");
+    }
+    const origin = sourceOf(source);
     const at = origin?.at ?? this.locked(() => {
       this.refresh();
       const previous = this.db.query("SELECT max(at) AS at FROM work_ops WHERE machine = ?").get(this.machine) as { at: number | null };
       return Math.max(this.now(), (previous.at ?? -1) + 1);
     });
     if (!Number.isSafeInteger(at) || at < 0) return invalid();
-    const body: Omit<WorkRow, "id"> = { schema: SCHEMA, project: this.project, machine: this.machine, at, nonce: randomBytes(16).toString("hex"), list, fields, ...(origin ? { source: origin } : {}) };
-    const row: WorkRow = { ...body, id: hashJSON(body) };
-    if (Buffer.byteLength(canonicalJSON(row)) > ROW_BYTES) return invalid();
-    if (!await this.permitted(row)) throw new Error("work-list privacy policy refused the write");
+    const prepared = await prepareWorkListWrite({ rawList, input, source: origin, project: this.project, machine: this.machine, at,
+      nonce: randomBytes(16).toString("hex"), policy: this.policy, check: () => this.checkBudget() });
+    if (prepared.status === "invalid") return invalid();
+    if (prepared.status === "policy") throw new Error("work-list privacy policy refused the write");
+    return writePreparedWorkListRow(this, prepared.prepared);
+  }
+
+  private async appendPrepared(prepared: object): Promise<{ id: string; already: boolean }> {
+    if (this.existingOnly) {
+      // refusal-by-design: operator-knowledge this existing-only work-list handle cannot perform writes.
+      throw new Error("work-list reader cannot write");
+    }
+    const value = preparedRows.get(prepared);
+    if (!value || value.policy !== this.policy || value.row.project !== this.project || value.row.machine !== this.machine) {
+      // refusal-by-design: operator-knowledge retry amem import claude-mem after the prepared row and store bindings agree.
+      throw new Error("prepared work-list row does not match this store");
+    }
+    const row = value.row;
     const log = join(this.dir, "log", `${this.machine}.jsonl`);
     let frame: WriteFrame | undefined;
     const stored = this.locked(() => {
@@ -454,7 +550,7 @@ export class WorkListStore {
     const standalone = createStandalonePolicy({ denyPaths: options.denyPaths, piiPatterns: options.piiPatterns });
     const segments = workLogSegments(this.base, this.project, this.aliased.map(store => store.project));
     if (!segments) return recordBriefPublicationFailure(this.base, "work", "source_unavailable");
-    const binding = { base: this.base, project: this.project, machine: this.machine, ...(revision ? { revision } : {}) };
+    const binding = { base: this.base, project: this.briefProject, machine: this.machine, ...(revision ? { revision } : {}) };
     const policy = workPolicyRevision(options);
     if (row && frame?.prior && frame.ordered) {
       const cached = readWorkBrief(binding), allowed = await this.permitted(row, input => standalone.screenStandalone(input));
@@ -470,13 +566,15 @@ export class WorkListStore {
     const rest = workLogSegments(this.base, this.project, this.aliased.map(store => store.project));
     if (!rest || JSON.stringify(segments) !== JSON.stringify(rest)) return recordBriefPublicationFailure(this.base, "work", "frontier_changed");
     if (revision && (!this.briefPolicyOptions || workPolicyRevision(this.briefPolicyOptions()) !== revision)) return recordBriefPublicationFailure(this.base, "work", "binding_changed");
-    this.publish(binding, { schema: "agent-mem.brief-work/v1", project: this.project, segments, policy,
+    this.publish(binding, { schema: "agent-mem.brief-work/v1", project: this.briefProject, segments, policy,
       rows: views.slice(0, WORK_BRIEF_VIEWS).map(source => ({ source })), truncated: views.length > WORK_BRIEF_VIEWS }, key, shrinkRetry);
   }
 
   /** Publication and revision eviction share the work mutation lock. */
   private publish(binding: WorkBriefBinding, brief: WorkBrief, key: string, shrinkRetry: boolean): boolean {
-    const written = this.locked(() => {
+    const owner = [this, ...this.aliased].find(store => store.project === binding.project);
+    if (!owner) return recordBriefPublicationFailure(this.base, "work", "source_unavailable"), false;
+    const written = owner.locked(() => {
       if (binding.revision && Buffer.byteLength(JSON.stringify(brief) + "\n") <= WORK_BRIEF_BYTES) reserveWorkBriefSlot(binding);
       const ok = writeWorkBrief(binding, brief);
       if (ok && binding.revision) pruneWorkBriefs(binding);
@@ -530,4 +628,18 @@ export class WorkListStore {
     this.checkBudget();
     return result;
   }
+}
+
+/** Open work history only when this project or one of its aliases already has a log directory. Reads of an absent
+ * project remain in memory and never write its descriptor or create its work folder. */
+export function openWorkListStoreIfPresent(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; briefProject?: string; timeRemaining?: () => number; busyTimeoutMs?: number }): WorkListStore | undefined {
+  const base = canonicalPath(options.base), project = resolveAlias(base, options.project);
+  const keys = [project, ...(options.aliases ?? []).filter(alias => alias !== project)];
+  const present = keys.some(key => {
+    const path = join(shardDir(base, key), "work", "log"), stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || !stat.isDirectory()) throw new Error("work log path is invalid");
+    return true;
+  });
+  return present ? new WorkListStore({ ...options, project, [EXISTING_ONLY]: true }) : undefined;
 }

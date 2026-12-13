@@ -38,7 +38,7 @@ export const hookStageAnchors = {
     ["project-cache-miss", "const project = memoryProjectKey"],
   ],
   "src/session-brief.ts": [
-    ["work-store-start", "const work = new WorkListStore"],
+    ["work-store-start", "const work = openWorkListStoreIfPresent({ base: measured?.workBase ?? base, project, aliases, policy: screen, ...(options.nativeSession ? { busyTimeoutMs: 0, timeRemaining: options.timeRemaining } : {}) });"],
     ["work-store-open", "const views = await work.read"],
     ["work-read-done", "        let selected = 0;"],
     ["brief-cleanup-start", "    for (const close of closers.reverse())"],

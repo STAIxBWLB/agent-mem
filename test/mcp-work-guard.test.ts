@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { createMemoryMcp, type MemoryMcp } from "../src/mcp-memory.ts";
 import { CONFIG_FILE } from "../src/memory/config.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
 import type { StandalonePolicyOptions } from "../src/memory/policy.ts";
+import { WorkListStore } from "../src/memory/work-lists.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -95,8 +96,16 @@ test("a session closed during a row callback refuses the read and stays closed",
   mcp = createMemoryMcp({ cwd: root, base, project: "work-guard", policy });
   try {
     await seed(mcp, spread(3, 1));
+    const closedReaders = new Set<WorkListStore>(), originalClose = WorkListStore.prototype.close;
+    const closeSpy = spyOn(WorkListStore.prototype, "close").mockImplementation(function (this: WorkListStore) {
+      if ((this as unknown as { existingOnly: boolean }).existingOnly) closedReaders.add(this);
+      return originalClose.call(this);
+    });
     armed = true;
-    await expect(mcp.tools.amem_work_state_read({})).rejects.toThrow(/work-list store is closed/);
+    try {
+      await expect(mcp.tools.amem_work_state_read({})).rejects.toThrow(/work-list store is closed/);
+      expect(closedReaders.size).toBe(1);
+    } finally { closeSpy.mockRestore(); }
     // The third row was never screened, and the closed session's own guard refuses the next call.
     expect(seen).toHaveLength(2);
     await expect(mcp.tools.amem_work_state_read({})).rejects.toThrow(/memory operation unavailable/);

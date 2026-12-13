@@ -3,8 +3,8 @@ import { readSelector } from "./generation.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { MemoryStore, machineId, openShardStore } from "./store.ts";
-import { aliasedKeys, readShardedSelection, resolveAlias, shardDir, shardKeyHash, readShardDescriptor } from "./shard.ts";
+import { MemoryStore, machineId, openExistingShardStore, openExistingUserShardForProject, type StoreOptions } from "./store.ts";
+import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, shardKeyHash, readShardDescriptor } from "./shard.ts";
 
 /** Validate home-wide curated admission before a caller isolates individual shard failures. */
 export function assertCuratedCatalogReadable(base: string): void {
@@ -18,16 +18,37 @@ export function assertCuratedCatalogReadable(base: string): void {
  * an unsplit home has one shared store (the project filter selects), a split home has one shard per project. A split home's
  * capture-only shard (no `generation.json` yet) has no curated store, and the answer is `undefined`, never an empty one made on the spot.
  */
-export function openCuratedForRead(base: string, key: string, scratch?: typeof RECAP_SCRATCH): MemoryStore | undefined {
+function openCuratedForReadMode(base: string, key: string, scratch: typeof RECAP_SCRATCH | undefined, exact: boolean, options: Pick<StoreOptions, "deferPromotions" | "screen"> = {}): MemoryStore | undefined {
   const internal = scratch === RECAP_SCRATCH ? { [RECAP_SCRATCH]: true as const } : {};
-  const aliases = aliasedKeys(base, key), reconcile = aliases.length ? { canonical: key, aliases } : undefined;
+  const aliases = exact ? [] : aliasedKeys(base, key);
+  const reconcile = exact ? { canonical: key, aliases } : aliases.length ? { canonical: key, aliases } : undefined;
   if (existsSync(join(base, "shards.json"))) {
     readShardedSelection(base);
-    if (!existsSync(join(shardDir(base, key), "generation.json"))) return undefined;
-    return openShardStore({ ...internal, memoryDir: base, project: key, deferPromotions: true, lifecycle: "ignore", ...(reconcile ? { reconcile } : {}) });
+    try { return openExistingShardStore({ ...internal, ...options, memoryDir: base, project: key, deferPromotions: options.deferPromotions ?? true, lifecycle: "ignore", ...(reconcile ? { reconcile } : {}) }); }
+    catch (error) {
+      if (error instanceof PlacementRealmRefusal && error.scope === "project" && (error.gap === "capture-only" || error.gap === "no-memory")) return undefined;
+      throw error;
+    }
   }
   if (!existsSync(join(base, "log")) && !existsSync(join(base, "local")) && !existsSync(join(base, "generations"))) return undefined;
-  return new MemoryStore({ ...internal, memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) });
+  return new MemoryStore({ ...internal, ...options, memoryDir: base, deferPromotions: options.deferPromotions ?? true, ...(reconcile ? { reconcile } : {}) });
+}
+
+export function openCuratedForRead(base: string, key: string, scratch?: typeof RECAP_SCRATCH): MemoryStore | undefined {
+  return openCuratedForReadMode(base, key, scratch, false);
+}
+
+/** Open only the named project's curated shard; a shard reachable only through an alias is out of scope. */
+export function openCuratedForReadExact(base: string, key: string): MemoryStore | undefined {
+  return openCuratedForReadMode(base, key, undefined, true);
+}
+
+/** Open project notes first, then shared notes from the user shard when the project shard is absent. */
+export function openCuratedForReadWithUserFallback(base: string, key: string, options: Pick<StoreOptions, "deferPromotions" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
+  const project = openCuratedForReadMode(base, key, undefined, false, options);
+  if (project || !existsSync(join(base, "shards.json"))) return project;
+  return openExistingUserShardForProject(base, resolveAlias(base, key), options.deferPromotions ?? true,
+    { lifecycle: "ignore", ...(options.screen ? { screen: options.screen } : {}), ...(options.onlyWithProjectRows ? { onlyWithProjectRows: true } : {}) });
 }
 
 /** The canonical key of `key`, refused unless a shard of it exists. */

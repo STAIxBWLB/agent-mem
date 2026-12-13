@@ -28,7 +28,7 @@ import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, nearestRepoRootWithLog, readRepoScope, repoLogNearby, repoLogPresent, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
 import type { MemoryStore, View } from "./memory/store.ts";
 import { taskGroupKey } from "./memory/task-group.ts";
-import { WorkListStore, type WorkListFields, type WorkListView } from "./memory/work-lists.ts";
+import { openWorkListStoreIfPresent, type WorkListFields, type WorkListView } from "./memory/work-lists.ts";
 
 export interface BriefOptions { cwd: string; base?: string; project?: string; maxTokens?: number; policy?: StandalonePolicyOptions;
   /** Claude startup/compact can supply a display-only sibling transcript source; resume is intentionally excluded. */
@@ -279,12 +279,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         }
       }
     } else try {
-      const { CaptureStore } = await import("./memory/capture.ts");
-      const machine = (() => { try { return JSON.parse(readFileSync(join(base, "machine.json"), "utf8")).id; } catch { return undefined; } })();
-      const present = !options.measureOnly || typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine)
-        && !!lstatSync(join(captureShardDir(base, project, machine), "capture.db"), { throwIfNoEntry: false });
-      if (present) {
-        capture = new CaptureStore({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
+      const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
+      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
+      if (capture) {
         closers.push(() => capture!.close());
         const summaries = capture.readBriefSummaries();
         if (capture.recentReadTruncated || summaries.partial) coverage.capture = "partial";
@@ -405,7 +402,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           const effective = effectivePolicy;
           const revision = workPolicyRevision(effective), homeRevision = workPolicyRevision(configuredPolicyOptions(base));
           const segments = workLogSegments(base, project, aliases);
-          const snapshot = typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine) && segments ? readWorkBrief({ base, project, machine, ...(revision !== homeRevision ? { revision } : {}) }) : undefined;
+          const snapshots = typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine) && segments
+            ? [project, ...aliases].map(cacheProject => readWorkBrief({ base, project: cacheProject, machine, ...(revision !== homeRevision ? { revision } : {}) }))
+            : [];
+          const snapshot = snapshots.find(candidate => candidate && candidate.policy === revision && JSON.stringify(candidate.segments) === JSON.stringify(segments))
+            ?? snapshots.find((candidate): candidate is NonNullable<typeof candidate> => candidate !== undefined);
           if (!snapshot) { coverage.work = "unavailable"; reasons.work = "work cache missing; use amem_work_state_read"; return; }
           if (!segments || JSON.stringify(snapshot.segments) !== JSON.stringify(segments)
             || snapshot.policy !== revision) {
@@ -424,7 +425,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           if (snapshot.truncated) coverage.work = "partial";
           return;
         }
-        const work = new WorkListStore({ base: measured?.workBase ?? base, project, aliases, policy: screen, ...(options.nativeSession ? { busyTimeoutMs: 0, timeRemaining: options.timeRemaining } : {}) }); closers.push(() => work.close());
+        const work = openWorkListStoreIfPresent({ base: measured?.workBase ?? base, project, aliases, policy: screen, ...(options.nativeSession ? { busyTimeoutMs: 0, timeRemaining: options.timeRemaining } : {}) });
+        if (!work) return;
+        closers.push(() => work.close());
         // Complete operation rows AND the composed view are screened before closed-item filtering or display caps.
         const views = await work.read(undefined, true); guard();
         let selected = 0;
@@ -478,9 +481,12 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         const store = options.measureOnly!.curated;
         if (store) await recent("curated", window => store.readPage(window), noteDisplay);   // no store: no curated notes, an empty and complete section
       }); else await run("curated", async () => {
-        const { MemoryStore, openShardStore } = await import("./memory/store.ts");
-        const store = sharded ? openShardStore({ memoryDir: base, project, deferPromotions: true, ...(reconcile ? { reconcile } : {}) })
+        const { MemoryStore, openExistingShardStore, openExistingUserShardForProject } = await import("./memory/store.ts");
+        const store = sharded
+          ? openExistingShardStore({ memoryDir: base, project, deferPromotions: true, ...(reconcile ? { reconcile } : {}) })
+            ?? openExistingUserShardForProject(base, project, true)
           : new MemoryStore({ memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) });
+        if (!store) return;
         closers.push(() => store.close());
         await recent("curated", window => store.readPage(window), noteDisplay);
       });

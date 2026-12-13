@@ -34,13 +34,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { MemoryStore, looksSecret, machineId, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { DEFAULT_TTL_MS, MemoryStore, looksSecret, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { CandidateStore, candidateInputId, candidateTargetRevision, type CandidateFilter } from "./memory/candidates.ts";
 import { candidateOverlaps, candidateOverlapsBatch } from "./memory/candidate-overlaps.ts";
-import { openCuratedForRead } from "./memory/curated-read.ts";
+import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback } from "./memory/curated-read.ts";
+import { DECAY_DAYS_ERROR, DECAY_IDS_ERROR, normalizeDecayIds, validDecayWindow } from "./memory/decay-input.ts";
 import { aliasedKeys, appendAlias, appendUnalias, listAliases, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
@@ -58,7 +59,8 @@ import { migrate } from "./memory/migrate.ts";
 import { migrationText } from "./memory/migrate-text.ts";
 import { migrateShards, shardMigrationStatus } from "./memory/shard-migration.ts";
 import { shardMigrationText } from "./memory/shard-migration-text.ts";
-import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES } from "./memory/prune.ts";
+import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES, type PruneStorePort } from "./memory/prune.ts";
+import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "./memory/prune-input.ts";
 import { pruneText } from "./memory/prune-text.ts";
 import { readCatalogFresh } from "./memory/catalog.ts";
 import { appendLifecycle, assertProjectActive, projectState } from "./memory/lifecycle.ts";
@@ -251,6 +253,22 @@ function shardStatePresent(): boolean {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
+/** Empty sealed prune plans need the active realm generation, but never a newly materialized project shard. */
+function emptyProjectPrunePort(base: string): PruneStorePort {
+  const selected = readShardedSelection(base);
+  return {
+    generation: selected.generation,
+    machine: "0000000000000000", // No row is emitted by an empty snapshot, so this value is never serialized.
+    selectorRevision: () => readShardedSelection(base).selectorRevision,
+    now: Date.now,
+    snapshot: () => ({ rows: [], expiries: [] }),
+    withMutation: work => work(),
+    persistPrunePlan: () => {},
+    appendPrune: () => { throw Error("amem prune unavailable: an empty-project plan cannot append a row; preview a project with eligible rows before applying"); },
+    refresh: () => {},
+  };
+}
+
 /** `reconciled` (#27): the project filter also covers every key aliased to `project`; prune and other planners keep the exact key. */
 function curatedStore(project: string, opts: StoreOptions, reconciled = true): MemoryStore {
   // #15 T5: the person's own project-local recall (search, list, show, graph, goals, prune) leaves an archived or forgotten project too, on a split home and on
@@ -265,10 +283,26 @@ function curatedStore(project: string, opts: StoreOptions, reconciled = true): M
   return new MemoryStore(withAliases);
 }
 
+/** Open a project read without adding a missing project or user shard to the migrated inventory. */
+function curatedStoreForRead(project: string, opts: StoreOptions, base = memoryHome()): MemoryStore {
+  assertProjectActive(base, project);
+  if (!existsSync(join(base, "shards.json"))) {
+    const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
+    return new MemoryStore({ ...withAliases, memoryDir: base });
+  }
+  const existing = openCuratedForReadWithUserFallback(base, project, opts);
+  if (existing) return existing;
+  throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
+}
+
 /** The same store `curatedStore` opens, on another base: doctor's private scratch copy. No lifecycle gate here, the copy carries the home's lifecycle log and doctor read it already. */
 function curatedStoreAt(base: string, project: string, opts: StoreOptions): MemoryStore {
+  if (existsSync(join(base, "shards.json"))) {
+    const existing = openCuratedForReadWithUserFallback(base, project, opts);
+    if (existing) return existing;
+    throw new Error("curated memory is unavailable for this project; run amem doctor --json to inspect the selected shard inventory before continuing");
+  }
   const aliases = aliasedKeys(base, project), withAliases: StoreOptions = aliases.length ? { ...opts, reconcile: { canonical: project, aliases } } : opts;
-  if (existsSync(join(base, "shards.json"))) { readShardedSelection(base); return openShardStore({ ...withAliases, memoryDir: base, project }); }
   return new MemoryStore({ ...withAliases, memoryDir: base });
 }
 
@@ -502,9 +536,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
  * then hits the module cache, so an install replaced in place under a running server never mixes two versions in one process.
  * `test/coexistence.test.ts` fails when a new lazy import is neither listed here nor named there as CLI-only.
  */
-export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
+export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/capture-open.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
 // The boundary check admits only literal specifiers, so the list above is spelled out again here; the test compares the two.
-const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
+const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/capture-open.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
@@ -1186,11 +1220,24 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       if (!shardStatePresent()) throw new Error("prune --user requires an active curated shard migration; the default prune command selects the current project");
       readShardedSelection(memoryHome());
     }
+    const base = memoryHome();
+    if (options["--user"] !== true) assertProjectActive(base, project);
+    if (!applying && !validPruneCutoff(String(options["--cutoff"]), Date.now())) throw Error(PRUNE_CUTOFF_ERROR);
     const store = options["--user"] === true
-      ? openShardStore({ memoryDir: memoryHome(), user: true, deferPromotions: true })
-      : curatedStore(project, { deferPromotions: true }, false);
+      ? openShardStore({ memoryDir: base, user: true, deferPromotions: true })
+      : openCuratedForReadExact(base, project);
+    const auth = { project, actor, authorize: () => true };
+    if (!store) {
+      const port = emptyProjectPrunePort(base);
+      if (applying) {
+        const result = administrative(applyPrune(port, input, auth));
+        return options["--json"] ? JSON.stringify(result, null, 2) : screenedReceipt(pruneText(result, outputStyle(context, options)), reports.pruneReportText(result, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+      }
+      const plan = administrative(planPrune(port, { cutoff: String(options["--cutoff"]) }, auth));
+      return options["--json"] ? JSON.stringify(plan, null, 2) : screenedReadPair(pruneText(plan, outputStyle(context, options)), reports.pruneReportText(plan, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+    }
     try {
-      const auth = { project, actor, authorize: () => true };
+      if (options["--user"] !== true) assertProjectActive(base, project);
       const port = store.prunePort();
       let plan: ReturnType<typeof planPrune>;
       if (applying) { try { plan = JSON.parse(input!) as ReturnType<typeof planPrune>; } catch { throw Error("prune plan unavailable or oversized"); } }
@@ -1209,11 +1256,30 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (options["--confirm"] === true && options["--apply"] !== true) throw new Error("decay --confirm requires --apply");
     const { decayPreview, applyDecay, readDecayCounters, DECAY_DEFAULT_DAYS, assertExactDecayForget, unusedInjectionTargets } = await import("./memory/decay-review.ts");
     const project = boundProject(), base = memoryHome(), aliases = aliasedKeys(base, project);
-    const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
+    if (options["--propose"] === true && (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length)) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
+    assertProjectActive(base, project);
+    if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
+    const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
+    const now = Date.now(), cutoff = now - days * 86400_000;
+    if (!validDecayWindow(days, now)) throw Error(DECAY_DAYS_ERROR);
+    const selected = parsed.positionals.length ? normalizeDecayIds(parsed.positionals) : undefined;
+    if (parsed.positionals.length && !selected) throw Error(DECAY_IDS_ERROR);
+    const store = openCuratedForReadWithUserFallback(base, project, { deferPromotions: true, onlyWithProjectRows: true });
+    if (!store) {
+      if (options["--propose"] === true) return options["--json"] ? JSON.stringify({ unusedInjection: 0 }) : "queued 0 unused-injection decay candidates; review with amem review list";
+      if (applying) return options["--json"] ? JSON.stringify({ action: options["--forget"] === true ? "forget" : "demote", ids: [] })
+        : screenedReadPair("no eligible notes to apply", reports.decayReportText({ kind: "empty" }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+      const counters = readDecayCounters(base, [project, ...aliases]);
+      const emptyPlan = administrative({ project, profile: hashJSON({ kind: "absent-project-shard/v1", project, selectorRevision: readSelector(base).revision }), days,
+        at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), demoteExpiresAt: new Date(now + DEFAULT_TTL_MS).toISOString(),
+        entries: [], withheld: 0, citedExemptions: counters === undefined ? null : 0, truncated: false, citationHistory: "unknown" as const });
+      const action = options["--forget"] === true ? "FORGET" : "demote";
+      const display = [`${action} preview: 0 notes older than ${days} days; citation history unknown (${emptyPlan.citedExemptions ?? "unknown"} observed retained-positive exemptions)`].join("\n");
+      return options["--json"] ? JSON.stringify(emptyPlan, null, 2) : screenedReadPair(display, reports.decayReportText({ kind: "preview", plan: emptyPlan, action }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
+    }
     try {
       const assertCurrent = commandBinding(store.profile.home, project);
       if (options["--propose"] === true) {
-        if (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
         const { readReviewSnapshot, REVIEW_DEFAULTS } = await import("./memory/review-targets.ts");
         const settings = loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review;
         const candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
@@ -1225,9 +1291,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
           return options["--json"] ? JSON.stringify(receipt) : `queued ${targets.length} unused-injection decay candidates; review with amem review list`;
         } finally { candidates.close(); }
       }
-      const selected = parsed.positionals.length ? parsed.positionals : undefined;
-      if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
-      const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
       const settings = { days, ...(selected ? { ids: selected } : {}), aliases, counters: () => readDecayCounters(base, [project, ...aliases]) };
       const current = { ...settings, screen: (note: import("./memory/store.ts").View) => policyOf().screenStandalone(note), assertCurrent };
       const preview = administrative(decayPreview(store, project, current)), action = options["--forget"] === true ? "FORGET" : "demote";
@@ -1605,11 +1668,13 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesAllText(result, outputStyle(context, options)), reports.vaultReportText(result.projects, result.crossedProjects, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }, result.skipped));
   }
   if (sub === "vault-candidates") {
-    const project = boundProject(), store = curatedStore(project, { deferPromotions: true });
+    const project = boundProject(), base = memoryHome();
+    assertProjectActive(base, project);
+    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true });
     try {
-      const result = await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
+      const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
-    } finally { store.close(); }
+    } finally { store?.close(); }
   }
   if (sub === "eval") {
     // F13: read-only. A set with entries is scored against a throwaway store seeded with them (touches no memory home); one without scores the bound project's real entries.
@@ -2018,7 +2083,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   const configured = policyOf(), recallRoot = boundRepoRoot(cwd, memoryHome(), boundProject());
   const rootConfirmed = recallRoot !== undefined || boundProject().startsWith("local:") && resolveAlias(memoryHome(), memoryProjectKey(cwd)) === boundProject();
   // Reads can trigger held-note reconciliation. Defer it unless this command is one that moves notes across the boundary (promote, sync, import, review accept), and then the configured policy decides each note.
-  const open = () => curatedStore(boundProject(), { ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: note => !crosses ? "skip" : configured.screenStandalone(note) ? "promote" : "keep" });
+  const readOnlyProjectCommand = goal ? ["list", "show"].includes(sub) : ["list", "search", "show", "graph"].includes(sub);
+  const open = () => {
+    const project = boundProject(), opts = { ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
+    return readOnlyProjectCommand ? curatedStoreForRead(project, opts) : curatedStore(project, opts);
+  };
   // A person's reads are unscreened. A write is screened by the configured policy, which includes the built-in secret screen.
   if (goal && actor === "agent") {
     const ids = sub === "new" ? repeated(argv, "--depends") : parsed.positionals.slice(0, 1);

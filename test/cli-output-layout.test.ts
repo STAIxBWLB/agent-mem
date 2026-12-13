@@ -119,7 +119,11 @@ console.log(JSON.stringify(results));
       const report = JSON.parse(result.current);
       const { reasons, ...legacyProposal } = report.proposal;
       expect(reasons).toEqual({ disk: ["retention-ceiling", "disk-share-cap"], performance: [], performanceOnlyCuts: [] });
-      expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(golden[result.name]!);
+      // MCP no longer creates an empty capture shard just to read capacity. Keep the rest of the released output pinned.
+      const expected = JSON.parse(golden[result.name]!);
+      expected.capture.shards = 0;
+      expected.split = [];
+      expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(JSON.stringify(expected));
     } else expect(result.current, result.name).toBe(golden[result.name]!);
   }
 }, 70_000);

@@ -3,10 +3,10 @@ import { indexFileName } from "./index-file.ts";
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { memoryBase } from "./home.ts";
-import { effectiveAliases, readShardDescriptor, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
+import { effectiveAliases, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
 import { readProfileJSON, validGeneration } from "./generation.ts";
 import { captureShardStats, readCaptureConfig } from "./capture.ts";
-import { openShardStore } from "./store.ts";
+import { openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver, type LifecycleState } from "./lifecycle.ts";
 import { placementSelectorRefusal } from "./sync-placement-guard.ts";
 
@@ -51,14 +51,17 @@ function capturedSelection(base: string): boolean {
 }
 
 /** Refresh the disposable curated index from its sealed logs before deriving an own-project receipt. */
-function curatedStats(base: string, hash: string, key: string, captured: boolean): { entries: number | null; lastAt: string | null } {
+function curatedStats(base: string, key: string, captured: boolean): { entries: number | null; lastAt: string | null } {
   if (captured) return { entries: null, lastAt: null };
-  const dir = join(base, "projects", hash);
+  const dir = join(base, "projects", shardKeyHash(key));
+  // Before curated sharding, capture-only project descriptors coexist with the shared curated home.
+  // In an active shard inventory, openExistingShardStore performs the stricter damaged-shard check.
+  if (!existsSync(join(base, "shards.json")) && !existsSync(join(dir, "generation.json")) && !existsSync(join(dir, "generation-seal.json"))) return { entries: 0, lastAt: null };
   // A capture-only descriptor is not permission to initialize a curated store while listing the catalog.
-  if (!existsSync(join(dir, "generation.json")) && !existsSync(join(dir, "generation-seal.json"))) return { entries: 0, lastAt: null };
-  const store = openShardStore({ memoryDir: base, project: key, deferPromotions: true, lifecycle: "ignore" });
+  const store = openCuratedForRead(base, key);
+  if (!store) return { entries: 0, lastAt: null };
   try {
-    const db = new Database(join(dir, indexFileName(!!store.profile.foreignPruneFormat)), { readonly: true });
+    const db = new Database(join(store.profile.dir, indexFileName(!!store.profile.foreignPruneFormat)), { readonly: true });
     try {
       db.run("PRAGMA busy_timeout = 0");
       const row = db.query("SELECT COUNT(*) AS n, MAX(at) AS last FROM entries WHERE scope = 'project' AND project = ?" + (store.profile.foreignPruneFormat ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number; last: string | null };
@@ -145,7 +148,7 @@ export function scanCatalog(base: string): CatalogProject[] {
       if (stats.lastAt && (lastAt === null || stats.lastAt > lastAt)) lastAt = stats.lastAt;
     }
     const config = readCaptureConfig(shard.machineDirs[shard.machineDirs.length - 1] ?? join(base, "projects", shard.hash, "machine", "_"), base);
-    const curated = curatedStats(base, shard.hash, shard.key, captured);
+    const curated = curatedStats(base, shard.key, captured);
     out.push({ hash: shard.hash, key: shard.key, local: shard.local,
       aliases: [...latest.entries()].filter(([, key]) => key === shard.key).map(([alias]) => alias).sort(),
       captureRows: rows, captureBytes: bytes, captureLastAt: lastAt, curatedEntries: curated.entries, curatedLastAt: curated.lastAt, curatedAvailable: curated.entries !== null, capMb: config.capMb, retentionDays: config.retentionDays,

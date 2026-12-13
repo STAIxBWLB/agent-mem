@@ -1,5 +1,6 @@
 import { canonicalJSON, hashJSON, validGeneration } from "./generation.ts";
 import { entryId, type Entry, type NoteEntry } from "./store.ts";
+import { validPruneCutoff } from "./prune-input.ts";
 
 export const PRUNE_ROW_MAX_BYTES = 16_384, PRUNE_PLAN_MAX_BYTES = 262_144;
 export const PRUNE_ROW_MAX_TARGETS = 32, PRUNE_PLAN_MAX_ROWS = 16, PRUNE_PLAN_MAX_TARGETS = 256;
@@ -163,7 +164,7 @@ function checkPlanSize(plan: PrunePlan): boolean { return bytes(plan) <= PRUNE_P
 
 export function planPrune(port: PruneStorePort, input: { cutoff: string; targets?: readonly string[] }, auth: PruneAuthorization): PrunePlan {
   return protectedCall(() => {
-    authenticate(port, auth); guard(utc(input.cutoff) && input.cutoff <= new Date(port.now()).toISOString());
+    authenticate(port, auth); guard(validPruneCutoff(input.cutoff, port.now()));
     const explicit = input.targets !== undefined;
     if (explicit) guard(Array.isArray(input.targets) && input.targets!.length >= 1 && input.targets!.length <= PRUNE_PLAN_MAX_TARGETS && input.targets!.every(fullId) && new Set(input.targets).size === input.targets!.length);
     const snapshot = port.snapshot(), all = sources(snapshot), already = new Set(snapshot.pruned ?? []);

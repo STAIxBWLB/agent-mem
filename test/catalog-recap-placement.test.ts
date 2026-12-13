@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCli } from "../src/cli.ts";
 import { readCatalogFresh } from "../src/memory/catalog.ts";
+import { openCuratedForRead } from "../src/memory/curated-read.ts";
 import { withBriefSnapshot } from "../src/memory/doctor.ts";
 import { ensureShardDescriptor, placementRealmGap, placementRealmView, shardDir } from "../src/memory/shard.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
@@ -38,10 +39,14 @@ test("active placement catalog and Recap include an admitted realm without chang
   expect(rows.map(row => row.key)).toEqual([admitted, captureOnly, initial].sort());
   expect(rows.find(row => row.key === captureOnly)?.curatedEntries).toBe(0);
   expect(existsSync(join(shardDir(f.home, captureOnly), "generation.json"))).toBe(false);
+  expect(openCuratedForRead(f.home, captureOnly)).toBeUndefined();
   const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
   try {
     const marked = JSON.parse(await runCli(["projects", "--json"], { cwd: f.root, env: { AGENTHUB_PEER_ID: "test" } }));
     expect(marked.map((row: { key: string }) => row.key)).toContain(admitted);
+    const crossProject = JSON.parse(await runCli(["search", "--all-projects", "admitted recap evidence", "--json"], { cwd: f.root, env: { AGENTHUB_PEER_ID: "test" } }));
+    expect(crossProject.projects).toContain(captureOnly);
+    expect(crossProject.hits.map((hit: { project: string }) => hit.project)).toContain(admitted);
     const before = inspectionFilesystemSnapshot(f.home);
     const brief = await withBriefSnapshot(f.home, admitted, measureOnly => sessionStartBrief({ cwd: f.root, base: f.home, project: admitted, repository: false, measureOnly }));
     expect(JSON.stringify(brief)).toContain("admitted recap evidence");

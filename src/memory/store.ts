@@ -24,7 +24,7 @@ export { machineId, type Machine } from "./machine.ts";
 import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, searchFileName } from "./search-fts.ts";
-import { assertCuratedShardPaths, ensureShardDescriptor, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
+import { assertCuratedShardPaths, ensureShardDescriptor, PlacementRealmRefusal, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
 import { SESSION_KEY } from "./capture-input.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { assertSharedV1Op } from "./ops-contract.ts";
@@ -39,6 +39,7 @@ import { recordBriefPublicationFailure } from "./metrics.ts";
 import { groupByTask, taskGroupKey } from "./task-group.ts";
 import { foldLiveState } from "./live-state.ts";
 import { boundWal, truncateWal } from "./sqlite-wal.ts";
+import { bindStoreProjectScope, projectScopeMatches } from "./store-project-scope.ts";
 
 /**
  * #258: the hub's own memory. Append-only JSONL logs are the truth: `log/<machine>.jsonl` holds long-term entries and
@@ -316,6 +317,7 @@ export class MemoryStore {
     if (!bootstrap && lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) throw new Error("memory home has a curated split; hosts must use openShardStore({ project }) or openShardStore({ user: true }); finish an incomplete split with amem migrate --shards --resume");
     if (bootstrap) assertPlacementRuntime(home);
     this.profile = bootstrap?.profile ?? resolveProfile(home, opts.profile);
+    bindStoreProjectScope(this, this.reconcile);
     if (bootstrap && (this.profile.kind !== "generation" || !this.profile.generation
       || (!this.profile.sharded && this.profile.dir !== generationDir(this.profile.home, this.profile.generation))
       || canonicalJSON(readProfileJSON(join(this.profile.dir, "generation.json"))) !== canonicalJSON(generationDescriptor(this.profile.generation)))) throw new Error("invalid migration profile binding");
@@ -399,7 +401,7 @@ export class MemoryStore {
 
   /** Read-only project views, bounded before bodies or hashes; never promotes or authors a prune. */
   vaultEntries(project: string): VaultEntry[] {
-    if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
+    if (!project.trim() || !projectScopeMatches(this, this.profile, project)) throw new Error("vault project does not match the bound store");
     this.withDeferredPromotions(() => this.ensureFresh());
     const views = this.views(false, { project, tier: "long", vaultOnly: true }).filter(view => view.project === project);
     const witnesses = new Map<string, string>();
@@ -418,7 +420,7 @@ export class MemoryStore {
   }
   vaultLinks(project: string): VaultLink[] {
     this.ensureFresh();
-    if (!project.trim() || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw new Error("vault project does not match the bound store");
+    if (!project.trim() || !projectScopeMatches(this, this.profile, project)) throw new Error("vault project does not match the bound store");
     return [...this.scopeKeys(project).flatMap(key => this.generationIndex?.vaultLinks(key) ?? []), ...(this.userOverlay?.vaultLinks(project) ?? []), ...this.aliasStores.flatMap(store => store.vaultLinks(store.profile.shardKey!))];
   }
   /** Exact id/hash recheck under the existing mutation fence; never follows promoted/superseded aliases. */
@@ -641,6 +643,7 @@ export class MemoryStore {
         // Cache preparation cannot replace project admission with a user-only view.
         // The ordinary off-hook read may initialize a missing shard only where the source API permits it.
         if (sharded && !existsSync(join(shardDir(this.profile.home, project), "generation.json"))) continue;
+        // A reconciled alias-primary handle is never a cache target when its canonical shard is absent; the guard above skips that case.
         const reusable = opened && (!sharded || opened.profile.shardKey === project)
           && (aliases.length ? opened.reconcile?.canonical === project && opened.reconcile.aliases.join("\n") === aliases.join("\n") : !opened.reconcile);
         if (opened && !reusable && !openOnMiss) continue; // Explicit single-project preparation never retries with a second store.
@@ -1657,7 +1660,7 @@ export class MemoryStore {
   }
   /** One lifecycle fold for a bounded exact-project set of useful intent-brief genres. */
   intentSnapshot(project: string, limit = 5000): { rows: View[]; truncated: boolean; assertCurrent(): void } {
-    if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw Error("invalid intent snapshot scope or limit");
+    if (!project.trim() || project.length > 400 || !Number.isSafeInteger(limit) || limit < 1 || limit > 5000 || !projectScopeMatches(this, this.profile, project)) throw Error("invalid intent snapshot scope or limit");
     return this.withStoreFences(stores => {
       const before = this.recallFingerprint(false);
       assertProjectActive(this.profile.home, project); this.prepareRecallRead(stores);
@@ -1681,7 +1684,7 @@ export class MemoryStore {
   /** Person historical recall over verified retained rows. Current removals always override past state. */
   recallState(project: string, options: RecallStateOptions = {}): RetainedRecallState {
     if ((options.history || options.asOf !== undefined) && options.person !== true) throw Error("historical recall requires authenticated person intent from the host");
-    if (!project.trim() || project.length > 400 || this.profile.sharded && !this.profile.shardUser && this.profile.shardKey !== project) throw Error("recall project does not match the bound store");
+    if (!project.trim() || project.length > 400 || !projectScopeMatches(this, this.profile, project)) throw Error("recall project does not match the bound store");
     const maximumRows = options.maxRows ?? 50_000, maximumBytes = options.maxBytes ?? 32 * 1024 * 1024, present = this.now();
     if (!Number.isSafeInteger(maximumRows) || maximumRows < 1 || maximumRows > 50_000 || !Number.isSafeInteger(maximumBytes) || maximumBytes < 1 || maximumBytes > 32 * 1024 * 1024) throw Error("invalid retained recall budget");
     let time = present;
@@ -2041,6 +2044,23 @@ function initializeShard(home: string, opts: { project?: string; user?: boolean 
     descriptorHash: hashJSON(generationDescriptor(generation)), sourceDigest: hashJSON({ sources, legacyCommit: undefined }) });
 }
 
+/** Share the writer's lost-generation refusal with existing-only readers. A missing unadmitted v2 realm can be empty;
+ * a committed v2 realm or any missing v3 realm cannot be reconstructed as an empty store. */
+function assertMissingShardCanInitialize(home: string, opts: { project?: string; user?: boolean }): void {
+  const selected = readSelector(home).selector;
+  if (selected?.schema === "agent-mem.profile/v3") {
+    assertCuratedShardPaths(home, opts);
+    throw new Error("sync placement realm was not activated; review a complete realm inventory before opening a new curated shard");
+  }
+  if (selected?.schema === "agent-mem.profile/v2") {
+    const view = readPublicPruneView(home, selected.pruneInputSetHash, selected.generation);
+    const key = opts.user === true ? "user" : `project:${opts.project}`;
+    const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
+    if (view.realms[key] || ["generation-seal.json", "migration-sources.json", "machine.json"].some(name => existsSync(join(dir, name))))
+      throw new Error("v2 generation input unavailable; reader cannot repair committed inputs");
+  }
+}
+
 /** Open one sealed project or user shard directly; no legacy-home scan, catalog walk or old-layout reader lease. */
 export function openShardStore(opts: StoreOptions & { project?: string; user?: boolean; memoryDir?: string }): MemoryStore {
   if (opts.user === true && opts.project !== undefined || opts.user !== true && !opts.project) throw new Error("choose exactly one project or the user shard");
@@ -2055,15 +2075,8 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   try {
   const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
   const missing = !existsSync(join(dir, "generation.json"));
-  if (missing) {
-    const selected = readSelector(home).selector;
-    if (selected?.schema === "agent-mem.profile/v3") throw new Error("sync placement realm was not activated; review a complete realm inventory before opening a new curated shard");
-    if (selected?.schema === "agent-mem.profile/v2") {
-      const view = readPublicPruneView(home, selected.pruneInputSetHash, selected.generation), key = opts.user ? "user" : `project:${opts.project}`;
-      if (view.realms[key] || ["generation-seal.json", "migration-sources.json", "machine.json"].some(name => existsSync(join(dir, name)))) throw new Error("v2 generation input unavailable; reader cannot repair committed inputs");
-    }
-    initializeShard(home, opts);
-  }
+  if (missing) assertMissingShardCanInitialize(home, opts);
+  if (missing) initializeShard(home, opts);
   const profile = resolveShardProfile(home, opts);
   const { reconcile, ...plain } = opts;
   const userOverlay = opts.user === true ? undefined : openShardStore({ ...plain, project: undefined, user: true });
@@ -2081,6 +2094,116 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
     return new MemoryStore(opts, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
   } catch (error) { for (const store of aliasStores) store.close(); userOverlay?.close(); throw error; }
   } finally { admission(); }
+}
+
+function shardHasCuratedFiles(dir: string): boolean {
+  for (const name of ["generation-seal.json", "migration-sources.json", "machine.json", "prune-translations.jsonl",
+    "index.db", "index-v2.db", indexFileName(false), indexFileName(true), "search.db"]) {
+    if (lstatSync(join(dir, name), { throwIfNoEntry: false })) return true;
+  }
+  const walk = (path: string): boolean => {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return false;
+    if (stat.isSymbolicLink() || stat.isFile() || !stat.isDirectory()) return true;
+    for (const entry of readdirSync(path, { withFileTypes: true })) if (walk(join(path, entry.name))) return true;
+    return false;
+  };
+  return ["log", "local", "legacy", "legacy-main"].some(name => walk(join(dir, name)));
+}
+
+/** Open a sealed shard only when it is already present. Read paths use this instead of initializing a new realm. */
+export function openExistingShardStore(opts: StoreOptions & { project?: string; user?: boolean; memoryDir?: string }): MemoryStore | undefined {
+  if (opts.user === true && opts.project !== undefined || opts.user !== true && !opts.project) throw new Error("choose exactly one project or the user shard");
+  if (opts.memoryDir !== undefined && (opts.home !== undefined || typeof opts.memoryDir !== "string" || !opts.memoryDir.trim())) throw new Error("choose a memory home or one explicit memory directory");
+  const home = opts.memoryDir ?? (opts.home === undefined ? memoryHome() : join(opts.home, "memory"));
+  assertFormatFloor(home, "curated");
+  assertCuratedShardPaths(home, opts);
+  const project = opts.user === true ? undefined : opts.project!;
+  if (project && opts.lifecycle !== "ignore") assertProjectActive(home, project);
+  readShardedSelection(home);
+  const aliases = project
+    ? opts.reconcile?.canonical === project ? opts.reconcile.aliases : aliasedKeys(home, project)
+    : [];
+  const effectiveOpts = project && aliases.length && opts.reconcile?.canonical !== project
+    ? { ...opts, reconcile: { canonical: project, aliases } }
+    : opts;
+  const dirFor = (key?: string) => key === undefined ? userShardDir(home) : shardDir(home, key);
+  const profileOptions = (key?: string) => key === undefined ? { user: true as const } : { project: key };
+  const profileKeys = opts.user === true ? [undefined] : [project, ...aliases.filter(alias => alias !== project), undefined];
+  const existing = new Set<string | undefined>();
+  for (const key of profileKeys) {
+    const dir = dirFor(key), marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
+    const profileOpts = profileOptions(key);
+    if (stat) {
+      if (key !== project || opts.user === true) assertCuratedShardPaths(home, profileOpts);
+      existing.add(key);
+      continue;
+    }
+    if (key !== undefined && key !== project) {
+      try { assertCuratedShardPaths(home, profileOpts); }
+      catch (error) { if (error instanceof PlacementRealmRefusal) continue; throw error; }
+    } else if (key === undefined && project) assertCuratedShardPaths(home, profileOpts);
+    assertMissingShardCanInitialize(home, profileOpts);
+    if (shardHasCuratedFiles(dir)) {
+      // refusal-by-design: world-action restore or reconcile missing generation metadata before treating this data as absent.
+      throw new Error("curated shard data exists without generation metadata; run amem doctor --json to inspect the selected shard inventory before continuing");
+    }
+  }
+  if (!existing.size) return undefined;
+  // Match openShardStore's admission window: migration or purge cannot switch the generation between resolving a profile and
+  // acquiring each constructed MemoryStore's long-lived reader lease. No lease file is written for an absent shard.
+  const admission = registerReaderLease(home, { scope: "shard", ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+  try {
+  const profileFor = (key?: string): BoundProfile | undefined => {
+    if (!existing.has(key)) return undefined;
+    const dir = dirFor(key), marker = join(dir, "generation.json"), stat = lstatSync(marker, { throwIfNoEntry: false });
+    if (!stat) {
+      assertMissingShardCanInitialize(home, profileOptions(key));
+      // refusal-by-design: world-action reopen against the current shard after a concurrent generation switch.
+      throw new Error("curated shard generation marker changed while opening; retry the read against the current shard");
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      // refusal-by-design: world-action restore a regular generation.json before opening this curated shard.
+      throw new Error("curated shard generation marker unavailable; run amem doctor --json to inspect the selected shard inventory before continuing");
+    }
+    return resolveShardProfile(home, profileOptions(key));
+  };
+  const profile = profileFor(project) ?? (project ? aliases.map(alias => profileFor(alias)).find((candidate): candidate is BoundProfile => !!candidate) : undefined);
+  if (!profile) return undefined;
+
+  const { reconcile: _reconcile, home: _home, ...plainOptions } = effectiveOpts;
+  const plain = { ...plainOptions, memoryDir: home };
+  const userProfile = project ? profileFor() : undefined;
+  const userOverlay = userProfile ? new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: userProfile, authoring: true }) : undefined;
+  const aliasStores: MemoryStore[] = [];
+  try {
+    if (project) for (const alias of aliases) {
+      if (alias === profile.shardKey) continue;
+      const aliasProfile = profileFor(alias);
+      if (aliasProfile) aliasStores.push(new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: aliasProfile, authoring: true }));
+    }
+    return new MemoryStore(effectiveOpts, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
+  } catch (error) {
+    for (const store of aliasStores) store.close();
+    userOverlay?.close();
+    throw error;
+  }
+  } finally { admission(); }
+}
+
+/** Read a project's shared notes from the user shard only after its curated project shard is absent. */
+export function openExistingUserShardForProject(base: string, project: string, deferPromotions: boolean,
+  options: Pick<StoreOptions, "lifecycle" | "screen"> & { onlyWithProjectRows?: boolean } = {}): MemoryStore | undefined {
+  const aliases = aliasedKeys(base, project);
+  const { onlyWithProjectRows, ...storeOptions } = options;
+  const user = openExistingShardStore({ memoryDir: base, user: true, deferPromotions, ...storeOptions,
+    ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
+  if (!user || !onlyWithProjectRows) return user;
+  try {
+    if (user.list({ project, limit: 1 }).length) return user;
+    user.close();
+    return undefined;
+  } catch (error) { user.close(); throw error; }
 }
 
 /** Administrative migration receipt; this inspector reads raw rows without opening a store or writing any index. */
