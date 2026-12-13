@@ -107,7 +107,7 @@ test("#868 a throw after the host reporter exists leaves one failed record and n
   await expect(inventory.syncPlacementInventory(f.home, {}, {
     open: realm => { const store = f.entry(); opened.push(store); void realm; return store; },
     close: () => {},
-    publish: async () => bound,
+    publish: async (_primary, _targets, options) => { options.progress?.phase("publication"); return bound; }, // work began
     checkpointOnBound: async () => { throw Error("fixture checkpoint failure"); },
   })).rejects.toThrow("fixture checkpoint failure");
   const rows = sidecars(f.home);

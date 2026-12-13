@@ -144,8 +144,19 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   const batches = resumed ? [order.slice(0, resumed.length), ...placementInventoryBatches(order.slice(resumed.length))] : placementInventoryBatches(order);
   const realms: PlacementRealmResult[] = [...missing.map(realm => ({ realm, outcome: "not-local" as const })), ...inactive.map(realm => ({ realm, outcome: "inactive" as const })), ...held.map(realm => ({ realm: label(realm), outcome: "held" as const }))];
   // #868: a host caller without a progress callback gets one content-free status record, created only after every
-  // pre-work refusal above has passed (a refused run leaves no record), so `amem sync --status` shows the running holder.
-  if (!opts.progress) { try { opts.progress = new SyncProgress({ sink: syncProgressSidecar(home) }); } catch { /* telemetry never fails the sync */ } }
+  // pre-work refusal above has passed, so `amem sync --status` shows the running holder. The transport has passive
+  // refusals of its own during writer verification (a symlinked cache root), so the sink stays silent until the run
+  // leaves writer verification or ends as a busy skip; once it writes, it keeps writing (latched). A refused run
+  // therefore leaves the home unchanged, while elapsed time still counts from the operation start.
+  if (!opts.progress) {
+    try {
+      const sidecar = syncProgressSidecar(home); let armed = false;
+      opts.progress = new SyncProgress({ sink: snapshot => {
+        if (!armed && snapshot.phase === "writer-verification" && snapshot.skipped !== "busy") return;
+        armed = true; sidecar(snapshot);
+      } });
+    } catch { /* telemetry never fails the sync */ }
+  }
   const progress = opts.progress, total = batches.filter(batch => batch.length).length;
   // One reporter for the whole run: each publication reports its phases, but only this driver reports the terminal state.
   const report = (completed: number) => progress?.inventory({ publications: total, completed, realms: order.length,
