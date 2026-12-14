@@ -2,11 +2,19 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.62.0
 
 ### Fixed
 
-- A legacy `amem sync` pass (shared, generation or shard home) that meets a lock held by another live process now returns the busy skip (`ok: true`, `pushed: false`, `entries: 0`, `skipped: "busy"`) instead of a failure, and the CLI prints `sync skipped: another sync or memory write holds a lock` and exits 0 (the placement skip now uses the same wording). A lock whose record cannot be read, has no signature or whose owner cannot be verified, and a `mutation-lock.db` error other than contention, stay failures with their own text naming `sync.lock` or `mutation-lock.db`; the schedule treats them as local, so they do not back it off. A busy pass makes no transport attempt and leaves `sync-state.json` unchanged. A host that reads only `ok` sees a success with zero counts and must check `skipped`. Compatibility with N-1 (0.61.0): no storage, lock record or lock order change; a 0.61.0 process and this one still exclude each other, and only the result for contention changes. Refs #911.
+- A legacy `amem sync` pass (shared, generation or shard home) that meets a lock held by another live process now returns the busy skip (`ok: true`, `pushed: false`, `entries: 0`, `skipped: "busy"`) instead of a failure, and the CLI prints `sync skipped: another sync or memory write holds a lock` and exits 0 (the placement skip now uses the same wording). A lock whose record cannot be read, has no signature or whose owner cannot be verified, and a `mutation-lock.db` error other than contention, stay failures with their own text naming `sync.lock` or `mutation-lock.db`; the schedule treats them as local, so they do not back it off. A busy pass makes no transport attempt and leaves `sync-state.json` unchanged. A host that reads only `ok` sees a success with zero counts and must check `skipped`. Refs #911.
+
+### Compatibility with N-1 (0.61.0)
+
+- **Storage and formats.** No index version change, no format floor and no change to rows, lock records or lock order. 0.61.0 and 0.62.0 can share a memory home, and their syncs still exclude each other.
+- **Configuration.** No `amem.config.json` change and no new hook. On a placement home, run `amem migrate --sync-placement --writers` after installing, as after any upgrade; it prints the renewal commands when the new install must be declared before the next sync.
+- **Host API.** The host API version stays 1 and no root or `./platform` export is added or removed. `syncMemory` on a legacy home now returns `ok: true` with `skipped: "busy"` for a held lock where 0.61.0 returned `ok: false`; a host that shows sync results must check `skipped` before it reports a success.
+- **MCP.** The same 12 tools with unchanged inputs; the `@staix/mcp-stdio` pin stays at 1.2.1.
+- **CLI.** No command or option changes. `amem sync` on a legacy home exits 0 when another process holds a lock, where 0.61.0 exited with an error, so a script that retries on a non-zero exit must read `skipped` from `amem sync --json`. The wording of the placement skip changes.
 
 ## 0.61.0
 
