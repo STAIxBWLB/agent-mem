@@ -59,7 +59,7 @@ function searchSummary(rows: readonly MetricSample[]) {
   return { samples: samples.length, p95WallMs: metricP95(samples, "wallMs"), p95RssMB: metricP95(samples, "rssMB"), maxRssMB: metricMax(samples, "rssMB"), peakRaised: samples.filter(row => row.peakRaised === true).length };
 }
 type Call = { label: QueryLabel; searchMs: number; hits: number; responsePeakMiB: number };
-type Session = { startupMs: number; idle: ReturnType<typeof processRss>; calls: Call[] };
+type Session = { observations?: unknown; startupMs: number; idle: ReturnType<typeof processRss>; calls: Call[] };
 
 function order(run: number) {
   const first = run % labels.length;
@@ -249,7 +249,7 @@ async function runFreshStdio(cwd: string, home: string, root: string, project: s
 }
 
 async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel) {
-  const script = fileURLToPath(import.meta.url), child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : [])], {
+  const script = fileURLToPath(import.meta.url), child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
     cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -259,6 +259,8 @@ async function runSharedGroup(cwd: string, home: string, root: string, runs: num
 
 async function runSharedChild(cwd: string, home: string, runs: number, idleMs: number, first?: QueryLabel): Promise<void> {
   const { mcpSessionOptions } = await import("../src/mcp-session.ts");
+  const observations = process.argv.includes("--curated-probe")
+    ? (await import("./measure-search-r3-870-child.ts")).observeCuratedMethods() : undefined;
   const backend = mcpSessionOptions({ version: "0.0.0-bench", skills: false, preload: async () => {} });
   const env = { AMEM_HOME: home, HOME: process.env.HOME ?? cwd };
   const contexts = [{ cwd, env }, { cwd, env }];
@@ -276,20 +278,21 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
       }
     }
     await Bun.sleep(200);
-    console.log(JSON.stringify({ startupMs: round(ready), idle, calls }));
+    console.log(JSON.stringify({ startupMs: round(ready), idle, calls, observations }));
   } finally { await backend.close?.(); }
 }
 
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
-  const commit = currentCommit(), smoke = process.argv.includes("--smoke"), runs = 3;
+  const probe = process.argv.includes("--curated-probe");
+  const commit = currentCommit(), smoke = probe || process.argv.includes("--smoke"), runs = 3;
   const shardCount = smoke ? 8 : 242, totalRows = smoke ? 12_800 : 879_000, idleMs = smoke ? 20 : 100;
   const counts = rowCounts(totalRows, shardCount, smoke), root = mkdtempSync(join(tmpdir(), "amem-search-r3-870-")), cwd = join(root, "project"), home = join(root, "memory");
   Object.assign(process.env, allowedEnv(home, root));
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    const history = process.argv.includes("--history");
+    const history = probe || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
     const fixture = seedCaptureRows(home, projects, counts);
@@ -315,7 +318,7 @@ async function main(): Promise<void> {
         const search = metrics.filter(row => row.kind === "search" && row.tool === "amem_search");
         if (search.length !== 1 || !session.calls[0] || !search[0]?.rssMB) throw Error("missing first search measurement");
         const phases = metrics.map(row => [row.tool, round(row.wallMs!), round(row.rssMB!), row.peakRaised, !!row.shared]);
-        console.log(JSON.stringify({ stage, ...session.calls[0], phases }));
+        console.log(JSON.stringify({ stage, ...session.calls[0], phases, observations: session.observations }));
       });
       return;
     }

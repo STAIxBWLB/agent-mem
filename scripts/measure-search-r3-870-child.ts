@@ -4,15 +4,17 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SegmentReader } from "../src/memory/bridge.ts";
+import { GenerationIndex } from "../src/memory/generation-index.ts";
 import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { processPeakRssKB } from "../src/memory/metrics.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { memoryGitArgv, memoryGitEnv } from "../src/memory/platform.ts";
-import { SearchIndex, searchFileName } from "../src/memory/search-fts.ts";
+import { ScreenedSearchIndex, SearchIndex, searchFileName } from "../src/memory/search-fts.ts";
 import { resolveShardProfile, shardDir } from "../src/memory/shard.ts";
-import { entryId, openExistingShardStore, type NoteEntry } from "../src/memory/store.ts";
+import { entryId, MemoryStore, openExistingShardStore, type NoteEntry } from "../src/memory/store.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
 import { placementCacheTreePrivate } from "../src/memory/sync-placement-cache.ts";
@@ -178,6 +180,17 @@ export async function measureHistory(root: string, home: string, project: string
   applyFormatRaise(floor(), floor);
   const activate = (writerRoots: string[]) => activateSyncPlacement({ memoryDir: home, mode: "apply", writerRoots, ownRoot, authorize: () => true });
   if (!(await activate([ownRoot])).active) throw Error("fixture activation failed");
+  if (process.argv.includes("--curated-probe")) {
+    await measure("plain", "empty");
+    for (const user of [false, true]) {
+      const dir = user ? join(home, "user") : shardDir(home, project), stage = user ? "user" : "project";
+      addSegments(dir, project, user, false);
+      await measure(stage + "-catch-up", "empty");
+      await measure(stage + "-indexed", "empty");
+      await measure(stage + "-indexed", "curated");
+    }
+    return;
+  }
   await pair("base");
   const roots = writerRoots(root, smoke);
   if (!(await activate(roots)).active || readEffectiveSyncPlacementWriterRoots(home).length !== roots.length) throw Error("writer fixture failed");
@@ -263,4 +276,30 @@ export function traceHistory(home: string, project: string) {
     mark("prepare");
   } finally { store.close(); }
   console.log(JSON.stringify(rows));
+}
+
+// Only in a disposable, single-call diagnostic child. Sample synchronous method boundaries,
+// forwarding all arguments, results and exceptions. The enclosing and nested peaks overlap.
+export function observeCuratedMethods() {
+  const result: Record<string, { calls: number; beforeMiB: number; maxAfterMiB: number; maxRiseMiB: number }> = {};
+  const peak = () => Math.round(processPeakRssKB()! / 1024 * 100) / 100;
+  const observe = (prototype: object, name: string) => {
+    const original = Object.getOwnPropertyDescriptor(prototype, name)?.value;
+    if (typeof original !== "function") throw Error("missing diagnostic method " + name);
+    Object.defineProperty(prototype, name, { value(this: unknown, ...args: unknown[]) {
+      const before = peak(), row = result[name] ??= { calls: 0, beforeMiB: before, maxAfterMiB: 0, maxRiseMiB: 0 };
+      row.calls++;
+      try { return Reflect.apply(original, this, args); }
+      finally {
+        const after = peak();
+        row.maxAfterMiB = Math.max(row.maxAfterMiB, after);
+        row.maxRiseMiB = Math.max(row.maxRiseMiB, Math.round((after - before) * 100) / 100);
+      }
+    } });
+  };
+  observe(SegmentReader.prototype, "read");
+  for (const name of ["capture", "index"]) observe(GenerationIndex.prototype, name);
+  for (const name of ["syncSearchIndex", "viewRows"]) observe(MemoryStore.prototype, name);
+  for (const name of ["append", "best", "bestCaptureGroups"]) observe(ScreenedSearchIndex.prototype, name);
+  return result;
 }
