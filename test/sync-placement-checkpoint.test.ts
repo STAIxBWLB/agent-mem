@@ -12,7 +12,7 @@ import { syncMemory } from "../src/memory/sync.ts";
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
-import { appendPlacementEvent, readPlacementJournal, readPlacementWriterJournalAnchors, readPlacementPublicationMetadata, placementDecisionOwners, placementPublicationMemoStats, placementStorageDecodes, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
+import { appendPlacementEvent, readPlacementJournal, readPlacementWriterJournalAnchors, readPlacementPublicationMetadata, placementDecisionOwners, placementPublicationMemoStats, placementAnchorDecodes, placementStorageDecodes, placementWriterJournalToken, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
 import { PlacementProjection } from "../src/memory/sync-placement-projection.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
@@ -127,6 +127,40 @@ test("#288: a checkpoint freezes window 0, charges only the live window, and eve
   expect(reachableInspectionRowIds(f.remote)).toContain(fresh);
   expect((await f.inspect()).complete).toBe(true);
 }, 180_000);
+
+for (const window of [0, 1]) test(`#870: warm append in window ${window} rechecks changed anchors without cold replay`, async () => {
+  const f = await fixture();
+  const append = (n: number, head: string, assertCurrent: () => void) => f.withMutation(opts => {
+    const rowHash = sha(`warm row ${n}`);
+    return appendPlacementEvent(f.base, f.epochHash, {
+      kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: sha(`warm request ${n}`),
+      effectHash: sha(`warm effect ${n}`), key: { realm: { scope: "user" }, id: rowHash.slice(0, 32), rowHash },
+    }, head, { ...opts, assertCurrent }).record;
+  });
+  const first = append(1, readPlacementJournal(f.base, f.epochHash).headHash, () => {});
+  if (window) expect(f.checkpoint()).toEqual({ window });
+  // Isolate a warm live tail in window zero and a warm archive with no live tail in window one.
+  releasePlacementStorageCaches();
+  const full = readPlacementJournal(f.base, f.epochHash);
+  const cold = placementAnchorDecodes.cold, snapshots = placementStorageDecodes.snapshot;
+  const token = () => placementWriterJournalToken(f.base, f.epochHash);
+  let last = token();
+  const heads: string[] = [];
+  const next = append(2, full.headHash, () => {
+    const current = token();
+    if (current === last) return;
+    const proof = readPlacementWriterJournalAnchors(f.base, f.epochHash);
+    expect(proof.seals[full.sequence - 1]).toBe(first.seal);
+    expect(token()).toBe(current);
+    heads.push(proof.headHash);
+    last = current;
+  });
+  expect(heads.length).toBeGreaterThanOrEqual(3);
+  expect(heads[0]).toBe(first.seal);
+  expect(heads.at(-1)).toBe(next.seal);
+  expect(placementAnchorDecodes.cold - cold).toBe(0);
+  expect(placementStorageDecodes.snapshot - snapshots).toBe(heads.length);
+}, 120_000);
 
 test("#870: cold writer anchors match full replay across two checkpoints and verify the sealed projection before the live tail", async () => {
   const f = await fixture();

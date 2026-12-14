@@ -7,7 +7,7 @@ import { captureSyncPlacementContext } from "../src/memory/sync-placement-captur
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { readMetrics, type MetricSample } from "../src/memory/metrics.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { MemoryStore } from "../src/memory/store.ts";
+import { MemoryStore, openExistingShardStore } from "../src/memory/store.ts";
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
 import { planPlacementJournal, preparePlacementJournal, type PlacementJournalPort } from "../src/memory/sync-placement-journal.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
@@ -292,7 +292,8 @@ async function main(): Promise<void> {
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    const history = probe || process.argv.includes("--history");
+    const journalOnly = process.argv.includes("--journal-only");
+    const history = probe || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
     const fixture = seedCaptureRows(home, projects, counts);
@@ -305,6 +306,16 @@ async function main(): Promise<void> {
       const { measureHistory } = await import("./measure-search-r3-870-child.ts");
       console.log(JSON.stringify({ commit, bun: Bun.version, fixture }));
       await measureHistory(root, home, project, smoke, async (stage, label) => {
+        if (journalOnly && (label === "trace" || (stage !== "live-journal" && stage !== "frozen-journal"))) {
+          // Keep both curated indexes current without measuring any of the preceding stages.
+          if (stage.endsWith("-catch-up")) {
+            const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
+            if (!store) throw Error("bound project missing");
+            try { store.readPage({ project, query: EMPTY_QUERY, limit: 256, order: "id" }); }
+            finally { store.close(); }
+          }
+          return;
+        }
         if (label === "trace") {
           const probe = Bun.spawnSync([process.execPath, "--smol", fileURLToPath(import.meta.url), "--shared-child", cwd, home, "1", "0", "trace"],
             { cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe" });

@@ -172,6 +172,20 @@ test("#870 window-zero anchors match the full journal and preserve a warm full s
   expect(placementStorageDecodes.snapshot).toBe(beforeFull + 1);
 });
 
+test("#870 a warm writer in another epoch leaves cold admission compact", () => {
+  const writer = fixture(), reader = fixture();
+  for (const f of [writer, reader]) {
+    f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+    seedRecords(f, 3, true);
+  }
+  releasePlacementStorageCaches();
+  readPlacementJournal(writer.home, writer.epochHash);
+  const snapshots = placementStorageDecodes.snapshot, cold = placementAnchorDecodes.cold;
+  expect(readPlacementWriterJournalAnchors(reader.home, reader.epochHash).seals).toHaveLength(3);
+  expect(placementAnchorDecodes.cold).toBe(cold + 1);
+  expect(placementStorageDecodes.snapshot).toBe(snapshots);
+});
+
 test("#870 compact anchors hit only until an append, a refused read or explicit cache release", () => {
   const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
   const first = seedRecords(f, 1), next = createPlacementRecord(f.epochHash, 2, first.seal, event(2));

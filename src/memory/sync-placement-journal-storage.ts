@@ -217,12 +217,17 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
   if (p.window.pending) fail("checkpoint-pending");
   const before = inventory(p), token = canonicalJSON([p.dir, before.token]);
   if (journalAnchors?.token !== token) journalAnchors = undefined;
-  const seals: string[] | undefined = mode === "anchors" ? [] : undefined;
-  if (seals && journalAnchors) return journalAnchors.value;
+  if (mode === "anchors" && journalAnchors) return journalAnchors.value;
+  const fromFull = (full: Snapshot) => rememberAnchors(token, full, full.records.map(record => record.seal));
   if (journalSnapshot?.token === token) {
     const full = journalSnapshot.value;
-    return seals ? rememberAnchors(token, full, full.records.map(record => record.seal)) : detachSnapshot(full);
+    return mode === "anchors" ? fromFull(full) : detachSnapshot(full);
   }
+  // An append changes the token several times. Keep using this epoch's incremental verifier
+  // for writer checks. The archive, prefix and tail still have to pass their own exact checks.
+  const warm = journalTail?.projection.epochHash === p.hash || archiveReplay?.projection.epochHash === p.hash
+    || journalPrefix?.projection.epochHash === p.hash;
+  const seals: string[] | undefined = mode === "anchors" && !warm ? [] : undefined;
   if (seals) placementAnchorDecodes.cold++;
   else placementStorageDecodes.snapshot++;
   const epoch = decode(readOwned(join(p.epochDir, "epoch.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), validatePlacementEpoch);
@@ -325,7 +330,7 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
   if (tail) journalTail = tail;
   const result: Snapshot = { ...metadata, records, projection, objects: before.files.size + 1 + before.renewalObjects, pending: !!pending || !!batch || intentPending || fencePending, chunks, intentPending, fencePending, ...(pending ? { pendingRecordSequence: pending.record.sequence, pendingRecord: validatePlacementRecord(pending.record) } : {}), ...(pending ? { intent: pending } : {}), ...(batch ? { batchIntent: batch, pendingBatch: { attemptHash: batch.attemptHash, count: batch.records.length }, pendingRecordSequence: batch.records[0]!.sequence, pendingRecord: validatePlacementRecord(batch.records[0]!) } : {}) };
   journalSnapshot = { token, value: detachSnapshot(result) };
-  return result;
+  return mode === "anchors" ? fromFull(result) : result;
 }
 export function readPlacementJournal(home: string, epochHash: string): PlacementJournalRead {
   return protectedIO(() => {
