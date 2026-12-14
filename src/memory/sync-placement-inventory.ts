@@ -3,9 +3,12 @@
  *
  * The persisted publication plan still holds at most two targets (0.28.x readers validate exactly that), so the inventory
  * runs as sequential publications of at most two realms each. Atomicity, journal, reservation and crash recovery are those
- * of one publication, unchanged; nothing is atomic across the whole inventory. Order is deterministic: the user realm is
- * in the first publication, then project realms by key hash. A publication that does not succeed stops the run before the
- * next one. A retained publication reservation is resumed first, through its own realms, before any new publication.
+ * of one publication, unchanged; nothing is atomic across the whole inventory. The canonical order is deterministic: the
+ * user realm, then project realms by key hash, cut into whole pairs. A plain run follows it. A scheduled (`--if-due`) run may
+ * start at a stored pair and wrap once (#878); nothing downstream depends on the user pair being first (the transport uses
+ * the first store only for home, epoch and generation, and the journal compares realm sets). A publication that does not
+ * succeed stops the run before the next one. A retained publication reservation is resumed first, through its own realms
+ * in their recorded order, before any new publication.
  *
  * ponytail: ceil(N/2) publications. One N-target plan behind an explicitly raised `sync` floor is the upgrade path.
  */
@@ -25,6 +28,8 @@ import type { SyncOptions, SyncResult } from "./sync.ts";
 import { bindPlacementAdvertisement, releasePlacementRun } from "./sync-placement-advertisement.ts";
 import { PLACEMENT_RETAINED_STOP_MESSAGE, placementStoppedMessage } from "./sync-placement-refusal.ts";
 import { SyncProgress, syncProgressSidecar } from "./sync-progress.ts";
+import { NEXT_PAIR, placementDueStart, placementStoppedBusy, type StopCause } from "./sync-cadence.ts";
+export { placementDueStart };
 import type { MemoryStore } from "./store.ts";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -59,11 +64,61 @@ export function placementInventory(home: string): { local: InventoryRealm[]; mis
   return { local: [...user, ...projects], missing: missing.sort(), inactive: inactive.sort() };
 }
 
-/** Deterministic publication batches of at most two realms; the user realm is always in the first. */
+/** Deterministic canonical publication batches of at most two realms, in inventory order (the user realm, when local, is in the
+ * first). A scheduled run may rotate these whole batches (#878, `duePlacementOrder`); it never re-cuts them. */
 export function placementInventoryBatches(realms: readonly InventoryRealm[]): InventoryRealm[][] {
   const batches: InventoryRealm[][] = [];
   for (let at = 0; at < realms.length; at += PUBLICATION_TARGETS) batches.push(realms.slice(at, at + PUBLICATION_TARGETS));
   return batches;
+}
+
+/** #878: the hint naming a pair by its first realm: `user` or the first 16 hex characters of the key hash. */
+export const pairHint = (realm: InventoryRealm): string => realm.scope === "user" ? "user" : realm.keyHash.slice(0, 16);
+
+/**
+ * #878: the canonical whole pairs, rotated once to start at the pair whose first realm the hint names, with the realms of a
+ * retained publication removed (it runs first, on its own). An absent, malformed, stale or ambiguous hint, or one naming a
+ * realm that is now second in its pair, gives the canonical start. A hint naming the pair a retained publication recovers
+ * starts at the next canonical pair. The hint is matched only against the already eligible inventory, so it adds no realm.
+ */
+export function duePlacementOrder(local: readonly InventoryRealm[], hint: string | undefined, retained: readonly string[] = []): { batches: InventoryRealm[][]; start: number } {
+  const canonical = placementInventoryBatches(local);
+  const from = (start: number) => ({ start, batches: [...canonical.slice(start), ...canonical.slice(0, start)]
+    .map(batch => batch.filter(realm => !retained.includes(label(realm)))).filter(batch => batch.length) });
+  if (hint === undefined || !NEXT_PAIR.test(hint) || canonical.length < 2) return from(0);
+  const named = local.filter(realm => pairHint(realm) === hint);
+  if (named.length !== 1) return from(0);
+  const at = canonical.findIndex(batch => batch[0] === named[0]);
+  if (at < 0) return from(0);
+  return from(retained.includes(label(named[0]!)) ? (at + 1) % canonical.length : at);
+}
+
+/** #878: what a run tells `syncMemory` to decide the next hint; content-free (hints only). */
+export interface PlacementResumeInfo {
+  /** Hints of the canonical pairs of this run's eligible inventory. */
+  canonical: string[][];
+  ok: boolean;
+  /** Publications that completed in this run, a recovered retained one included. */
+  completed: number;
+  skipped: boolean;
+  /** The publication that stopped the run: its first realm's hint, its outcome and its failure cause. */
+  stop?: { first: string; outcome: PlacementRealmOutcome; cause?: string };
+}
+export const placementResumeInfo = Symbol("placement resume info");
+
+/**
+ * #878: the next `nextPair`. A full success clears it (null). Only a deadline that stopped a publication before it had an
+ * outcome (failure cause `stopped`, not a busy skip, not `unknown`) sets it: the first incomplete canonical pair, or the next
+ * whole pair (wrapping) when nothing completed and the attempted pair did not run. Everything else keeps the prior hint
+ * (undefined), and a single-pair inventory never stores one.
+ */
+export function placementResumeHint(info: PlacementResumeInfo, cause: StopCause | undefined): string | null | undefined {
+  if (info.ok) return null;
+  const stop = info.stop;
+  if (cause !== "deadline" || info.skipped || !stop || stop.cause !== "stopped" || stop.outcome === "unknown" || info.canonical.length < 2) return undefined;
+  const at = info.canonical.findIndex(batch => batch.includes(stop.first));
+  if (at < 0) return undefined;
+  return info.canonical[info.completed === 0 && stop.outcome === "not-run" ? (at + 1) % info.canonical.length : at]![0]!;
 }
 
 export interface PlacementInventoryPorts {
@@ -134,6 +189,8 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   const retainedHeld = held.find(realm => resumed?.includes(label(realm)));
   if (retainedHeld) return { ok: false, pushed: false, entries: 0, error: `Retained publication cannot resume. ${localKeyOptInMessage(retainedHeld.key)}`, failure: { cause: "unavailable" }, placementRealms: [{ realm: label(retainedHeld), outcome: "held" }] };
   local = local.filter(realm => !held.includes(realm as Extract<InventoryRealm, { scope: "project" }>));
+  // #878: a scheduled run passes the stored hint; a plain run never does and keeps the canonical order.
+  const dueHint = opts[placementDueStart];
   let order = local;
   if (resumed) {
     // The retained plan names its own realms; it runs first, exactly as recorded, then the rest in the usual order.
@@ -141,7 +198,11 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     if (first.some(realm => !realm)) throw new Error("a retained placement publication names a realm without a local curated shard; inspect it before continuing");
     order = [...first as InventoryRealm[], ...local.filter(realm => !resumed.includes(label(realm)))];
   }
-  const batches = resumed ? [order.slice(0, resumed.length), ...placementInventoryBatches(order.slice(resumed.length))] : placementInventoryBatches(order);
+  const batches = dueHint !== undefined
+    ? [...(resumed ? [order.slice(0, resumed.length)] : []), ...duePlacementOrder(local, dueHint, resumed ?? []).batches]
+    : resumed ? [order.slice(0, resumed.length), ...placementInventoryBatches(order.slice(resumed.length))] : placementInventoryBatches(order);
+  if (dueHint !== undefined) order = batches.flat();
+  let stopInfo: PlacementResumeInfo["stop"];
   const realms: PlacementRealmResult[] = [...missing.map(realm => ({ realm, outcome: "not-local" as const })), ...inactive.map(realm => ({ realm, outcome: "inactive" as const })), ...held.map(realm => ({ realm: label(realm), outcome: "held" as const }))];
   // #868: a host caller without a progress callback gets one content-free status record, created only after every
   // pre-work refusal above has passed, so `amem sync --status` shows the running holder. The transport has passive
@@ -185,6 +246,7 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
         ? { ok: false, pushed: false, entries: 0, error: PLACEMENT_RETAINED_STOP_MESSAGE, failure: { cause: "stopped" }, placementPublication: { outcome: "unknown", withheld: 0, exported: 0, policyCeiling: "last-positive-check-before-in-flight-push" } }
         : { ok: false, pushed: false, entries: 0, error: placementStoppedMessage(results.length ? "between publications" : "start of the run"), failure: { cause: "stopped" } };
       for (const realm of batch) realms.push({ realm: label(realm), outcome: retainedFirst ? "unknown" : "not-run", ...(retainedFirst ? { publication: index + 1 } : {}) });
+      stopInfo = { first: pairHint(batch[0]!), outcome: retainedFirst ? "unknown" : "not-run", cause: "stopped" };
       continue;
     }
     let result = await attempt(batch);
@@ -207,7 +269,12 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
     const outcome: PlacementRealmOutcome = result.skipped ? "not-run" : result.ok ? result.placementPublication?.outcome ?? "not-needed" : result.placementPublication?.outcome === "unknown" ? "unknown"
       : result.failure?.cause === "stopped" ? "not-run" : "failed";
     for (const realm of batch) realms.push({ realm: label(realm), outcome, publication: index + 1 });
-    if (!result.ok || result.skipped) stopped = result;
+    if (!result.ok || result.skipped) {
+      stopped = result;
+      // #878: a busy lock met while stopping reads as stopped to every caller, but is a busy skip for the resume hint.
+      const busy = (result as unknown as Record<symbol, unknown>)[placementStoppedBusy] === true;
+      stopInfo = { first: pairHint(batch[0]!), outcome, ...(busy ? { cause: "busy" } : result.failure?.cause ? { cause: result.failure.cause } : {}) };
+    }
     else completed++;
     report(completed);
   }
@@ -218,7 +285,12 @@ async function runPlacementInventory(home: string, opts: SyncOptions, ports: Pla
   else progress?.finish("succeeded");
   const totals = sum(results), last = stopped ?? results.at(-1);
   const base: SyncResult = last ? { ...last } : { ok: true, pushed: false, entries: 0 };
-  return { ...base, ok: stopped?.ok ?? true, pushed: totals.pushed, entries: totals.entries, ...(checkpoint ? { checkpoint } : {}),
+  const resumeInfo: PlacementResumeInfo = { canonical: placementInventoryBatches(local).map(batch => batch.map(pairHint)), ok: !stopped, completed,
+    skipped: stopped?.skipped !== undefined, ...(stopInfo ? { stop: stopInfo } : {}) };
+  const out = { ...base, ok: stopped?.ok ?? true, pushed: totals.pushed, entries: totals.entries, ...(checkpoint ? { checkpoint } : {}),
     ...(base.placementPublication ? { placementPublication: { ...base.placementPublication, exported: totals.exported, withheld: totals.withheld } } : {}),
     ...(stopped?.error !== undefined ? { error: stopped.error } : {}), ...(held.length ? { warning: [base.warning, ...held.map(realm => localKeyOptInMessage(realm.key))].filter(Boolean).join(" ") } : {}), placementRealms: realms };
+  // Not enumerable and symbol-keyed: never part of a JSON result.
+  Object.defineProperty(out, placementResumeInfo, { value: resumeInfo, enumerable: false });
+  return out;
 }

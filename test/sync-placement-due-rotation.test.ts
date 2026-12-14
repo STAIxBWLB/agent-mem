@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openShardStore, type MemoryStore } from "../src/memory/store.ts";
 import { syncMemory, type SyncOptions, type SyncResult } from "../src/memory/sync.ts";
-import { readSyncState, recordSyncAttempt, SYNC_STATE_FILE, syncDueResume, syncStopCause } from "../src/memory/sync-cadence.ts";
+import { placementStoppedBusy, readSyncState, usableState, recordSyncAttempt, SYNC_STATE_FILE, syncDueResume, syncStopCause } from "../src/memory/sync-cadence.ts";
 import {
   duePlacementOrder, pairHint, placementDueStart, placementInventory, placementInventoryBatches, placementResumeHint, placementResumeInfo,
   syncPlacementInventory, type InventoryRealm, type PlacementResumeInfo,
@@ -25,11 +25,11 @@ const local = (count: number) => [user, ...Array.from({ length: count }, (_, i) 
 
 test("#878 AC2: no hint, a malformed, stale, ambiguous or second-in-pair hint keeps the canonical order", () => {
   const realms = local(5), canonical = names(realms);
-  for (const hint of [undefined, "", "USER", "x".repeat(16), "ab".repeat(8) + "0", "ee".repeat(8)]) expect(names(duePlacementOrder(realms, hint).order)).toEqual(canonical);
+  for (const hint of [undefined, "", "USER", "x".repeat(16), "ab".repeat(8) + "0", "ee".repeat(8)]) expect(names(duePlacementOrder(realms, hint).batches.flat())).toEqual(canonical);
   // p1 is second in the canonical pair [user, p1]: a hint naming it is no longer first in its pair.
   expect(duePlacementOrder(realms, pairHint(project(1))).start).toBe(0);
   // Two realms sharing a 16-hex prefix: the hint is ambiguous.
-  const twin: InventoryRealm = { scope: "project", key: "example.test/twin", keyHash: project(2).scope === "project" ? project(2).keyHash.slice(0, 16) + "f".repeat(48) : "" };
+  const twin: InventoryRealm = { scope: "project", key: "example.test/twin", keyHash: pairHint(project(2)) + "f".repeat(48) };
   expect(duePlacementOrder([...realms, twin], pairHint(project(2))).start).toBe(0);
 });
 
@@ -37,12 +37,11 @@ test("#878 AC1: a hint rotates whole canonical pairs once, wraps to the prefix, 
   const realms = local(4); // pairs [user,p1] [p2,p3] [p4]
   const rotated = duePlacementOrder(realms, pairHint(project(2)));
   expect(rotated.start).toBe(1);
-  expect(names(rotated.order)).toEqual(["example.test/p2", "example.test/p3", "example.test/p4", "user", "example.test/p1"]);
-  expect(placementInventoryBatches(rotated.order).map(names)).toEqual([["example.test/p2", "example.test/p3"], ["example.test/p4", "user"], ["example.test/p1"]].map(x => x));
-  const last = duePlacementOrder(realms, pairHint(project(4)));
-  expect(names(last.order)).toEqual(["example.test/p4", "user", "example.test/p1", "example.test/p2", "example.test/p3"]);
-  // Every realm appears exactly once: no pair is split away and none is repeated.
-  for (const hint of ["user", pairHint(project(2)), pairHint(project(4))]) expect(new Set(names(duePlacementOrder(realms, hint).order)).size).toBe(realms.length);
+  // Whole canonical pairs move: the odd last pair stays single and [user, p1] stays together after the wrap.
+  expect(rotated.batches.map(names)).toEqual([["example.test/p2", "example.test/p3"], ["example.test/p4"], ["user", "example.test/p1"]]);
+  expect(duePlacementOrder(realms, pairHint(project(4))).batches.map(names)).toEqual([["example.test/p4"], ["user", "example.test/p1"], ["example.test/p2", "example.test/p3"]]);
+  // Every realm appears exactly once: no pair is split and none is repeated.
+  for (const hint of ["user", pairHint(project(2)), pairHint(project(4))]) expect(new Set(names(duePlacementOrder(realms, hint).batches.flat())).size).toBe(realms.length);
 });
 
 test("#878 AC1: the rotation follows a changed inventory; a hint whose realm left falls back to canonical", () => {
@@ -59,7 +58,7 @@ test("#878 condition 2: a hint naming the pair a retained publication just recov
   const order = duePlacementOrder(realms, pairHint(project(2)), retained);
   expect(order.start).toBe(2);
   // The rest never repeats the recovered realms.
-  expect(names(order.order)).toEqual(["example.test/p4", "user", "example.test/p1"]);
+  expect(order.batches.map(names)).toEqual([["example.test/p4"], ["user", "example.test/p1"]]);
 });
 
 // ---- hint ----------------------------------------------------------------------------------------------------------
@@ -120,6 +119,8 @@ test("#878 AC2: nextPair in sync-state.json: old and malformed state, older writ
   expect(readSyncState(f.home).nextPair).toBeUndefined();
   recordSyncAttempt(f.home, false, at, true, "user");
   expect(readSyncState(f.home).nextPair).toBe("user");
+  // A future-dated attempt stamp (a clock set back) resets the times, but the hint is carried: it is not a time.
+  expect(usableState({ lastAttemptAt: new Date(at + 1e9).toISOString(), lastOkAt: null, failures: 3, nextPair: "user" }, at)).toEqual({ lastAttemptAt: null, lastOkAt: null, failures: 0, nextPair: "user" });
   recordSyncAttempt(f.home, true, at + 2000);
   expect(readSyncState(f.home).nextPair).toBeUndefined();
   expect(JSON.parse(readFileSync(file, "utf8"))).not.toHaveProperty("nextPair");
@@ -210,7 +211,7 @@ test("#878 condition 3: a retained publication that completes counts as a comple
   // The next due run starts at that pair and runs it with a full budget.
   const next = await syncPlacementInventory(f.home, { ...f.opts(remote), [placementDueStart]: hint } as SyncOptions, { open, close: store => store.close(), publish: (primary, targets, options) => syncPlacementMemory(primary, options, undefined, undefined, undefined, targets) });
   expect(next.ok).toBe(true);
-  expect(next.placementRealms!.filter(item => item.publication === 1).map(item => item.realm)).toEqual([order[4], order[5]]);
+  expect(next.placementRealms!.filter(item => item.publication === 1).map(item => item.realm)).toEqual([order[4]!, order[5]!]);
 }, 300_000);
 
 test("#878 AC2/AC3: plain sync ignores a hint and a full success clears it; a deadline before any attempt writes nothing", async () => {
@@ -231,20 +232,39 @@ test("#878 AC2/AC3: plain sync ignores a hint and a full success clears it; a de
   expect(readSyncState(f.home).lastOkAt).not.toBeNull();
 }, 300_000);
 
+// The fifth writer attestation falls after the first publication's remote attempt began (calibrated on this fixture; earlier ones
+// stop it before any attempt, which records nothing). The deadline then stops it without an outcome.
+const ABORT_AT = 5;
 test("#878 AC3: a due run stopped by its deadline records the hint and holds the backoff without touching lastOkAt", async () => {
   const f = await inventoryFixture(4), remote = bareRemote(), order = expectedOrder(f.projects);
   const prior = Date.parse("2026-12-13T00:00:00.000Z");
   recordSyncAttempt(f.home, true, prior);
   const lastOkAt = readSyncState(f.home).lastOkAt;
-  // The deadline fires during the second publication's writer verification; the first one completed.
+  // The deadline stops the first publication after its remote attempt began; nothing completed and it did not run, so the
+  // hint advances one whole pair (to the second canonical pair) and the backoff holds at one step.
   const controller = new AbortController(); let attests = 0;
   const opts = f.opts(remote);
   const attest = opts.placementAttestation!;
   const run = await syncMemory(f.entry(), { ...opts, signal: controller.signal, [syncStopCause]: () => "deadline", [syncDueResume]: true,
-    placementAttestation: () => { if (++attests === 2) controller.abort(); return attest(); } });
+    placementAttestation: () => { if (++attests === ABORT_AT) controller.abort(); return attest(); } });
+  expect(run.placementRealms!.filter(item => item.publication === 1).map(item => item.outcome)).toEqual(["not-run", "not-run"]);
   expect(run.ok).toBe(false);
   const state = readSyncState(f.home);
   expect(state.lastOkAt).toBe(lastOkAt);
   expect(state.failures).toBe(1);
   expect(state.nextPair).toBe(order[2]!.slice(0, 16));
 }, 300_000);
+
+test("#878 condition 1: a busy lock met while the deadline stopped the run keeps the prior hint", async () => {
+  const f = await inventoryFixture(4), controller = new AbortController();
+  const stoppedBusy = Object.defineProperty({ ok: false, pushed: false, entries: 0, error: "stopped", failure: { cause: "stopped" } } as SyncResult, placementStoppedBusy, { value: true, enumerable: false });
+  let publication = 0;
+  const run = await syncPlacementInventory(f.home, { signal: controller.signal } as SyncOptions, { open: realm => ({ realm } as unknown as MemoryStore), close: () => {},
+    publish: async () => { if (++publication === 1) return { ok: true, pushed: true, entries: 1 }; controller.abort(); return stoppedBusy; } });
+  const resume = (run as unknown as Record<symbol, PlacementResumeInfo>)[placementResumeInfo]!;
+  // Reported as stopped to every caller, unchanged; only the hint treats it as a busy skip.
+  expect(run.failure?.cause).toBe("stopped");
+  expect(JSON.stringify(run)).not.toContain("busy");
+  expect(resume.stop?.cause).toBe("busy");
+  expect(placementResumeHint(resume, "deadline")).toBeUndefined();
+}, 120_000);
