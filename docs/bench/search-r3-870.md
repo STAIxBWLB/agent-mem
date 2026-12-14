@@ -528,6 +528,95 @@ Any production paging plan must preserve these conditions.
 
 The clear read phase occupies about 34% of tool time. A read-only improvement would have to remove roughly 89% of that cost to meet the proposed target on its own. Check the feasibility first and keep the decision open until a paired run and the exhaustive differential tests.
 
+### Stage 2 results
+
+**Only the combined projection reaches 30% in both clear scenarios.** Reading 8,192 IDs at a time projects a 28.54-28.62% reduction in caller time. Grouping TEMP commits alone projects 3.40-3.41%. Together they project 31.87-31.96%, with one of the three rounds below 30%. The single-change scope in #924 needs a decision before implementation. No combined or end-to-end candidate was run.
+
+The [102 component samples and query plans](search-924-feasibility.json) come from `0a814fd36f2253a267c73a4f20ea58a673ffd0e8` after the protocol commit `42ef409`. This used the same tagged source tree, synthetic fixture sizes, Linux host, Bun version and scoring instant as the phase run. One-minute load was 4.32 at the start and 4.43 at the end. Each sample used a fresh `--smol` process calling the shared backend once, without a mutation lock. A preload substituted the measured functions in memory in that child only.
+
+- **control** uses the original joined query and one TEMP commit per append.
+- **split** separates ID-only MATCH from primary-key body retrieval, both limited to 256 rows. This isolates the cost of repeated MATCH at the original page size.
+- **window** raises the ID limit to 8,192. Both split and window keep the 256-body limit, check the store instance and read both revisions with the bodies in one transaction per page. The read transaction ends before screening.
+- **batch** keeps the joined query and groups 32 calls to `ScreenedSearchIndex.append` per TEMP transaction, committing the remainder at the known fixture count. Only the disposable index holds a transaction across policy awaits. A production implementation would need to finish on scan completion and handle early exit without knowing the count.
+
+All samples matched the first control for their query on ordered candidate IDs per page, both ordered rank passes including scores, and the bounded JSON response. The driver compared digests in memory. Every candidate passed policy on this synthetic ASCII corpus. Denied rows, changing policy or bindings, concurrent mutation and fallback still need differential tests.
+
+Times are medians in ms. Rank includes both passes. Peak is the largest Linux `VmHWM` in MiB after the call and close. All 102 peaks were below 200 MiB.
+
+| Query | Mode | Calls | Read | Append | Rank | Peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| broad | control | 3 | 5412.033 | 3691.276 | 1492.469 | 98.059 |
+| broad | split | 3 | 5477.294 | 3490.006 | 1509.529 | 95.895 |
+| broad | window | 3 | 840.944 | 3303.826 | 1484.009 | 95.242 |
+| broad | batch | 3 | 5399.587 | 3157.923 | 1469.732 | 96.742 |
+| selective | control | 15 | 29.549 | 70.982 | 38.142 | 95.348 |
+| selective | window | 15 | 28.168 | 71.117 | 38.077 | 94.637 |
+| selective | batch | 15 | 30.303 | 63.023 | 38.181 | 94.461 |
+| empty | control | 15 | 2.907 | 0.000 | 0.168 | 56.234 |
+| empty | window | 15 | 2.927 | 0.000 | 0.174 | 56.848 |
+| empty | batch | 15 | 2.935 | 0.000 | 0.173 | 56.641 |
+
+#### Broad reads by cursor position
+
+With 256 IDs per query, the MATCH median grew from 1,003 to 1,439 ms per quarter while body retrieval stayed near 120 ms. Across a full scan the median MATCH cost fell from 4,862.910 ms for 970 probes to 209.066 ms for 32 probes with the larger window. The window spent 491.629 ms fetching bodies, 64.930 ms converting them, 2.106 ms in `currentCapture()` and 6.216 ms checking revisions. At 840.944 ms for 248,000 candidates the full read took 3.39 microseconds per row, above the roughly 2.5-2.6 needed for reads alone.
+
+The quarter is determined by the number of bodies consumed at the start of each page. A window's entire MATCH cost goes to its first page. Counts include the final empty probe. The remaining columns give independent medians in ms. The enclosing read also includes binding checks, transaction setup and completion, argument preparation, first-use plan inspection and ID digest work. Median columns need not sum to the full read median.
+
+| Mode | Quarter | Pages | ID probes | Joined | MATCH | Body | Convert | currentCapture | Revisions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 1 | 243 | 0 | 1117.447 | - | - | 16.978 | 1.747 | - |
+| control | 2 | 242 | 0 | 1244.431 | - | - | 16.506 | 0.097 | - |
+| control | 3 | 242 | 0 | 1389.238 | - | - | 16.767 | 0.096 | - |
+| control | 4 | 243 | 0 | 1549.065 | - | - | 16.346 | 0.093 | - |
+| split | 1 | 243 | 243 | - | 1002.512 | 120.555 | 16.842 | 1.770 | 1.990 |
+| split | 2 | 242 | 242 | - | 1136.117 | 120.187 | 16.933 | 0.083 | 1.446 |
+| split | 3 | 242 | 242 | - | 1285.355 | 117.651 | 17.615 | 0.086 | 1.413 |
+| split | 4 | 243 | 243 | - | 1438.926 | 118.960 | 17.134 | 0.096 | 1.466 |
+| window | 1 | 243 | 8 | - | 45.131 | 122.270 | 16.622 | 1.822 | 2.031 |
+| window | 2 | 242 | 8 | - | 50.069 | 120.334 | 16.318 | 0.087 | 1.408 |
+| window | 3 | 242 | 7 | - | 47.778 | 124.050 | 15.598 | 0.086 | 1.372 |
+| window | 4 | 243 | 9 | - | 65.218 | 120.781 | 15.634 | 0.088 | 1.448 |
+
+`EXPLAIN QUERY PLAN` showed `SCAN mcp_fts VIRTUAL TABLE INDEX 64:M1` on the first joined page and `64:M1>` on subsequent pages, followed by an integer primary-key lookup on `rows`. The ID query used only `64:M1>`. Body retrieval used the integer primary key and two `json_each` lists for IDs and projects. No plan showed a temporary sort. The measurements locate the growing cost in repeated MATCH calls. They do not identify which internal FTS5 operations repeat.
+
+#### TEMP writes
+
+Grouping 969 broad appends into 31 commits reduced final distinct `temp.docs_idx` segment IDs from 19 to 13. Final segment counts cannot establish a flush on each commit. Logical TEMP allocation grew from 222,827 to 223,322 pages of 4,096 bytes (870.418 to 872.352 MiB). Both used file-backed TEMP, a 2,048 KiB cache and a 495-page spill threshold. Each broad child had two new unlinked mode-0600 files before close and none left afterward.
+
+#### Projected caller times
+
+For each round subtract the window read from the control read and the batch append from the control append. Use the median of each paired saving, and for both use the median of their within-round sums. Subtract these from the tagged caller median, holding policy, ranking and all other phases fixed. This assumes independent effects and the same absolute savings across transports and lock states. A negative percentage means a slowdown.
+
+| Broad savings in ms | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 4562.468 | 4595.669 | 4574.166 | 4574.166 |
+| Append | 544.952 | -17.970 | 738.961 | 544.952 |
+| Both | 5107.420 | 4577.699 | 5313.127 | 5107.420 |
+
+The second round shows how much the projection depends on variable append savings. Including the paired change in ranking time after batching raises the median combined saving to 5,142.542 ms (32.09% shared and 32.18% stdio, clear). It leaves the scope decision unchanged.
+
+**Clear projections** give ms and percent saved. The small-query deltas use 15 paired component rounds each, applied to the original three-call medians. The projected changes are within the 10% limit. The comparison protocol still requires paired caller measurements.
+
+| Scenario | Query | Tagged ms | Read only | Append only | Both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16026.24 | 11452.074 (28.54%) | 15481.288 (3.40%) | 10918.820 (31.87%) |
+| Shared, clear | selective | 299.15 | 297.321 (0.61%) | 291.627 (2.51%) | 289.178 (3.33%) |
+| Shared, clear | empty | 12.12 | 12.138 (-0.15%) | 12.120 (0.00%) | 12.138 (-0.15%) |
+| Stdio, clear | broad | 15982.24 | 11408.074 (28.62%) | 15437.288 (3.41%) | 10874.820 (31.96%) |
+| Stdio, clear | selective | 318.82 | 316.991 (0.57%) | 311.297 (2.36%) | 308.848 (3.13%) |
+| Stdio, clear | empty | 23.43 | 23.448 (-0.08%) | 23.430 (0.00%) | 23.448 (-0.08%) |
+
+**Locked projections** apply the same deltas to the separately measured locked baselines. Stage 2 collected no new locked timings.
+
+| Scenario | Query | Tagged ms | Read only | Append only | Both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Shared, locked | broad | 15992.06 | 11417.894 (28.60%) | 15447.108 (3.41%) | 10884.640 (31.94%) |
+| Shared, locked | selective | 307.32 | 305.491 (0.60%) | 299.797 (2.45%) | 297.348 (3.24%) |
+| Shared, locked | empty | 14.01 | 14.028 (-0.13%) | 14.010 (0.00%) | 14.028 (-0.13%) |
+| Stdio, locked | broad | 15976.19 | 11402.024 (28.63%) | 15431.238 (3.41%) | 10868.770 (31.97%) |
+| Stdio, locked | selective | 317.38 | 315.551 (0.58%) | 309.857 (2.37%) | 307.408 (3.14%) |
+| Stdio, locked | empty | 22.18 | 22.198 (-0.08%) | 22.180 (0.00%) | 22.198 (-0.08%) |
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
@@ -544,6 +633,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --capture-phases` | Same capture matrix with fixed scoring time and per-call phase timers (#924) |
+| `bun scripts/measure-search-r3-870.ts --capture-feasibility` | Isolated paired read and TEMP commit measurements with query plans and equality checks at `0a814fd` (#924) |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
