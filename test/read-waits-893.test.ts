@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
-import { CandidateStore } from "../src/memory/candidates.ts";
+import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore } from "../src/memory/candidates.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, openShardStore } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
@@ -241,7 +241,17 @@ test("#893 review round 3: once the session has opened candidates.db, an allowed
     expect(performance.now() - started).toBeLessThan(250);
     const c = new CandidateStore({ memoryDir: h.f.home });
     try { expect(c.counters(h.project)).toEqual([]); } finally { c.close(); }
-    const proposed = await mcp.tools.amem_remember!({ text: "a proposal after the lock was released" }) as { id: string };
+    // The reused connection must have its proposal wait restored when the second proposal writes.
+    const waits: number[] = [];
+    const originalPut = CandidateStore.prototype.put;
+    const put = spyOn(CandidateStore.prototype, "put").mockImplementation(function (this: CandidateStore, ...args: Parameters<CandidateStore["put"]>) {
+      const db = (this as unknown as { db: Database }).db;
+      waits.push((db.query("PRAGMA busy_timeout").get() as { timeout: number }).timeout);
+      return originalPut.apply(this, args);
+    });
+    let proposed: { id: string };
+    try { proposed = await mcp.tools.amem_remember!({ text: "a proposal after the lock was released" }) as { id: string }; } finally { put.mockRestore(); }
+    expect(waits).toEqual([CANDIDATE_DB_BUSY_TIMEOUT_MS]);
     expect(proposed.id).toMatch(/^[a-f0-9]{64}$/);
   } finally { mcp.close(); }
 }, 120_000);
