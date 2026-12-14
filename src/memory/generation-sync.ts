@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { legacyEntries, legacyHead, readLegacyGitSnapshot, captureLegacyMain } from "./bridge.ts";
 import { canonicalJSON, generationDescriptor, generationDir, readProfileJSON, validateGeneration } from "./generation.ts";
 import { acquireMutation } from "./mutation.ts";
+import { busyOrStopped, lockedMutation, MUTATION_DB_BROKEN, SYNC_LOCK_BROKEN, SyncLockBusy, syncLockBusy } from "./sync-lock-busy.ts";
 import { processLiveness, processSignature, realPath } from "./platform.ts";
 import { validatePruneRow, pruneRowHash, type PruneRow } from "./prune.ts";
 import { remoteVisibility, generationSyncGit as syncGit, type SyncOptions, type SyncResult } from "./sync.ts";
@@ -106,11 +107,11 @@ export async function syncGenerationMemory(store: MemoryStore, opts: SyncOptions
     if (typeof url !== "string" || !url || url.length > 4096 || url.startsWith("-") || /[\r\n\0]/.test(url)) return result("generation sync remote is invalid");
     if (await (opts.visibility ?? remoteVisibility)(url) !== "private") return result("generation sync requires positively verified private remote visibility");
     if (opts.signal?.aborted) return result("stopped");
-    releaseMutation = acquireMutation(dir, store.profile.home);
-    if (!releaseMutation) return result("another generation mutation is running");
+    // #911: a proven live owner throws SyncLockBusy (the busy skip below); any other lock problem is a broken-lock failure.
+    releaseMutation = lockedMutation(() => acquireMutation(dir, store.profile.home, undefined, undefined, syncLockBusy));
     releaseCurated = store.beginCuratedCacheUpdate();
-    releaseSync = lockSync(dir);
-    if (!releaseSync) return result("another generation sync is running or its owner is unknown");
+    releaseSync = lockSync(dir, syncLockBusy);
+    if (!releaseSync) return result(SYNC_LOCK_BROKEN);
     validateGeneration(profile.home, generation);
     if (readProfileJSON(join(dir, "prune-plans", `pending-log-${store.machine.id}.json`)) !== undefined) fail("generation prune append requires its original plan to resume before sync");
     const ref = `refs/heads/amem/gen/${generation}`, descriptor = canonicalJSON(generationDescriptor(generation)), own = `log/${store.machine.id}.jsonl`;
@@ -256,6 +257,8 @@ export async function syncGenerationMemory(store: MemoryStore, opts: SyncOptions
     pushed = true;
     return store.withDeferredPromotions(() => { store.refresh(); return { ok: true, pushed, entries: store.counts().long }; });
   } catch (error) {
+    if (error instanceof SyncLockBusy) return busyOrStopped(opts);
+    if (error instanceof Error && error.message === MUTATION_DB_BROKEN) return result(MUTATION_DB_BROKEN);
     const reason = error instanceof Error && /^(generation |legacy |stopped)/.test(error.message) ? error.message.slice(0, 200) : "generation sync unavailable";
     return result(reason);
   } finally {

@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { rebindPublicPruneProfile } from "./generation.ts";
 import { memoryGitArgv, memoryGitEnv, memoryGitSync, processLiveness, processSignature } from "./platform.ts";
 import { acquireMutation } from "./mutation.ts";
+import { busyOrStopped, lockedMutation, SYNC_LOCK_BROKEN, SyncLockBusy, syncLockBusy } from "./sync-lock-busy.ts";
 import type { MemoryStore } from "./store.ts";
 import { syncGenerationMemory } from "./generation-sync.ts";
 import { checkpointOnBoundOptIn, loadAmemConfig } from "./config.ts";
@@ -233,8 +234,12 @@ export async function remoteVisibility(url: string): Promise<Visibility> {
   } catch { return "unknown"; }
 }
 
-/** One sync per machine at a time: hubs of several projects share the store. A lock whose owner is gone is taken over. */
-function lock(dir: string): (() => void) | undefined {
+/**
+ * One sync per machine at a time: hubs of several projects share the store. A lock whose owner is gone is taken over (a signatureless
+ * record too). #911: only an existing record with a signature whose owner is proven live calls `onContention`; an unreadable, malformed,
+ * signatureless-live or unknown-liveness record, or an open error other than EEXIST, returns undefined (a broken lock, not contention).
+ */
+function lock(dir: string, onContention: () => never): (() => void) | undefined {
   const file = join(dir, "sync.lock");
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -242,11 +247,14 @@ function lock(dir: string): (() => void) | undefined {
       writeSync(fd, `${process.pid} ${processSignature(process.pid) ?? ""}\n`);
       closeSync(fd);
       return () => rmSync(file, { force: true });
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
       let owner = "";
       try { owner = readFileSync(file, "utf8").trim(); } catch { continue; }
-      const [pid, ...sig] = owner.split(" ");
-      if (processLiveness(Number(pid), sig.join(" ") || undefined) !== "gone") return undefined;
+      const [pid, ...sig] = owner.split(" "), signature = sig.join(" ") || undefined;
+      const live = processLiveness(Number(pid), signature);
+      if (live === "live" && signature) onContention();
+      if (live !== "gone") return undefined;
       rmSync(file, { force: true });
     }
   }
@@ -390,12 +398,12 @@ async function syncLegacyMemory(store: MemoryStore, opts: SyncOptions): Promise<
   const dir = store.dir;
   const fail = (error: string): SyncResult => ({ ok: false, pushed: false, entries: 0, error });
   if (opts.signal?.aborted) return fail("stopped");
-  const release = lock(dir);
-  if (!release) return fail("another sync is running on this machine");
+  let release: (() => void) | undefined;
+  try { release = lock(dir, syncLockBusy); } catch (error) { if (error instanceof SyncLockBusy) return busyOrStopped(opts); throw error; }
+  if (!release) return fail(SYNC_LOCK_BROKEN);
   let releaseMutation: (() => void) | undefined, releaseCurated: (() => void) | undefined;
   try {
-    releaseMutation = acquireMutation(dir, store.profile.home);
-    if (!releaseMutation) return fail("another memory mutation is running on this machine");
+    releaseMutation = lockedMutation(() => acquireMutation(dir, store.profile.home, undefined, undefined, syncLockBusy));
     releaseCurated = store.beginCuratedCacheUpdate();
     // Holding sync.lock, no other git runs in this repository: what a killed one left behind is stale.
     rmSync(join(dir, ".git", "index.lock"), { force: true });
@@ -460,6 +468,7 @@ async function syncLegacyMemory(store: MemoryStore, opts: SyncOptions): Promise<
       return { ok: true, pushed, entries: store.counts().long, ...(warning ? { warning } : {}) };
     });
   } catch (e) {
+    if (e instanceof SyncLockBusy) return busyOrStopped(opts);
     return fail((e as Error).message.slice(0, 200));
   } finally { try { releaseMutation?.(); } finally { try { releaseCurated?.(); } finally { release(); } } }
 }
