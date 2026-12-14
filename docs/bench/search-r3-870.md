@@ -634,6 +634,8 @@ For paired search, use `b4daf70` as the head package and prepare a separate sibl
 
 To reproduce the paired construction comparison, use a clean checkout at `3ff846c` as the head package. Its `src/` is identical to `36fb558`. Prepare a separate sibling package named `main` with the same script, package files and dependencies and with `src/` from `3b25179`. The source tree IDs (`git rev-parse 3b25179:src 36fb558:src`) were `fffca4e8767344929ae90d2a8bdf7414127e92b9` for main and `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for head. Run the paired command once from the head package. It prints each construct peak in MiB and a summary per stage.
 
+For the #924 caller comparison, use the measurement checkout for C. Prepare sibling packages `tag` and `paging` with `src/`, `bin/` and `package.json` from `11789de` and `69a6cbe` respectively. Give them the two `measure-search-r3-870*.ts` scripts from C and link the same installed dependencies. The driver uses a private home, checks the ordered responses by digest and emits one numeric record per round in execution order. The stage 2 injection script depends on the earlier source layout and is available at `0a814fd` only for reproduction.
+
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
@@ -642,7 +644,8 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --capture-phases` | Same capture matrix with fixed scoring time and per-call phase timers (#924) |
-| `bun scripts/measure-search-r3-870.ts --capture-feasibility` | Isolated paired read and TEMP commit measurements with query plans and equality checks at `0a814fd` (#924) |
+| `bun scripts/measure-search-r3-870.ts --capture-feasibility` | Check out `0a814fd` first for the isolated read and TEMP commit measurements (#924) |
+| `bun scripts/measure-search-r3-870.ts --paired-capture ../tag ../paging` | Rotated comparison of three revisions using caller times (#924) |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |

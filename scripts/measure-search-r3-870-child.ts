@@ -41,12 +41,12 @@ export type CapturePhases = typeof emptyPhases;
 
 // Only synthetic children get this preload. Time the actual calls without importing this
 // fixture builder into stdio or adding callbacks to production. Refuse drift at each anchor.
-export function writeCaptureProbe(root: string, clock: number, feasibility = false): void {
+export function writeCaptureProbe(root: string, clock: number, clockOnly = false): void {
   const edits: [string, string, number?][] = [];
   const time = (key: string, statement: string, after = "") => {
     edits.push([statement, `const start_${key} = performance.now(); ${statement} captureTiming.${key}Ms += performance.now() - start_${key}; ${after}`]);
   };
-  time("read", 'const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }) ?? { rows: [] };',
+  time("read", 'const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }, captureState) ?? { rows: [] };',
     "captureTiming.pages++; captureTiming.candidates += page.rows.length;");
   time("policy", "const allowed = await currentPolicy().screen(row);", "captureTiming.screened++;");
   edits.push(["index.append(batch);", `{
@@ -54,18 +54,17 @@ export function writeCaptureProbe(root: string, clock: number, feasibility = fal
     captureTiming.appended += batch.length; captureTiming.batches++;
   }`, 2]);
   // Pin the scoring instant only. Lock deadlines, timers and elapsed time keep their normal clocks.
-  edits.push(["const now = activeStore?.readNow() ?? Date.now(), ranked = index.best(",
+  time("append", "index.finish();");
+  const scoring = "const now = activeStore?.readNow() ?? Date.now(), ranked = index.best(";
+  edits.push([scoring,
     `const now = ${clock}, startBest = performance.now(), ranked = index.best(`]);
   edits.push(["const baseline = args.ungrouped", "captureTiming.bestMs += performance.now() - startBest; const baseline = args.ungrouped"]);
   time("groups", "const weightedCapture = captureSlots ? index.bestCaptureGroups(query, captureSlots, now, useFts, args.explain === true) : [];");
   time("encode", "const result = options.boundSearchResults ? boundedSearchResult(rankedResult) : rankedResult;", "globalThis.__finishCaptureProbe();");
-  if (feasibility) {
-    edits.push(["const page = currentCapture()?.readPage(", "const page = globalThis.__experiment.current(currentCapture)?.readPage("]);
-    edits.push(["globalThis.__finishCaptureProbe();", "globalThis.__finishCaptureProbe(); globalThis.__experiment.ranks(ranked, weightedCapture);"]);
-  }
   const construct = 'const finish = observeMcpPhase(base, peaks, "construct");';
-  const session = [[construct, construct + " const start = performance.now(); captureTiming.constructs++;"],
+  const session = clockOnly ? [] : [[construct, construct + " const start = performance.now(); captureTiming.constructs++;"],
     ["finally { finish(); }\n}", "finally { captureTiming.constructMs += performance.now() - start; finish(); }\n}"]];
+  if (clockOnly) edits.splice(0, edits.length, [scoring, `const now = ${clock}, ranked = index.best(`]);
   put(join(root, "capture-probe.ts"), `
     import { readFileSync, writeFileSync } from "node:fs";
     const root = ${JSON.stringify(root)};
@@ -73,7 +72,7 @@ export function writeCaptureProbe(root: string, clock: number, feasibility = fal
       throw Error("capture probe needs the isolated benchmark home");
     const empty = ${JSON.stringify(emptyPhases)}, probe = globalThis.__captureProbe = { ...empty }, calls = [];
     globalThis.__finishCaptureProbe = () => { calls.push({ ...probe }); Object.assign(probe, empty); };
-    process.once("exit", () => writeFileSync(root + "/capture-times.json", JSON.stringify(calls), { mode: 0o600, flag: "wx" }));
+    if (!${clockOnly}) process.once("exit", () => writeFileSync(root + "/capture-times.json", JSON.stringify(calls), { mode: 0o600, flag: "wx" }));
     Bun.plugin({ name: "capture-search-timing", setup(builder) {
       builder.onLoad({ filter: /[/]src[/]mcp-(memory|session)[.]ts$/ }, ({ path }) => {
         let source = readFileSync(path, "utf8");
