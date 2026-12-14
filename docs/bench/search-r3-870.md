@@ -2,11 +2,17 @@
 
 ## Findings
 
+On a Linux host, the highest observed shared MCP construction peak fell **from 249.27 to 173.01 MiB** after compacting writer anchors. With 14,280 synthetic journal records frozen in checkpoint 11, the three fresh children went from 202.56-249.27 to 157.01-173.01 MiB. The two live-journal children went from 185.87-193.90 to 150.86-169.89 MiB. Each case is one observation. The real journal's composition and index freshness are unknown. No real home or macOS run was used.
+
+**Five of 27 first calls still exceeded 200 MiB** at completion. The project and user catch-ups crossed the threshold during construction (236.55 and 315.81 MiB). With indexes current, user-indexed curated search (209.94 MiB), live-journal broad search (221.67 MiB) and frozen-journal curated search (207.69 MiB) crossed it after construction. The separate frozen placement probe also reached **226.90 MiB**. R3 remains open.
+
+The capture-size fixture alone did not reproduce the overage. Its scope excludes long placement history. The history fixture below uses a synthetic mix of records and cannot identify the cause of any single macOS sample. Broad-query latency remains a separate finding.
+
+## Before compact anchors
+
 On a Linux host, **construction crossed 200 MiB before a search ran** in two synthetic cases. With current indexes and 14,280 distinct journal records frozen in checkpoint 11, shared MCP construction reached 202.56-249.27 MiB. With newly added curated rows, initial indexing reached 245.48 MiB for the project and 311.28 MiB for the user shard. Reopening the unchanged shards for the same empty query brought construction down to 108.22 and 101.80 MiB respectively.
 
 **The first search also matters.** With both indexes current and the earlier ten checkpoints, a curated hit query reached 297.86 MiB after construction at 108.46 MiB. The corresponding empty query reached 106.03 MiB. With the dense journal frozen, the curated call finished at 392.98 MiB. These completion readings include previous process peaks and carry a shared-window flag. The largest readings alone do not establish how many bytes search allocated.
-
-The earlier capture-size fixture did not reproduce the overage. It left long placement history untested. The follow-up below covers synthetic history. Neither the composition of the reported macOS journal nor its index freshness is known, so this identifies reproducible causes of pressure without identifying the cause of any single retained macOS sample.
 
 ## What the shared backend reads
 
@@ -18,7 +24,7 @@ The paths below refer to the 0.62.0 production source at `3b25179`.
 - **Curated stores.** `openExistingShardStore` and the `MemoryStore` constructor in `src/memory/store.ts` open the selected shard indexes, mutation handles and shard-local FTS databases. `GenerationIndex.refresh` compares persisted segment checkpoints. `SegmentReader.read` in `bridge.ts` can skip unchanged bodies on a matching stamp. New or changed segments require source reads, prefix verification and indexing of complete new rows. A legacy home-level `search-*.db` is outside the sharded lookup.
 - **First search.** The wrapper in `src/mcp-memory.ts` checks the lease, policy, project and selector. `beginRecallRead({ fenced: false })` probes the import fence under the transport root, fingerprints selected sources, refreshes the generation and checks consistency again. It does not walk the Git object cache. With stable bindings the open stores are reused. The bound capture DB supplies MCP FTS candidates. `MemoryStore.readPage` can resync a stale curated FTS copy and calls `viewRows` for nonempty candidate pages, folding lifecycle metadata from the open stores. The read screens candidates in pages of 256 before `ScreenedSearchIndex` in `search-fts.ts` appends to a per-query SQLite TEMP corpus, ranks, groups and bounds results. The index closes in `finally`.
 
-## Placement history and first-call measurements
+## Baseline placement history and first-call measurements
 
 The measurement commit was `b21641fc9160837979b76cd3a1b30392c9943ef1`. Each row used one new shared backend child on the Linux host with Bun 1.4.4, one context and one first call. The 27 children ran serially against the same temporary home. The generator ran separately. The table reports individual observations, with no percentile estimate. The full run took 6m39s.
 
@@ -40,7 +46,7 @@ The stages accumulate. The active home began with a user realm, one curated proj
 
 The number and mix of holds are a stress-case assumption. The fixture uses the placement test patterns for synthetic sealed plans, journal records and canonical generation rows. It never publishes a plan, contacts a remote memory store or reads a real home. The Git cache models object volume only.
 
-### First-call peaks
+### Baseline first-call peaks
 
 All peaks are process readings in MiB. The construct column precedes the read-tool wrapper. Search time includes recall preparation and excludes construction. All 27 construct samples had `peakRaised=true` with no shared flag. R means the search raised the peak without a shared flag. S means a shared window, including nested preparation. The sole R was the empty project catch-up call, which inherited an already over-budget construct peak. A missing prepare sample means telemetry recorded no separate rise.
 
@@ -74,7 +80,7 @@ All peaks are process readings in MiB. The construct column precedes the read-to
 | frozen-journal | broad | 2492.74 | 202.56 | 203.32 | 17323.85 | 324.59 S |
 | frozen-journal | curated | 2516.51 | 249.27 | 249.78 | 2251.92 | 392.98 S |
 
-### Placement proof probe
+### Baseline placement proof probe
 
 A separate cold process ran the following functions in order. Each cell gives elapsed ms for that step / process peak MiB at its end. Earlier steps warm later ones. These are diagnostic observations, separate from the uninstrumented MCP children above.
 
@@ -89,7 +95,7 @@ A separate cold process ran the following functions in order. Each cell gives el
 
 The first clear change was admission. The same archive went from 46.46 ms and 50.92 MiB to 1,207.87 ms and 110.13 MiB on empty-query construction when one extension activated verification. The cold window proof alone stayed around 70 MiB. Adding records raised the journal step, especially when `replayArchive` had to recreate and digest the projection. In the frozen probe, subsequent profile and store admission checks took the process above 200 MiB. The live and frozen runs had the same records. Their placement in the replay path changed.
 
-### Curated probe without long placement history
+### Baseline curated probe without long placement history
 
 At `c3bf385453919076e64f66bed9aa728ca68f45e0`, a second diagnostic used the full 72 additional log segments, one writer, no extension, no checkpoints and a small capture fixture. Each disposable child sampled process peaks before and after synchronous methods, preserving inputs and return values. This changes timing. Nested measurements overlap.
 
@@ -97,17 +103,94 @@ At `c3bf385453919076e64f66bed9aa728ca68f45e0`, a second diagnostic used the full
 - **Current indexes.** Empty and curated calls with both shards indexed completed at 63.93 and 199.46 MiB. The curated call entered `viewRows` 19 times, with a largest single observed rise of 29.53 MiB. Across 19 `ScreenedSearchIndex.append` calls the largest individual rise was 2.44 MiB. Final `best` showed no rise. This points to repeated metadata folding during paging as a target for a controlled comparison.
 - **Measurement limit.** Some method-boundary readings exceeded the later telemetry peak, including 222.41 MiB at index return versus 203.61 MiB at project construction completion. As in the capture-only run, the apparent decreases in Linux `VmHWM` remain unexplained. Preserve both sets of readings and avoid adding their differences together.
 
-## Proposed changes for review
+## Compact writer anchors
 
-- First isolate read admission from the full publication replay caches. Verify archive members through a bounded buffer. Reuse immutable proof data only within a guarded admission and check membership, stamps, markers, pending intents and writer anchors again at its boundary. Keep strict and profile checks separate. Preserve the complete chain, conflict and projection digest checks. The cheap checkpoint token alone cannot establish archive integrity.
-- Bound changed-segment buffers and process complete lines incrementally inside the existing transaction. Retain exact full-prefix verification, concurrent rewrite detection, partial-tail handling and equivalence with a full rebuild.
-- Compare the current per-page lifecycle fold with one metadata projection scoped to a single guarded read. Keep policy screening per candidate, the final consistency check, ranking, session grouping, result limits and content-free telemetry. Reject a stale projection on any input change.
+The six writer and realm admission callers need the verified frontier and the seal at each referenced sequence. They now use the ordered seals from `readPlacementWriterJournalAnchors`. A cold read uses the same decoder and verifier as a full snapshot. It applies the archived and live chunks to one projection without cloning it or filling the archive, prefix, tail or full snapshot caches. It checks the sealed archive digest before the live tail and rechecks the inventory before caching the result. Pending append and checkpoint rules still apply.
 
-These are proposals. No production code or macOS run was part of this measurement. Broad-query latency is a separate finding below.
+An exact snapshot-token match lets the reader derive seals from a full snapshot already held by sync. Otherwise it can reuse one compact result for that same token. A failed read or explicit cache release discards the compact result. The returned seals are frozen and the activation and epoch are detached. Full transport and recovery keep their records and request receipts.
+
+### First pass with full request receipts
+
+At `996535b0fd23ae13e55fd83522b2b000784b5f53`, the compact result still left one full record per request alive during verification. Construction with live records fell to 159.23 and 159.30 MiB. Frozen construction fell from 249.06, 202.56 and 249.27 MiB to **232.77**, 181.94 and 165.79 MiB in empty, broad and curated order. The median fell 67.12 MiB, but the empty case still crossed 200 MiB. The standalone frozen journal step reached 170.07 MiB versus 168.50 MiB before.
+
+The first pass also exceeded 200 MiB at project and user catch-up (construct/search 262.70/263.45 and 314.62/319.00 MiB), user-indexed curated search (308.60 MiB) and all three frozen searches (234.68, 213.07 and 228.11 MiB). The second pass keeps only the request ID and seal in the anchor projection. Each ID still participates in duplicate detection and each sorted ID/seal pair still participates in the checkpoint digest.
+
+### Second pass with request seals
+
+The production code and benchmark at `1b6c3d0ac06a5182f90202f35c7a1b28c15ac5d2` ran the same 27-child matrix in 6m32s. The capture sizes, hit counts, added log sizes, record counts and file counts matched the baseline. The regenerated epoch tree measured 11,588,439 bytes and the final checkpoint tree 90,688,736 bytes. The resulting project and user indexes measured 65,425,408 and 89,616,384 bytes. The first table uses the same timing, peak and flag conventions as the baseline. A dash indicates that the phase emitted no separate rise. The second table gives the separate cold probe in ms / peak MiB.
+
+| Stage | First query | Construct ms | Construct MiB | Prepare MiB | Search ms | Search MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| base | empty | 43.91 | 55.92 | 59.06 | 20.97 | 61.71 S |
+| base | broad | 48.61 | 51.49 | 55.08 | 16045.73 | 96.61 S |
+| writers | empty | 45.82 | 50.83 | 53.93 | 21.42 | 57.22 S |
+| writers | broad | 45.94 | 50.84 | 53.93 | 17436.47 | 92.86 S |
+| transport | empty | 44.00 | 50.84 | 54.33 | 21.00 | 57.17 S |
+| transport | broad | 47.68 | 51.43 | 54.43 | 16129.00 | 93.48 S |
+| legacy | empty | 43.64 | 50.97 | 54.76 | 21.12 | 57.69 S |
+| legacy | broad | 44.69 | 51.29 | 53.99 | 16169.62 | 95.00 S |
+| epoch | empty | 42.39 | 52.28 | 55.77 | 21.02 | 58.63 S |
+| epoch | broad | 45.45 | 50.99 | 54.15 | 16141.40 | 95.71 S |
+| archive | empty | 46.45 | 50.54 | 54.14 | 20.92 | 56.95 S |
+| archive | broad | 43.16 | 51.25 | 54.22 | 16379.09 | 94.07 S |
+| extension | empty | 1247.76 | 105.05 | 105.50 | 19.77 | 107.47 S |
+| extension | broad | 1240.25 | 115.57 | 116.21 | 16553.20 | 147.36 S |
+| project-catch-up | empty | 14545.27 | 236.55 | - | 23.78 | 238.64 R |
+| project-indexed | empty | 1232.51 | 106.23 | 106.86 | 21.86 | 109.13 S |
+| project-indexed | broad | 1232.00 | 108.87 | 109.60 | 16467.34 | 136.27 S |
+| project-indexed | curated | 1221.84 | 105.89 | 106.63 | 459.23 | 139.18 S |
+| user-catch-up | empty | 18852.51 | 315.81 | 317.04 | 24.03 | 320.20 S |
+| user-indexed | empty | 1232.14 | 101.27 | 102.12 | 25.54 | 105.38 S |
+| user-indexed | broad | 1220.07 | 106.76 | 107.52 | 16061.29 | 140.80 S |
+| user-indexed | curated | 1220.51 | 109.88 | 110.79 | 2151.34 | 209.94 S |
+| live-journal | empty | 2271.07 | 150.86 | 151.52 | 24.04 | 154.63 S |
+| live-journal | broad | 2320.17 | 169.89 | 170.77 | 16040.30 | 221.67 S |
+| frozen-journal | empty | 2409.90 | 157.01 | - | 25.26 | 157.01 |
+| frozen-journal | broad | 2472.99 | 173.01 | - | 16190.73 | 189.59 R |
+| frozen-journal | curated | 2518.24 | 161.11 | - | 2292.66 | 207.69 R |
+
+| Step | Extension | Live journal | Frozen journal |
+| --- | ---: | ---: | ---: |
+| readActivePlacementBinding | 4 / 47.35 | 5 / 41.31 | 6 / 42.09 |
+| resolvePlacementWindow | 171 / 73.23 | 164 / 71.20 | 179 / 73.23 |
+| readPlacementWriterJournalAnchors | 44 / 77.40 | 1052 / 99.61 | 1165 / 155.59 |
+| resolveShardProfile (user) | 223 / 86.01 | 235 / 123.35 | 256 / 204.71 |
+| openExistingShardStore (project and user) | 868 / 121.33 | 907 / 150.54 | 948 / 225.90 |
+| beginRecallRead and consistency check | 8 / 120.34 | 11 / 150.97 | 12 / 226.90 |
+
+The frozen-journal step in the separate probe fell from 168.50 to 155.59 MiB. Its later user profile, store open and recall preparation readings were **204.71, 225.90 and 226.90 MiB**. That sequence calls the diagnostic steps explicitly in a different order from MCP construction. These measurements show that a fresh process can still exceed 200 MiB during admission. The user-indexed curated case changed substantially before the dense journal was added. The measurements cannot attribute that entire difference to compact anchors.
+
+The live broad call read 221.68 MiB after the response. The other four over-budget calls had the same over-budget reading at search completion and response. Frozen curated raised the process peak without a shared flag. Project catch-up also raised it, after an already high construct. User catch-up, user-indexed curated and live broad were shared windows.
+
+### Small increments and curated page allocations
+
+The extended `--curated-probe` at `1b6c3d0ac06a5182f90202f35c7a1b28c15ac5d2` used the same small capture, one writer and no long placement history. Each empty-query child opened the store with the indicated change. The suffix column sums complete bytes returned by `SegmentReader.read` for indexing. Construct and completion peaks are in MiB.
+
+| Change | Suffix bytes | Construct | Search |
+| --- | ---: | ---: | ---: |
+| 36 new project segments | 19,035,370 | 205.97 | 210.46 |
+| Project unchanged | 0 | 54.33 | 58.81 |
+| 36 new user segments | 26,083,645 | 251.65 | 254.84 |
+| Both unchanged | 0 | 54.40 | 64.43 |
+| One row appended to 1,500,755 project bytes | 2,416 | 58.95 | 66.77 |
+| One row appended to 8,302,070 user bytes | 2,415 | 76.86 | 84.80 |
+
+The 19 and 26 MB steps index the entire new source in one open. A normal incremental refresh skips unchanged stamps and indexes only newly completed lines. Even the one-row case reads and verifies the entire changed prefix. It models the indexing work of a small sync increment, with no transport, and cannot establish a typical sync size. Large catch-up remains a separate gap.
+
+With both indexes current, the first curated call finished at **209.82 MiB** versus 64.43 MiB for empty. The 19 pages ran the global lifecycle fold 19 times. The entry and generation metadata queries each returned 18,647 rows per page. The largest measured increase among the SQL reads occurred while `MemoryStore.readRows` materialized, deduplicated and sorted entry metadata.
+
+| Measured operation | Rows returned across pages | First call heap change MiB | Largest single peak rise MiB |
+| --- | ---: | ---: | ---: |
+| Entry metadata | 354,293 | 7.86 | 12.63 |
+| Generation membership | 354,293 | 2.29 | 6.56 |
+| Selected candidate bodies | 4,688 | 0.00 | 1.03 |
+| Enclosing `viewRows` | - | 10.16 | 28.81 |
+
+The probe also observed method-boundary peaks of 211.88 MiB for project catch-up and 262.06 MiB for user catch-up. The largest single peak rises in screened append and final selection were 2.71 and 0.00 MiB. The heap column samples `process.memoryUsage().heapUsed` around the first synchronous call. It includes garbage collection and allocator effects. A zero reading cannot rule out an allocation. The enclosing operation includes the SQL reads, map construction and global relation fold. Its method-boundary peak reached 224.91 MiB. These probes cannot partition the remaining peak among those operations. Cross-project and promoted-copy relations require the global fold. Neither indexing nor lifecycle code changed in this comparison.
 
 ## Capture-size fixture
 
-On 2026-12-14 the capture-size fixture on a Linux host did not reproduce the **200 MiB** R3 overage in #870. Its 36 searches did not cover construction on a home with long placement history. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. The macOS observations in #870 remain unexplained by this run.
+On 2026-12-14 the original capture-size fixture on a Linux host did not reproduce the **200 MiB** R3 overage in #870. Its 36 searches did not cover construction on a home with long placement history. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. The macOS observations in #870 remain unexplained by this run.
 
 ### Fixture and method
 
@@ -159,7 +242,35 @@ Ready time covers process start to backend creation for the shared child and spa
 
 The highest uncredited idle-gap sample was 107.69 MiB. No on-emitted phase reported a rise. Of 36 completed calls, 10 raised a peak attributable to search and 21 carried the shared-window flag.
 
+### Capture-size rerun with compact anchors
+
+At `1b6c3d0ac06a5182f90202f35c7a1b28c15ac5d2`, the 36-call control took 5m31s. The same capture sizes and match counts yielded a maximum search reading of 117.73 MiB and a maximum response reading of 117.78 MiB. The tables use the same units, flags and phase definitions as above.
+
+| Scenario | Query | Round 1 | Round 2 | Round 3 |
+| --- | --- | ---: | ---: | ---: |
+| Shared, clear | broad | 99.66 / 99.66 S | 110.09 / 110.09 | 109.05 / 109.05 |
+| Shared, clear | selective | 105.79 / 105.79 S | 115.95 / 115.95 R | 117.54 / 117.54 R |
+| Shared, clear | empty | 106.45 / 106.46 S | 116.02 / 116.02 R | 110.68 / 110.68 |
+| Stdio, clear | broad | 115.51 / 115.55 R | 113.07 / 113.07 S | 112.46 / 112.46 R |
+| Stdio, clear | selective | 108.91 / 108.95 S | 109.16 / 109.19 S | 106.64 / 106.66 S |
+| Stdio, clear | empty | 66.11 / 66.13 S | 65.84 / 65.94 R | 65.46 / 65.51 S |
+| Shared, locked | broad | 95.89 / 95.90 S | 106.91 / 106.91 | 106.91 / 106.91 |
+| Shared, locked | selective | 101.70 / 101.70 S | 110.93 / 110.93 R | 113.91 / 113.91 R |
+| Shared, locked | empty | 102.46 / 102.52 S | 111.05 / 111.05 S | 106.91 / 106.91 |
+| Stdio, locked | broad | 117.73 / 117.78 S | 116.54 / 116.60 S | 115.45 / 115.47 S |
+| Stdio, locked | selective | 105.73 / 105.75 R | 107.68 / 107.71 S | 105.96 / 106.00 S |
+| Stdio, locked | empty | 65.71 / 65.75 S | 65.68 / 65.70 S | 66.85 / 66.88 S |
+
+| Scenario | Ready p95 ms | Idle RSS / peak p95 MiB | Startup | Construct | Recall preparation |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | 47.91 | 41.41 / 41.41 | 47.82 / 45.35 (1) | 49.34 / 60.80 (1) | 7.96 / 116.05 (4) |
+| Stdio, clear | 151.90 | 68.99 / 68.99 | 86.03 / 56.28 (9) | 48.81 / 70.85 (9) | 8.03 / 62.89 (6) |
+| Shared, locked | 40.28 | 34.38 / 34.38 | 40.20 / 34.57 (1) | 46.66 / 54.22 (1) | 9.79 / 111.08 (5) |
+| Stdio, locked | 144.22 | 62.21 / 62.21 | 80.42 / 47.56 (9) | 49.33 / 62.81 (9) | 8.21 / 63.09 (8) |
+
 ## Separate latency finding
+
+The capture-size rerun measured broad p95 of 16.49-16.71 s, selective p95 of 320.18-324.22 ms and empty p95 of 15.47-23.51 ms. The final history matrix measured **16.04-17.44 s** for the eleven broad first searches, excluding construction. Anchor compaction leaves the broad scan and ranking work unchanged.
 
 The earlier 331,485,184-byte fixture at `6419e49c78ad80d707fc364c0b83e8d9ddb9314f` measured **10.62-10.88 s** broad-query p95 over 20 repetitions per scenario. The larger fixture measured **16.49-16.99 s** broad-query p95, 320.39-329.71 ms selective p95 and 15.26-23.85 ms empty p95. The fixture, index preparation and repetition count changed, so the two runs cannot isolate a release regression.
 
@@ -182,6 +293,6 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | --- | --- |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
-| `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes |
+| `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
 
 Adding `--smoke` to the capture or history command selects a small functional check. The history output prints one JSON object per line. Phase tuples give the name, wall ms, peak MiB, peak-raised flag and shared-window flag, in that order.
