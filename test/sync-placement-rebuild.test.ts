@@ -36,6 +36,22 @@ test("static journal fixture seals and independent expected states match increme
   expect(JSON.stringify(projection.states())).not.toContain("private-canary");
 });
 
+test("#870 anchor request seals preserve every projection digest and reject duplicate requests", () => {
+  const full = new PlacementProjection(epoch()), anchors = new PlacementProjection(epoch(), "seals");
+  expect(anchors.digest()).toBe(full.digest());
+  for (const row of fixture.records) {
+    full.apply(row); anchors.apply(row);
+    expect(anchors.digest()).toBe(full.digest());
+  }
+  // Independently hash the fixture's expected states, row identities and sorted request/seal pairs.
+  expect(anchors.digest()).toBe("b2846db07765caf3abe6300d8218028d2104a1b41937aa459d4a22752204d1f4");
+  const duplicate = createPlacementRecord(fixture.epochHash, anchors.sequence + 1, anchors.headHash, event(0));
+  rejected(() => anchors.apply(duplicate), "conflict");
+  expect(anchors.digest()).toBe(full.digest());
+  rejected(() => anchors.request(duplicate.requestId), "invalid");
+  expect(full.request(duplicate.requestId)).toEqual(fixture.records[0]);
+});
+
 test("old release request cannot replay after a later hold or advance the frontier on conflict", () => {
   const projection = rebuildPlacementProjection(epoch(), fixture.records.slice(0, 5)), before = projection.states(), previous = projection.headHash;
   const release = event(3), replay = createPlacementRecord(projection.epochHash, 6, projection.headHash, release);

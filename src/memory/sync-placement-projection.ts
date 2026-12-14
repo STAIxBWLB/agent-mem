@@ -22,11 +22,16 @@ export class PlacementProjection {
   #headHash: string;
   readonly #states = new Map<string, PlacementProjectedState>();
   readonly #rowHashes = new Map<string, string>();
-  readonly #requests = new Map<string, PlacementRecord>();
-  constructor(epoch: PlacementEpoch) { this.#epoch = validatePlacementEpoch(epoch); this.#epochHash = placementEpochHash(this.#epoch); this.#headHash = this.#epochHash; }
+  // Anchor verification needs request uniqueness and the exact digest, but never returns request receipts.
+  readonly #requests = new Map<string, PlacementRecord | string>();
+  readonly #requestMode: "records" | "seals";
+  constructor(epoch: PlacementEpoch, requestMode: "records" | "seals" = "records") {
+    this.#epoch = validatePlacementEpoch(epoch); this.#epochHash = placementEpochHash(this.#epoch);
+    this.#headHash = this.#epochHash; this.#requestMode = requestMode;
+  }
   /** Independent copy: stored states and records are never mutated in place (apply copies, readers get copies), so sharing them is safe. */
   clone(): PlacementProjection {
-    const out = new PlacementProjection(this.#epoch); out.#sequence = this.#sequence; out.#headHash = this.#headHash;
+    const out = new PlacementProjection(this.#epoch, this.#requestMode); out.#sequence = this.#sequence; out.#headHash = this.#headHash;
     for (const [key, value] of this.#states) out.#states.set(key, value);
     for (const [key, value] of this.#rowHashes) out.#rowHashes.set(key, value);
     for (const [key, value] of this.#requests) out.#requests.set(key, value);
@@ -36,12 +41,15 @@ export class PlacementProjection {
   digest(): string {
     const sorted = <T>(map: Map<string, T>) => [...map].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
     return hashJSON(["agent-mem.sync-placement-projection-digest/v1", this.#epochHash, this.#sequence, this.#headHash,
-      sorted(this.#states), sorted(this.#rowHashes), sorted(this.#requests).map(([id, record]) => [id, record.seal])]);
+      sorted(this.#states), sorted(this.#rowHashes), sorted(this.#requests).map(([id, record]) => [id, typeof record === "string" ? record : record.seal])]);
   }
   get epochHash(): string { return this.#epochHash; }
   get sequence(): number { return this.#sequence; }
   get headHash(): string { return this.#headHash; }
-  request(requestId: string): PlacementRecord | undefined { const record = this.#requests.get(requestId); return record ? validatePlacementRecord(record) : undefined; }
+  request(requestId: string): PlacementRecord | undefined {
+    if (this.#requestMode === "seals") throw new SyncPlacementJournalError("invalid");
+    const record = this.#requests.get(requestId); return record ? validatePlacementRecord(record) : undefined;
+  }
   get(key: PlacementKey): PlacementProjectedState | undefined {
     const normalized = validatePlacementKey(key), priorHash = this.#rowHashes.get(identity(normalized));
     if (priorHash !== undefined && priorHash !== normalized.rowHash) throw new SyncPlacementJournalError("conflict");
@@ -77,7 +85,8 @@ export class PlacementProjection {
     }
     next.held = next.reasons.length > 0;
     // All format/chain/request/source/outcome checks precede mutation: a rejected record never advances the frontier.
-    this.#states.set(id, next); this.#rowHashes.set(rowIdentity, record.key.rowHash); this.#requests.set(record.requestId, record);
+    this.#states.set(id, next); this.#rowHashes.set(rowIdentity, record.key.rowHash);
+    this.#requests.set(record.requestId, this.#requestMode === "seals" ? record.seal : record);
     this.#sequence = record.sequence; this.#headHash = record.seal;
   }
 }

@@ -193,7 +193,7 @@ function replayArchive(p: Paths, epoch: PlacementEpoch, seals?: string[]): { rec
   const manifest = p.window.manifests.at(-1); if (!manifest) return undefined;
   const key = canonicalJSON([p.hash, manifest.seal, p.window.token]);
   if (!seals && archiveReplay?.key === key) return { records: [...archiveReplay.records], chunks: archiveReplay.chunks.map(chunk => ({ ...chunk })), projection: archiveReplay.projection.clone() };
-  const projection = new PlacementProjection(epoch), records: PlacementRecord[] = [], chunks: Chunk[] = [];
+  const projection = new PlacementProjection(epoch, seals ? "seals" : "records"), records: PlacementRecord[] = [], chunks: Chunk[] = [];
   for (const [index, chunk] of archivedChunks(p).entries()) {
     if (chunk.name !== `records-${String(index).padStart(5, "0")}.jsonl`) fail();
     const bytes = readOwned(join(chunk.dir, chunk.name), PLACEMENT_JOURNAL_CHUNK_MAX_BYTES);
@@ -242,7 +242,7 @@ function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | Place
     else { if (pendingBytes.length > PLACEMENT_JOURNAL_ROOT_MAX_BYTES) fail("bound"); pending = decode(pendingBytes, value => intent(value, p.hash)); }
   }
   const archive = replayArchive(p, epoch, seals), base = archive?.chunks.length ?? 0;
-  let projection = archive?.projection ?? new PlacementProjection(epoch);
+  let projection = archive?.projection ?? new PlacementProjection(epoch, seals ? "seals" : "records");
   const records = archive?.records ?? [], chunks = archive?.chunks ?? [];
   const apply = (bytes: Buffer) => applyChunk(bytes, projection, records, seals);
   const chunkNames = [...before.files.keys()].filter(name => /^records-\d{5}\.jsonl$/.test(name));
