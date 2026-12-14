@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.61.0
 
 ### Added
 
@@ -21,6 +21,14 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Active placement sync can locally admit a verified versioned agent-hub release copy without changing the sealed writer inventory, and can carry a strictly proven removed root without spending a revision. Local purge still checks every declared writer before writing its intent. Refs #864.
 - MCP and SessionStart reads no longer create absent project shards. Work-list reads also retain access to existing aliased logs and detect a shard created by a later writer. Claude-mem imports page past skipped rows without creating a shard or cursor for an all-skipped source. Decay and vault-candidate reads retain shared notes from the user shard when the project shard is absent; confirmed decay applies there. Refs #863.
 - After repeated sync failures, `amem doctor` now recommends `amem sync` to retry immediately. The previous command used `--force` without the required `--if-due`. Refs #882.
+
+### Compatibility with N-1 (0.60.0)
+
+- **Storage and formats.** No index version change and no format floor. Curated rows, capture rows and the hook spool keep their formats, so 0.60.0 and 0.61.0 can share a memory home. Three differences matter while both run. 0.60.0 does not take the new `import-fence.db` lock when it imports, so a read is protected from a half-applied import only once every process that imports on the home has 0.61.0. 0.60.0 ignores the optional `nextPair` resume point in `sync-state.json` and drops it when it records a sync, so the next scheduled run starts from the first pair. On a placement home with more than 256 entries under `projects/`, 0.60.0 still refuses to sync.
+- **Configuration.** No `amem.config.json` change and no new hook. On a placement home, run `amem migrate --sync-placement --writers` after installing, as after any upgrade; it prints the renewal commands when the new install must be declared before the next sync.
+- **Host API.** The host API version stays 1 and no root or `./platform` export is removed. `RecallBusyError`, `RECALL_BUSY_MESSAGE` and `McpCallBusyError` are new root exports, and some store methods accept new optional parameters. A host that reads through the library can now receive `RecallBusyError` where 0.60.0 waited up to 3 s or failed with a plain or raw lock error.
+- **MCP.** The same 12 tools with unchanged inputs; the `@staix/mcp-stdio` pin stays at 1.2.1. Read tools can answer with the retryable `read_busy` message.
+- **CLI.** `amem alias compare` is new; 0.60.0 refuses it as an unknown command and changes nothing. Marked `amem list --json` on a capture-only project outside the activated inventory returns an object instead of failing. No command or option is removed.
 
 ## 0.60.0
 
