@@ -2,9 +2,11 @@
 
 ## Findings
 
-On a Linux host, the highest observed shared MCP construction peak fell **from 249.27 to 173.01 MiB** after compacting writer anchors. With 14,280 synthetic journal records frozen in checkpoint 11, the three fresh children went from 202.56-249.27 to 157.01-173.01 MiB. The two live-journal children went from 185.87-193.90 to 150.86-169.89 MiB. Each case is one observation. The real journal's composition and index freshness are unknown. No real home or macOS run was used.
+In the initial comparison on a Linux host, the highest observed shared MCP construction peak fell **from 249.27 to 173.01 MiB** after compacting writer anchors. With 14,280 synthetic journal records frozen in checkpoint 11, the three fresh children went from 202.56-249.27 to 157.01-173.01 MiB. The two live-journal children went from 185.87-193.90 to 150.86-169.89 MiB. Each case is one observation. The real journal's composition and index freshness are unknown. No real home or macOS run was used.
 
-**Five of 27 first calls still exceeded 200 MiB** at completion. The project and user catch-ups crossed the threshold during construction (236.55 and 315.81 MiB). With indexes current, user-indexed curated search (209.94 MiB), live-journal broad search (221.67 MiB) and frozen-journal curated search (207.69 MiB) crossed it after construction. The separate frozen placement probe also reached **226.90 MiB**. R3 remains open.
+A [follow-up after the writer append change](#writer-append-regression-and-cold-construction-recheck) measured a frozen construction peak of **256.16 MiB**. Paired runs crossed 200 MiB on both versions, even though every fresh MCP child used the compact path. The initial 173.01 MiB result is specific to that run.
+
+**Five of 27 first calls in the initial compact run still exceeded 200 MiB** at completion. The project and user catch-ups crossed the threshold during construction (236.55 and 315.81 MiB). With indexes current, user-indexed curated search (209.94 MiB), live-journal broad search (221.67 MiB) and frozen-journal curated search (207.69 MiB) crossed it after construction. The separate frozen placement probe also reached **226.90 MiB**. R3 remains open.
 
 The capture-size fixture alone did not reproduce the overage. Its scope excludes long placement history. The history fixture below uses a synthetic mix of records and cannot identify the cause of any single macOS sample. Broad-query latency remains a separate finding.
 
@@ -107,7 +109,7 @@ At `c3bf385453919076e64f66bed9aa728ca68f45e0`, a second diagnostic used the full
 
 The six writer and realm admission callers need the verified frontier and the seal at each referenced sequence. They now use the ordered seals from `readPlacementWriterJournalAnchors`. A cold read uses the same decoder and verifier as a full snapshot. It applies the archived and live chunks to one projection without cloning it or filling the archive, prefix, tail or full snapshot caches. It checks the sealed archive digest before the live tail and rechecks the inventory before caching the result. Pending append and checkpoint rules still apply.
 
-An exact snapshot-token match lets the reader derive seals from a full snapshot already held by sync. Otherwise it can reuse one compact result for that same token. A failed read or explicit cache release discards the compact result. The returned seals are frozen and the activation and epoch are detached. Full transport and recovery keep their records and request receipts.
+An exact snapshot-token match lets the reader reuse one compact result or derive seals from a full snapshot already held by sync. On a changed token, a warm writer now reuses verified journal portions as described below. A failed read or explicit cache release discards the compact result. The returned seals are frozen and the activation and epoch are detached. Full transport and recovery keep their records and request receipts.
 
 ### First pass with full request receipts
 
@@ -161,6 +163,41 @@ The production code and benchmark at `1b6c3d0ac06a5182f90202f35c7a1b28c15ac5d2` 
 The frozen-journal step in the separate probe fell from 168.50 to 155.59 MiB. Its later user profile, store open and recall preparation readings were **204.71, 225.90 and 226.90 MiB**. That sequence calls the diagnostic steps explicitly in a different order from MCP construction. These measurements show that a fresh process can still exceed 200 MiB during admission. The user-indexed curated case changed substantially before the dense journal was added. The measurements cannot attribute that entire difference to compact anchors.
 
 The live broad call read 221.68 MiB after the response. The other four over-budget calls had the same over-budget reading at search completion and response. Frozen curated raised the process peak without a shared flag. Project catch-up also raised it, after an already high construct. User catch-up, user-indexed curated and live broad were shared windows.
+
+### Writer append regression and cold construction recheck
+
+At `46943c646e03a6e387ca5675525b4aa031c8a018`, changing the inventory token inside a single append made the writer re-run cold verification at each change. With one existing record and a full read before append, the regression tests counted four cold proofs in window 0 and five after checkpointing that record. The latter case creates a new live chunk.
+
+At `aa56360184dbf04d43e0f13f2e56d5aae9fd064b`, both tests counted **zero cold proofs**. After a token change, an existing tail, prefix or archive projection for the same epoch selects the incremental snapshot path. Each cache still has to satisfy its own validation checks. The reader derives seals from the newly verified snapshot. A full read of a different epoch leaves cold admission compact.
+
+On a Linux host with Bun 1.4.4, `--history --journal-only` rebuilt the same synthetic history and primed each curated index with an untimed store open and empty page read. Only the five live and frozen children ran. The 14,280 journal records and 90,688,736-byte final checkpoint tree matched the earlier sizes. The following are individual process peaks in MiB. Each child ran its first query after construction.
+
+| Stage | First query | Earlier construct at `1b6c3d0` | Construct at `aa56360` | Search at `aa56360` |
+| --- | --- | ---: | ---: | ---: |
+| Live | empty | 150.86 | 169.75 | 173.47 S |
+| Live | broad | 169.89 | 120.88 | 165.67 S |
+| Frozen | empty | 157.01 | 165.30 | 165.30 |
+| Frozen | broad | 173.01 | 256.16 | 389.02 S |
+| Frozen | curated | 161.11 | 226.20 | 345.74 S |
+
+The live maximum was similar. **Frozen construction exceeded 200 MiB twice**, with both calls above the threshold in recall preparation (257.59 and 227.38 MiB) and at completion. The earlier frozen maximum of 173.01 MiB did not hold on this run.
+
+A separate paired diagnostic used the same five cases on one regenerated fixture. The runner used two private copies of the `aa56360` package. In one it restored `src/memory/sync-placement-journal-storage.ts` from `46943c6`, the only difference under `src/`. For each case it started a fresh child per version, in reviewed/updated, updated/reviewed, then reviewed/updated order. A temporary runner read `placementAnchorDecodes.cold` and `placementStorageDecodes.snapshot` after each response. All 30 children recorded one cold anchor proof and zero full snapshot decodes. Each cell shows construct / search completion MiB.
+
+| Journal | Query | Version | Pair 1 | Pair 2 | Pair 3 |
+| --- | --- | --- | ---: | ---: | ---: |
+| live | empty | `46943c6` | 154.80 / 158.73 S | 153.18 / 156.83 S | 154.43 / 158.40 S |
+| live | empty | `aa56360` | 155.63 / 159.33 S | 169.93 / 175.06 S | 163.57 / 167.15 S |
+| live | broad | `46943c6` | 169.38 / 205.89 S | 165.39 / 205.33 S | 152.22 / 192.46 S |
+| live | broad | `aa56360` | 168.07 / 205.75 S | 154.18 / 191.31 S | 151.61 / 191.01 S |
+| frozen | empty | `46943c6` | 254.96 / 257.32 S | 175.44 / 176.31 R | 255.68 / 257.95 S |
+| frozen | empty | `aa56360` | 166.58 / 166.58 | 176.41 / 176.41 | 253.98 / 256.59 S |
+| frozen | broad | `46943c6` | 254.94 / 388.09 S | 172.64 / 206.25 S | 150.47 / 177.00 R |
+| frozen | broad | `aa56360` | 225.29 / 335.36 S | 252.88 / 390.09 S | 173.63 / 200.03 S |
+| frozen | curated | `46943c6` | 254.41 / 403.02 R | 153.49 / 200.52 R | 170.99 / 302.36 R |
+| frozen | curated | `aa56360` | 252.61 / 405.88 S | 225.74 / 336.75 S | 159.98 / 244.77 R |
+
+Live construction stayed below 200 MiB in all pairs. Frozen construction exceeded it in **4 of 9** reviewed children and **5 of 9** updated children. The respective frozen medians were 175.44 and 225.29 MiB, with maxima of 255.68 and 253.98 MiB. Both versions showed substantial variation on the same inputs. The counters confirm that the warm writer path stayed out of cold MCP construction. These samples do not establish equal memory use or explain the variability.
 
 ### Small increments and curated page allocations
 
@@ -293,6 +330,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | --- | --- |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
+| `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
 
 Adding `--smoke` to the capture or history command selects a small functional check. The history output prints one JSON object per line. Phase tuples give the name, wall ms, peak MiB, peak-raised flag and shared-window flag, in that order.
