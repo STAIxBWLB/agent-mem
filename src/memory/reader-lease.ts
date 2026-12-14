@@ -95,12 +95,15 @@ function admitReader(memoryDir: string): void {
 
 /** One lease per process/physical home/namespace, reference-counted across handles.
  * Shard scope shares root admission and native identity; it grants no authority.
- * An unref'd timer does not keep the process resident. */
-export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?: number; signature?: string; scope?: "shard" } = {}): ReaderLease {
+ * An unref'd timer does not keep the process resident.
+ * `admissionTimeoutMs` (#893) bounds only this registration's admission wait, never below what `busyTimeoutMs` fixes for the
+ * lease: renewal and release keep the lease's own wait, so a display read's short budget cannot shorten them. */
+export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?: number; admissionTimeoutMs?: number; signature?: string; scope?: "shard" } = {}): ReaderLease {
   if (options.scope !== undefined && options.scope !== "shard") throw new Error("invalid reader lease scope");
   const scope: LeaseScope = options.scope === "shard" ? "shard" : "legacy";
   const requestedTimeout = options.busyTimeoutMs ?? 3000;
   if (!Number.isSafeInteger(requestedTimeout) || requestedTimeout < 0 || requestedTimeout > 3000) throw new Error("invalid reader admission busy timeout");
+  if (options.admissionTimeoutMs !== undefined && (!Number.isSafeInteger(options.admissionTimeoutMs) || options.admissionTimeoutMs < 0 || options.admissionTimeoutMs > 3000)) throw new Error("invalid reader admission busy timeout");
   if (options.signature !== undefined && (typeof options.signature !== "string" || !/^[a-f0-9]{64}$/.test(options.signature))) throw new Error("invalid reader lease identity");
   const pid = process.pid;
   // A live reference already established this process lifetime; nested readers keep the same identity.
@@ -116,6 +119,8 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
   memoryDir = realPath(memoryDir);
   const file = fileFor(memoryDir, process.pid, signature, scope);
   const busyTimeoutMs = open.get(file)?.busyTimeoutMs ?? requestedTimeout;
+  // A nested registration takes its own admission wait, capped by the lease's established wait.
+  const admissionMs = Math.min(busyTimeoutMs, options.admissionTimeoutMs ?? busyTimeoutMs);
   withFence(memoryDir, () => {
     admitReader(memoryDir);
     const current = open.get(file);
@@ -144,7 +149,7 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
     timer.unref();
     open.set(file, { refs: 1, timer, busyTimeoutMs });
     activeIdentity = { pid, signature };
-  }, busyTimeoutMs);
+  }, admissionMs);
   let released = false;
   const release = () => {
     if (released) return;

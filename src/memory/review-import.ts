@@ -122,13 +122,14 @@ export function assertReviewImportFloor(home: string): void {
 
 export class ModelReviewStore {
   private db: Database;
-  constructor(private readonly home: string, create: boolean) {
+  /** `busyTimeoutMs` (#893): a display listing passes what remains of its read budget. */
+  constructor(private readonly home: string, create: boolean, busyTimeoutMs = 1000) {
     if (create) assertReviewImportFloor(home);
     assertNoPendingPurge(home);
     this.db = new Database(join(home, "candidates.db"), { create: false });
     try {
       assertNoPendingPurge(home);
-      this.db.run("PRAGMA busy_timeout = 1000");
+      this.db.run(`PRAGMA busy_timeout = ${Math.max(0, Math.min(1000, Math.floor(busyTimeoutMs)))}`);
       if (create) createModelReviewSchema(this.db);
     } catch (error) { this.db.close(); throw error; }
   }

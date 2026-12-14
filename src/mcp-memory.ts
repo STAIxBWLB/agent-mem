@@ -9,7 +9,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 import type { McpHandlers, McpOptions } from "./mcp.ts";
-import { CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
+import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
 import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { type CaptureRow, type CaptureStore } from "./memory/capture.ts";
@@ -121,7 +121,13 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const policyKey = (value: StandalonePolicyOptions) => hashJSON({ denyPaths: value.denyPaths ?? [], piiPatterns: value.piiPatterns ?? [], hostRevision: options.policyVersion?.() ?? null });
   const currentPolicy = () => calls.getStore()?.policy ?? createStandalonePolicy(policyOptions());
   const policyRevisionForCall = () => { const revision = policyKey(policyOptions()), active = calls.getStore(); if (active && active.revision !== revision) return unavailable(); return revision; };
-  const policy = currentPolicy(), release = registerReaderLease(base);
+  const policy = currentPolicy();
+  // #893: a held admission fence costs a server start at most one read budget, then reads as read_busy. Renewal and
+  // release keep the lease's default wait.
+  let release: ReturnType<typeof registerReaderLease>;
+  // #893: one start deadline covers admission and the initial store opens; later calls take a fresh budget each.
+  const startDeadline = performance.now() + READ_BUDGET_MS;
+  try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readContention(error) ?? error; }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
   // is built per row.
@@ -129,14 +135,26 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const closers: (() => void)[] = [release]; let closed = false;
   const close = () => { if (closed) return; closed = true; let failure: unknown; for (const closer of closers.reverse()) { try { closer(); } catch (error) { failure ??= error; } } if (failure) throw failure; };
   try {
-    let selection = readSelector(base).revision;
     const sharded = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-    let shardSelection = sharded ? JSON.stringify(readShardedSelection(base)) : undefined;
     // #887: the binding follows a public-prune advance the stores follow too, proved by the same rebindPublicPruneProfile;
     // a generation, format, placement head, alias or project-state change still refuses. Without this, every later call
     // of a session was refused after one advance, until the client reconnected.
-    let followProfile: BoundProfile | undefined;
-    if (sharded) try { const profile = resolveShardProfile(base, { user: true }); if (profile.foreignPruneFormat) followProfile = structuredClone(profile); } catch { followProfile = undefined; }
+    // #893: the selector revision, the sharded selection and the profile to follow are settled against one revision; an
+    // advance between those reads is read once more, then read_busy. A profile that cannot be resolved is not followed.
+    const captureBinding = () => {
+      for (let attempt = 0; ; attempt++) {
+        const before = readSelector(base).revision;
+        const split = sharded ? readShardedSelection(base) : undefined;
+        let profile: BoundProfile | undefined;
+        if (sharded) try { const resolved = resolveShardProfile(base, { user: true }); if (resolved.foreignPruneFormat) profile = structuredClone(resolved); } catch { profile = undefined; }
+        const after = readSelector(base).revision;
+        if (before === after && (!split || split.selectorRevision === after) && (!profile || profile.selectorRevision === after))
+          return { selection: after, shardSelection: split && JSON.stringify(split), followProfile: profile };
+        if (attempt >= 1) throw new RecallBusyError("binding-moving");
+      }
+    };
+    const captured = captureBinding();
+    let selection = captured.selection, shardSelection = captured.shardSelection, followProfile = captured.followProfile;
     // The kept profile, selection and shardSelection change together, only after every check passed: a clone is rebound,
     // so a throw or a second advance mid-check leaves the session bound to the last proven revision. One retry when the
     // selector moved again during the checks; a selector still moving after it is contention, read_busy.
@@ -169,13 +187,14 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       return opened;
     };
     try {
-      store = keepStore(sharded ? openExistingShardStore({ ...openOptions(), project }) : new MemoryStore(openOptions()));
+      const startOptions = { ...storeOptions, readDeadline: startDeadline };
+      store = keepStore(sharded ? openExistingShardStore({ ...startOptions, project }) : new MemoryStore(startOptions));
     } catch (error) {
       if (!options.allowUnadmittedProject || !(error instanceof PlacementRealmRefusal)
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: startDeadline }));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
@@ -213,7 +232,16 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const read = await readRepoScope(repoRoot, scoped.policy); guard();
       return read.state === "ok" ? read.views : [];
     };
-    const candidates = new CandidateStore({ memoryDir: base, ...(reconcile ? { reconcile } : {}) }); closers.push(() => candidates.close());
+    // #893: opened on first use, not at start, so a held candidates.db never delays a read. The path that opens it registers
+    // its closer then; a failed open leaves nothing behind and the next use tries again.
+    let candidateStore: CandidateStore | undefined;
+    const candidates = (busyTimeoutMs = CANDIDATE_DB_BUSY_TIMEOUT_MS): CandidateStore => {
+      if (closed) unavailable();
+      if (candidateStore) { candidateStore.setBusyTimeout(busyTimeoutMs); return candidateStore; }
+      const opened = new CandidateStore({ memoryDir: base, busyTimeoutMs, ...(reconcile ? { reconcile } : {}) });
+      candidateStore = opened; closers.push(() => opened.close());
+      return opened;
+    };
     const workPolicy = async (row: unknown) => { const permitted = await screenPolicy().screen(row); guard(); return permitted; };
     const workOptions = { base, project, aliases, briefPolicyOptions: policyOptions, policy: workPolicy };
     let workWriter: WorkListStore | undefined; const workReaders = new Set<WorkListStore>();
@@ -241,10 +269,15 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!permitted()) unavailable();
       if (closed) unavailable(); options.assertCurrent?.();
       release.verify();
-      if (sharded) followSelector();
-      if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || readSelector(base).revision !== selection || projectState(base, project) !== "active") unavailable();
+      // #893: aliases and project state first, then the split; the selector is followed last, so an advance landing during
+      // these checks is followed (or read_busy), never the generic refusal. A generation, format or phase change still refuses.
+      if (resolveAlias(base, requested) !== project || aliasedKeys(base, project).join("\n") !== aliases.join("\n") || projectState(base, project) !== "active") unavailable();
       const split = !!lstatSync(join(base, "shards.json"), { throwIfNoEntry: false });
-      if (split !== sharded || split && JSON.stringify(readShardedSelection(base)) !== shardSelection) unavailable();
+      if (split !== sharded) unavailable();
+      if (!sharded) { if (readSelector(base).revision !== selection) unavailable(); return; }
+      const fixed = JSON.parse(shardSelection!) as ShardedSelection, now = readShardedSelection(base);
+      if (now.schema !== fixed.schema || now.generation !== fixed.generation || now.phase !== fixed.phase) unavailable();
+      followSelector();
     };
     const guard = () => { if (!permitted() || closed) return unavailable(); if (!calls.getStore()) fullGuard(); };
     const emitted = new WeakMap<object, { ids: string[]; deliveryId: string }>(), session = randomUUID(); let sequence = 0;
@@ -254,7 +287,11 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       const receipt = emitted.get(value); emitted.delete(value); if (!receipt?.ids.length) return;
       const { ids, deliveryId } = receipt;
       const finish = observeMcpPhase(base, peaks, "on-emitted");
-      try { for (const entryId of ids) recordMemoryUse(candidates, { project, entryId, deliveryId, session }, { rendered: 1 }, { allowed: permitted, assertCurrent: guard }); }
+      // #893: usage is recorded after the answer and never waits on a lock; a lost record is acceptable.
+      let usage: CandidateStore;
+      // The session guard runs first: a host that withdrew access gets no schema, prune or receipt.
+      try { guard(); usage = candidates(0); } catch { finish(); return; }
+      try { for (const entryId of ids) recordMemoryUse(usage, { project, entryId, deliveryId, session }, { rendered: 1 }, { allowed: permitted, assertCurrent: guard }); }
       finally { finish(); }
     };
     const staleRoot = repoRoot ?? cwd, rootConfirmed = repoRoot !== undefined || project.startsWith("local:") && resolveAlias(base, memoryProjectKey(cwd)) === project;
@@ -346,13 +383,13 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       if (!await currentPolicy().screen(completeOf(false))) unavailable();
       check();
       const overlapStore = includeOverlaps ? readStore() : undefined;
-      const overlaps = overlapStore ? (await candidateOverlaps(candidates.get(candidateInputId(input), project) ?? { status: "pending", input }, overlapStore,
+      const overlaps = overlapStore ? (await candidateOverlaps(candidates().get(candidateInputId(input), project) ?? { status: "pending", input }, overlapStore,
         { project, policy: currentPolicy, policyVersion: policyRevisionForCall, assertCurrent: check })).map(row => row.id) : undefined;
       // Config can tighten while the host screen awaits. Its synchronous check fences the final append, origin included.
       if (!currentPolicy().screenStandalone(completeOf(false))) unavailable();
       if (origin && !currentPolicy().screenStandalone(completeOf(true))) origin = undefined;
       check();
-      return { id: candidates.put(input, "public", origin), ...(overlaps === undefined ? {} : { overlaps }) };
+      return { id: candidates().put(input, "public", origin), ...(overlaps === undefined ? {} : { overlaps }) };
     };
     const tools: McpHandlers = {
       async amem_evidence(args) {

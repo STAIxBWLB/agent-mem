@@ -4,6 +4,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { acquireImportFence } from "../src/memory/mutation.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
+import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -132,4 +133,84 @@ test("#887 path 1: an advance landing while a search is in flight is read_busy a
     expect(versions).toBeGreaterThanOrEqual(2); armed = false;
     expect((await call(mcp)).ok).toBe(true);
   } finally { mcp.close(); }
+});
+
+test("#893 item 6: an advance between the session's binding reads leaves later calls answering", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  // The advance lands after the selector revision is read and before the sharded selection and the profile to follow.
+  const original = raceFs.readFileSync; let profileReads = 0, fired = false, busy = false;
+  const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+    const file = args[0];
+    if (!busy && !fired && file === join(f.memoryDir, "profile.json")) profileReads++;
+    if (!busy && !fired && profileReads >= 2 && file === join(f.memoryDir, "shards.json")) { busy = true; try { publishChained(f, first.inputSetHash); } finally { busy = false; } fired = true; }
+    return Reflect.apply(original, raceFs, args);
+  }) as typeof original);
+  let mcp: ReturnType<typeof createMemoryMcp>;
+  try { mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project }); } finally { reader.mockRestore(); }
+  try {
+    expect(fired).toBe(true);
+    expect((await call(mcp)).ok).toBe(true); expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
+
+test("#893 item 6: an advance between followSelector and the guard's later checks does not give the generic refusal", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project });
+  try {
+    expect((await call(mcp)).ok).toBe(true);
+    // fullGuard reads the alias log after followSelector settles; the advance lands there.
+    const original = raceFs.readFileSync; let fired = false, busy = false;
+    const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+      if (!busy && !fired && typeof args[0] === "string" && args[0] === join(f.memoryDir, "aliases.jsonl")) { busy = true; try { publishChained(f, first.inputSetHash); } finally { busy = false; } fired = true; }
+      return Reflect.apply(original, raceFs, args);
+    }) as typeof original);
+    let during: Awaited<ReturnType<typeof call>>;
+    try { during = await call(mcp); } finally { reader.mockRestore(); }
+    expect(fired).toBe(true);
+    expect(during).not.toEqual({ ok: false, text: "memory operation unavailable" });
+    expect((await call(mcp)).ok).toBe(true);
+  } finally { mcp.close(); }
+});
+
+// #893 item 6 controls: reordering the guard keeps each of these a refusal, never followed and never read_busy.
+for (const [name, change] of [
+  ["an archive", (f: Awaited<ReturnType<typeof fixture>>) => { appendLifecycle(f.memoryDir, { op: "archive", key: f.project, actor: "person", machine: "m" }); }],
+  ["a generation change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, generation: "8".repeat(32) }); }],
+  ["a format change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, schema: s.schema === "agent-mem.shards/v3" ? "agent-mem.shards/v2" : "agent-mem.shards/v3" }); }],
+  ["a phase change", (f: Awaited<ReturnType<typeof fixture>>) => { const s = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8")); writeProfileJSON(join(f.memoryDir, "shards.json"), { ...s, phase: "migrating" }); }],
+] as const) test(`#893 item 6 control: ${name} after an advance still refuses the session`, async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.memoryDir, project: f.project });
+  try {
+    const registration = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: registration.inputSetHash }));
+    expect((await call(mcp)).ok).toBe(true);
+    change(f);
+    const refused = await call(mcp);
+    expect(refused.ok).toBe(false); expect(refused).not.toEqual({ ok: false, text: RECALL_BUSY_MESSAGE });
+  } finally { mcp.close(); }
+});
+
+test("#893 review 4: a selector pair read torn by a finished advance is read again, not refused", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const first = f.prepare(); await f.advance(f.view({ [`project:${f.project}`]: first.inputSetHash }));
+  // The advance lands after profile.json is read and before shards.json, and leaves no intent or lock behind.
+  const original = raceFs.readFileSync; let profileRead = false, fired = false, busy = false, next = "";
+  const reader = spyOn(raceFs, "readFileSync").mockImplementation(((...args: Parameters<typeof original>) => {
+    const file = args[0];
+    if (!busy && !fired && file === join(f.memoryDir, "profile.json")) profileRead = true;
+    else if (!busy && !fired && profileRead && file === join(f.memoryDir, "shards.json")) { busy = true; try { next = publishChained(f, first.inputSetHash); } finally { busy = false; } fired = true; }
+    return Reflect.apply(original, raceFs, args);
+  }) as typeof original);
+  let revision: string;
+  try { revision = readSelector(f.memoryDir).revision; } finally { reader.mockRestore(); }
+  expect(fired).toBe(true); expect(revision).toBe(next);
+});
+
+test("#893 review 4 control: stable invalid selector metadata still refuses", async () => {
+  const f = await fixture(); process.env.AMEM_HOME = f.memoryDir;
+  const shards = JSON.parse(readFileSync(join(f.memoryDir, "shards.json"), "utf8"));
+  writeProfileJSON(join(f.memoryDir, "shards.json"), { ...shards, selectorRevision: "0".repeat(64) });
+  expect(() => readSelector(f.memoryDir)).toThrow();
 });

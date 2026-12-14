@@ -1,5 +1,5 @@
 import { validatePlacementProfile, type PlacementProfile } from "./sync-placement-format.ts";
-import { placementSelectorRefusal, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
+import { placementSelectorRefusal, selectorMarkers, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertNoPublicPruneIntent, readPublicPruneView, waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT } from "./public-prune-view.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { types } from "node:util";
@@ -92,21 +92,30 @@ function selectorSnapshot(memoryDir: string, deadline: number): { selector?: Pro
 export function readSelector(memoryDir: string, absoluteDeadline?: number): { selector?: ProfileSelector; revision: string } {
   const deadline = Math.min(absoluteDeadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
   for (let attempt = 0; attempt < 6 && Date.now() <= deadline; attempt++) {
+    const markers = selectorMarkers(memoryDir);
     try {
       const result = selectorSnapshot(memoryDir, deadline); assertNoPublicPruneIntent(memoryDir, deadline);
       const current = readProfileJSON(join(memoryDir, "profile.json"));
       if (result.revision === (current === undefined ? "absent" : hashJSON(current))) return result;
     } catch (error) {
       if (safeProfileLockMessage(error)) throw error;
-      if (error instanceof SyncPlacementRuntimeError) throw profileLockRecoveryError(memoryDir) ?? error;
+      // #893: a placement (v3) pair read torn by a publication that already finished: read again only when the markers
+      // provably moved; a stable refusal (a pending operation, invalid metadata) still refuses.
+      if (error instanceof SyncPlacementRuntimeError) { if (selectorMarkers(memoryDir) !== markers) continue; throw profileLockRecoveryError(memoryDir) ?? error; }
       if (error instanceof Error && error.message === "public prune view unavailable") throw profileLockRecoveryError(memoryDir) ?? error; // A spent wait budget is never restarted.
-      if (!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) && !lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) throw error;
+      if (!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) && !lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) {
+        // #893: a pair read torn by a writer that already finished: the markers moved, so read again within the same attempts
+        // and deadline. Stable invalid metadata still refuses.
+        if (selectorMarkers(memoryDir) !== markers) continue;
+        throw error;
+      }
       try { waitForPublicPruneWriter(memoryDir, deadline); } catch (failure) { throw profileLockRecoveryError(memoryDir) ?? failure; }
     }
   }
   const diagnostic=profileLockRecoveryError(memoryDir);if(diagnostic)throw diagnostic;
   return unavailable();
 }
+
 
 export const selectorRevision = (memoryDir: string): string => readSelector(memoryDir).revision;
 /** Refresh the same shared profile object only across proved monotone same-generation v2 views.

@@ -281,6 +281,25 @@ let publishingCurated = false;
 export const READ_BUDGET_MS = 500;
 /** #866: a display read could not prove a consistent source in time (a writer, an import or a purge). Retryable. */
 export const RECALL_BUSY_MESSAGE = "Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.";
+/** #887/#893: a non-read MCP tool or CLI command met a locked store and did not finish. A part can already be durable, so the
+ * text promises neither that nothing was saved nor that a repeat is safe, and it carries no path or data. */
+export const CALL_BUSY_MESSAGE = "Memory is busy: another process holds a store this call needs, and the call did not finish; part of it may have been saved. Check the current state before you repeat it.";
+/** #893: a command that is not a read met a raw store lock. `note` is a fixed numbers-only deadline note, never content. */
+export class CallBusyError extends Error {
+  readonly cause = "call_busy" as const;
+  constructor(note?: string) { super(note ? `${CALL_BUSY_MESSAGE} ${note}` : CALL_BUSY_MESSAGE); this.name = "CallBusyError"; }
+}
+/** #893: a raw store lock, not a named refusal that carries its own fixed text (placement fence, checkpoint, realm admission, partial apply). */
+export function rawStoreLock(error: unknown): boolean {
+  if (!(error instanceof Error) || error instanceof RecallBusyError) return false;
+  if (error.constructor !== Error && error.name !== "SQLiteError") return false;
+  // SQLite's own identity or code only, also as a cause: a message that merely contains the words (a file name) is no lock.
+  for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)/.test(code)) return true;
+  }
+  return false;
+}
 export class RecallBusyError extends Error {
   readonly cause = "read_busy" as const;
   /** `reason` is a fixed internal label for tests and diagnostics; it is never shown and never carries content. */
@@ -297,6 +316,12 @@ export function readContention(error: unknown): RecallBusyError | undefined {
     if (lockedDatabase(current)) return new RecallBusyError("store busy");
   }
   return undefined;
+}
+
+/** #893: a bounded read waits for reader admission only for what remains of its deadline; renewal and release keep their default. */
+function readLeaseAdmission(readDeadline: number | undefined): { admissionTimeoutMs?: number } {
+  if (readDeadline === undefined) return {};
+  return { admissionTimeoutMs: Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(readDeadline - performance.now()))) };
 }
 
 export class MemoryStore {
@@ -358,7 +383,7 @@ export class MemoryStore {
     this.screen = opts.screen;
     this.deferPromotions = opts.deferPromotions ?? false;
     // Announce before opening derived handles or reading rows; failed admission leaks no database handles.
-    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...readLeaseAdmission(opts.readDeadline), ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
     let openedDb: Database | undefined, openedMutation: Database | undefined, openedSearch: SearchIndex | undefined;
     try {
       const indexFile = join(this.dir, indexFileName(!!this.profile.foreignPruneFormat));
@@ -2168,7 +2193,7 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   // Lifecycle refusal must remain before admission creates any lease/fence file.
   if (opts.user !== true && opts.lifecycle !== "ignore") assertProjectActive(home, opts.project!);
   readShardedSelection(home); // validate the floor before any lazy shard initialization
-  const admission = registerReaderLease(home, {scope:"shard", ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
+  const admission = registerReaderLease(home, {scope:"shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
   try {
   const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
   const missing = !existsSync(join(dir, "generation.json"));
@@ -2249,7 +2274,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   if (!existing.size) return undefined;
   // Match openShardStore's admission window: migration or purge cannot switch the generation between resolving a profile and
   // acquiring each constructed MemoryStore's long-lived reader lease. No lease file is written for an absent shard.
-  const admission = registerReaderLease(home, { scope: "shard", ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+  const admission = registerReaderLease(home, { scope: "shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
   try {
   const profileFor = (key?: string): BoundProfile | undefined => {
     if (!existing.has(key)) return undefined;

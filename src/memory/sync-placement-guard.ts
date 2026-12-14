@@ -196,3 +196,13 @@ export function placementRuntimeRefusal(home: string, bound?: Pick<BoundProfile,
 export function assertPlacementRuntime(home: string): void {
   const refusal = placementRuntimeRefusal(home); if (refusal) throw new SyncPlacementRuntimeError(profileLockRefusal(home)??refusal);
 }
+
+/** No-follow lstat stamps of the selector pair, to tell a torn read from stable metadata: every publication replaces a
+ * marker by rename, so a finished writer changes its inode. Reads no content and follows no link. Not a revision; never shown. */
+export function selectorMarkers(memoryDir: string): string {
+  const stamp = (name: string) => {
+    try { const s = lstatSync(join(memoryDir, name), { bigint: true }); return `${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`; }
+    catch (error) { return `!${(error as NodeJS.ErrnoException).code ?? "error"}`; }
+  };
+  return `${stamp("profile.json")}\n${stamp("shards.json")}`;
+}

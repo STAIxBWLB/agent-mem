@@ -157,5 +157,7 @@ test("#893 controls: a corrupt index and a pending purge keep their own refusals
   } finally { rmSync(join(h.f.home, PURGE_INTENT_FILE)); }
   for (const suffix of ["-wal", "-shm"]) rmSync(h.index + suffix, { force: true });
   writeFileSync(h.index, "this is not an sqlite database, it is corrupt on purpose".repeat(200));
-  for (const argv of [["search", "inventory", "--json"], ["list", "--json"], ["search", "--all-projects", "inventory", "--json"]]) expect({ argv, out: (await h.cli(argv, false)).out }).not.toEqual({ argv, out: RECALL_BUSY_MESSAGE });
+  // A corrupt index refuses with SQLite's own text, never read_busy; --all-projects refuses as a whole the same way.
+  for (const argv of [["search", "inventory", "--json"], ["list", "--json"], ["search", "--all-projects", "inventory", "--json"]])
+    expect({ argv, ...(await h.cli(argv, false)) }).toMatchObject({ argv, ok: false, out: "file is not a database" });
 }, 180_000);

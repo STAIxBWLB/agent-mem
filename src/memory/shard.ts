@@ -1,4 +1,4 @@
-import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
+import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, selectorMarkers, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertNoPublicPruneIntent, readPublicPruneView } from "./public-prune-view.ts";
 import { indexFileName } from "./index-file.ts";
 import { createHash, randomBytes } from "node:crypto";
@@ -165,10 +165,20 @@ function shardSnapshot(memoryDir: string, deadline: number) {
   throw new Error("curated shard selector changed");
 }
 export function readShardedSelection(memoryDir: string): ShardedSelection {
-  try {
-  const { journal } = shardSnapshot(memoryDir, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
-  return { schema: journal.schema, generation: journal.generation, phase: "active", selectorRevision: journal.selectorRevision };
-  }catch(error){if(safeProfileLockMessage(error))throw error;throw profileLockRecoveryError(memoryDir)??error;}
+  const deadline = Date.now() + PROFILE_LOCK_TIMEOUT_MS;
+  for (let attempt = 0; ; attempt++) {
+    const markers = selectorMarkers(memoryDir);
+    try {
+      const { journal } = shardSnapshot(memoryDir, deadline);
+      return { schema: journal.schema, generation: journal.generation, phase: "active", selectorRevision: journal.selectorRevision };
+    } catch (error) {
+      if (safeProfileLockMessage(error)) throw error;
+      // #893: a placement refusal from a pair read torn by a publication that already finished is read again, within the
+      // same attempts and deadline, only when the markers provably moved; a stable refusal still refuses.
+      if (error instanceof SyncPlacementRuntimeError && attempt < 5 && Date.now() <= deadline && selectorMarkers(memoryDir) !== markers) continue;
+      throw profileLockRecoveryError(memoryDir) ?? error;
+    }
+  }
 }
 
 /** #525: each class carries its own next step. No path, project name or key appears here; the key hash stays the identifier. */

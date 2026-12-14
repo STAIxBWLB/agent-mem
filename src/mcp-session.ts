@@ -7,7 +7,7 @@ import { resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { withMemorySessionPlatform } from "./memory/platform.ts";
 import { PlacementRealmRefusal } from "./memory/shard.ts";
-import { RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
+import { CALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE, readContention } from "./memory/store.ts";
 import { McpCallBusyError, createMemoryMcp, type MemoryMcp } from "./mcp-memory.ts";
 import { MCP_TOOLS, type ContextualMcpOptions, type McpOptions } from "./mcp.ts";
 
@@ -44,7 +44,7 @@ function use<T>(session: Session, work: () => T | Promise<T>): Promise<T> {
 
 /** #887: a non-read tool (a write, or a work-state or capacity call) that met a locked store. A work-state row can be durable
  * before a later index refresh meets the lock, so the text promises neither that nothing was stored nor that a repeat is safe. */
-export const MCP_WRITE_BUSY_MESSAGE = "Memory is busy: another process holds a store this call needs, and the call did not finish; part of it may have been saved. Check the current state before you repeat it.";
+export const MCP_WRITE_BUSY_MESSAGE = CALL_BUSY_MESSAGE;
 
 export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
