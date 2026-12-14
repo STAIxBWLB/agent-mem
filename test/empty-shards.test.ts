@@ -382,3 +382,45 @@ test("#778: a purge recorded at the final-check-to-rename seam keeps the shard i
   expect(existsSync(join(dir, "project.json"))).toBe(true);
   expect(existsSync(join(base, "retired-shards"))).toBe(false);
 });
+
+test("#905: a zero-byte work mutex does not make its own idle shard busy", () => {
+  const base = home(), key = "launch@00000905", dir = shard(base, key);
+  work(base, key).close();
+  const mutex = join(dir, "work", "mutation-lock.db");
+  writeFileSync(mutex, ""); // A store that opened without a work-list mutation.
+  age(dir, 2 * DAY);
+  const before = treeBytes(dir);
+  expect(retireEmptyShards(base).candidates.map(row => row.hash)).toEqual([shardKeyHash(key)]);
+  const result = retireEmptyShards(base, { confirm: true });
+  expect(result.retired.map(row => row.hash)).toEqual([shardKeyHash(key)]);
+  const retired = join(base, "retired-shards", readdirSync(join(base, "retired-shards"))[0]!);
+  expect(treeBytes(retired)).toEqual(before);
+  const swept = retireEmptyShards(base, { confirm: true, now: () => Date.now() + 11 * 60_000 });
+  expect(swept.removed.map(row => row.hash)).toEqual([shardKeyHash(key)]);
+});
+
+test("#905: a pre-existing journal or a held work mutex still prevents retirement", () => {
+  const base = home(), key = "launch@00010905", dir = shard(base, key);
+  work(base, key).close();
+  const mutex = join(dir, "work", "mutation-lock.db"), journal = mutex + "-journal";
+  writeFileSync(mutex, "");
+  writeFileSync(journal, "retained");
+  age(dir, 2 * DAY);
+  const blocked = () => {
+    const result = retireEmptyShards(base, { confirm: true });
+    expect(result.retired).toEqual([]);
+    expect(result.skipped).toContainEqual({ hash: shardKeyHash(key), reason: "busy" });
+  };
+  blocked();
+  expect(readFileSync(journal, "utf8")).toBe("retained");
+  rmSync(journal);
+  const held = new Database(mutex);
+  try {
+    held.run("PRAGMA journal_mode = MEMORY");
+    held.run("BEGIN IMMEDIATE");
+    expect(existsSync(journal)).toBe(false);
+    blocked();
+    expect(held.inTransaction).toBe(true);
+  } finally { held.close(); }
+  expect(existsSync(dir)).toBe(true);
+});
