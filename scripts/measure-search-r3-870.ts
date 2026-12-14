@@ -17,7 +17,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { CapturePhases } from "./measure-search-r3-870-child.ts";
 
+const capturePhases = process.argv.includes("--capture-phases");
+const captureClock = Date.parse("2026-12-15T00:00:00Z");
+const preload = (root: string) => capturePhases ? ["--preload", join(root, "capture-probe.ts")] : [];
 const BROAD_QUERY = "r3broadneedle";
 const SELECTIVE_QUERY = "r3selectiveneedle";
 const EMPTY_QUERY = "r3emptyneedle";
@@ -59,12 +63,27 @@ function searchSummary(rows: readonly MetricSample[]) {
   const samples = rows.filter(row => row.kind === "search" && row.tool === "amem_search");
   return { samples: samples.length, p95WallMs: metricP95(samples, "wallMs"), p95RssMB: metricP95(samples, "rssMB"), maxRssMB: metricMax(samples, "rssMB"), peakRaised: samples.filter(row => row.peakRaised === true).length };
 }
-type Call = { label: QueryLabel; searchMs: number; hits: number; responsePeakMiB: number };
+type Call = { label: QueryLabel; searchMs: number; hits: number; responsePeakMiB: number; phases?: CapturePhases };
 type Session = { observations?: unknown; startupMs: number; idle: ReturnType<typeof processRss>; calls: Call[] };
 
 function order(run: number) {
   const first = run % labels.length;
   return [...labels.slice(first), ...labels.slice(0, first)];
+}
+
+function attachPhases(root: string, session: Session, matches: Record<typeof labels[number], number>, shared: boolean) {
+  const file = join(root, "capture-times.json");
+  const rows = JSON.parse(readFileSync(file, "utf8")) as CapturePhases[];
+  rmSync(file);
+  if (rows.length !== session.calls.length) throw Error("capture timing count mismatch");
+  for (const [index, call] of session.calls.entries()) {
+    const row = rows[index]!;
+    if (call.label === "curated" || row.candidates !== matches[call.label] || row.screened !== row.candidates
+      || row.appended !== row.candidates || call.hits !== (row.candidates ? 20 : 0)
+      || row.constructs !== Number(!shared || index === 0 || index === labels.length)
+      || Object.values(row).some(value => !Number.isFinite(value) || value < 0)) throw Error("unexpected capture phase counts");
+    call.phases = row;
+  }
 }
 
 function summarize(sessions: Session[], metrics: MetricSample[], runs: number) {
@@ -75,10 +94,12 @@ function summarize(sessions: Session[], metrics: MetricSample[], runs: number) {
   const samples = calls.map((call, index) => {
     const sample = searches[index]!;
     if (sample.rssMB === undefined || !Number.isFinite(sample.rssMB)) throw Error("missing completed search RSS");
-    return { ...call, searchPeakMiB: round(sample.rssMB), peakRaised: sample.peakRaised, shared: sample.shared === true };
+    return { ...call, ...(capturePhases ? { toolMs: round(sample.wallMs!) } : {}),
+      searchPeakMiB: round(sample.rssMB), peakRaised: sample.peakRaised, shared: sample.shared === true };
   });
   return {
     samples,
+    ...(capturePhases ? { medianMs: Object.fromEntries(labels.map(label => [label, round(median(samples.filter(row => row.label === label).map(row => row.searchMs)))])) } : {}),
     p95Ms: Object.fromEntries(labels.map(label => [label, p95(samples.filter(row => row.label === label).map(row => row.searchMs))])),
     startupP95Ms: p95(sessions.map(session => session.startupMs)),
     idleRssP95MiB: p95(sessions.map(session => session.idle.rssMB)),
@@ -146,8 +167,7 @@ async function seedPlacementHome(home: string, cwd: string, projects: readonly s
   if (memoryProjectKey(cwd) !== projects[0]) throw Error("synthetic project binding changed");
 }
 
-function seedCaptureRows(home: string, projects: readonly string[], counts: readonly number[]) {
-  const now = Date.now() - 60_000;
+function seedCaptureRows(home: string, projects: readonly string[], counts: readonly number[], now = Date.now() - 60_000) {
   const databaseSizes: number[] = [];
   const padding = " Compare the stored project records and retrieval results after refreshing the session index.".repeat(24);
   const matches: Record<typeof labels[number], number> = { broad: 0, selective: 0, empty: 0 };
@@ -204,7 +224,7 @@ function processRss(pid: number) {
 }
 
 async function runFreshStdio(cwd: string, home: string, root: string, project: string, label: QueryLabel, idleMs: number): Promise<Session> {
-  const started = performance.now(), cmd = [process.execPath, "--smol", join(import.meta.dir, "../bin/amem.js"), "mcp"];
+  const started = performance.now(), cmd = [process.execPath, "--smol", ...preload(root), join(import.meta.dir, "../bin/amem.js"), "mcp"];
   const child = Bun.spawn(cmd, { cwd, env: allowedEnv(home, root), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   const stderr = new Response(child.stderr).text(), reader = child.stdout.getReader(), decoder = new TextDecoder();
   let buffer = "", sequence = 0;
@@ -250,7 +270,7 @@ async function runFreshStdio(cwd: string, home: string, root: string, project: s
 }
 
 async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel, script = fileURLToPath(import.meta.url)) {
-  const child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
+  const child = Bun.spawn([process.execPath, "--smol", ...preload(root), script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
     cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -342,6 +362,8 @@ async function measureSearchPairs(label: "curated" | "empty", cwd: string, home:
 
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
+  if (capturePhases && process.argv.slice(2).some(arg => arg !== "--capture-phases" && arg !== "--smoke"))
+    throw Error("--capture-phases supports only the capture matrix and optional --smoke");
   const probe = process.argv.includes("--curated-probe");
   const pairedSearch = process.argv.includes("--paired-search");
   const paired = process.argv.indexOf(pairedSearch ? "--paired-search" : "--paired-construct");
@@ -358,11 +380,12 @@ async function main(): Promise<void> {
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
+    if (capturePhases) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock);
     const journalOnly = (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
     const history = probe || pairedSearch || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
-    const fixture = seedCaptureRows(home, projects, counts);
+    const fixture = seedCaptureRows(home, projects, counts, capturePhases ? captureClock - 60_000 : undefined);
     console.error(JSON.stringify({ fixture }));
     if (!smoke) {
       const sizes = [fixture.databaseBytes, ...fixture.largeDatabaseBytes], targets = [2500, 764, 570, 216];
@@ -416,16 +439,19 @@ async function main(): Promise<void> {
         for (const mode of ["warm-shared", "fresh-stdio"] as const) {
           const scenario = `${mode}-${contention ? "contended" : "clear"}`, load1Start = load1();
           const sessions: Session[] = [], metrics: MetricSample[] = [];
+          const collect = (session: Session) => {
+            if (capturePhases) attachPhases(root, session, fixture.matches, mode === "warm-shared");
+            sessions.push(session);
+            metrics.push(...readMetrics(home));
+          };
           rmSync(metricsFile, { force: true });
           if (mode === "warm-shared") {
-            sessions.push(await runSharedGroup(cwd, home, root, runs, idleMs));
-            metrics.push(...readMetrics(home));
+            collect(await runSharedGroup(cwd, home, root, runs, idleMs));
           } else {
             for (let run = 0; run < runs; run++) {
               for (const label of order(run)) {
                 rmSync(metricsFile, { force: true }); // Avoid mixing child processes or trimming phase rows.
-                sessions.push(await runFreshStdio(cwd, home, root, project, label, idleMs));
-                metrics.push(...readMetrics(home));
+                collect(await runFreshStdio(cwd, home, root, project, label, idleMs));
               }
             }
           }
@@ -434,7 +460,8 @@ async function main(): Promise<void> {
         }
       } finally { release?.(); }
     }
-    console.log(JSON.stringify({ issue: 870, commit, bun: Bun.version, r3PeakBudgetMiB: 200,
+    console.log(JSON.stringify({ issue: capturePhases ? 924 : 870, commit, bun: Bun.version, r3PeakBudgetMiB: 200,
+      ...(capturePhases ? { captureClock } : {}),
       fixture: { ...fixture, projectRealms: shardCount, userRealm: 1, largeProjectRows: counts.slice(0, 3) }, runsPerQuery: runs,
       phases: ["startup", "idle", "construct", "recall-prepare", "completed amem_search"], groups }, null, 2));
   } finally { rmSync(root, { recursive: true, force: true }); }

@@ -1,4 +1,4 @@
-// Fixture coordinator for --history. Only fresh shared MCP children are measured.
+// Fixture coordinator for --history and opt-in capture timing for #924.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
 import { randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -32,6 +32,59 @@ import { createInspectionRemote } from "../test/fakes/sync-placement-inspection.
 
 const ownRoot = fileURLToPath(new URL("..", import.meta.url));
 const put = (file: string, data: string | Buffer) => writeFileSync(file, data, { mode: 0o600, flag: "wx" });
+
+const emptyPhases = {
+  constructMs: 0, readMs: 0, policyMs: 0, appendMs: 0, bestMs: 0, groupsMs: 0, encodeMs: 0,
+  constructs: 0, pages: 0, candidates: 0, screened: 0, appended: 0, batches: 0,
+};
+export type CapturePhases = typeof emptyPhases;
+
+// Only synthetic children get this preload. Time the actual calls without importing this
+// fixture builder into stdio or adding callbacks to production. Refuse drift at each anchor.
+export function writeCaptureProbe(root: string, clock: number): void {
+  const edits: [string, string, number?][] = [];
+  const time = (key: string, statement: string, after = "") => {
+    edits.push([statement, `const start_${key} = performance.now(); ${statement} captureTiming.${key}Ms += performance.now() - start_${key}; ${after}`]);
+  };
+  time("read", 'const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }) ?? { rows: [] };',
+    "captureTiming.pages++; captureTiming.candidates += page.rows.length;");
+  time("policy", "const allowed = await currentPolicy().screen(row);", "captureTiming.screened++;");
+  edits.push(["index.append(batch);", `{
+    const start = performance.now(); index.append(batch); captureTiming.appendMs += performance.now() - start;
+    captureTiming.appended += batch.length; captureTiming.batches++;
+  }`, 2]);
+  // Pin the scoring instant only. Lock deadlines, timers and elapsed time keep their normal clocks.
+  edits.push(["const now = activeStore?.readNow() ?? Date.now(), ranked = index.best(",
+    `const now = ${clock}, startBest = performance.now(), ranked = index.best(`]);
+  edits.push(["const baseline = args.ungrouped", "captureTiming.bestMs += performance.now() - startBest; const baseline = args.ungrouped"]);
+  time("groups", "const weightedCapture = captureSlots ? index.bestCaptureGroups(query, captureSlots, now, useFts, args.explain === true) : [];");
+  time("encode", "const result = options.boundSearchResults ? boundedSearchResult(rankedResult) : rankedResult;", "globalThis.__finishCaptureProbe();");
+  const construct = 'const finish = observeMcpPhase(base, peaks, "construct");';
+  const session = [[construct, construct + " const start = performance.now(); captureTiming.constructs++;"],
+    ["finally { finish(); }\n}", "finally { captureTiming.constructMs += performance.now() - start; finish(); }\n}"]];
+  put(join(root, "capture-probe.ts"), `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const root = ${JSON.stringify(root)};
+    if (process.env.HOME !== root || process.env.AMEM_HOME !== root + "/memory" || process.env.TMPDIR !== root)
+      throw Error("capture probe needs the isolated benchmark home");
+    const empty = ${JSON.stringify(emptyPhases)}, probe = globalThis.__captureProbe = { ...empty }, calls = [];
+    globalThis.__finishCaptureProbe = () => { calls.push({ ...probe }); Object.assign(probe, empty); };
+    process.once("exit", () => writeFileSync(root + "/capture-times.json", JSON.stringify(calls), { mode: 0o600, flag: "wx" }));
+    Bun.plugin({ name: "capture-search-timing", setup(builder) {
+      builder.onLoad({ filter: /[/]src[/]mcp-(memory|session)[.]ts$/ }, ({ path }) => {
+        let source = readFileSync(path, "utf8");
+        const edits = path.endsWith("/mcp-memory.ts") ? ${JSON.stringify(edits)} : ${JSON.stringify(session)};
+        for (const [needle, replacement, count = 1] of edits) {
+          const parts = source.split(needle);
+          if (parts.length !== count + 1) throw Error("capture timing anchor changed: " + needle);
+          source = parts.join(replacement);
+        }
+        return { loader: "ts", contents: "const captureTiming = globalThis.__captureProbe;\\n" + source };
+      });
+    } });
+  `);
+}
+
 const id = (n: number) => n.toString(16).padStart(32, "0");
 const key = (n: number) => ({ realm: { scope: "user" as const }, id: id(n), rowHash: hashJSON(["row", n]) });
 function totals(dir: string) {

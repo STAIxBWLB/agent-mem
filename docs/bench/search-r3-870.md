@@ -408,6 +408,14 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 | Shared, locked | 16944.03 (16570.19-16944.03) | 329.71 (299.55-329.71) | 15.26 (12.84-15.26) |
 | Stdio, locked | 16989.95 (16583.79-16989.95) | 322.80 (320.14-322.80) | 22.98 (21.41-22.98) |
 
+## Capture latency protocol (#924)
+
+Use the 879,000-row capture fixture above on one Linux host with Bun 1.4.4. Run the original matrix at `v0.62.1` first. Then measure the same source with phase timers in disposable benchmark children. The timers add work to every candidate. Use the instrumented run to locate costs and the original run to describe caller latency.
+
+For the proposed comparison, run three paired rounds per query in each scenario. Alternate which revision goes first. Use one synthetic corpus and the same scoring instant on both sides. Rotate the query order from broad/selective/empty to selective/empty/broad to empty/broad/selective. Use fresh stdio processes and shared contexts A/B/A. Hold the user mutation lock throughout each locked scenario. Retain all samples. With three samples, nearest-rank p95 is the maximum.
+
+The proposed milestone requires the broad median to fall by at least 30% in **each** clear scenario. Neither the selective nor the empty median may rise by more than 10% in either clear scenario. Each process peak must stay below 200 MiB. Report locked results separately. Compare ordered responses against exhaustive screening before evaluating a candidate. The proposal awaits review.
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
@@ -423,6 +431,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --paired-search ../main` | Completion peaks and call times for ten curated pairs and five empty pairs with current indexes |
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
+| `bun scripts/measure-search-r3-870.ts --capture-phases` | Same capture matrix with fixed scoring time and per-call phase timers (#924) |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
