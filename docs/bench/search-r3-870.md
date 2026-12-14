@@ -1,5 +1,52 @@
 # Search R3 memory measurement (#870)
 
+## Paired curated search result
+
+**Reusing lifecycle metadata within one search reduced the median completion peak by 51.56 MiB.** With both indexes current, the median fell from 201.46 to 149.89 MiB. The median time inside `amem_search` fell from 2,193.74 to 642.37 ms. Head used less peak memory in all ten curated pairs. On the empty query the median peak fell 0.23 MiB.
+
+The rule set before the run required a decrease of at least 20 MiB for the curated median and allowed an increase of at most 5 MiB for the empty median. **Both conditions passed.** The table uses all samples from the single decision run.
+
+| First query | Source | Median MiB | Max MiB | Over 200 MiB | Median call ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| curated | main | 201.46 | 269.68 | 5 of 10 | 2193.74 |
+| curated | head | 149.89 | 152.64 | 0 of 10 | 642.37 |
+| empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
+| empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
+
+**#870 stays open.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
+
+### What changed
+
+The [earlier probe](#small-increments-and-curated-page-allocations) saw 19 pages return 354,293 entry metadata rows and as many generation membership rows to select 4,688 bodies. Each search now keeps one global lifecycle fold across unchanged pages. The expiry function retains the metadata rows until the search releases the fold, including on error. Unfiltered `views()` calls and other MCP tools stay outside that scope.
+
+On each page the store pins a read snapshot on the project, user overlay and aliases before checking their revisions. A different connection, generation, selector, prune input set, SQLite `data_version` or `total_changes()` triggers a new fold. So does reaching the next expiry, including a hidden row's deadline, or moving the clock backwards. Each page still selects candidate bodies in the pinned transactions. Policy screening runs after the transactions end.
+
+### Search samples
+
+On a Linux host, both packages used the scripts from head commit `b4daf708c55183379a9a4e6f74c442814c6e605a`, Bun 1.4.4 and the same dependencies. Main used `src/` from `77774f4c2a0e244d98dc902ddb0769200ce3e17f`. The run verified Git tree IDs for both sources.
+
+One isolated synthetic home held 12,800 capture rows across eight databases. The generator added 36 project segments (19,035,370 bytes) and 36 user segments (26,083,645 bytes). It brought the indexes current outside the timed children. Every sample started a fresh shared backend process with `--smol` and issued exactly one query. The curated query returned 20 curated hits and the empty query returned zero hits. The first version alternated every pair. No method probes ran.
+
+The MiB columns give the raw process peak at search completion. All 30 samples had `shared=true` and `peakRaised=false`. These peaks include earlier work in each child, so the difference cannot be attributed solely to allocations inside search. Call time is telemetry `wallMs` (excluding construction). Caller time includes construction. Medians and differences use the unrounded telemetry, averaging the middle two values for ten samples.
+
+| Query | Pair | First | Main MiB | Head MiB | Main call ms | Head call ms | Main caller ms | Head caller ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| curated | 1 | main | 206.9140625 | 150.21484375 | 2142.925 | 663.202 | 2190.40 | 710.58 |
+| curated | 2 | head | 203.9296875 | 148.23828125 | 2217.172 | 656.584 | 2265.10 | 703.63 |
+| curated | 3 | main | 195.08984375 | 149.22265625 | 2198.032 | 643.139 | 2249.12 | 690.85 |
+| curated | 4 | head | 183.49609375 | 148.33203125 | 2188.200 | 641.731 | 2235.21 | 688.61 |
+| curated | 5 | main | 196.125 | 151.50390625 | 2190.284 | 636.357 | 2238.50 | 685.39 |
+| curated | 6 | head | 198.984375 | 149.39453125 | 2206.639 | 642.126 | 2254.89 | 692.60 |
+| curated | 7 | main | 269.68359375 | 149.57421875 | 2227.490 | 640.039 | 2274.31 | 688.16 |
+| curated | 8 | head | 217.09765625 | 152.63671875 | 2189.694 | 642.608 | 2237.11 | 690.02 |
+| curated | 9 | main | 191.88671875 | 151.6875 | 2197.196 | 648.680 | 2243.31 | 694.86 |
+| curated | 10 | head | 227.984375 | 150.9375 | 2155.535 | 628.874 | 2203.67 | 676.49 |
+| empty | 1 | main | 61.609375 | 62.99609375 | 25.353 | 25.541 | 73.39 | 71.40 |
+| empty | 2 | head | 62.14453125 | 61.9140625 | 25.748 | 24.555 | 71.80 | 71.96 |
+| empty | 3 | main | 62.24609375 | 62.48828125 | 24.723 | 24.897 | 70.60 | 71.65 |
+| empty | 4 | head | 61.78515625 | 61.7109375 | 24.951 | 24.805 | 70.90 | 72.84 |
+| empty | 5 | main | 62.6015625 | 61.34765625 | 25.083 | 25.040 | 72.24 | 70.74 |
+
 ## Paired construction result
 
 **Keep compact writer anchors.** On one synthetic fixture on a Linux host, the median construction peak fell **28.27 MiB** with the journal frozen and **37.27 MiB** with the same records live. The decision rule set before the run required at least a 20 MiB decrease in the frozen median and no increase in the live median. Both conditions passed.
@@ -41,7 +88,7 @@ Every sample started a fresh shared backend child and issued a single query with
 
 ## Earlier measurements
 
-The earlier runs below locate the pressure and show its variability. The first two full matrices used one child per case. The writer append follow-up compared two compact implementations. Only the paired comparison above tested main against the PR head on one home.
+The earlier runs below locate the pressure and show its variability. The first two full matrices used one child per case. The writer append follow-up compared two compact implementations. The paired construction comparison above tested compact anchors against the previous main on one home.
 
 In the initial comparison on a Linux host, the highest observed shared MCP construction peak fell **from 249.27 to 173.01 MiB** after compacting writer anchors. With 14,280 synthetic journal records frozen in checkpoint 11, the three fresh children went from 202.56-249.27 to 157.01-173.01 MiB. The two live-journal children went from 185.87-193.90 to 150.86-169.89 MiB. Each case is one observation. The real journal's composition and index freshness are unknown. No real home or macOS run was used.
 
@@ -365,12 +412,15 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
 
-To reproduce the paired comparison, use a clean checkout at `3ff846c` as the head package. Its `src/` is identical to `36fb558`. Prepare a separate sibling package named `main` with the same script, package files and dependencies and with `src/` from `3b25179`. The source tree IDs (`git rev-parse 3b25179:src 36fb558:src`) were `fffca4e8767344929ae90d2a8bdf7414127e92b9` for main and `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for head. Run the paired command once from the head package. It prints each construct peak in MiB and a summary per stage.
+For paired search, use `b4daf70` as the head package and prepare a separate sibling package named `main` with the same scripts, package files and dependencies. Replace only the sibling's `src/` with the source from `77774f4`. The source tree IDs (`git rev-parse 77774f4:src b4daf70:src`) were `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for main and `5d63a3cb0ae70877e8012873cb97dd9bde14d619` for head. Run the paired search command once from the head package. It prints one JSON record per child and a summary per query.
+
+To reproduce the paired construction comparison, use a clean checkout at `3ff846c` as the head package. Its `src/` is identical to `36fb558`. Prepare a separate sibling package named `main` with the same script, package files and dependencies and with `src/` from `3b25179`. The source tree IDs (`git rev-parse 3b25179:src 36fb558:src`) were `fffca4e8767344929ae90d2a8bdf7414127e92b9` for main and `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for head. Run the paired command once from the head package. It prints each construct peak in MiB and a summary per stage.
 
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
 | --- | --- |
+| `bun scripts/measure-search-r3-870.ts --paired-search ../main` | Completion peaks and call times for ten curated pairs and five empty pairs with current indexes |
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
