@@ -14,7 +14,7 @@ import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-pl
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const BROAD_QUERY = "r3broadneedle";
@@ -248,8 +248,8 @@ async function runFreshStdio(cwd: string, home: string, root: string, project: s
   }
 }
 
-async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel) {
-  const script = fileURLToPath(import.meta.url), child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
+async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel, script = fileURLToPath(import.meta.url)) {
+  const child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
     cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -282,9 +282,42 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
   } finally { await backend.close?.(); }
 }
 
+// One fixture and a fresh process for every sample. Alternate continuously across the checkpoint.
+async function measureConstructPairs(stage: string, cwd: string, home: string, root: string, idleMs: number, mainScript: string): Promise<void> {
+  const livePairs = 5, frozen = stage === "frozen-journal", count = frozen ? 10 : livePairs;
+  const scripts = { main: mainScript, head: fileURLToPath(import.meta.url) };
+  const peaks = { main: [] as number[], head: [] as number[] };
+  for (let pair = 1; pair <= count; pair++) {
+    const order: ("main" | "head")[] = (pair + (frozen ? livePairs : 0)) % 2 ? ["main", "head"] : ["head", "main"];
+    for (const version of order) {
+      rmSync(join(home, "metrics.jsonl"), { force: true });
+      const session = await runSharedGroup(cwd, home, root, 1, idleMs, "empty", scripts[version]);
+      const metrics = readMetrics(home);
+      const rows = metrics.filter(row => row.kind === "mcp-phase" && row.tool === "construct");
+      const sample = rows[0];
+      if (session.calls.length !== 1 || session.calls[0]?.hits !== 0 || rows.length !== 1 || !sample?.rssMB ||
+          !Number.isFinite(sample.rssMB) || !sample.peakRaised || sample.shared) throw Error("expected one isolated construct peak");
+      peaks[version].push(sample.rssMB);
+      console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB }));
+    }
+  }
+  const summary = (values: number[]) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const median = (sorted[Math.floor((count - 1) / 2)]! + sorted[Math.floor(count / 2)]!) / 2;
+    return { median, max: Math.max(...values), above200: values.filter(value => value > 200).length };
+  };
+  console.log(JSON.stringify({ stage, main: summary(peaks.main), head: summary(peaks.head) }));
+}
+
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
   const probe = process.argv.includes("--curated-probe");
+  const paired = process.argv.indexOf("--paired-construct");
+  const mainDir = paired < 0 ? undefined : process.argv[paired + 1];
+  if (paired >= 0 && (!mainDir || probe || process.argv.includes("--smoke"))) throw Error("--paired-construct needs a main package directory and the full journal fixture");
+  const mainScript = mainDir && resolve(mainDir, "scripts/measure-search-r3-870.ts");
+  if (mainScript && (mainScript === fileURLToPath(import.meta.url) || !readFileSync(mainScript).equals(readFileSync(fileURLToPath(import.meta.url)))))
+    throw Error("use the same benchmark script in two separate package directories");
   const commit = currentCommit(), smoke = probe || process.argv.includes("--smoke"), runs = 3;
   const shardCount = smoke ? 8 : 242, totalRows = smoke ? 12_800 : 879_000, idleMs = smoke ? 20 : 100;
   const counts = rowCounts(totalRows, shardCount, smoke), root = mkdtempSync(join(tmpdir(), "amem-search-r3-870-")), cwd = join(root, "project"), home = join(root, "memory");
@@ -292,7 +325,7 @@ async function main(): Promise<void> {
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    const journalOnly = process.argv.includes("--journal-only");
+    const journalOnly = !!mainScript || process.argv.includes("--journal-only");
     const history = probe || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
@@ -314,6 +347,10 @@ async function main(): Promise<void> {
             try { store.readPage({ project, query: EMPTY_QUERY, limit: 256, order: "id" }); }
             finally { store.close(); }
           }
+          return;
+        }
+        if (mainScript) {
+          if (label === "empty") await measureConstructPairs(stage, cwd, home, root, idleMs, mainScript);
           return;
         }
         if (label === "trace") {
