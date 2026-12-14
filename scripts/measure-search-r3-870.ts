@@ -29,15 +29,15 @@ const p95 = (values: number[]) => {
 };
 const json = (value: unknown) => canonicalJSON(value) + "\n";
 const labels = ["broad", "selective", "empty"] as const;
-type QueryLabel = typeof labels[number];
-const queryText: Record<QueryLabel, string> = { broad: BROAD_QUERY, selective: SELECTIVE_QUERY, empty: EMPTY_QUERY };
+type QueryLabel = typeof labels[number] | "curated";
+const queryText: Record<QueryLabel, string> = { broad: BROAD_QUERY, selective: SELECTIVE_QUERY, empty: EMPTY_QUERY, curated: "r3curatedneedle" };
 const allowedEnv = (home: string, root: string): NodeJS.ProcessEnv => ({
   PATH: process.env.PATH ?? "", HOME: root, AMEM_HOME: home, TMPDIR: root, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
 });
 function queryRows(args: unknown, label: QueryLabel, project: string): number {
-  const value = args as { engine?: string; hits?: { capture?: { project: string } }[] };
+  const value = args as { engine?: string; hits?: { source: string; capture?: { project: string } }[] };
   if (value.engine !== "fts5" || !Array.isArray(value.hits) || value.hits.length > 20
-    || (label === "empty") !== (value.hits.length === 0) || value.hits.some(hit => hit.capture?.project !== project)) {
+    || (label === "empty") !== (value.hits.length === 0) || value.hits.some(hit => label === "curated" ? hit.source !== "curated" : hit.capture?.project !== project)) {
     throw Error(`synthetic ${label} search returned an unexpected hit count`);
   }
   return value.hits.length;
@@ -113,7 +113,7 @@ function rowCounts(totalRows: number, shardCount: number, smoke: boolean): numbe
   return counts;
 }
 
-async function seedPlacementHome(home: string, cwd: string, projects: readonly string[]): Promise<void> {
+async function seedShards(home: string, projects: readonly string[]): Promise<void> {
   const curated = new MemoryStore({ memoryDir: home, deferPromotions: true });
   try {
     curated.note({ op: "note", project: projects[0]!, scope: "shared", tier: "long", kind: "finding", peer: "person", source: "person", text: "Synthetic shared placement benchmark note.", about: [] });
@@ -124,6 +124,10 @@ async function seedPlacementHome(home: string, cwd: string, projects: readonly s
   const migration = await migrateShards({ memoryDir: home, generation, mode: "apply", authorizedPerson: true, tty: true });
   if (!migration.active) throw Error("synthetic placement home did not migrate");
   await activatePublicPruneView({ memoryDir: home, mode: "apply", authorizedPerson: true, tty: true });
+}
+
+async function seedPlacementHome(home: string, cwd: string, projects: readonly string[]): Promise<void> {
+  await seedShards(home, projects);
   const port: PlacementJournalPort = {
     attest: () => ({ writers: [{ writerId: "1".repeat(64), version: "0.22.0", pin: "2".repeat(64), publicationFormat: PLACEMENT_FORMAT, compatible: true }], legacySyncQuiesced: true }),
     policyVersion: () => "synthetic-r3",
@@ -145,7 +149,7 @@ function seedCaptureRows(home: string, projects: readonly string[], counts: read
   const now = Date.now() - 60_000;
   const databaseSizes: number[] = [];
   const padding = " Compare the stored project records and retrieval results after refreshing the session index.".repeat(24);
-  const matches: Record<QueryLabel, number> = { broad: 0, selective: 0, empty: 0 };
+  const matches: Record<typeof labels[number], number> = { broad: 0, selective: 0, empty: 0 };
   let rows = 0, minBytes = Infinity, maxBytes = 0;
   for (let shard = 0; shard < projects.length; shard++) {
     const project = projects[shard]!, count = counts[shard]!;
@@ -244,8 +248,8 @@ async function runFreshStdio(cwd: string, home: string, root: string, project: s
   }
 }
 
-async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number) {
-  const script = fileURLToPath(import.meta.url), child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs)], {
+async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel) {
+  const script = fileURLToPath(import.meta.url), child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : [])], {
     cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -253,7 +257,7 @@ async function runSharedGroup(cwd: string, home: string, root: string, runs: num
   return JSON.parse(stdout) as Session;
 }
 
-async function runSharedChild(cwd: string, home: string, runs: number, idleMs: number): Promise<void> {
+async function runSharedChild(cwd: string, home: string, runs: number, idleMs: number, first?: QueryLabel): Promise<void> {
   const { mcpSessionOptions } = await import("../src/mcp-session.ts");
   const backend = mcpSessionOptions({ version: "0.0.0-bench", skills: false, preload: async () => {} });
   const env = { AMEM_HOME: home, HOME: process.env.HOME ?? cwd };
@@ -264,7 +268,7 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
   const project = memoryProjectKey(cwd);
   try {
     for (let run = 0; run < runs; run++) {
-      for (const label of order(run)) {
+      for (const label of first ? [first] : order(run)) {
         const started = performance.now();
         const response = await backend.tools.amem_search!({ query: queryText[label], limit: 20 }, contexts[run % 2] as never);
         const searchMs = round(performance.now() - started), responsePeakMiB = processRss(process.pid).peakMB;
@@ -285,12 +289,35 @@ async function main(): Promise<void> {
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    await seedPlacementHome(home, cwd, projects);
+    const history = process.argv.includes("--history");
+    if (history) await seedShards(home, [project]);
+    else await seedPlacementHome(home, cwd, projects);
     const fixture = seedCaptureRows(home, projects, counts);
     console.error(JSON.stringify({ fixture }));
     if (!smoke) {
       const sizes = [fixture.databaseBytes, ...fixture.largeDatabaseBytes], targets = [2500, 764, 570, 216];
       if (sizes.some((bytes, i) => Math.abs(bytes / (targets[i]! * 1_000_000) - 1) > 0.05)) throw Error("fixture size outside 5% tolerance");
+    }
+    if (history) {
+      const { measureHistory } = await import("./measure-search-r3-870-child.ts");
+      console.log(JSON.stringify({ commit, bun: Bun.version, fixture }));
+      await measureHistory(root, home, project, smoke, async (stage, label) => {
+        if (label === "trace") {
+          const probe = Bun.spawnSync([process.execPath, "--smol", fileURLToPath(import.meta.url), "--shared-child", cwd, home, "1", "0", "trace"],
+            { cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe" });
+          if (!probe.success) throw Error(probe.stderr.toString().slice(-600));
+          console.log(JSON.stringify({ stage, trace: JSON.parse(probe.stdout.toString()) }));
+          return;
+        }
+        rmSync(join(home, "metrics.jsonl"), { force: true });
+        const session = await runSharedGroup(cwd, home, root, 1, idleMs, label);
+        const metrics = readMetrics(home);
+        const search = metrics.filter(row => row.kind === "search" && row.tool === "amem_search");
+        if (search.length !== 1 || !session.calls[0] || !search[0]?.rssMB) throw Error("missing first search measurement");
+        const phases = metrics.map(row => [row.tool, round(row.wallMs!), round(row.rssMB!), row.peakRaised, !!row.shared]);
+        console.log(JSON.stringify({ stage, ...session.calls[0], phases }));
+      });
+      return;
     }
     const groups: Record<string, unknown> = {};
     const metricsFile = join(home, "metrics.jsonl");
@@ -326,13 +353,16 @@ async function main(): Promise<void> {
 }
 
 if (process.argv[2] === "--shared-child") {
-  const [cwd, home, runs, idleMs] = process.argv.slice(3);
+  const [cwd, home, runs, idleMs, first] = process.argv.slice(3);
   const root = process.env.HOME;
   if (!root || !cwd || !home || !runs || !idleMs || cwd !== join(root, "project") || home !== join(root, "memory")
     || process.env.AMEM_HOME !== home || process.env.TMPDIR !== root || !root.includes("/amem-search-r3-870-")) {
     throw Error("shared child needs the isolated benchmark home");
   }
-  await runSharedChild(cwd, home, Number(runs), Number(idleMs));
+  if (first === "trace") {
+    const { traceHistory } = await import("./measure-search-r3-870-child.ts");
+    traceHistory(home, memoryProjectKey(cwd));
+  } else await runSharedChild(cwd, home, Number(runs), Number(idleMs), first === "curated" ? first : labels.find(label => label === first));
 } else {
   await main();
 }

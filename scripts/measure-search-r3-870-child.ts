@@ -1,0 +1,266 @@
+// Fixture coordinator for --history. Only fresh shared MCP children are measured.
+// Use production formats and the isolated bulk-fixture patterns in the placement tests.
+import { randomBytes } from "node:crypto";
+import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
+import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
+import { processPeakRssKB } from "../src/memory/metrics.ts";
+import { acquireMutation } from "../src/memory/mutation.ts";
+import { memoryGitArgv, memoryGitEnv } from "../src/memory/platform.ts";
+import { SearchIndex, searchFileName } from "../src/memory/search-fts.ts";
+import { resolveShardProfile, shardDir } from "../src/memory/shard.ts";
+import { entryId, openExistingShardStore, type NoteEntry } from "../src/memory/store.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
+import { placementCacheTreePrivate } from "../src/memory/sync-placement-cache.ts";
+import { applyPlacementCheckpoint, planPlacementCheckpoint } from "../src/memory/sync-placement-checkpoint.ts";
+import { resolvePlacementWindow } from "../src/memory/sync-placement-checkpoint-storage.ts";
+import { readEffectiveSyncPlacementWriterRoots } from "../src/memory/sync-placement-effective-writers.ts";
+import { readPlacementRuntimeMarkers } from "../src/memory/sync-placement-guard.ts";
+import { createPlacementRecord, PLACEMENT_JOURNAL_CHUNK_MAX_BYTES } from "../src/memory/sync-placement-journal-format.ts";
+import { readPlacementJournal, readPlacementWriterJournalAnchors, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
+import { createPlacementPublicationFact, planPlacementPublication, publicationBytes, publicationFileNames } from "../src/memory/sync-placement-publication-plan.ts";
+import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
+import { readInitialSyncPlacementWriterLocator } from "../src/memory/sync-placement-writer-roots.ts";
+import { measureSyncPlacementWriters } from "../src/memory/sync-placement-writers.ts";
+import { createInspectionRemote } from "../test/fakes/sync-placement-inspection.ts";
+
+const ownRoot = fileURLToPath(new URL("..", import.meta.url));
+const put = (file: string, data: string | Buffer) => writeFileSync(file, data, { mode: 0o600, flag: "wx" });
+const id = (n: number) => n.toString(16).padStart(32, "0");
+const key = (n: number) => ({ realm: { scope: "user" as const }, id: id(n), rowHash: hashJSON(["row", n]) });
+function totals(dir: string) {
+  let files = 0, bytes = 0, largest = 0;
+  for (const name of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+    const st = statSync(join(dir, name.toString()));
+    if (st.isFile()) { files++; bytes += st.size; largest = Math.max(largest, st.size); }
+  }
+  return { files, bytes, largest };
+}
+
+// Like test/perf/placement-due-progress.ts, the extra writer roots are measured but never executed.
+function writerRoots(root: string, smoke: boolean) {
+  const own = measureSyncPlacementWriters([ownRoot]).sizes![0]!;
+  const extra = smoke ? 1 : 17, files = smoke ? 4 : 5239 - own.files;
+  const pkg = JSON.stringify({ name: "@staix/agent-mem", version: "0.62.0" });
+  const bytes = smoke ? 1000 : 75_000_000 - own.bytes - extra * pkg.length;
+  const roots = [ownRoot];
+  for (let n = 0; n < extra; n++) {
+    const dir = join(root, "writer-" + n);
+    for (const folder of ["src", "bin"]) mkdirSync(join(dir, folder), { recursive: true, mode: 0o700 });
+    put(join(dir, "package.json"), pkg);
+    roots.push(dir);
+  }
+  const runtime = files - extra;
+  for (let i = 0; i < runtime; i++) {
+    const name = i < extra ? "bin/amem.js" : i < 2 * extra ? "src/index.ts" : `src/unit-${i}.ts`;
+    const length = Math.floor(bytes / runtime) + Number(i < bytes % runtime);
+    put(join(roots[1 + i % extra]!, name), ("// synthetic " + i).padEnd(length, " "));
+  }
+  return roots;
+}
+
+function transport(root: string, home: string, smoke: boolean) {
+  const dir = join(home, "shard-sync-placement"), blobs = join(root, "blobs");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  mkdirSync(blobs, { mode: 0o700 });
+  const mask = process.umask(0o077);
+  try {
+    const cache = createInspectionRemote(dir, "objects.git");
+    const paths = Array.from({ length: smoke ? 3 : 795 - totals(dir).files }, (_, i) => join(blobs, String(i)));
+    for (const file of paths) put(file, randomBytes(10240));
+    const loaded = Bun.spawnSync(memoryGitArgv(["hash-object", "-w", "--stdin-paths"]), {
+      cwd: cache, env: memoryGitEnv(process.env, { repositoryIsolation: true }), stdin: Buffer.from(paths.join("\n") + "\n"), stdout: "pipe", stderr: "pipe",
+    });
+    if (loaded.exitCode !== 0 || !placementCacheTreePrivate(cache)) throw Error("private Git cache fixture failed");
+    console.log(JSON.stringify({ transport: totals(dir) }));
+  } finally { process.umask(mask); }
+}
+
+function legacyIndex(home: string, project: string, smoke: boolean) {
+  const file = join(home, searchFileName("b".repeat(32))), index = new SearchIndex(file);
+  try {
+    index.resync(function* () {
+      for (let n = 0; n < (smoke ? 30 : 8200); n++) yield { id: id(n), project, tier: "long", scope: "project",
+        at: "2026-01-01T00:00:00.000Z", body: "immutable archived search document ".repeat(80) + n };
+    });
+    if (!index.available || index.needsResync(smoke ? 30 : 8200)) throw Error("legacy index fixture failed");
+  } finally { index.close(); }
+  console.log(JSON.stringify({ legacyBytes: statSync(file).size }));
+}
+
+// Append only new, independently named machine segments, as in sync-placement-checkpoint-large.test.ts.
+// Their first open measures catch-up. The next child sees the same bytes with persistent checkpoints.
+function addSegments(dir: string, project: string, user: boolean, smoke: boolean) {
+  const folder = join(dir, "log"), count = smoke ? 2 : 36, target = smoke ? 50000 : user ? 26_000_000 : 19_000_000;
+  const first = smoke ? 25000 : user ? 8_300_000 : 1_500_000;
+  const prior = totals(folder);
+  for (let i = 0; i < count; i++) {
+    const machine = (i + (user ? 1000 : 2000)).toString(16).padStart(16, "0");
+    const length = i ? (target - first) / (count - 1) : first;
+    let lines = "";
+    for (let j = 0; lines.length < length; j++) {
+      const body: Omit<NoteEntry, "id"> = { schema: "agent-hub.memory/v1", op: "note", machine, project,
+        at: "2026-01-01T00:00:00.000Z", scope: user ? "shared" : "project", tier: "long", kind: "finding",
+        peer: "person", source: "person", about: [], text: `curated history ${machine} ${j} ${j % 4 ? "" : "r3curatedneedle"} ` + "project retrieval and review. ".repeat(70) };
+      lines += canonicalJSON({ ...body, id: entryId(body) }) + "\n";
+    }
+    put(join(folder, machine + ".jsonl"), lines);
+  }
+  const after = totals(folder);
+  console.log(JSON.stringify({ user, logs: { files: after.files - prior.files, bytes: after.bytes - prior.bytes, largest: after.largest } }));
+}
+
+// Closed, unattempted plans, following sync-placement-publication-plan.test.ts. Each is sealed with
+// production codecs and validated again by the checkpoint planner. No transport or publication runs.
+function publicationWindow(home: string, epochHash: string, smoke: boolean) {
+  const { epoch, sequence, headHash } = readPlacementJournal(home, epochHash);
+  const { dir, window } = resolvePlacementWindow(home, epochHash);
+  const journal = { sequence, headHash }, realm = { scope: "user" as const };
+  const decision = (n: number) => ({ key: key(n), sourcePlacement: "synced" as const, eligible: false, hold: true, reason: "person-local" as const, dependencies: [] });
+  const perChunk = Math.floor(65000 / publicationBytes(decision(1)).length);
+  const plans = smoke ? 1 : window ? 17 : 18;
+  for (let i = 0; i < plans; i++) {
+    const chunks = window ? 8 : i < 15 ? 10 : 9;
+    const createdUnixSeconds = 1_780_000_000 + window * 100 + i;
+    const bundle = planPlacementPublication({
+      epochHash, generation: epoch.generation, homeHash: epoch.homeHash, contextHash: epoch.contextHash,
+      markerHash: hashJSON("marker"), sourceHash: hashJSON("source"), aliasesHash: hashJSON("aliases"),
+      policyHash: hashJSON("policy"), remoteHash: hashJSON("offline"), journal, reservedRecords: 0, reservedRecordBytes: [],
+      createdUnixSeconds, policySnapshotUnixMs: createdUnixSeconds * 1000,
+      targets: [{ realm, publish: false, refHash: hashJSON("ref"), descriptorHash: hashJSON("descriptor"),
+        exportSetHash: hashJSON("export"), expectedRemoteHead: null, expectedCacheHead: null, tree: null, commit: null }],
+    }, { sources: [], decisions: Array.from({ length: smoke ? 6 : chunks * perChunk }, (_, n) => decision(n)), objects: [] });
+    const attempt = bundle.root.seal;
+    const completed = createPlacementPublicationFact(attempt, attempt, "completed", {
+      intentFactHash: null, journal, outcomeHash: hashJSON("unattempted"), outcome: "unknown",
+    });
+    const bytes = [publicationBytes(bundle.root), ...bundle.chunks.map(publicationBytes), Buffer.alloc(0), Buffer.alloc(0), publicationBytes(completed)];
+    publicationFileNames(bundle.root).forEach((name, index) => put(join(dir, name), bytes[index]!));
+  }
+  releasePlacementStorageCaches();
+}
+
+// Like seedRecords in sync-placement-storage.test.ts, use closed, consecutive chunks and distinct keys.
+// Vary this independently from byte-heavy publication history, which has no projection entries.
+function journalWindow(home: string, epochHash: string, smoke: boolean) {
+  const { dir } = resolvePlacementWindow(home, epochHash);
+  let head = epochHash, sequence = 0;
+  for (let chunk = 0; chunk < (smoke ? 2 : 238); chunk++) {
+    let text = "";
+    for (let i = 0; i < (smoke ? 4 : 60); i++) {
+      sequence++;
+      const record = createPlacementRecord(epochHash, sequence, head, {
+        key: key(sequence), requestId: hashJSON(["request", sequence]), effectHash: hashJSON(["effect", sequence]),
+        sourcePlacement: "synced", kind: "hold", reason: "person-local",
+      });
+      text += canonicalJSON(record) + "\n";
+      head = record.seal;
+    }
+    if (Buffer.byteLength(text) > PLACEMENT_JOURNAL_CHUNK_MAX_BYTES) throw Error("journal chunk too large");
+    put(join(dir, `records-${String(chunk).padStart(5, "0")}.jsonl`), text);
+  }
+  releasePlacementStorageCaches();
+  const checked = readPlacementJournal(home, epochHash);
+  if (checked.sequence !== sequence || checked.headHash !== head || checked.pending) throw Error("journal fixture mismatch");
+  return sequence;
+}
+
+type Measure = (stage: string, label: "broad" | "empty" | "curated" | "trace") => Promise<void>;
+export async function measureHistory(root: string, home: string, project: string, smoke: boolean, measure: Measure) {
+  if (home !== join(root, "memory") || root !== process.env.TMPDIR || home !== process.env.AMEM_HOME || !root.includes("/amem-search-r3-870-"))
+    throw Error("history fixture requires the isolated benchmark root");
+  const pair = async (stage: string) => { await measure(stage, "empty"); await measure(stage, "broad"); };
+  const floor = () => planFormatRaise(home, "home", "0.36.0", { writers: [{ root: ownRoot, version: installVersion(ownRoot), source: "self" }], incomplete: [] });
+  applyFormatRaise(floor(), floor);
+  const activate = (writerRoots: string[]) => activateSyncPlacement({ memoryDir: home, mode: "apply", writerRoots, ownRoot, authorize: () => true });
+  if (!(await activate([ownRoot])).active) throw Error("fixture activation failed");
+  await pair("base");
+  const roots = writerRoots(root, smoke);
+  if (!(await activate(roots)).active || readEffectiveSyncPlacementWriterRoots(home).length !== roots.length) throw Error("writer fixture failed");
+  const measured = measureSyncPlacementWriters(roots);
+  console.log(JSON.stringify({ roots: roots.length, files: measured.sizes!.reduce((a, r) => a + r.files, 0), bytes: measured.sizes!.reduce((a, r) => a + r.bytes, 0) }));
+  await pair("writers");
+  transport(root, home, smoke);
+  await pair("transport");
+  legacyIndex(home, project, smoke);
+  await pair("legacy");
+  const markers = readPlacementRuntimeMarkers(home), active = readActivePlacementBinding(home, markers.profile, markers.shards)!;
+  const epochHash = active.profile.placementHead;
+  const binding = { epochHash, generation: active.epoch.generation, activationHash: active.activation.seal,
+    homeHash: active.epoch.homeHash, initialLocatorHash: readInitialSyncPlacementWriterLocator(home).seal };
+  const checkpoint = (n: number) => {
+    const input = { binding, roots: measured.roots, requestId: hashJSON(["checkpoint", n]) };
+    const mutation = acquireMutation(home, home);
+    if (!mutation) throw Error("fixture checkpoint lock unavailable");
+    try {
+      const plan = planPlacementCheckpoint(home, epochHash, input);
+      const result = applyPlacementCheckpoint(home, plan, input, { mutation, assertCurrent() {} });
+      if (result.window !== n) throw Error("wrong checkpoint window");
+    } finally { mutation(); }
+  };
+  publicationWindow(home, epochHash, smoke);
+  console.log(JSON.stringify({ placement: totals(join(home, "sync-placement")) }));
+  await pair("epoch");
+  checkpoint(1);
+  const windows = smoke ? 2 : 10;
+  for (let n = 2; n <= windows; n++) { publicationWindow(home, epochHash, smoke); checkpoint(n); }
+  const archived = () => totals(join(home, "sync-placement-checkpoints"));
+  console.log(JSON.stringify({ windows, checkpoints: archived() }));
+  await pair("archive");
+  if ((await applyRealmAdmission(home, "example.test/placement/r3-extra", { mode: "apply" })).state !== "admitted") throw Error("extension missing");
+  await pair("extension");
+  await measure("extension", "trace");
+  for (const user of [false, true]) {
+    const dir = user ? join(home, "user") : shardDir(home, project), stage = user ? "user" : "project";
+    addSegments(dir, project, user, smoke);
+    await measure(stage + "-catch-up", "empty");
+    console.log(JSON.stringify({ stage, indexBytes: statSync(join(dir, indexFileName(true))).size }));
+    await pair(stage + "-indexed");
+    await measure(stage + "-indexed", "curated");
+  }
+  const records = journalWindow(home, epochHash, smoke);
+  console.log(JSON.stringify({ records, checkpoints: archived() }));
+  await pair("live-journal");
+  await measure("live-journal", "trace");
+  checkpoint(windows + 1);
+  const replay = readPlacementJournal(home, epochHash);
+  if (replay.sequence !== records || replay.pending) throw Error("checkpoint replay mismatch");
+  console.log(JSON.stringify({ windows: windows + 1, records, checkpoints: archived() }));
+  await pair("frozen-journal");
+  await measure("frozen-journal", "curated");
+  await measure("frozen-journal", "trace");
+}
+
+// A separate process isolates cold proof steps. This order intentionally warms each later step.
+// Never mix these lifetime peaks with the unmodified shared MCP measurements.
+export function traceHistory(home: string, project: string) {
+  const rows: [string, number, number][] = [];
+  let started = performance.now();
+  const mark = (name: string) => {
+    const peak = processPeakRssKB();
+    if (!peak) throw Error("history probe requires a process peak");
+    rows.push([name, Math.round(performance.now() - started), Math.round(peak / 1024 * 100) / 100]);
+    started = performance.now();
+  };
+  const markers = readPlacementRuntimeMarkers(home), active = readActivePlacementBinding(home, markers.profile, markers.shards)!;
+  const hash = active.profile.placementHead;
+  mark("binding");
+  resolvePlacementWindow(home, hash);
+  mark("window");
+  readPlacementWriterJournalAnchors(home, hash);
+  mark("journal");
+  resolveShardProfile(home, { user: true });
+  mark("profile");
+  const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
+  if (!store) throw Error("bound project missing");
+  try {
+    mark("open");
+    store.beginRecallRead({ fenced: false })();
+    mark("prepare");
+  } finally { store.close(); }
+  console.log(JSON.stringify(rows));
+}

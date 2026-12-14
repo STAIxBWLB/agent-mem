@@ -1,8 +1,8 @@
 # Search R3 memory measurement (#870)
 
-## Result
+## Capture-size fixture
 
-All 36 searches on the Linux host completed below the **200 MiB** R3 budget on 2026-12-14. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. No measured phase crossed the budget. The macOS observations in #870 remain unexplained.
+On 2026-12-14 the capture-size fixture on a Linux host did not reproduce the **200 MiB** R3 overage in #870. Its 36 searches did not cover construction on a home with long placement history. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. The macOS observations in #870 remain unexplained by this run.
 
 ## Fixture and method
 
