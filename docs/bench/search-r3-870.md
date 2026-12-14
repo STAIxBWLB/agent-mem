@@ -617,6 +617,15 @@ The second round shows how much the projection depends on variable append saving
 | Stdio, locked | selective | 317.38 | 315.551 (0.58%) | 309.857 (2.37%) | 307.408 (3.14%) |
 | Stdio, locked | empty | 22.18 | 22.198 (-0.08%) | 22.180 (0.00%) | 22.198 (-0.08%) |
 
+### Three-arm caller protocol
+
+The revised #924 scope allows paging and TEMP grouping together. Before the first candidate measurement, fix **9 broad rounds and 15 selective and empty rounds per scenario**, with no extensions after observing results. Run on one Linux host with Bun 1.4.4. Keep one synthetic 879,000-row fixture and the phase run's fixed scoring instant. Use identical drivers and only the clock substitution in all arms. The small smoke fixture checks the harness separately and contributes no decision samples.
+
+- Use A for tagged v0.62.1, B for paging only and C for paging with grouped commits. Cycle ABC, BCA, CAB by round. Within each round call the three arms serially for each query in the same rotated query order as above. After round 9 alternate selective/empty and empty/selective. This yields 468 caller samples.
+- Run shared clear, fresh stdio clear, shared locked and fresh stdio locked. Keep one process per arm in each shared scenario, alternating two contexts by round. Include first use. Start each stdio call in a new process after initialization and 100 ms idle. Hold the user mutation lock for each locked scenario.
+- Time the request through the response at the caller. Check ordered JSON against the reference at a fixed scoring instant outside the timer. Record each latency, hit count and process VmHWM at the response. Report median, nearest-rank p95, count and maximum peak by arm, scenario and query. Keep locked results separate.
+- Require at least 30% lower broad median and at most 10% higher selective and empty medians against A in each clear scenario, with process peaks below 200 MiB. Keep B if it passes all gates, otherwise C if it passes. If neither passes, stop for the owner decision with the PR in draft.
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.

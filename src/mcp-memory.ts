@@ -12,7 +12,7 @@ import type { McpHandlers, McpOptions } from "./mcp.ts";
 import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
 import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
-import { type CaptureRow, type CaptureStore } from "./memory/capture.ts";
+import { type CaptureRow, type CaptureSearchWindow, type CaptureStore } from "./memory/capture.ts";
 import { openCaptureStoreIfPresent } from "./memory/capture-open.ts";
 import { hashJSON, readSelector, rebindPublicPruneProfile, type BoundProfile } from "./memory/generation.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -432,7 +432,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         const releaseIndex = () => index.close(); closers.push(releaseIndex);
         try {
           const words = query.toLowerCase().split(/\s+/).filter(Boolean), activeStore = readStore(true);
-          const captureState: { engine?: "fts5" | "substring" } = {};
+          const captureState: CaptureSearchWindow & { engine?: "fts5" | "substring" } = {};
           let batch: { body: string; ref: string; tier: string; at: string; value: SearchValue; expiresAt?: string | null; event?: string; session?: string }[] = [];
           const append = (value: SearchValue) => {
             const row = value.source === "capture" ? value.capture : value.view;
@@ -444,7 +444,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           };
           if (args.includeCapture !== false) {
             for await (const row of permittedRows(window => {
-              const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }) ?? { rows: [] };
+              const page = currentCapture()?.readPage({ ...window, query, ...(captureState.engine === "substring" ? { match: "substring" as const } : {}) }, captureState) ?? { rows: [] };
               captureState.engine ??= page.engine; return page;
             }, { since, order: "id" }, (row, engine) => index.available && engine === "fts5" || words.every(word => `${row.excerpt}\n${row.paths.join(" ")}\n${row.event}`.toLowerCase().includes(word)))) {
               append({ source: "capture", evidence: false, capture: row });
