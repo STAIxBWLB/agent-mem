@@ -1,6 +1,47 @@
 # Search R3 memory measurement (#870)
 
-## Findings
+## Paired construction result
+
+**Keep compact writer anchors.** On one synthetic fixture on a Linux host, the median construction peak fell **28.27 MiB** with the journal frozen and **37.27 MiB** with the same records live. The decision rule set before the run required at least a 20 MiB decrease in the frozen median and no increase in the live median. Both conditions passed.
+
+| Journal | Source | Median MiB | Max MiB | Over 200 MiB |
+| --- | --- | ---: | ---: | ---: |
+| live | main | 189.39 | 193.73 | 0 of 5 |
+| live | head | 152.13 | 167.82 | 0 of 5 |
+| frozen | main | 204.34 | 280.05 | 6 of 10 |
+| frozen | head | 176.07 | 255.66 | 4 of 10 |
+
+**R3 remains open.** Four of ten frozen samples at the PR head exceeded 200 MiB. The head was lower in eight frozen pairs and all five live pairs. The largest frozen head reading was 255.66 MiB. The composition of the real journal and its index freshness are unknown. No real memory home or macOS run was used.
+
+### Paired samples
+
+Main used `src/` from `3b25179475dbaea8ef72c97cd12d0f621414929f` and head used `src/` from `36fb5582c976b80cf32c2bb40dfe7466e36b07cb`. The Linux run verified each source tree against its Git tree ID before starting. Both packages ran the same benchmark script from `3ff846c83cdf2400fb000a5fd6c48519e5c2b499`, with Bun 1.4.4, the same dependencies and `--smol`.
+
+The generator prepared the two curated indexes before timing. One home held 879,000 synthetic captures across 242 databases, 18 measured writer roots and 14,280 distinct journal records. Five pairs ran with the records live. The generator then froze the same records in checkpoint 11, verified the replay and ran ten more pairs. The frozen tree held 2,130 files totaling 90,688,747 bytes.
+
+Every sample started a fresh shared backend child and issued a single query with no matches. The table gives the process peak at `construct` completion, before the search. Each child reported exactly one unshared construct rise. The starting version alternated continuously across the checkpoint. Pair numbers restart within each stage. The medians use all unrounded readings per version and stage, averaging the two middle values for ten samples. Differences use those medians before rounding to two decimals.
+
+| Journal | Pair | First | Main MiB | Head MiB |
+| --- | ---: | --- | ---: | ---: |
+| live | 1 | main | 193.73 | 152.13 |
+| live | 2 | head | 188.26 | 151.86 |
+| live | 3 | main | 193.39 | 167.82 |
+| live | 4 | head | 189.39 | 152.12 |
+| live | 5 | main | 185.18 | 155.33 |
+| frozen | 1 | head | 199.35 | 254.61 |
+| frozen | 2 | main | 279.23 | 255.66 |
+| frozen | 3 | head | 280.05 | 165.40 |
+| frozen | 4 | main | 205.30 | 223.64 |
+| frozen | 5 | head | 250.21 | 225.97 |
+| frozen | 6 | main | 203.38 | 176.00 |
+| frozen | 7 | head | 278.41 | 153.37 |
+| frozen | 8 | main | 199.46 | 164.84 |
+| frozen | 9 | head | 199.86 | 172.71 |
+| frozen | 10 | main | 199.63 | 176.14 |
+
+## Earlier measurements
+
+The earlier runs below locate the pressure and show its variability. The first two full matrices used one child per case. The writer append follow-up compared two compact implementations. Only the paired comparison above tested main against the PR head on one home.
 
 In the initial comparison on a Linux host, the highest observed shared MCP construction peak fell **from 249.27 to 173.01 MiB** after compacting writer anchors. With 14,280 synthetic journal records frozen in checkpoint 11, the three fresh children went from 202.56-249.27 to 157.01-173.01 MiB. The two live-journal children went from 185.87-193.90 to 150.86-169.89 MiB. Each case is one observation. The real journal's composition and index freshness are unknown. No real home or macOS run was used.
 
@@ -324,10 +365,13 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
 
+To reproduce the paired comparison, use a clean checkout at `3ff846c` as the head package. Its `src/` is identical to `36fb558`. Prepare a separate sibling package named `main` with the same script, package files and dependencies and with `src/` from `3b25179`. The source tree IDs (`git rev-parse 3b25179:src 36fb558:src`) were `fffca4e8767344929ae90d2a8bdf7414127e92b9` for main and `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for head. Run the paired command once from the head package. It prints each construct peak in MiB and a summary per stage.
+
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
 | --- | --- |
+| `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
