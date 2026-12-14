@@ -416,6 +416,111 @@ For the proposed comparison, run three paired rounds per query in each scenario.
 
 The proposed milestone requires the broad median to fall by at least 30% in **each** clear scenario. Neither the selective nor the empty median may rise by more than 10% in either clear scenario. Each process peak must stay below 200 MiB. Report locked results separately. Compare ordered responses against exhaustive screening before evaluating a candidate. The proposal awaits review.
 
+### Tagged baseline
+
+On 2026-12-15 the broad query took about 16 seconds at the median in both clear scenarios. The largest response-time peak was 118.52 MiB. This measures the generated ASCII corpus only. Its text distribution and screening costs can differ from those of a working memory home.
+
+The unmodified driver ran at `v0.62.1` (`11789deba6cd40f50d052946e134b3abfd88a821`) on Linux x86_64 with Bun 1.4.4. The 242 capture databases totaled 2,483,871,744 bytes. The largest held 248,000 rows. The three queries matched 248,000, 6,200 and zero candidates and returned 20, 20 and zero hits. The one-minute host load at scenario boundaries ranged from 2.87 to 3.45. No live home was used.
+
+Each row reports three observations in round order. Time runs from the caller's search request to its return. Shared calls include context construction on first use. Each fresh stdio call starts after initialization and 100 ms idle. Peak is the process `VmHWM` reading at the response, in MiB. It includes earlier work in that process. The shared readings sometimes decreased between calls, so the table preserves the readings as observed and uses their maximum without assigning increases to individual calls.
+
+| Scenario | Query | Caller ms, rounds 1 / 2 / 3 | Median ms | p95 ms | Peak MiB, rounds 1 / 2 / 3 | Max MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16195.26 / 16026.24 / 15810.56 | 16026.24 | 16195.26 | 94.30 / 105.97 / 110.85 | 110.85 |
+| Shared, clear | selective | 299.15 / 320.76 / 298.99 | 299.15 | 320.76 | 103.89 / 109.56 / 116.80 | 116.80 |
+| Shared, clear | empty | 12.09 / 12.12 / 19.36 | 12.12 | 19.36 | 104.46 / 109.70 / 106.57 | 109.70 |
+| Stdio, clear | broad | 15905.32 / 16031.60 / 15982.24 | 15982.24 | 16031.60 | 114.69 / 118.52 / 118.11 | 118.52 |
+| Stdio, clear | selective | 321.11 / 318.82 / 313.09 | 318.82 | 321.11 | 106.40 / 107.58 / 105.86 | 107.58 |
+| Stdio, clear | empty | 23.43 / 23.47 / 22.52 | 23.43 | 23.47 | 65.71 / 66.14 / 65.38 | 66.14 |
+| Shared, locked | broad | 16118.05 / 15957.24 / 15992.06 | 15992.06 | 16118.05 | 97.08 / 106.51 / 108.57 | 108.57 |
+| Shared, locked | selective | 307.32 / 316.32 / 303.97 | 307.32 | 316.32 | 101.97 / 111.51 / 114.93 | 114.93 |
+| Shared, locked | empty | 14.01 / 12.08 / 14.89 | 14.01 | 14.89 | 102.41 / 111.98 / 106.51 | 111.98 |
+| Stdio, locked | broad | 15976.19 / 15978.45 / 15971.66 | 15976.19 | 15978.45 | 112.90 / 112.70 / 114.93 | 114.93 |
+| Stdio, locked | selective | 314.73 / 317.38 / 318.52 | 317.38 | 318.52 | 108.19 / 107.54 / 107.04 | 108.19 |
+| Stdio, locked | empty | 20.49 / 22.40 / 22.18 | 22.18 | 22.40 | 65.51 / 66.01 / 65.30 | 66.01 |
+
+The largest observed peak was below 200 MiB in all four scenarios. A 30% reduction relative to these clear medians would require about 11.22 s shared and 11.19 s stdio. The latency decision requires a paired candidate run.
+
+### Capture phase measurements
+
+**Candidate reads and policy checks together account for about 69% of the broad tool time.** The two clear scenarios spent 5.42-5.46 s reading candidates, 5.55-5.67 s on policy and 3.29-3.37 s inserting screened rows into SQLite TEMP. The two ranking passes together took about 1.5 s. The largest measured inner encoding time was 0.107 ms.
+
+The phase driver at `a5336de8a1e57e106c769d926a96ce34ff33b886` and the tag share `src/` tree `5d63a3cb0ae70877e8012873cb97dd9bde14d619`. The second run used the same host and runtime, with a fresh synthetic home of the same sizes. One-minute load ranged from 3.58 to 4.53 at scenario boundaries. The scoring clock was 2026-12-15 00:00 UTC. Generated capture times start one minute earlier. The original driver used its normal wall clock. The two runs are independent baselines.
+
+Every broad call read 970 pages including the final empty page, screened all 248,000 candidates and appended all of them in 969 batches. Selective calls read 26 pages and screened and appended 6,200 rows in 25 batches. Empty calls read one page and appended nothing. All 36 calls returned the expected hit counts. The child wrote durations and counts on exit in the disposable fixture. The production telemetry format and memory home received no phase records from the probe.
+
+- **Read** covers capture lookup, FTS5 page reads and row conversion. **Policy** sums elapsed time awaiting the per-row screen in `permittedRows`, excluding the query check.
+- **Append** covers `ScreenedSearchIndex.append`. **Best** covers the first ranked window. **Groups** covers the weighted capture fill, including session grouping. **Encode** times the inner JSON byte accounting in `boundedSearchResult`. Transport framing and network costs are outside that timer.
+- **Tool** is the completed `amem_search` telemetry span. It includes recall preparation, guards, batch assembly, task folding and cleanup as well as the timed phases. **Build** measures `createMemoryMcp` separately. It runs before the stdio request and within the first shared request for each context. A zero build time means the context was reused.
+
+Each row summarizes three calls. All durations are milliseconds. The phase and tool columns show independent medians. The peak column shows the maximum observed process peak at response in MiB.
+
+| Scenario | Query | Caller median | Caller p95 | Peak | Tool | Read | Policy | Append | Best | Groups | Encode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16212.47 | 16484.97 | 120.51 | 16163.12 | 5460.81 | 5674.28 | 3289.87 | 561.03 | 996.48 | 0.060 |
+| Shared, clear | selective | 320.28 | 339.84 | 120.51 | 320.23 | 29.06 | 155.85 | 69.42 | 13.36 | 24.82 | 0.027 |
+| Shared, clear | empty | 14.71 | 17.17 | 120.51 | 14.68 | 0.44 | 0.00 | 0.00 | 0.12 | 0.00 | 0.007 |
+| Stdio, clear | broad | 15989.66 | 16243.37 | 119.97 | 15988.24 | 5415.85 | 5553.21 | 3368.36 | 534.14 | 954.57 | 0.099 |
+| Stdio, clear | selective | 325.78 | 330.58 | 103.91 | 324.42 | 30.92 | 156.69 | 69.67 | 13.78 | 25.10 | 0.072 |
+| Stdio, clear | empty | 25.47 | 25.84 | 66.84 | 24.30 | 2.80 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Shared, locked | broad | 16103.33 | 16152.55 | 120.18 | 16103.29 | 5409.79 | 5551.74 | 3286.83 | 533.94 | 963.68 | 0.054 |
+| Shared, locked | selective | 317.97 | 321.24 | 120.18 | 312.49 | 29.61 | 155.25 | 67.22 | 13.04 | 24.13 | 0.023 |
+| Shared, locked | empty | 12.39 | 15.09 | 120.18 | 12.36 | 0.34 | 0.00 | 0.00 | 0.11 | 0.00 | 0.005 |
+| Stdio, locked | broad | 16088.76 | 16594.51 | 118.11 | 16087.21 | 5478.59 | 5549.72 | 3392.20 | 538.98 | 951.43 | 0.096 |
+| Stdio, locked | selective | 323.95 | 326.10 | 103.40 | 322.60 | 29.60 | 153.52 | 70.71 | 13.74 | 25.13 | 0.070 |
+| Stdio, locked | empty | 25.37 | 25.48 | 66.47 | 24.16 | 2.72 | 0.00 | 0.00 | 0.18 | 0.00 | 0.045 |
+
+### Capture phase samples
+
+Query numbers indicate the round. Units are milliseconds except for the response peak in MiB.
+
+| Scenario | Query | Caller | Peak | Build | Tool | Read | Policy | Append | Best | Groups | Encode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad 1 | 16212.47 | 102.32 | 47.95 | 16163.12 | 5461.71 | 5674.28 | 3289.87 | 528.21 | 942.05 | 0.107 |
+| Shared, clear | broad 2 | 16484.97 | 120.51 | 0.00 | 16484.93 | 5460.81 | 5722.25 | 3487.78 | 563.13 | 1006.25 | 0.060 |
+| Shared, clear | broad 3 | 16067.43 | 120.51 | 0.00 | 16067.40 | 5388.61 | 5599.04 | 3275.27 | 561.03 | 996.48 | 0.038 |
+| Shared, clear | selective 1 | 320.28 | 106.11 | 0.00 | 320.23 | 29.06 | 161.38 | 69.18 | 13.36 | 25.06 | 0.029 |
+| Shared, clear | selective 2 | 339.84 | 115.36 | 19.15 | 320.43 | 32.39 | 155.85 | 72.41 | 13.43 | 24.82 | 0.027 |
+| Shared, clear | selective 3 | 300.94 | 120.51 | 0.00 | 300.90 | 25.89 | 147.41 | 69.42 | 13.18 | 23.74 | 0.026 |
+| Shared, clear | empty 1 | 13.42 | 106.89 | 0.00 | 13.39 | 0.44 | 0.00 | 0.00 | 0.12 | 0.00 | 0.005 |
+| Shared, clear | empty 2 | 14.71 | 114.44 | 0.00 | 14.68 | 0.40 | 0.00 | 0.00 | 0.10 | 0.00 | 0.008 |
+| Shared, clear | empty 3 | 17.17 | 120.51 | 0.00 | 17.11 | 0.54 | 0.00 | 0.00 | 0.12 | 0.00 | 0.007 |
+| Stdio, clear | broad 1 | 16243.37 | 119.97 | 43.90 | 16241.79 | 5437.84 | 5560.62 | 3497.45 | 539.10 | 954.57 | 0.096 |
+| Stdio, clear | broad 2 | 15989.66 | 116.99 | 45.69 | 15988.24 | 5411.24 | 5553.21 | 3288.75 | 534.14 | 956.41 | 0.099 |
+| Stdio, clear | broad 3 | 15985.66 | 118.23 | 44.75 | 15983.96 | 5415.85 | 5479.41 | 3368.36 | 528.37 | 943.57 | 0.103 |
+| Stdio, clear | selective 1 | 330.58 | 102.84 | 46.97 | 329.15 | 31.95 | 157.02 | 69.67 | 14.86 | 26.03 | 0.075 |
+| Stdio, clear | selective 2 | 325.78 | 102.62 | 44.59 | 324.42 | 29.89 | 156.69 | 69.85 | 13.78 | 25.10 | 0.072 |
+| Stdio, clear | selective 3 | 320.18 | 103.91 | 46.74 | 318.71 | 30.92 | 156.40 | 66.92 | 13.70 | 25.00 | 0.068 |
+| Stdio, clear | empty 1 | 25.34 | 66.84 | 43.28 | 24.15 | 2.74 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Stdio, clear | empty 2 | 25.84 | 66.21 | 45.77 | 24.64 | 2.80 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Stdio, clear | empty 3 | 25.47 | 65.99 | 43.53 | 24.30 | 3.03 | 0.00 | 0.00 | 0.17 | 0.00 | 0.046 |
+| Shared, locked | broad 1 | 16039.61 | 102.75 | 44.87 | 15993.36 | 5423.47 | 5551.74 | 3270.79 | 533.39 | 963.68 | 0.094 |
+| Shared, locked | broad 2 | 16152.55 | 120.18 | 0.00 | 16152.52 | 5407.92 | 5533.52 | 3479.44 | 533.94 | 957.17 | 0.039 |
+| Shared, locked | broad 3 | 16103.33 | 120.18 | 0.00 | 16103.29 | 5409.79 | 5640.39 | 3286.83 | 543.42 | 964.21 | 0.054 |
+| Shared, locked | selective 1 | 312.53 | 102.75 | 0.00 | 312.49 | 29.61 | 158.30 | 67.22 | 13.04 | 24.13 | 0.023 |
+| Shared, locked | selective 2 | 317.97 | 111.45 | 16.99 | 300.75 | 28.12 | 151.29 | 66.39 | 12.54 | 23.64 | 0.022 |
+| Shared, locked | selective 3 | 321.24 | 120.18 | 0.00 | 321.19 | 30.62 | 155.25 | 70.87 | 14.31 | 25.74 | 0.027 |
+| Shared, locked | empty 1 | 12.39 | 102.75 | 0.00 | 12.36 | 0.34 | 0.00 | 0.00 | 0.11 | 0.00 | 0.004 |
+| Shared, locked | empty 2 | 12.11 | 112.20 | 0.00 | 12.09 | 0.33 | 0.00 | 0.00 | 0.09 | 0.00 | 0.005 |
+| Shared, locked | empty 3 | 15.09 | 120.18 | 0.00 | 15.05 | 0.50 | 0.00 | 0.00 | 0.11 | 0.00 | 0.005 |
+| Stdio, locked | broad 1 | 16594.51 | 114.86 | 46.04 | 16593.00 | 5481.68 | 5687.56 | 3663.44 | 543.11 | 965.84 | 0.095 |
+| Stdio, locked | broad 2 | 16063.05 | 118.02 | 45.91 | 16061.05 | 5478.59 | 5549.72 | 3295.33 | 534.19 | 950.20 | 0.096 |
+| Stdio, locked | broad 3 | 16088.76 | 118.11 | 43.34 | 16087.21 | 5408.35 | 5548.78 | 3392.20 | 538.98 | 951.43 | 0.105 |
+| Stdio, locked | selective 1 | 326.10 | 103.40 | 44.16 | 324.70 | 30.98 | 154.82 | 72.02 | 13.74 | 25.31 | 0.070 |
+| Stdio, locked | selective 2 | 323.95 | 102.37 | 44.82 | 322.60 | 28.85 | 153.52 | 70.71 | 13.93 | 25.13 | 0.072 |
+| Stdio, locked | selective 3 | 319.95 | 102.22 | 45.37 | 318.59 | 29.60 | 153.09 | 68.65 | 13.61 | 24.90 | 0.068 |
+| Stdio, locked | empty 1 | 25.48 | 66.08 | 45.47 | 24.23 | 2.77 | 0.00 | 0.00 | 0.18 | 0.00 | 0.054 |
+| Stdio, locked | empty 2 | 25.37 | 66.47 | 45.66 | 24.16 | 2.72 | 0.00 | 0.00 | 0.18 | 0.00 | 0.045 |
+| Stdio, locked | empty 3 | 24.26 | 65.77 | 45.21 | 23.12 | 2.71 | 0.00 | 0.00 | 0.17 | 0.00 | 0.044 |
+
+### Next experiment for review
+
+The broad scan had 40 times as many candidates as the selective scan, yet its median read time was 175-188 times higher in the clear scenarios. This points to repeated FTS5 page work as a hypothesis. The read timer also covers row fetching and conversion, so it cannot isolate the cause. Ranking accounts for about 9-10% of broad tool time. A ranking change alone cannot deliver the proposed 30% reduction.
+
+Test one bounded change to candidate paging. Compare the existing query with a search-local window of up to 8,192 ascending FTS row IDs, still reading at most 256 bodies per page. Exhaust every window. Keep project and time filters and verify database revisions inside the page read. If a revision changes, discard pending IDs and resume from the last consumed cursor. No statement or transaction should span a policy await. Preserve per-row screening, temporary index contents, both rank passes, score explanations, grouping, fallback and byte accounting.
+
+The clear read phase occupies about 34% of tool time. A read-only improvement would have to remove roughly 89% of that cost to meet the proposed target on its own. Check the feasibility first and keep the decision open until a paired run and the exhaustive differential tests.
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
