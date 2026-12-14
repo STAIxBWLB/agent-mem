@@ -412,9 +412,9 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 
 Use the 879,000-row capture fixture above on one Linux host with Bun 1.4.4. Run the original matrix at `v0.62.1` first. Then measure the same source with phase timers in disposable benchmark children. The timers add work to every candidate. Use the instrumented run to locate costs and the original run to describe caller latency.
 
-For the proposed comparison, run three paired rounds per query in each scenario. Alternate which revision goes first. Use one synthetic corpus and the same scoring instant on both sides. Rotate the query order from broad/selective/empty to selective/empty/broad to empty/broad/selective. Use fresh stdio processes and shared contexts A/B/A. Hold the user mutation lock throughout each locked scenario. Retain all samples. With three samples, nearest-rank p95 is the maximum.
+The comparison protocol was revised after stage 1 and before the first feasibility run. Use **3 paired rounds for broad and 15 each for selective and empty** in each scenario. The first two shared clear empty medians were 12.12 and 14.71 ms. Three samples gave too little precision for a 10% margin. Alternate which revision goes first. Use one synthetic corpus and the same scoring instant on both sides. Rotate broad/selective/empty, selective/empty/broad and empty/broad/selective, then alternate the two remaining queries. Use fresh stdio processes and shared contexts alternating A and B. Hold the user mutation lock throughout each locked scenario. Retain all samples. Nearest-rank p95 is the maximum for both sample counts.
 
-The proposed milestone requires the broad median to fall by at least 30% in **each** clear scenario. Neither the selective nor the empty median may rise by more than 10% in either clear scenario. Each process peak must stay below 200 MiB. Report locked results separately. Compare ordered responses against exhaustive screening before evaluating a candidate. The proposal awaits review.
+The milestone requires the broad median to fall by at least 30% in **each** clear scenario. Neither the selective nor the empty median may rise by more than 10% in either clear scenario. Each process peak must stay below 200 MiB. Report locked results separately. Compare ordered responses against exhaustive screening before evaluating a candidate. Keep these thresholds fixed.
 
 ### Tagged baseline
 
@@ -513,11 +513,18 @@ Query numbers indicate the round. Units are milliseconds except for the response
 | Stdio, locked | empty 2 | 25.37 | 66.47 | 45.66 | 24.16 | 2.72 | 0.00 | 0.00 | 0.18 | 0.00 | 0.045 |
 | Stdio, locked | empty 3 | 24.26 | 65.77 | 45.21 | 23.12 | 2.71 | 0.00 | 0.00 | 0.17 | 0.00 | 0.044 |
 
-### Next experiment for review
+### Stage 2 feasibility protocol
 
 The broad scan had 40 times as many candidates as the selective scan, yet its median read time was 175-188 times higher in the clear scenarios. This points to repeated FTS5 page work as a hypothesis. The read timer also covers row fetching and conversion, so it cannot isolate the cause. Ranking accounts for about 9-10% of broad tool time. A ranking change alone cannot deliver the proposed 30% reduction.
 
-Test one bounded change to candidate paging. Compare the existing query with a search-local window of up to 8,192 ascending FTS row IDs, still reading at most 256 bodies per page. Exhaust every window. Keep project and time filters and verify database revisions inside the page read. If a revision changes, discard pending IDs and resume from the last consumed cursor. No statement or transaction should span a policy await. Preserve per-row screening, temporary index contents, both rank passes, score explanations, grouping, fallback and byte accounting.
+Use a fresh isolated child for each component sample on the same synthetic home. Pair the original read and append with each alternative using the counts and alternating order above. Include a broad diagnostic with 256 IDs per MATCH to separate lookup, body fetch and conversion at the original page size. Test the 8,192-ID window and the 32-batch TEMP commit independently. Keep 256 bodies per page and 256 rows per append. Compare both ordered rank passes and the bounded response, and measure process peaks and TEMP storage. Project read-only, append-only and combined savings from paired phase differences against the stage 1 caller medians. These projections cannot establish an end-to-end pass. If only the combination reaches the target, stop for a scope decision.
+
+Any production paging plan must preserve these conditions.
+
+- Bind the window to one search call and one `CaptureStore`. Discard it when `currentCapture()` returns another instance. Neither a store nor a shared session retains pending IDs between searches.
+- Read `data_version` and `total_changes()` in the same read transaction as the bodies. Discard pending IDs on a change and resume after the last consumed body page, never after the end of a prefetched window. Finish the transaction before a policy await.
+- A short or empty body page can have more IDs behind it. Stop only on an empty ID window. Check for later appends after the final consumed page.
+- Keep `checkReadBinding` on every page, including pending purge and alias checks. Preserve project and since filters, the guard after each policy await, exhaustive screening, both rank passes, score explanations, grouping and byte limits. Leave the substring fallback and chronological readers unchanged.
 
 The clear read phase occupies about 34% of tool time. A read-only improvement would have to remove roughly 89% of that cost to meet the proposed target on its own. Check the feasibility first and keep the decision open until a paired run and the exhaustive differential tests.
 
