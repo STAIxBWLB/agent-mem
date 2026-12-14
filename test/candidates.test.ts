@@ -414,7 +414,8 @@ for (const configured of [false, true]) test(`sync cannot modify segments while 
   f.memory.withAcceptedNote({ op: "note", project: PROJECT, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: "screen-only fixture", about: [] }, () => {
     result = syncMemory(f.memory, { ...(configured ? {} : { remote: "unused-fixture-remote" }), visibility: async () => { attemptedNetwork = true; return "private"; } });
   });
-  expect(await result!).toMatchObject({ ok: false, error: "another memory mutation is running on this machine" });
+  // #911: the acceptance holds mutation-lock.db (a proven live owner), so sync reports the busy skip.
+  expect(await result!).toEqual({ ok: true, pushed: false, entries: 0, skipped: "busy" });
   expect(attemptedNetwork).toBe(false); expect(bytes(f.memory)).toEqual(before);
   expect(existsSync(join(f.memory.dir, "sync.lock"))).toBe(false);
 });

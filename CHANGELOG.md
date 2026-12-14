@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- A legacy `amem sync` pass (shared, generation or shard home) that meets a lock held by another live process now returns the busy skip (`ok: true`, `pushed: false`, `entries: 0`, `skipped: "busy"`) instead of a failure, and the CLI prints `sync skipped: another sync or memory write holds a lock` and exits 0 (the placement skip now uses the same wording). A lock whose record cannot be read, has no signature or whose owner cannot be verified, and a `mutation-lock.db` error other than contention, stay failures with their own text naming `sync.lock` or `mutation-lock.db`; the schedule treats them as local, so they do not back it off. A busy pass makes no transport attempt and leaves `sync-state.json` unchanged. A host that reads only `ok` sees a success with zero counts and must check `skipped`. Compatibility with N-1 (0.61.0): no storage, lock record or lock order change; a 0.61.0 process and this one still exclude each other, and only the result for contention changes. Refs #911.
+
 ## 0.61.0
 
 ### Added

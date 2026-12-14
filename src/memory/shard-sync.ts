@@ -13,7 +13,8 @@ import { randomBytes, createHash } from "node:crypto";
 import { constants, closeSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON, fsyncDirectory, hashJSON, readProfileJSON, readSelector, rebindPublicPruneProfile, legacyProfileMarkerShape, type ProfileSelector } from "./generation.ts";
-import { generationSyncLock } from "./generation-sync.ts";
+import { generationSyncLockWithContention } from "./generation-sync.ts";
+import { busyOrStopped, lockedMutation, MUTATION_DB_BROKEN, SYNC_LOCK_BROKEN, SyncLockBusy, syncLockBusy } from "./sync-lock-busy.ts";
 import { acquireImportFence, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { realPath } from "./platform.ts";
 import { reducePruneRows, validatePrunePlan, validatePruneRow, type PrunePlan, type PruneRow, type PruneSnapshot, type PruneSourceRow } from "./prune.ts";
@@ -567,8 +568,9 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
     if (await (opts.visibility ?? remoteVisibility)(url) !== "private") return fail("shard sync requires positively verified private remote visibility");
     check();
     if (!existsSync(root)) mkdirSync(root, { recursive: true, mode: 0o700 }); directory(root);
-    releaseTransport = acquireMutation(root, store.profile.home); if (!releaseTransport) return fail("another shard sync mutation is running");
-    releaseSync = generationSyncLock(root); if (!releaseSync) return fail("another shard sync is running or its owner is unknown");
+    // #911: a proven live owner of any lock below throws SyncLockBusy (the busy skip in the catch); any other lock problem is a broken-lock failure.
+    releaseTransport = lockedMutation(() => acquireMutation(root, store.profile.home, undefined, undefined, syncLockBusy));
+    releaseSync = generationSyncLockWithContention(root, syncLockBusy); if (!releaseSync) return fail(SYNC_LOCK_BROKEN);
     if (!existing) {
       // No worktree or index from the legacy home is ever inherited by this private cache.
       await required(["init", "--bare", "--template=", "--object-format=sha1", "-q", cache], "shard sync cache initialization failed");
@@ -579,12 +581,11 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
     const fetchURLs = (await required(["remote", "get-url", "--all", "origin"], "shard sync fetch destination unavailable")).split("\n");
     const pushURLs = (await required(["remote", "get-url", "--push", "--all", "origin"], "shard sync push destination unavailable")).split("\n");
     if (fetchURLs.length !== 1 || fetchURLs[0] !== url || pushURLs.length !== 1 || pushURLs[0] !== url) refuse("shard sync refuses differing or multiple remote destinations");
-    homeMutation = v2 ? acquireMutation(store.profile.home, store.profile.home) : undefined;
-    if (v2 && !homeMutation) refuse("another home selection mutation is running");
+    homeMutation = v2 ? lockedMutation(() => acquireMutation(store.profile.home, store.profile.home, undefined, undefined, syncLockBusy)) : undefined;
     if (homeMutation) releases.push(homeMutation);
     // Cooperating source writers stay excluded across remote reads and final imports. No nested withMutation calls.
     for (const target of [...targets].sort((a, b) => a.store.dir < b.store.dir ? -1 : 1)) {
-      const release = acquireMutation(target.store.dir, store.profile.home); if (!release) refuse(`${shardSyncLabel(target.realm)}: another source mutation is running`); releases.push(release); target.mutation=release;
+      const release = lockedMutation(() => acquireMutation(target.store.dir, store.profile.home, undefined, undefined, syncLockBusy)); releases.push(release); target.mutation=release;
       if (v2) ensurePublisherBoundary(target.store.profile,release);
     }
     releaseCurated = store.beginCuratedCacheUpdate();
@@ -771,6 +772,9 @@ export async function syncShardedMemory(store: MemoryStore, opts: SyncOptions = 
     }
     return fail("shard sync selected-ref push failed");
   } catch (error) {
+    // The busy skip carries no pruneApplication; the finally below still releases every lock taken before it.
+    if (error instanceof SyncLockBusy) return busyOrStopped(opts);
+    if (error instanceof Error && error.message === MUTATION_DB_BROKEN) return fail(MUTATION_DB_BROKEN);
     if (error instanceof ShardHistoryError) return fail(shardHistoryRefusal(error));
     if (error instanceof PublicPruneInputError || error instanceof ShardSyncFormatError || error instanceof ShardSyncApplicationError || error instanceof SyncRefusal) return fail(error.message);
     try { testOnlyUnexpectedError?.(error); } catch { /* A test observer cannot change the neutral result. */ }

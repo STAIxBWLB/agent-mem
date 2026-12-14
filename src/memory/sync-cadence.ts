@@ -155,7 +155,8 @@ export const placementStoppedBusy = Symbol("placement stopped busy");
  * recognise counts as failed (the safe side: it waits instead of retrying every minute).
  */
 export type SyncOutcome = "ok" | "failed" | "local";
-const LOCAL = /^(usage:|another (sync|memory mutation|generation|shard sync)|no (generation )?sync remote|the configured privacy policy|the sync remote is public|this (machine's|store's) long-term|a line of this machine's long-term|more than \d+ long-term)/;
+// #911: a broken sync.lock or mutation-lock.db is local too: the schedule cannot repair it and no remote saw it.
+const LOCAL = /^(usage:|another (sync|memory mutation|generation|shard sync)|the sync lock could not|the memory mutation lock could not|no (generation )?sync remote|the configured privacy policy|the sync remote is public|this (machine's|store's) long-term|a line of this machine's long-term|more than \d+ long-term)/;
 export function syncOutcome(error: string | undefined, cause?: StopCause): SyncOutcome {
   if (error === undefined) return "ok";
   // A run its person ended (Ctrl-C, a closing terminal) is not a failure of the remote: the same Ctrl-C reads "fetch failed" or "stopped" depending on which step it hit, so the cause,

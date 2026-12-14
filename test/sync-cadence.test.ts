@@ -8,6 +8,7 @@ import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, SYNC_INTERVAL_MS, SYNC_STATE_FILE, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, STOP_SIGNALS, stopSignal, syncDue, syncOutcome, syncWaitMs, usableState } from "../src/memory/sync-cadence.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
+import { MUTATION_DB_BROKEN, SYNC_LOCK_BROKEN } from "../src/memory/sync-lock-busy.ts";
 import { ptyArgv } from "./fakes/pty.ts";
 
 const cleanup: (() => void)[] = [];
@@ -221,7 +222,7 @@ test("a future stamp is no history: it neither blocks --if-due nor claims a succ
 
 test("only a transport failure backs the schedule off: a refusal no remote ever saw is not stamped (nit)", async () => {
   expect(syncOutcome(undefined)).toBe("ok");
-  for (const local of ["another sync is running on this machine", "another memory mutation is running on this machine", "another generation sync is running or its owner is unknown", "no sync remote: a person sets one", "the sync remote is public; memory syncs only to a private remote", "the configured privacy policy declines 1 long-term entry: abcd1234", "amem sync: usage: amem sync [--remote <private git url>]", "this machine's long-term segment cannot be read, so it was not screened"]) expect(syncOutcome(local)).toBe("local");
+  for (const local of ["another sync is running on this machine", "another memory mutation is running on this machine", "another generation sync is running or its owner is unknown", SYNC_LOCK_BROKEN, MUTATION_DB_BROKEN, "no sync remote: a person sets one", "the sync remote is public; memory syncs only to a private remote", "the configured privacy policy declines 1 long-term entry: abcd1234", "amem sync: usage: amem sync [--remote <private git url>]", "this machine's long-term segment cannot be read, so it was not screened"]) expect(syncOutcome(local)).toBe("local");
   for (const failed of ["fetch failed: could not read from remote", "push failed: rejected", "merge failed: conflict", "commit failed: x", "something nobody has heard of"]) expect(syncOutcome(failed)).toBe("failed");
   const r = rig();
   await r.run(["sync", "--remote", r.remote]);
