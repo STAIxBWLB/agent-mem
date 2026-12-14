@@ -1,7 +1,7 @@
 // Fixture coordinator for --history. Only fresh shared MCP children are measured.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
 import { randomBytes } from "node:crypto";
-import { mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SegmentReader } from "../src/memory/bridge.ts";
@@ -94,6 +94,13 @@ function legacyIndex(home: string, project: string, smoke: boolean) {
   console.log(JSON.stringify({ legacyBytes: statSync(file).size }));
 }
 
+function segmentLine(project: string, user: boolean, machine: string, j: number) {
+  const body: Omit<NoteEntry, "id"> = { schema: "agent-hub.memory/v1", op: "note", machine, project,
+    at: "2026-01-01T00:00:00.000Z", scope: user ? "shared" : "project", tier: "long", kind: "finding",
+    peer: "person", source: "person", about: [], text: `curated history ${machine} ${j} ${j % 4 ? "" : "r3curatedneedle"} ` + "project retrieval and review. ".repeat(70) };
+  return canonicalJSON({ ...body, id: entryId(body) }) + "\n";
+}
+
 // Append only new, independently named machine segments, as in sync-placement-checkpoint-large.test.ts.
 // Their first open measures catch-up. The next child sees the same bytes with persistent checkpoints.
 function addSegments(dir: string, project: string, user: boolean, smoke: boolean) {
@@ -105,10 +112,7 @@ function addSegments(dir: string, project: string, user: boolean, smoke: boolean
     const length = i ? (target - first) / (count - 1) : first;
     let lines = "";
     for (let j = 0; lines.length < length; j++) {
-      const body: Omit<NoteEntry, "id"> = { schema: "agent-hub.memory/v1", op: "note", machine, project,
-        at: "2026-01-01T00:00:00.000Z", scope: user ? "shared" : "project", tier: "long", kind: "finding",
-        peer: "person", source: "person", about: [], text: `curated history ${machine} ${j} ${j % 4 ? "" : "r3curatedneedle"} ` + "project retrieval and review. ".repeat(70) };
-      lines += canonicalJSON({ ...body, id: entryId(body) }) + "\n";
+      lines += segmentLine(project, user, machine, j);
     }
     put(join(folder, machine + ".jsonl"), lines);
   }
@@ -188,6 +192,15 @@ export async function measureHistory(root: string, home: string, project: string
       await measure(stage + "-catch-up", "empty");
       await measure(stage + "-indexed", "empty");
       await measure(stage + "-indexed", "curated");
+    }
+    // An ordinary small suffix on the largest already-indexed segment of each shard.
+    for (const user of [false, true]) {
+      const dir = user ? join(home, "user") : shardDir(home, project), stage = user ? "user" : "project";
+      const machine = (user ? 1000 : 2000).toString(16).padStart(16, "0");
+      const file = join(dir, "log", machine + ".jsonl"), suffix = segmentLine(project, user, machine, -1);
+      console.log(JSON.stringify({ stage, prefixBytes: statSync(file).size, suffixBytes: Buffer.byteLength(suffix) }));
+      appendFileSync(file, suffix);
+      await measure(stage + "-increment", "empty");
     }
     return;
   }
@@ -281,16 +294,26 @@ export function traceHistory(home: string, project: string) {
 // Only in a disposable, single-call diagnostic child. Sample synchronous method boundaries,
 // forwarding all arguments, results and exceptions. The enclosing and nested peaks overlap.
 export function observeCuratedMethods() {
-  const result: Record<string, { calls: number; beforeMiB: number; maxAfterMiB: number; maxRiseMiB: number }> = {};
+  const result: Record<string, { calls: number; beforeMiB: number; maxAfterMiB: number; maxRiseMiB: number; rows?: number; suffixBytes?: number; firstHeapChangeMiB?: number }> = {};
   const peak = () => Math.round(processPeakRssKB()! / 1024 * 100) / 100;
   const observe = (prototype: object, name: string) => {
     const original = Object.getOwnPropertyDescriptor(prototype, name)?.value;
     if (typeof original !== "function") throw Error("missing diagnostic method " + name);
     Object.defineProperty(prototype, name, { value(this: unknown, ...args: unknown[]) {
-      const before = peak(), row = result[name] ??= { calls: 0, beforeMiB: before, maxAfterMiB: 0, maxRiseMiB: 0 };
+      const sql = name === "readRows" ? String(args[0]) : "";
+      const kind = sql.startsWith("SELECT id, at, tier") ? "entryMetadata"
+        : sql.startsWith("SELECT id,own,legacy") ? "generationMetadata"
+        : sql.startsWith("SELECT * FROM entries WHERE") ? "candidateBodies" : name;
+      const before = peak(), row = result[kind] ??= { calls: 0, beforeMiB: before, maxAfterMiB: 0, maxRiseMiB: 0 };
       row.calls++;
-      try { return Reflect.apply(original, this, args); }
-      finally {
+      const heap = row.calls === 1 ? process.memoryUsage().heapUsed : undefined;
+      try {
+        const value = Reflect.apply(original, this, args);
+        if (sql && Array.isArray(value)) row.rows = (row.rows ?? 0) + value.length;
+        if (name === "read") row.suffixBytes = (row.suffixBytes ?? 0) + (value as ReturnType<SegmentReader["read"]>).bytes.length;
+        return value;
+      } finally {
+        if (heap !== undefined) row.firstHeapChangeMiB = Math.round((process.memoryUsage().heapUsed - heap) / 1048576 * 100) / 100;
         const after = peak();
         row.maxAfterMiB = Math.max(row.maxAfterMiB, after);
         row.maxRiseMiB = Math.max(row.maxRiseMiB, Math.round((after - before) * 100) / 100);
@@ -299,7 +322,7 @@ export function observeCuratedMethods() {
   };
   observe(SegmentReader.prototype, "read");
   for (const name of ["capture", "index"]) observe(GenerationIndex.prototype, name);
-  for (const name of ["syncSearchIndex", "viewRows"]) observe(MemoryStore.prototype, name);
+  for (const name of ["syncSearchIndex", "viewRows", "readRows"]) observe(MemoryStore.prototype, name);
   for (const name of ["append", "best", "bestCaptureGroups"]) observe(ScreenedSearchIndex.prototype, name);
   return result;
 }
