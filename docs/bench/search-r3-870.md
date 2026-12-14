@@ -13,7 +13,7 @@ The rule set before the run required a decrease of at least 20 MiB for the curat
 | empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
 | empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
 
-**#870 stays open.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
+**Cases above 200 MiB remain.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
 
 ### What changed
 
