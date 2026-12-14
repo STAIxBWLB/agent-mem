@@ -20,6 +20,7 @@ import { fileURLToPath } from "node:url";
 import type { CapturePhases } from "./measure-search-r3-870-child.ts";
 
 const capturePhases = process.argv.includes("--capture-phases");
+const feasibility = process.argv.includes("--capture-feasibility");
 const captureClock = Date.parse("2026-12-15T00:00:00Z");
 const preload = (root: string) => capturePhases ? ["--preload", join(root, "capture-probe.ts")] : [];
 const BROAD_QUERY = "r3broadneedle";
@@ -362,6 +363,8 @@ async function measureSearchPairs(label: "curated" | "empty", cwd: string, home:
 
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
+  if (feasibility && process.argv.slice(2).some(arg => arg !== "--capture-feasibility" && arg !== "--smoke"))
+    throw Error("run --capture-feasibility alone or with --smoke");
   if (capturePhases && process.argv.slice(2).some(arg => arg !== "--capture-phases" && arg !== "--smoke"))
     throw Error("--capture-phases supports only the capture matrix and optional --smoke");
   const probe = process.argv.includes("--curated-probe");
@@ -380,16 +383,23 @@ async function main(): Promise<void> {
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    if (capturePhases) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock);
+    if (capturePhases || feasibility) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock, feasibility);
     const journalOnly = (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
     const history = probe || pairedSearch || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
-    const fixture = seedCaptureRows(home, projects, counts, capturePhases ? captureClock - 60_000 : undefined);
+    const fixture = seedCaptureRows(home, projects, counts, capturePhases || feasibility ? captureClock - 60_000 : undefined);
     console.error(JSON.stringify({ fixture }));
     if (!smoke) {
       const sizes = [fixture.databaseBytes, ...fixture.largeDatabaseBytes], targets = [2500, 764, 570, 216];
       if (sizes.some((bytes, i) => Math.abs(bytes / (targets[i]! * 1_000_000) - 1) > 0.05)) throw Error("fixture size outside 5% tolerance");
+    }
+    if (feasibility) {
+      console.log(JSON.stringify({ commit, bun: Bun.version, fixture, captureClock, load: load1() }));
+      const { measureCaptureFeasibility } = await import("./measure-search-924.ts");
+      await measureCaptureFeasibility(root, fixture.matches, queryText, allowedEnv(home, root), smoke);
+      console.log(JSON.stringify({ completed: true, load: load1() }));
+      return;
     }
     if (history) {
       const { measureHistory } = await import("./measure-search-r3-870-child.ts");

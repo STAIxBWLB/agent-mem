@@ -41,7 +41,7 @@ export type CapturePhases = typeof emptyPhases;
 
 // Only synthetic children get this preload. Time the actual calls without importing this
 // fixture builder into stdio or adding callbacks to production. Refuse drift at each anchor.
-export function writeCaptureProbe(root: string, clock: number): void {
+export function writeCaptureProbe(root: string, clock: number, feasibility = false): void {
   const edits: [string, string, number?][] = [];
   const time = (key: string, statement: string, after = "") => {
     edits.push([statement, `const start_${key} = performance.now(); ${statement} captureTiming.${key}Ms += performance.now() - start_${key}; ${after}`]);
@@ -59,6 +59,10 @@ export function writeCaptureProbe(root: string, clock: number): void {
   edits.push(["const baseline = args.ungrouped", "captureTiming.bestMs += performance.now() - startBest; const baseline = args.ungrouped"]);
   time("groups", "const weightedCapture = captureSlots ? index.bestCaptureGroups(query, captureSlots, now, useFts, args.explain === true) : [];");
   time("encode", "const result = options.boundSearchResults ? boundedSearchResult(rankedResult) : rankedResult;", "globalThis.__finishCaptureProbe();");
+  if (feasibility) {
+    edits.push(["const page = currentCapture()?.readPage(", "const page = globalThis.__experiment.current(currentCapture)?.readPage("]);
+    edits.push(["globalThis.__finishCaptureProbe();", "globalThis.__finishCaptureProbe(); globalThis.__experiment.ranks(ranked, weightedCapture);"]);
+  }
   const construct = 'const finish = observeMcpPhase(base, peaks, "construct");';
   const session = [[construct, construct + " const start = performance.now(); captureTiming.constructs++;"],
     ["finally { finish(); }\n}", "finally { captureTiming.constructMs += performance.now() - start; finish(); }\n}"]];
