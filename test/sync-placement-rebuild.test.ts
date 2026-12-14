@@ -49,7 +49,7 @@ test("#870 anchor request seals preserve every projection digest and reject dupl
   rejected(() => anchors.apply(duplicate), "conflict");
   expect(anchors.digest()).toBe(full.digest());
   rejected(() => anchors.request(duplicate.requestId), "invalid");
-  expect(full.request(duplicate.requestId)).toEqual(fixture.records[0]);
+  expect(full.request(duplicate.requestId)).toEqual(validatePlacementRecord(fixture.records[0]));
 });
 
 test("old release request cannot replay after a later hold or advance the frontier on conflict", () => {
