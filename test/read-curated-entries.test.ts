@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -231,10 +231,12 @@ test("#684: a throw while the copy is read still removes the private directory",
   } finally { setReadCuratedAfterCopyHook(undefined); setReadCuratedAfterReadHook(undefined); writer.close(); }
 });
 
+const proofLimit = 32 * 1024 * 1024;
+
 test("#692: a segment tail with no newline beyond the budget is incomplete, and the scan reads at most the per-source cap", async () => {
   const f = await fixture(false);
   const logDir = join(f.base, "log"), segment = join(logDir, readdirSync(logDir).find(name => name.endsWith(".jsonl"))!);
-  appendFileSync(segment, "x".repeat(17 * 1024 * 1024)); // a partial line longer than the 16 MiB freshness budget
+  appendFileSync(segment, "x".repeat(proofLimit + 1));
   let left = -1; setReadCuratedFreshnessHook(bytes => { left = bytes; });
   try {
     const before = tree(f.base);
@@ -251,50 +253,98 @@ test("#692: a normal store stays fresh with one backward step per segment", asyn
   let left = -1; setReadCuratedFreshnessHook(bytes => { left = bytes; });
   try {
     expect((await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).incomplete).toBe(false);
-    const used = 16 * 1024 * 1024 - left;
+    const used = proofLimit - left;
     expect(used).toBeGreaterThan(hashed);
     expect(used).toBeLessThanOrEqual(hashed + segments.length * 65536);
   } finally { setReadCuratedFreshnessHook(undefined); }
 });
 
-test("#776: lookup and miss stay complete across more than 16 MiB of fresh shards", async () => {
-  const f = await fixture(true), keys = [f.project, f.other].sort((a, b) => shardKeyHash(a).localeCompare(shardKeyHash(b)));
-  const limitBytes = 16 * 1024 * 1024;
+function extendShard(f: Fixture, target: { project: string } | { user: true }, start = 0): string {
+  const store = openShardStore({ memoryDir: f.base, ...target, deferPromotions: true, lifecycle: "ignore" });
+  const machine = store.machine.id, segment = join(store.dir, "local", `${machine}.jsonl`);
   const at = new Date().toISOString(), expires = new Date(Date.now() + 86400_000).toISOString();
-  let serial = 0;
-  const extend = (key: string): number => {
-    const store = openShardStore({ memoryDir: f.base, project: key, deferPromotions: true, lifecycle: "ignore" });
-    const machine = store.machine.id, segment = join(store.dir, "local", `${machine}.jsonl`);
-    try {
-      const lines = Array.from({ length: 2250 }, () => {
-        const body = { schema: MEMORY_SCHEMA, op: "note", project: key, scope: "project", tier: "short", kind: "finding",
-          machine, at, expires, peer: "person", source: "person", about: [], text: `Fixture ${serial++} ${"x".repeat(3800)}` } as const;
-        return canonicalJSON({ ...body, id: entryId(body) });
-      });
-      appendFileSync(segment, lines.join("\n") + "\n");
-      store.refresh();
-      return lstatSync(segment).size;
-    } finally { store.close(); }
-  };
-  const sizes = keys.map(extend);
-  for (const size of sizes) expect(size).toBeLessThan(limitBytes);
-  const total = sizes.reduce((sum, size) => sum + size, 0);
-  expect(total).toBeGreaterThan(limitBytes);
-  const id = keys[1] === f.project ? f.ids.live! : f.ids.archived!;
+  try {
+    const lines = Array.from({ length: 4500 }, (_, i) => {
+      const body = { schema: MEMORY_SCHEMA, op: "note", project: "project" in target ? target.project : f.project,
+        scope: "project" in target ? "project" : "shared", tier: "short", kind: "finding", machine, at, expires,
+        peer: "person", source: "person", about: [], text: `Fixture ${start + i} ${"x".repeat(3800)}` } as const;
+      return canonicalJSON({ ...body, id: entryId(body) });
+    });
+    appendFileSync(segment, lines.join("\n") + "\n");
+    store.refresh();
+    return segment;
+  } finally { store.close(); }
+}
+
+test("#776/#921: fresh shards have independent proof budgets and a large source does not hide the next one", async () => {
+  const f = await fixture(true), keys = [f.project, f.other].sort((a, b) => shardKeyHash(a).localeCompare(shardKeyHash(b)));
+  const sizes = keys.map(project => lstatSync(extendShard(f, { project })).size);
+  for (const size of sizes) {
+    expect(size).toBeGreaterThan(16 * 1024 * 1024);
+    expect(size).toBeLessThan(proofLimit);
+  }
+  expect(sizes[0]! + sizes[1]!).toBeGreaterThan(proofLimit);
+  const first = keys[0] === f.project ? f.ids.live! : f.ids.archived!;
+  const second = keys[1] === f.project ? f.ids.live! : f.ids.archived!;
   const before = tree(f.base), options = { policy: allow, includeArchived: true };
-  const hit = await readCuratedEntries(f.base, [id], options);
+  const hit = await readCuratedEntries(f.base, [first, second], options);
   expect(hit.incomplete).toBe(false);
-  expect(hit.entries.get(id)?.id).toBe(id);
+  expect([...hit.entries.keys()]).toEqual([first, second]);
   expect(await readCuratedEntries(f.base, ["f".repeat(32)], options)).toEqual({ entries: new Map(), incomplete: false });
   expect(tree(f.base)).toEqual(before);
-  expect(extend(keys[1]!)).toBeGreaterThan(limitBytes);
+  expect(lstatSync(extendShard(f, { project: keys[0]! }, 4500)).size).toBeGreaterThan(proofLimit);
   const oversized = tree(f.base);
-  expect(await readCuratedEntries(f.base, [id], options)).toEqual({ entries: new Map(), incomplete: true });
+  const partial = await readCuratedEntries(f.base, [first, second], options);
+  expect(partial.incomplete).toBe(true);
+  expect([...partial.entries.keys()]).toEqual([second]);
   expect(tree(f.base)).toEqual(oversized);
-}, 40000);
+}, 60000);
+
+test("#921: read-only show proves a large project and user shard independently, then refuses an oversized source", async () => {
+  const f = await fixture(true), project = extendShard(f, { project: f.project }), user = extendShard(f, { user: true });
+  expect(lstatSync(project).size + lstatSync(user).size).toBeGreaterThan(proofLimit);
+  const show = () => runCli(["show", f.ids.live!, "--json", "--read-only"], { cwd: f.root, env: {} });
+  const before = tree(f.base);
+  expect(JSON.parse(await show())[0]).toMatchObject({ id: f.ids.live, found: true });
+  expect(tree(f.base)).toEqual(before);
+  appendFileSync(project, "x".repeat(16 * 1024 * 1024));
+  const oversized = tree(f.base);
+  await expect(show()).rejects.toThrow("cause: bounds");
+  expect(tree(f.base)).toEqual(oversized);
+}, 60000);
+
+test("#921: a fresh tail cannot vouch for edited, reordered or truncated earlier rows", async () => {
+  const f = await fixture(true), segment = extendShard(f, { project: f.project });
+  const read = () => readCuratedEntries(f.base, [f.ids.live!], { policy: allow });
+  expect((await read()).incomplete).toBe(false);
+  const expectStale = async () => {
+    const before = tree(f.base);
+    expect(await read()).toEqual({ entries: new Map(), incomplete: true });
+    expect(tree(f.base)).toEqual(before);
+  };
+  // Corrupt only the first two synthetic rows, far outside the last 64 KiB.
+  const fd = openSync(segment, "r+"), prefix = Buffer.alloc(16384), size = lstatSync(segment).size;
+  try {
+    expect(readSync(fd, prefix, 0, prefix.length, 0)).toBe(prefix.length);
+    const end = prefix.indexOf(10) + 1, next = prefix.indexOf(10, end) + 1;
+    expect(next).toBeGreaterThan(end);
+    expect(size - next).toBeGreaterThan(65536);
+    const marker = prefix.indexOf("Fixture 0");
+    expect(marker).toBeGreaterThan(0);
+    writeSync(fd, "fixture 0", marker);
+    await expectStale();
+    const reordered = Buffer.concat([prefix.subarray(end, next), prefix.subarray(0, end)]);
+    writeSync(fd, reordered, 0, next, 0);
+    await expectStale();
+    writeSync(fd, prefix, 0, next, 0);
+  } finally { closeSync(fd); }
+  expect((await read()).incomplete).toBe(false);
+  truncateSync(segment, size - 1);
+  await expectStale();
+}, 60000);
 
 test("#776: doctor reports largest proof upper bound and limit without reading segment content", async () => {
-  const f = await fixture(false), before = tree(f.base), chunk = 65536, limitBytes = 16 * 1024 * 1024;
+  const f = await fixture(false), before = tree(f.base), chunk = 65536, limitBytes = proofLimit;
   const files = ["log", "local"].flatMap(folder => readdirSync(join(f.base, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(f.base, folder, name)));
   const requiredBytes = files.reduce((sum, file) => {
     const { size } = lstatSync(file);
@@ -306,13 +356,38 @@ test("#776: doctor reports largest proof upper bound and limit without reading s
   const context = { cwd: f.root, env: {} };
   const json = JSON.parse(await runCli(["doctor", "--json"], context));
   expect(json.sections.curatedLookup).toEqual(target);
-  expect(await runCli(["doctor", "--color=never"], context)).toContain(`largest source needs up to ${requiredBytes} bytes, limit ${limitBytes} bytes`);
+  expect(await runCli(["doctor", "--color=never"], context)).toContain(`largest source may need up to ${requiredBytes} bytes, limit ${limitBytes} bytes`);
   symlinkSync(files[0]!, join(f.base, "log", "unproved.jsonl"));
   const unavailable = { status: "unavailable", limitBytes } as const, unproved = tree(f.base);
   expect(estimateCuratedFreshness(f.base)).toEqual(unavailable);
   expect(tree(f.base)).toEqual(unproved);
   expect(JSON.parse(await runCli(["doctor", "--json"], context)).sections.curatedLookup).toEqual(unavailable);
 }, 20000);
+
+test("#921: doctor distinguishes a near-limit proof estimate from one over the limit", async () => {
+  const f = await fixture(false), context = { cwd: f.root, env: {} };
+  const initial = estimateCuratedFreshness(f.base);
+  if (initial.status !== "ok") throw Error("expected a small measurable fixture");
+  const extra = join(f.base, "local", "sizing.jsonl"), threshold = Math.ceil(proofLimit * 0.8);
+  writeFileSync(extra, "");
+  const sizeTo = (required: number) => truncateSync(extra, required - initial.requiredBytes - 65536);
+  sizeTo(threshold - 1);
+  expect(estimateCuratedFreshness(f.base).status).toBe("ok");
+  for (const requiredBytes of [threshold, proofLimit, proofLimit + 1]) {
+    sizeTo(requiredBytes);
+    const before = tree(f.base), estimate = estimateCuratedFreshness(f.base);
+    expect(estimate).toMatchObject({ status: "attention", requiredBytes, limitBytes: proofLimit });
+    expect(tree(f.base)).toEqual(before);
+    const report = JSON.parse(await runCli(["doctor", "--json"], context));
+    expect(report.status).toBe("attention");
+    expect(report.sections.curatedLookup).toEqual(estimate);
+    const hint = report.sections.curatedLookup.hint;
+    expect(hint).toContain(requiredBytes > proofLimit ? "exceeds" : "near");
+    expect(hint).toContain("incomplete");
+    expect(hint).not.toContain(f.base);
+    expect((await runCli(["doctor", "--color=never"], context)).replace(/\s+/g, " ")).toContain(hint);
+  }
+}, 60000);
 
 test("#680: bounds, gates and refusals", async () => {
   const f = await fixture(false);

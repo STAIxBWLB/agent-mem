@@ -33,9 +33,9 @@ export interface ReadCuratedEntriesResult { entries: Map<string, View>; incomple
 export const READ_CURATED_MAX_IDS = 256;
 const MAX_SHARDS = 64;
 
-// ponytail: each of at most 64 sources may spend 16 MiB on full prefix proofs plus tail scanning. The 256 MiB copy cap is shared by the call.
-// To avoid rescanning history within a source, adopt a verified offset and a tail check with append-only integrity evidence.
-const FRESHNESS_HASH_BYTES = 16 * 1024 * 1024;
+// ponytail: 32 MiB per source for prefix proof and tail scan, at most 2 GiB for readCuratedEntries (64 sources).
+// An offset and tail alone miss earlier rewrites. Require independently verified append-only history before skipping prefix bytes.
+const FRESHNESS_HASH_BYTES = 32 * 1024 * 1024;
 const FRESHNESS_TAIL_CHUNK = 65536;
 /** Test seam (#692): bytes left in the last source's proof budget. */
 let freshnessLeft: ((bytes: number) => void) | undefined;
@@ -156,8 +156,11 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   } catch { return "unavailable"; }
 }
 
+export const CURATED_LOOKUP_NEAR_LIMIT = "the largest source is near the proof limit. Read-only ID lookups may become incomplete";
+export const CURATED_LOOKUP_OVER_LIMIT = "the largest source estimate exceeds the proof limit. Read-only ID lookups may be incomplete";
 type FreshnessEstimate =
   | { status: "ok"; requiredBytes: number; limitBytes: number }
+  | { status: "attention"; requiredBytes: number; limitBytes: number; hint: string }
   | { status: "unavailable"; limitBytes: number };
 
 /** Doctor's conservative largest-source bound. Selection hints and file sizes only: no content hashes, locks or database opens. */
@@ -214,6 +217,10 @@ export function estimateCuratedFreshness(base: string): FreshnessEstimate {
         }
       }
       requiredBytes = Math.max(requiredBytes, bytes);
+    }
+    if (requiredBytes >= limitBytes * 0.8) {
+      return { status: "attention", requiredBytes, limitBytes,
+        hint: requiredBytes > limitBytes ? CURATED_LOOKUP_OVER_LIMIT : CURATED_LOOKUP_NEAR_LIMIT };
     }
     return { status: "ok", requiredBytes, limitBytes };
   } catch { return unavailable; }
@@ -579,7 +586,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
     const ownFiles = profiles.map(profile => exportOwnFiles(profile.dir, profile.kind === "shared-v1"));
     const rows = new Map<string, EntryMetadata>(), ops = new Map<string, IndexedOp>(), realms = new Map<string, IndexedRealm>();
     const owners = new Map<string, number[]>(), selected = new Map<string, EntryMetadata>(), pruned = new Set<string>(), held = new Set<string>();
-    const budget = { bytes: showIds ? FRESHNESS_HASH_BYTES : PROJECT_EXPORT_PROOF_BYTES, limited: false };
+    const exportBudget = { bytes: PROJECT_EXPORT_PROOF_BYTES, limited: false };
     const metadataLimit = showIds ? PROJECT_EXPORT_MAX_ROWS : PROJECT_EXPORT_METADATA_ROWS;
     const bounded = <T>(values: T[]): T[] => {
       if (values.length > metadataLimit) throw boundedExport;
@@ -592,6 +599,8 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
       if (map.size > metadataLimit) throw boundedExport;
     };
     for (const [index, profile] of profiles.entries()) {
+      // Read-only show proves each source independently, including its legacy inputs. Export shares one call-wide budget.
+      const budget = showIds ? { bytes: FRESHNESS_HASH_BYTES, limited: false } : exportBudget;
       const file = join(profile.dir, indexFileName(!!profile.foreignPruneFormat));
       for (const name of ["generation.json", "generation-seal.json", "migration-sources.json", "machine.json", "project.json"])
         pin(join(profile.dir, name));
