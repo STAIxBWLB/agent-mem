@@ -36,7 +36,7 @@ Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one 
 ## Reading (one run, `--repeats 1`, synthetic isolated homes and a disposable local bare remote, under `dot admit`)
 
 - Every child exited 0 and returned a result document (no crash rows). No run re-committed a pair that the scenario had already confirmed.
-- No scheduled run completed alone. Each stopped at the 30 s deadline with `ok: false`, `lastOkAt` stayed `none` and the failure count held at 1. Partial runs were not combined into a success. Only the plain runs succeeded: the cold control took 40.1 s after the due runs and the cold plain baseline 86.5 s.
+- No scheduled run completed alone. Each stopped at the 30 s deadline with `ok: false` and the failure count held at 1. `lastOkAt` did not move: it stayed `none` in the cold rows and stayed at the earlier plain success (`set`) in the later scenarios. Partial runs were not combined into a success. Only the plain runs succeeded: the cold control took 40.1 s after the due runs and the cold plain baseline 86.5 s.
 - Cumulative coverage reached every canonical publication: cold in 5 runs, warm in 2, writer+1 in 2 and entries2048 in 2. On main (results-878-main-46f2840.md) these scenarios stopped at 9 to 10 of 13 and never reached the last ones.
 - Cold due 1 stopped with pair 5 unknown, so the hint stayed unchanged and due 2 recovered that retained pair first. The "first pair run" column then shows each later run starting at its stored pair and wrapping.
 - Limits: this is one repeat on one machine (load 5 to 10). The per-publication seconds are an average over publications with an outcome. The remote-verification seconds may include the git wrapper's cost and must not be used to justify remote-cost work.

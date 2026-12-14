@@ -337,7 +337,8 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     if ((attempted && remoteOutcome || cliWriterRefused) && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
     {
       const info = (result as unknown as Record<symbol, import("./sync-placement-inventory.ts").PlacementResumeInfo | undefined>)[placementResumeInfo];
-      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline", info ? placementResumeHint(info, stop) : result.ok ? null : undefined);
+      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline", // A CLI writer refusal keeps the prior hint even when it coincides with the deadline (it is reported as stopped once aborted).
+      cliWriterRefused ? undefined : info ? placementResumeHint(info, stop) : result.ok ? null : undefined);
     }
     return result;
   }

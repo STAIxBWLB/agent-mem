@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openShardStore, type MemoryStore } from "../src/memory/store.ts";
 import { syncMemory, type SyncOptions, type SyncResult } from "../src/memory/sync.ts";
-import { placementStoppedBusy, readSyncState, usableState, recordSyncAttempt, SYNC_STATE_FILE, syncDueResume, syncStopCause } from "../src/memory/sync-cadence.ts";
+import { placementStoppedBusy, readSyncState, usableState, recordSyncAttempt, SYNC_STATE_FILE, syncCliWriterRefused, syncDueResume, syncStopCause } from "../src/memory/sync-cadence.ts";
 import {
   duePlacementOrder, pairHint, placementDueStart, placementInventory, placementInventoryBatches, placementResumeHint, placementResumeInfo,
   syncPlacementInventory, type InventoryRealm, type PlacementResumeInfo,
@@ -268,3 +268,16 @@ test("#878 condition 1: a busy lock met while the deadline stopped the run keeps
   expect(resume.stop?.cause).toBe("busy");
   expect(placementResumeHint(resume, "deadline")).toBeUndefined();
 }, 120_000);
+
+test("#878 AC3: a CLI writer refusal met as the deadline fires keeps the prior hint", async () => {
+  const f = await inventoryFixture(4), remote = bareRemote(), order = expectedOrder(f.projects);
+  const prior = order[2]!.slice(0, 16);
+  recordSyncAttempt(f.home, false, Date.parse("2026-12-13T00:00:00.000Z"), true, prior);
+  const controller = new AbortController(); let attests = 0;
+  const opts = f.opts(remote);
+  const attest = opts.placementAttestation!;
+  const run = await syncMemory(f.entry(), { ...opts, signal: controller.signal, [syncStopCause]: () => "deadline", [syncDueResume]: true,
+    [syncCliWriterRefused]: () => true, placementAttestation: () => { if (++attests === ABORT_AT) controller.abort(); return attest(); } });
+  expect(run.ok).toBe(false);
+  expect(readSyncState(f.home).nextPair).toBe(prior);
+}, 300_000);
