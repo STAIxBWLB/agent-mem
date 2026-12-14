@@ -218,6 +218,40 @@ interface RecallViewProjection {
   realms?: Map<string, { id: string; own: number; legacy: number }>;
   pruned: Set<string>; forgotten: Set<string>; includePromoted: boolean;
 }
+interface ViewMetadata {
+  rows: RecallViewProjection["rows"]; pruned?: Set<string>; state: ReturnType<typeof foldLiveState>;
+  hidden: string[]; expiredIds: string[]; nextExpiry: number;
+}
+interface SearchLifecycle {
+  cached?: { stores: MemoryStore[]; revision: string; lastNow: number; metadata: ViewMetadata };
+}
+
+// The MCP call owns the scope. Only its synchronous preparation and page reads enter it.
+// Restore the outer scope even for a failing or accidentally asynchronous callback.
+let activeSearch: SearchLifecycle | undefined;
+export function createSearchLifecycle() {
+  let scope: SearchLifecycle | undefined = {};
+  return {
+    run<T>(read: () => T): T {
+      if (!scope) {
+        // refusal-by-design: operator-knowledge the caller must create a new scope for each search.
+        throw Error("closed search lifecycle");
+      }
+      const previous = activeSearch;
+      activeSearch = scope;
+      try {
+        const result = read();
+        if (typeof (result as { then?: unknown } | null)?.then === "function") {
+          // refusal-by-design: operator-knowledge the caller must await policy outside the synchronous read.
+          throw Error("search lifecycle read must be synchronous");
+        }
+        return result;
+      } finally { activeSearch = previous; }
+    },
+    close() { scope = undefined; },
+  };
+}
+
 export interface GoalView {
   id: string; at: string; machine: string; project: string; scope: Scope; title: string; milestones: string[]; dependsOn: string[];
   state: GoalState; links: { task: string; at: string; machine: string }[];
@@ -1320,35 +1354,67 @@ export class MemoryStore {
   /**
    * Every live note with its derived state; an expired one is left out as soon as its deadline passes, before any
    * prune. Lifecycle relations still fold globally; SQL selects full rows before View/JSON materialization.
-   * ponytail: lifecycle metadata is still scanned on every read; measure before adding a revision cache.
    */
-  private views(expired = false, selection?: Filter & { ids?: string[]; vaultOnly?: true }, expiredOnly = false): View[] {
+  private views(expired = false, selection?: Filter & { ids?: string[]; vaultOnly?: true }, expiredOnly = false, scope?: SearchLifecycle): View[] {
     // Metadata, ops and candidate bodies must describe one WAL snapshot, even if another process indexes a copy.
-    const read = () => this.viewRows(expired, selection, expiredOnly);
+    const read = () => this.viewRows(expired, selection, expiredOnly, undefined, scope);
     const nest = (stores: MemoryStore[]): View[] => stores.length ? stores[0]!.db.transaction(() => nest(stores.slice(1))).deferred() : read();
     return nest(this.readStores());
   }
 
-  private viewRows(expired: boolean, selection: (Filter & { ids?: string[]; vaultOnly?: true }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection): View[] {
-    const now = projection?.now ?? this.now(), selecting = selection !== undefined || expiredOnly;
+  private searchRevision(stores: readonly MemoryStore[]): string {
+    // BEGIN DEFERRED alone pins nothing. Establish every page snapshot before checking any revision.
+    for (const store of stores) store.db.query("SELECT id FROM entries LIMIT 1").get();
+    return JSON.stringify(stores.map(store => [store.dir, store.profile.generation, store.profile.selectorRevision,
+      store.profile.pruneInputSetHash, store.db.query("PRAGMA data_version").get(), store.db.query("SELECT total_changes() AS n").get()]));
+  }
+
+  private searchMetadata(now: number, scope: SearchLifecycle): ViewMetadata {
+    const stores = this.readStores(), revision = this.searchRevision(stores), cached = scope.cached;
+    if (cached && cached.revision === revision && cached.stores.length === stores.length
+      && stores.every((store, i) => store === cached.stores[i]) && now >= cached.lastNow && now < cached.metadata.nextExpiry) {
+      cached.lastNow = now;
+      return cached.metadata;
+    }
+    scope.cached = undefined;
+    // ponytail: foldLiveState's expiry closure retains all metadata rows for one search.
+    // If a single fold exceeds R3, separate its deadline inputs from the full metadata.
+    const metadata = this.foldViewMetadata(now, true);
+    scope.cached = { stores, revision, lastNow: now, metadata };
+    return metadata;
+  }
+
+  private foldViewMetadata(now: number, selecting: boolean, projection?: RecallViewProjection): ViewMetadata {
     const pruned = projection?.pruned ?? (this.generationIndex ? new Set((this.readRows("SELECT id FROM generation_targets") as { id: string }[]).map(row => row.id)) : undefined);
-    if (!projection && this.generationIndex) this.generationIndex.pruned = new Set((this.db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id));
     // Relations may cross projects and promoted copies: fold their small metadata globally, never filtered bodies.
     const rows = projection?.rows ?? this.readRows(selecting
       ? "SELECT id, at, tier, kind, task, expires, supersedes, promoted_from FROM entries"
       : "SELECT * FROM entries") as Record<string, string | null>[];
     const ops = projection?.ops ?? this.readRows("SELECT id, op, at, target, by FROM ops ORDER BY at, id") as { id: string; op: string; at: string; target: string; by: string | null }[];
     const realms = projection ? projection.realms : this.generationIndex ? new Map((this.readRows("SELECT id,own,legacy FROM generation_rows") as { id: string; own: number; legacy: number }[]).map(row => [row.id, row])) : undefined;
-    const { forgotten, demoted, promoted, superseded, supersedes, expiry } = foldLiveState({ now, ttl: this.ttl, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned, ...(projection ? { forgotten: projection.forgotten } : {}) });
+    const state = foldLiveState({ now, ttl: this.ttl, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned, ...(projection ? { forgotten: projection.forgotten } : {}) });
+    const hidden: string[] = [], expiredIds: string[] = [];
+    let nextExpiry = Infinity;
+    if (selecting) for (const r of rows) {
+      // A replacement outside the page can expire and make the original visible again.
+      const id = r.id!, expiry = state.expiry(r), at = expiry === null ? NaN : Date.parse(expiry);
+      if (at > now && at < nextExpiry) nextExpiry = at;
+      if (pruned?.has(id) || state.forgotten.has(id) || (r.promoted_from && state.forgotten.has(r.promoted_from)) || state.promoted.has(id)) hidden.push(id);
+      else if (at <= now) expiredIds.push(id);
+    }
+    return { rows, pruned, state, hidden, expiredIds, nextExpiry };
+  }
+
+  private viewRows(expired: boolean, selection: (Filter & { ids?: string[]; vaultOnly?: true }) | undefined, expiredOnly: boolean, projection?: RecallViewProjection, scope?: SearchLifecycle): View[] {
+    const now = projection?.now ?? this.now(), selecting = selection !== undefined || expiredOnly;
+    // Unfiltered views may contain complete bodies. Never put them in the search scope.
+    const { rows, pruned, state, hidden, expiredIds } = scope && selecting && !projection
+      ? this.searchMetadata(now, scope) : this.foldViewMetadata(now, selecting, projection);
+    // Keep the local mask current on hits too. The folded mask also contains overlay and alias IDs.
+    if (!projection && this.generationIndex) this.generationIndex.pruned = new Set((this.db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id));
+    const { forgotten, demoted, promoted, superseded, supersedes, expiry } = state;
     let candidates = rows;
     if (selecting) {
-      const hidden: string[] = [], expiredIds: string[] = [];
-      for (const r of rows) {
-        const id = r.id!;
-        if (pruned?.has(id) || forgotten.has(id) || (r.promoted_from && forgotten.has(r.promoted_from)) || promoted.has(id)) { hidden.push(id); continue; }
-        const at = expiry(r);
-        if (at !== null && Date.parse(at) <= now) expiredIds.push(id);
-      }
       const where: string[] = [], bind: string[] = [];
       const ids = (values: Iterable<string>, exclude: boolean) => {
         const entries = [...values];
@@ -1386,7 +1452,7 @@ export class MemoryStore {
       const expiresAt = expiry(r);
       if (!expired && expiresAt !== null && Date.parse(expiresAt) <= now) continue;
       out.push({ id, at: r.at!, machine: r.machine!, project: this.label(r.project!), scope: r.scope as Scope, tier, kind: r.kind as Kind, peer: r.peer!, title: r.title ?? null, text: r.text!,
-        task: r.task ?? null, about: JSON.parse(r.about!), source: r.source!, supersededBy: superseded.get(id) ?? null, supersedes: supersedes.get(id) ?? [], promotedFrom: r.promoted_from ?? null, expiresAt, local: r.tier === "short" });
+        task: r.task ?? null, about: JSON.parse(r.about!), source: r.source!, supersededBy: superseded.get(id) ?? null, supersedes: supersedes.get(id)?.slice() ?? [], promotedFrom: r.promoted_from ?? null, expiresAt, local: r.tier === "short" });
     }
     return out;
   }
@@ -1399,7 +1465,7 @@ export class MemoryStore {
   prune(): number {
     if (this.generationIndex) return 0; // Generation raw rows remain authoritative; only explicit durable prune masks them.
     const now = this.now();
-    const expired = this.views(true, undefined, true).filter((v) => v.expiresAt !== null && Date.parse(v.expiresAt) <= now);
+    const expired = this.views(true, undefined, true, activeSearch).filter((v) => v.expiresAt !== null && Date.parse(v.expiresAt) <= now);
     // A copy that expires (it was demoted) takes its whole hidden promotion ancestry with it, or an ancestor would reappear.
     const parent = new Map((this.db.query("SELECT id, promoted_from FROM entries WHERE promoted_from IS NOT NULL").all() as { id: string; promoted_from: string }[]).map((r) => [r.id, r.promoted_from]));
     const gone = new Set<string>();
@@ -1526,7 +1592,7 @@ export class MemoryStore {
     }
     const page = [...new Map(refs.map(ref => [ref.id, ref])).values()].sort((a, b) => a.position - b.position || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, window.limit);
     if (!page.length) return { rows: [] };
-    const views = new Map(this.views(false, { project: window.project, ids: page.map(ref => ref.id), includeSuperseded: window.includeSuperseded })
+    const views = new Map(this.views(false, { project: window.project, ids: page.map(ref => ref.id), includeSuperseded: window.includeSuperseded }, false, activeSearch)
       .filter(view => view.project === window.project && (window.includeSuperseded || !view.supersededBy)).map(view => [view.id, view]));
     return { rows: page.flatMap(ref => views.get(ref.id) ?? []), next: page[page.length - 1] };
   }

@@ -184,14 +184,21 @@ export async function measureHistory(root: string, home: string, project: string
   applyFormatRaise(floor(), floor);
   const activate = (writerRoots: string[]) => activateSyncPlacement({ memoryDir: home, mode: "apply", writerRoots, ownRoot, authorize: () => true });
   if (!(await activate([ownRoot])).active) throw Error("fixture activation failed");
-  if (process.argv.includes("--curated-probe")) {
-    await measure("plain", "empty");
+  const pairedSearch = process.argv.includes("--paired-search");
+  if (pairedSearch || process.argv.includes("--curated-probe")) {
+    if (!pairedSearch) await measure("plain", "empty");
     for (const user of [false, true]) {
       const dir = user ? join(home, "user") : shardDir(home, project), stage = user ? "user" : "project";
       addSegments(dir, project, user, false);
       await measure(stage + "-catch-up", "empty");
+      if (pairedSearch) continue;
       await measure(stage + "-indexed", "empty");
       await measure(stage + "-indexed", "curated");
+    }
+    if (pairedSearch) {
+      await measure("user-indexed", "curated");
+      await measure("user-indexed", "empty");
+      return;
     }
     // An ordinary small suffix on the largest already-indexed segment of each shard.
     for (const user of [false, true]) {

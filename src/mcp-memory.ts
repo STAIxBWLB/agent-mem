@@ -26,7 +26,7 @@ import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from 
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { MemoryStore, READ_BUDGET_MS, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { createSearchLifecycle, MemoryStore, READ_BUDGET_MS, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -116,7 +116,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   // #15 T5: an archived or forgotten project has no MCP server: the person took it out of recall.
   if (projectState(base, project) !== "active") unavailable();
   // F4: the person's configured policy (machine file, plus this repository's narrowing file) screens every MCP answer; a host passes a stricter one through `options.policy`.
-  const calls = new AsyncLocalStorage<{ policy: StandalonePolicy; revision: string; configured: StandalonePolicyOptions }>();
+  const calls = new AsyncLocalStorage<{ policy: StandalonePolicy; revision: string; configured: StandalonePolicyOptions; lifecycle?: ReturnType<typeof createSearchLifecycle> }>();
   const policyOptions = () => configuredPolicyOptions(base, cwd, options.policy);
   const policyKey = (value: StandalonePolicyOptions) => hashJSON({ denyPaths: value.denyPaths ?? [], piiPatterns: value.piiPatterns ?? [], hostRevision: options.policyVersion?.() ?? null });
   const currentPolicy = () => calls.getStore()?.policy ?? createStandalonePolicy(policyOptions());
@@ -451,7 +451,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
             }
           }
           const useFts = index.available && captureState.engine !== "substring";
-          if (activeStore) for await (const view of permittedRows(window => activeStore.readPage({ ...window, ...(useFts ? { query } : {}) }), { since, order: "id" },
+          const lifecycle = calls.getStore()!.lifecycle!;
+          if (activeStore) for await (const view of permittedRows(window => lifecycle.run(() => activeStore.readPage({ ...window, ...(useFts ? { query } : {}) })), { since, order: "id" },
             view => recallViewIsLive(view, activeStore.readNow()) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))))) append({ source: "curated", evidence: true, view });
           const repoNotes = (await repoRows()).filter(view => (!since || Date.parse(view.at) >= Date.parse(since)) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))));
           for (const view of repoNotes) append({ source: "repo", evidence: false, view });
@@ -614,14 +615,16 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "search", tool: name, wallMs: performance.now() - started, rssMB: ended.peakKB / 1024, peakRaised: ended.raised, ...(ended.shared ? { shared: true } : {}) }]);
         } catch { /* a lost telemetry sample is never a failed call */ }
       };
+      const lifecycle = name === "amem_search" ? createSearchLifecycle() : undefined;
       try {
         fullGuard();
         const configured = policyOptions(), revision = policyKey(configured), snapshot = createStandalonePolicy(configured);
         const finishPrepare = observeMcpPhase(base, peaks, "recall-prepare", window);
         let sourceCurrent: (() => void) | undefined;
-        try { sourceCurrent = currentStore()?.beginRecallRead({ fenced: false }); } finally { finishPrepare(); }
+        const prepare = () => currentStore()?.beginRecallRead({ fenced: false });
+        try { sourceCurrent = lifecycle ? lifecycle.run(prepare) : prepare(); } finally { finishPrepare(); }
         if (policyKey(policyOptions()) !== revision) return unavailable();
-        const result = await calls.run({ policy: snapshot, revision, configured }, async () => {
+        const result = await calls.run({ policy: snapshot, revision, configured, lifecycle }, async () => {
           const value = await tools[name](args);
           fullGuard(); sourceCurrent?.();
           if (policyKey(policyOptions()) !== revision) return unavailable();
@@ -637,7 +640,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         } catch { /* observational only */ }
         // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
         throw readContention(error) ?? error;
-      }
+      } finally { lifecycle?.close(); }
     };
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
     // path instead of verifying the whole placement once per row. It is not one of the #485 sampled read tools, so it

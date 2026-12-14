@@ -6,6 +6,7 @@ import { activatePublicPruneView } from "../src/memory/public-prune-activation.t
 import { captureSyncPlacementContext } from "../src/memory/sync-placement-capture.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { readMetrics, type MetricSample } from "../src/memory/metrics.ts";
+import { realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { MemoryStore, openExistingShardStore } from "../src/memory/store.ts";
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
@@ -282,6 +283,14 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
   } finally { await backend.close?.(); }
 }
 
+function median(values: number[]) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return (sorted[Math.floor((values.length - 1) / 2)]! + sorted[Math.floor(values.length / 2)]!) / 2;
+}
+function peakSummary(values: number[]) {
+  return { median: median(values), max: Math.max(...values), above200: values.filter(value => value > 200).length };
+}
+
 // One fixture and a fresh process for every sample. Alternate continuously across the checkpoint.
 async function measureConstructPairs(stage: string, cwd: string, home: string, root: string, idleMs: number, mainScript: string): Promise<void> {
   const livePairs = 5, frozen = stage === "frozen-journal", count = frozen ? 10 : livePairs;
@@ -301,32 +310,56 @@ async function measureConstructPairs(stage: string, cwd: string, home: string, r
       console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB }));
     }
   }
-  const summary = (values: number[]) => {
-    const sorted = [...values].sort((a, b) => a - b);
-    const median = (sorted[Math.floor((count - 1) / 2)]! + sorted[Math.floor(count / 2)]!) / 2;
-    return { median, max: Math.max(...values), above200: values.filter(value => value > 200).length };
-  };
-  console.log(JSON.stringify({ stage, main: summary(peaks.main), head: summary(peaks.head) }));
+  console.log(JSON.stringify({ stage, main: peakSummary(peaks.main), head: peakSummary(peaks.head) }));
+}
+
+async function measureSearchPairs(label: "curated" | "empty", cwd: string, home: string, root: string, idleMs: number, mainScript: string) {
+  const count = label === "curated" ? 10 : 5, expectedHits = label === "curated" ? 20 : 0;
+  const scripts = { main: mainScript, head: fileURLToPath(import.meta.url) };
+  type Sample = { searchMiB: number; wallMs: number; searchMs: number };
+  const samples: Record<keyof typeof scripts, Sample[]> = { main: [], head: [] };
+  for (let pair = 1; pair <= count; pair++) {
+    const order: (keyof typeof scripts)[] = pair % 2 ? ["main", "head"] : ["head", "main"];
+    for (const version of order) {
+      rmSync(join(home, "metrics.jsonl"), { force: true });
+      const session = await runSharedGroup(cwd, home, root, 1, idleMs, label, scripts[version]);
+      const rows = readMetrics(home).filter(row => row.kind === "search" && row.tool === "amem_search");
+      const call = session.calls[0], row = rows[0];
+      if (session.observations !== undefined || session.calls.length !== 1 || call?.label !== label || call.hits !== expectedHits ||
+          rows.length !== 1 || !row?.rssMB || !Number.isFinite(row.rssMB) || row.wallMs === undefined || !Number.isFinite(row.wallMs) ||
+          typeof row.peakRaised !== "boolean" || !Number.isFinite(call.searchMs)) throw Error(`invalid ${label} search sample for ${version} pair ${pair}`);
+      // Include shared and unchanged peaks. Only the completed read's raw RSS counts against the budget.
+      const sample = { label, pair, version, searchMiB: row.rssMB, wallMs: row.wallMs, peakRaised: row.peakRaised,
+        shared: row.shared === true, searchMs: call.searchMs, responsePeakMiB: call.responsePeakMiB, hits: call.hits };
+      samples[version].push(sample);
+      console.log(JSON.stringify(sample));
+    }
+  }
+  const summary = (rows: Sample[]) => ({ ...peakSummary(rows.map(row => row.searchMiB)),
+    medianWallMs: median(rows.map(row => row.wallMs)), medianSearchMs: median(rows.map(row => row.searchMs)) });
+  console.log(JSON.stringify({ label, pairs: count, main: summary(samples.main), head: summary(samples.head) }));
 }
 
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
   const probe = process.argv.includes("--curated-probe");
-  const paired = process.argv.indexOf("--paired-construct");
+  const pairedSearch = process.argv.includes("--paired-search");
+  const paired = process.argv.indexOf(pairedSearch ? "--paired-search" : "--paired-construct");
   const mainDir = paired < 0 ? undefined : process.argv[paired + 1];
-  if (paired >= 0 && (!mainDir || probe || process.argv.includes("--smoke"))) throw Error("--paired-construct needs a main package directory and the full journal fixture");
+  if (pairedSearch && (!mainDir || mainDir.startsWith("--") || process.argv.length !== 4)) throw Error("use --paired-search with just a main package directory");
+  if (paired >= 0 && !pairedSearch && (!mainDir || probe || process.argv.includes("--smoke"))) throw Error("--paired-construct needs a main package directory and the full journal fixture");
   const mainScript = mainDir && resolve(mainDir, "scripts/measure-search-r3-870.ts");
-  if (mainScript && (mainScript === fileURLToPath(import.meta.url) || !readFileSync(mainScript).equals(readFileSync(fileURLToPath(import.meta.url)))))
+  if (mainScript && (realPath(mainScript) === realPath(fileURLToPath(import.meta.url)) || !readFileSync(mainScript).equals(readFileSync(fileURLToPath(import.meta.url)))))
     throw Error("use the same benchmark script in two separate package directories");
-  const commit = currentCommit(), smoke = probe || process.argv.includes("--smoke"), runs = 3;
+  const commit = currentCommit(), smoke = probe || pairedSearch || process.argv.includes("--smoke"), runs = 3;
   const shardCount = smoke ? 8 : 242, totalRows = smoke ? 12_800 : 879_000, idleMs = smoke ? 20 : 100;
   const counts = rowCounts(totalRows, shardCount, smoke), root = mkdtempSync(join(tmpdir(), "amem-search-r3-870-")), cwd = join(root, "project"), home = join(root, "memory");
   Object.assign(process.env, allowedEnv(home, root));
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
-    const journalOnly = !!mainScript || process.argv.includes("--journal-only");
-    const history = probe || journalOnly || process.argv.includes("--history");
+    const journalOnly = (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
+    const history = probe || pairedSearch || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
     const fixture = seedCaptureRows(home, projects, counts);
@@ -339,16 +372,20 @@ async function main(): Promise<void> {
       const { measureHistory } = await import("./measure-search-r3-870-child.ts");
       console.log(JSON.stringify({ commit, bun: Bun.version, fixture }));
       await measureHistory(root, home, project, smoke, async (stage, label) => {
-        if (journalOnly && (label === "trace" || (stage !== "live-journal" && stage !== "frozen-journal"))) {
-          // Keep both curated indexes current without measuring any of the preceding stages.
-          if (stage.endsWith("-catch-up")) {
-            const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
-            if (!store) throw Error("bound project missing");
-            try { store.readPage({ project, query: EMPTY_QUERY, limit: 256, order: "id" }); }
-            finally { store.close(); }
-          }
+        if ((pairedSearch || journalOnly) && stage.endsWith("-catch-up")) {
+          // Prime the project and user indexes outside the measured children.
+          const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
+          if (!store) throw Error("bound project missing");
+          try { store.readPage({ project, query: EMPTY_QUERY, limit: 256, order: "id" }); }
+          finally { store.close(); }
           return;
         }
+        if (pairedSearch && mainScript) {
+          if (label !== "curated" && label !== "empty") throw Error("unexpected paired search query");
+          await measureSearchPairs(label, cwd, home, root, idleMs, mainScript);
+          return;
+        }
+        if (journalOnly && (label === "trace" || (stage !== "live-journal" && stage !== "frozen-journal"))) return;
         if (mainScript) {
           if (label === "empty") await measureConstructPairs(stage, cwd, home, root, idleMs, mainScript);
           return;
