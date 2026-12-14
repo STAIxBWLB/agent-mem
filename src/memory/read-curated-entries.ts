@@ -9,7 +9,7 @@ import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { aliasLogPath, aliasedKeys, resolveAlias } from "./aliases.ts";
 import { lifecyclePath } from "./lifecycle-log.ts";
-import { checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
+import { activeLegacyArchive, checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
@@ -33,9 +33,9 @@ export interface ReadCuratedEntriesResult { entries: Map<string, View>; incomple
 export const READ_CURATED_MAX_IDS = 256;
 const MAX_SHARDS = 64;
 
-// ponytail: each of at most 64 sources may spend 16 MiB on full prefix proofs plus tail scanning. The 256 MiB copy cap is shared by the call.
-// To avoid rescanning history within a source, adopt a verified offset and a tail check with append-only integrity evidence.
-const FRESHNESS_HASH_BYTES = 16 * 1024 * 1024;
+// ponytail: 32 MiB per source for prefix proof and tail scan, at most 2 GiB for readCuratedEntries (64 sources).
+// An offset and tail alone miss earlier rewrites. Require independently verified append-only history before skipping prefix bytes.
+const FRESHNESS_HASH_BYTES = 32 * 1024 * 1024;
 const FRESHNESS_TAIL_CHUNK = 65536;
 /** Test seam (#692): bytes left in the last source's proof budget. */
 let freshnessLeft: ((bytes: number) => void) | undefined;
@@ -156,17 +156,39 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   } catch { return "unavailable"; }
 }
 
+export const CURATED_LOOKUP_NEAR_LIMIT = "the largest source is near the proof limit. Read-only ID lookups may become incomplete";
+export const CURATED_LOOKUP_OVER_LIMIT = "the largest source estimate exceeds the proof limit. Read-only ID lookups may be incomplete";
 type FreshnessEstimate =
   | { status: "ok"; requiredBytes: number; limitBytes: number }
+  | { status: "attention"; requiredBytes: number; limitBytes: number; hint: string }
   | { status: "unavailable"; limitBytes: number };
 
-/** Doctor's conservative largest-source bound. Selection hints and file sizes only: no content hashes, locks or database opens. */
+/** Doctor's conservative largest-source bound. Metadata only: no segment reads, locks or database opens. */
 export function estimateCuratedFreshness(base: string): FreshnessEstimate {
   const limitBytes = FRESHNESS_HASH_BYTES;
   const unavailable = { status: "unavailable", limitBytes } as const;
+  const segmentProofBytes = (file: string): number => {
+    const segment = lstatSync(file);
+    if (!segment.isFile() || !Number.isSafeInteger(segment.size)) throw unavailable;
+    // The backward scan and the verified prefix overlap by at most one chunk, even with a partial tail.
+    return segment.size + Math.min(segment.size, FRESHNESS_TAIL_CHUNK);
+  };
+  const logBytes = (dir: string): number => {
+    let bytes = 0;
+    for (const folder of ["log", "local"]) {
+      const path = join(dir, folder), stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isDirectory()) throw unavailable;
+      for (const name of readdirSync(path)) {
+        if (name.endsWith(".jsonl")) bytes += segmentProofBytes(join(path, name));
+      }
+    }
+    return bytes;
+  };
   try {
     const split = readProfileJSON(join(base, "shards.json")) as { schema?: string; phase?: string; generation?: string } | undefined;
     const sources: string[] = [];
+    let generation: string | undefined;
     if (split !== undefined) {
       if (!split || ![SHARDED_SCHEMA, SHARDED_V2_SCHEMA, "agent-mem.shards/v3"].includes(split.schema ?? "")
         || split.phase !== "active" || !validGeneration(split.generation)) return unavailable;
@@ -191,7 +213,8 @@ export function estimateCuratedFreshness(base: string): FreshnessEstimate {
       if (!legacyProfileMarkerShape(selector)) return unavailable;
       if (selector?.kind === "generation") {
         if (!lstatSync(join(base, "generations"), { throwIfNoEntry: false })?.isDirectory()) return unavailable;
-        sources.push(join(base, "generations", selector.generation!));
+        generation = selector.generation!;
+        sources.push(join(base, "generations", generation));
       } else sources.push(base);
     }
     let requiredBytes = 0;
@@ -199,21 +222,30 @@ export function estimateCuratedFreshness(base: string): FreshnessEstimate {
       const source = lstatSync(dir, { throwIfNoEntry: false });
       if (!source && dir === base) continue;
       if (!source?.isDirectory()) return unavailable;
-      let bytes = 0;
-      for (const folder of ["log", "local"]) {
-        const path = join(dir, folder), stat = lstatSync(path, { throwIfNoEntry: false });
-        if (!stat) continue;
-        if (!stat.isDirectory()) return unavailable;
-        for (const name of readdirSync(path)) {
-          if (!name.endsWith(".jsonl")) continue;
-          const segment = lstatSync(join(path, name));
-          if (!segment.isFile() || !Number.isSafeInteger(segment.size)) return unavailable;
-          // The backward scan and the verified prefix overlap by at most one chunk, even with a partial tail.
-          bytes += segment.size + Math.min(segment.size, FRESHNESS_TAIL_CHUNK);
-          if (!Number.isSafeInteger(bytes)) return unavailable;
+      // Read-only show spends the same budget on indexFresh and verifyExportLegacy for this profile.
+      let bytes = logBytes(dir);
+      if (split) {
+        for (const name of ["legacy", "legacy-main"]) {
+          const root = join(dir, name), stat = lstatSync(root, { throwIfNoEntry: false });
+          if (!stat && name === "legacy-main") continue;
+          if (!stat?.isDirectory()) return unavailable;
+          bytes += logBytes(root);
+        }
+      } else if (generation) {
+        bytes += logBytes(base);
+        const archive = activeLegacyArchive(base, generation, limitBytes, PROJECT_EXPORT_MAX_FILES);
+        if (archive) {
+          const root = join(dir, "bridge-snapshots", archive.commit);
+          if (!lstatSync(join(root, "log")).isDirectory()) return unavailable;
+          for (const segment of archive.segments) bytes += segmentProofBytes(join(root, segment.path));
         }
       }
+      if (!Number.isSafeInteger(bytes)) return unavailable;
       requiredBytes = Math.max(requiredBytes, bytes);
+    }
+    if (requiredBytes >= limitBytes * 0.8) {
+      return { status: "attention", requiredBytes, limitBytes,
+        hint: requiredBytes > limitBytes ? CURATED_LOOKUP_OVER_LIMIT : CURATED_LOOKUP_NEAR_LIMIT };
     }
     return { status: "ok", requiredBytes, limitBytes };
   } catch { return unavailable; }
@@ -579,7 +611,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
     const ownFiles = profiles.map(profile => exportOwnFiles(profile.dir, profile.kind === "shared-v1"));
     const rows = new Map<string, EntryMetadata>(), ops = new Map<string, IndexedOp>(), realms = new Map<string, IndexedRealm>();
     const owners = new Map<string, number[]>(), selected = new Map<string, EntryMetadata>(), pruned = new Set<string>(), held = new Set<string>();
-    const budget = { bytes: showIds ? FRESHNESS_HASH_BYTES : PROJECT_EXPORT_PROOF_BYTES, limited: false };
+    const exportBudget = { bytes: PROJECT_EXPORT_PROOF_BYTES, limited: false };
     const metadataLimit = showIds ? PROJECT_EXPORT_MAX_ROWS : PROJECT_EXPORT_METADATA_ROWS;
     const bounded = <T>(values: T[]): T[] => {
       if (values.length > metadataLimit) throw boundedExport;
@@ -592,6 +624,8 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
       if (map.size > metadataLimit) throw boundedExport;
     };
     for (const [index, profile] of profiles.entries()) {
+      // Read-only show proves each source independently, including its legacy inputs. Export shares one call-wide budget.
+      const budget = showIds ? { bytes: FRESHNESS_HASH_BYTES, limited: false } : exportBudget;
       const file = join(profile.dir, indexFileName(!!profile.foreignPruneFormat));
       for (const name of ["generation.json", "generation-seal.json", "migration-sources.json", "machine.json", "project.json"])
         pin(join(profile.dir, name));

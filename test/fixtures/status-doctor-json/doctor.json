@@ -173,7 +173,7 @@
     "curatedLookup": {
       "status": "ok",
       "requiredBytes": 0,
-      "limitBytes": 16777216
+      "limitBytes": 33554432
     },
     "retiredIndexes": {
       "status": "ok",

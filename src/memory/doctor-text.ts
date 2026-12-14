@@ -1,3 +1,4 @@
+import { CURATED_LOOKUP_NEAR_LIMIT, CURATED_LOOKUP_OVER_LIMIT } from "./read-curated-entries.ts";
 import { retiredIndexLines } from "./retired-index-text.ts";
 import type { RetiredIndexReport } from "./retired-indexes.ts";
 import { CLIS, type DoctorReport, type Section, type SectionStatus } from "./doctor.ts";
@@ -37,6 +38,8 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
   },
   "the index differs from a rebuild of the logs: run amem rebuild": () => ({ text: "the index differs from a rebuild of the logs", next: ["amem rebuild"] }),
   "a section is partial or unavailable in the brief: see coverage": () => ({ text: "a brief section is partial or unavailable", next: [] }),
+  [CURATED_LOOKUP_NEAR_LIMIT]: () => ({ text: CURATED_LOOKUP_NEAR_LIMIT, next: [] }),
+  [CURATED_LOOKUP_OVER_LIMIT]: () => ({ text: CURATED_LOOKUP_OVER_LIMIT, next: [] }),
   "the brief uses over 90% of its budget": () => ({ text: "the session brief uses over 90% of its budget", next: [] }),
   "a reader lease of a process that is gone is cleared by the next reader; an unreadable one needs a look": () =>
     ({ text: "a reader lease is stale or unreadable; the next reader clears a stale one", next: [] }),
@@ -91,7 +94,7 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     ? [`${detail.entries}${detail.entriesLowerBound ? "+ or more" : ""} of ${detail.entryLimit} project entries; ${typeof detail.realms === "number" ? detail.realms : "unknown"} of ${detail.realmLimit} realms`]
     : [];
   if (name === "curatedLookup") return [typeof detail.requiredBytes === "number"
-    ? `largest source needs up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
+    ? `largest source may need up to ${detail.requiredBytes} bytes, limit ${detail.limitBytes} bytes`
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
   if (name === "capture" && detail.clis && typeof detail.clis === "object") {
     return Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
