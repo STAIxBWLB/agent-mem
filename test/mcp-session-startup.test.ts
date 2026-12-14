@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { SessionContext } from "@staix/mcp-stdio";
 import { mcpSessionOptions } from "../src/mcp-session.ts";
 import { capacityReport } from "../src/memory/capacity.ts";
@@ -44,3 +45,48 @@ test("#869 a shared backend records startup once across two contexts, a reused c
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);
+
+test("#873 a rising preload owns the peak while idle-gap samples stay uncredited", async () => {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-mcp-preload-"))), cwd = join(root, "project"), home = join(root, "memory");
+  mkdirSync(cwd, { recursive: true });
+  const session = fileURLToPath(new URL("../src/mcp-session.ts", import.meta.url));
+  const metricsModule = fileURLToPath(new URL("../src/memory/metrics.ts", import.meta.url));
+  const code = `import { mcpSessionOptions } from ${JSON.stringify(session)};
+import { readMetrics } from ${JSON.stringify(metricsModule)};
+const env={AMEM_HOME:${JSON.stringify(home)},HOME:${JSON.stringify(root)}}, a={cwd:${JSON.stringify(cwd)},env};
+let preGap, held, postGap;
+const backend = mcpSessionOptions({version:"0.0.0-test",skills:false,preload:async()=>{held=new Uint8Array(64*1024*1024);for(let i=0;i<held.length;i+=4096)held[i]=1;}});
+preGap=new Uint8Array(12*1024*1024);for(let i=0;i<preGap.length;i+=4096)preGap[i]=1;
+try {
+  await backend.tools.amem_search({query:"preload-probe-empty",limit:1},a);
+  postGap=new Uint8Array(2*1024*1024);for(let i=0;i<postGap.length;i+=4096)postGap[i]=1;
+  await backend.tools.amem_search({query:"preload-probe-empty",limit:1},a);
+  await Bun.sleep(150);
+  for(let i=0;i<200;i++){await Bun.sleep(5);const rows=readMetrics(${JSON.stringify(home)}).filter(row=>row.kind==="mcp-phase");if(rows.some(row=>row.tool==="preload"))break;}
+  const rows=readMetrics(${JSON.stringify(home)}).filter(row=>row.kind==="mcp-phase");
+  console.log(JSON.stringify({rows}));
+} finally { await backend.close?.(); preGap=undefined; held=undefined; postGap=undefined; }
+`;
+  try {
+    const result = Bun.spawnSync([process.execPath, "--smol", "-e", code], {
+      cwd, env: { ...process.env, HOME: root, AMEM_HOME: home }, stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    });
+    expect(result.success, result.stderr.toString()).toBe(true);
+    const output = JSON.parse(result.stdout.toString()) as {
+      rows: { tool?: string; at: string; peakRaised?: boolean; rssMB?: number }[];
+    };
+    const preloadRows = output.rows.filter(row => row.tool === "preload");
+    const idleRows = output.rows.filter(row => row.tool === "idle-gap");
+    expect(preloadRows).toHaveLength(1);
+    expect(preloadRows[0]).toMatchObject({ peakRaised: true });
+    expect(idleRows.every(row => row.peakRaised === false), JSON.stringify(output)).toBe(true);
+    const preload = preloadRows[0]!;
+    const preloadIndex = output.rows.indexOf(preload);
+    const before = output.rows.slice(0, preloadIndex).filter(row => row.tool === "idle-gap");
+    const after = output.rows.slice(preloadIndex + 1).filter(row => row.tool === "idle-gap");
+    expect(before.length, JSON.stringify(output)).toBeGreaterThan(0);
+    expect(preload.rssMB! - Math.max(...before.map(row => row.rssMB ?? 0))).toBeGreaterThanOrEqual(32);
+    const highestAfter = Math.max(preload.rssMB!, ...after.map(row => row.rssMB ?? preload.rssMB!));
+    expect(highestAfter - preload.rssMB!).toBeLessThanOrEqual(8);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 45_000);

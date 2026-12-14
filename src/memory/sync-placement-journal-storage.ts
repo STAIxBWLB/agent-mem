@@ -30,6 +30,8 @@ export interface PlacementStorageOptions { mutation: MutationHandle; assertCurre
 export interface PlacementJournalRead {
   epoch: PlacementEpoch; activation: SyncPlacementActivationPlan; records: PlacementRecord[]; headHash: string; sequence: number; objects: number; pending: boolean; pendingRecordSequence?: number; pendingRecord?: PlacementRecord; pendingBatch?: { attemptHash: string; count: number }; publicationReservation?: { attemptHash: string; reservedRecords: number; consumedRecords: number };
 }
+type AnchorMetadata = Pick<PlacementJournalRead, "epoch" | "activation" | "sequence" | "headHash">;
+export type PlacementWriterJournalAnchors = AnchorMetadata & { seals: readonly string[] };
 interface Paths { home: string; root: string; epochs: string; dir: string; hash: string; epochDir: string; window: ResolvedPlacementWindow }
 interface Chunk { name: string; size: number; hash: string }
 interface Intent { schema: "agent-mem.sync-placement-append-intent/v1"; epochHash: string; record: PlacementRecord; chunk: string; prefixBytes: number; prefixHash: string; lineHash: string }
@@ -154,10 +156,17 @@ let journalPrefix: { key: string; count: number; records: PlacementRecord[]; chu
 let journalTail: { key: string; name: string; bytes: Buffer; records: PlacementRecord[]; projection: PlacementProjection } | undefined;
 /** Whole snapshot for an unchanged inventory token (every file snapshot reads is in it). Callers get fresh arrays and a projection clone. */
 let journalSnapshot: { token: string; value: Snapshot } | undefined;
+/** #870: keep only the verified frontier and ordered seals on a reader's cold admission. */
+let journalAnchors: { token: string; value: PlacementWriterJournalAnchors } | undefined;
+function rememberAnchors(token: string, { epoch, activation, sequence, headHash }: AnchorMetadata, seals: string[]): PlacementWriterJournalAnchors {
+  const value = { epoch, activation, sequence, headHash, seals: Object.freeze(seals) };
+  journalAnchors = { token, value };
+  return value;
+}
 /** #462: the validated batch intent by its exact bytes; a pure function of content, so a hit cannot change a result. */
 let batchIntentMemo: { key: string; value: PlacementBatchIntent } | undefined;
 /** Drop every decoded journal/publication memo; a sync calls this when it ends so a resident host never keeps a journal's records. */
-export function releasePlacementStorageCaches(): void { publicationMemo = undefined; journalPrefix = undefined; journalTail = undefined; journalSnapshot = undefined; publicationBundle = undefined; reservationRoot = undefined; batchIntentMemo = undefined; reservedNamesMemo = undefined; archiveReplay = undefined; releasePlacementCheckpointCaches(); }
+export function releasePlacementStorageCaches(): void { publicationMemo = undefined; journalPrefix = undefined; journalTail = undefined; journalSnapshot = undefined; journalAnchors = undefined; publicationBundle = undefined; reservationRoot = undefined; batchIntentMemo = undefined; reservedNamesMemo = undefined; archiveReplay = undefined; releasePlacementCheckpointCaches(); }
 // Records are frozen and shared (the bulk); every small mutable field is a fresh copy, so a caller's mutation never reaches the memo.
 const detachSnapshot = (value: Snapshot): Snapshot => ({ ...value, records: value.records.map(freeze), chunks: value.chunks.map(chunk => ({ ...chunk })), projection: value.projection.clone(),
   epoch: structuredClone(value.epoch), activation: structuredClone(value.activation),
@@ -167,39 +176,60 @@ const detachSnapshot = (value: Snapshot): Snapshot => ({ ...value, records: valu
  * The replay is verified once against the sealed projection snapshot; later snapshots replay only the live tail.
  */
 let archiveReplay: { key: string; records: PlacementRecord[]; chunks: Chunk[]; projection: PlacementProjection } | undefined;
+/** Both readers apply every verified row. Only full snapshots retain records for transport and recovery. */
+function applyChunk(bytes: Buffer, projection: PlacementProjection, records: PlacementRecord[], seals?: string[]): void {
+  let start = 0;
+  while (start < bytes.length) {
+    const end = bytes.indexOf(10, start); if (end < 0 || end === start) fail();
+    if (projection.sequence >= PLACEMENT_JOURNAL_MAX_RECORDS) fail("bound");
+    const row = decode(bytes.subarray(start, end + 1), validatePlacementRecord);
+    projection.apply(row);
+    if (seals) seals.push(row.seal); else records.push(freeze(row));
+    start = end + 1;
+  }
+}
 /** Archived chunks are closed: their reported size is the chunk ceiling, so no append or reservation ever reuses one. */
-function replayArchive(p: Paths, epoch: PlacementEpoch): { records: PlacementRecord[]; chunks: Chunk[]; projection: PlacementProjection } | undefined {
+function replayArchive(p: Paths, epoch: PlacementEpoch, seals?: string[]): { records: PlacementRecord[]; chunks: Chunk[]; projection: PlacementProjection } | undefined {
   const manifest = p.window.manifests.at(-1); if (!manifest) return undefined;
   const key = canonicalJSON([p.hash, manifest.seal, p.window.token]);
-  if (archiveReplay?.key === key) return { records: [...archiveReplay.records], chunks: archiveReplay.chunks.map(chunk => ({ ...chunk })), projection: archiveReplay.projection.clone() };
-  const projection = new PlacementProjection(epoch), records: PlacementRecord[] = [], chunks: Chunk[] = [];
+  if (!seals && archiveReplay?.key === key) return { records: [...archiveReplay.records], chunks: archiveReplay.chunks.map(chunk => ({ ...chunk })), projection: archiveReplay.projection.clone() };
+  const projection = new PlacementProjection(epoch, seals ? "seals" : "records"), records: PlacementRecord[] = [], chunks: Chunk[] = [];
   for (const [index, chunk] of archivedChunks(p).entries()) {
     if (chunk.name !== `records-${String(index).padStart(5, "0")}.jsonl`) fail();
     const bytes = readOwned(join(chunk.dir, chunk.name), PLACEMENT_JOURNAL_CHUNK_MAX_BYTES);
     if (!bytes?.length || bytes.length !== chunk.member.size || digest(bytes) !== chunk.member.sha256) fail();
-    let start = 0;
-    while (start < bytes.length) {
-      const end = bytes.indexOf(10, start); if (end < 0 || end === start) fail();
-      if (records.length >= PLACEMENT_JOURNAL_MAX_RECORDS) fail("bound");
-      const row = decode(bytes.subarray(start, end + 1), validatePlacementRecord); projection.apply(row); records.push(freeze(row)); start = end + 1;
-    }
+    applyChunk(bytes, projection, records, seals);
     chunks.push({ name: chunk.name, size: PLACEMENT_JOURNAL_CHUNK_MAX_BYTES, hash: chunk.member.sha256 });
   }
   const sealed = p.window.projection;
   if (chunks.length !== manifest.journal.chunks || projection.sequence !== manifest.journal.sequence || projection.headHash !== manifest.journal.headHash
     || !sealed || sealed.projectionHash !== projection.digest()) fail();
-  archiveReplay = { key, records: [...records], chunks: chunks.map(chunk => ({ ...chunk })), projection: projection.clone() };
+  if (!seals) archiveReplay = { key, records: [...records], chunks: chunks.map(chunk => ({ ...chunk })), projection: projection.clone() };
   return { records, chunks, projection };
 }
 function epochMetadataStamp(p: Paths): string {
   const stat = state(join(p.epochDir, "epoch.json")); if (!stat) fail("changed"); return stamp(stat);
 }
-function snapshot(p: Paths): Snapshot {
+function snapshot(p: Paths): Snapshot;
+function snapshot(p: Paths, mode: "anchors"): PlacementWriterJournalAnchors;
+function snapshot(p: Paths, mode: "full" | "anchors" = "full"): Snapshot | PlacementWriterJournalAnchors {
   // #288: a started checkpoint owns the window until resume or abandon; no journal reader treats it as settled.
   if (p.window.pending) fail("checkpoint-pending");
-  const before = inventory(p);
-  if (journalSnapshot?.token === canonicalJSON([p.dir, before.token])) return detachSnapshot(journalSnapshot.value);
-  placementStorageDecodes.snapshot++;
+  const before = inventory(p), token = canonicalJSON([p.dir, before.token]);
+  if (journalAnchors?.token !== token) journalAnchors = undefined;
+  if (mode === "anchors" && journalAnchors) return journalAnchors.value;
+  const fromFull = (full: Snapshot) => rememberAnchors(token, full, full.records.map(record => record.seal));
+  if (journalSnapshot?.token === token) {
+    const full = journalSnapshot.value;
+    return mode === "anchors" ? fromFull(full) : detachSnapshot(full);
+  }
+  // An append changes the token several times. Keep using this epoch's incremental verifier
+  // for writer checks. The archive, prefix and tail still have to pass their own exact checks.
+  const warm = journalTail?.projection.epochHash === p.hash || archiveReplay?.projection.epochHash === p.hash
+    || journalPrefix?.projection.epochHash === p.hash;
+  const seals: string[] | undefined = mode === "anchors" && !warm ? [] : undefined;
+  if (seals) placementAnchorDecodes.cold++;
+  else placementStorageDecodes.snapshot++;
   const epoch = decode(readOwned(join(p.epochDir, "epoch.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), validatePlacementEpoch);
   if (placementEpochHash(epoch) !== p.hash) return fail("conflict");
   const plan = decode(readOwned(join(p.epochDir, "activation.json"), PLACEMENT_JOURNAL_ROOT_MAX_BYTES), value => activation(epoch, p.hash, value));
@@ -212,32 +242,25 @@ function snapshot(p: Paths): Snapshot {
     if (parsed?.schema === "agent-mem.sync-placement-append-intent/v2") {
       const key = canonicalJSON([p.hash, digest(pendingBytes)]);
       batch = batchIntentMemo?.key === key ? batchIntentMemo.value : freeze(decode(pendingBytes, value => validatePlacementBatchIntent(value, p.hash)));
-      batchIntentMemo = { key, value: batch };
+      if (!seals) batchIntentMemo = { key, value: batch };
     }
     else { if (pendingBytes.length > PLACEMENT_JOURNAL_ROOT_MAX_BYTES) fail("bound"); pending = decode(pendingBytes, value => intent(value, p.hash)); }
   }
-  let projection = new PlacementProjection(epoch); const records: PlacementRecord[] = [], chunks: Chunk[] = [];
-  const archive = replayArchive(p, epoch), base = archive?.chunks.length ?? 0;
-  if (archive) { projection = archive.projection; records.push(...archive.records); chunks.push(...archive.chunks); }
-  const apply = (bytes: Buffer) => {
-    let start = 0;
-    while (start < bytes.length) {
-      const end = bytes.indexOf(10, start); if (end < 0 || end === start) fail();
-      if (records.length >= PLACEMENT_JOURNAL_MAX_RECORDS) fail("bound");
-      const row = decode(bytes.subarray(start, end + 1), validatePlacementRecord); projection.apply(row); records.push(row); start = end + 1;
-    }
-  };
+  const archive = replayArchive(p, epoch, seals), base = archive?.chunks.length ?? 0;
+  let projection = archive?.projection ?? new PlacementProjection(epoch, seals ? "seals" : "records");
+  const records = archive?.records ?? [], chunks = archive?.chunks ?? [];
+  const apply = (bytes: Buffer) => applyChunk(bytes, projection, records, seals);
   const chunkNames = [...before.files.keys()].filter(name => /^records-\d{5}\.jsonl$/.test(name));
   const prefixKey = (count: number) => canonicalJSON([p.dir, epochMetadataStamp(p), archive ? p.window.token : null, chunkNames.slice(0, count).map(name => [name, stamp(before.files.get(name)!)])]);
   // #462: a batch only touches its own chunks, so a prefix that ends before the batch's first chunk is still exact.
   const batchStart = batch ? Number(batch.chunks[0]!.name.slice(8, 13)) - base : Infinity;
-  const cached = journalPrefix && journalPrefix.count < chunkNames.length && journalPrefix.count <= batchStart && journalPrefix.key === prefixKey(journalPrefix.count) ? journalPrefix : undefined;
+  const cached = !seals && journalPrefix && journalPrefix.count < chunkNames.length && journalPrefix.count <= batchStart && journalPrefix.key === prefixKey(journalPrefix.count) ? journalPrefix : undefined;
   let batchPartial = false;
   let prefix: typeof journalPrefix, tail: typeof journalTail;
   if (cached) { projection = cached.projection.clone(); records.length = 0; records.push(...cached.records); chunks.length = 0; chunks.push(...cached.chunks); }
   for (const [index, name] of chunkNames.entries()) {
     if (index < (cached?.count ?? 0)) continue;
-    if (!batch && index > 0 && index === chunkNames.length - 1) prefix = { key: prefixKey(index), count: index, records: records.map(freeze), chunks: [...chunks], projection: projection.clone() };
+    if (!seals && !batch && index > 0 && index === chunkNames.length - 1) prefix = { key: prefixKey(index), count: index, records: records.map(freeze), chunks: [...chunks], projection: projection.clone() };
     // Chunk names stay global across windows: the live window continues after the archived chunks (#288).
     if (name !== `records-${String(base + index).padStart(5, "0")}.jsonl`) fail();
     const bytes = readOwned(join(p.dir, name), PLACEMENT_JOURNAL_CHUNK_MAX_BYTES)!;
@@ -265,7 +288,7 @@ function snapshot(p: Paths): Snapshot {
     } else {
       chunks.push({ name, size: bytes.length, hash: digest(bytes) });
       if (!bytes.length) fail();
-      const last = index === chunkNames.length - 1, known = last ? journalTail : undefined;
+      const last = !seals && index === chunkNames.length - 1, known = last ? journalTail : undefined;
       if (known && known.key === prefixKey(index) && known.name === name && bytes.length >= known.bytes.length && bytes.subarray(0, known.bytes.length).equals(known.bytes)) {
         projection = known.projection.clone(); records.length = 0; records.push(...known.records); apply(bytes.subarray(known.bytes.length));
       } else apply(bytes);
@@ -298,14 +321,16 @@ function snapshot(p: Paths): Snapshot {
   }
   // A durable append always follows the immutable fence's fsync. Missing/wrong fence evidence cannot be repaired
   // by inventing publication history. Only a completely empty, intent-free epoch can have a recoverable fence prefix.
-  if ((records.length > 0 || pendingBytes !== undefined) && (!activeFence || fencePending || activeFence.epochHash !== p.hash
+  if ((projection.sequence > 0 || pendingBytes !== undefined) && (!activeFence || fencePending || activeFence.epochHash !== p.hash
     || activeFence.homeHash !== epoch.homeHash || activeFence.generation !== epoch.generation)) fail();
   if (inventory(p).token !== before.token) fail("changed");
+  const metadata = { epoch, activation: plan, headHash: projection.headHash, sequence: projection.sequence };
+  if (seals) return rememberAnchors(token, metadata, seals);
   if (prefix) journalPrefix = prefix;
   if (tail) journalTail = tail;
-  const result: Snapshot = { epoch, activation: plan, records, projection, headHash: projection.headHash, sequence: projection.sequence, objects: before.files.size + 1 + before.renewalObjects, pending: !!pending || !!batch || intentPending || fencePending, chunks, intentPending, fencePending, ...(pending ? { pendingRecordSequence: pending.record.sequence, pendingRecord: validatePlacementRecord(pending.record) } : {}), ...(pending ? { intent: pending } : {}), ...(batch ? { batchIntent: batch, pendingBatch: { attemptHash: batch.attemptHash, count: batch.records.length }, pendingRecordSequence: batch.records[0]!.sequence, pendingRecord: validatePlacementRecord(batch.records[0]!) } : {}) };
-  journalSnapshot = { token: canonicalJSON([p.dir, before.token]), value: detachSnapshot(result) };
-  return result;
+  const result: Snapshot = { ...metadata, records, projection, objects: before.files.size + 1 + before.renewalObjects, pending: !!pending || !!batch || intentPending || fencePending, chunks, intentPending, fencePending, ...(pending ? { pendingRecordSequence: pending.record.sequence, pendingRecord: validatePlacementRecord(pending.record) } : {}), ...(pending ? { intent: pending } : {}), ...(batch ? { batchIntent: batch, pendingBatch: { attemptHash: batch.attemptHash, count: batch.records.length }, pendingRecordSequence: batch.records[0]!.sequence, pendingRecord: validatePlacementRecord(batch.records[0]!) } : {}) };
+  journalSnapshot = { token, value: detachSnapshot(result) };
+  return mode === "anchors" ? fromFull(result) : result;
 }
 export function readPlacementJournal(home: string, epochHash: string): PlacementJournalRead {
   return protectedIO(() => {
@@ -335,10 +360,10 @@ export function placementWriterJournalToken(home:string,epochHash:string):string
     return canonicalJSON(rows);
   });
 }
-export function readPlacementWriterJournalAnchors(home:string,epochHash:string):Pick<PlacementJournalRead,"epoch"|"activation"|"records"|"sequence"|"headHash"> {
-  return protectedIO(()=>{
-    const read=snapshot(paths(home,epochHash));
-    return{epoch:read.epoch,activation:read.activation,records:read.records,sequence:read.sequence,headHash:read.headHash};
+export function readPlacementWriterJournalAnchors(home: string, epochHash: string): PlacementWriterJournalAnchors {
+  return protectedIO(() => {
+    const read = snapshot(paths(home, epochHash), "anchors");
+    return { ...read, epoch: structuredClone(read.epoch), activation: structuredClone(read.activation) };
   });
 }
 function current(p: Paths, opts: PlacementStorageOptions, required: readonly string[] = []): void {
@@ -659,9 +684,10 @@ function reserveJournalNames(root: PlacementPublicationRoot, read: Readonly<Pick
   if (consumed < root.reservedRecords) names.push("append-intent.json");
   return names;
 }
-function dropTokenMemos(): void { journalSnapshot = undefined; reservedNamesMemo = undefined; publicationMemo = undefined; }
+function dropTokenMemos(): void { journalSnapshot = undefined; journalAnchors = undefined; reservedNamesMemo = undefined; publicationMemo = undefined; }
 /** #504: decode counters for tests and the isolated measurement; never part of a result. */
 export const placementStorageDecodes = { snapshot: 0, publication: 0 };
+export const placementAnchorDecodes = { cold: 0 };
 /** Diagnostic inventory scan timing (#511 measurement), off unless the bench script enables it; no decision reads it. */
 export const placementInventoryProbe = { enabled: false, scans: 0, totalMs: 0, maxMs: 0 };
 /** #504: the publication memo's current size, for the isolated measurement. Serializes the memo, so only tests and scripts call it. */

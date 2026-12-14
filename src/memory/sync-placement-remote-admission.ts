@@ -160,7 +160,7 @@ async function remoteRealmAdmissionInner(homeInput: string, project: string, opt
     if (!binding) return unavailable("epoch");
     const inventory = readEffectiveRealmInventory(home, binding), expectedWriters = readEffectiveSyncPlacementWriters(home);
     const journalToken = placementWriterJournalToken(home, frozen.epochHash), journal = readPlacementWriterJournalAnchors(home, frozen.epochHash);
-    const journalHead = journal.sequence ? journal.records[journal.sequence - 1]!.seal : frozen.epochHash;
+    const journalHead = journal.headHash;
     if (inventory.extensionHead !== frozen.inventoryHead || expectedWriters.revisionHash !== frozen.writerHash
       || journal.sequence !== frozen.journalSequence || journalHead !== frozen.journalHead) return unavailable("drift");
     const writer = activePlacementWriterContext(home, fileURLToPath(new URL("../..", import.meta.url)));

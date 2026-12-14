@@ -62,7 +62,7 @@ export function readEffectiveSyncPlacementWriters(home:string):EffectiveSyncPlac
     const journal=readPlacementWriterJournalAnchors(home,epochHash);
     if(journal.epoch.homeHash!==binding.epoch.homeHash||journal.activation.seal!==binding.activation.seal)fail();
     for(const anchor of history.anchors){
-      if(anchor.sequence>journal.sequence||(anchor.sequence===0?epochHash:journal.records[anchor.sequence-1]?.seal)!==anchor.headHash)fail();
+      if(anchor.sequence>journal.sequence||(anchor.sequence===0?epochHash:journal.seals[anchor.sequence-1])!==anchor.headHash)fail();
     }
     if(placementWriterJournalToken(home,epochHash)!==token)fail();anchorToken=token;
   };

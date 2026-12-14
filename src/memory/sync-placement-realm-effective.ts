@@ -59,7 +59,7 @@ function validatedInventory(home: string, binding: EffectiveRealmBinding, readAn
     for (const record of extensions.records) {
       const writerIndex = writerHeads.indexOf(record.writerHash);
       if (writerIndex < priorWriter || writerIndex < 0 || record.journal.sequence > journal.sequence
-        || (record.journal.sequence ? journal.records[record.journal.sequence - 1]?.seal : epochHash) !== record.journal.headHash) return fail();
+        || (record.journal.sequence ? journal.seals[record.journal.sequence - 1] : epochHash) !== record.journal.headHash) return fail();
       if (writerIndex > 0 && writers.anchors[writerIndex - 1]!.sequence > record.journal.sequence) return fail();
       priorWriter = writerIndex;
     }
