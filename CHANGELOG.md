@@ -2,6 +2,13 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## 0.62.1
+
+### Performance
+
+- One `amem_search` call now reuses the lifecycle state of curated notes across its result pages instead of reading every row again for each page. It is computed again when a store changes or a note reaches its expiry during the search, so results, ranking and policy screening are unchanged. On a synthetic home on Linux, the median process peak of a first curated search fell from 201 to 150 MiB, the highest from 270 to 153 MiB, and the median call time from 2.19 to 0.64 s. Refs #870.
+- Opening a placement home now checks the journal's writer records without keeping whole journal records in memory. On a synthetic home on Linux, the median peak fell by 28 MiB with the journal frozen in a checkpoint and by 37 MiB with the same records live. The first open can still pass 200 MiB with a frozen journal, and so can a one-time index catch-up of about 20 MB; `docs/bench/search-r3-870.md` lists the remaining cases. Refs #870.
+
 ## 0.62.0
 
 ### Fixed
