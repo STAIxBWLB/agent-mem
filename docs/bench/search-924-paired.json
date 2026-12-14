@@ -1,0 +1,42 @@
+{
+  "commit": "dc5c061efc38d773ebbc46be37a2fb04d7d4bedc",
+  "bun": "1.4.4",
+  "captureClock": 1797292800000,
+  "fixture": {
+    "shards": 242,
+    "rows": 879000,
+    "databaseBytes": 2483871744,
+    "largeDatabaseBytes": [
+      761315328,
+      570236928,
+      216317952
+    ],
+    "projectRows": 248000,
+    "matches": {
+      "broad": 248000,
+      "selective": 6200,
+      "empty": 0
+    },
+    "minBytes": 384,
+    "maxBytes": 1820
+  },
+  "fields": [
+    "arm",
+    "query",
+    "callerMs",
+    "peakMiB",
+    "hits"
+  ],
+  "revisions": {
+    "tag": "11789deba6cd40f50d052946e134b3abfd88a821",
+    "paging": "69a6cbe159b2b3915005af7680adc3094c3e7a4e",
+    "both": "6026ead02f93e77a67de281a480479294ba6710e"
+  },
+  "status": "Interrupted during the first call of shared clear round 4. The tagged read refused with read_busy. No successful samples were discarded.",
+  "start": 3.21,
+  "samples": [
+    {"mode":"shared","locked":false,"round":1,"records":[["tag","broad",16092.91,103.82,20],["paging","broad",11383.64,97.91,20],["both","broad",11232.02,93.19,20],["tag","selective",318.55,103.82,20],["paging","selective",298.73,95.82,20],["both","selective",293.09,103.46,20],["tag","empty",13.61,103.82,0],["paging","empty",13.06,95.82,0],["both","empty",12.55,97.4,0]]},
+    {"mode":"shared","locked":false,"round":2,"records":[["paging","selective",325.78,103.71,20],["both","selective",306.96,102.13,20],["tag","selective",323.56,105.98,20],["paging","empty",12.84,95.82,0],["both","empty",12.95,93.73,0],["tag","empty",12.31,105.98,0],["paging","broad",11286.98,115.84,20],["both","broad",11007.36,110.22,20],["tag","broad",16157.99,117.44,20]]},
+    {"mode":"shared","locked":false,"round":3,"records":[["both","empty",14.23,110.22,0],["tag","empty",13.73,117.44,0],["paging","empty",13.85,115.84,0],["both","broad",11138.74,110.22,20],["tag","broad",16144.87,117.71,20],["paging","broad",11251.44,115.84,20],["both","selective",293.89,110.22,20],["tag","selective",304.02,117.71,20],["paging","selective",297.15,115.84,20]]}
+  ]
+}

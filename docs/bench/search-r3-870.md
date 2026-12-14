@@ -626,6 +626,14 @@ The revised #924 scope allows paging and TEMP grouping together. Before the firs
 - Time the request through the response at the caller. Check ordered JSON against the reference at a fixed scoring instant outside the timer. Record each latency, hit count and process VmHWM at the response. Report median, nearest-rank p95, count and maximum peak by arm, scenario and query. Keep locked results separate.
 - Require at least 30% lower broad median and at most 10% higher selective and empty medians against A in each clear scenario, with process peaks below 200 MiB. Keep B if it passes all gates, otherwise C if it passes. If neither passes, stop for the owner decision with the PR in draft.
 
+### Caller validation and interruption
+
+The paging source is `69a6cbe` and the grouped source is `6026ead`. Before the caller run, 69 tests across eight search-related files passed on Linux. The new differential tests compare the ordered bounded JSON, including scores and explanations, with the original joined reader and a TEMP commit per batch. They cover denied leaders, a late allowed row, equal scores, grouped tasks and sessions, mixed curated and capture hits, time filters, and substring fallback. Other tests check both write connections, store replacement, a full window of filtered pages, policy changes, and cancellation while anonymous TEMP files are open. The phase smoke completed 36 calls and the three-arm smoke completed 108.
+
+The first full attempt at `dc5c061` produced [three complete shared clear rounds](search-924-paired.json). The tagged arm refused the first call of round 4 with `read_busy` because the recall revision changed. The driver stopped before collecting a response for that call. The 27 recorded samples alone cannot decide the milestone.
+
+Each shared process can retire contexts after 60 seconds idle. Interleaving three processes and alternating contexts can exceed that gap. Closing a store checkpoints its WAL. In a separate two-handle synthetic Linux check, closing the second handle between preparation and the first handle's final check changed its `data_version` from 2 to 3 while `total_changes()` stayed at zero. The final check refused with the same reason. The interrupted run did not trace individual closes, so the exact cause remains unconfirmed.
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
