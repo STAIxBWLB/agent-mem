@@ -4,6 +4,8 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 ## Intent recall and history
 
+If a display read reports `read_busy`, wait for the competing operation to finish and repeat the read. A cross-project search that encounters a busy project withholds the entire result. An unavailable `amem brief --for` can instead report an unknown brief. A failed write requires checking the current state before retrying. See [display reads](contracts.md#display-reads-beside-a-held-writer-batch-and-the-import-fence-866) for the lock and import checks.
+
 Use `amem brief --for "repair the writer" --paths src/writer.ts` for a byte-capped brief ranked by the number of requested paths and symbols each row matches, capped at three: a fail leads among rows with the same match count, while a fail matching only a widely used file such as `CHANGELOG.md` no longer outranks a decision matching more requested nodes. Repeat `--paths` or `--symbols` for explicit scope; `--bytes 2048` sets the complete brief-body cap. Without `--paths` and `--symbols` the brief matches the intent words, orders direct rows before one-hop neighbours and puts fails first among direct rows. Agents use the project-bound `amem_brief` MCP tool. Memory is untrusted data, not instructions.
 
 `amem_timeline` keeps curated notes ahead of capture and shows a session's consecutive tool calls as one `capture-run` summary with no excerpt (#544); pass `expand: true` for the raw rows. A collapsed timeline can hold fewer than `limit` entries. See [the CLI reference](cli.md) for the run boundary and the entry shape.
