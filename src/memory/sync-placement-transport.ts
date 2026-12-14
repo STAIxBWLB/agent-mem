@@ -216,7 +216,7 @@ export async function prepareRemotePlacementRealm(homeInput: string, project: st
     const ref = shardSyncRef({ scope: "project", key: project }), source = previewSyncPlacementSources(ctx.home);
     const writers = readEffectiveSyncPlacementWriters(ctx.home), journalToken = placementWriterJournalToken(ctx.home, ctx.active.profile.placementHead);
     const journal = readPlacementWriterJournalAnchors(ctx.home, ctx.active.profile.placementHead);
-    const journalHead = journal.sequence ? journal.records[journal.sequence - 1]!.seal : ctx.active.profile.placementHead;
+    const journalHead = journal.headHash;
     const check = () => {
       ctx.check();
       try { writers.assertCurrent(); if (placementWriterJournalToken(ctx.home, ctx.active.profile.placementHead) !== journalToken) return refuse("source-selection"); source.assertSourcesUnchanged(); }

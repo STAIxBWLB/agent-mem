@@ -1,6 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -9,8 +9,9 @@ import { PLACEMENT_FORMAT, validatePlacementProfile, validatePlacementShards } f
 import { planSyncPlacementActivation, type SyncPlacementActivationContext } from "../src/memory/sync-placement-plan.ts";
 import { PLACEMENT_EPOCH_SCHEMA, PLACEMENT_JOURNAL_CHUNK_MAX_BYTES, PLACEMENT_JOURNAL_MAX_RECORDS, SyncPlacementJournalError,
   createPlacementRecord, placementEpochHash, type PlacementEpoch, type PlacementEvent, type PlacementRecord } from "../src/memory/sync-placement-journal-format.ts";
-import { rebuildPlacementProjection } from "../src/memory/sync-placement-projection.ts";
-import { appendPlacementEvent, ensurePlacementFence, preparePlacementEpoch, readPlacementJournal, type PlacementStorageOptions, type PlacementStoragePhase } from "../src/memory/sync-placement-journal-storage.ts";
+import { PlacementProjection, rebuildPlacementProjection } from "../src/memory/sync-placement-projection.ts";
+import { appendPlacementEvent, ensurePlacementFence, placementAnchorDecodes, placementStorageDecodes, preparePlacementEpoch,
+  readPlacementJournal, readPlacementWriterJournalAnchors, releasePlacementStorageCaches, type PlacementStorageOptions, type PlacementStoragePhase } from "../src/memory/sync-placement-journal-storage.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
@@ -138,6 +139,111 @@ function seedRecords(f: ReturnType<typeof fixture>, target: number, onePerChunk 
   }
   if (content) flush(); return last!;
 }
+
+function expectedAnchors(read: ReturnType<typeof readPlacementJournal>) {
+  const { epoch, activation, sequence, headHash, records } = read;
+  return { epoch, activation, sequence, headHash, seals: records.map(record => record.seal) };
+}
+
+test("#870 window-zero anchors match the full journal and preserve a warm full snapshot", () => {
+  const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+  const anchors = () => readPlacementWriterJournalAnchors(f.home, f.epochHash);
+  releasePlacementStorageCaches();
+  expect(anchors()).toEqual({ epoch: f.epoch, activation: f.activation, sequence: 0, headHash: f.epochHash, seals: [] });
+  seedRecords(f, 3, true);
+  const full = readPlacementJournal(f.home, f.epochHash), expected = expectedAnchors(full);
+  const snapshots = placementStorageDecodes.snapshot, cold = placementAnchorDecodes.cold;
+  expect(anchors()).toEqual(expected);
+  expect(readPlacementJournal(f.home, f.epochHash)).toEqual(full);
+  expect(placementStorageDecodes.snapshot).toBe(snapshots);
+  expect(placementAnchorDecodes.cold).toBe(cold);
+  releasePlacementStorageCaches();
+  const compact = anchors();
+  expect(compact).toEqual(expected);
+  // Either frozen or detached results must leave the memo intact.
+  Reflect.set(compact.seals, 0, hash("substituted"));
+  Reflect.set(compact.epoch, "nonce", "0".repeat(32));
+  Reflect.set(compact.activation.targetProfile, "placementHead", hash("substituted"));
+  expect(anchors()).toEqual(expected);
+  expect(placementAnchorDecodes.cold).toBe(cold + 1);
+  // The compact proof cannot satisfy a transport read that needs records and projection.
+  const beforeFull = placementStorageDecodes.snapshot;
+  expect(readPlacementJournal(f.home, f.epochHash)).toEqual(full);
+  expect(placementStorageDecodes.snapshot).toBe(beforeFull + 1);
+});
+
+test("#870 compact anchors hit only until an append, a refused read or explicit cache release", () => {
+  const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+  const first = seedRecords(f, 1), next = createPlacementRecord(f.epochHash, 2, first.seal, event(2));
+  const anchors = () => readPlacementWriterJournalAnchors(f.home, f.epochHash);
+  releasePlacementStorageCaches();
+  const cold = placementAnchorDecodes.cold;
+  expect(anchors().seals).toEqual([first.seal]);
+  expect(anchors().seals).toEqual([first.seal]);
+  expect(placementAnchorDecodes.cold).toBe(cold + 1);
+  appendFileSync(join(f.dir, "records-00000.jsonl"), json(next));
+  const changed = anchors();
+  expect(changed.seals).toEqual([first.seal, next.seal]);
+  expect(placementAnchorDecodes.cold).toBe(cold + 2);
+  // Fail a different read without touching the successful proof's inventory token.
+  expect(code(() => readPlacementJournal(f.home, "invalid"))).toBe("invalid");
+  expect(anchors()).toEqual(changed);
+  expect(placementAnchorDecodes.cold).toBe(cold + 3);
+  releasePlacementStorageCaches();
+  expect(anchors()).toEqual(changed);
+  expect(placementAnchorDecodes.cold).toBe(cold + 4);
+});
+
+test("#870 a pending single append credits only a complete, verified suffix", () => {
+  const f = fixture(); f.activate();
+  const first = appendPlacementEvent(f.home, f.epochHash, event(1), f.epochHash, f.opts).record;
+  const next = createPlacementRecord(f.epochHash, 2, first.seal, event(2));
+  expect(() => appendPlacementEvent(f.home, f.epochHash, event(2), first.seal, { ...f.opts, phase(at) {
+    if (at === "intent-fsync") throw Error("synthetic crash");
+  } })).toThrow();
+  const file = join(f.dir, "records-00000.jsonl"), suffix = json(next);
+  for (const [part, sequence] of [["", 1], [suffix.slice(0, 23), 1], [suffix.slice(23), 2]] as const) {
+    if (part) appendFileSync(file, part);
+    const full = readPlacementJournal(f.home, f.epochHash);
+    expect(full).toMatchObject({ pending: true, pendingRecordSequence: 2, sequence });
+    releasePlacementStorageCaches();
+    expect(readPlacementWriterJournalAnchors(f.home, f.epochHash)).toEqual(expectedAnchors(full));
+  }
+});
+
+for (const reason of ["corrupt", "conflict"] as const) test("#870 a sealed but invalid append defeats a warm proof: " + reason, () => {
+  const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+  const first = seedRecords(f, 1);
+  releasePlacementStorageCaches();
+  expect(readPlacementWriterJournalAnchors(f.home, f.epochHash).headHash).toBe(first.seal);
+  // A broken predecessor or a duplicate request in an otherwise well-formed chain.
+  const next = reason === "corrupt" ? createPlacementRecord(f.epochHash, 2, f.epochHash, event(2))
+    : createPlacementRecord(f.epochHash, 2, first.seal, event(1));
+  appendFileSync(join(f.dir, "records-00000.jsonl"), json(next));
+  expect(code(() => readPlacementWriterJournalAnchors(f.home, f.epochHash))).toBe(reason);
+  expect(code(() => readPlacementJournal(f.home, f.epochHash))).toBe(reason);
+});
+
+test("#870 an append during cold anchor verification refuses the raced prefix and retries fresh", () => {
+  const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+  const first = seedRecords(f, 1), next = createPlacementRecord(f.epochHash, 2, first.seal, event(2));
+  releasePlacementStorageCaches();
+  const apply = PlacementProjection.prototype.apply;
+  let appended = false;
+  const spy = spyOn(PlacementProjection.prototype, "apply").mockImplementation(function (this: PlacementProjection, value: unknown) {
+    apply.call(this, value);
+    if (!appended && this.epochHash === f.epochHash) {
+      appended = true;
+      appendFileSync(join(f.dir, "records-00000.jsonl"), json(next));
+    }
+  });
+  try { expect(code(() => readPlacementWriterJournalAnchors(f.home, f.epochHash))).toBe("changed"); }
+  finally { spy.mockRestore(); }
+  expect(appended).toBe(true);
+  const cold = placementAnchorDecodes.cold;
+  expect(readPlacementWriterJournalAnchors(f.home, f.epochHash).seals).toEqual([first.seal, next.seal]);
+  expect(placementAnchorDecodes.cold).toBe(cold + 1);
+});
 
 test("record ceiling is checked before any new fence/intent/chunk effect", () => {
   const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);

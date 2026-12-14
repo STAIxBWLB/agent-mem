@@ -12,8 +12,9 @@ import { syncMemory } from "../src/memory/sync.ts";
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
 import { activePlacementWriterContext } from "../src/sync-placement-writer-context.ts";
-import { readPlacementJournal, readPlacementPublicationMetadata, placementDecisionOwners, placementPublicationMemoStats, placementStorageDecodes, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
+import { appendPlacementEvent, readPlacementJournal, readPlacementWriterJournalAnchors, readPlacementPublicationMetadata, placementDecisionOwners, placementPublicationMemoStats, placementStorageDecodes, releasePlacementStorageCaches } from "../src/memory/sync-placement-journal-storage.ts";
 import { readPlacementProjection } from "../src/memory/sync-placement-journal.ts";
+import { PlacementProjection } from "../src/memory/sync-placement-projection.ts";
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
 import { readPlacementRuntimeMarkers } from "../src/memory/sync-placement-guard.ts";
@@ -127,6 +128,43 @@ test("#288: a checkpoint freezes window 0, charges only the live window, and eve
   expect((await f.inspect()).complete).toBe(true);
 }, 180_000);
 
+test("#870: cold writer anchors match full replay across two checkpoints and verify the sealed projection before the live tail", async () => {
+  const f = await fixture();
+  const anchors = () => readPlacementWriterJournalAnchors(f.base, f.epochHash);
+  const initial = readPlacementJournal(f.base, f.epochHash);
+  let head = initial.headHash;
+  for (const window of [0, 1, 2]) {
+    if (window) expect(f.checkpoint()).toEqual({ window });
+    const rowHash = sha(`anchor row ${window}`);
+    const { record } = f.withMutation(opts => appendPlacementEvent(f.base, f.epochHash, {
+      kind: "hold", reason: "person-local", sourcePlacement: "synced", requestId: sha(`request ${window}`),
+      effectHash: sha(`effect ${window}`), key: { realm: { scope: "user" }, id: rowHash.slice(0, 32), rowHash },
+    }, head, opts));
+    head = record.seal;
+    releasePlacementStorageCaches();
+    const clone = spyOn(PlacementProjection.prototype, "clone");
+    let cold;
+    try {
+      cold = anchors();
+      expect(clone).not.toHaveBeenCalled();
+    } finally { clone.mockRestore(); }
+    releasePlacementStorageCaches();
+    const full = readPlacementJournal(f.base, f.epochHash);
+    expect(full.sequence).toBe(initial.sequence + window + 1);
+    expect(cold).not.toHaveProperty("records");
+    expect(cold).toEqual({ epoch: full.epoch, activation: full.activation, sequence: full.sequence, headHash: full.headHash,
+      seals: full.records.map(row => row.seal) });
+  }
+  // Keep every sealed byte intact so only the replayed projection comparison can reject this read.
+  releasePlacementStorageCaches();
+  const digest = spyOn(PlacementProjection.prototype, "digest").mockReturnValue(sha("wrong projection"));
+  try {
+    expect(code(anchors)).toBe("corrupt");
+    expect(digest).toHaveBeenCalled();
+  } finally { digest.mockRestore(); releasePlacementStorageCaches(); }
+  expect(anchors().headHash).toBe(head);
+}, 120_000);
+
 test("#504: archived publication receipts are checked on each read within one metadata operation", async () => {
   const f = await fixture();
   await f.sync();
@@ -160,6 +198,8 @@ test("#288: a started checkpoint refuses placement effects; abandon removes only
   const frozen = tree(f.epochDir), records = readPlacementJournal(f.base, f.epochHash).records;
   expect(() => f.checkpoint(phase => { if (phase === "staged-fsync") throw Error("isolated interruption after the first staged file"); })).toThrow();
   expect(resolvePlacementWindow(f.base, f.epochHash).pending).toBe(true);
+  releasePlacementStorageCaches();
+  expect(code(() => readPlacementWriterJournalAnchors(f.base, f.epochHash))).toBe("checkpoint-pending");
   expect(code(() => readPlacementJournal(f.base, f.epochHash))).toBe("checkpoint-pending");
   expect(code(() => readWriterHistory(f.base, f.binding))).toBe("checkpoint-pending");
   // A foreign file in the staged window is never removed.
@@ -198,6 +238,7 @@ test("#288: the resolver refuses a changed archived member, a torn commit line w
   const chunk = join(f.epochDir, readdirSync(f.epochDir).find(name => /^records-/.test(name))!), original = readFileSync(chunk);
   const changed = Buffer.from(original); changed[changed.length - 2] = changed[changed.length - 2] === 0x7d ? 0x5d : 0x7d;
   writeFileSync(chunk, changed, { mode: 0o600 }); releasePlacementStorageCaches();
+  expect(code(() => readPlacementWriterJournalAnchors(f.base, f.epochHash))).toBe("corrupt");
   expect(code(() => resolvePlacementWindow(f.base, f.epochHash))).toBe("corrupt");
   writeFileSync(chunk, original, { mode: 0o600 }); releasePlacementStorageCaches();
   expect(resolvePlacementWindow(f.base, f.epochHash).window).toBe(1);

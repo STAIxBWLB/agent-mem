@@ -195,7 +195,7 @@ function inspectRealmAdmission(home: string, project: string, owner?: PlacementA
   if (journal.epoch.homeHash !== binding.homeHash || journal.activation.seal !== binding.activationHash) return { realm, state: "unavailable" };
   const writers = readWriterHistory(home, writerBinding(binding));
   const writerHash = writers.commits.at(-1)?.seal ?? writerInventoryGenesis(binding.epochHash, binding.activationHash);
-  const headHash = journal.sequence ? journal.records[journal.sequence - 1]!.seal : binding.epochHash;
+  const headHash = journal.headHash;
   // The facts and the anchors must still hold when the report leaves this function.
   source.assertSourcesUnchanged(); history.assertCurrent(); writers.assertCurrent();
   const next: RealmAdmissionNext = { mode: curated ? "existing" : "new",
@@ -272,7 +272,7 @@ function assertAnchors(home: string, binding: RealmExtensionBinding, intent: Rea
   const journal = readPlacementWriterJournalAnchors(home, binding.epochHash);
   if (journal.epoch.homeHash !== binding.homeHash || journal.activation.seal !== binding.activationHash
     || journal.sequence < intent.journal.sequence
-    || (intent.journal.sequence ? journal.records[intent.journal.sequence - 1]?.seal : binding.epochHash) !== intent.journal.headHash) fail("committed");
+    || (intent.journal.sequence ? journal.seals[intent.journal.sequence - 1] : binding.epochHash) !== intent.journal.headHash) fail("committed");
   const heads = [writerInventoryGenesis(binding.epochHash, binding.activationHash), ...readWriterHistory(home, writerBinding(binding)).commits.map(commit => commit.seal)];
   if (!heads.includes(intent.writerHash)) fail("committed");
 }

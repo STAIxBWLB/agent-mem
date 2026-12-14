@@ -154,7 +154,7 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
       const assertCurrent=()=>{assertPlacementActivationOwner(owner);requireWriterRenewalHomeFloor(home);if(canonicalJSON(binding(active(home)))!==canonicalJSON(b)||readInitialSyncPlacementWriterLocator(home).seal!==locator.seal)throw new WriterRenewalError("changed");};
       const assertCommittedHistory=(history:WriterHistoryRead)=>{
         assertCurrent();const journal=readPlacementWriterJournalAnchors(home,b.epochHash);
-        for(const anchor of history.anchors)if(anchor.sequence>journal.sequence||(anchor.sequence===0?b.epochHash:journal.records[anchor.sequence-1]?.seal)!==anchor.headHash)throw new WriterRenewalError("changed");
+        for(const anchor of history.anchors)if(anchor.sequence>journal.sequence||(anchor.sequence===0?b.epochHash:journal.seals[anchor.sequence-1])!==anchor.headHash)throw new WriterRenewalError("changed");
       };
       const cleared=abandonUnpublishedWriterStaging(home,{...b,initialLocatorHash:locator.seal},{mutation,assertCurrent,assertCommittedHistory});
       return{mode:options.mode,active:true,abandoned:true,unpublishedStagingRemoved:cleared.removed,nextStep:"amem migrate --sync-placement --dry-run"};
@@ -217,7 +217,7 @@ export async function renewSyncPlacementWriters(options:PlacementActivationOptio
       assertPlacementActivationOwner(owner);requireWriterRenewalHomeFloor(home);
       const now=active(home);if(canonicalJSON(binding(now))!==canonicalJSON(b)||readInitialSyncPlacementWriterLocator(home).seal!==locator.seal)throw new WriterRenewalError("changed");
       if(intent){const journal=readPlacementWriterJournalAnchors(home,b.epochHash),anchor=intent.revision.journal;
-        if(anchor.sequence>journal.sequence||(anchor.sequence===0?b.epochHash:journal.records[anchor.sequence-1]?.seal)!==anchor.headHash)throw new WriterRenewalError("changed");}
+        if(anchor.sequence>journal.sequence||(anchor.sequence===0?b.epochHash:journal.seals[anchor.sequence-1])!==anchor.headHash)throw new WriterRenewalError("changed");}
     };
     metadata();
     if(cleanupOnly){
