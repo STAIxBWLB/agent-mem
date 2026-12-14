@@ -224,6 +224,7 @@ export class ScreenedSearchIndex<T> {
   readonly available = fts5Available();
   private readonly db: Database;
   private closed = false;
+  private batches = 0;
 
   constructor() {
     let db: Database | undefined;
@@ -245,13 +246,22 @@ export class ScreenedSearchIndex<T> {
 
   append(rows: readonly { body: string; ref: string; tier: string; at: string; value: T; expiresAt?: string | null; event?: string; session?: string }[]): void {
     const insert = this.db.query("INSERT INTO docs (body, hangul, ref, tier, at, payload, expires, event, session) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
-    this.db.transaction(() => {
-      for (const row of rows) {
-        const deadline = row.expiresAt == null ? null : Date.parse(row.expiresAt);
-        // Invalid deadlines fail closed; this sentinel predates every representable Date.
-        insert.run(row.body, this.available && row.tier !== "capture" ? hangulShadow(row.body) : "", row.ref, row.tier, row.at, JSON.stringify(row.value), deadline !== null && !Number.isFinite(deadline) ? Number.MIN_SAFE_INTEGER : deadline, row.event ?? null, row.session ?? null);
-      }
-    })();
+    if (!this.batches) this.db.run("BEGIN");
+    for (const row of rows) {
+      const deadline = row.expiresAt == null ? null : Date.parse(row.expiresAt);
+      // Invalid deadlines fail closed; this sentinel predates every representable Date.
+      insert.run(row.body, this.available && row.tier !== "capture" ? hangulShadow(row.body) : "", row.ref, row.tier, row.at, JSON.stringify(row.value), deadline !== null && !Number.isFinite(deadline) ? Number.MIN_SAFE_INTEGER : deadline, row.event ?? null, row.session ?? null);
+    }
+    // ponytail: cap private TEMP transactions at 32 batches of 256. Revisit with
+    // paired latency and spill measurements if row sizes or page limits change.
+    if (++this.batches === 32) this.finish();
+  }
+
+  /** Flush a successful scan before ranking. On failure close() discards pending writes. */
+  finish(): void {
+    if (!this.batches) return;
+    this.db.run("COMMIT");
+    this.batches = 0;
   }
 
   best(query: string, limit: number, now: number, useFts = this.available, explain = false): { value: T; score: number; scoreDetails?: ScoreFactors }[] {

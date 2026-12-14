@@ -1,6 +1,6 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { fstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "../src/mcp-bounds.ts";
@@ -10,7 +10,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore, type CaptureSearchWindow } from "../src/memory/capture.ts";
-import { setFts5AvailableForTest } from "../src/memory/search-fts.ts";
+import { ScreenedSearchIndex, setFts5AvailableForTest } from "../src/memory/search-fts.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -281,6 +281,7 @@ for (const fallback of [false, true]) test(`bounded screened search matches exha
   const f = fixture(), now = new Date();
   setSystemTime(now);
   const original = CaptureStore.prototype.readPage;
+  const append = ScreenedSearchIndex.prototype.append;
   let mcp: ReturnType<typeof createMemoryMcp> | undefined;
   try {
     for (const word of ["one", "two"]) f.note("needle " + word, f.project, ["task:project-a#924"]);
@@ -304,12 +305,14 @@ for (const fallback of [false, true]) test(`bounded screened search matches exha
       return !row.excerpt?.includes("denied");
     } } } });
     const request = { query: "needle", since: "2001-01-01T00:00:00Z", explain: true, limit: 100 };
-    // The no-window reader still executes the original exhaustive query.
+    // Reference: the original exhaustive query and one TEMP commit per page.
     CaptureStore.prototype.readPage = function(window) { return original.call(this, window); };
+    ScreenedSearchIndex.prototype.append = function(rows) { append.call(this, rows); this.finish(); };
     const expected = await mcp.tools.amem_search(request);
     const ids = screened;
     expect(ids).toEqual(Array.from({ length: 813 }, (_, i) => i + 257));
     CaptureStore.prototype.readPage = original;
+    ScreenedSearchIndex.prototype.append = append;
     screened = [];
     const actual = await mcp.tools.amem_search(request) as { engine: string; truncated?: true; hits: {
       capture?: { id: number; session?: string }; folded?: number; score: number; scoreDetails: { finalScore: number } }[] };
@@ -323,5 +326,70 @@ for (const fallback of [false, true]) test(`bounded screened search matches exha
     expect(actual.hits.filter(hit => hit.capture?.session)).toHaveLength(1);
     expect(actual.hits.every(hit => hit.scoreDetails.finalScore === hit.score && (!hit.capture || hit.capture.id > 768))).toBe(true);
     expect(new Set(actual.hits.map(hit => hit.score)).size).toBeLessThan(actual.hits.length);
-  } finally { CaptureStore.prototype.readPage = original; mcp?.close(); setFts5AvailableForTest(undefined); setSystemTime(); }
+  } finally {
+    CaptureStore.prototype.readPage = original; ScreenedSearchIndex.prototype.append = append;
+    mcp?.close(); setFts5AvailableForTest(undefined); setSystemTime();
+  }
+}, 20_000);
+
+test("policy narrowing and withdrawal during a TEMP group cannot release an earlier result", async () => {
+  const f = fixture(); f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  try { seedRows(capture, 514, "needle " + "public ".repeat(400)); } finally { capture.close(); }
+  const unlinked = () => {
+    const files = new Set<number>();
+    for (let fd = 0; fd < 1024; fd++) try {
+      const stat = fstatSync(fd);
+      if (stat.isFile() && !stat.nlink) files.add(stat.ino);
+    } catch { /* Unused descriptor. */ }
+    return files;
+  };
+  let mode = "wide", allowed = true, revision = 0, open = false, calls = 0;
+  let temp: Database | undefined, spilled: number[] = [];
+  const append = ScreenedSearchIndex.prototype.append, best = ScreenedSearchIndex.prototype.best;
+  let rankingInTransaction = false;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project, allowed: () => allowed,
+    policyVersion: () => String(revision), policy: { host: { screen: async value => {
+      const row = value as { id: number; excerpt?: string };
+      if (!row.excerpt) return true;
+      calls++;
+      if (row.id === 513) {
+        if (mode === "narrowing") revision++;
+        if (mode === "withdraw") {
+          open = temp!.inTransaction;
+          spilled = [...unlinked()].filter(id => !before.has(id));
+          allowed = false;
+          throw Error("private policy failure");
+        }
+      }
+      return mode !== "narrow" || row.id === 514;
+    } } } });
+  const request = { query: "needle", limit: 1 }, before = unlinked();
+  try {
+    ScreenedSearchIndex.prototype.append = function(rows) {
+      temp = (this as unknown as { db: Database }).db;
+      append.call(this, rows);
+    };
+    ScreenedSearchIndex.prototype.best = function(...args) {
+      rankingInTransaction ||= temp!.inTransaction;
+      return best.apply(this, args);
+    };
+    expect(await mcp.tools.amem_search(request)).toMatchObject({ hits: [{ capture: { id: 1 } }] });
+    mode = "narrow"; revision++;
+    expect(await mcp.tools.amem_search(request)).toMatchObject({ hits: [{ capture: { id: 514 } }] });
+    expect(rankingInTransaction).toBe(false);
+    mode = "narrowing";
+    await expect(mcp.tools.amem_search(request)).rejects.toThrow();
+    mode = "withdraw"; calls = 0;
+    await expect(mcp.tools.amem_search(request)).rejects.toThrow();
+    expect(calls).toBe(513);
+    expect(open).toBe(true);
+    expect(() => temp!.query("SELECT 1").get()).toThrow();
+    if (process.platform === "linux" || process.platform === "darwin") expect(spilled.length).toBeGreaterThan(0);
+    const after = unlinked();
+    expect(spilled.some(id => after.has(id))).toBe(false);
+  } finally {
+    ScreenedSearchIndex.prototype.append = append; ScreenedSearchIndex.prototype.best = best;
+    mcp.close();
+  }
 }, 20_000);

@@ -59,7 +59,27 @@ test.skipIf(process.platform !== "linux" && process.platform !== "darwin")("spil
   const spilled = files().filter(file => !before.has(file.ino) && file.links === 0);
   expect(spilled.length).toBeGreaterThan(0);
   expect(spilled.every(file => file.mode === 0o600)).toBe(true);
+  expect(db.inTransaction).toBe(true);
   value.close();
+  const remaining = new Set(files().map(file => file.ino));
+  expect(spilled.some(file => remaining.has(file.ino))).toBe(false);
+});
+
+test("32-batch TEMP groups and the final partial group preserve both ordered rank passes", () => {
+  const grouped = index(), control = index(), db = database(grouped);
+  for (let i = 0; i < 35; i++) {
+    const batch = Array.from({ length: i === 34 ? 1 : 256 }, (_, j) => ({
+      ...row(String(i * 256 + j), j % 7 ? "needle same" : "needle", "capture"),
+      event: i % 3 ? "tool" : "Recap", session: (i * 1000 + Math.floor(j / 2)).toString(16).padStart(16, "0"),
+    }));
+    control.append(batch); control.finish();
+    grouped.append(batch);
+    expect(db.inTransaction).toBe(i !== 31);
+  }
+  grouped.finish();
+  expect(db.inTransaction).toBe(false);
+  expect(grouped.best("needle", 80, now, grouped.available, true)).toEqual(control.best("needle", 80, now, control.available, true));
+  expect(grouped.bestCaptureGroups("needle", 20, now, grouped.available, true)).toEqual(control.bestCaptureGroups("needle", 20, now, control.available, true));
 });
 
 test("query state lives only in SQLite TEMP with a bounded file-backed cache", () => {

@@ -457,6 +457,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const repoNotes = (await repoRows()).filter(view => (!since || Date.parse(view.at) >= Date.parse(since)) && (useFts || words.every(word => `${view.title ?? ""}\n${view.text}\n${view.about.join(" ")}`.toLowerCase().includes(word))));
           for (const view of repoNotes) append({ source: "repo", evidence: false, view });
           if (batch.length) index.append(batch);
+          index.finish();
           const now = activeStore?.readNow() ?? Date.now(), ranked = index.best(query, args.ungrouped === true ? limit : limit * TASK_GROUP_WINDOW, now, useFts, args.explain === true);
           // #423: fold curated hits of one task into the best one. ponytail: the fold count covers the ranked window
           // (limit x TASK_GROUP_WINDOW), not the whole match set; page `best` if a task folds more than that.
