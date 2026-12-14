@@ -617,7 +617,7 @@ The second round shows how much the projection depends on variable append saving
 | Stdio, locked | selective | 317.38 | 315.551 (0.58%) | 309.857 (2.37%) | 307.408 (3.14%) |
 | Stdio, locked | empty | 22.18 | 22.198 (-0.08%) | 22.180 (0.00%) | 22.198 (-0.08%) |
 
-### Three-arm caller protocol
+### Three-arm caller protocol v1 (interrupted)
 
 The revised #924 scope allows paging and TEMP grouping together. Before the first candidate measurement, fix **9 broad rounds and 15 selective and empty rounds per scenario**, with no extensions after observing results. Run on one Linux host with Bun 1.4.4. Keep one synthetic 879,000-row fixture and the phase run's fixed scoring instant. Use identical drivers and only the clock substitution in all arms. The small smoke fixture checks the harness separately and contributes no decision samples.
 
@@ -633,6 +633,15 @@ The paging source is `69a6cbe` and the grouped source is `6026ead`. Before the c
 The first full attempt at `dc5c061` produced [three complete shared clear rounds](search-924-paired.json). The tagged arm refused the first call of round 4 with `read_busy` because the recall revision changed. The driver stopped before collecting a response for that call. The 27 recorded samples alone cannot decide the milestone.
 
 Each shared process can retire contexts after 60 seconds idle. Interleaving three processes and alternating contexts can exceed that gap. Closing a store checkpoints its WAL. In a separate two-handle synthetic Linux check, closing the second handle between preparation and the first handle's final check changed its `data_version` from 2 to 3 while `total_changes()` stayed at zero. The final check refused with the same reason. The interrupted run did not trace individual closes, so the exact cause remains unconfirmed.
+
+### Three-arm caller protocol v2
+
+**Restart the entire matrix with 9 broad, 18 selective and 18 empty rounds per arm in every scenario.** This protocol supersedes v1 before inspecting the interrupted timings. Retain the 27 v1 samples in their original file and exclude them from all statistics and decisions. They may include reopened contexts after an idle timeout. Regenerate the same 879,000-row fixture on one Linux host with Bun 1.4.4. Use the same three source revisions, fixed scoring instant, caller timers, ordered response checks and query rotation. There are 540 timed calls. No extensions or retries are allowed.
+
+- For shared clear and shared locked, run six blocks of three rounds. Start one process per arm per block and wait for it to exit before starting the next. Use ABC, BCA, CAB, ABC, BCA, CAB by block. Pair each arm's calls by round within the block. This balances each arm's position over the three broad blocks and over all six blocks for the smaller queries.
+- For each shared process, run one unrecorded empty search in each of two contexts before measurement. This replaces v1's inclusion of first use. Alternate contexts by round. Check elapsed idle time for both contexts through the end of the block and fail if either reaches 60 seconds. Leave production timeouts unchanged.
+- For fresh stdio clear and fresh stdio locked, continue to rotate ABC, BCA, CAB by round for each query. Use one initialized child at a time with 100 ms idle. In both modes rotate broad/selective/empty for the first nine rounds, then alternate selective/empty and empty/selective. Hold the same user mutation lock throughout the locked scenarios.
+- Stop and report any refusal in any arm. Record each timed sample and report each arm's median, nearest-rank p95, count and maximum process peak. Measure the clear scenarios against A separately. Keep B if it reduces both broad medians by at least 30%, increases no selective or empty median by more than 10% and stays below 200 MiB in every process. Otherwise keep C only if it meets the same gates. Report locked timings separately. If neither passes, leave the PR in draft for the owner.
 
 ## Reproduction
 
