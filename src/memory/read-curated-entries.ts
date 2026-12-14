@@ -9,7 +9,7 @@ import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { aliasLogPath, aliasedKeys, resolveAlias } from "./aliases.ts";
 import { lifecyclePath } from "./lifecycle-log.ts";
-import { checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
+import { activeLegacyArchive, checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
@@ -163,13 +163,32 @@ type FreshnessEstimate =
   | { status: "attention"; requiredBytes: number; limitBytes: number; hint: string }
   | { status: "unavailable"; limitBytes: number };
 
-/** Doctor's conservative largest-source bound. Selection hints and file sizes only: no content hashes, locks or database opens. */
+/** Doctor's conservative largest-source bound. Metadata only: no segment reads, locks or database opens. */
 export function estimateCuratedFreshness(base: string): FreshnessEstimate {
   const limitBytes = FRESHNESS_HASH_BYTES;
   const unavailable = { status: "unavailable", limitBytes } as const;
+  const segmentProofBytes = (file: string): number => {
+    const segment = lstatSync(file);
+    if (!segment.isFile() || !Number.isSafeInteger(segment.size)) throw unavailable;
+    // The backward scan and the verified prefix overlap by at most one chunk, even with a partial tail.
+    return segment.size + Math.min(segment.size, FRESHNESS_TAIL_CHUNK);
+  };
+  const logBytes = (dir: string): number => {
+    let bytes = 0;
+    for (const folder of ["log", "local"]) {
+      const path = join(dir, folder), stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (!stat.isDirectory()) throw unavailable;
+      for (const name of readdirSync(path)) {
+        if (name.endsWith(".jsonl")) bytes += segmentProofBytes(join(path, name));
+      }
+    }
+    return bytes;
+  };
   try {
     const split = readProfileJSON(join(base, "shards.json")) as { schema?: string; phase?: string; generation?: string } | undefined;
     const sources: string[] = [];
+    let generation: string | undefined;
     if (split !== undefined) {
       if (!split || ![SHARDED_SCHEMA, SHARDED_V2_SCHEMA, "agent-mem.shards/v3"].includes(split.schema ?? "")
         || split.phase !== "active" || !validGeneration(split.generation)) return unavailable;
@@ -194,7 +213,8 @@ export function estimateCuratedFreshness(base: string): FreshnessEstimate {
       if (!legacyProfileMarkerShape(selector)) return unavailable;
       if (selector?.kind === "generation") {
         if (!lstatSync(join(base, "generations"), { throwIfNoEntry: false })?.isDirectory()) return unavailable;
-        sources.push(join(base, "generations", selector.generation!));
+        generation = selector.generation!;
+        sources.push(join(base, "generations", generation));
       } else sources.push(base);
     }
     let requiredBytes = 0;
@@ -202,20 +222,25 @@ export function estimateCuratedFreshness(base: string): FreshnessEstimate {
       const source = lstatSync(dir, { throwIfNoEntry: false });
       if (!source && dir === base) continue;
       if (!source?.isDirectory()) return unavailable;
-      let bytes = 0;
-      for (const folder of ["log", "local"]) {
-        const path = join(dir, folder), stat = lstatSync(path, { throwIfNoEntry: false });
-        if (!stat) continue;
-        if (!stat.isDirectory()) return unavailable;
-        for (const name of readdirSync(path)) {
-          if (!name.endsWith(".jsonl")) continue;
-          const segment = lstatSync(join(path, name));
-          if (!segment.isFile() || !Number.isSafeInteger(segment.size)) return unavailable;
-          // The backward scan and the verified prefix overlap by at most one chunk, even with a partial tail.
-          bytes += segment.size + Math.min(segment.size, FRESHNESS_TAIL_CHUNK);
-          if (!Number.isSafeInteger(bytes)) return unavailable;
+      // Read-only show spends the same budget on indexFresh and verifyExportLegacy for this profile.
+      let bytes = logBytes(dir);
+      if (split) {
+        for (const name of ["legacy", "legacy-main"]) {
+          const root = join(dir, name), stat = lstatSync(root, { throwIfNoEntry: false });
+          if (!stat && name === "legacy-main") continue;
+          if (!stat?.isDirectory()) return unavailable;
+          bytes += logBytes(root);
+        }
+      } else if (generation) {
+        bytes += logBytes(base);
+        const archive = activeLegacyArchive(base, generation, limitBytes, PROJECT_EXPORT_MAX_FILES);
+        if (archive) {
+          const root = join(dir, "bridge-snapshots", archive.commit);
+          if (!lstatSync(join(root, "log")).isDirectory()) return unavailable;
+          for (const segment of archive.segments) bytes += segmentProofBytes(join(root, segment.path));
         }
       }
+      if (!Number.isSafeInteger(bytes)) return unavailable;
       requiredBytes = Math.max(requiredBytes, bytes);
     }
     if (requiredBytes >= limitBytes * 0.8) {

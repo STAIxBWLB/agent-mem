@@ -1,10 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
+import { migrate } from "../src/memory/migrate.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { exportReadOnlyProjectJsonl } from "../src/memory/project-export.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
@@ -343,21 +345,24 @@ test("#921: a fresh tail cannot vouch for edited, reordered or truncated earlier
   await expectStale();
 }, 60000);
 
-test("#776: doctor reports largest proof upper bound and limit without reading segment content", async () => {
-  const f = await fixture(false), before = tree(f.base), chunk = 65536, limitBytes = proofLimit;
-  const files = ["log", "local"].flatMap(folder => readdirSync(join(f.base, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(f.base, folder, name)));
-  const requiredBytes = files.reduce((sum, file) => {
+function proofBytes(dir: string): number {
+  const files = ["log", "local"].flatMap(folder => readdirSync(join(dir, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(dir, folder, name)));
+  return files.reduce((sum, file) => {
     const { size } = lstatSync(file);
-    return sum + size + Math.min(size, chunk);
+    return sum + size + Math.min(size, 65536);
   }, 0);
-  const target = { status: "ok", requiredBytes, limitBytes } as const;
+}
+
+test("#776: doctor reports largest proof upper bound and limit without reading segment content", async () => {
+  const f = await fixture(false), before = tree(f.base), limitBytes = proofLimit;
+  const requiredBytes = proofBytes(f.base), target = { status: "ok", requiredBytes, limitBytes } as const;
   expect(estimateCuratedFreshness(f.base)).toEqual(target);
   expect(tree(f.base)).toEqual(before);
   const context = { cwd: f.root, env: {} };
   const json = JSON.parse(await runCli(["doctor", "--json"], context));
   expect(json.sections.curatedLookup).toEqual(target);
   expect(await runCli(["doctor", "--color=never"], context)).toContain(`largest source may need up to ${requiredBytes} bytes, limit ${limitBytes} bytes`);
-  symlinkSync(files[0]!, join(f.base, "log", "unproved.jsonl"));
+  symlinkSync(join(f.base, "machine.json"), join(f.base, "log", "unproved.jsonl"));
   const unavailable = { status: "unavailable", limitBytes } as const, unproved = tree(f.base);
   expect(estimateCuratedFreshness(f.base)).toEqual(unavailable);
   expect(tree(f.base)).toEqual(unproved);
@@ -388,6 +393,66 @@ test("#921: doctor distinguishes a near-limit proof estimate from one over the l
     expect((await runCli(["doctor", "--color=never"], context)).replace(/\s+/g, " ")).toContain(hint);
   }
 }, 60000);
+
+test("#921: doctor counts both legacy roots of one shard at 80% and above 100%", async () => {
+  const f = await fixture(true), dir = join(f.base, "projects", shardKeyHash(f.project));
+  const migrated = proofBytes(join(dir, "legacy")), extra = join(dir, "legacy-main", "log", "sizing.jsonl");
+  expect(migrated).toBeGreaterThan(0);
+  expect(proofBytes(dir)).toBe(0);
+  writeFileSync(extra, "");
+  const threshold = Math.ceil(proofLimit * 0.8);
+  for (const requiredBytes of [threshold - 1, threshold, migrated + 65536 + proofLimit + 1]) {
+    truncateSync(extra, requiredBytes - migrated - 65536);
+    const before = tree(f.base), estimate = estimateCuratedFreshness(f.base);
+    expect(estimate).toMatchObject({ status: requiredBytes < threshold ? "ok" : "attention", requiredBytes, limitBytes: proofLimit });
+    if (estimate.status === "attention") expect(estimate.hint).toContain(requiredBytes > proofLimit ? "exceeds" : "near");
+    expect(tree(f.base)).toEqual(before);
+  }
+  await expect(runCli(["show", f.ids.live!, "--json", "--read-only"], { cwd: f.root, env: {} })).rejects.toThrow("cause: bounds");
+  symlinkSync(extra, join(dir, "legacy", "log", "unsafe.jsonl"));
+  expect(estimateCuratedFreshness(f.base)).toEqual({ status: "unavailable", limitBytes: proofLimit });
+});
+
+test("#921: doctor adds legacy bytes to a near-limit shard when only show exceeds the budget", async () => {
+  const f = await fixture(true), dir = join(f.base, "projects", shardKeyHash(f.project));
+  const own = join(dir, "local", "sizing.jsonl"), legacy = join(dir, "legacy", "log", "sizing.jsonl");
+  const show = () => runCli(["show", f.ids.live!, "--json", "--read-only"], { cwd: f.root, env: {} });
+  // Sparse unfinished tails cost the full scan without changing any indexed line.
+  writeFileSync(own, "");
+  truncateSync(own, proofLimit - 2 * 65536);
+  expect(proofBytes(dir)).toBeLessThan(proofLimit);
+  expect(JSON.parse(await show())[0]).toMatchObject({ id: f.ids.live, found: true });
+  writeFileSync(legacy, "");
+  truncateSync(legacy, 2 * 65536);
+  const before = tree(f.base), requiredBytes = proofBytes(dir) + proofBytes(join(dir, "legacy"));
+  expect(requiredBytes).toBeGreaterThan(proofLimit);
+  await expect(show()).rejects.toThrow("cause: bounds");
+  expect((await readCuratedEntries(f.base, [f.ids.live!], { policy: allow })).incomplete).toBe(false);
+  const report = JSON.parse(await runCli(["doctor", "--json"], { cwd: f.root, env: {} }));
+  expect(report.sections.curatedLookup).toMatchObject({ status: "attention", requiredBytes, limitBytes: proofLimit });
+  expect(report.sections.curatedLookup.hint).toContain("exceeds");
+  expect(tree(f.base)).toEqual(before);
+}, 20000);
+
+test("#921: doctor counts a generation's original home and the active legacy archive from metadata", async () => {
+  const f = await fixture(false), generation = "a".repeat(32), commit = "b".repeat(40);
+  const { profile } = await migrate({ memoryDir: f.base, generation, mode: "apply", authorizedPerson: true, tty: true });
+  const archive = join(profile.dir, "bridge-snapshots", commit), path = "log/peer.jsonl";
+  const bytes = readFileSync(join(f.base, "log", readdirSync(join(f.base, "log")).find(name => name.endsWith(".jsonl"))!));
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  mkdirSync(join(archive, "log"), { recursive: true });
+  writeFileSync(join(archive, path), bytes, { mode: 0o000 });
+  writeFileSync(join(archive, "snapshot.json"), JSON.stringify({ schema: "agent-mem.legacy-snapshot/v1", generation, commit,
+    segments: [{ path, offset: bytes.length, hash, tailBytes: 0 }] }));
+  const original = proofBytes(f.base) + proofBytes(profile.dir);
+  expect(estimateCuratedFreshness(f.base)).toMatchObject({ status: "ok", requiredBytes: original });
+  writeFileSync(join(profile.dir, "bridge-snapshot.json"), JSON.stringify({ schema: "agent-mem.legacy-head/v1", generation, commit }));
+  const before = tree(f.base);
+  expect(estimateCuratedFreshness(f.base)).toMatchObject({ status: "ok", requiredBytes: original + 2 * bytes.length });
+  expect(tree(f.base)).toEqual(before);
+  rmSync(join(archive, path));
+  expect(estimateCuratedFreshness(f.base)).toEqual({ status: "unavailable", limitBytes: proofLimit });
+});
 
 test("#680: bounds, gates and refusals", async () => {
   const f = await fixture(false);
