@@ -1,4 +1,4 @@
-import { syncTransportAttempt } from "./sync-cadence.ts";
+import { placementStoppedBusy, syncTransportAttempt } from "./sync-cadence.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
 import type { ShardSyncRealm } from "./shard-sync-format.ts";
 import { readSuccessorRebind, retainedRebindHead, successorBindingForHome, successorRefFor, type SuccessorRebindPlan } from "./purge-rebind.ts";
@@ -73,6 +73,7 @@ const sameRealm = (a: PlacementRealm, b: PlacementRealm) => canonicalJSON(a) ===
 const physical = (target: Target): PlacementRealm => target.realm.scope === "user" ? { scope: "user" } : { scope: "project", keyHash: digest(target.realm.key) };
 function refuse(category: PlacementRefusalCategory = "other"): never { throw new PlacementSyncRefusal(category); }
 class PlacementLockBusy extends Error {}
+
 function placementLockBusy(): never { throw new PlacementLockBusy(); }
 
 class LocalKeyOptInRefusal extends Error {}
@@ -258,6 +259,7 @@ class PlacementTransport {
   writerInventory?:EffectiveSyncPlacementWriters;
   /** #462: a closed cause the catch block identified before `result` derives the rest. */
   failureCause?: SyncFailureCause;
+  stoppedBusy = false;
   readonly clock: () => number; readonly progress?: SyncProgress; provedAt?: number; bound?: PlacementSyncBound; capturedPolicyVersion?: string;
   /** #288 step 1: the journal-objects bound's own composition, numbers only, set where the bound is measured. */
   journalObjects?: PlacementJournalObjectComposition;
@@ -853,11 +855,13 @@ class PlacementTransport {
   result(ok:boolean,outcome:"committed"|"unknown"|"not-needed",error?:string):SyncResult{
     // #462: a closed cause on every failure; the most specific known fact wins.
     const cause:SyncFailureCause|undefined=ok?undefined:this.opts.signal?.aborted?"stopped":this.bound?"bound":outcome==="unknown"?"unknown-outcome":this.failureCause??(this.refusal?"refusal":"unavailable");
-    return{ok,pushed:this.accepted&&(this.attempted||this.recovered&&!!this.current?.bundle.root.targets.some(target=>target.publish)),entries:this.current?.exported??0,...(error?{error}:{}),
+    const out:SyncResult={ok,pushed:this.accepted&&(this.attempted||this.recovered&&!!this.current?.bundle.root.targets.some(target=>target.publish)),entries:this.current?.exported??0,...(error?{error}:{}),
       ...(cause?{failure:{cause,...(cause==="refusal"&&this.refusal?{category:this.refusal}:{})}}:{}),...(this.applications?{pruneApplication:{...this.applications.application}}:{}),
       placementPublication:{...(this.attemptHash?{attemptHash:this.attemptHash}:{}),outcome,...(this.bound?{bound:this.bound}:{}),...(this.journalObjects?{journalObjects:this.journalObjects}:{}),...(this.refusal?{refusal:{category:this.refusal,phase:this.phaseNow}}:{}),withheld:this.current?.withheld??(this.noopHit?this.noopHit.local+this.noopHit.declined+this.noopHit.held:0),exported:this.current?.exported??0,
         ...(this.lastPolicyHash?{lastPolicyHash:this.lastPolicyHash}:{}),...(this.lastPolicyCheckUnixMs!==undefined?{lastPolicyCheckUnixMs:this.lastPolicyCheckUnixMs,policyCheckSource:this.policyCheckSource??(this.recovered?"durable-intent" as const:"live" as const)}:{}),
         policyCeiling:"last-positive-check-before-in-flight-push",...(this.recovered?{recovered:true}:{})}};
+    if(this.stoppedBusy)Object.defineProperty(out,placementStoppedBusy,{value:true,enumerable:false});
+    return out;
   }
   async run():Promise<SyncResult>{
     let result:SyncResult;
@@ -970,6 +974,8 @@ class PlacementTransport {
       // This call has not entered publication, even when an older attempt is retained for recovery.
       if (error instanceof PlacementLockBusy && !this.opts.signal?.aborted)
         return { ok: true, pushed: false, entries: 0, skipped: "busy" };
+      // #878: a busy lock met while the run was stopping still reads as stopped, but the resume hint must not move for it.
+      if (error instanceof PlacementLockBusy) this.stoppedBusy = true;
       if (error instanceof PendingPeerPurgeRefusal || error instanceof ReintroducedPurgeRow) { this.failureCause = "remote"; return this.result(false, "not-needed", error.message); }
       // #288 step 3: a started checkpoint pauses every placement effect with its own cause and next step.
       if(this.epochHash&&placementCheckpointPending(this.home,this.epochHash)){this.failureCause="checkpoint-pending";return this.result(false,this.attemptHash?"unknown":"not-needed",PLACEMENT_CHECKPOINT_PENDING_MESSAGE);}

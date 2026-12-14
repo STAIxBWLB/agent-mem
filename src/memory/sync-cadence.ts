@@ -7,7 +7,15 @@ import { generationDir, readSelector } from "./generation.ts";
  * registers a hook for it. Like every mutating command it needs a terminal, so an unattended scheduler (cron, launchd) is not a caller (a hook may not do network work: AGENTS.md, test/hooks-network.test.ts). The only state is one small stamp beside the logs.
  * The stamp holds times and a failure count, never an error text (a git error can carry a remote URL).
  */
-export interface SyncState { lastAttemptAt: string | null; lastOkAt: string | null; failures: number }
+export interface SyncState {
+  lastAttemptAt: string | null; lastOkAt: string | null; failures: number;
+  /** #878: optional, local only. Where the next scheduled (`--if-due`) placement run starts: `user` or the 16 lowercase hex
+   * characters of the first project realm of a canonical pair. A hint only; it never grants permission to sync a realm.
+   * Any other value reads as absent, and an older writer drops it. */
+  nextPair?: string;
+}
+/** #878: the only accepted shapes of `nextPair`. */
+export const NEXT_PAIR = /^(?:user|[0-9a-f]{16})$/;
 export const SYNC_STATE_FILE = "sync-state.json";
 /** After a success, the next attempt is due this long after the last one. */
 export const SYNC_INTERVAL_MS = 60 * 60_000;
@@ -28,7 +36,8 @@ export function readSyncState(home: string): SyncState {
     const buffer = Buffer.alloc(stat.size), size = readSync(fd, buffer, 0, buffer.length, 0);
     const value = JSON.parse(buffer.subarray(0, size).toString("utf8")) as Record<string, unknown>;
     const failures = Number.isSafeInteger(value.failures) && (value.failures as number) >= 0 ? Math.min(value.failures as number, MAX_FAILURES) : 0;
-    return { lastAttemptAt: iso(value.lastAttemptAt), lastOkAt: iso(value.lastOkAt), failures };
+    const nextPair = typeof value.nextPair === "string" && NEXT_PAIR.test(value.nextPair) ? value.nextPair : undefined;
+    return { lastAttemptAt: iso(value.lastAttemptAt), lastOkAt: iso(value.lastOkAt), failures, ...(nextPair === undefined ? {} : { nextPair }) };
   } catch { return { ...EMPTY }; }
   finally { if (fd !== undefined) try { closeSync(fd); } catch { /* nothing to close */ } }
 }
@@ -116,7 +125,8 @@ export function remoteConfigured(home: string): boolean {
 /** A stamp from the future (a clock set back, a hand edit) would block the sync until then plus the wait: it counts as no history, and so does a success it claims. */
 export function usableState(state: SyncState, now: number): SyncState {
   const future = (value: string | null) => value !== null && Date.parse(value) > now;
-  if (future(state.lastAttemptAt)) return { lastAttemptAt: null, lastOkAt: future(state.lastOkAt) ? null : state.lastOkAt, failures: 0 };
+  // #878: the resume hint is carried; it is not a time and grants nothing.
+  if (future(state.lastAttemptAt)) return { lastAttemptAt: null, lastOkAt: future(state.lastOkAt) ? null : state.lastOkAt, failures: 0, ...(state.nextPair === undefined ? {} : { nextPair: state.nextPair }) };
   return future(state.lastOkAt) ? { ...state, lastOkAt: null } : state;
 }
 
@@ -131,6 +141,12 @@ export function syncSucceededRecently(home: string, windowMs: number | undefined
 export const syncStopCause = Symbol("sync stop cause");
 export const syncCliWriterRefused = Symbol("CLI sync writer refused");
 export const syncTransportAttempt = Symbol("sync transport attempt");
+/** #878: set only by the CLI `sync --if-due` (with or without `--force`): this placement run may start from the stored `nextPair`. */
+export const syncDueResume = Symbol("sync due resume");
+/** #878: the stored hint handed from `syncMemory` to the placement inventory driver; never set by a plain run. */
+export const placementDueStart = Symbol("placement due start");
+/** #878: internal, never serialized: a stopped placement result whose publication met a held lock while the run stopped. */
+export const placementStoppedBusy = Symbol("placement stopped busy");
 
 /**
  * What a finished sync means for the schedule. `ok` clears the backoff. `local` is a refusal that the schedule cannot fix and that no remote ever saw, or a run its person ended (another sync or
@@ -152,10 +168,12 @@ export function syncOutcome(error: string | undefined, cause?: StopCause): SyncO
  * Records one attempt. A stamp that cannot be written never fails the sync it describes. `hold` (#657) is a run the `--if-due` deadline
  * stopped: it waits at least one backoff step (15 minutes) but never doubles the wait, so a slow local run is not treated as a failing remote.
  */
-export function recordSyncAttempt(home: string, ok: boolean, at: number, hold = false): SyncState {
+export function recordSyncAttempt(home: string, ok: boolean, at: number, hold = false, nextPair?: string | null): SyncState {
   const prior = readSyncState(home), when = new Date(at).toISOString();
   const failures = ok ? 0 : hold ? Math.max(prior.failures, 1) : Math.min(prior.failures + 1, MAX_FAILURES);
-  const next: SyncState = { lastAttemptAt: when, lastOkAt: ok ? when : prior.lastOkAt, failures };
+  // #878: a success clears the resume hint; null clears it; undefined keeps the prior one; a valid string sets it.
+  const hint = ok || nextPair === null ? undefined : nextPair === undefined ? prior.nextPair : NEXT_PAIR.test(nextPair) ? nextPair : prior.nextPair;
+  const next: SyncState = { lastAttemptAt: when, lastOkAt: ok ? when : prior.lastOkAt, failures, ...(hint === undefined ? {} : { nextPair: hint }) };
   const file = join(home, SYNC_STATE_FILE), temp = `${file}.${process.pid}.tmp`;
   try {
     mkdirSync(home, { recursive: true, mode: 0o700 });

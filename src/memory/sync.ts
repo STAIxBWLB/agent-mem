@@ -1,4 +1,4 @@
-import { recordSyncAttempt, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
+import { placementDueStart, readSyncState, recordSyncAttempt, syncDueResume, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
 import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
@@ -257,6 +257,10 @@ export interface SyncOptions {
   /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
   ifRecentOkWithinMs?: number;
   [syncStopCause]?: () => StopCause | undefined;
+  /** #878: set only by the CLI `sync --if-due`; this placement run may start from the stored `nextPair`. */
+  [syncDueResume]?: true;
+  /** #878: internal, from `syncMemory` to the inventory driver: the stored hint of a due run. */
+  [placementDueStart]?: string;
   [syncCliWriterRefused]?: () => boolean;
   [syncTransportAttempt]?: () => void;
   /** Fresh compatibility facts for an already activated v3 profile; never activates a legacy profile or bypasses policy. */
@@ -308,9 +312,13 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
   if (placementRefusal) return { ok: false, pushed: false, entries: 0, error: placementRefusal };
   let attempted = false;
   const transportOptions: SyncOptions = { ...opts, [syncTransportAttempt]: () => { if (!opts.signal?.aborted) attempted = true; } };
+  delete transportOptions[placementDueStart];
   if (store.profile.publicationFormat === "agent-mem.sync-placement/v1") {
     // #450: the whole activated inventory, independent of the binding that opened `store`.
-    const [{ syncPlacementInventory }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
+    const [{ syncPlacementInventory, placementResumeHint, placementResumeInfo }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
+    // #878: only a scheduled run reads the hint; a plain run and a library host keep the canonical order.
+    const dueHint = opts[syncDueResume] === true ? readSyncState(home).nextPair : undefined;
+    if (dueHint !== undefined) transportOptions[placementDueStart] = dueHint;
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
     const reuse = (realm: { scope: "user" } | { scope: "project"; key: string }) => held.find(item => realm.scope === "user" ? item.profile.shardUser : !item.profile.shardUser && item.profile.shardKey === realm.key);
@@ -327,7 +335,11 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
       || result.failure?.cause === "unknown-outcome" || result.placementPublication?.refusal?.category === "remote";
     const cliWriterRefused = !result.ok && opts[syncCliWriterRefused]?.() === true;
     if ((attempted && remoteOutcome || cliWriterRefused) && !result.skipped && stop !== "person" && (!opts.signal?.aborted || stop === "deadline" || result.ok))
-      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+    {
+      const info = (result as unknown as Record<symbol, import("./sync-placement-inventory.ts").PlacementResumeInfo | undefined>)[placementResumeInfo];
+      recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline", // A CLI writer refusal keeps the prior hint even when it coincides with the deadline (it is reported as stopped once aborted).
+      cliWriterRefused ? undefined : info ? placementResumeHint(info, stop) : result.ok ? null : undefined);
+    }
     return result;
   }
   const result = await syncLegacyMemory(store, transportOptions);

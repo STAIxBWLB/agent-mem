@@ -72,14 +72,17 @@ function activate(f: Fixture, roots: string[]) {
 }
 
 interface Realm { realm: string; outcome: string; publication?: number }
-interface Row { scenario: string; run: string; load: string; ms: number; ok: boolean | "skipped"; pairsDone: number; pairs: number; newPairs: number; cumulative: number; positions: string; resumed: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string; phases: string; perPublication: string; proofs: string }
+interface Row { exit: string; recommitted: number; scenario: string; run: string; load: string; ms: number; ok: boolean | "skipped" | "crash"; pairsDone: number; pairs: number; newPairs: number; cumulative: number; positions: string; resumed: string; revalidated: number; cacheHits: number; failures: number; lastOk: string; stop: string; phases: string; perPublication: string; proofs: string }
 // Cumulative canonical coverage per scenario. `publication` in the JSON is the position inside that run, and a retained
 // (resumed) reservation runs first, so each realm is mapped to its canonical pair here: the user realm first, then project
 // key hashes in byte order, two per pair (placementInventoryBatches). Only pair ordinals are printed.
 const covered = new Set<number>();
 function record(scenario: string, label: string, r: ReturnType<typeof run>, base: string, load: number): Row {
-  let json: { ok?: boolean; skipped?: string; failure?: { cause?: string }; placementRealms?: Realm[] } = {};
-  try { json = JSON.parse(r.stdout.trim().split("\n").filter(line => line.startsWith("{") || line.startsWith("  ") || line === "}").join("\n")); } catch { json = {}; }
+  let json: { ok?: boolean; skipped?: string; failure?: { cause?: string }; placementRealms?: Realm[] } = {}, parsed = true;
+  try { json = JSON.parse(r.stdout.trim().split("\n").filter(line => line.startsWith("{") || line.startsWith("  ") || line === "}").join("\n")); } catch { json = {}; parsed = false; }
+  // #878 follow-up: the child's own exit status is checked first. A signal or timeout (null), or a non-zero exit without a
+  // result document, is a crash, never read as a sync outcome.
+  const exit = r.exitCode === null ? "signal" : String(r.exitCode), crashed = r.exitCode === null || (!parsed && r.exitCode !== 0) || !parsed;
   const local = (json.placementRealms ?? []).filter(realm => realm.outcome !== "inactive" && realm.outcome !== "not-local" && realm.outcome !== "held");
   const canonical = [...local.filter(realm => realm.realm === "user"), ...local.filter(realm => realm.realm !== "user").sort((a, b) => a.realm < b.realm ? -1 : a.realm > b.realm ? 1 : 0)];
   const pairOf = new Map(canonical.map((realm, index) => [realm.realm, Math.floor(index / 2) + 1]));
@@ -89,7 +92,10 @@ function record(scenario: string, label: string, r: ReturnType<typeof run>, base
   const resumedPairs = firstRun.length && !firstRun.every(pair => pair === 1) ? [...new Set(firstRun)] : [];
   const pairDone = (pair: number) => (outcomeOf.get(pair) ?? []).every(outcome => outcome === "committed" || outcome === "not-needed") && (outcomeOf.get(pair) ?? []).length > 0;
   const done = Array.from({ length: pairs }, (_, index) => index + 1).filter(pairDone);
-  const fresh = done.filter(pair => !covered.has(pair)); for (const pair of done) covered.add(pair);
+  const fresh = done.filter(pair => !covered.has(pair));
+  // Duplicate effects: a pair committed again after this scenario already confirmed it (its data did not change in between).
+  const recommitted = done.filter(pair => covered.has(pair) && (outcomeOf.get(pair) ?? []).includes("committed")).length;
+  for (const pair of done) covered.add(pair);
   // Progress events: a publication (run position) that evaluated policy rows revalidated; one that did not was a no-op cache hit.
   const events = r.stderr.split("\n").filter(line => line.startsWith("{")).map(line => { try { return JSON.parse(line) as { phase?: string; elapsedMs?: number; proofs?: { complete: number; fence: number }; inventory?: { completed: number } }; } catch { return {}; } });
   let current = 0; const evaluated = new Set<number>();
@@ -109,13 +115,13 @@ function record(scenario: string, label: string, r: ReturnType<typeof run>, base
   const state = readSyncState(base) as { failures?: number; lastOkAt?: string };
   const lastPhase = [...events].reverse().find(event => event.phase)?.phase ?? "-";
   const symbol = (outcomes: string[]) => outcomes.every(o => o === "committed" || o === "not-needed") ? (outcomes.includes("committed") ? "C" : "N") : outcomes.includes("unknown") ? "?" : outcomes.includes("failed") ? "F" : ".";
-  return { scenario, run: label, load: load.toFixed(1), ms: r.ms, ok: json.skipped ? "skipped" : json.ok === true, pairsDone: done.length, pairs, newPairs: fresh.length, cumulative: covered.size,
+  return { exit, recommitted, scenario, run: label, load: load.toFixed(1), ms: r.ms, ok: crashed ? "crash" : json.skipped ? "skipped" : json.ok === true, pairsDone: done.length, pairs, newPairs: fresh.length, cumulative: covered.size,
     positions: Array.from({ length: pairs }, (_, index) => symbol(outcomeOf.get(index + 1) ?? [])).join(""), resumed: resumedPairs.length ? resumedPairs.join("+") : "-",
     revalidated, cacheHits: done.length - revalidated, failures: state.failures ?? 0, lastOk: state.lastOkAt ? "set" : "none", stop: json.ok ? "-" : `${json.failure?.cause ?? "?"}/${lastPhase}`,
     phases: Object.values(spent).map(ms => (ms / 1000).toFixed(1)).join("/"), perPublication: attempted ? (r.ms / attempted / 1000).toFixed(1) : "-", proofs: proofs ? `${proofs.complete}/${proofs.fence}` : "-" };
 }
-const header = "| scenario | run | load1 | ms | ok | pairs done | new | cumulative | canonical pairs | resumed pair | revalidated | cache hits | failures | lastOkAt | stop | s per publication with an outcome | phase s wv/rv/cap/pol/plan/jrnl/push | proofs complete/fence |\n|---|---|---:|---:|---|---:|---:|---:|---|---|---:|---:|---:|---|---|---:|---|---|";
-const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.load} | ${row.ms} | ${row.ok} | ${row.pairsDone}/${row.pairs} | ${row.newPairs} | ${row.cumulative}/${row.pairs} | \`${row.positions}\` | ${row.resumed} | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} | ${row.perPublication} | ${row.phases} | ${row.proofs} |`;
+const header = "| scenario | run | exit | load1 | ms | ok | re-committed | pairs done | new | cumulative | canonical pairs | first pair run | revalidated | cache hits | failures | lastOkAt | stop | s per publication with an outcome | phase s wv/rv/cap/pol/plan/jrnl/push | proofs complete/fence |\n|---|---|---|---:|---:|---|---:|---:|---:|---:|---|---|---:|---:|---:|---|---|---:|---|---|";
+const line = (row: Row) => `| ${row.scenario} | ${row.run} | ${row.exit} | ${row.load} | ${row.ms} | ${row.ok} | ${row.recommitted} | ${row.pairsDone}/${row.pairs} | ${row.newPairs} | ${row.cumulative}/${row.pairs} | \`${row.positions}\` | ${row.resumed} | ${row.revalidated} | ${row.cacheHits} | ${row.failures} | ${row.lastOk} | ${row.stop} | ${row.perPublication} | ${row.phases} | ${row.proofs} |`;
 const due = (f: Fixture, url: string) => ["sync", "--if-due", "--force", "--remote", url, "--json", "--progress", "json"];
 const timedRun = (scenario: string, label: string, f: Fixture, args: string[]) => { const load = loadavg()[0]!; return record(scenario, label, run(f, args), f.base, load); };
 
@@ -124,8 +130,8 @@ async function dueUntilOk(scenario: string, f: Fixture, url: string) {
   for (let attempt = 1; attempt <= MAX_DUE; attempt++) { const row = timedRun(scenario, `due ${attempt}`, f, due(f, url)); emit(line(row)); if (row.ok === true) return; }
 }
 async function main() {
-  emit(`# #878 due-run progress on main, ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
-  emit("Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one character per canonical pair (user first, then key-hash order). Resumed pair: a retained reservation that ran first. Cumulative: canonical pairs confirmed by any run of this scenario. load1: 1-minute load average at the start of the run.\n");
+  emit(`# #878 due-run progress (due resume, ${process.env.PERF_LABEL ?? "branch"}), ${PROJECTS} project realms + user, ${1 + SYNTHETIC} writer roots (${SYNTHETIC} synthetic x ${FILES_PER_ROOT} files x ${FILE_BYTES} B), ${REPEATS} repeats, Bun ${Bun.version}, ${new Date().toISOString()}`);
+  emit("Canonical pairs: C committed, N not-needed, . not-run, ? unknown, F failed; one character per canonical pair (user first, then key-hash order). First pair run: the canonical pair that ran first when it is not pair 1 (a retained reservation, or a due run starting at its resume point). Exit: the child process status, checked before its result; crash means no result document. Re-committed: pairs this scenario had already confirmed that were committed again. Cumulative: canonical pairs confirmed by any run of this scenario. load1: 1-minute load average at the start of the run.\n");
   emit(header);
   for (let repeat = 1; repeat <= REPEATS; repeat++) {
     const { f, roots } = await build();
