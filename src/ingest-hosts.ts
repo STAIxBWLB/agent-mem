@@ -478,10 +478,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       let attempts = 0;
       for (const { id, workspace } of summaries.entries) {
         if (!/^[0-9a-f-]{8,64}$/.test(id)) continue;
-        // D3 before any read: the conversation's workspace list is in the summaries, so a foreign or multi-root one is never parsed.
-        const uris = workspace.uris;
-        let origin: string | undefined; if (uris.length === 1) { try { origin = fileURLToPath(uris[0]!); } catch { origin = undefined; } }
-        if (uris.length !== 1 || !ownProject(origin)) { result.files++; result.unattributed!++; continue; }
+        // Summary-only conversations need no Git lookup.
         const convDir = join(brain, id);
         let convStat: Stats | undefined;
         try { convStat = lstatSync(convDir); } catch { convStat = undefined; }
@@ -489,6 +486,10 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         const file = join(convDir, ".system_generated", "logs", "transcript.jsonl");
         const stat = lstatSync(file, { throwIfNoEntry: false });
         if (!stat) continue;
+        // D3: check the binding before any cursor lookup or transcript content read.
+        const uris = workspace.uris;
+        let origin: string | undefined; if (uris.length === 1) { try { origin = fileURLToPath(uris[0]!); } catch { origin = undefined; } }
+        if (uris.length !== 1 || !ownProject(origin)) { result.files++; result.unattributed!++; continue; }
         // The cursor must notice changed titles and bindings without retaining either.
         const workspaceHash = hash(JSON.stringify(workspace));
         const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${workspaceHash}`;

@@ -1,11 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import * as fs from "node:fs";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hostIngestSource, ingestHost, OPENCODE_QUIET_MS, replayGemini } from "../src/ingest-hosts.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import * as projectKeys from "../src/memory/project.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { realPath } from "../src/memory/platform.ts";
 
@@ -207,6 +209,30 @@ test("#647 D3: an agy conversation with two workspaces, or another project's, is
   ]);
   expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, unattributed: 2 });
   expect(rows(f)).toEqual([]);
+});
+
+test("#647: agy skips project lookup for summaries without a transcript and never opens a foreign transcript", async () => {
+  const f = fixture(), absent = join(f.root, "absent"), empty = join(f.root, "empty");
+  mkdirSync(absent); mkdirSync(empty);
+  const root = agy(f, [absent, empty, f.other].map((cwd, i) => ({
+    id: `aaaaaaaa-000${i}`, uris: [pathToFileURL(cwd).href], idle: true, steps: [],
+  })));
+  const dir = (i: number) => join(root, "brain", `aaaaaaaa-000${i}`);
+  const log = (i: number) => join(dir(i), ".system_generated", "logs", "transcript.jsonl");
+  rmSync(dir(0), { recursive: true });
+  rmSync(log(1));
+  const lookup = spyOn(projectKeys, "memoryProjectKey"), open = spyOn(fs, "openSync");
+  try {
+    const result = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+    const origins = lookup.mock.calls.map(([cwd]) => cwd);
+    expect(origins).toContain(f.other);
+    expect(origins).not.toContain(absent);
+    expect(origins).not.toContain(empty);
+    const opened = open.mock.calls.map(([file]) => file);
+    expect(opened).toContain(join(root, "conversation_summaries.db"));
+    expect(opened).not.toContain(log(2));
+    expect(result).toMatchObject({ files: 1, unattributed: 1, imported: 0, errors: 0 });
+  } finally { open.mockRestore(); lookup.mockRestore(); }
 });
 
 test("#647: a missing host store is source_unavailable and opens no capture shard", async () => {
@@ -544,6 +570,9 @@ test("agy discovery orders by last_modified_time DESC and warm sessions do not s
     writeFileSync(join(logs, "transcript.jsonl"), line(step(0, "USER_INPUT", "DONE", `warm ${i}`)));
   }
   insert.run("ffffffff-9999", JSON.stringify([pathToFileURL(f.other).href]), "2026-12-15 00:00:00+00:00");
+  const foreign = join(root, "brain", "ffffffff-9999", ".system_generated", "logs");
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, "transcript.jsonl"), line(step(0, "USER_INPUT", "DONE", "foreign")));
   insert.run("ffffffff-8888", JSON.stringify([pathToFileURL(f.cwd).href]), "2026-12-15 00:01:00+00:00"); // no transcript on disk
   db.close();
 

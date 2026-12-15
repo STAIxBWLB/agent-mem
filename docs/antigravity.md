@@ -15,7 +15,7 @@ Restart Antigravity after setup. Use one workspace per session and ensure no oth
 No capture hook is installed. `amem ingest agy [--since <iso>] [--json]` (#647) reads `~/.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl` by hand:
 
 - A conversation is attributed only when `conversation_summaries.db` lists exactly one workspace URI for it and that directory is this project (D3); every other conversation is skipped as `unattributed` before its transcript is read. The database is read from an in-memory copy with committed `-wal` frames replayed in memory, so no sidecar file is created; an unreadable or corrupt `-wal` reports `source_unavailable`.
-- Discovery checks up to 65,536 summary rows, newest first when the database has `last_modified_time`. A pass attempts up to 256 changed matching transcripts. Failed reads count toward that limit. Unchanged transcripts with a matching cursor take no slot.
+- Discovery checks up to 65,536 summary rows, newest first when the database has `last_modified_time`. A summary without a transcript is skipped before project lookup and does not count toward `unattributed`. A pass attempts up to 256 changed matching transcripts. Failed reads count toward that limit. Unchanged transcripts with a matching cursor take no slot.
 - Only steps with `status: "DONE"` are captured, keyed by conversation and step index (D4); tool calls by step and call index.
 - An `amem:` Record line is staged only from a DONE planner response without tool calls in a conversation whose status is idle.
 - Policy screening and the warm-pass stamp work as for Gemini CLI; measured 2026-11-28 on a live store, p95 48 ms.
