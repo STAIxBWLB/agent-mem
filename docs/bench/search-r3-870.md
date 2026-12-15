@@ -112,6 +112,48 @@ For direct frozen opens, the median VmHWM at replay completion was nearly unchan
 
 All five direct frozen opens still made 22 archive rechecks apiece. The highest reading around those checks was 156.375 MiB. The process continued to grow after validation. The measurements do not explain the late rise seen around checks 2 through 5 on the release, or guarantee a bound on other workloads.
 
+### 0.62.3 candidate recheck, 2026-12-16
+
+All 15 constructions on `a4db6ea` stayed below 200 MiB. Only the tagged source crossed the limit, on four of ten frozen opens. The candidate reduced the frozen maximum by 66.45 MiB even though its frozen median was 8.27 MiB higher than the tag's.
+
+| Journal | Source | Median MiB | Max MiB | At least 200 MiB | Median ms | Max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| live | v0.62.1 | 171.41 | 174.84 | 0 of 5 | 2349.02 | 2381.61 |
+| live | candidate | 165.09 | 175.01 | 0 of 5 | 2367.36 | 2486.82 |
+| frozen | v0.62.1 | 173.13 | 256.14 | 4 of 10 | 2513.19 | 2599.47 |
+| frozen | candidate | 181.40 | 189.69 | 0 of 10 | 2493.76 | 2569.80 |
+
+Compared with #934's streaming arm, the candidate's live median fell 5.57 MiB and the frozen median fell 3.29 MiB. The elapsed medians increased by 63.69 ms live (2.76%) and 58.24 ms frozen (2.39%). In the new paired run the candidate took 18.33 ms longer live and 19.43 ms less frozen than the tag. Load also differed between runs. These samples establish the peak result for this fixture and leave the live timing increase open for review.
+
+We ran `--paired-construct ../main` once on Linux x86_64 with Bun 1.4.4. Both packages used the three benchmark scripts and inspection helper from `a4db6ea124502b43dd003aca6792a091a5601739` with that full ID as `AMEM_BENCH_COMMIT`. We checked the extracted `src/`, `bin/` and manifest against Git before starting.
+
+| Package | Revision | Source tree |
+| --- | --- | --- |
+| main | v0.62.1, `11789de` | `5d63a3cb0ae70877e8012873cb97dd9bde14d619` |
+| head | candidate, `a4db6ea` | `d326c89b1886e2c4657ffb90997671c357282c87` |
+
+The disposable fixture held 879,000 captures across 242 databases, 18 writer roots and 14,280 journal records. The parent primed the project and user indexes (65,425,408 and 89,632,768 bytes), then ran five live pairs after ten checkpoints. Checkpoint 11 froze the same records and replay verified the frontier before the ten frozen pairs. Each observation used a fresh `--smol` process and an empty first query. The one-minute load after each child was 17.05 to 17.56 on 224 logical CPUs, compared with 2.94 to 3.33 in #934. [Raw samples](search-922.json) under `candidate-0.62.3` retain execution order and unrounded construction peaks and times.
+
+| Journal | Pair | First | Tag MiB | Candidate MiB | Tag ms | Candidate ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| live | 1 | tag | 173.37 | 153.51 | 2349.02 | 2330.64 |
+| live | 2 | candidate | 150.54 | 172.65 | 2304.88 | 2486.82 |
+| live | 3 | tag | 171.41 | 175.01 | 2277.01 | 2348.39 |
+| live | 4 | candidate | 166.27 | 155.27 | 2381.61 | 2390.83 |
+| live | 5 | tag | 174.84 | 165.09 | 2353.01 | 2367.36 |
+| frozen | 1 | candidate | 170.85 | 184.33 | 2507.38 | 2538.70 |
+| frozen | 2 | tag | 160.32 | 163.29 | 2578.66 | 2510.43 |
+| frozen | 3 | candidate | 255.93 | 189.69 | 2441.55 | 2487.55 |
+| frozen | 4 | tag | 160.77 | 178.47 | 2473.00 | 2482.12 |
+| frozen | 5 | candidate | 158.96 | 155.55 | 2513.46 | 2465.63 |
+| frozen | 6 | tag | 172.12 | 185.98 | 2599.47 | 2545.50 |
+| frozen | 7 | candidate | 223.44 | 184.50 | 2522.04 | 2569.80 |
+| frozen | 8 | tag | 256.14 | 188.91 | 2519.72 | 2466.87 |
+| frozen | 9 | candidate | 224.04 | 154.25 | 2512.92 | 2473.50 |
+| frozen | 10 | tag | 174.15 | 160.72 | 2498.44 | 2499.97 |
+
+Because the tag crossed 200 MiB, we ran `--construct-phases` separately in the tag package with the same driver. In the five frozen cold-open controls the largest readings through archive verification, replay and projection validation were 75.27, 94.54 and 154.21 MiB respectively. The first three cold opens reached 219.63, 219.37 and 218.61 MiB. Their last readings at recheck 2 were 194.81, 199.17 and 196.79 MiB. All three first showed a reading at or above 200 MiB by the end of archive recheck 3. The other two cold opens ended at 151.37 and 154.91 MiB. The controls locate the rise during repeated archive checks after validation. They cannot identify the allocating function in the uninstrumented pairs. The [separate trace](search-922.json) under `candidate-0.62.3-tag-phases` also records one frozen warm open at 244.98 MiB and one live open with an extra digest at 248.09 MiB.
+
 ## Frozen journal construction on v0.62.1 (#922)
 
 **The release reproduced the overage on 2026-12-15.** With 14,280 records live, none of 10 cold constructions reached 200 MiB. After freezing those records in checkpoint 11, 12 of 20 reached that limit. The largest was 255.33 MiB. The median across the two identical copies rose from 159.51 to 224.56 MiB. R3 requires each construction to stay below 200 MiB.
