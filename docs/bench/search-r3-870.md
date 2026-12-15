@@ -410,6 +410,8 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 
 ## Capture latency protocol (#924)
 
+The [protocol v2 caller results](#caller-results-under-protocol-v2) decide which changes to retain. The following baselines and component measurements document how the candidates were chosen.
+
 Use the 879,000-row capture fixture above on one Linux host with Bun 1.4.4. Run the original matrix at `v0.62.1` first. Then measure the same source with phase timers in disposable benchmark children. The timers add work to every candidate. Use the instrumented run to locate costs and the original run to describe caller latency.
 
 The comparison protocol was revised after stage 1 and before the first feasibility run. Use **3 paired rounds for broad and 15 each for selective and empty** in each scenario. The first two shared clear empty medians were 12.12 and 14.71 ms. Three samples gave too little precision for a 10% margin. Alternate which revision goes first. Use one synthetic corpus and the same scoring instant on both sides. Rotate broad/selective/empty, selective/empty/broad and empty/broad/selective, then alternate the two remaining queries. Use fresh stdio processes and shared contexts alternating A and B. Hold the user mutation lock throughout each locked scenario. Retain all samples. Nearest-rank p95 is the maximum for both sample counts.
@@ -530,7 +532,7 @@ The clear read phase occupies about 34% of tool time. A read-only improvement wo
 
 ### Stage 2 results
 
-**Only the combined projection reaches 30% in both clear scenarios.** Reading 8,192 IDs at a time projects a 28.54-28.62% reduction in caller time. Grouping TEMP commits alone projects 3.40-3.41%. Together they project 31.87-31.96%, with one of the three rounds below 30%. The single-change scope in #924 needs a decision before implementation. No combined or end-to-end candidate was run.
+**Only the combined projection reaches 30% in both clear scenarios.** Reading 8,192 IDs at a time projects a 28.54-28.62% reduction in caller time. Grouping TEMP commits alone projects 3.40-3.41%. Together they project 31.87-31.96%, with one of the three rounds below 30%. Stage 2 measured each component separately. The scope of #924 was then expanded to allow testing both together.
 
 The [102 component samples and query plans](search-924-feasibility.json) come from `0a814fd36f2253a267c73a4f20ea58a673ffd0e8` after the protocol commit `42ef409`. This used the same tagged source tree, synthetic fixture sizes, Linux host, Bun version and scoring instant as the phase run. One-minute load was 4.32 at the start and 4.43 at the end. Each sample used a fresh `--smol` process calling the shared backend once, without a mutation lock. A preload substituted the measured functions in memory in that child only.
 
@@ -642,6 +644,42 @@ Each shared process can retire contexts after 60 seconds idle. Interleaving thre
 - For each shared process, run one unrecorded empty search in each of two contexts before measurement. This replaces v1's inclusion of first use. Alternate contexts by round. Check elapsed idle time for both contexts through the end of the block and fail if either reaches 60 seconds. Leave production timeouts unchanged.
 - For fresh stdio clear and fresh stdio locked, continue to rotate ABC, BCA, CAB by round for each query. Use one initialized child at a time with 100 ms idle. In both modes rotate broad/selective/empty for the first nine rounds, then alternate selective/empty and empty/selective. Hold the same user mutation lock throughout the locked scenarios.
 - Stop and report any refusal in any arm. Record each timed sample and report each arm's median, nearest-rank p95, count and maximum process peak. Measure the clear scenarios against A separately. Keep B if it reduces both broad medians by at least 30%, increases no selective or empty median by more than 10% and stays below 200 MiB in every process. Otherwise keep C only if it meets the same gates. Report locked timings separately. If neither passes, leave the PR in draft for the owner.
+
+### Caller results under protocol v2
+
+**Keep paging and grouped TEMP commits together.** Paging alone reduced the broad median by 29.70% shared and 29.64% stdio in the clear scenarios. Both changes reduced it by 30.72% and 30.93%, respectively. The largest clear median increase with both was 0.19% for empty stdio (0.045 ms). The combined arm peaked at 122.45 MiB across all scenarios. No response-time process peak reached 200 MiB in any arm. The broad margin over the target was under one percentage point in both clear scenarios. These results apply to this synthetic ASCII corpus.
+
+The [540 timed calls in execution order](search-924-v2.json) use the protocol committed at `3dabe68` and driver `06a94fa` on Linux x86_64 with Bun 1.4.4. The regenerated 242 databases had the same 2,483,871,744 bytes and 248,000 / 6,200 / 0 matches as the tagged baseline. The 27 interrupted samples, the separate 108-call smoke and 72 shared warm-up calls are excluded. No v2 calls were refused or retried. Every timed response matched the tagged reference for its query, including order. The longest observed shared idle interval was 17,236.60 ms. The sample file records the running maximum in each shared process and null for stdio.
+
+| Arm | Revision | Source tree |
+| --- | --- | --- |
+| A, v0.62.1 | `11789de` | `5d63a3cb0ae70877e8012873cb97dd9bde14d619` |
+| B, paging | `69a6cbe` | `28884fa4d136fc931fae69d14ebdbd3e078546d2` |
+| C, both | `6026ead` | `05c15d27bc0eca80fbc72dc407b45a4bb755b5d2` |
+
+Times are caller **median / p95** in ms. The median for 18 samples averages the two middle times. At these counts nearest-rank p95 is the maximum. Savings compare each median with A, so a negative value means an increase. Peak is the highest process VmHWM at response for each query and includes earlier work in the same process.
+
+#### Clear
+
+| Mode | Query | n per arm | A ms | B ms | C ms | B saved | C saved | Peak MiB (A / B / C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared | broad | 9 | 16059.790 / 16883.86 | 11289.660 / 11507.40 | 11126.410 / 11539.60 | 29.70% | 30.72% | 122.98 / 122.54 / 119.47 |
+| shared | selective | 18 | 302.945 / 323.86 | 294.185 / 305.40 | 288.095 / 300.82 | 2.89% | 4.90% | 122.98 / 122.54 / 119.47 |
+| shared | empty | 18 | 12.590 / 15.33 | 11.800 / 16.94 | 12.500 / 15.76 | 6.27% | 0.71% | 122.98 / 122.54 / 119.47 |
+| stdio | broad | 9 | 15952.940 / 16503.32 | 11224.370 / 11365.28 | 11018.820 / 11083.10 | 29.64% | 30.93% | 118.59 / 114.41 / 110.11 |
+| stdio | selective | 18 | 316.145 / 323.57 | 311.150 / 320.05 | 303.695 / 309.85 | 1.58% | 3.94% | 104.84 / 106.27 / 107.04 |
+| stdio | empty | 18 | 24.055 / 25.80 | 23.800 / 25.41 | 24.100 / 24.69 | 1.06% | -0.19% | 63.42 / 62.99 / 63.12 |
+
+#### Locked
+
+| Mode | Query | n per arm | A ms | B ms | C ms | B saved | C saved | Peak MiB (A / B / C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared | broad | 9 | 15886.270 / 15984.16 | 11236.040 / 11378.71 | 10946.440 / 11034.53 | 29.27% | 31.09% | 125.38 / 120.19 / 122.45 |
+| shared | selective | 18 | 298.095 / 306.77 | 291.640 / 304.19 | 283.105 / 298.45 | 2.17% | 5.03% | 125.38 / 120.19 / 122.45 |
+| shared | empty | 18 | 12.960 / 16.31 | 12.275 / 15.49 | 11.630 / 15.49 | 5.29% | 10.26% | 125.38 / 120.19 / 122.45 |
+| stdio | broad | 9 | 15965.360 / 16245.12 | 11174.890 / 11634.72 | 10849.340 / 10968.60 | 30.01% | 32.04% | 119.13 / 115.96 / 111.41 |
+| stdio | selective | 18 | 318.190 / 325.66 | 311.870 / 322.35 | 304.910 / 307.33 | 1.99% | 4.17% | 105.04 / 106.21 / 105.32 |
+| stdio | empty | 18 | 23.555 / 25.34 | 23.750 / 24.97 | 23.780 / 25.47 | -0.83% | -0.96% | 63.20 / 63.09 / 63.21 |
 
 ## Reproduction
 
