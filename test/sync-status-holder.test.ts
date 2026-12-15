@@ -63,7 +63,7 @@ test("#868 a host sync paused after taking its locks, before the remote check, i
   } finally { writeFileSync(gate, ""); winner.kill(); }
 }, 300_000);
 
-test("#868 a delayed winning host sync stays visible in --status ahead of eight newer busy skips until it completes", async () => {
+test("#868/#916 a delayed winning host sync stays visible in --status ahead of eight newer busy skips, and after it completes", async () => {
   const f = await inventoryFixture(1), remote = bareRemote(), root = join(f.home, "shard-sync-placement");
   expect((await syncMemory(f.entry(), f.opts(remote))).ok).toBe(true);
   const { gate, held, winner } = spawnWinner(f, remote, "policy");
@@ -87,9 +87,15 @@ test("#868 a delayed winning host sync stays visible in --status ahead of eight 
     writeFileSync(gate, "");
     expect(await winner.exited).toBe(0);
     expect(JSON.parse(await new Response(winner.stdout).text())).toEqual({ ok: true, waited: true });
-    // Once terminal it is older than eight skips, so it leaves the bound; its own sidecar holds the terminal record.
+    // #916: once terminal it is the most recent completion, so it stays first with seven skips; JSON and human show the same ids in order.
     const after = JSON.parse(readFileSync(join(f.home, SYNC_PROGRESS_DIR, `${id}.json`), "utf8")) as { state: string; elapsedMs: number };
     expect(after.state).toBe("succeeded");
+    const done = JSON.parse(await status(f.home, true)) as { operations: { operationId: string; state: string; skipped?: string }[] };
+    expect(done.operations).toHaveLength(8);
+    expect(done.operations[0]).toMatchObject({ operationId: id, state: "succeeded" });
+    expect(done.operations.slice(1).every(op => op.skipped === "busy")).toBe(true);
+    const text = await status(f.home, false), at = done.operations.map(op => text.indexOf(op.operationId));
+    expect(at.every((position, index) => position >= 0 && (index === 0 || position > at[index - 1]!))).toBe(true);
   } finally { writeFileSync(gate, ""); winner.kill(); }
 }, 300_000);
 

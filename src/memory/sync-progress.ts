@@ -249,9 +249,11 @@ export function readSyncStatus(home: string, now = Date.now(), liveness: (pid: n
     report.operations.push({ ...read.snapshot, ...(read.snapshot.state === "running" && ownerLiveness === "gone" ? { state: "interrupted" as const } : {}), ownerLiveness,
       lastAliveAgoMs: Math.max(0, now - read.snapshot.lastAliveUnixMs), lastWorkProgressAgoMs: Math.max(0, now - read.snapshot.lastWorkProgressUnixMs) });
   }
-  // #868: a live running operation outranks newer terminal records within the same bound; otherwise newest first.
-  const live = (op: SyncOperationStatus) => op.state === "running" ? 0 : 1;
-  report.operations.sort((a, b) => live(a) - live(b) || b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId));
+  // #868/#916: running operations (live or unknown owner) first; then the most recent last observation (a terminal record's completion, an
+  // interrupted owner's last sign of life); on a tie a real outcome before a busy skip; then newer start and operation id for stable reads.
+  const live = (op: SyncOperationStatus) => op.state === "running" ? 0 : 1, skip = (op: SyncOperationStatus) => op.skipped === "busy" ? 1 : 0;
+  report.operations.sort((a, b) => live(a) - live(b) || (live(a) ? b.lastAliveUnixMs - a.lastAliveUnixMs || skip(a) - skip(b) : 0)
+    || b.startedUnixMs - a.startedUnixMs || a.operationId.localeCompare(b.operationId));
   report.operations.splice(MAX_OPERATIONS); return report;
 }
 export function renderSyncStatus(report: SyncStatusReport, now = Date.now()): string {
