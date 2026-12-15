@@ -225,6 +225,20 @@ test("#870 a pending single append credits only a complete, verified suffix", ()
   }
 });
 
+test("#922 a bad record seal defeats warm compact and full reads", () => {
+  const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
+  const first = seedRecords(f, 1);
+  const next = createPlacementRecord(f.epochHash, 2, first.seal, event(2));
+  const file = join(f.dir, "records-00000.jsonl");
+  for (const read of [readPlacementWriterJournalAnchors, readPlacementJournal]) {
+    releasePlacementStorageCaches();
+    expect(read(f.home, f.epochHash).headHash).toBe(first.seal);
+    appendFileSync(file, json({ ...next, seal: hash("wrong seal") }));
+    expect(code(() => read(f.home, f.epochHash))).toBe("corrupt");
+    writeFileSync(file, json(first));
+  }
+});
+
 for (const reason of ["corrupt", "conflict"] as const) test("#870 a sealed but invalid append defeats a warm proof: " + reason, () => {
   const f = fixture(); f.activate(); ensurePlacementFence(f.home, f.epochHash, f.opts);
   const first = seedRecords(f, 1);

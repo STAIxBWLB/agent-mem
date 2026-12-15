@@ -355,6 +355,7 @@ async function measureConstructPairs(stage: string, cwd: string, home: string, r
   const livePairs = 5, frozen = stage === "frozen-journal", count = frozen ? 10 : livePairs;
   const scripts = { main: mainScript, head: fileURLToPath(import.meta.url) };
   const peaks = { main: [] as number[], head: [] as number[] };
+  const elapsed = { main: [] as number[], head: [] as number[] };
   for (let pair = 1; pair <= count; pair++) {
     const order: ("main" | "head")[] = (pair + (frozen ? livePairs : 0)) % 2 ? ["main", "head"] : ["head", "main"];
     for (const version of order) {
@@ -364,12 +365,16 @@ async function measureConstructPairs(stage: string, cwd: string, home: string, r
       const rows = metrics.filter(row => row.kind === "mcp-phase" && row.tool === "construct");
       const sample = rows[0];
       if (session.calls.length !== 1 || session.calls[0]?.hits !== 0 || rows.length !== 1 || !sample?.rssMB ||
-          !Number.isFinite(sample.rssMB) || !sample.peakRaised || sample.shared) throw Error("expected one isolated construct peak");
+          !Number.isFinite(sample.rssMB) || sample.wallMs === undefined || !Number.isFinite(sample.wallMs)
+          || !sample.peakRaised || sample.shared) throw Error("expected one isolated construct peak");
       peaks[version].push(sample.rssMB);
-      console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB }));
+      elapsed[version].push(sample.wallMs);
+      console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB, constructMs: sample.wallMs, load: load1() }));
     }
   }
-  console.log(JSON.stringify({ stage, main: peakSummary(peaks.main), head: peakSummary(peaks.head) }));
+  const summary = (version: keyof typeof peaks) => ({ ...peakSummary(peaks[version]),
+    atOrAbove200: peaks[version].filter(value => value >= 200).length, medianMs: median(elapsed[version]) });
+  console.log(JSON.stringify({ stage, main: summary("main"), head: summary("head") }));
 }
 
 async function measureSearchPairs(label: "curated" | "empty", cwd: string, home: string, root: string, idleMs: number, mainScript: string) {
@@ -469,6 +474,9 @@ async function measureCapturePairs(cwd: string, home: string, root: string, proj
 
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
+  const constructPhases = process.argv.includes("--construct-phases");
+  if (constructPhases && process.argv.slice(2).some(arg => arg !== "--construct-phases" && arg !== "--smoke"))
+    throw Error("--construct-phases takes only the optional --smoke flag");
   if (capturePhases && process.argv.slice(2).some(arg => arg !== "--capture-phases" && arg !== "--smoke"))
     throw Error("--capture-phases supports only the capture matrix and optional --smoke");
   const probe = process.argv.includes("--curated-probe");
@@ -496,7 +504,7 @@ async function main(): Promise<void> {
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
     if (capturePhases || pairedCapture) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock, pairedCapture);
-    const journalOnly = (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
+    const journalOnly = constructPhases || (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
     const history = probe || pairedSearch || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
@@ -529,6 +537,11 @@ async function main(): Promise<void> {
           return;
         }
         if (journalOnly && (label === "trace" || (stage !== "live-journal" && stage !== "frozen-journal"))) return;
+        if (constructPhases) {
+          const { measureConstructPhases } = await import("./measure-construct-922.ts");
+          if (label === "empty") await measureConstructPhases(root, home, cwd, stage, smoke);
+          return;
+        }
         if (mainScript) {
           if (label === "empty") await measureConstructPairs(stage, cwd, home, root, idleMs, mainScript);
           return;

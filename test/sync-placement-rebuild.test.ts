@@ -36,6 +36,30 @@ test("static journal fixture seals and independent expected states match increme
   expect(JSON.stringify(projection.states())).not.toContain("private-canary");
 });
 
+test("#922 both projection modes match the original v1 hash at every frontier, including empty maps", () => {
+  const full = new PlacementProjection(epoch()), compact = new PlacementProjection(epoch(), "seals");
+  const requests = new Map<string, string>();
+  const sorted = <T>(map: Map<string, T>) => [...map].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const check = () => {
+    const states = full.states();
+    const byKey = new Map(states.map(state => [placementKeyId(state.key), state]));
+    const rowHashes = new Map(states.map(({ key }) => [canonicalJSON([key.realm, key.id]), key.rowHash]));
+    const expected = hashJSON(["agent-mem.sync-placement-projection-digest/v1", full.epochHash, full.sequence, full.headHash,
+      sorted(byKey), sorted(rowHashes), sorted(requests)]);
+    expect(full.digest()).toBe(expected);
+    expect(compact.digest()).toBe(expected);
+  };
+  check();
+  // Insert a request last that sorts first. The fixture already mixes realms and repeated keys.
+  const last = createPlacementRecord(fixture.epochHash, fixture.records.length + 1, fixture.expectedHead,
+    { ...event(0), requestId: "0".repeat(64) });
+  for (const row of [...fixture.records, last]) {
+    full.apply(row); compact.apply(row);
+    requests.set(row.requestId, row.seal);
+    check();
+  }
+});
+
 test("#870 anchor request seals preserve every projection digest and reject duplicate requests", () => {
   const full = new PlacementProjection(epoch()), anchors = new PlacementProjection(epoch(), "seals");
   expect(anchors.digest()).toBe(full.digest());

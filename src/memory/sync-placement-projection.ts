@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { types } from "node:util";
-import { canonicalJSON, hashJSON } from "./generation.ts";
+import { canonicalJSON } from "./generation.ts";
 import {
   SyncPlacementJournalError, PLACEMENT_JOURNAL_MAX_RECORDS, placementEpochHash, placementKeyId,
   validatePlacementEpoch, validatePlacementKey, validatePlacementRecord,
@@ -39,9 +40,24 @@ export class PlacementProjection {
   }
   /** #288: one hash of the whole projected state (states, row identities, requests, frontier); a checkpoint seals it. */
   digest(): string {
-    const sorted = <T>(map: Map<string, T>) => [...map].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
-    return hashJSON(["agent-mem.sync-placement-projection-digest/v1", this.#epochHash, this.#sequence, this.#headHash,
-      sorted(this.#states), sorted(this.#rowHashes), sorted(this.#requests).map(([id, record]) => [id, typeof record === "string" ? record : record.seal])]);
+    // Keep the v1 canonical array framing while retaining only the sorted keys and one encoded pair at a time.
+    const hash = createHash("sha256");
+    const header = ["agent-mem.sync-placement-projection-digest/v1", this.#epochHash, this.#sequence, this.#headHash];
+    hash.update("[").update(header.map(canonicalJSON).join(","));
+    const writePairs = <T>(map: Map<string, T>, value: (item: T) => unknown = item => item) => {
+      hash.update(",[");
+      let first = true;
+      for (const key of [...map.keys()].sort()) {
+        if (!first) hash.update(",");
+        hash.update(canonicalJSON([key, value(map.get(key)!)]));
+        first = false;
+      }
+      hash.update("]");
+    };
+    writePairs(this.#states);
+    writePairs(this.#rowHashes);
+    writePairs(this.#requests, record => typeof record === "string" ? record : record.seal);
+    return hash.update("]").digest("hex");
   }
   get epochHash(): string { return this.#epochHash; }
   get sequence(): number { return this.#sequence; }

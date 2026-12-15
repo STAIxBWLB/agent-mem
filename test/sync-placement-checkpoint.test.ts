@@ -194,9 +194,44 @@ test("#870: cold writer anchors match full replay across two checkpoints and ver
   const digest = spyOn(PlacementProjection.prototype, "digest").mockReturnValue(sha("wrong projection"));
   try {
     expect(code(anchors)).toBe("corrupt");
+    expect(code(() => readPlacementJournal(f.base, f.epochHash))).toBe("corrupt");
     expect(digest).toHaveBeenCalled();
   } finally { digest.mockRestore(); releasePlacementStorageCaches(); }
   expect(anchors().headHash).toBe(head);
+}, 120_000);
+
+test("#922 warm compact and full reads reject missing and same-size replaced archive members", async () => {
+  const f = await fixture(); await f.sync(); f.checkpoint();
+  const file = join(f.epochDir, "records-00000.jsonl"), original = readFileSync(file);
+  const replacement = join(f.root, "replacement"), changed = Buffer.from(original);
+  changed[0] = 0;
+  for (const read of [readPlacementWriterJournalAnchors, readPlacementJournal]) {
+    releasePlacementStorageCaches();
+    const expected = read(f.base, f.epochHash);
+    expect(read(f.base, f.epochHash)).toEqual(expected);
+    // Change the inode so the test is independent of filesystem timestamp resolution.
+    writeFileSync(replacement, changed, { mode: 0o600 });
+    fs.renameSync(replacement, file);
+    expect(code(() => read(f.base, f.epochHash))).toBe("corrupt");
+    writeFileSync(file, original);
+    expect(read(f.base, f.epochHash)).toEqual(expected);
+    fs.renameSync(file, replacement);
+    expect(code(() => read(f.base, f.epochHash))).toBe("corrupt");
+    fs.renameSync(replacement, file);
+    expect(read(f.base, f.epochHash)).toEqual(expected);
+  }
+}, 120_000);
+
+test("#922 a changed selector invalidates warm writer evidence after a checkpoint", async () => {
+  const f = await fixture(); await f.sync(); f.checkpoint();
+  const writers = readEffectiveSyncPlacementWriters(f.base);
+  writers.assertCurrent();
+  const file = join(f.base, "shards.json"), shards = JSON.parse(readFileSync(file, "utf8"));
+  const replacement = join(f.root, "changed-selector");
+  writeFileSync(replacement, canonicalJSON({ ...shards, selectorRevision: sha("other profile") }) + "\n", { mode: 0o600 });
+  fs.renameSync(replacement, file);
+  expect(code(() => writers.assertCurrent())).toBe("sync_placement_format");
+  expect(code(() => readEffectiveSyncPlacementWriters(f.base))).toBe("sync_placement_format");
 }, 120_000);
 
 test("#504: archived publication receipts are checked on each read within one metadata operation", async () => {
