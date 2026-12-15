@@ -50,8 +50,29 @@ On the same measured commit the dedicated `measure-transcript-budget.ts` and `me
 | SessionEnd | 40 | 40 | 100.95 | 84.70 |
 | StopBurst | 40 | 449 | 115.03 | 99.89 |
 
-StopBurst had just 0.11 MiB of headroom below the 100 MiB ceiling. A later implementation needs its own budget measurements.
+StopBurst had just 0.11 MiB of headroom below the 100 MiB target used for this change. The repository R2 driver separately checks its 150 MiB ceiling, regression and wall gates.
 
 ## Implications
 
-A larger SessionEnd drain alone cannot help a session with no SessionEnd. A current-transcript display read alone cannot put summaries in the cache. The results support testing a bounded backward search for durable Recap and Compact publication on final hooks, plus a read-only current-session Recap search on compact. Sequential replay must still visit Records and skip any already-staged summaries. These two changes are pending review.
+A larger SessionEnd drain alone cannot help a session with no SessionEnd. A current-transcript display read alone cannot put summaries in the cache. Stage 2 therefore tested a bounded backward search for durable Recap and Compact publication on final hooks, plus a read-only current-session Recap search on compact.
+
+## Stage 2 results
+
+The [second set of raw samples](transcript-backlog-931-after.json) uses the same driver and protocol at `6b3eb51`. The forward offsets, doctor backlog and number of additional Stops to reach EOF were unchanged. All 12 compact starts and all 12 fresh starts displayed the latest Recap exactly once. Neither display changed the cursor or the observed storage and cache counts.
+
+| Fixture | Extra event | Latest Recap in cache before display, before / after | Compact displayed latest, before / after |
+| --- | --- | --- | --- |
+| 20 x 128 KiB | Stop | 3/3 → 3/3 | 3/3 → 3/3 |
+| 20 x 384 KiB | Stop | 0/3 → 3/3 | 0/3 → 3/3 |
+| 20 x 384 KiB | SessionEnd | 0/3 → 3/3 | 0/3 → 3/3 |
+| Cached Compact, then late Recap | None | 0/3 → 0/3 | 0/3 → 3/3 |
+
+In the six long cases the latest Recap was already cached at turn 20. Storage held exactly one final Recap and one Compact. The final Record still waited for the forward scan. After nine additional Stops there was one copy of each. In the three late-append controls, only the later Stop persisted the new Recap. It appeared exactly once in storage after that Stop.
+
+| Timed event | Calls | Outer p95 ms, before / after | Peak MiB, before / after |
+| --- | ---: | ---: | ---: |
+| Stop including catch-up | 243 | 100.68 / 98.97 | 92.00 / 92.61 |
+| SessionEnd | 3 | 85.37 / 88.30 | 81.35 / 82.34 |
+| SessionStart | 24 | 63.64 / 64.63 | 47.91 / 48.36 |
+
+Both overall peaks occurred on turn 1 with only 128 KiB unread, before lookahead could run. Among the 156 long-case scans per version ending more than 256 KiB behind, peak RSS was 83.47 MiB before and 83.77 MiB after. These observations show small increases and cannot establish zero overhead. The maximum new handler time was 111.94 ms. All 270 calls had RSS observations and zero workers alive at exit. The 0.62.2 reader again returned all 273 samples with no malformed lines and accepted all 12 legacy progress frames.
