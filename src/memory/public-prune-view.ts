@@ -6,6 +6,11 @@ import { canonicalJSON, hashJSON, PROFILE_LOCK_TIMEOUT_MS } from "./generation.t
 import { realPath } from "./platform.ts";
 
 export const PUBLIC_PRUNE_INTENT = "public-prune-view.intent.json";
+export class PendingPruneIntent extends Error {}
+/** Internal signal for observed publication races, never for an unverifiable selector. */
+export class SelectorMoving extends Error {
+  constructor() { super("curated shard selector changed"); }
+}
 const MAX_BYTES = 65_536;
 export interface PublicPruneViewV1 {
   schema: "agent-mem.public-prune-view/v1";
@@ -15,9 +20,7 @@ export interface PublicPruneViewV1 {
 const unavailable = (): never => { throw new Error("public prune view unavailable"); };
 function guard(ok: unknown): asserts ok { if (!ok) unavailable(); }
 function protectedCall<T>(work: () => T): T { try { return work(); } catch { return unavailable(); } }
-/** #225/#302: a stat of an inode whose last link is already gone reports nlink 0, not ENOENT. On a path that is the
- * same normal disappearance as an absent one: treat the path as gone and keep waiting or re-read. Any other count,
- * owner or mode still refuses, and a zero-link profile.json still ends as unavailable. */
+/** #225/#302: nlink 0 is ENOENT at lstat as well as fstat. Other invalid metadata still refuses. */
 const gone = (stat: Stats | undefined): Stats | undefined => (stat && stat.nlink === 0 ? undefined : stat);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value)
   && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null);
@@ -50,14 +53,18 @@ export function publicPruneViewHash(view: PublicPruneViewV1): string { return ha
 /** A v2 reader may wait for a short cooperating writer, never authorize or repair one.
  * No liveness helper, network call, PID exemption or mutation occurs on this path. */
 export function waitForPublicPruneWriter(home: string, absoluteDeadline?: number): void {
-  protectedCall(() => {
+  writerSettled(home, absoluteDeadline);
+}
+function writerSettled(home: string, absoluteDeadline?: number): boolean {
+  return protectedCall(() => {
     const deadline = Math.min(absoluteDeadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
     const intentFile = join(home, PUBLIC_PRUNE_INTENT), lockFile = join(home, "profile.lock");
-    if (!lstatSync(intentFile, { throwIfNoEntry: false }) && !lstatSync(lockFile, { throwIfNoEntry: false })) return;
-    // #225: a cooperating writer that finishes unlinks its intent, then its lock. If that lands between this reader's
-    // open and fstat, the fd's link count is 0. Only that is the normal disappearance (ENOENT): bytes read through the fd
-    // are discarded and the bounded loop re-resolves the path from scratch. Any other link count still refuses.
-    // #302: the same count seen by a path lstat here is `gone`, which yields the same ENOENT-or-absent behavior.
+    if (!lstatSync(intentFile, { throwIfNoEntry: false }) && !lstatSync(lockFile, { throwIfNoEntry: false })) return true;
+    // Keep the display clock off the eager hook path.
+    const { readDeadline, remainingReadMs } = require("./read-deadline.ts") as typeof import("./read-deadline.ts");
+    const display = readDeadline();
+    const left = () => Math.min(deadline - Date.now(), display === undefined ? Infinity : remainingReadMs(display));
+    // Never use bytes from an unlinked fd. Reopen by name under the same deadline.
     const unlinked = (stat: Stats): void => { if (stat.nlink === 0) throw Object.assign(new Error("publication unlinked while open"), { code: "ENOENT" }); };
     const small = (file: string, limit: number): Record<string, unknown> => {
       const before = lstatSync(file); unlinked(before); privateStat(before); guard(before.size > 0 && before.size <= limit);
@@ -71,13 +78,23 @@ export function waitForPublicPruneWriter(home: string, absoluteDeadline?: number
       } finally { closeSync(fd); }
     };
     const profileFile = join(home, "profile.json");
-    if (!lstatSync(profileFile, { throwIfNoEntry: false })) return; // Implicit shared-v1 has no selector marker.
-    const profile = small(profileFile, MAX_BYTES);
-    if (profile.schema !== "agent-mem.profile/v2") return; // v1 admission/intent behavior is unchanged.
+    let before = lstatSync(profileFile, { throwIfNoEntry: false });
+    if (!before) return false; // Implicit shared-v1 has no selector marker.
+    let profile: Record<string, unknown>;
+    for (;;) {
+      try { profile = small(profileFile, MAX_BYTES); break; }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        const next = lstatSync(profileFile);
+        guard((before.dev !== next.dev || before.ino !== next.ino) && left() > 0);
+        before = next; // Discard the unlinked fd. Validate the new name from scratch.
+      }
+    }
+    if (profile.schema !== "agent-mem.profile/v2") return false;
     for (;;) {
       try {
         const intent = gone(lstatSync(intentFile, { throwIfNoEntry: false })), lock = gone(lstatSync(lockFile, { throwIfNoEntry: false }));
-        if (!intent && !lock) return;
+        if (!intent && !lock) return true;
         if (lock) {
           privateStat(lock);
           if (lock.size) {
@@ -99,13 +116,26 @@ export function waitForPublicPruneWriter(home: string, absoluteDeadline?: number
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // Publication disappeared normally; retry the bounded observation.
       }
-      const remaining = deadline - Date.now(); guard(remaining > 0); Bun.sleepSync(Math.min(5, remaining));
+      const remaining = left(); guard(remaining > 0); Bun.sleepSync(Math.min(5, remaining));
     }
   });
 }
 /** Any unresolved intent blocks reads. Never remove it, including malformed bytes. */
 export function assertNoPublicPruneIntent(home: string, absoluteDeadline?: number): void {
-  protectedCall(() => { reportBindingRead(join(home, PUBLIC_PRUNE_INTENT)); waitForPublicPruneWriter(home, absoluteDeadline); guard(!gone(lstatSync(join(home, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }))); });
+  const file = join(home, PUBLIC_PRUNE_INTENT);
+  const deadline = Math.min(absoluteDeadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
+  protectedCall(() => reportBindingRead(file));
+  for (let attempt = 0; ; attempt++) {
+    const settled = writerSettled(home, deadline);
+    if (!protectedCall(() => gone(lstatSync(file, { throwIfNoEntry: false })))) return;
+    // Only a new publication after an empty observation can restart the check.
+    if (!settled) throw new PendingPruneIntent("public prune view unavailable");
+    guard(Date.now() < deadline);
+    if (attempt === 5) {
+      guard(writerSettled(home, deadline));
+      throw new SelectorMoving();
+    }
+  }
 }
 function privateStat(stat: Stats, directory = false): void {
   guard(!stat.isSymbolicLink() && (directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1));

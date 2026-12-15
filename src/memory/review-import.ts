@@ -1,3 +1,4 @@
+import { withReadWait } from "./read-deadline.ts";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, createReadStream, fstatSync, openSync } from "node:fs";
 import { join } from "node:path";
@@ -136,17 +137,17 @@ export class ModelReviewStore {
 
   close(): void { this.db.close(); }
   private hasTable(): boolean {
-    return !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'model_review_candidates'").get();
+    return withReadWait(this.db, () => !!this.db.query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'model_review_candidates'").get());
   }
   get(id: string, project: string): ModelReviewCandidate | undefined {
     if (!this.hasTable()) return;
-    const row = this.db.query("SELECT * FROM model_review_candidates WHERE id = ? AND project = ?").get(id, project) as Row | null;
+    const row = withReadWait(this.db, () => this.db.query("SELECT * FROM model_review_candidates WHERE id = ? AND project = ?").get(id, project)) as Row | null;
     if (row) return decodeModelReviewRow(row);
   }
   list(project: string, status: string, limit: number): ModelReviewCandidate[] {
     if (!this.hasTable()) return [];
-    return (this.db.query("SELECT * FROM model_review_candidates WHERE project = ? AND (? = 'all' OR status = ? OR (? = 'waiting' AND status IN ('pending', 'accepting'))) ORDER BY at DESC, rowid DESC LIMIT ?")
-      .all(project, status, status, status, limit) as Row[]).map(decodeModelReviewRow);
+    return (withReadWait(this.db, () => this.db.query("SELECT * FROM model_review_candidates WHERE project = ? AND (? = 'all' OR status = ? OR (? = 'waiting' AND status IN ('pending', 'accepting'))) ORDER BY at DESC, rowid DESC LIMIT ?")
+      .all(project, status, status, status, limit)) as Row[]).map(decodeModelReviewRow);
   }
   known(project: string, proposalId: string): boolean {
     return !!this.db.query("SELECT 1 FROM model_review_seen WHERE id = ?").get(idFor(project, proposalId));

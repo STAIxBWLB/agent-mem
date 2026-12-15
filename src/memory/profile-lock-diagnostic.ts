@@ -21,6 +21,9 @@ export function rememberProfileLockError(error:object,text:string):void {
 export function safeProfileLockMessage(error:unknown):string|undefined {
   return error!==null&&(typeof error==="object"||typeof error==="function")?recognised.get(error):undefined;
 }
+export function isPublicPruneLock(error: unknown): boolean {
+  return safeProfileLockMessage(error) === messages.prune;
+}
 const same=(a:BigIntStats,b:BigIntStats)=>a.dev===b.dev&&a.ino===b.ino&&a.uid===b.uid&&a.mode===b.mode&&a.nlink===b.nlink&&a.size===b.size&&a.mtimeNs===b.mtimeNs&&a.ctimeNs===b.ctimeNs;
 function owned(s:BigIntStats,limit:number,privateFile=true):void {
   if(!s.isFile()||s.isSymbolicLink()||s.uid!==BigInt(process.getuid?.()??-1)||s.nlink!==1n||(s.mode&(privateFile?0o077n:0o022n))!==0n||s.size>BigInt(limit))throw Error();

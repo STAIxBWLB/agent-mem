@@ -1,3 +1,4 @@
+import { readDeadline, withReadDeadline } from "./read-deadline.ts";
 import { bindHostPolicyFloor, HostPolicyFloorError } from "./host-policy-floor.ts";
 import { captureSearch } from "./search-fts.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
@@ -5,7 +6,7 @@ import { walkShards } from "./catalog.ts";
 import { assertCuratedCatalogReadable, openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import type { MemoryPolicy } from "./policy.ts";
-import { READ_BUDGET_MS, readContention, type MemoryStore, type SearchHit, type View } from "./store.ts";
+import { readContention, type MemoryStore, type SearchHit, type View } from "./store.ts";
 import { PURGE_PENDING } from "./purge-intent.ts";
 import { validateVaultSelection } from "./vault-selection.ts";
 import { vaultCandidates } from "./vault.ts";
@@ -29,7 +30,7 @@ import { vaultCandidates } from "./vault.ts";
  * projects. Contention on any shard ends the whole command with read_busy: a busy project never silently drops out.
  */
 function openShardForDisplay(base: string, key: string): { store: MemoryStore; closeRead: () => void } | undefined {
-  const store = openCuratedForRead(base, key, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
+  const store = openCuratedForRead(base, key, undefined, { readDeadline: readDeadline()! });
   if (!store) return undefined;
   try { return { store, closeRead: store.beginRecallRead({ fenced: false }) }; }
   catch (error) { store.close(); throw error; }
@@ -51,15 +52,17 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
   let engine: "fts5" | "substring" = "fts5";
   for (const shard of readableProjects(base, opts)) {
     projects.push(shard.key);
-    const read = openShardForDisplay(base, shard.key);
-    try {
-      if (read) {
-        const found = read.store.search(query, { project: shard.key, includeCapture: false, limit });
-        read.closeRead();
-        if (found.engine === "substring") engine = "substring";
-        for (const hit of found.hits) if (hit.view && hit.view.project === shard.key) hits.push({ ...hit, project: shard.key });
-      }
-    } finally { read?.store.close(); }
+    withReadDeadline(() => {
+      const read = openShardForDisplay(base, shard.key);
+      try {
+        if (read) {
+          const found = read.store.search(query, { project: shard.key, includeCapture: false, limit });
+          read.closeRead();
+          if (found.engine === "substring") engine = "substring";
+          for (const hit of found.hits) if (hit.view && hit.view.project === shard.key) hits.push({ ...hit, project: shard.key });
+        }
+      } finally { read?.store.close(); }
+    });
     if (opts.includeCapture !== false) {
       // #196 fixes selected-project store/MCP capture slots; this separate cross-project merge keeps its legacy cohort.
       for (const dir of shard.machineDirs) {
@@ -94,12 +97,14 @@ export async function vaultCandidatesAll(base: string, opts: { policy: MemoryPol
   for (const shard of shards.sort((a, b) => a.key.localeCompare(b.key))) {
     floor.assertCurrent();
     try {
-      const read = openShardForDisplay(base, shard.key);
-      if (!read) continue;
-      let candidates: View[];
-      try { candidates = await vaultCandidates(read.store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); read.closeRead(); }
-      finally { read.store.close(); }
-      if (candidates.length) projects.push({ project: shard.key, candidates });
+      await withReadDeadline(async () => {
+        const read = openShardForDisplay(base, shard.key);
+        if (!read) return;
+        let candidates: View[];
+        try { candidates = await vaultCandidates(read.store, { project: shard.key, policy: opts.policy, ...(opts.limit !== undefined ? { limit: opts.limit } : {}) }); read.closeRead(); }
+        finally { read.store.close(); }
+        if (candidates.length) projects.push({ project: shard.key, candidates });
+      });
     } catch (error) {
       if (error instanceof HostPolicyFloorError) throw error;
       // #893: contention ends the whole listing with read_busy; only another failure is this project's curated-unavailable.

@@ -1,3 +1,4 @@
+import { immediate, readDeadline, remainingReadMs, withReadWait } from "./read-deadline.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -174,14 +175,15 @@ function clampBusyTimeout(ms: number): number {
   return Number.isFinite(ms) ? Math.max(0, Math.min(CANDIDATE_DB_BUSY_TIMEOUT_MS, Math.floor(ms))) : CANDIDATE_DB_BUSY_TIMEOUT_MS;
 }
 
-/** Run `work`, retrying only SQLite's "database is locked" for at most `budgetMs` (about two seconds by default); any other error, or the last lock error, is thrown. */
-function retryLocked(budgetMs: number, work: () => void): void {
-  const until = Date.now() + budgetMs;
+/** WAL setup may refuse without waiting. Even with no allowance, try once. */
+function retryLocked(deadline: number, work: () => void): void {
   for (let delay = 5;; delay = Math.min(delay * 2, 100)) {
     try { work(); return; }
     catch (error) {
-      if (!/database is locked|SQLITE_BUSY/i.test((error as Error).message) || Date.now() >= until) throw error;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+      const wait = remainingReadMs(deadline, delay);
+      if (!wait || !/database is locked|SQLITE_BUSY/i.test((error as Error).message)) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait);
+      if (!remainingReadMs(deadline)) throw error;
     }
   }
 }
@@ -287,6 +289,7 @@ export class CandidateStore {
   /** `busyTimeoutMs` (#893) bounds every lock wait while opening; a caller that must not wait passes 0. Later calls keep it until `setBusyTimeout`. */
   constructor(options: { home?: string; memoryDir?: string; now?: () => number; reconcile?: { canonical: string; aliases: readonly string[] }; busyTimeoutMs?: number } = {}) {
     const busyTimeoutMs = clampBusyTimeout(options.busyTimeoutMs ?? CANDIDATE_DB_BUSY_TIMEOUT_MS);
+    const deadline = readDeadline() ?? (busyTimeoutMs === CANDIDATE_DB_BUSY_TIMEOUT_MS ? undefined : performance.now() + busyTimeoutMs);
     if (options.reconcile?.aliases.length) this.reconcile = { canonical: options.reconcile.canonical, aliases: [...options.reconcile.aliases] };
     if (options.memoryDir !== undefined && options.home !== undefined) throw new Error("choose a home or an exact memory directory");
     this.dir = options.memoryDir ?? (options.home === undefined ? memoryHome() : join(options.home, "memory"));
@@ -302,17 +305,18 @@ export class CandidateStore {
     // `journal_mode = WAL` takes a lock that busy_timeout does not always wait for, so several processes opening a brand-new home at once (every `amem mcp` builds this store at
     // startup) can see "database is locked". It is retried for a bounded time: the first caller switches the mode, the others then find it already WAL.
     try {
-      retryLocked(Math.min(2000, busyTimeoutMs), () => this.db.run("PRAGMA journal_mode = WAL"));
+      const run = (sql: string) => withReadWait(this.db, () => this.db.run(sql), deadline);
+      retryLocked(Math.min(deadline ?? Infinity, performance.now() + Math.min(2000, busyTimeoutMs)), () => run("PRAGMA journal_mode = WAL"));
       boundWal(this.db);
-      this.db.run("CREATE TABLE IF NOT EXISTS candidates (id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note_id TEXT)");
+      run("CREATE TABLE IF NOT EXISTS candidates (id TEXT PRIMARY KEY, project TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL, note_id TEXT)");
       // F7 / AC4: when a candidate was first shown to the person. In place and nullable: an older database gains it here, and a reader without it treats every row as unshown.
       // Several processes open this store at once (every `amem mcp` builds it at startup), so the check and the ALTER are one immediate transaction: the loser waits, then sees the column.
-      if (!hasShownColumn(this.db)) this.db.transaction(() => { if (!hasShownColumn(this.db)) this.db.run("ALTER TABLE candidates ADD COLUMN shown_at INTEGER"); }).immediate();
+      if (!withReadWait(this.db, () => hasShownColumn(this.db), deadline)) immediate(this.db, () => { if (!hasShownColumn(this.db)) this.db.run("ALTER TABLE candidates ADD COLUMN shown_at INTEGER"); }, deadline);
       // #323: the origin ids, in place and nullable like shown_at. Outside the hashed payload, so ids are unchanged and an older reader never sees it.
-      if (!hasColumn(this.db, "origin")) this.db.transaction(() => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }).immediate();
-      this.db.run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
-      this.db.run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
-      this.prune();
+      if (!withReadWait(this.db, () => hasColumn(this.db, "origin"), deadline)) immediate(this.db, () => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }, deadline);
+      run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
+      run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
+      this.prune(deadline);
     } catch (error) { this.db.close(); throw error; }
   }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */
@@ -333,8 +337,8 @@ export class CandidateStore {
       ON CONFLICT(id) DO UPDATE SET status = excluded.status, note_id = excluded.note_id
       WHERE consolidation_reviews.status IS NOT excluded.status OR consolidation_reviews.note_id IS NOT excluded.note_id`);
   }
-  private prune(): void {
-    this.db.transaction(() => {
+  private prune(deadline = readDeadline()): void {
+    immediate(this.db, () => {
       const now = this.now();
       this.retainConsolidationReviews();
       // Candidates (AC4, no candidate expires unshown): by age only a decided one, or a pending one that was shown and has had its grace period, goes. By count three tiers decide who is
@@ -343,7 +347,7 @@ export class CandidateStore {
       this.db.query(`DELETE FROM candidates WHERE rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(CANDIDATE_RETENTION.count);
       this.db.query("DELETE FROM counters WHERE at <= ?").run(now - COUNTER_RETENTION.ageMs);
       this.db.query("DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY at DESC, rowid DESC) AS rank FROM counters) WHERE rank > ?)").run(COUNTER_RETENTION.count);
-    }).immediate();
+    }, deadline);
   }
   /** #199: rows of a kind this version does not know (a newer writer's) are skipped and counted here, never thrown. */
   skippedUnknownKinds = 0;
@@ -384,7 +388,8 @@ export class CandidateStore {
     assertNoPendingPurge(this.dir);
     if (!candidateId(id) || !text(project, 400)) throw new Error("invalid candidate identity");
     this.prune();
-    const row = this.db.query("SELECT * FROM candidates WHERE id = ? AND project IN (SELECT value FROM json_each(?))").get(id, this.scope(project)) as Parameters<CandidateStore["decode"]>[0] | null;
+    const row = withReadWait(this.db, () => this.db.query("SELECT * FROM candidates WHERE id = ? AND project IN (SELECT value FROM json_each(?))")
+      .get(id, this.scope(project))) as Parameters<CandidateStore["decode"]>[0] | null;
     return row ? this.decode(row) : undefined;
   }
   reviewedConsolidation(id: string, project: string): ConsolidationReview | undefined {
@@ -403,8 +408,10 @@ export class CandidateStore {
     if (filter.status === undefined) where.push("status IN ('pending', 'accepting')"); else if (filter.status !== "all") { where.push("status = ?"); bind.push(filter.status); }
     if (filter.kind) { where.push("kind = ?"); bind.push(filter.kind); }
     // #199: unknown kinds are skipped before LIMIT, so a newer writer's rows never displace a supported candidate; they are still counted.
-    this.skippedUnknownKinds += (this.db.query(`SELECT count(*) AS n FROM candidates WHERE ${where.join(" AND ")} AND kind NOT IN (SELECT value FROM json_each(?))`).get(...bind, JSON.stringify(KINDS)) as { n: number }).n;
-    return (this.db.query(`SELECT * FROM candidates WHERE ${where.join(" AND ")} AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, rowid DESC LIMIT ?`).all(...bind, JSON.stringify(KINDS), limit) as Parameters<CandidateStore["decode"]>[0][]).flatMap(row => this.decode(row) ?? []);
+    this.skippedUnknownKinds += (withReadWait(this.db, () => this.db.query(`SELECT count(*) AS n FROM candidates WHERE ${where.join(" AND ")} AND kind NOT IN (SELECT value FROM json_each(?))`)
+      .get(...bind, JSON.stringify(KINDS))) as { n: number }).n;
+    return (withReadWait(this.db, () => this.db.query(`SELECT * FROM candidates WHERE ${where.join(" AND ")} AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, rowid DESC LIMIT ?`)
+      .all(...bind, JSON.stringify(KINDS), limit)) as Parameters<CandidateStore["decode"]>[0][]).flatMap(row => this.decode(row) ?? []);
   }
   recordCounter(key: CounterKey, values: CounterValues, verdict: CandidateVerdict): string {
     assertNoPendingPurge(this.dir);

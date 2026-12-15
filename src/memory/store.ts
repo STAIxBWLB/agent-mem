@@ -1,3 +1,4 @@
+import { immediate, READ_BUDGET_MS, readDeadline, remainingReadMs, withReadDeadline, withReadWait } from "./read-deadline.ts";
 import { assertNoPendingPurge, PURGE_PENDING } from "./purge-intent.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { buildCuratedBriefCache, buildPreferenceBriefCache } from "../brief-curated.ts";
@@ -5,7 +6,7 @@ import { PREFERENCE_SLOT } from "./preference-brief.ts";
 import { curatedProfileBinding, invalidateCuratedCaches, type CuratedCacheCandidate } from "./curated-cache-state.ts";
 import { assertPlacementRuntime, placementSelectorRefusal, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertFormatFloor, floorRaiseHint, formatFloorAtLeast, PREFERENCE_MIN_READER } from "./formats.ts";
-import { readPublicPruneView } from "./public-prune-view.ts";
+import { readPublicPruneView, SelectorMoving } from "./public-prune-view.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { cliAttribution } from "./cli-attribution.ts";
@@ -312,7 +313,7 @@ const curatedLocal = (row: { scope?: string; kind?: string }): boolean => row.sc
 let publishingCurated = false;
 
 /** #866/#887: the bound on lock waits of a display read (store open, legacy fences, index preparation); past it the read is refused, never stale. An import in progress or a changed input is refused at once, without waiting. */
-export const READ_BUDGET_MS = 500;
+export { READ_BUDGET_MS };
 /** #866: a display read could not prove a consistent source in time (a writer, an import or a purge). Retryable. */
 export const RECALL_BUSY_MESSAGE = "Memory is busy [cause: read_busy]: another amem process, often a running sync, is changing a store this read needs; no partial result is shown. Retry in a few seconds; `amem sync --status` shows a running sync.";
 /** #887/#893: a non-read MCP tool or CLI command met a locked store and did not finish. A part can already be durable, so the
@@ -347,15 +348,16 @@ export class RecallBusyError extends Error {
 export function readContention(error: unknown): RecallBusyError | undefined {
   for (let current = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
     if (current instanceof RecallBusyError) return current;
+    if (current instanceof SelectorMoving) return new RecallBusyError("selector-moving");
     if (lockedDatabase(current)) return new RecallBusyError("store busy");
   }
   return undefined;
 }
 
 /** #893: a bounded read waits for reader admission only for what remains of its deadline; renewal and release keep their default. */
-function readLeaseAdmission(readDeadline: number | undefined): { admissionTimeoutMs?: number } {
-  if (readDeadline === undefined) return {};
-  return { admissionTimeoutMs: Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(readDeadline - performance.now()))) };
+function readLeaseAdmission(deadline = readDeadline()): { admissionTimeoutMs?: number } {
+  if (deadline === undefined) return {};
+  return { admissionTimeoutMs: remainingReadMs(deadline, MEMORY_DB_BUSY_TIMEOUT_MS) };
 }
 
 export class MemoryStore {
@@ -428,26 +430,27 @@ export class MemoryStore {
       const db = openedDb = new Database(indexFile, { create: true });
       if (this.profile.foreignPruneFormat) chmodSync(indexFile, 0o600);
       // #887: a display read's open waits on the index lock only within its read deadline, then reports read_busy.
-      const openWait = opts.readDeadline === undefined ? MEMORY_DB_BUSY_TIMEOUT_MS : Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(opts.readDeadline - performance.now())));
-      db.run(`PRAGMA busy_timeout = ${openWait}`);
-      db.run("PRAGMA journal_mode = WAL");
+      const deadline = opts.readDeadline ?? readDeadline();
+      db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
+      const run = (sql: string) => withReadWait(db, () => db.run(sql), deadline);
+      run("PRAGMA journal_mode = WAL");
       boundWal(db);
       if ((db.query("PRAGMA user_version").get() as { user_version: number }).user_version !== INDEX_VERSION) {
-        for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) db.run(`DROP TABLE IF EXISTS ${t}`);
-        db.run(`PRAGMA user_version = ${INDEX_VERSION}`);
+        for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) run(`DROP TABLE IF EXISTS ${t}`);
+        run(`PRAGMA user_version = ${INDEX_VERSION}`);
       }
-      db.run("CREATE TABLE IF NOT EXISTS segments (file TEXT PRIMARY KEY, offset INTEGER NOT NULL)");
+      run("CREATE TABLE IF NOT EXISTS segments (file TEXT PRIMARY KEY, offset INTEGER NOT NULL)");
       // The hash of each segment's whole indexed prefix: a segment rewritten in place (same size or larger) is caught.
-      db.run("CREATE TABLE IF NOT EXISTS heads (file TEXT PRIMARY KEY, hash TEXT NOT NULL)");
-      db.run("CREATE TABLE IF NOT EXISTS goals (id TEXT PRIMARY KEY, at TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, milestones TEXT NOT NULL, depends TEXT NOT NULL, actor TEXT NOT NULL)");
-      db.run(`CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, at TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL, tier TEXT NOT NULL,
+      run("CREATE TABLE IF NOT EXISTS heads (file TEXT PRIMARY KEY, hash TEXT NOT NULL)");
+      run("CREATE TABLE IF NOT EXISTS goals (id TEXT PRIMARY KEY, at TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, milestones TEXT NOT NULL, depends TEXT NOT NULL, actor TEXT NOT NULL)");
+      run(`CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, at TEXT NOT NULL, machine TEXT NOT NULL, project TEXT NOT NULL, scope TEXT NOT NULL, tier TEXT NOT NULL,
         kind TEXT NOT NULL, peer TEXT NOT NULL, title TEXT, text TEXT NOT NULL, task TEXT, about TEXT NOT NULL, supersedes TEXT, promoted_from TEXT, source TEXT NOT NULL, expires TEXT)`);
-      db.run("CREATE TABLE IF NOT EXISTS ops (id TEXT PRIMARY KEY, op TEXT NOT NULL, at TEXT NOT NULL, machine TEXT NOT NULL, target TEXT NOT NULL, by TEXT, actor TEXT NOT NULL)");
-      db.run("CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, dst))");
-      db.run("CREATE INDEX IF NOT EXISTS edges_dst ON edges (dst)");
-      db.run("CREATE TABLE IF NOT EXISTS unsettled_tasks (project TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(project, task)) WITHOUT ROWID");
-      db.run("CREATE INDEX IF NOT EXISTS entries_task ON entries(task) WHERE task IS NOT NULL");
-      db.run("CREATE INDEX IF NOT EXISTS ops_settlement ON ops(target) WHERE op = 'settle'");
+      run("CREATE TABLE IF NOT EXISTS ops (id TEXT PRIMARY KEY, op TEXT NOT NULL, at TEXT NOT NULL, machine TEXT NOT NULL, target TEXT NOT NULL, by TEXT, actor TEXT NOT NULL)");
+      run("CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, PRIMARY KEY (src, dst))");
+      run("CREATE INDEX IF NOT EXISTS edges_dst ON edges (dst)");
+      run("CREATE TABLE IF NOT EXISTS unsettled_tasks (project TEXT NOT NULL, task TEXT NOT NULL, PRIMARY KEY(project, task)) WITHOUT ROWID");
+      run("CREATE INDEX IF NOT EXISTS entries_task ON entries(task) WHERE task IS NOT NULL");
+      run("CREATE INDEX IF NOT EXISTS ops_settlement ON ops(target) WHERE op = 'settle'");
       this.db = db;
       this.mutationDb = openedMutation = mutationDatabase(this.dir);
       // One derived FTS copy per profile and schema. Other generations and older readers keep their own files.
@@ -464,8 +467,8 @@ export class MemoryStore {
           this.queueCuratedProjects(rows.map(row => row.project));
         },
         ...(bootstrap ? { limits: bootstrap.limits } : {}), ...(bootstrap?.commit ? { commit: bootstrap.commit } : {}) });
-      this.refresh();
-      if (opts.readDeadline !== undefined) this.db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
+      if (deadline === undefined) this.refresh();
+      else withReadDeadline(() => this.refresh(), deadline);
     } catch (error) {
       for (const handle of [openedSearch, openedMutation, openedDb]) { try { handle?.close(); } catch { /* preserve the opening failure */ } }
       const release = this.releaseReaderLease;
@@ -1220,7 +1223,7 @@ export class MemoryStore {
       const end = text.lastIndexOf("\n");
       if (end < 0) continue;
       const lines = text.slice(0, end).split("\n");
-      this.db.transaction(() => {
+      immediate(this.db, () => {
         // Another process moved this segment's offset or head since it was read (it indexed the same lines, or a rebuild
         // emptied the index or read a rewritten segment): committing ours would skip lines the index no longer has, or
         // index lines the segment no longer has. Read again from what that process committed.
@@ -1230,7 +1233,7 @@ export class MemoryStore {
         const offset = start + Buffer.byteLength(text.slice(0, end + 1));
         this.db.query("INSERT INTO segments (file, offset) VALUES (?, ?) ON CONFLICT(file) DO UPDATE SET offset = excluded.offset").run(rel, offset);
         if (fingerprint !== undefined) this.db.query("INSERT INTO heads (file, hash) VALUES (?, ?) ON CONFLICT(file) DO UPDATE SET hash = excluded.hash").run(rel, fingerprint);
-      }).immediate(); // a writer from the start: a read lock upgraded under another writer fails at once, past busy_timeout
+      }); // a writer from the start: a read lock upgraded under another writer fails at once, past busy_timeout
     }
     if (shrunk) return this.rebuild();
     // ponytail: a few retries; a store with more writers racing on one segment would need a lock around the read.
@@ -1260,7 +1263,7 @@ export class MemoryStore {
     // One transaction: no reader sees the index empty, and no other process commits an offset in between.
     this.rebuildingSearch = true;
     try {
-      this.db.transaction(() => { for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) this.db.run(`DELETE FROM ${t}`); this.refresh(); }).immediate();
+      immediate(this.db, () => { for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) this.db.run(`DELETE FROM ${t}`); this.refresh(); });
     } finally { this.rebuildingSearch = false; }
     truncateWal(this.db); // #687: the rebuild wrote the whole index into the WAL; shrink it when no reader holds it back
     this.syncSearchIndex(); // one batched derived write, not one search.db transaction per rebuilt entry
@@ -1471,14 +1474,14 @@ export class MemoryStore {
     const gone = new Set<string>();
     for (const v of expired) for (let id: string | undefined = v.id; id && !gone.has(id); id = parent.get(id)) gone.add(id);
     if (!gone.size) return 0;
-    this.db.transaction(() => {
+    immediate(this.db, () => {
       for (const id of gone) {
         const row = this.db.query("DELETE FROM entries WHERE id = ? RETURNING task").get(id) as { task: string | null } | null;
         if (row?.task) this.db.query(`DELETE FROM unsettled_tasks WHERE project = ? AND task = ?
           AND NOT EXISTS (SELECT 1 FROM entries WHERE task = ?)`).run(taskProject(row.task), row.task, row.task);
         this.db.query("DELETE FROM edges WHERE src = ?").run(id);
       }
-    }).immediate();
+    });
     this.searchIndex.markDirty(); // FTS cannot subtract rows incrementally: the next search resyncs it
     return gone.size;
   }
@@ -1489,20 +1492,26 @@ export class MemoryStore {
     if (!this.bootstrapOnly) rebindPublicPruneProfile(this.profile);
     this.userOverlay?.ensureFresh();
     for (const store of this.aliasStores) store.ensureFresh();
-    // #466: a generation index that cannot take its writer keeps the rows it already has and retries on the next read,
-    // exactly as the legacy path below does; any other failure still reaches the caller.
+    // #466/#904: ordinary deferred refreshes can retry on the next call. A display
+    // read must surface a lock even when it arrives after preparation.
     if (this.generationIndex) {
       if (this.stale && this.curatedPublication) return; // one refusal is enough inside a derived publication
       try { this.generationIndex.refresh(); this.stale = false; }
       catch (error) {
-        if (!lockedDatabase(error)) throw error;
+        if (readDeadline() !== undefined || !lockedDatabase(error)) throw error;
         this.stale = true; this.log(`hub memory index not updated yet: ${(error as Error).message}`);
       }
       return;
     }
     // Another process (a CLI, another project's hub, a sync) may have written since this one last read the segments.
     if (this.stale && this.curatedPublication) return; // one refusal is enough inside a derived publication
-    if (this.stale || this.shape() !== this.seen) try { this.stale = false; this.refresh(); } catch { this.stale = true; /* still busy: the next read tries again */ }
+    if (this.stale || this.shape() !== this.seen) {
+      try { this.stale = false; this.refresh(); }
+      catch (error) {
+        this.stale = true;
+        if (readDeadline() !== undefined) throw error;
+      }
+    }
   }
 
   /**
@@ -1797,7 +1806,7 @@ export class MemoryStore {
       this.prepareRecallRead(stores);
       for (const store of stores) store.prune(); // readPage performs this too; settle its derived writes before the revision.
     };
-    if (deadline === undefined) prepare(); else this.boundedPreparation(stores, deadline, before, prepare);
+    if (deadline === undefined) prepare(); else this.boundedPreparation(deadline, before, prepare);
     const captured = this.recallRevision();
     if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
     return () => { consistent(); if (this.recallRevision() !== captured) throw new RecallBusyError("recall inputs changed"); };
@@ -1812,9 +1821,8 @@ export class MemoryStore {
    * failure while the inputs moved (fingerprint changed or an import began), is a retryable RecallBusyError. With
    * unchanged inputs any other error stays as it is, so real corruption still asks for inspection.
    */
-  private boundedPreparation(stores: readonly MemoryStore[], deadline: number, before: string, work: () => void): void {
-    for (const store of stores) store.db.run(`PRAGMA busy_timeout = ${Math.max(0, Math.min(MEMORY_DB_BUSY_TIMEOUT_MS, Math.floor(deadline - performance.now())))}`);
-    try { work(); }
+  private boundedPreparation(deadline: number, before: string, work: () => void): void {
+    try { withReadDeadline(work, deadline); }
     catch (error) {
       if (error instanceof RecallBusyError || error instanceof Error && error.message === PURGE_PENDING) throw error;
       if (lockedDatabase(error)) throw new RecallBusyError("index busy");
@@ -1822,7 +1830,7 @@ export class MemoryStore {
       try { moved = importFenceHeld(this.profile.home) || this.recallFingerprint(false) !== before; } catch { /* unprovable: treat as moved */ }
       if (moved) throw new RecallBusyError("recall inputs changed during preparation");
       throw error;
-    } finally { for (const store of stores) try { store.db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`); } catch { /* closed */ } }
+    }
   }
   /**
    * Sharded generation stores unfenced; each legacy store, and each unsharded generation store (whose sync merges its
@@ -1832,9 +1840,9 @@ export class MemoryStore {
     const unique = new Map<string, MemoryStore>();
     for (const store of this.readStores()) { const dir = realPath(store.dir); if (!unique.has(dir)) unique.set(dir, store); }
     const stores = [...unique.keys()].sort().map(dir => unique.get(dir)!), legacy = stores.filter(store => !store.generationIndex || !store.profile.sharded);
-    const deadline = performance.now() + READ_BUDGET_MS;
+    const deadline = readDeadline() ?? performance.now() + READ_BUDGET_MS;
     const lock = (index: number): T => index === legacy.length ? work(stores, deadline)
-      : legacy[index]!.withMutationWithin(Math.max(0, Math.floor(deadline - performance.now())), () => lock(index + 1));
+      : legacy[index]!.withMutationWithin(remainingReadMs(deadline), () => lock(index + 1));
     return lock(0);
   }
   private withMutationWithin<T>(budgetMs: number, work: () => T): T {
@@ -1851,7 +1859,7 @@ export class MemoryStore {
       assertNoPendingPurge(this.profile.home);
       const before = this.recallFingerprint(false);
       this.assertReadConsistent();
-      assertProjectActive(this.profile.home, project); this.boundedPreparation(stores, deadline, before, () => this.prepareRecallRead(stores));
+      assertProjectActive(this.profile.home, project); this.boundedPreparation(deadline, before, () => this.prepareRecallRead(stores));
       const revision = this.recallRevision(), ids = new Map<string, { id: string; at: string }>();
       if (this.recallFingerprint(false) !== before) throw new RecallBusyError("recall inputs changed during preparation");
       for (const store of stores) {

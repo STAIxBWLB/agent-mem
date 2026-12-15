@@ -1,11 +1,12 @@
+import { readDeadline, remainingReadMs } from "./read-deadline.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmSync, type BigIntStats } from "node:fs";
 import { basename, join } from "node:path";
 import { readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { readerAdmissionDatabase } from "./mutation.ts";
 import { processLiveness, processSignature, realPath } from "./platform.ts";
-import { waitForPublicPruneWriter } from "./public-prune-view.ts";
-import { profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
+import { waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT, PendingPruneIntent } from "./public-prune-view.ts";
+import { profileLockRecoveryError } from "./profile-lock-diagnostic.ts";
 
 const READER_LEASE_SCHEMA = "agent-mem.reader-lease/v1";
 const RENEW_MS = 25_000;
@@ -83,14 +84,33 @@ function removeGoneLeases(memoryDir: string, scope: LeaseScope, own: string): vo
   }
 }
 
+/** Preserve the observed inode and times for MCP without serializing them with the error. */
+export class ProfileLockWithoutIntent extends Error {
+  readonly #stamp: BigIntStats;
+  constructor(message: string, stamp: BigIntStats) { super(message); this.#stamp = stamp; }
+  get stamp(): BigIntStats { return this.#stamp; }
+}
+
 function admitReader(memoryDir: string): void {
   assertNoPendingPurge(memoryDir);
   // The profile lock is created under the same reader admission fence, then held across migration awaits.
   // Even a malformed or stale marker refuses admission; only the profile-lock owner may reclaim it.
+  let observedIntent = false;
+  let lockOnly: BigIntStats | undefined;
   try {
     waitForPublicPruneWriter(memoryDir);
-    if (lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) throw profileLockRecoveryError(memoryDir) ?? new Error("profile lock prevents reader admission; finish or resume the migration with amem migrate --resume");
-  } catch (error) { if(safeProfileLockMessage(error))throw error;throw profileLockRecoveryError(memoryDir) ?? new Error("profile lock prevents reader admission; finish or resume the migration with amem migrate --resume"); }
+    const lock = lstatSync(join(memoryDir, "profile.lock"), { bigint: true, throwIfNoEntry: false });
+    if (!lock) return;
+    // The diagnostic can miss a staged intent or one removed after this
+    // observation. Only MCP verifies the writer or completion, outside this fence.
+    observedIntent = !!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false });
+    if (!observedIntent) lockOnly = lock;
+  } catch { /* Refuse admission below, including when a check could not run. */ }
+  const diagnostic = profileLockRecoveryError(memoryDir);
+  if (diagnostic) throw diagnostic;
+  const message = "profile lock prevents reader admission; finish or resume the migration with amem migrate --resume";
+  if (lockOnly) throw new ProfileLockWithoutIntent(message, lockOnly);
+  throw observedIntent ? new PendingPruneIntent(message) : new Error(message);
 }
 
 /** One lease per process/physical home/namespace, reference-counted across handles.
@@ -120,7 +140,9 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
   const file = fileFor(memoryDir, process.pid, signature, scope);
   const busyTimeoutMs = open.get(file)?.busyTimeoutMs ?? requestedTimeout;
   // A nested registration takes its own admission wait, capped by the lease's established wait.
-  const admissionMs = Math.min(busyTimeoutMs, options.admissionTimeoutMs ?? busyTimeoutMs);
+  const deadline = readDeadline();
+  const admissionMs = Math.min(busyTimeoutMs, options.admissionTimeoutMs ?? busyTimeoutMs,
+    deadline === undefined ? Infinity : remainingReadMs(deadline));
   withFence(memoryDir, () => {
     admitReader(memoryDir);
     const current = open.get(file);

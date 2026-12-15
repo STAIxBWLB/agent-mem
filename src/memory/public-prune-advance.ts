@@ -1,14 +1,17 @@
 import { validatePlacementProfile, validatePlacementShards } from "./sync-placement-format.ts";
+import { sameMetadataStamp } from "./profile-marker-cache.ts";
+import { PLACEMENT_ACTIVATION_INTENT } from "./sync-placement-activation-path.ts";
+import { WRITER_RENEWAL_INTENT_FILE } from "./sync-placement-writer-revision-format.ts";
 /** Already-v2 monotone commit. Native rows stay unchanged; readers apply the proved growing mask on rebind. */
 import { createHash } from "node:crypto";
-import { constants, closeSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { join, dirname } from "node:path";
 import { canonicalJSON, fsyncDirectory, hashJSON, readSelector, withProfileLock } from "./generation.ts";
 import { aliasLogPath, shardDir, userShardDir, resolveStrictShardProfile, SHARDED_V2_FIELDS } from "./shard.ts";
 import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { createPublicPruneReplayCache, type PublicPruneProjection } from "./public-prune-inputs.ts";
 import { PUBLIC_PRUNE_INTENT, publicPruneViewHash, readPublicPruneViewForActivation, validatePublicPruneView, type PublicPruneViewV1 } from "./public-prune-view.ts";
-import { realPath } from "./platform.ts";
+import { processLiveness, realPath } from "./platform.ts";
 import { invalidateCuratedCaches } from "./curated-cache-state.ts";
 
 export type PublicPruneAdvanceStage = "after-intent" | "after-shards" | "after-profile" | "after-remove";
@@ -51,9 +54,10 @@ function metadata(dir: string): string {
   return hashJSON(["project.json","generation.json","generation-seal.json","migration-sources.json","machine.json"].map(name=>[name,optional(join(dir,name))]));
 }
 function realmDir(home: string, key: string): string { return key === "user" ? userShardDir(home) : key.startsWith("project:") ? shardDir(home,key.slice(8)) : fail(); }
+const pendingName = (file: string, bytes: string) => file + ".pending-" + createHash("sha256").update(bytes).digest("hex");
 function immutable(file: string, bytes: string): void {
   const base = dirname(file); if (!lstatSync(base,{throwIfNoEntry:false})) {mkdirSync(base,{mode:0o700});fsyncDirectory(dirname(base));} owned(base,true);
-  const temp = file+".pending-"+createHash("sha256").update(bytes).digest("hex");
+  const temp = pendingName(file, bytes);
   if (lstatSync(file,{throwIfNoEntry:false})) {
     const stat = lstatSync(file);
     if (stat.nlink === 2) { const pending = owned(temp,false,2); owned(file,false,2); guard(pending.ino === stat.ino && pending.dev === stat.dev && raw(file,2) === bytes); unlinkSync(temp);fsyncDirectory(base); }
@@ -90,6 +94,61 @@ function checked(value: unknown, home: string): AdvanceIntent {
   let prior="";for(const item of value.bindings){guard(object(item)&&exact(item,["key","dir","dev","ino","metadata"])&&typeof item.key==="string"&&item.key>prior&&item.dir===realmDir(home,item.key)&&hex(item.metadata,64));prior=item.key;}
   guard(Buffer.byteLength(canonicalJSON(value))<=MAX);return {...value,view} as unknown as AdvanceIntent;
 }
+// immutable() briefly names one inode twice. Accept exactly that pairing.
+function publishedIntent(file: string): string {
+  if (lstatSync(file).nlink !== 2) return raw(file);
+  try {
+    const stat = owned(file, false, 2), bytes = raw(file, 2);
+    const temp = pendingName(file, bytes), staged = owned(temp, false, 2);
+    guard(staged.dev === stat.dev && staged.ino === stat.ino && raw(temp, 2) === bytes);
+    return bytes;
+  } catch {
+    // The writer may have unlinked the staging name during the check.
+    return raw(file);
+  }
+}
+function liveOwner(lock: string): string {
+  const bytes = raw(lock), owner: unknown = JSON.parse(bytes);
+  guard(object(owner) && exact(owner, ["pid", "signature", "token"]) && hex(owner.signature, 64) && hex(owner.token, 32));
+  guard(canonicalJSON(owner) === bytes && processLiveness(owner.pid, owner.signature) === "live");
+  return bytes;
+}
+/** Only classify an already refused MCP read. Never wait, admit, replay or repair. */
+export function livePlacementAdvance(home: string): boolean {
+  try {
+    const lock = join(home, "profile.lock"), file = join(home, PUBLIC_PRUNE_INTENT);
+    const ownerBytes = liveOwner(lock);
+    const bytes = publishedIntent(file), intent = checked(JSON.parse(bytes), home), root = owned(home, true);
+    guard(bytes === canonicalJSON(intent) + "\n" && JSON.parse(intent.previousProfile).schema === "agent-mem.profile/v3");
+    guard(root.dev === intent.root.dev && root.ino === intent.root.ino && owned(lock).mtimeMs <= lstatSync(file).mtimeMs);
+    const profile = raw(join(home, "profile.json")), shards = raw(join(home, "shards.json"));
+    guard(validPhase(intent, profile, shards));
+    return publishedIntent(file) === bytes && raw(lock) === ownerBytes;
+  } catch { return false; }
+}
+/** If admission saw only a lock, it must still be that same live lock.
+ * Only an earlier prune refusal can establish completion after both names vanish. */
+export function settledPlacementAdvance(home: string, lockOnly?: BigIntStats): boolean {
+  try {
+    const lock = join(home, "profile.lock");
+    const pending = () => [PUBLIC_PRUNE_INTENT, PLACEMENT_ACTIVATION_INTENT, WRITER_RENEWAL_INTENT_FILE]
+      .some(name => lstatSync(join(home, name), { throwIfNoEntry: false }));
+    if (pending()) return false;
+    owned(home, true);
+    const profile = validatePlacementProfile(JSON.parse(raw(join(home, "profile.json"))));
+    validatePlacementShards(JSON.parse(raw(join(home, "shards.json"))), profile);
+    if (lockOnly || lstatSync(lock, { throwIfNoEntry: false })) {
+      try { guard(liveOwner(lock) === raw(lock)); }
+      catch { if (lockOnly || lstatSync(lock, { throwIfNoEntry: false })) return false; }
+    }
+    return !pending() && (!lockOnly || sameMetadataStamp(lockOnly, lstatSync(lock, { bigint: true })));
+  } catch { return false; }
+}
+function validPhase(intent: AdvanceIntent, profile: string, shards: string): boolean {
+  return (profile === intent.previousProfile || profile === intent.finalProfile)
+    && (shards === intent.previousShards || shards === intent.finalShards)
+    && !(profile === intent.finalProfile && shards !== intent.finalShards);
+}
 function proofs(intent: AdvanceIntent): (()=>void)[] {
   const previous=JSON.parse(intent.previousProfile),old=readPublicPruneViewForActivation(intent.home,previous.pruneInputSetHash,intent.generation);
   guard(Object.keys(old.realms).every(key=>Object.hasOwn(intent.view.realms,key)));
@@ -117,7 +176,7 @@ function run(intent: AdvanceIntent, provided: readonly MutationHandle[]|undefine
     };
     const stages=function*():Generator<PublicPruneAdvanceStage,PublicPruneAdvanceResult>{
       verify();let profile=raw(join(intent.home,"profile.json")),shards=raw(join(intent.home,"shards.json"));
-      guard((profile===intent.previousProfile||profile===intent.finalProfile)&&(shards===intent.previousShards||shards===intent.finalShards)&&!(profile===intent.finalProfile&&shards!==intent.finalShards));
+      guard(validPhase(intent,profile,shards));
       const viewHash=publicPruneViewHash(intent.view),file=join(intent.home,PUBLIC_PRUNE_INTENT),text=canonicalJSON(intent)+"\n";
       if(profile===intent.finalProfile&&shards===intent.finalShards&&!lstatSync(file,{throwIfNoEntry:false}))return{revision:intent.finalProfileHash,viewHash};
       immutable(join(intent.home,"public-prune-input-sets",viewHash+".json"),canonicalJSON(intent.view)+"\n");
