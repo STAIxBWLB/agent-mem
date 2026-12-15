@@ -311,3 +311,53 @@ test("old-has-aliases leaves a forgotten alias key out of the re-add commands", 
     expect(c.next.reason).toContain("forgotten key is left out");
   } else expect(c.outcome).toBe("forgotten");
 });
+
+// #889: the three follow-ups to PR #888.
+test("#889 a forgotten key is forgotten whatever the state of its index", async () => {
+  const h = await home(); h.curated(OLD, 1); h.curated(NEW, 1);
+  appendLifecycle(h.base, { op: "forget", key: OLD, actor: "person", machine: "m" });
+  removeIndexes(shardDir(h.base, OLD));
+  const c = h.compare(OLD, NEW);
+  expect(c.outcome).toBe("forgotten");
+  expect(c.next.commands).toEqual([]);
+});
+
+test("#889 the archived effect says what happens to sync for an admitted realm", async () => {
+  const f = await inventoryFixture(2);
+  try {
+    const [a, b] = f.projects as [string, string];
+    appendLifecycle(f.home, { op: "archive", key: b, actor: "person", machine: "m" });
+    const c = compareProjectKeys(f.home, a, b);
+    expect(c.outcome).toBe("archived");
+    expect(c.effect).toContain("Sync: amem sync reports the old and new key's admitted realm inactive and stops publishing it");
+  } finally { closeInventoryFixtures(); }
+  // Only the old key is archived and it has no realm; the new key's admitted realm stays active and published.
+  const g = await inventoryFixture(1);
+  try {
+    const [admitted] = g.projects as [string];
+    const store = new CaptureStore({ memoryDir: g.home, project: OLD });
+    try { store.append({ project: OLD, agent: "fixture", event: "PostToolUse", excerpt: "capture" }); } finally { store.close(); }
+    appendLifecycle(g.home, { op: "archive", key: OLD, actor: "person", machine: "m" });
+    const c = compareProjectKeys(g.home, OLD, admitted);
+    expect(c.new.placement).toBe("admitted");
+    expect(c.outcome).toBe("archived");
+    expect(c.effect).toContain("Sync: no admitted placement realm ends up archived, so publication is unchanged.");
+    expect(c.effect).not.toContain("neither key");
+  } finally { closeInventoryFixtures(); }
+  const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
+  appendLifecycle(h.base, { op: "archive", key: NEW, actor: "person", machine: "m" });
+  expect(h.compare(OLD, NEW).effect).toContain("publication is unchanged");
+}, 120_000);
+
+test("#889 logs over the freshness limit give their own reason and no futile rebuild", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const { countProjectCuratedNotes } = await import("../src/memory/read-curated-entries.ts");
+  expect(countProjectCuratedNotes(h.base, OLD, 1)).toBe("limited");
+  const before = h.tree(), c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
+  expect(h.tree()).toBe(before);
+  expect(c.outcome).toBe("cannot-decide");
+  expect(c.old.curated).toBe("limited");
+  expect(c.next.reason).toContain("freshness limit");
+  expect(c.next.reason).not.toContain("amem search");
+  expect(c.next.commands).toEqual([]);
+});

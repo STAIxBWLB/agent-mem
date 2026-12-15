@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- `amem alias compare` reports a forgotten key as `forgotten` even when an index is stale. The `archived` effect says when `amem sync` stops publishing an admitted realm that ends up archived. A curated index whose logs exceed the 256 MiB freshness limit shows `limited` with its own reason and no futile rebuild advice. Refs #889.
 - SessionStart can show a shorter, screened prefix of the newest Recap or fallback Compact when the full excerpt would exceed the brief budget. It keeps Records whole and marks shortened or omitted summaries as partial. Refs #932.
 - Long Claude sessions can save the latest Recap and Compact while the transcript cursor catches up. After compaction, SessionStart checks the current transcript first and labels any fallback from another session. `amem doctor` reports recent unread bytes and estimated lag. Records still wait for the forward scan. Refs #931.
 - SessionStart keeps verified sibling recaps when another worktree's project lookup times out. Worker hooks can replace old entries in a full project cache, starting with missing directories. `amem doctor` reports cache usage and missing directories. Refs #930.

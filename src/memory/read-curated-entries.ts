@@ -124,9 +124,10 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
 /**
  * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
- * missing, of another version, behind its logs, holds pending WAL frames or changes during the read. Writes nothing.
+ * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
+ * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps. Writes nothing.
  */
-export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): number | "absent" | "unavailable" {
+export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): number | "absent" | "unavailable" | "limited" {
   let source: Source;
   try {
     if (!existsSync(join(base, "shards.json"))) {
@@ -148,7 +149,8 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     if (!db) return "unavailable";
     let count: number;
     try {
-      if (!indexFresh(db, source, { bytes: freshnessBytes })) return "unavailable";
+      const budget = { bytes: freshnessBytes, limited: false };
+      if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
       count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
     } finally { db.close(); }
     const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
