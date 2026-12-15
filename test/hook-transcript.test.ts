@@ -7,6 +7,7 @@ import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
 import * as spool from "../src/hook-spool.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { isHookTranscriptProgress } from "../src/hook-contract.ts";
 import { readCaptureDrops } from "../src/memory/metrics.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
@@ -49,6 +50,39 @@ function writeRealisticTranscript(path: string, size: number): void {
 }
 const recordAssistant = (id: string | undefined, text: string, extra: Record<string, unknown> = {}) => ({
   type: "assistant", timestamp: at, message: { id, role: "assistant", content: [{ type: "text", text }] }, ...extra,
+});
+
+test("#931 backlog reflects only committed forward progress, distinct from unknown time", async () => {
+  const f = fixture();
+  const first = JSON.stringify({ type: "user", timestamp: "2026-01-01T00:00:00.000Z" }) + "\n";
+  const last = JSON.stringify({ type: "user", message: "trailing line" }) + "\n";
+  writeFileSync(f.transcript, first + last);
+  const { utimesSync } = await import("node:fs");
+  const mtime = new Date("2026-01-01T00:01:00.000Z");
+  utimesSync(f.transcript, mtime, mtime);
+  const scan = (maxReadBytes: number) => scanHookTranscriptTail(f.input, {
+    cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, maxReadBytes, backlog: true,
+  });
+  // No complete line yet. Do not substitute the hook time for a source timestamp.
+  const partial = await scan(10);
+  expect(partial).toMatchObject({ offset: 0, backlogBytes: Buffer.byteLength(first + last), stopReason: "cap" });
+  expect(partial).not.toHaveProperty("backlogMs");
+  const capped = await scan(Buffer.byteLength(first) + 5);
+  expect(capped).toMatchObject({ offset: Buffer.byteLength(first), backlogBytes: Buffer.byteLength(last), backlogMs: 60_000 });
+  expect(await scan(1024)).toMatchObject({ offset: Buffer.byteLength(first + last), backlogBytes: 0, backlogMs: 0 });
+  const legacy = await f.scan();
+  expect(legacy).not.toHaveProperty("backlogBytes");
+  expect(legacy).not.toHaveProperty("backlogMs");
+  for (const progress of [partial, capped, legacy]) expect(isHookTranscriptProgress(progress)).toBe(true);
+});
+
+test("#931 worker backlog evidence is strictly numeric and requires a committed offset", () => {
+  for (const invalid of [{ stopReason: "deadline", backlogBytes: 0 }, { offset: 1, backlogMs: 0 },
+    { offset: 1, backlogBytes: 0, backlogMs: 1 }, { offset: 1, backlogBytes: "2" },
+    { offset: 1, backlogBytes: 1, backlogMs: -1 }, { offset: 1, backlogBytes: 1.2 },
+    { offset: 1, backlogBytes: 1, backlogMs: Infinity }, { offset: 1, backlogBytes: 2, session: "private" }]) {
+    expect(isHookTranscriptProgress(invalid)).toBe(false);
+  }
 });
 
 test("only native title, recap and compact fields are extracted", () => {
