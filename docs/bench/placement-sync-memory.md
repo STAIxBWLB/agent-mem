@@ -30,9 +30,28 @@ All memory values are MiB.
 
 - `rss`: current resident set, `process.memoryUsage().rss`.
 - `heap`: JS heap in use, `process.memoryUsage().heapUsed`.
-- `peak`: process high-water mark, `process.resourceUsage().maxRSS` (KiB on every platform). It is monotone, so it cannot show retention.
+- `peak` is the largest reading observed in the measured child through the end of the pass, including imports, close and GC. It excludes separate Git processes. Compare current RSS across publications to assess retention.
+  - On Linux the harness reads `/proc/self/status` through `processImageRssKB("self")`. `VmHWM` covers the current process image and resets on exec. Raw `maxRSS` can retain a launcher's earlier peak. A missing or invalid image reading fails the pass, including a failed progress reading. A later kernel reading can be lower, so the harness keeps the highest observed value. A transient peak can still go unreported.
+  - On macOS and other non-Linux systems Bun reports `process.resourceUsage().maxRSS` in KiB. The harness compares that high-water mark to `start.peak` before rounding. If it never rises, the pass carries `peakUncertain: true`. Exclude that peak from comparisons because the starting value might belong to the launcher. The flag leaves the sync outcome checks unchanged.
 - Readings are taken at process start, after imports, after the store opens, at every sync progress phase entry, at every completed publication (from the package's own `SyncProgress` sink, the same reporter `scripts/bench-placement-sync.ts --phase-timer` uses), at return, after close and after `Bun.gc(true)`. The default run adds a 50 ms interval sampler. `--no-sample` drops only that sampler.
 - Instrumentation overhead: with and without the sampler, the medians agree within run-to-run spread (baseline first pass peak 207.9 vs 204.5, wall 142 s vs 150 s; equal-1x first peak 364.4 vs 352.8, wall 302 s vs 308 s).
+
+### Child peak checks (#940)
+
+The [archived #925 matrix](placement-sync-memory-925.jsonl) used raw `maxRSS` on Linux. All 81 final peaks exceeded their own starting values by at least 120.1 MiB, so an inherited starting peak could not have set a reported final peak. The original readings and results are unchanged. Early phase readings can still reflect the launcher.
+
+On 2026-12-15, Linux x86_64 and macOS arm64 each ran the following smoke test with Bun 1.4.4 at `d3c620a`. The comparison on each platform used the same fixture sizes with one run per scenario of the original harness from `e55d728`.
+
+```sh
+bun scripts/measure-placement-inventory.ts --matrix --runs 2 --total 26 --scenario equal-1x,equal-13x,large-half-last
+```
+
+First-pass publication counts were 1, 7 and 7 respectively. On each platform all 18 measured passes matched the original realm counts, publication counts and outcomes. The first and post-update digests matched the original for each scenario. Both summary checks passed throughout. All 18 final peaks exceeded their start values and covered every intermediate peak. Memory readings vary between runs.
+
+Separate four-row controls checked attribution with sampling off.
+
+- On Linux a launcher touched 192 MiB before executing the first-pass child. In that child raw `maxRSS` was 199.5 MiB, while `peak` rose from 22.9 to 93.8 MiB. A disposable test that made only the fourth image reading unavailable failed the pass as expected.
+- On macOS a test preload held `maxRSS` at 192 MiB throughout the pass. The harness reported `peakUncertain: true`. Neither control changed a storage or sync path.
 
 ## Workloads
 
