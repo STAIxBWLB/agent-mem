@@ -1,0 +1,109 @@
+# Placement sync memory across publications (#925)
+
+Measurement only. No production code, CLI, policy, telemetry or live home changed. All homes are synthetic, every remote is a local bare repository, and the output carries counts, bytes, timings and memory readings only.
+
+## Reproduce
+
+```sh
+bun scripts/measure-placement-memory.ts --matrix --runs 3 --scenario equal-1x,equal-13x
+bun scripts/measure-placement-memory.ts --matrix --runs 3 --total 1040 --scenario large-half-first,large-half-last,large-quarter-last,large-0.85-last
+bun scripts/measure-placement-memory.ts --matrix --runs 3 --scenario baseline-22x20
+bun scripts/measure-placement-memory.ts --matrix --runs 3 --no-sample --scenario baseline-22x20,equal-1x
+```
+
+`scripts/measure-placement-inventory.ts` without flags prints the same #450 two-line comparison as before; `--matrix` there forwards to the new harness.
+
+Each run builds its fixture in its own process (a placement home binds its own path, so a prepared home cannot be copied), then measures three passes, each in a fresh child: the first publication, an unchanged second pass, and one small update appended by a separate child. Neither the fixture builder nor an earlier pass can set a measured child's peak.
+
+## Environment
+
+- Host: one Linux container on dgx01 (`linux-x64`, kernel 6.8.0-147, 224 CPUs) through `dot remote run`, one scenario per run, serial. dgx02 was unreachable on 2026-12-15 (network unreachable) and the first combined run lost its ssh connection after the baseline scenario; the scenarios were then rerun one per remote run. No run failed a check.
+- Bun 1.4.4. Source revision: branch `perf/925-sync-memory` at `9b423776291d` (the mirror carries no Git history, so the harness records an empty revision there).
+- Host load (1/5/15-minute loadavg at each invocation): 1.46 to 3.68 on 224 CPUs.
+- Raw samples: [`placement-sync-memory-925.jsonl`](placement-sync-memory-925.jsonl), one JSON line per measured pass, per-run check line and per-scenario equivalence line.
+
+## Counters
+
+All memory values are MiB.
+
+- `rss`: current resident set, `process.memoryUsage().rss`.
+- `heap`: JS heap in use, `process.memoryUsage().heapUsed`.
+- `peak`: process high-water mark, `process.resourceUsage().maxRSS` (KiB on every platform). It is monotone, so it cannot show retention.
+- Readings are taken at process start, after imports, after the store opens, at every sync progress phase entry, at every completed publication (from the package's own `SyncProgress` sink, the same reporter `scripts/bench-placement-sync.ts --phase-timer` uses), at return, after close and after `Bun.gc(true)`. The default run adds a 50 ms interval sampler. `--no-sample` drops only that sampler.
+- Instrumentation overhead: with and without the sampler, the medians agree within run-to-run spread (baseline first pass peak 207.9 vs 204.5, wall 142 s vs 150 s; equal-1x first peak 364.4 vs 352.8, wall 302 s vs 308 s).
+
+## Workloads
+
+Rows are synthetic notes of `rowBytes` characters (1000 unless noted). Every fixture also publishes the user realm, so realms = project realms + 1. Source bytes are the canonical JSON of all captured rows.
+
+| Scenario | Project realms x notes | Rows | Source bytes |
+| --- | --- | --- | --- |
+| baseline-22x20 (#450 default, 200-byte rows, 20 shared) | 22 x 20 | 460 | 226,300 |
+| equal-1x | 1 x 2600 | 2600 | 3,359,200 |
+| equal-13x | 13 x 200 | 2600 | 3,359,200 |
+| large-half-first / -last (`--total 1040`) | 1 x 520 + 12 x 43 | 1036 | 1,338,512 |
+| large-quarter-last (`--total 1040`) | 1 x 260 + 12 x 65 | 1040 | 1,343,680 |
+| large-0.85-last (`--total 1040`) | 1 x 884 + 12 x 13 | 1040 | 1,343,680 |
+
+`large-half-middle` is defined in the harness but was not run, since publication order does not follow the fixture index (finding 4). The batch-size scenarios use 1040 rows because a 2600-row thirteen-realm first pass takes about 27 minutes per run.
+
+## Results
+
+Median [range] of three fresh processes, sampler on. Publications is the inventory's publication count (realms are grouped into publications).
+
+### First pass
+
+| Scenario | Publications | Wall s | Peak | RSS at return | RSS after GC | Heap at return |
+| --- | --- | --- | --- | --- | --- | --- |
+| baseline-22x20 | 12 | 142 [142-149] | 207.9 [204.5-209.5] | 194.3 [188.5-201.2] | 168.5 [129.7-172.3] | 28-45 |
+| equal-1x | 1 | 302 [297-310] | 364.4 [345.0-378.7] | 357.5 [338.4-364.5] | 205.2 [182.7-213.7] | 91-102 |
+| equal-13x | 7 | 1624 [1606-1631] | 332.7 [321.9-342.9] | 276.9 [267.0-310.7] | 218.8 [216.8-225.0] | 38-69 |
+| large-half-first | 7 | 353 [351-358] | 268.1 [257.6-283.5] | 227.9 [218.4-239.0] | 174.4 [169.4-178.4] | |
+| large-half-last | 7 | 272 [271-273] | 253.5 [244.5-256.7] | 227.7 [223.7-234.4] | 141.9 [139.2-184.0] | |
+| large-quarter-last | 7 | 301 [301-322] | 246.1 [243.6-248.3] | 217.0 [208.2-224.9] | 138.0 [134.8-149.2] | |
+| large-0.85-last | 7 | 241 [238-252] | 245.6 [240.0-254.0] | 226.8 [218.4-230.4] | 137.9 [136.4-185.8] | |
+
+### Unchanged pass and one small update
+
+| Scenario | No-change wall s | No-change peak | Update wall s | Update peak |
+| --- | --- | --- | --- | --- |
+| baseline-22x20 | 3.8 | 163.7 [146.7-166.8] | 5.3 | 180.3 [170.6-180.8] |
+| equal-1x | 3.0 | 321.9 [320.5-336.9] | 7.3 | 408.1 [402.5-409.1] |
+| equal-13x | 6.4 | 253.6 [253.5-284.7] | 7.8 | 310.0 [298.9-322.4] |
+| large-* (four scenarios) | 3.3-3.5 | 190-217 | 4.3-5.1 | 200-237 |
+
+### RSS after each completed publication (first pass, one run each)
+
+| Scenario | After publication 1, 2, ... |
+| --- | --- |
+| baseline-22x20 | 113, 145, 148, 147, 160, 177, 175, 173, 170, 186, 192, 189 |
+| equal-13x | 153, 207, 235, 248, 244, 248, 311 |
+| large-half-first | 109, 157, 166, 182, 184, 192, 218 |
+| large-0.85-last | 89, 241, 202, 210, 212, 220, 230 |
+
+JS heap at the same points stays between 13 and 100 MiB with no upward trend (raw `marks` in the data file); after `Bun.gc(true)` RSS falls 25 to 150 MiB.
+
+### Phase attribution (first pass)
+
+Summing RSS increases between consecutive readings by the phase they fall in: equal-1x gains most in `source-capture` (101-110 MiB), then `acknowledgment`, `journal` and `import`; equal-13x and baseline gain most in `journal` (84-156) and `acknowledgment` (44-158). Wall time is dominated by `journal` and `acknowledgment` in every scenario: 117 s + 181 s for equal-1x, 790 s + 815 s for equal-13x, 65 s + 65 s for baseline.
+
+### Checks (AC3)
+
+All 27 measured runs passed: the first pass committed every realm, the unchanged pass committed none and left the remote's per-ref record counts unchanged, and the update committed two realms (the touched project realm and one other; the harness does not name realms) with the rest not-needed. Each scenario's three runs ended with equal record counts per ref (`equivalentFinalRecords: true`); bytes differ by design because each fixture has its own machine identity and timestamps. The harness compares counts and layout, not bytes.
+
+## Findings
+
+1. **Not reproduced within the tested bounds.** Up to 2600 rows, 3.4 MB of source and 23 realms (12 publications), no process exceeded 410 MiB. The macOS observation (928 MiB and 2.02 GiB samples on an operational 13-publication home) is a separate observation on a different platform and home size and is not compared to these numbers.
+2. **Equal bytes, different partitioning.** Thirteen realms reach a similar or slightly lower peak than one realm (333 vs 364) but take 5.4x the wall time (1624 s vs 302 s). Journal and acknowledgment time per publication grows with the publication number (equal-13x: about 108 s for the fourth publication up to about 248 s for the seventh).
+3. **Resident memory ratchets across publications while the JS heap does not.** RSS after each completed publication climbs (baseline 113 to 189, equal-13x 153 to 311), and even the unchanged pass climbs (baseline 98 to 150). The heap stays flat, and a forced GC releases only part of it. The growth is in native or allocator-held memory, not in retained JS objects. This measurement cannot say whether it is reusable allocator slack or a native retention.
+4. **One large batch.** With 1040 rows, a single realm holding 25 to 85 percent of the rows moves the peak only within 246-268 MiB. The jump appears at the publication that contains the large realm, and the RSS after it stays near that level for the remaining publications. Publication order follows the placement plan, not the fixture's project index: in the `-last` fixtures the large realm was published second, so the `first`/`last` suffix does not control position.
+
+## Limits
+
+- One Linux host, three runs per scenario, synthetic rows with plain ASCII text (mem:c390a851 notes that plain-ASCII fixtures overstate screen speedups on real capture).
+- No scenario approaches the size of the observed home; a 2600-row thirteen-realm first pass already takes about 27 minutes, so larger shapes need a longer budget or a narrower harness.
+- Readings at phase boundaries miss intra-phase peaks; the 50 ms sampler covers them (`sampledRssMax` tracks `peak` within 1-4 MiB).
+
+## Recommendation (AC4)
+
+No production change is justified by these numbers. The smallest next measurement is attribution of the per-publication native growth (finding 3): rerun `equal-13x` with the journal and acknowledgment phases split by native consumer (SQLite page cache via its status counters, Git child processes, allocator statistics) on the same host, and add one scaled shape (for example 13 x 1000 rows) with a longer run budget to see whether RSS after each publication keeps rising linearly. Separately, the superlinear journal and acknowledgment wall time per publication (finding 2) is a candidate for its own measured issue. A threshold or optimization should wait for review of that attribution; a cross-platform regression should not be inferred from this single-host run.
