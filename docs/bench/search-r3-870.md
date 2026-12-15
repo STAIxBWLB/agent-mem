@@ -13,7 +13,7 @@ The rule set before the run required a decrease of at least 20 MiB for the curat
 | empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
 | empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
 
-**Cases above 200 MiB remain.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [streaming digest comparison](#streaming-the-projection-digest-922) below revisits that case. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
+**Large index catch-ups can still exceed 200 MiB.** The comparison above covers current indexes and a short placement history. In separate synthetic runs, [streaming the projection digest](#streaming-the-projection-digest-922) kept all ten frozen-journal opens below 200 MiB, and [paging capture candidates and grouping writes](#caller-results-under-protocol-v2) cut median broad search time by about 31%. The [19 and 26 MB catch-up experiment](#opening-a-large-unindexed-suffix-923) missed the memory target, so indexing is unchanged in 0.62.2.
 
 ### What changed
 
