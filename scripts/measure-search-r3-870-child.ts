@@ -479,9 +479,68 @@ export async function traceDecode(home: string, project: string, user: boolean) 
   return { initial, read, decoded, readMs, decodeMs, rows, bytes, retention, control };
 }
 
+// #923. Two read-only controls use the same new note segments inside index()
+// before its normal loop. Neither supplies rows to the store. The real loop
+// still verifies and commits every row and the parent checks both indexes.
+function applyProbeEdits(mode: string): string[][] {
+  const dry = mode === "decode" || mode === "verify";
+  const enter = "const db = this.options.db, touched = new Set<string>();";
+  const leave = "if (captured.commit) db.query(";
+  const scan = `
+    const ids = new Set();
+    for (const segment of captured.segments) {
+      if (!segment.bytes.length) continue;
+      if (segment.start || segment.source !== "generation") throw Error("expected new generation segments");
+      for (const line of segment.bytes.toString("utf8").split("\\n").filter(Boolean)) {
+        if (JSON.parse(line).op !== "note") throw Error("expected a synthetic note");
+        const bytes = Buffer.from(line + "\\n"), hash = digest(bytes);
+        // Match the bridge's line framing and second parse, then the store's
+        // third parse. The verify arm adds the bridge and store ID checks.
+        ${mode === "verify" ? `
+        const [row] = legacyEntries([{ ...segment, bytes, offset: bytes.length, hash }], { strict: true });
+        if (!row || canonicalJSON(row) !== line) throw Error("noncanonical fixture row");` : `
+        if (digest(bytes) !== hash) throw Error("line hash mismatch");
+        const row = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, -1)));`}
+        const { id, ...body } = JSON.parse(line);
+        if (row.id !== id${mode === "verify" ? " || entryId(body) !== id" : ""}) throw Error("fixture ID mismatch");
+        ids.add(row.id);
+        if (ids.size % 1024 === 0) sampleApply();
+      }
+    }
+    finishProbe(ids);
+  `;
+  const edits = [
+    [enter, `${enter}
+      const bytesToApply = captured.segments.reduce((n, s) => n + s.bytes.length, 0);
+      const control = { mode: ${JSON.stringify(mode)}, bytes: bytesToApply, sweeps: 0, peak: 0 };
+      const sampleApply = () => { control.peak = Math.max(control.peak, probe.memory().peak); };
+      const finishProbe = ids => {
+        if (!bytesToApply) return;
+        control.ms = performance.now() - started;
+        sampleApply();
+        control.end = retain.collect("end");
+        control.rows = ids.size;
+        probe.data.applyControl = control;
+      };
+      if (bytesToApply) control.start = retain.collect("start");
+      const started = performance.now();
+      ${dry ? `if (bytesToApply) { ${scan} }` : ""}`],
+  ];
+  if (!dry) edits.push(
+    ["touched.add(row.id);", `touched.add(row.id);
+      if (touched.size % 1024 === 0) {
+        sampleApply();
+        ${mode === "sweep" ? "Bun.gc(true); control.sweeps++;" : ""}
+      }`],
+    [leave, "finishProbe(touched); " + leave],
+  );
+  if (mode === "verify") edits.push(["import { PROMOTED_KINDS, type Entry }", "import { entryId, PROMOTED_KINDS, type Entry }"]);
+  return edits;
+}
+
 // Diagnostic arm only. Preload before the shared child's static imports. Keep
 // every read, validation and write, and fail if a timing anchor changes.
-export function traceCatchUp(root: string, retention = false) {
+export function traceCatchUp(root: string, retention = false, apply?: string) {
   const parked = retention && parkedReader();
   const lines = 'segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0))).toString("utf8").split("\\n").filter(Boolean)';
   const edits = [
@@ -528,6 +587,7 @@ export function traceCatchUp(root: string, retention = false) {
       for (const node of e.about)`],
   ];
   const prune: string[][] = [];
+  if (apply) edits.push(...applyProbeEdits(apply));
   if (retention) {
     const sql = 'this.options.db.query("SELECT line,local,public,own,legacy FROM generation_rows ORDER BY id").all()';
     edits.push(
@@ -553,7 +613,7 @@ export function traceCatchUp(root: string, retention = false) {
     if (process.env.HOME !== root || process.env.AMEM_HOME !== root + "/memory" || process.env.TMPDIR !== root)
       throw Error("catch-up probe needs the isolated benchmark home");
     const data = { rows: 0, splitMs: 0, decodeMs: 0, applyMs: 0, ftsMs: 0, maxFtsRise: 0 };
-    ${retention ? `const retain = (${census.toString()})(require("bun:jsc"), readFileSync, ${parked});
+    ${retention || apply ? `const retain = (${census.toString()})(require("bun:jsc"), readFileSync, ${parked});
       globalThis.__retention = retain;
       data.retention = retain.data;` : ""}
     function memory() {
@@ -578,7 +638,7 @@ export function traceCatchUp(root: string, retention = false) {
           if (parts.length !== 2) throw Error("catch-up timing anchor changed: " + needle);
           source = parts.join(replacement);
         }
-        return { loader: "ts", contents: "const probe = globalThis.__catchUp; ${retention ? 'const retain = globalThis.__retention;' : ''}\\n" + source };
+        return { loader: "ts", contents: "const probe = globalThis.__catchUp; ${retention || apply ? 'const retain = globalThis.__retention;' : ''}\\n" + source };
       });
     } });
   `);

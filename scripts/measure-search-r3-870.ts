@@ -485,8 +485,12 @@ async function main(): Promise<void> {
   const catchUp = process.argv[2] === "--paired-catch-up";
   const detail = process.argv[2] === "--catch-up-detail";
   const retention = process.argv.includes("--retention");
-  if (retention && !detail || detail && process.argv.slice(3).some(arg => !["--single", "--retention"].includes(arg)))
-    throw Error("use --catch-up-detail [--single] [--retention]");
+  const applyFlag = process.argv.find(arg => arg.startsWith("--apply-probe"));
+  const apply = applyFlag?.slice("--apply-probe=".length);
+  if (applyFlag && (!detail || process.argv.length !== 4 || !/^--apply-probe=(decode|verify|insert|sweep)$/.test(applyFlag)))
+    throw Error("use --catch-up-detail --apply-probe=decode|verify|insert|sweep");
+  if (retention && !detail || detail && !apply && process.argv.slice(3).some(arg => !["--single", "--retention"].includes(arg)))
+    throw Error("use --catch-up-detail [--single] [--retention] or --catch-up-detail --apply-probe=decode|verify|insert|sweep");
   const pairedSearch = process.argv.includes("--paired-search");
   const paired = process.argv.indexOf(catchUp ? "--paired-catch-up" : pairedSearch ? "--paired-search" : "--paired-construct");
   const mainDir = paired < 0 ? undefined : process.argv[paired + 1];
@@ -526,10 +530,10 @@ async function main(): Promise<void> {
     if (catchUp || detail) {
       const { measureCatchUp, traceCatchUp } = await import("./measure-search-r3-870-child.ts");
       const single = process.argv.includes("--single"), trace = detail || process.argv.includes("--trace");
-      if (trace) traceCatchUp(root, retention);
+      if (trace) traceCatchUp(root, retention, apply);
       console.log(JSON.stringify({ commit, bun: Bun.version, fixture, single, trace, detail, ...(retention ? { retention } : {}) }));
       await measureCatchUp(root, home, project, single, detail, async (stage, pair, arm, rows, bytes) => {
-        if (detail) for (const control of retention ? ["text", "parse", "hash", "serialize", "id", ""] : [""]) {
+        if (detail && !apply) for (const control of retention ? ["text", "parse", "hash", "serialize", "id", ""] : [""]) {
           const load = load1();
           const child = Bun.spawnSync([process.execPath, "--smol", import.meta.path, "--shared-child", cwd, home, "1", "0",
             stage.startsWith("user-") ? "decode-user" : "decode-project", ...(single ? ["--single"] : []),
@@ -561,6 +565,11 @@ async function main(): Promise<void> {
           rmSync(file);
           if (phases.bytes !== bytes || phases.rows !== rows || !phases.committed || !phases.ftsMs) throw Error("invalid catch-up trace");
           if (detail && (!phases.reduced || phases.prunes !== 0 || phases.snapshotRows < rows)) throw Error("missing reduction trace");
+          if (apply) {
+            const sample = phases.applyControl;
+            if (sample?.mode !== apply || sample.rows !== rows || sample.bytes !== bytes || sample.sweeps !== (apply === "sweep" ? Math.floor(rows / 1024) : 0)
+              || !sample.start?.heap || !sample.end?.heap || !sample.end.beforeRss || !sample.peak || !sample.ms) throw Error("incomplete apply probe");
+          }
           if (retention) {
             const r = phases.retention;
             if (!r?.live.committed || !r.live.overlap || !r.live.settled || r.touched !== rows || r.prefixBytes !== bytes || r.suffixBytes !== bytes
