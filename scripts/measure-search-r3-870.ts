@@ -482,6 +482,8 @@ async function main(): Promise<void> {
     throw Error("--capture-phases supports only the capture matrix and optional --smoke");
   const probe = process.argv.includes("--curated-probe");
   const catchUp = process.argv[2] === "--paired-catch-up";
+  const detail = process.argv[2] === "--catch-up-detail";
+  if (detail && process.argv.slice(3).some(arg => arg !== "--single")) throw Error("use --catch-up-detail [--single]");
   const pairedSearch = process.argv.includes("--paired-search");
   const paired = process.argv.indexOf(catchUp ? "--paired-catch-up" : pairedSearch ? "--paired-search" : "--paired-construct");
   const mainDir = paired < 0 ? undefined : process.argv[paired + 1];
@@ -492,7 +494,7 @@ async function main(): Promise<void> {
   const mainScript = mainDir && resolve(mainDir, "scripts/measure-search-r3-870.ts");
   if (mainScript && (realPath(mainScript) === realPath(fileURLToPath(import.meta.url)) || !readFileSync(mainScript).equals(readFileSync(fileURLToPath(import.meta.url)))))
     throw Error("use the same benchmark script in two separate package directories");
-  const commit = currentCommit(), smoke = probe || pairedSearch || catchUp || process.argv.includes("--smoke"), runs = 3;
+  const commit = currentCommit(), smoke = probe || pairedSearch || catchUp || detail || process.argv.includes("--smoke"), runs = 3;
   const scripts = [fileURLToPath(import.meta.url)];
   if (pairedCapture) {
     if (process.argv.length !== (smoke ? 6 : 5) || (smoke && process.argv[5] !== "--smoke"))
@@ -509,7 +511,7 @@ async function main(): Promise<void> {
   try {
     if (capturePhases || pairedCapture) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock, pairedCapture);
     const journalOnly = constructPhases || (!!mainScript && !pairedSearch && !catchUp) || process.argv.includes("--journal-only");
-    const history = probe || pairedSearch || catchUp || journalOnly || process.argv.includes("--history");
+    const history = probe || pairedSearch || catchUp || detail || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
     const fixture = seedCaptureRows(home, projects, counts, capturePhases || pairedCapture ? captureClock - 60_000 : undefined);
@@ -518,15 +520,25 @@ async function main(): Promise<void> {
       const sizes = [fixture.databaseBytes, ...fixture.largeDatabaseBytes], targets = [2500, 764, 570, 216];
       if (sizes.some((bytes, i) => Math.abs(bytes / (targets[i]! * 1_000_000) - 1) > 0.05)) throw Error("fixture size outside 5% tolerance");
     }
-    if (catchUp && mainScript) {
+    if (catchUp || detail) {
       const { measureCatchUp, traceCatchUp } = await import("./measure-search-r3-870-child.ts");
-      const single = process.argv.includes("--single"), trace = process.argv.includes("--trace");
+      const single = process.argv.includes("--single"), trace = detail || process.argv.includes("--trace");
       if (trace) traceCatchUp(root);
-      console.log(JSON.stringify({ commit, bun: Bun.version, fixture, single, trace }));
-      await measureCatchUp(root, home, project, single, async (stage, pair, arm, rows, bytes) => {
+      console.log(JSON.stringify({ commit, bun: Bun.version, fixture, single, trace, detail }));
+      await measureCatchUp(root, home, project, single, detail, async (stage, pair, arm, rows, bytes) => {
+        if (detail) {
+          const load = load1();
+          const child = Bun.spawnSync([process.execPath, "--smol", import.meta.path, "--shared-child", cwd, home, "1", "0",
+            stage.startsWith("user-") ? "decode-user" : "decode-project", ...(single ? ["--single"] : [])],
+            { cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe" });
+          if (!child.success) throw Error(child.stderr.toString().slice(-600));
+          const decodeOnly = JSON.parse(child.stdout.toString());
+          if (decodeOnly.rows !== rows || decodeOnly.bytes !== bytes) throw Error("decode control size mismatch");
+          console.log(JSON.stringify({ stage, load, decodeOnly }));
+        }
         rmSync(join(home, "metrics.jsonl"), { force: true });
         const instrument = trace && arm === "head" && stage.endsWith("-catch-up"), load = load1();
-        const session = await runSharedGroup(cwd, home, root, 1, idleMs, "empty", arm === "main" ? mainScript : import.meta.path, instrument);
+        const session = await runSharedGroup(cwd, home, root, 1, idleMs, "empty", arm === "main" ? mainScript! : import.meta.path, instrument);
         const metrics = readMetrics(home), call = session.calls[0];
         const metric = (kind: MetricSample["kind"], tool: string) => {
           const samples = metrics.filter(row => row.kind === kind && row.tool === tool), row = samples[0];
@@ -542,6 +554,7 @@ async function main(): Promise<void> {
           phases = JSON.parse(readFileSync(file, "utf8"));
           rmSync(file);
           if (phases.bytes !== bytes || phases.rows !== rows || !phases.committed || !phases.ftsMs) throw Error("invalid catch-up trace");
+          if (detail && (!phases.reduced || phases.prunes !== 0 || phases.snapshotRows < rows)) throw Error("missing reduction trace");
         }
         console.log(JSON.stringify({ stage, pair, arm, rows, bytes, load, construct: metric("mcp-phase", "construct"),
           search: metric("search", "amem_search"), ...call, phases }));
@@ -641,7 +654,10 @@ if (process.argv[2] === "--shared-child") {
     || process.env.AMEM_HOME !== home || process.env.TMPDIR !== root || !root.includes("/amem-search-r3-870-")) {
     throw Error("shared child needs the isolated benchmark home");
   }
-  if (first === "trace") {
+  if (first === "decode-project" || first === "decode-user") {
+    const { traceDecode } = await import("./measure-search-r3-870-child.ts");
+    console.log(JSON.stringify(traceDecode(home, memoryProjectKey(cwd), first === "decode-user")));
+  } else if (first === "trace") {
     const { traceHistory } = await import("./measure-search-r3-870-child.ts");
     traceHistory(home, memoryProjectKey(cwd));
   } else await runSharedChild(cwd, home, Number(runs), Number(idleMs), first === "curated" ? first : labels.find(label => label === first));

@@ -1,11 +1,11 @@
 // Fixture coordinator for --history and opt-in capture timing for #924.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SegmentReader } from "../src/memory/bridge.ts";
+import { legacyEntries, SegmentReader } from "../src/memory/bridge.ts";
 import { GenerationIndex } from "../src/memory/generation-index.ts";
 import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -277,27 +277,34 @@ function counted(file: string, table: "entries" | "refs") {
   finally { db.close(); }
 }
 
-export async function measureCatchUp(root: string, home: string, project: string, single: boolean,
+export async function measureCatchUp(root: string, home: string, project: string, single: boolean, detail: boolean,
   sample: (stage: string, pair: number, arm: "main" | "head", rows: number, bytes: number) => Promise<void>) {
   await activateFixture(root, home);
   const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
   if (!store) throw Error("missing fixture project");
   try { store.readPage({ project, query: "r3emptyneedle", limit: 256, order: "id" }); }
   finally { store.close(); }
-  for (const increment of [false, true]) for (const user of [false, true]) {
+  for (const increment of detail ? [false] : [false, true]) for (const user of [false, true]) {
     const dir = user ? join(home, "user") : shardDir(home, project), scope = user ? "user" : "project";
     const index = join(dir, indexFileName(true)), search = join(dir, searchFileName());
     let expected = counted(index, "entries");
     const run = async (stage: string, rows: number, bytes: number) => {
       expected += rows;
+      const check = () => {
+        if (counted(index, "entries") !== expected || counted(search, "refs") !== expected)
+          throw Error("catch-up row count mismatch");
+      };
+      if (detail) {
+        await sample(scope + "-" + stage, 1, "head", rows, bytes);
+        return check();
+      }
       const restore = saveIndexes(root, dir);
       for (let pair = 1; pair <= 5; pair++) {
         const order = pair % 2 ? ["main", "head"] as const : ["head", "main"] as const;
         for (const arm of order) {
           restore();
           await sample(scope + "-" + stage, pair, arm, rows, bytes);
-          if (counted(index, "entries") !== expected || counted(search, "refs") !== expected)
-            throw Error("catch-up row count mismatch");
+          check();
         }
       }
     };
@@ -309,9 +316,38 @@ export async function measureCatchUp(root: string, home: string, project: string
       const logs = addSegments(dir, project, user, false, single);
       if (logs.bytes !== (user ? 26_083_645 : 19_035_370)) throw Error("unexpected suffix size");
       await run("catch-up", logs.rows, logs.bytes);
-      await run("indexed", 0, 0);
+      if (!detail) await run("indexed", 0, 0);
     }
   }
+}
+
+// Independent note-only control. Retain the same SegmentReader and captured
+// bytes, do the tagged line validation and canonicalization, never open SQLite.
+export function traceDecode(home: string, project: string, user: boolean) {
+  const dir = user ? join(home, "user") : shardDir(home, project);
+  const reader = new SegmentReader(), peak = () => processPeakRssKB()! / 1024;
+  const initial = peak(), start = performance.now();
+  const segments = Array.from({ length: process.argv.includes("--single") ? 1 : 36 }, (_, i) => {
+    const path = "log/" + writer(user, i) + ".jsonl";
+    return { ...reader.read(join(dir, path)), source: "generation", path, local: false };
+  });
+  const readMs = performance.now() - start, read = peak(), decodeStart = performance.now();
+  let rows = 0, bytes = 0;
+  for (const segment of segments) {
+    bytes += segment.bytes.length;
+    for (const line of segment.bytes.toString("utf8").split("\n").filter(Boolean)) {
+      if (JSON.parse(line).op !== "note") throw Error("expected synthetic notes");
+      const data = Buffer.from(line + "\n"), hash = createHash("sha256").update(data).digest("hex");
+      const row = legacyEntries([{ ...segment, bytes: data, offset: data.length, hash }], { strict: true })[0];
+      if (!row || canonicalJSON(row) !== line) throw Error("invalid fixture note");
+      rows++;
+    }
+  }
+  const decodeMs = performance.now() - decodeStart, decoded = peak();
+  const metrics = reader.metrics();
+  if (!initial || !read || !decoded || metrics.bytesRead !== 2 * bytes || metrics.bytesHashed !== bytes)
+    throw Error("unexpected decode control");
+  return { initial, read, decoded, readMs, decodeMs, rows, bytes };
 }
 
 // Diagnostic arm only. Preload before the shared child's static imports. Keep
@@ -337,6 +373,14 @@ export function traceCatchUp(root: string) {
     ["touched.add(row.id);", `touched.add(row.id);
       probe.data.applyMs += performance.now() - apply;
       if (++probe.data.rows % 512 === 0) probe.observe("apply");`],
+    ["const snapshot = this.snapshot(false);", `probe.data.applied = probe.memory();
+      const beforeSnapshot = performance.now(), snapshot = this.snapshot(false);
+      probe.data.snapshotMs = performance.now() - beforeSnapshot;
+      probe.data.snapshot = probe.memory(); probe.data.snapshotRows = snapshot.rows.length;`],
+    ["const reduced = reducePruneRows(prunes, snapshot, this.profile.generation!);", `const beforeReduce = performance.now();
+      const reduced = reducePruneRows(prunes, snapshot, this.profile.generation!);
+      probe.data.reduceMs = performance.now() - beforeReduce;
+      probe.data.reduced = probe.memory(); probe.data.prunes = prunes.length;`],
     ["this.index(input); return true; }).immediate();", `this.index(input);
       probe.data.indexed = probe.memory(); probe.commit = performance.now(); return true; }).immediate();
       if (committed) { probe.data.commitMs = performance.now() - probe.commit; probe.data.committed = probe.memory(); }`],
