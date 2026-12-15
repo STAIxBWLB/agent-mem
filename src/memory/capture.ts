@@ -201,6 +201,11 @@ export function addAttributionColumns(db: Database, beforeAlter?: (column: strin
 interface RawRow { id: number; at: string; project: string; agent: string; event: string; tool: string | null; paths: string; status: string | null; excerpt: string; bytes: number; session?: string | null; subagent?: number | null }
 const toRow = (r: RawRow): CaptureRow => ({ id: r.id, at: r.at, project: r.project, agent: r.agent, event: r.event, tool: r.tool, paths: JSON.parse(r.paths) as string[], status: r.status, excerpt: r.excerpt, ...captureAttribution(r) });
 
+/** Owned by a single exhaustive search. Never retain IDs on a store or session. */
+export interface CaptureSearchWindow {
+  pending?: { store: CaptureStore; match: string; after: number; version: number; changes: number; ids: number[] };
+}
+
 export class CaptureStore {
   readonly dir: string;
   /** Highest Record or summary row committed by this instance, including capture-spool replay; no cache I/O in the store. */
@@ -872,7 +877,7 @@ export class CaptureStore {
   }
 
   /** Exact-project, bounded body pages; MCP screens before filling its public candidate window. */
-  readPage(window: ReadWindow & { query?: string; match?: "substring" }): { rows: CaptureRow[]; next?: ReadRef; engine?: "fts5" | "substring" } {
+  readPage(window: ReadWindow & { query?: string; match?: "substring" }, search?: CaptureSearchWindow): { rows: CaptureRow[]; next?: ReadRef; engine?: "fts5" | "substring" } {
     this.checkReadBinding();
     const { columns, where, bind } = readWindowSql(window, "id", "integer");
     if (this.recentReadIds) {
@@ -881,6 +886,32 @@ export class CaptureStore {
     }
     if (window.query !== undefined) this.prepareBriefSummaryIndex();
     const engine = window.query === undefined ? undefined : window.match !== "substring" && this.ensureMcpFts() ? "fts5" : "substring";
+    if (search && engine === "fts5" && window.order === "id" && window.query !== undefined) {
+      const match = ftsTerms(window.query);
+      if (!match) return { rows: [], engine };
+      const after = Number(window.after?.id ?? 0);
+      // Pin main before checking external and same-connection writes. End the snapshot
+      // before the caller awaits policy, even when more IDs remain in the window.
+      const page = this.db.transaction(() => {
+        const { changes } = this.db.query("SELECT total_changes() AS changes, (SELECT id FROM main.rows LIMIT 1) AS pin").get() as { changes: number };
+        const { data_version: version } = this.db.query("PRAGMA main.data_version").get() as { data_version: number };
+        let pending = search.pending;
+        if (!pending?.ids.length || pending.store !== this || pending.match !== match || pending.after !== after
+          || pending.version !== version || pending.changes !== changes) {
+          const ids = this.db.query("SELECT rowid AS id FROM mcp_fts WHERE mcp_fts MATCH ? AND rowid > ? ORDER BY rowid LIMIT 8192")
+            .all(match, after) as { id: number }[];
+          pending = search.pending = { store: this, match, after, version, changes, ids: ids.map(row => row.id) };
+          if (!ids.length) return { rows: [] };
+        }
+        const ids = pending.ids.splice(0, window.limit);
+        const rows = this.db.query(`SELECT rows.* FROM rows WHERE ${where.join(" AND ")} AND id IN (SELECT value FROM json_each(?)) ORDER BY id`)
+          .all(...bind, JSON.stringify(ids)) as RawRow[];
+        // Project and time filters can empty a slice. Only an empty MATCH ends the scan.
+        const last = pending.after = ids[ids.length - 1]!;
+        return { rows: rows.map(toRow), next: { position: last, id: String(last), at: rows.at(-1)?.at ?? "" } };
+      }).deferred();
+      return { ...page, engine };
+    }
     const plan = captureReadPlan(window, engine, where, bind);
     if (!plan) return { rows: [], engine };
     const rows = this.db.query(`SELECT rows.*, ${columns} FROM ${plan.from} WHERE ${where.join(" AND ")} ORDER BY ${plan.order} LIMIT ?`)

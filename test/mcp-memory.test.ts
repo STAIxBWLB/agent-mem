@@ -1,5 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { fstatSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "../src/mcp-bounds.ts";
@@ -8,7 +9,8 @@ import { readMemoryUse } from "../src/memory/use-telemetry.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
-import { CaptureStore } from "../src/memory/capture.ts";
+import { CaptureStore, type CaptureSearchWindow } from "../src/memory/capture.ts";
+import { ScreenedSearchIndex, setFts5AvailableForTest } from "../src/memory/search-fts.ts";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -184,8 +186,6 @@ test("work-state read screens materialized views before closed-item filtering", 
 });
 
 for (const fallback of [false, true]) test(`search explanation keeps policy screening before selection (${fallback ? "substring" : "FTS"})`, async () => {
-  const { setSystemTime } = await import("bun:test");
-  const { setFts5AvailableForTest } = await import("../src/memory/search-fts.ts");
   const { MCP_TOOLS } = await import("../src/mcp.ts");
   setSystemTime(new Date());
   let mcp: ReturnType<typeof createMemoryMcp> | undefined;
@@ -208,3 +208,188 @@ for (const fallback of [false, true]) test(`search explanation keeps policy scre
     expect((MCP_TOOLS.find(tool => tool.name === "amem_search")!.inputSchema as any).properties.explain).toEqual({ type: "boolean" });
   } finally { mcp?.close(); setFts5AvailableForTest(undefined); setSystemTime(); }
 });
+
+// Synthetic rows use production FTS triggers. Access the actual connection to
+// distinguish same-handle writes (total_changes) from external commits (data_version).
+const captureDb = (capture: CaptureStore) => (capture as unknown as { db: Database }).db;
+function seedRows(capture: CaptureStore, count: number, excerpt = "needle") {
+  const db = captureDb(capture), instant = new Date().toISOString();
+  const insert = db.query("INSERT INTO rows (at, project, agent, event, paths, excerpt, bytes) VALUES (?, ?, 'test', 'tool', '[]', ?, ?)");
+  db.transaction(() => {
+    for (let i = 0; i < count; i++) insert.run(instant, capture.key, excerpt, Buffer.byteLength(excerpt));
+  })();
+}
+
+for (const external of [false, true]) test(`capture window resumes after a consumed slice on ${external ? "external" : "same-connection"} writes`, () => {
+  const f = fixture(); f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  const writer = external ? new Database(join(capture.dir, "capture.db")) : captureDb(capture);
+  try {
+    seedRows(capture, 7);
+    writer.run("UPDATE rows SET excerpt='unrelated' WHERE id=4");
+    const request = { project: f.project, query: "needle", order: "id" as const, limit: 2 };
+    const search: CaptureSearchWindow = {};
+    const first = capture.readPage(request, search);
+    expect(first.rows.map(row => row.id)).toEqual([1, 2]);
+    expect(search.pending?.ids).toEqual([3, 5, 6, 7]);
+    expect(captureDb(capture).inTransaction).toBe(false);
+    writer.run("UPDATE rows SET excerpt='unrelated' WHERE id=3");
+    writer.run("UPDATE rows SET excerpt='needle added' WHERE id=4");
+    writer.run("DELETE FROM rows WHERE id=5");
+    writer.run("UPDATE rows SET excerpt='needle changed' WHERE id=6");
+    const second = capture.readPage({ ...request, after: first.next }, search);
+    expect(second.rows.map(row => [row.id, row.excerpt])).toEqual([[4, "needle added"], [6, "needle changed"]]);
+    const third = capture.readPage({ ...request, after: second.next }, search);
+    expect(third.rows.map(row => row.id)).toEqual([7]);
+    writer.run("INSERT INTO rows (at, project, agent, event, paths, excerpt, bytes) SELECT at, project, agent, event, paths, excerpt, bytes FROM rows WHERE id=7");
+    const last = capture.readPage({ ...request, after: third.next }, search);
+    expect(last.rows.map(row => row.id)).toEqual([8]);
+    expect(capture.readPage({ ...request, after: last.next }, search).next).toBeUndefined();
+  } finally { if (external) writer.close(); capture.close(); }
+});
+
+test("capture window belongs to one store and crosses a whole window of filtered pages", () => {
+  const a = fixture(), b = fixture(); a.store.close(); b.store.close();
+  const first = new CaptureStore({ home: a.root, project: a.project }), second = new CaptureStore({ home: b.root, project: b.project });
+  try {
+    seedRows(first, 8193); seedRows(second, 8193);
+    captureDb(first).run("UPDATE rows SET excerpt='unrelated' WHERE id=257");
+    captureDb(second).run("UPDATE rows SET excerpt='unrelated' WHERE id=258");
+    const request = { project: a.project, query: "needle", order: "id" as const, limit: 256 };
+    const search: CaptureSearchWindow = {};
+    const page = first.readPage(request, search);
+    expect(search.pending?.ids).toHaveLength(8192 - 256);
+    const switched = second.readPage({ ...request, after: page.next }, search);
+    expect(switched.rows.slice(0, 2).map(row => row.id)).toEqual([257, 259]);
+    captureDb(second).run("UPDATE rows SET project='other', excerpt='needle' WHERE id<=4096");
+    captureDb(second).run("UPDATE rows SET at='2000-01-01T00:00:00Z' WHERE id BETWEEN 4097 AND 8192");
+    const filtered = { ...request, since: "2001-01-01T00:00:00Z" };
+    const expected = second.readPage(filtered);
+    expect(expected.rows.map(row => row.id)).toEqual([8193]);
+    const fresh: CaptureSearchWindow = {};
+    let slice = second.readPage(filtered, fresh);
+    for (let i = 0; i < 32; i++) {
+      expect(slice.rows).toHaveLength(0);
+      expect(slice.next?.position).toBe((i + 1) * 256);
+      slice = second.readPage({ ...filtered, after: slice.next }, fresh);
+    }
+    expect(slice).toEqual(expected);
+  } finally { first.close(); second.close(); }
+}, 20_000);
+
+for (const fallback of [false, true]) test(`bounded screened search matches exhaustive pages with ties and late hits (${fallback ? "substring" : "FTS"})`, async () => {
+  const f = fixture(), now = new Date();
+  setSystemTime(now);
+  const original = CaptureStore.prototype.readPage;
+  const append = ScreenedSearchIndex.prototype.append;
+  let mcp: ReturnType<typeof createMemoryMcp> | undefined;
+  try {
+    for (const word of ["one", "two"]) f.note("needle " + word, f.project, ["task:project-a#924"]);
+    f.store.close();
+    const capture = new CaptureStore({ home: f.root, project: f.project });
+    try {
+      seedRows(capture, 256, "needle old");
+      seedRows(capture, 512, "needle needle needle denied");
+      seedRows(capture, 300, "needle " + "public ".repeat(395));
+      seedRows(capture, 1, "needle late");
+      const db = captureDb(capture);
+      db.run("UPDATE rows SET at='2000-01-01T00:00:00Z' WHERE id <= 256");
+      db.run("UPDATE rows SET session='abcdefabcdefabcd' WHERE id IN (1000,1001)");
+      db.run("UPDATE rows SET event='Recap' WHERE id=1069");
+    } finally { capture.close(); }
+    setFts5AvailableForTest(fallback ? false : undefined);
+    let screened: number[] = [];
+    mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project, boundSearchResults: true, policy: { host: { screen: async value => {
+      const row = value as { id: number; excerpt?: string };
+      if (row.excerpt) screened.push(row.id);
+      return !row.excerpt?.includes("denied");
+    } } } });
+    const request = { query: "needle", since: "2001-01-01T00:00:00Z", explain: true, limit: 100 };
+    // Reference: the original exhaustive query and one TEMP commit per page.
+    CaptureStore.prototype.readPage = function(window) { return original.call(this, window); };
+    ScreenedSearchIndex.prototype.append = function(rows) { append.call(this, rows); this.finish(); };
+    const expected = await mcp.tools.amem_search(request);
+    const ids = screened;
+    expect(ids).toEqual(Array.from({ length: 813 }, (_, i) => i + 257));
+    CaptureStore.prototype.readPage = original;
+    ScreenedSearchIndex.prototype.append = append;
+    screened = [];
+    const actual = await mcp.tools.amem_search(request) as { engine: string; truncated?: true; hits: {
+      capture?: { id: number; session?: string }; folded?: number; score: number; scoreDetails: { finalScore: number } }[] };
+    expect(screened).toEqual(ids);
+    expect(JSON.stringify(actual)).toBe(JSON.stringify(expected));
+    expect(actual.engine).toBe(fallback ? "substring" : "fts5");
+    expect(actual.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(actual))).toBeLessThanOrEqual(MCP_RESULT_BYTES);
+    expect(actual.hits.some(hit => hit.folded === 1)).toBe(true);
+    expect(actual.hits.some(hit => hit.capture?.id === 1069)).toBe(true);
+    expect(actual.hits.filter(hit => hit.capture?.session)).toHaveLength(1);
+    expect(actual.hits.every(hit => hit.scoreDetails.finalScore === hit.score && (!hit.capture || hit.capture.id > 768))).toBe(true);
+    expect(new Set(actual.hits.map(hit => hit.score)).size).toBeLessThan(actual.hits.length);
+  } finally {
+    CaptureStore.prototype.readPage = original; ScreenedSearchIndex.prototype.append = append;
+    mcp?.close(); setFts5AvailableForTest(undefined); setSystemTime();
+  }
+}, 20_000);
+
+test("policy narrowing and withdrawal during a TEMP group cannot release an earlier result", async () => {
+  const f = fixture(); f.store.close();
+  const capture = new CaptureStore({ home: f.root, project: f.project });
+  try { seedRows(capture, 514, "needle " + "public ".repeat(400)); } finally { capture.close(); }
+  const unlinked = () => {
+    const files = new Set<number>();
+    for (let fd = 0; fd < 1024; fd++) try {
+      const stat = fstatSync(fd);
+      if (stat.isFile() && !stat.nlink) files.add(stat.ino);
+    } catch { /* Unused descriptor. */ }
+    return files;
+  };
+  let mode = "wide", allowed = true, revision = 0, open = false, calls = 0;
+  let temp: Database | undefined, spilled: number[] = [];
+  const append = ScreenedSearchIndex.prototype.append, best = ScreenedSearchIndex.prototype.best;
+  let rankingInTransaction = false;
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.base, project: f.project, allowed: () => allowed,
+    policyVersion: () => String(revision), policy: { host: { screen: async value => {
+      const row = value as { id: number; excerpt?: string };
+      if (!row.excerpt) return true;
+      calls++;
+      if (row.id === 513) {
+        if (mode === "narrowing") revision++;
+        if (mode === "withdraw") {
+          open = temp!.inTransaction;
+          spilled = [...unlinked()].filter(id => !before.has(id));
+          allowed = false;
+          throw Error("private policy failure");
+        }
+      }
+      return mode !== "narrow" || row.id === 514;
+    } } } });
+  const request = { query: "needle", limit: 1 }, before = unlinked();
+  try {
+    ScreenedSearchIndex.prototype.append = function(rows) {
+      temp = (this as unknown as { db: Database }).db;
+      append.call(this, rows);
+    };
+    ScreenedSearchIndex.prototype.best = function(...args) {
+      rankingInTransaction ||= temp!.inTransaction;
+      return best.apply(this, args);
+    };
+    expect(await mcp.tools.amem_search(request)).toMatchObject({ hits: [{ capture: { id: 1 } }] });
+    mode = "narrow"; revision++;
+    expect(await mcp.tools.amem_search(request)).toMatchObject({ hits: [{ capture: { id: 514 } }] });
+    expect(rankingInTransaction).toBe(false);
+    mode = "narrowing";
+    await expect(mcp.tools.amem_search(request)).rejects.toThrow();
+    mode = "withdraw"; calls = 0;
+    await expect(mcp.tools.amem_search(request)).rejects.toThrow();
+    expect(calls).toBe(513);
+    expect(open).toBe(true);
+    expect(() => temp!.query("SELECT 1").get()).toThrow();
+    if (process.platform === "linux" || process.platform === "darwin") expect(spilled.length).toBeGreaterThan(0);
+    const after = unlinked();
+    expect(spilled.some(id => after.has(id))).toBe(false);
+  } finally {
+    ScreenedSearchIndex.prototype.append = append; ScreenedSearchIndex.prototype.best = best;
+    mcp.close();
+  }
+}, 20_000);

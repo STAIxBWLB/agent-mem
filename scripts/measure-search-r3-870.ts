@@ -1,5 +1,6 @@
 // Synthetic #870 investigation only. Run on the remote Linux development host; never point this at a live memory home.
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
@@ -17,7 +18,13 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { CapturePhases } from "./measure-search-r3-870-child.ts";
 
+const capturePhases = process.argv.includes("--capture-phases");
+const pairedCapture = process.argv[2] === "--paired-capture";
+const captureClock = Date.parse("2026-12-15T00:00:00Z");
+const preload = (root: string) => capturePhases || pairedCapture ? ["--preload", join(root, "capture-probe.ts")] : [];
+const digest = (result: unknown) => createHash("sha256").update(JSON.stringify(result)).digest("hex");
 const BROAD_QUERY = "r3broadneedle";
 const SELECTIVE_QUERY = "r3selectiveneedle";
 const EMPTY_QUERY = "r3emptyneedle";
@@ -59,12 +66,27 @@ function searchSummary(rows: readonly MetricSample[]) {
   const samples = rows.filter(row => row.kind === "search" && row.tool === "amem_search");
   return { samples: samples.length, p95WallMs: metricP95(samples, "wallMs"), p95RssMB: metricP95(samples, "rssMB"), maxRssMB: metricMax(samples, "rssMB"), peakRaised: samples.filter(row => row.peakRaised === true).length };
 }
-type Call = { label: QueryLabel; searchMs: number; hits: number; responsePeakMiB: number };
+type Call = { label: QueryLabel; searchMs: number; hits: number; responsePeakMiB: number; phases?: CapturePhases; digest?: string; maxIdleMs?: number };
 type Session = { observations?: unknown; startupMs: number; idle: ReturnType<typeof processRss>; calls: Call[] };
 
 function order(run: number) {
   const first = run % labels.length;
   return [...labels.slice(first), ...labels.slice(0, first)];
+}
+
+function attachPhases(root: string, session: Session, matches: Record<typeof labels[number], number>, shared: boolean) {
+  const file = join(root, "capture-times.json");
+  const rows = JSON.parse(readFileSync(file, "utf8")) as CapturePhases[];
+  rmSync(file);
+  if (rows.length !== session.calls.length) throw Error("capture timing count mismatch");
+  for (const [index, call] of session.calls.entries()) {
+    const row = rows[index]!;
+    if (call.label === "curated" || row.candidates !== matches[call.label] || row.screened !== row.candidates
+      || row.appended !== row.candidates || call.hits !== (row.candidates ? 20 : 0)
+      || row.constructs !== Number(!shared || index === 0 || index === labels.length)
+      || Object.values(row).some(value => !Number.isFinite(value) || value < 0)) throw Error("unexpected capture phase counts");
+    call.phases = row;
+  }
 }
 
 function summarize(sessions: Session[], metrics: MetricSample[], runs: number) {
@@ -75,10 +97,12 @@ function summarize(sessions: Session[], metrics: MetricSample[], runs: number) {
   const samples = calls.map((call, index) => {
     const sample = searches[index]!;
     if (sample.rssMB === undefined || !Number.isFinite(sample.rssMB)) throw Error("missing completed search RSS");
-    return { ...call, searchPeakMiB: round(sample.rssMB), peakRaised: sample.peakRaised, shared: sample.shared === true };
+    return { ...call, ...(capturePhases ? { toolMs: round(sample.wallMs!) } : {}),
+      searchPeakMiB: round(sample.rssMB), peakRaised: sample.peakRaised, shared: sample.shared === true };
   });
   return {
     samples,
+    ...(capturePhases ? { medianMs: Object.fromEntries(labels.map(label => [label, round(median(samples.filter(row => row.label === label).map(row => row.searchMs)))])) } : {}),
     p95Ms: Object.fromEntries(labels.map(label => [label, p95(samples.filter(row => row.label === label).map(row => row.searchMs))])),
     startupP95Ms: p95(sessions.map(session => session.startupMs)),
     idleRssP95MiB: p95(sessions.map(session => session.idle.rssMB)),
@@ -146,8 +170,7 @@ async function seedPlacementHome(home: string, cwd: string, projects: readonly s
   if (memoryProjectKey(cwd) !== projects[0]) throw Error("synthetic project binding changed");
 }
 
-function seedCaptureRows(home: string, projects: readonly string[], counts: readonly number[]) {
-  const now = Date.now() - 60_000;
+function seedCaptureRows(home: string, projects: readonly string[], counts: readonly number[], now = Date.now() - 60_000) {
   const databaseSizes: number[] = [];
   const padding = " Compare the stored project records and retrieval results after refreshing the session index.".repeat(24);
   const matches: Record<typeof labels[number], number> = { broad: 0, selective: 0, empty: 0 };
@@ -203,20 +226,25 @@ function processRss(pid: number) {
   return { rssMB: mib(read("VmRSS")), peakMB: mib(read("VmHWM")) };
 }
 
-async function runFreshStdio(cwd: string, home: string, root: string, project: string, label: QueryLabel, idleMs: number): Promise<Session> {
-  const started = performance.now(), cmd = [process.execPath, "--smol", join(import.meta.dir, "../bin/amem.js"), "mcp"];
-  const child = Bun.spawn(cmd, { cwd, env: allowedEnv(home, root), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
-  const stderr = new Response(child.stderr).text(), reader = child.stdout.getReader(), decoder = new TextDecoder();
-  let buffer = "", sequence = 0;
-  const nextLine = async () => {
+function lines(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  let buffer = "";
+  return async () => {
     for (;;) {
       const end = buffer.indexOf("\n");
       if (end >= 0) { const line = buffer.slice(0, end); buffer = buffer.slice(end + 1); return line; }
       const chunk = await reader.read();
-      if (chunk.done) throw Error("fresh stdio MCP ended before its response");
+      if (chunk.done) throw Error("MCP child ended before its response");
       buffer += decoder.decode(chunk.value, { stream: true });
     }
   };
+}
+
+async function runFreshStdio(cwd: string, home: string, root: string, project: string, label: QueryLabel, idleMs: number, script = import.meta.path): Promise<Session> {
+  const started = performance.now(), cmd = [process.execPath, "--smol", ...preload(root), resolve(script, "../../bin/amem.js"), "mcp"];
+  const child = Bun.spawn(cmd, { cwd, env: allowedEnv(home, root), stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const stderr = new Response(child.stderr).text(), nextLine = lines(child.stdout);
+  let sequence = 0;
   const request = async (method: string, params: unknown) => {
     const id = ++sequence;
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n"); child.stdin.flush();
@@ -233,24 +261,24 @@ async function runFreshStdio(cwd: string, home: string, root: string, project: s
     const searchStarted = performance.now();
     const reply = await request("tools/call", { name: "amem_search", arguments: { query: queryText[label], limit: 20 } });
     const searchMs = round(performance.now() - searchStarted), responsePeakMiB = processRss(child.pid).peakMB;
-    if (reply.isError === true || !Array.isArray(reply.content)) throw Error("fresh stdio search failed");
+    if (reply.isError === true || !Array.isArray(reply.content))
+      throw Error(JSON.stringify(reply).includes("read_busy") ? "fresh stdio read_busy" : "fresh stdio search failed");
     const text = (reply.content as { type: string; text?: string }[]).find(row => row.type === "text")?.text;
     if (typeof text !== "string") throw Error("fresh stdio search response had no result text");
     const payload = JSON.parse(text);
     const hits = queryRows(payload, label, project);
     await Bun.sleep(50); // Give the asynchronous telemetry writer time to drain before EOF.
-    return { startupMs: round(startupMs), idle, calls: [{ label, searchMs, hits, responsePeakMiB }] };
+    return { startupMs: round(startupMs), idle, calls: [{ label, searchMs, hits, responsePeakMiB, ...(pairedCapture ? { digest: digest(payload) } : {}) }] };
   } finally {
     child.stdin.end();
     const exitCode = await child.exited;
     await stderr;
     if (exitCode !== 0) throw Error(`fresh stdio process exited ${exitCode}`);
-    reader.releaseLock();
   }
 }
 
 async function runSharedGroup(cwd: string, home: string, root: string, runs: number, idleMs: number, first?: QueryLabel, script = fileURLToPath(import.meta.url)) {
-  const child = Bun.spawn([process.execPath, "--smol", script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
+  const child = Bun.spawn([process.execPath, "--smol", ...preload(root), script, "--shared-child", cwd, home, String(runs), String(idleMs), ...(first ? [first] : []), ...(process.argv.includes("--curated-probe") ? ["--curated-probe"] : [])], {
     cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -270,13 +298,44 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
   const idle = processRss(process.pid), calls: Call[] = [];
   const project = memoryProjectKey(cwd);
   try {
-    for (let run = 0; run < runs; run++) {
-      for (const label of first ? [first] : order(run)) {
-        const started = performance.now();
-        const response = await backend.tools.amem_search!({ query: queryText[label], limit: 20 }, contexts[run % 2] as never);
-        const searchMs = round(performance.now() - started), responsePeakMiB = processRss(process.pid).peakMB;
-        calls.push({ label, searchMs, responsePeakMiB, hits: queryRows(response, label, project) });
+    const call = async (label: QueryLabel, run: number, ended?: Map<number, number>) => {
+      const started = performance.now();
+      const response = await backend.tools.amem_search!({ query: queryText[label], limit: 20 }, contexts[run % 2] as never);
+      const finish = performance.now();
+      ended?.set(run % 2, finish);
+      const searchMs = round(finish - started), responsePeakMiB = processRss(process.pid).peakMB;
+      return { label, searchMs, responsePeakMiB, hits: queryRows(response, label, project),
+        ...(ended ? { digest: digest(response) } : {}) };
+    };
+    if (process.argv.includes("--stream")) {
+      // Check both contexts, including the one idle during its sibling's call.
+      const last = new Map<number, number>();
+      let maxIdleMs = 0;
+      const checkIdle = () => {
+        const now = performance.now();
+        for (const ended of last.values()) maxIdleMs = Math.max(maxIdleMs, now - ended);
+        if (maxIdleMs >= 60_000) throw Error("shared capture context reached the idle limit");
+      };
+      const measured = async (label: QueryLabel, run: number) => {
+        checkIdle();
+        last.delete(run % 2);
+        const sample = await call(label, run, last);
+        checkIdle();
+        return { ...sample, maxIdleMs: round(maxIdleMs) };
+      };
+      for (const context of [0, 1]) await measured("empty", context);
+      console.log("ready");
+      for await (const line of console) {
+        if (!line) continue; // Bun emits an empty line at EOF after a trailing newline.
+        const [run, name] = line.split(" "), label = labels.find(item => item === name);
+        if (!label || !Number.isSafeInteger(Number(run))) throw Error("invalid paired capture request");
+        console.log(JSON.stringify(await measured(label, Number(run))));
       }
+      checkIdle();
+      return;
+    }
+    for (let run = 0; run < runs; run++) {
+      for (const label of first ? [first] : order(run)) calls.push(await call(label, run));
     }
     await Bun.sleep(200);
     console.log(JSON.stringify({ startupMs: round(ready), idle, calls, observations }));
@@ -340,8 +399,78 @@ async function measureSearchPairs(label: "curated" | "empty", cwd: string, home:
   console.log(JSON.stringify({ label, pairs: count, main: summary(samples.main), head: summary(samples.head) }));
 }
 
+// One shared backend per three-round block. Its handles close before the next arm opens.
+function sharedArm(script: string, cwd: string, home: string, root: string) {
+  const child = Bun.spawn([process.execPath, "--smol", ...preload(root), script, "--shared-child", cwd, home, "1", "100", "--stream"], {
+    cwd, env: allowedEnv(home, root), stdin: "pipe", stdout: "pipe", stderr: "inherit",
+  });
+  const next = lines(child.stdout);
+  return {
+    ready: async () => { if (await next() !== "ready") throw Error("shared process did not initialize"); },
+    call: async (run: number, label: QueryLabel) => {
+      child.stdin.write(`${run} ${label}\n`); child.stdin.flush();
+      return JSON.parse(await next()) as Call;
+    },
+    close: async () => {
+      child.stdin.end();
+      if (await child.exited !== 0) throw Error("shared process failed");
+    },
+  };
+}
+
+async function measureCapturePairs(cwd: string, home: string, root: string, project: string, scripts: string[], smoke: boolean) {
+  const arms = ["tag", "paging", "both"];
+  const reference = new Map<string, string>();
+  const queries = (run: number) => run < 9 ? order(run) : (run % 2 ? order(1) : order(2)).filter(label => label !== "broad");
+  const rounds = smoke ? 3 : 18;
+  for (const locked of [false, true]) {
+    const release = locked ? acquireMutation(join(home, "user"), home) : undefined;
+    if (locked && !release) throw Error("could not hold synthetic user lock");
+    try {
+      for (const mode of ["shared", "stdio"]) {
+        console.log(JSON.stringify({ mode, locked, start: load1() }));
+        const record = async (i: number, run: number, label: QueryLabel, child?: ReturnType<typeof sharedArm>) => {
+          const arm = arms[i]!, round = run + 1;
+          try {
+            const sample = child ? await child.call(run, label)
+              : (await runFreshStdio(cwd, home, root, project, label, 100, scripts[i])).calls[0]!;
+            if (!sample.digest || sample.label !== label || sample.hits !== (label === "empty" ? 0 : 20)
+              || !Number.isFinite(sample.searchMs) || !Number.isFinite(sample.responsePeakMiB)
+              || (child && !Number.isFinite(sample.maxIdleMs))) throw Error("incomplete caller sample");
+            if (!reference.has(label)) reference.set(label, sample.digest);
+            if (sample.digest !== reference.get(label)) throw Error("ordered result differs from baseline");
+            console.log(JSON.stringify({ mode, locked, round, arm, label, ms: sample.searchMs, peakMiB: sample.responsePeakMiB,
+              hits: sample.hits, maxIdleMs: sample.maxIdleMs }));
+          } catch (error) {
+            console.error(JSON.stringify({ mode, locked, round, arm, label, failed: true }));
+            throw error;
+          }
+        };
+        if (mode === "shared") {
+          for (let block = 0; block < rounds / 3; block++) for (let offset = 0; offset < 3; offset++) {
+            const i = (block + offset) % 3, child = sharedArm(scripts[i]!, cwd, home, root);
+            try {
+              await child.ready();
+              for (let run = block * 3; run < block * 3 + 3; run++) {
+                for (const label of queries(run)) await record(i, run, label, child);
+              }
+            } finally { await child.close(); }
+          }
+        } else {
+          for (let run = 0; run < rounds; run++) for (const label of queries(run)) {
+            for (let offset = 0; offset < 3; offset++) await record((run + offset) % 3, run, label);
+          }
+        }
+        console.log(JSON.stringify({ mode, locked, end: load1() }));
+      }
+    } finally { release?.(); }
+  }
+}
+
 async function main(): Promise<void> {
   if (process.platform !== "linux") throw Error("Run #870's full memory measurement on the remote Linux development host.");
+  if (capturePhases && process.argv.slice(2).some(arg => arg !== "--capture-phases" && arg !== "--smoke"))
+    throw Error("--capture-phases supports only the capture matrix and optional --smoke");
   const probe = process.argv.includes("--curated-probe");
   const pairedSearch = process.argv.includes("--paired-search");
   const paired = process.argv.indexOf(pairedSearch ? "--paired-search" : "--paired-construct");
@@ -352,21 +481,35 @@ async function main(): Promise<void> {
   if (mainScript && (realPath(mainScript) === realPath(fileURLToPath(import.meta.url)) || !readFileSync(mainScript).equals(readFileSync(fileURLToPath(import.meta.url)))))
     throw Error("use the same benchmark script in two separate package directories");
   const commit = currentCommit(), smoke = probe || pairedSearch || process.argv.includes("--smoke"), runs = 3;
+  const scripts = [fileURLToPath(import.meta.url)];
+  if (pairedCapture) {
+    if (process.argv.length !== (smoke ? 6 : 5) || (smoke && process.argv[5] !== "--smoke"))
+      throw Error("use --paired-capture <tag package> <paging package> [--smoke]");
+    scripts.unshift(...process.argv.slice(3, 5).map(dir => resolve(dir, "scripts/measure-search-r3-870.ts")));
+    if (new Set(scripts.map(script => realPath(script))).size !== 3
+      || scripts.some(script => !readFileSync(script).equals(readFileSync(import.meta.path)))) throw Error("use three separate packages with the same driver");
+  }
   const shardCount = smoke ? 8 : 242, totalRows = smoke ? 12_800 : 879_000, idleMs = smoke ? 20 : 100;
   const counts = rowCounts(totalRows, shardCount, smoke), root = mkdtempSync(join(tmpdir(), "amem-search-r3-870-")), cwd = join(root, "project"), home = join(root, "memory");
   Object.assign(process.env, allowedEnv(home, root));
   mkdirSync(cwd, { recursive: true });
   const project = memoryProjectKey(cwd), projects = [project, ...Array.from({ length: shardCount - 1 }, (_, index) => `example.test/search-r3/project-${String(index + 1).padStart(3, "0")}`)];
   try {
+    if (capturePhases || pairedCapture) (await import("./measure-search-r3-870-child.ts")).writeCaptureProbe(root, captureClock, pairedCapture);
     const journalOnly = (!!mainScript && !pairedSearch) || process.argv.includes("--journal-only");
     const history = probe || pairedSearch || journalOnly || process.argv.includes("--history");
     if (history) await seedShards(home, [project]);
     else await seedPlacementHome(home, cwd, projects);
-    const fixture = seedCaptureRows(home, projects, counts);
+    const fixture = seedCaptureRows(home, projects, counts, capturePhases || pairedCapture ? captureClock - 60_000 : undefined);
     console.error(JSON.stringify({ fixture }));
     if (!smoke) {
       const sizes = [fixture.databaseBytes, ...fixture.largeDatabaseBytes], targets = [2500, 764, 570, 216];
       if (sizes.some((bytes, i) => Math.abs(bytes / (targets[i]! * 1_000_000) - 1) > 0.05)) throw Error("fixture size outside 5% tolerance");
+    }
+    if (pairedCapture) {
+      console.log(JSON.stringify({ commit, bun: Bun.version, captureClock, fixture, protocol: 2 }));
+      await measureCapturePairs(cwd, home, root, project, scripts, smoke);
+      return;
     }
     if (history) {
       const { measureHistory } = await import("./measure-search-r3-870-child.ts");
@@ -416,16 +559,19 @@ async function main(): Promise<void> {
         for (const mode of ["warm-shared", "fresh-stdio"] as const) {
           const scenario = `${mode}-${contention ? "contended" : "clear"}`, load1Start = load1();
           const sessions: Session[] = [], metrics: MetricSample[] = [];
+          const collect = (session: Session) => {
+            if (capturePhases) attachPhases(root, session, fixture.matches, mode === "warm-shared");
+            sessions.push(session);
+            metrics.push(...readMetrics(home));
+          };
           rmSync(metricsFile, { force: true });
           if (mode === "warm-shared") {
-            sessions.push(await runSharedGroup(cwd, home, root, runs, idleMs));
-            metrics.push(...readMetrics(home));
+            collect(await runSharedGroup(cwd, home, root, runs, idleMs));
           } else {
             for (let run = 0; run < runs; run++) {
               for (const label of order(run)) {
                 rmSync(metricsFile, { force: true }); // Avoid mixing child processes or trimming phase rows.
-                sessions.push(await runFreshStdio(cwd, home, root, project, label, idleMs));
-                metrics.push(...readMetrics(home));
+                collect(await runFreshStdio(cwd, home, root, project, label, idleMs));
               }
             }
           }
@@ -434,7 +580,8 @@ async function main(): Promise<void> {
         }
       } finally { release?.(); }
     }
-    console.log(JSON.stringify({ issue: 870, commit, bun: Bun.version, r3PeakBudgetMiB: 200,
+    console.log(JSON.stringify({ issue: capturePhases ? 924 : 870, commit, bun: Bun.version, r3PeakBudgetMiB: 200,
+      ...(capturePhases ? { captureClock } : {}),
       fixture: { ...fixture, projectRealms: shardCount, userRealm: 1, largeProjectRows: counts.slice(0, 3) }, runsPerQuery: runs,
       phases: ["startup", "idle", "construct", "recall-prepare", "completed amem_search"], groups }, null, 2));
   } finally { rmSync(root, { recursive: true, force: true }); }

@@ -408,6 +408,281 @@ The table gives caller wall time in ms as p95 (min-max). The first call on a new
 | Shared, locked | 16944.03 (16570.19-16944.03) | 329.71 (299.55-329.71) | 15.26 (12.84-15.26) |
 | Stdio, locked | 16989.95 (16583.79-16989.95) | 322.80 (320.14-322.80) | 22.98 (21.41-22.98) |
 
+## Capture latency protocol (#924)
+
+The [protocol v2 caller results](#caller-results-under-protocol-v2) decide which changes to retain. The following baselines and component measurements document how the candidates were chosen.
+
+Use the 879,000-row capture fixture above on one Linux host with Bun 1.4.4. Run the original matrix at `v0.62.1` first. Then measure the same source with phase timers in disposable benchmark children. The timers add work to every candidate. Use the instrumented run to locate costs and the original run to describe caller latency.
+
+The comparison protocol was revised after stage 1 and before the first feasibility run. Use **3 paired rounds for broad and 15 each for selective and empty** in each scenario. The first two shared clear empty medians were 12.12 and 14.71 ms. Three samples gave too little precision for a 10% margin. Alternate which revision goes first. Use one synthetic corpus and the same scoring instant on both sides. Rotate broad/selective/empty, selective/empty/broad and empty/broad/selective, then alternate the two remaining queries. Use fresh stdio processes and shared contexts alternating A and B. Hold the user mutation lock throughout each locked scenario. Retain all samples. Nearest-rank p95 is the maximum for both sample counts.
+
+The milestone requires the broad median to fall by at least 30% in **each** clear scenario. Neither the selective nor the empty median may rise by more than 10% in either clear scenario. Each process peak must stay below 200 MiB. Report locked results separately. Compare ordered responses against exhaustive screening before evaluating a candidate. Keep these thresholds fixed.
+
+### Tagged baseline
+
+On 2026-12-15 the broad query took about 16 seconds at the median in both clear scenarios. The largest response-time peak was 118.52 MiB. This measures the generated ASCII corpus only. Its text distribution and screening costs can differ from those of a working memory home.
+
+The unmodified driver ran at `v0.62.1` (`11789deba6cd40f50d052946e134b3abfd88a821`) on Linux x86_64 with Bun 1.4.4. The 242 capture databases totaled 2,483,871,744 bytes. The largest held 248,000 rows. The three queries matched 248,000, 6,200 and zero candidates and returned 20, 20 and zero hits. The one-minute host load at scenario boundaries ranged from 2.87 to 3.45. No live home was used.
+
+Each row reports three observations in round order. Time runs from the caller's search request to its return. Shared calls include context construction on first use. Each fresh stdio call starts after initialization and 100 ms idle. Peak is the process `VmHWM` reading at the response, in MiB. It includes earlier work in that process. The shared readings sometimes decreased between calls, so the table preserves the readings as observed and uses their maximum without assigning increases to individual calls.
+
+| Scenario | Query | Caller ms, rounds 1 / 2 / 3 | Median ms | p95 ms | Peak MiB, rounds 1 / 2 / 3 | Max MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16195.26 / 16026.24 / 15810.56 | 16026.24 | 16195.26 | 94.30 / 105.97 / 110.85 | 110.85 |
+| Shared, clear | selective | 299.15 / 320.76 / 298.99 | 299.15 | 320.76 | 103.89 / 109.56 / 116.80 | 116.80 |
+| Shared, clear | empty | 12.09 / 12.12 / 19.36 | 12.12 | 19.36 | 104.46 / 109.70 / 106.57 | 109.70 |
+| Stdio, clear | broad | 15905.32 / 16031.60 / 15982.24 | 15982.24 | 16031.60 | 114.69 / 118.52 / 118.11 | 118.52 |
+| Stdio, clear | selective | 321.11 / 318.82 / 313.09 | 318.82 | 321.11 | 106.40 / 107.58 / 105.86 | 107.58 |
+| Stdio, clear | empty | 23.43 / 23.47 / 22.52 | 23.43 | 23.47 | 65.71 / 66.14 / 65.38 | 66.14 |
+| Shared, locked | broad | 16118.05 / 15957.24 / 15992.06 | 15992.06 | 16118.05 | 97.08 / 106.51 / 108.57 | 108.57 |
+| Shared, locked | selective | 307.32 / 316.32 / 303.97 | 307.32 | 316.32 | 101.97 / 111.51 / 114.93 | 114.93 |
+| Shared, locked | empty | 14.01 / 12.08 / 14.89 | 14.01 | 14.89 | 102.41 / 111.98 / 106.51 | 111.98 |
+| Stdio, locked | broad | 15976.19 / 15978.45 / 15971.66 | 15976.19 | 15978.45 | 112.90 / 112.70 / 114.93 | 114.93 |
+| Stdio, locked | selective | 314.73 / 317.38 / 318.52 | 317.38 | 318.52 | 108.19 / 107.54 / 107.04 | 108.19 |
+| Stdio, locked | empty | 20.49 / 22.40 / 22.18 | 22.18 | 22.40 | 65.51 / 66.01 / 65.30 | 66.01 |
+
+The largest observed peak was below 200 MiB in all four scenarios. A 30% reduction relative to these clear medians would require about 11.22 s shared and 11.19 s stdio. The latency decision requires a paired candidate run.
+
+### Capture phase measurements
+
+**Candidate reads and policy checks together account for about 69% of the broad tool time.** The two clear scenarios spent 5.42-5.46 s reading candidates, 5.55-5.67 s on policy and 3.29-3.37 s inserting screened rows into SQLite TEMP. The two ranking passes together took about 1.5 s. The largest measured inner encoding time was 0.107 ms.
+
+The phase driver at `a5336de8a1e57e106c769d926a96ce34ff33b886` and the tag share `src/` tree `5d63a3cb0ae70877e8012873cb97dd9bde14d619`. The second run used the same host and runtime, with a fresh synthetic home of the same sizes. One-minute load ranged from 3.58 to 4.53 at scenario boundaries. The scoring clock was 2026-12-15 00:00 UTC. Generated capture times start one minute earlier. The original driver used its normal wall clock. The two runs are independent baselines.
+
+Every broad call read 970 pages including the final empty page, screened all 248,000 candidates and appended all of them in 969 batches. Selective calls read 26 pages and screened and appended 6,200 rows in 25 batches. Empty calls read one page and appended nothing. All 36 calls returned the expected hit counts. The child wrote durations and counts on exit in the disposable fixture. The production telemetry format and memory home received no phase records from the probe.
+
+- **Read** covers capture lookup, FTS5 page reads and row conversion. **Policy** sums elapsed time awaiting the per-row screen in `permittedRows`, excluding the query check.
+- **Append** covers `ScreenedSearchIndex.append`. **Best** covers the first ranked window. **Groups** covers the weighted capture fill, including session grouping. **Encode** times the inner JSON byte accounting in `boundedSearchResult`. Transport framing and network costs are outside that timer.
+- **Tool** is the completed `amem_search` telemetry span. It includes recall preparation, guards, batch assembly, task folding and cleanup as well as the timed phases. **Build** measures `createMemoryMcp` separately. It runs before the stdio request and within the first shared request for each context. A zero build time means the context was reused.
+
+Each row summarizes three calls. All durations are milliseconds. The phase and tool columns show independent medians. The peak column shows the maximum observed process peak at response in MiB.
+
+| Scenario | Query | Caller median | Caller p95 | Peak | Tool | Read | Policy | Append | Best | Groups | Encode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16212.47 | 16484.97 | 120.51 | 16163.12 | 5460.81 | 5674.28 | 3289.87 | 561.03 | 996.48 | 0.060 |
+| Shared, clear | selective | 320.28 | 339.84 | 120.51 | 320.23 | 29.06 | 155.85 | 69.42 | 13.36 | 24.82 | 0.027 |
+| Shared, clear | empty | 14.71 | 17.17 | 120.51 | 14.68 | 0.44 | 0.00 | 0.00 | 0.12 | 0.00 | 0.007 |
+| Stdio, clear | broad | 15989.66 | 16243.37 | 119.97 | 15988.24 | 5415.85 | 5553.21 | 3368.36 | 534.14 | 954.57 | 0.099 |
+| Stdio, clear | selective | 325.78 | 330.58 | 103.91 | 324.42 | 30.92 | 156.69 | 69.67 | 13.78 | 25.10 | 0.072 |
+| Stdio, clear | empty | 25.47 | 25.84 | 66.84 | 24.30 | 2.80 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Shared, locked | broad | 16103.33 | 16152.55 | 120.18 | 16103.29 | 5409.79 | 5551.74 | 3286.83 | 533.94 | 963.68 | 0.054 |
+| Shared, locked | selective | 317.97 | 321.24 | 120.18 | 312.49 | 29.61 | 155.25 | 67.22 | 13.04 | 24.13 | 0.023 |
+| Shared, locked | empty | 12.39 | 15.09 | 120.18 | 12.36 | 0.34 | 0.00 | 0.00 | 0.11 | 0.00 | 0.005 |
+| Stdio, locked | broad | 16088.76 | 16594.51 | 118.11 | 16087.21 | 5478.59 | 5549.72 | 3392.20 | 538.98 | 951.43 | 0.096 |
+| Stdio, locked | selective | 323.95 | 326.10 | 103.40 | 322.60 | 29.60 | 153.52 | 70.71 | 13.74 | 25.13 | 0.070 |
+| Stdio, locked | empty | 25.37 | 25.48 | 66.47 | 24.16 | 2.72 | 0.00 | 0.00 | 0.18 | 0.00 | 0.045 |
+
+### Capture phase samples
+
+Query numbers indicate the round. Units are milliseconds except for the response peak in MiB.
+
+| Scenario | Query | Caller | Peak | Build | Tool | Read | Policy | Append | Best | Groups | Encode |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shared, clear | broad 1 | 16212.47 | 102.32 | 47.95 | 16163.12 | 5461.71 | 5674.28 | 3289.87 | 528.21 | 942.05 | 0.107 |
+| Shared, clear | broad 2 | 16484.97 | 120.51 | 0.00 | 16484.93 | 5460.81 | 5722.25 | 3487.78 | 563.13 | 1006.25 | 0.060 |
+| Shared, clear | broad 3 | 16067.43 | 120.51 | 0.00 | 16067.40 | 5388.61 | 5599.04 | 3275.27 | 561.03 | 996.48 | 0.038 |
+| Shared, clear | selective 1 | 320.28 | 106.11 | 0.00 | 320.23 | 29.06 | 161.38 | 69.18 | 13.36 | 25.06 | 0.029 |
+| Shared, clear | selective 2 | 339.84 | 115.36 | 19.15 | 320.43 | 32.39 | 155.85 | 72.41 | 13.43 | 24.82 | 0.027 |
+| Shared, clear | selective 3 | 300.94 | 120.51 | 0.00 | 300.90 | 25.89 | 147.41 | 69.42 | 13.18 | 23.74 | 0.026 |
+| Shared, clear | empty 1 | 13.42 | 106.89 | 0.00 | 13.39 | 0.44 | 0.00 | 0.00 | 0.12 | 0.00 | 0.005 |
+| Shared, clear | empty 2 | 14.71 | 114.44 | 0.00 | 14.68 | 0.40 | 0.00 | 0.00 | 0.10 | 0.00 | 0.008 |
+| Shared, clear | empty 3 | 17.17 | 120.51 | 0.00 | 17.11 | 0.54 | 0.00 | 0.00 | 0.12 | 0.00 | 0.007 |
+| Stdio, clear | broad 1 | 16243.37 | 119.97 | 43.90 | 16241.79 | 5437.84 | 5560.62 | 3497.45 | 539.10 | 954.57 | 0.096 |
+| Stdio, clear | broad 2 | 15989.66 | 116.99 | 45.69 | 15988.24 | 5411.24 | 5553.21 | 3288.75 | 534.14 | 956.41 | 0.099 |
+| Stdio, clear | broad 3 | 15985.66 | 118.23 | 44.75 | 15983.96 | 5415.85 | 5479.41 | 3368.36 | 528.37 | 943.57 | 0.103 |
+| Stdio, clear | selective 1 | 330.58 | 102.84 | 46.97 | 329.15 | 31.95 | 157.02 | 69.67 | 14.86 | 26.03 | 0.075 |
+| Stdio, clear | selective 2 | 325.78 | 102.62 | 44.59 | 324.42 | 29.89 | 156.69 | 69.85 | 13.78 | 25.10 | 0.072 |
+| Stdio, clear | selective 3 | 320.18 | 103.91 | 46.74 | 318.71 | 30.92 | 156.40 | 66.92 | 13.70 | 25.00 | 0.068 |
+| Stdio, clear | empty 1 | 25.34 | 66.84 | 43.28 | 24.15 | 2.74 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Stdio, clear | empty 2 | 25.84 | 66.21 | 45.77 | 24.64 | 2.80 | 0.00 | 0.00 | 0.18 | 0.00 | 0.046 |
+| Stdio, clear | empty 3 | 25.47 | 65.99 | 43.53 | 24.30 | 3.03 | 0.00 | 0.00 | 0.17 | 0.00 | 0.046 |
+| Shared, locked | broad 1 | 16039.61 | 102.75 | 44.87 | 15993.36 | 5423.47 | 5551.74 | 3270.79 | 533.39 | 963.68 | 0.094 |
+| Shared, locked | broad 2 | 16152.55 | 120.18 | 0.00 | 16152.52 | 5407.92 | 5533.52 | 3479.44 | 533.94 | 957.17 | 0.039 |
+| Shared, locked | broad 3 | 16103.33 | 120.18 | 0.00 | 16103.29 | 5409.79 | 5640.39 | 3286.83 | 543.42 | 964.21 | 0.054 |
+| Shared, locked | selective 1 | 312.53 | 102.75 | 0.00 | 312.49 | 29.61 | 158.30 | 67.22 | 13.04 | 24.13 | 0.023 |
+| Shared, locked | selective 2 | 317.97 | 111.45 | 16.99 | 300.75 | 28.12 | 151.29 | 66.39 | 12.54 | 23.64 | 0.022 |
+| Shared, locked | selective 3 | 321.24 | 120.18 | 0.00 | 321.19 | 30.62 | 155.25 | 70.87 | 14.31 | 25.74 | 0.027 |
+| Shared, locked | empty 1 | 12.39 | 102.75 | 0.00 | 12.36 | 0.34 | 0.00 | 0.00 | 0.11 | 0.00 | 0.004 |
+| Shared, locked | empty 2 | 12.11 | 112.20 | 0.00 | 12.09 | 0.33 | 0.00 | 0.00 | 0.09 | 0.00 | 0.005 |
+| Shared, locked | empty 3 | 15.09 | 120.18 | 0.00 | 15.05 | 0.50 | 0.00 | 0.00 | 0.11 | 0.00 | 0.005 |
+| Stdio, locked | broad 1 | 16594.51 | 114.86 | 46.04 | 16593.00 | 5481.68 | 5687.56 | 3663.44 | 543.11 | 965.84 | 0.095 |
+| Stdio, locked | broad 2 | 16063.05 | 118.02 | 45.91 | 16061.05 | 5478.59 | 5549.72 | 3295.33 | 534.19 | 950.20 | 0.096 |
+| Stdio, locked | broad 3 | 16088.76 | 118.11 | 43.34 | 16087.21 | 5408.35 | 5548.78 | 3392.20 | 538.98 | 951.43 | 0.105 |
+| Stdio, locked | selective 1 | 326.10 | 103.40 | 44.16 | 324.70 | 30.98 | 154.82 | 72.02 | 13.74 | 25.31 | 0.070 |
+| Stdio, locked | selective 2 | 323.95 | 102.37 | 44.82 | 322.60 | 28.85 | 153.52 | 70.71 | 13.93 | 25.13 | 0.072 |
+| Stdio, locked | selective 3 | 319.95 | 102.22 | 45.37 | 318.59 | 29.60 | 153.09 | 68.65 | 13.61 | 24.90 | 0.068 |
+| Stdio, locked | empty 1 | 25.48 | 66.08 | 45.47 | 24.23 | 2.77 | 0.00 | 0.00 | 0.18 | 0.00 | 0.054 |
+| Stdio, locked | empty 2 | 25.37 | 66.47 | 45.66 | 24.16 | 2.72 | 0.00 | 0.00 | 0.18 | 0.00 | 0.045 |
+| Stdio, locked | empty 3 | 24.26 | 65.77 | 45.21 | 23.12 | 2.71 | 0.00 | 0.00 | 0.17 | 0.00 | 0.044 |
+
+### Stage 2 feasibility protocol
+
+The broad scan had 40 times as many candidates as the selective scan, yet its median read time was 175-188 times higher in the clear scenarios. This points to repeated FTS5 page work as a hypothesis. The read timer also covers row fetching and conversion, so it cannot isolate the cause. Ranking accounts for about 9-10% of broad tool time. A ranking change alone cannot deliver the proposed 30% reduction.
+
+Use a fresh isolated child for each component sample on the same synthetic home. Pair the original read and append with each alternative using the counts and alternating order above. Include a broad diagnostic with 256 IDs per MATCH to separate lookup, body fetch and conversion at the original page size. Test the 8,192-ID window and the 32-batch TEMP commit independently. Keep 256 bodies per page and 256 rows per append. Compare both ordered rank passes and the bounded response, and measure process peaks and TEMP storage. Project read-only, append-only and combined savings from paired phase differences against the stage 1 caller medians. These projections cannot establish an end-to-end pass. If only the combination reaches the target, stop for a scope decision.
+
+Any production paging plan must preserve these conditions.
+
+- Bind the window to one search call and one `CaptureStore`. Discard it when `currentCapture()` returns another instance. Neither a store nor a shared session retains pending IDs between searches.
+- Read `data_version` and `total_changes()` in the same read transaction as the bodies. Discard pending IDs on a change and resume after the last consumed body page, never after the end of a prefetched window. Finish the transaction before a policy await.
+- A short or empty body page can have more IDs behind it. Stop only on an empty ID window. Check for later appends after the final consumed page.
+- Keep `checkReadBinding` on every page, including pending purge and alias checks. Preserve project and since filters, the guard after each policy await, exhaustive screening, both rank passes, score explanations, grouping and byte limits. Leave the substring fallback and chronological readers unchanged.
+
+The clear read phase occupies about 34% of tool time. A read-only improvement would have to remove roughly 89% of that cost to meet the proposed target on its own. Check the feasibility first and keep the decision open until a paired run and the exhaustive differential tests.
+
+### Stage 2 results
+
+**Only the combined projection reaches 30% in both clear scenarios.** Reading 8,192 IDs at a time projects a 28.54-28.62% reduction in caller time. Grouping TEMP commits alone projects 3.40-3.41%. Together they project 31.87-31.96%, with one of the three rounds below 30%. Stage 2 measured each component separately. The scope of #924 was then expanded to allow testing both together.
+
+The [102 component samples and query plans](search-924-feasibility.json) come from `0a814fd36f2253a267c73a4f20ea58a673ffd0e8` after the protocol commit `42ef409`. This used the same tagged source tree, synthetic fixture sizes, Linux host, Bun version and scoring instant as the phase run. One-minute load was 4.32 at the start and 4.43 at the end. Each sample used a fresh `--smol` process calling the shared backend once, without a mutation lock. A preload substituted the measured functions in memory in that child only.
+
+- **control** uses the original joined query and one TEMP commit per append.
+- **split** separates ID-only MATCH from primary-key body retrieval, both limited to 256 rows. This isolates the cost of repeated MATCH at the original page size.
+- **window** raises the ID limit to 8,192. Both split and window keep the 256-body limit, check the store instance and read both revisions with the bodies in one transaction per page. The read transaction ends before screening.
+- **batch** keeps the joined query and groups 32 calls to `ScreenedSearchIndex.append` per TEMP transaction, committing the remainder at the known fixture count. Only the disposable index holds a transaction across policy awaits. A production implementation would need to finish on scan completion and handle early exit without knowing the count.
+
+All samples matched the first control for their query on ordered candidate IDs per page, both ordered rank passes including scores, and the bounded JSON response. The driver compared digests in memory. Every candidate passed policy on this synthetic ASCII corpus. Denied rows, changing policy or bindings, concurrent mutation and fallback still need differential tests.
+
+Times are medians in ms. Rank includes both passes. Peak is the largest Linux `VmHWM` in MiB after the call and close. All 102 peaks were below 200 MiB.
+
+| Query | Mode | Calls | Read | Append | Rank | Peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| broad | control | 3 | 5412.033 | 3691.276 | 1492.469 | 98.059 |
+| broad | split | 3 | 5477.294 | 3490.006 | 1509.529 | 95.895 |
+| broad | window | 3 | 840.944 | 3303.826 | 1484.009 | 95.242 |
+| broad | batch | 3 | 5399.587 | 3157.923 | 1469.732 | 96.742 |
+| selective | control | 15 | 29.549 | 70.982 | 38.142 | 95.348 |
+| selective | window | 15 | 28.168 | 71.117 | 38.077 | 94.637 |
+| selective | batch | 15 | 30.303 | 63.023 | 38.181 | 94.461 |
+| empty | control | 15 | 2.907 | 0.000 | 0.168 | 56.234 |
+| empty | window | 15 | 2.927 | 0.000 | 0.174 | 56.848 |
+| empty | batch | 15 | 2.935 | 0.000 | 0.173 | 56.641 |
+
+#### Broad reads by cursor position
+
+With 256 IDs per query, the MATCH median grew from 1,003 to 1,439 ms per quarter while body retrieval stayed near 120 ms. Across a full scan the median MATCH cost fell from 4,862.910 ms for 970 probes to 209.066 ms for 32 probes with the larger window. The window spent 491.629 ms fetching bodies, 64.930 ms converting them, 2.106 ms in `currentCapture()` and 6.216 ms checking revisions. At 840.944 ms for 248,000 candidates the full read took 3.39 microseconds per row, above the roughly 2.5-2.6 needed for reads alone.
+
+The quarter is determined by the number of bodies consumed at the start of each page. A window's entire MATCH cost goes to its first page. Counts include the final empty probe. The remaining columns give independent medians in ms. The enclosing read also includes binding checks, transaction setup and completion, argument preparation, first-use plan inspection and ID digest work. Median columns need not sum to the full read median.
+
+| Mode | Quarter | Pages | ID probes | Joined | MATCH | Body | Convert | currentCapture | Revisions |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| control | 1 | 243 | 0 | 1117.447 | - | - | 16.978 | 1.747 | - |
+| control | 2 | 242 | 0 | 1244.431 | - | - | 16.506 | 0.097 | - |
+| control | 3 | 242 | 0 | 1389.238 | - | - | 16.767 | 0.096 | - |
+| control | 4 | 243 | 0 | 1549.065 | - | - | 16.346 | 0.093 | - |
+| split | 1 | 243 | 243 | - | 1002.512 | 120.555 | 16.842 | 1.770 | 1.990 |
+| split | 2 | 242 | 242 | - | 1136.117 | 120.187 | 16.933 | 0.083 | 1.446 |
+| split | 3 | 242 | 242 | - | 1285.355 | 117.651 | 17.615 | 0.086 | 1.413 |
+| split | 4 | 243 | 243 | - | 1438.926 | 118.960 | 17.134 | 0.096 | 1.466 |
+| window | 1 | 243 | 8 | - | 45.131 | 122.270 | 16.622 | 1.822 | 2.031 |
+| window | 2 | 242 | 8 | - | 50.069 | 120.334 | 16.318 | 0.087 | 1.408 |
+| window | 3 | 242 | 7 | - | 47.778 | 124.050 | 15.598 | 0.086 | 1.372 |
+| window | 4 | 243 | 9 | - | 65.218 | 120.781 | 15.634 | 0.088 | 1.448 |
+
+`EXPLAIN QUERY PLAN` showed `SCAN mcp_fts VIRTUAL TABLE INDEX 64:M1` on the first joined page and `64:M1>` on subsequent pages, followed by an integer primary-key lookup on `rows`. The ID query used only `64:M1>`. Body retrieval used the integer primary key and two `json_each` lists for IDs and projects. No plan showed a temporary sort. The measurements locate the growing cost in repeated MATCH calls. They do not identify which internal FTS5 operations repeat.
+
+#### TEMP writes
+
+Grouping 969 broad appends into 31 commits reduced final distinct `temp.docs_idx` segment IDs from 19 to 13. Final segment counts cannot establish a flush on each commit. Logical TEMP allocation grew from 222,827 to 223,322 pages of 4,096 bytes (870.418 to 872.352 MiB). Both used file-backed TEMP, a 2,048 KiB cache and a 495-page spill threshold. Each broad child had two new unlinked mode-0600 files before close and none left afterward.
+
+#### Projected caller times
+
+For each round subtract the window read from the control read and the batch append from the control append. Use the median of each paired saving, and for both use the median of their within-round sums. Subtract these from the tagged caller median, holding policy, ranking and all other phases fixed. This assumes independent effects and the same absolute savings across transports and lock states. A negative percentage means a slowdown.
+
+| Broad savings in ms | Round 1 | Round 2 | Round 3 | Median |
+| --- | ---: | ---: | ---: | ---: |
+| Read | 4562.468 | 4595.669 | 4574.166 | 4574.166 |
+| Append | 544.952 | -17.970 | 738.961 | 544.952 |
+| Both | 5107.420 | 4577.699 | 5313.127 | 5107.420 |
+
+The second round shows how much the projection depends on variable append savings. Including the paired change in ranking time after batching raises the median combined saving to 5,142.542 ms (32.09% shared and 32.18% stdio, clear). It leaves the scope decision unchanged.
+
+**Clear projections** give ms and percent saved. The small-query deltas use 15 paired component rounds each, applied to the original three-call medians. The projected changes are within the 10% limit. The comparison protocol still requires paired caller measurements.
+
+| Scenario | Query | Tagged ms | Read only | Append only | Both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Shared, clear | broad | 16026.24 | 11452.074 (28.54%) | 15481.288 (3.40%) | 10918.820 (31.87%) |
+| Shared, clear | selective | 299.15 | 297.321 (0.61%) | 291.627 (2.51%) | 289.178 (3.33%) |
+| Shared, clear | empty | 12.12 | 12.138 (-0.15%) | 12.120 (0.00%) | 12.138 (-0.15%) |
+| Stdio, clear | broad | 15982.24 | 11408.074 (28.62%) | 15437.288 (3.41%) | 10874.820 (31.96%) |
+| Stdio, clear | selective | 318.82 | 316.991 (0.57%) | 311.297 (2.36%) | 308.848 (3.13%) |
+| Stdio, clear | empty | 23.43 | 23.448 (-0.08%) | 23.430 (0.00%) | 23.448 (-0.08%) |
+
+**Locked projections** apply the same deltas to the separately measured locked baselines. Stage 2 collected no new locked timings.
+
+| Scenario | Query | Tagged ms | Read only | Append only | Both |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Shared, locked | broad | 15992.06 | 11417.894 (28.60%) | 15447.108 (3.41%) | 10884.640 (31.94%) |
+| Shared, locked | selective | 307.32 | 305.491 (0.60%) | 299.797 (2.45%) | 297.348 (3.24%) |
+| Shared, locked | empty | 14.01 | 14.028 (-0.13%) | 14.010 (0.00%) | 14.028 (-0.13%) |
+| Stdio, locked | broad | 15976.19 | 11402.024 (28.63%) | 15431.238 (3.41%) | 10868.770 (31.97%) |
+| Stdio, locked | selective | 317.38 | 315.551 (0.58%) | 309.857 (2.37%) | 307.408 (3.14%) |
+| Stdio, locked | empty | 22.18 | 22.198 (-0.08%) | 22.180 (0.00%) | 22.198 (-0.08%) |
+
+### Three-arm caller protocol v1 (interrupted)
+
+The revised #924 scope allows paging and TEMP grouping together. Before the first candidate measurement, fix **9 broad rounds and 15 selective and empty rounds per scenario**, with no extensions after observing results. Run on one Linux host with Bun 1.4.4. Keep one synthetic 879,000-row fixture and the phase run's fixed scoring instant. Use identical drivers and only the clock substitution in all arms. The small smoke fixture checks the harness separately and contributes no decision samples.
+
+- Use A for tagged v0.62.1, B for paging only and C for paging with grouped commits. Cycle ABC, BCA, CAB by round. Within each round call the three arms serially for each query in the same rotated query order as above. After round 9 alternate selective/empty and empty/selective. This yields 468 caller samples.
+- Run shared clear, fresh stdio clear, shared locked and fresh stdio locked. Keep one process per arm in each shared scenario, alternating two contexts by round. Include first use. Start each stdio call in a new process after initialization and 100 ms idle. Hold the user mutation lock for each locked scenario.
+- Time the request through the response at the caller. Check ordered JSON against the reference at a fixed scoring instant outside the timer. Record each latency, hit count and process VmHWM at the response. Report median, nearest-rank p95, count and maximum peak by arm, scenario and query. Keep locked results separate.
+- Require at least 30% lower broad median and at most 10% higher selective and empty medians against A in each clear scenario, with process peaks below 200 MiB. Keep B if it passes all gates, otherwise C if it passes. If neither passes, stop for the owner decision with the PR in draft.
+
+### Caller validation and interruption
+
+The paging source is `69a6cbe` and the grouped source is `6026ead`. Before the caller run, 69 tests across eight search-related files passed on Linux. The new differential tests compare the ordered bounded JSON, including scores and explanations, with the original joined reader and a TEMP commit per batch. They cover denied leaders, a late allowed row, equal scores, grouped tasks and sessions, mixed curated and capture hits, time filters, and substring fallback. Other tests check both write connections, store replacement, a full window of filtered pages, policy changes, and cancellation while anonymous TEMP files are open. The phase smoke completed 36 calls and the three-arm smoke completed 108.
+
+The first full attempt at `dc5c061` produced [three complete shared clear rounds](search-924-paired.json). The tagged arm refused the first call of round 4 with `read_busy` because the recall revision changed. The driver stopped before collecting a response for that call. The 27 recorded samples alone cannot decide the milestone.
+
+Each shared process can retire contexts after 60 seconds idle. Interleaving three processes and alternating contexts can exceed that gap. Closing a store checkpoints its WAL. In a separate two-handle synthetic Linux check, closing the second handle between preparation and the first handle's final check changed its `data_version` from 2 to 3 while `total_changes()` stayed at zero. The final check refused with the same reason. The interrupted run did not trace individual closes, so the exact cause remains unconfirmed.
+
+### Three-arm caller protocol v2
+
+**Restart the entire matrix with 9 broad, 18 selective and 18 empty rounds per arm in every scenario.** This protocol supersedes v1 before inspecting the interrupted timings. Retain the 27 v1 samples in their original file and exclude them from all statistics and decisions. They may include reopened contexts after an idle timeout. Regenerate the same 879,000-row fixture on one Linux host with Bun 1.4.4. Use the same three source revisions, fixed scoring instant, caller timers, ordered response checks and query rotation. There are 540 timed calls. No extensions or retries are allowed.
+
+- For shared clear and shared locked, run six blocks of three rounds. Start one process per arm per block and wait for it to exit before starting the next. Use ABC, BCA, CAB, ABC, BCA, CAB by block. Pair each arm's calls by round within the block. This balances each arm's position over the three broad blocks and over all six blocks for the smaller queries.
+- For each shared process, run one unrecorded empty search in each of two contexts before measurement. This replaces v1's inclusion of first use. Alternate contexts by round. Check elapsed idle time for both contexts through the end of the block and fail if either reaches 60 seconds. Leave production timeouts unchanged.
+- For fresh stdio clear and fresh stdio locked, continue to rotate ABC, BCA, CAB by round for each query. Use one initialized child at a time with 100 ms idle. In both modes rotate broad/selective/empty for the first nine rounds, then alternate selective/empty and empty/selective. Hold the same user mutation lock throughout the locked scenarios.
+- Stop and report any refusal in any arm. Record each timed sample and report each arm's median, nearest-rank p95, count and maximum process peak. Measure the clear scenarios against A separately. Keep B if it reduces both broad medians by at least 30%, increases no selective or empty median by more than 10% and stays below 200 MiB in every process. Otherwise keep C only if it meets the same gates. Report locked timings separately. If neither passes, leave the PR in draft for the owner.
+
+### Caller results under protocol v2
+
+**Keep paging and grouped TEMP commits together.** Paging alone reduced the broad median by 29.70% shared and 29.64% stdio in the clear scenarios. Both changes reduced it by 30.72% and 30.93%, respectively. The largest clear median increase with both was 0.19% for empty stdio (0.045 ms). The combined arm peaked at 122.45 MiB across all scenarios. No response-time process peak reached 200 MiB in any arm. The broad margin over the target was under one percentage point in both clear scenarios. These results apply to this synthetic ASCII corpus.
+
+Both changes target FTS paging and TEMP commits, so the tendency of plain ASCII to overstate screening speedups is less relevant here, though costlier screening on mixed text could still reduce the overall gain.
+
+The [540 timed calls in execution order](search-924-v2.json) use the protocol committed at `3dabe68` and driver `06a94fa` on Linux x86_64 with Bun 1.4.4. The regenerated 242 databases had the same 2,483,871,744 bytes and 248,000 / 6,200 / 0 matches as the tagged baseline. The 27 interrupted samples, the separate 108-call smoke and 72 shared warm-up calls are excluded. No v2 calls were refused or retried. Every timed response matched the tagged reference for its query, including order. The longest observed shared idle interval was 17,236.60 ms. The sample file records the running maximum in each shared process and null for stdio.
+
+| Arm | Revision | Source tree |
+| --- | --- | --- |
+| A, v0.62.1 | `11789de` | `5d63a3cb0ae70877e8012873cb97dd9bde14d619` |
+| B, paging | `69a6cbe` | `28884fa4d136fc931fae69d14ebdbd3e078546d2` |
+| C, both | `6026ead` | `05c15d27bc0eca80fbc72dc407b45a4bb755b5d2` |
+
+Times are caller **median / p95** in ms. The median for 18 samples averages the two middle times. At these counts nearest-rank p95 is the maximum. Savings compare each median with A, so a negative value means an increase. Peak is the highest process VmHWM at response for each query and includes earlier work in the same process.
+
+#### Clear
+
+| Mode | Query | n per arm | A ms | B ms | C ms | B saved | C saved | Peak MiB (A / B / C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared | broad | 9 | 16059.790 / 16883.86 | 11289.660 / 11507.40 | 11126.410 / 11539.60 | 29.70% | 30.72% | 122.98 / 122.54 / 119.47 |
+| shared | selective | 18 | 302.945 / 323.86 | 294.185 / 305.40 | 288.095 / 300.82 | 2.89% | 4.90% | 122.98 / 122.54 / 119.47 |
+| shared | empty | 18 | 12.590 / 15.33 | 11.800 / 16.94 | 12.500 / 15.76 | 6.27% | 0.71% | 122.98 / 122.54 / 119.47 |
+| stdio | broad | 9 | 15952.940 / 16503.32 | 11224.370 / 11365.28 | 11018.820 / 11083.10 | 29.64% | 30.93% | 118.59 / 114.41 / 110.11 |
+| stdio | selective | 18 | 316.145 / 323.57 | 311.150 / 320.05 | 303.695 / 309.85 | 1.58% | 3.94% | 104.84 / 106.27 / 107.04 |
+| stdio | empty | 18 | 24.055 / 25.80 | 23.800 / 25.41 | 24.100 / 24.69 | 1.06% | -0.19% | 63.42 / 62.99 / 63.12 |
+
+#### Locked
+
+| Mode | Query | n per arm | A ms | B ms | C ms | B saved | C saved | Peak MiB (A / B / C) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| shared | broad | 9 | 15886.270 / 15984.16 | 11236.040 / 11378.71 | 10946.440 / 11034.53 | 29.27% | 31.09% | 125.38 / 120.19 / 122.45 |
+| shared | selective | 18 | 298.095 / 306.77 | 291.640 / 304.19 | 283.105 / 298.45 | 2.17% | 5.03% | 125.38 / 120.19 / 122.45 |
+| shared | empty | 18 | 12.960 / 16.31 | 12.275 / 15.49 | 11.630 / 15.49 | 5.29% | 10.26% | 125.38 / 120.19 / 122.45 |
+| stdio | broad | 9 | 15965.360 / 16245.12 | 11174.890 / 11634.72 | 10849.340 / 10968.60 | 30.01% | 32.04% | 119.13 / 115.96 / 111.41 |
+| stdio | selective | 18 | 318.190 / 325.66 | 311.870 / 322.35 | 304.910 / 307.33 | 1.99% | 4.17% | 105.04 / 106.21 / 105.32 |
+| stdio | empty | 18 | 23.555 / 25.34 | 23.750 / 24.97 | 23.780 / 25.47 | -0.83% | -0.96% | 63.20 / 63.09 / 63.21 |
+
 ## Reproduction
 
 Use a clean checkout of the indicated measurement commit on a Linux host with Bun 1.4.4. For a mirror without Git metadata, pass the source checkout's full commit ID as `AMEM_BENCH_COMMIT`. For the history and curated probes, the executing package must meet the same owner and write-permission checks as any measured writer. This run used a private temporary copy of the runtime, benchmark scripts and inspection helper with the installed dependencies linked. No writer checks were disabled.
@@ -416,6 +691,8 @@ For paired search, use `b4daf70` as the head package and prepare a separate sibl
 
 To reproduce the paired construction comparison, use a clean checkout at `3ff846c` as the head package. Its `src/` is identical to `36fb558`. Prepare a separate sibling package named `main` with the same script, package files and dependencies and with `src/` from `3b25179`. The source tree IDs (`git rev-parse 3b25179:src 36fb558:src`) were `fffca4e8767344929ae90d2a8bdf7414127e92b9` for main and `9aae9f18042eaac11fd4e4ad7809bd7b8cb890c8` for head. Run the paired command once from the head package. It prints each construct peak in MiB and a summary per stage.
 
+For the #924 caller comparison, use the measurement checkout for C. Prepare sibling packages `tag` and `paging` with `src/`, `bin/` and `package.json` from `11789de` and `69a6cbe` respectively. Give them the two `measure-search-r3-870*.ts` scripts from C and link the same installed dependencies. The driver uses a private home, checks the ordered responses by digest and emits one numeric record per timed call in execution order. The stage 2 injection script depends on the earlier source layout and is available at `0a814fd` only for reproduction.
+
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
@@ -423,6 +700,9 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --paired-search ../main` | Completion peaks and call times for ten curated pairs and five empty pairs with current indexes |
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
+| `bun scripts/measure-search-r3-870.ts --capture-phases` | Same capture matrix with fixed scoring time and per-call phase timers (#924) |
+| `bun scripts/measure-search-r3-870.ts --capture-feasibility` | Check out `0a814fd` first for the isolated read and TEMP commit measurements (#924) |
+| `bun scripts/measure-search-r3-870.ts --paired-capture ../tag ../paging` | Rotated comparison of three revisions using caller times (#924) |
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
