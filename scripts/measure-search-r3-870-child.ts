@@ -1,10 +1,11 @@
 // Fixture coordinator for --history and opt-in capture timing for #924.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
-import { randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { appendFileSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { SegmentReader } from "../src/memory/bridge.ts";
+import { legacyEntries, SegmentReader } from "../src/memory/bridge.ts";
 import { GenerationIndex } from "../src/memory/generation-index.ts";
 import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -150,30 +151,38 @@ function legacyIndex(home: string, project: string, smoke: boolean) {
   console.log(JSON.stringify({ legacyBytes: statSync(file).size }));
 }
 
-function segmentLine(project: string, user: boolean, machine: string, j: number) {
+function segmentLine(project: string, user: boolean, machine: string, j: number, label = machine) {
   const body: Omit<NoteEntry, "id"> = { schema: "agent-hub.memory/v1", op: "note", machine, project,
     at: "2026-01-01T00:00:00.000Z", scope: user ? "shared" : "project", tier: "long", kind: "finding",
-    peer: "person", source: "person", about: [], text: `curated history ${machine} ${j} ${j % 4 ? "" : "r3curatedneedle"} ` + "project retrieval and review. ".repeat(70) };
+    peer: "person", source: "person", about: [], text: `curated history ${label} ${j} ${j % 4 ? "" : "r3curatedneedle"} ` + "project retrieval and review. ".repeat(70) };
   return canonicalJSON({ ...body, id: entryId(body) }) + "\n";
 }
 
 // Append only new, independently named machine segments, as in sync-placement-checkpoint-large.test.ts.
 // Their first open measures catch-up. The next child sees the same bytes with persistent checkpoints.
-function addSegments(dir: string, project: string, user: boolean, smoke: boolean) {
+const writer = (user: boolean, i = 0) => (i + (user ? 1000 : 2000)).toString(16).padStart(16, "0");
+function addSegments(dir: string, project: string, user: boolean, smoke: boolean, single = false) {
   const folder = join(dir, "log"), count = smoke ? 2 : 36, target = smoke ? 50000 : user ? 26_000_000 : 19_000_000;
   const first = smoke ? 25000 : user ? 8_300_000 : 1_500_000;
   const prior = totals(folder);
+  let rows = 0, combined = "";
   for (let i = 0; i < count; i++) {
-    const machine = (i + (user ? 1000 : 2000)).toString(16).padStart(16, "0");
+    const machine = writer(user, i);
     const length = i ? (target - first) / (count - 1) : first;
     let lines = "";
     for (let j = 0; lines.length < length; j++) {
-      lines += segmentLine(project, user, machine, j);
+      // In the single file keep the original label in the text and re-mint
+      // the id with one fixed-width writer. Row lengths and order stay equal.
+      lines += segmentLine(project, user, single ? writer(user) : machine, j, machine);
+      rows++;
     }
-    put(join(folder, machine + ".jsonl"), lines);
+    if (single) combined += lines;
+    else put(join(folder, machine + ".jsonl"), lines);
   }
+  if (single) put(join(folder, writer(user) + ".jsonl"), combined);
   const after = totals(folder);
   console.log(JSON.stringify({ user, logs: { files: after.files - prior.files, bytes: after.bytes - prior.bytes, largest: after.largest } }));
+  return { rows, bytes: after.bytes - prior.bytes };
 }
 
 // Closed, unattempted plans, following sync-placement-publication-plan.test.ts. Each is sealed with
@@ -231,15 +240,199 @@ function journalWindow(home: string, epochHash: string, smoke: boolean) {
   return sequence;
 }
 
-type Measure = (stage: string, label: "broad" | "empty" | "curated" | "trace") => Promise<void>;
-export async function measureHistory(root: string, home: string, project: string, smoke: boolean, measure: Measure) {
+async function activateFixture(root: string, home: string) {
   if (home !== join(root, "memory") || root !== process.env.TMPDIR || home !== process.env.AMEM_HOME || !root.includes("/amem-search-r3-870-"))
     throw Error("history fixture requires the isolated benchmark root");
-  const pair = async (stage: string) => { await measure(stage, "empty"); await measure(stage, "broad"); };
   const floor = () => planFormatRaise(home, "home", "0.36.0", { writers: [{ root: ownRoot, version: installVersion(ownRoot), source: "self" }], incomplete: [] });
   applyFormatRaise(floor(), floor);
   const activate = (writerRoots: string[]) => activateSyncPlacement({ memoryDir: home, mode: "apply", writerRoots, ownRoot, authorize: () => true });
   if (!(await activate([ownRoot])).active) throw Error("fixture activation failed");
+  return activate;
+}
+
+// #923. Restore only closed derived files in this disposable home. Preserve the
+// source inodes, timestamps and contents, including the one-row control's prefix.
+function saveIndexes(root: string, dir: string) {
+  const files = [indexFileName(true), searchFileName()];
+  const clean = (file: string) => {
+    if (statSync(file + "-wal", { throwIfNoEntry: false })?.size || statSync(file + "-journal", { throwIfNoEntry: false }))
+      throw Error("expected a closed, checkpointed fixture");
+    for (const suffix of ["-wal", "-shm"]) rmSync(file + suffix, { force: true });
+  };
+  for (const file of files) {
+    clean(join(dir, file));
+    copyFileSync(join(dir, file), join(root, file));
+  }
+  return () => {
+    for (const file of files) {
+      clean(join(dir, file));
+      copyFileSync(join(root, file), join(dir, file));
+    }
+  };
+}
+
+function counted(file: string, table: "entries" | "refs") {
+  const db = new Database(file, { readonly: true });
+  try { return (db.query("SELECT COUNT(*) AS n FROM " + table).get() as { n: number }).n; }
+  finally { db.close(); }
+}
+
+export async function measureCatchUp(root: string, home: string, project: string, single: boolean, detail: boolean,
+  sample: (stage: string, pair: number, arm: "main" | "head", rows: number, bytes: number) => Promise<void>) {
+  await activateFixture(root, home);
+  const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
+  if (!store) throw Error("missing fixture project");
+  try { store.readPage({ project, query: "r3emptyneedle", limit: 256, order: "id" }); }
+  finally { store.close(); }
+  for (const increment of detail ? [false] : [false, true]) for (const user of [false, true]) {
+    const dir = user ? join(home, "user") : shardDir(home, project), scope = user ? "user" : "project";
+    const index = join(dir, indexFileName(true)), search = join(dir, searchFileName());
+    let expected = counted(index, "entries");
+    const run = async (stage: string, rows: number, bytes: number) => {
+      expected += rows;
+      const check = () => {
+        if (counted(index, "entries") !== expected || counted(search, "refs") !== expected)
+          throw Error("catch-up row count mismatch");
+      };
+      if (detail) {
+        await sample(scope + "-" + stage, 1, "head", rows, bytes);
+        return check();
+      }
+      const restore = saveIndexes(root, dir);
+      for (let pair = 1; pair <= 5; pair++) {
+        const order = pair % 2 ? ["main", "head"] as const : ["head", "main"] as const;
+        for (const arm of order) {
+          restore();
+          await sample(scope + "-" + stage, pair, arm, rows, bytes);
+          check();
+        }
+      }
+    };
+    if (increment) {
+      const machine = writer(user), suffix = segmentLine(project, user, machine, -1);
+      appendFileSync(join(dir, "log", machine + ".jsonl"), suffix);
+      await run("increment", 1, Buffer.byteLength(suffix));
+    } else {
+      const logs = addSegments(dir, project, user, false, single);
+      if (logs.bytes !== (user ? 26_083_645 : 19_035_370)) throw Error("unexpected suffix size");
+      await run("catch-up", logs.rows, logs.bytes);
+      if (!detail) await run("indexed", 0, 0);
+    }
+  }
+}
+
+// Independent note-only control. Retain the same SegmentReader and captured
+// bytes, do the tagged line validation and canonicalization, never open SQLite.
+export function traceDecode(home: string, project: string, user: boolean) {
+  const dir = user ? join(home, "user") : shardDir(home, project);
+  const reader = new SegmentReader(), peak = () => processPeakRssKB()! / 1024;
+  const initial = peak(), start = performance.now();
+  const segments = Array.from({ length: process.argv.includes("--single") ? 1 : 36 }, (_, i) => {
+    const path = "log/" + writer(user, i) + ".jsonl";
+    return { ...reader.read(join(dir, path)), source: "generation", path, local: false };
+  });
+  const readMs = performance.now() - start, read = peak(), decodeStart = performance.now();
+  let rows = 0, bytes = 0;
+  for (const segment of segments) {
+    bytes += segment.bytes.length;
+    for (const line of segment.bytes.toString("utf8").split("\n").filter(Boolean)) {
+      if (JSON.parse(line).op !== "note") throw Error("expected synthetic notes");
+      const data = Buffer.from(line + "\n"), hash = createHash("sha256").update(data).digest("hex");
+      const row = legacyEntries([{ ...segment, bytes: data, offset: data.length, hash }], { strict: true })[0];
+      if (!row || canonicalJSON(row) !== line) throw Error("invalid fixture note");
+      rows++;
+    }
+  }
+  const decodeMs = performance.now() - decodeStart, decoded = peak();
+  const metrics = reader.metrics();
+  if (!initial || !read || !decoded || metrics.bytesRead !== 2 * bytes || metrics.bytesHashed !== bytes)
+    throw Error("unexpected decode control");
+  return { initial, read, decoded, readMs, decodeMs, rows, bytes };
+}
+
+// Diagnostic arm only. Preload before the shared child's static imports. Keep
+// every read, validation and write, and fail if a timing anchor changes.
+export function traceCatchUp(root: string) {
+  const lines = 'segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0))).toString("utf8").split("\\n").filter(Boolean)';
+  const edits = [
+    ["try { input = this.capture(reader); }", `try {
+      const initial = probe.memory(), start = performance.now();
+      input = this.capture(reader);
+      const readMs = performance.now() - start;
+      const bytes = input.segments.reduce((n, s) => n + s.bytes.length, 0);
+      if (bytes) Object.assign(probe.data, { initial, readMs, bytes, read: probe.memory() });
+    }`],
+    [`for (const line of ${lines}) {`, `const split = performance.now(), lines = ${lines};
+      probe.data.splitMs += performance.now() - split;
+      if (lines.length) probe.observe("split");
+      for (const line of lines) { const decode = performance.now();`],
+    ["const canonical = canonicalJSON(row), old =", `const canonical = canonicalJSON(row);
+      probe.data.decodeMs += performance.now() - decode;
+      if (probe.data.rows % 512 === 0) probe.observe("decode");
+      const apply = performance.now(), old =`],
+    ["touched.add(row.id);", `touched.add(row.id);
+      probe.data.applyMs += performance.now() - apply;
+      if (++probe.data.rows % 512 === 0) probe.observe("apply");`],
+    ["const snapshot = this.snapshot(false);", `probe.data.applied = probe.memory();
+      const beforeSnapshot = performance.now(), snapshot = this.snapshot(false);
+      probe.data.snapshotMs = performance.now() - beforeSnapshot;
+      probe.data.snapshot = probe.memory(); probe.data.snapshotRows = snapshot.rows.length;`],
+    ["const reduced = reducePruneRows(prunes, snapshot, this.profile.generation!);", `const beforeReduce = performance.now();
+      const reduced = reducePruneRows(prunes, snapshot, this.profile.generation!);
+      probe.data.reduceMs = performance.now() - beforeReduce;
+      probe.data.reduced = probe.memory(); probe.data.prunes = prunes.length;`],
+    ["this.index(input); return true; }).immediate();", `this.index(input);
+      probe.data.indexed = probe.memory(); probe.commit = performance.now(); return true; }).immediate();
+      if (committed) { probe.data.commitMs = performance.now() - probe.commit; probe.data.committed = probe.memory(); }`],
+  ];
+  const store = [
+    ["if (inserted && !this.rebuildingSearch && !this.recapScratch) this.searchIndex.addCurated(",
+      `const beforeFts = probe.data.rows % 512 === 0 ? probe.memory() : undefined;
+      const ftsStart = performance.now(); if (inserted && !this.rebuildingSearch && !this.recapScratch) this.searchIndex.addCurated(`],
+    ["for (const node of e.about)", `probe.data.ftsMs += performance.now() - ftsStart;
+      if (beforeFts) {
+        const after = probe.memory();
+        probe.data.maxFtsRise = Math.max(probe.data.maxFtsRise, after.peak - beforeFts.peak);
+      }
+      for (const node of e.about)`],
+  ];
+  put(join(root, "catch-up-probe.ts"), `
+    import { readFileSync, writeFileSync } from "node:fs";
+    const root = ${JSON.stringify(root)};
+    if (process.env.HOME !== root || process.env.AMEM_HOME !== root + "/memory" || process.env.TMPDIR !== root)
+      throw Error("catch-up probe needs the isolated benchmark home");
+    const data = { rows: 0, splitMs: 0, decodeMs: 0, applyMs: 0, ftsMs: 0, maxFtsRise: 0 };
+    function memory() {
+      const status = readFileSync("/proc/self/status", "utf8");
+      const peak = Number(/^VmHWM:\\s+(\\d+)/m.exec(status)?.[1]) / 1024;
+      const rss = Number(/^VmRSS:\\s+(\\d+)/m.exec(status)?.[1]) / 1024;
+      if (!peak || !rss) throw Error("missing Linux counters");
+      return { peak, rss, heap: process.memoryUsage().heapUsed / 1048576 };
+    }
+    globalThis.__catchUp = { data, memory, observe(key) {
+      const m = memory();
+      if (!data[key] || m.rss > data[key].rss) data[key] = { ...m, row: data.rows };
+    } };
+    process.once("exit", () => writeFileSync(root + "/catch-up.json", JSON.stringify(data), { flag: "wx", mode: 0o600 }));
+    Bun.plugin({ name: "catch-up", setup(builder) {
+      builder.onLoad({ filter: /[/]src[/]memory[/](generation-index|store)[.]ts$/ }, ({ path }) => {
+        let source = readFileSync(path, "utf8");
+        const edits = path.endsWith("/store.ts") ? ${JSON.stringify(store)} : ${JSON.stringify(edits)};
+        for (const [needle, replacement] of edits) {
+          const parts = source.split(needle);
+          if (parts.length !== 2) throw Error("catch-up timing anchor changed: " + needle);
+          source = parts.join(replacement);
+        }
+        return { loader: "ts", contents: "const probe = globalThis.__catchUp;\\n" + source };
+      });
+    } });
+  `);
+}
+
+type Measure = (stage: string, label: "broad" | "empty" | "curated" | "trace") => Promise<void>;
+export async function measureHistory(root: string, home: string, project: string, smoke: boolean, measure: Measure) {
+  const activate = await activateFixture(root, home);
+  const pair = async (stage: string) => { await measure(stage, "empty"); await measure(stage, "broad"); };
   const pairedSearch = process.argv.includes("--paired-search");
   if (pairedSearch || process.argv.includes("--curated-probe")) {
     if (!pairedSearch) await measure("plain", "empty");
@@ -259,7 +452,7 @@ export async function measureHistory(root: string, home: string, project: string
     // An ordinary small suffix on the largest already-indexed segment of each shard.
     for (const user of [false, true]) {
       const dir = user ? join(home, "user") : shardDir(home, project), stage = user ? "user" : "project";
-      const machine = (user ? 1000 : 2000).toString(16).padStart(16, "0");
+      const machine = writer(user);
       const file = join(dir, "log", machine + ".jsonl"), suffix = segmentLine(project, user, machine, -1);
       console.log(JSON.stringify({ stage, prefixBytes: statSync(file).size, suffixBytes: Buffer.byteLength(suffix) }));
       appendFileSync(file, suffix);
