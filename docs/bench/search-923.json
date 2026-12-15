@@ -422,5 +422,373 @@
         ]
       }
     ]
+  },
+  "candidate": {
+    "head": "894ff918dd3a8b12e9eab280a19c1744d32daf50",
+    "srcTree": "c8783db34943a25d91f8a636db64d509f7f9e9ac",
+    "paired": {
+      "load": [
+        [
+          3.38,
+          2.45,
+          2.26
+        ],
+        [
+          3.47,
+          3.12,
+          2.63
+        ],
+        [
+          3.47,
+          3.12,
+          2.63
+        ],
+        [
+          3.54,
+          3.37,
+          2.9
+        ]
+      ],
+      "times": [
+        "2026-12-15T04:21:46.000Z",
+        "2026-12-15T04:27:29.000Z",
+        "2026-12-15T04:27:29.000Z",
+        "2026-12-15T04:33:14.000Z"
+      ],
+      "groups": [
+        {
+          "driver": "894ff918dd3a8b12e9eab280a19c1744d32daf50",
+          "single": false,
+          "fixture": {
+            "shards": 8,
+            "rows": 12800,
+            "databaseBytes": 34263040,
+            "largeDatabaseBytes": [
+              4952064,
+              5586944,
+              4112384
+            ],
+            "projectRows": 1600,
+            "matches": {
+              "broad": 1600,
+              "selective": 40,
+              "empty": 0
+            },
+            "minBytes": 384,
+            "maxBytes": 1820
+          },
+          "trace": false,
+          "logs": [
+            {
+              "user": false,
+              "logs": {
+                "files": 36,
+                "bytes": 19035370,
+                "largest": 1500755
+              }
+            },
+            {
+              "user": true,
+              "logs": {
+                "files": 36,
+                "bytes": 26083645,
+                "largest": 8302070
+              }
+            }
+          ],
+          "samples": [
+            {"stage":"project-catch-up","pair":1,"arm":"main","rows":7865,"bytes":19035370,"load":3.35,"construct":{"peak":192.6640625,"ms":14258.04796},"search":{"peak":193.54296875,"ms":24.724489000000176},"label":"empty","searchMs":14284.23,"responsePeakMiB":193.64,"hits":0},
+            {"stage":"project-catch-up","pair":1,"arm":"head","rows":7865,"bytes":19035370,"load":3.34,"construct":{"peak":209.99609375,"ms":13635.042124},"search":{"peak":213.546875,"ms":22.76494300000013},"label":"empty","searchMs":13659.36,"responsePeakMiB":213.59,"hits":0},
+            {"stage":"project-catch-up","pair":2,"arm":"head","rows":7865,"bytes":19035370,"load":3.28,"construct":{"peak":209.31640625,"ms":12201.965505},"search":{"peak":212.8828125,"ms":22.708757000000332},"label":"empty","searchMs":12226.06,"responsePeakMiB":212.94,"hits":0},
+            {"stage":"project-catch-up","pair":2,"arm":"main","rows":7865,"bytes":19035370,"load":3.23,"construct":{"peak":204.796875,"ms":13716.640112000001},"search":{"peak":204.796875,"ms":22.81882399999995},"label":"empty","searchMs":13740.97,"responsePeakMiB":204.8,"hits":0},
+            {"stage":"project-catch-up","pair":3,"arm":"main","rows":7865,"bytes":19035370,"load":3.47,"construct":{"peak":195.7578125,"ms":13864.994407},"search":{"peak":198.7734375,"ms":23.24341099999947},"label":"empty","searchMs":13889.89,"responsePeakMiB":198.82,"hits":0},
+            {"stage":"project-catch-up","pair":3,"arm":"head","rows":7865,"bytes":19035370,"load":3.61,"construct":{"peak":208.97265625,"ms":14031.111268999999},"search":{"peak":212.63671875,"ms":23.793508999999176},"label":"empty","searchMs":14056.35,"responsePeakMiB":212.68,"hits":0},
+            {"stage":"project-catch-up","pair":4,"arm":"head","rows":7865,"bytes":19035370,"load":3.9,"construct":{"peak":209.1171875,"ms":13441.11757},"search":{"peak":213.0234375,"ms":24.317511999999624},"label":"empty","searchMs":13466.98,"responsePeakMiB":213.07,"hits":0},
+            {"stage":"project-catch-up","pair":4,"arm":"main","rows":7865,"bytes":19035370,"load":3.77,"construct":{"peak":187.01953125,"ms":13218.320504},"search":{"peak":189.875,"ms":24.48515199999929},"label":"empty","searchMs":13244.2,"responsePeakMiB":189.92,"hits":0},
+            {"stage":"project-catch-up","pair":5,"arm":"main","rows":7865,"bytes":19035370,"load":3.81,"construct":{"peak":194.1015625,"ms":12269.411454000001},"search":{"peak":197.46875,"ms":22.81921599999987},"label":"empty","searchMs":12293.62,"responsePeakMiB":197.54,"hits":0},
+            {"stage":"project-catch-up","pair":5,"arm":"head","rows":7865,"bytes":19035370,"load":3.86,"construct":{"peak":209.796875,"ms":13332.247365},"search":{"peak":213.4921875,"ms":22.656538000001092},"label":"empty","searchMs":13356.48,"responsePeakMiB":213.55,"hits":0},
+            {"stage":"project-indexed","pair":1,"arm":"main","rows":0,"bytes":0,"load":3.37,"construct":{"peak":53.28515625,"ms":49.211248999999995},"search":{"peak":58.734375,"ms":22.733323000000013},"label":"empty","searchMs":73.37,"responsePeakMiB":58.74,"hits":0},
+            {"stage":"project-indexed","pair":1,"arm":"head","rows":0,"bytes":0,"load":3.37,"construct":{"peak":53.609375,"ms":48.925792},"search":{"peak":58.25,"ms":24.03102300000002},"label":"empty","searchMs":74.21,"responsePeakMiB":58.29,"hits":0},
+            {"stage":"project-indexed","pair":2,"arm":"head","rows":0,"bytes":0,"load":3.37,"construct":{"peak":52.37109375,"ms":47.282043},"search":{"peak":57.91015625,"ms":23.119545000000002},"label":"empty","searchMs":71.8,"responsePeakMiB":57.95,"hits":0},
+            {"stage":"project-indexed","pair":2,"arm":"main","rows":0,"bytes":0,"load":3.37,"construct":{"peak":53.29296875,"ms":46.222932},"search":{"peak":58.53515625,"ms":23.14721200000001},"label":"empty","searchMs":70.71,"responsePeakMiB":58.62,"hits":0},
+            {"stage":"project-indexed","pair":3,"arm":"main","rows":0,"bytes":0,"load":3.37,"construct":{"peak":53.16015625,"ms":45.095237999999995},"search":{"peak":57.8984375,"ms":23.06869900000001},"label":"empty","searchMs":69.42,"responsePeakMiB":57.91,"hits":0},
+            {"stage":"project-indexed","pair":3,"arm":"head","rows":0,"bytes":0,"load":3.37,"construct":{"peak":53.60546875,"ms":46.85932899999999},"search":{"peak":58.6953125,"ms":23.58754499999999},"label":"empty","searchMs":71.91,"responsePeakMiB":58.7,"hits":0},
+            {"stage":"project-indexed","pair":4,"arm":"head","rows":0,"bytes":0,"load":3.37,"construct":{"peak":52.4609375,"ms":44.599654},"search":{"peak":57.87109375,"ms":22.477568000000005},"label":"empty","searchMs":68.31,"responsePeakMiB":57.91,"hits":0},
+            {"stage":"project-indexed","pair":4,"arm":"main","rows":0,"bytes":0,"load":3.37,"construct":{"peak":52.4921875,"ms":44.908901},"search":{"peak":57.72265625,"ms":22.57684300000001},"label":"empty","searchMs":68.71,"responsePeakMiB":57.77,"hits":0},
+            {"stage":"project-indexed","pair":5,"arm":"main","rows":0,"bytes":0,"load":3.37,"construct":{"peak":52.37109375,"ms":45.459479},"search":{"peak":57.54296875,"ms":22.601626999999993},"label":"empty","searchMs":69.38,"responsePeakMiB":57.58,"hits":0},
+            {"stage":"project-indexed","pair":5,"arm":"head","rows":0,"bytes":0,"load":3.37,"construct":{"peak":52.8125,"ms":48.306512},"search":{"peak":57.8046875,"ms":23.77241099999999},"label":"empty","searchMs":73.51,"responsePeakMiB":57.81,"hits":0},
+            {"stage":"user-catch-up","pair":1,"arm":"main","rows":10780,"bytes":26083645,"load":3.37,"construct":{"peak":293.87109375,"ms":18511.410644000003},"search":{"peak":297.68359375,"ms":25.131385999997292},"label":"empty","searchMs":18537.9,"responsePeakMiB":297.68,"hits":0},
+            {"stage":"user-catch-up","pair":1,"arm":"head","rows":10780,"bytes":26083645,"load":3.34,"construct":{"peak":260.75,"ms":17709.326848},"search":{"peak":265.53515625,"ms":24.366507000002457},"label":"empty","searchMs":17735.28,"responsePeakMiB":265.54,"hits":0},
+            {"stage":"user-catch-up","pair":2,"arm":"head","rows":10780,"bytes":26083645,"load":3.68,"construct":{"peak":261.375,"ms":17182.723130000002},"search":{"peak":265.90234375,"ms":26.043635999998514},"label":"empty","searchMs":17210.44,"responsePeakMiB":265.91,"hits":0},
+            {"stage":"user-catch-up","pair":2,"arm":"main","rows":10780,"bytes":26083645,"load":3.31,"construct":{"peak":294.1015625,"ms":17873.891562},"search":{"peak":297.59375,"ms":26.64352300000246},"label":"empty","searchMs":17902.03,"responsePeakMiB":297.59,"hits":0},
+            {"stage":"user-catch-up","pair":3,"arm":"main","rows":10780,"bytes":26083645,"load":3.52,"construct":{"peak":265.640625,"ms":17678.310705},"search":{"peak":271.1328125,"ms":24.95610999999917},"label":"empty","searchMs":17704.75,"responsePeakMiB":271.13,"hits":0},
+            {"stage":"user-catch-up","pair":3,"arm":"head","rows":10780,"bytes":26083645,"load":3.36,"construct":{"peak":274.95703125,"ms":17670.665042},"search":{"peak":278.71875,"ms":25.599042000001646},"label":"empty","searchMs":17697.67,"responsePeakMiB":278.73,"hits":0},
+            {"stage":"user-catch-up","pair":4,"arm":"head","rows":10780,"bytes":26083645,"load":3.36,"construct":{"peak":271.05859375,"ms":18748.304017000002},"search":{"peak":275.07421875,"ms":24.746908999997686},"label":"empty","searchMs":18774.66,"responsePeakMiB":275.07,"hits":0},
+            {"stage":"user-catch-up","pair":4,"arm":"main","rows":10780,"bytes":26083645,"load":3.41,"construct":{"peak":294.734375,"ms":18925.166263000003},"search":{"peak":298.35546875,"ms":24.942103000001225},"label":"empty","searchMs":18951.56,"responsePeakMiB":298.36,"hits":0},
+            {"stage":"user-catch-up","pair":5,"arm":"main","rows":10780,"bytes":26083645,"load":3.36,"construct":{"peak":293.80078125,"ms":17306.536924},"search":{"peak":297.6171875,"ms":24.731981999997515},"label":"empty","searchMs":17332.63,"responsePeakMiB":297.62,"hits":0},
+            {"stage":"user-catch-up","pair":5,"arm":"head","rows":10780,"bytes":26083645,"load":3.21,"construct":{"peak":272.62109375,"ms":18157.47534},"search":{"peak":276.88671875,"ms":25.877943000003143},"label":"empty","searchMs":18184.79,"responsePeakMiB":276.89,"hits":0},
+            {"stage":"user-indexed","pair":1,"arm":"main","rows":0,"bytes":0,"load":3.18,"construct":{"peak":53.484375,"ms":49.19409800000001},"search":{"peak":62.75390625,"ms":27.39842200000001},"label":"empty","searchMs":78.02,"responsePeakMiB":62.78,"hits":0},
+            {"stage":"user-indexed","pair":1,"arm":"head","rows":0,"bytes":0,"load":3.18,"construct":{"peak":53.3046875,"ms":48.712716},"search":{"peak":62.03515625,"ms":24.823533000000012},"label":"empty","searchMs":74.92,"responsePeakMiB":62.15,"hits":0},
+            {"stage":"user-indexed","pair":2,"arm":"head","rows":0,"bytes":0,"load":3.18,"construct":{"peak":53.02734375,"ms":46.029415},"search":{"peak":61.984375,"ms":25.214934999999997},"label":"empty","searchMs":72.72,"responsePeakMiB":62.2,"hits":0},
+            {"stage":"user-indexed","pair":2,"arm":"main","rows":0,"bytes":0,"load":3.18,"construct":{"peak":54.34765625,"ms":48.165493999999995},"search":{"peak":63.25,"ms":25.987595},"label":"empty","searchMs":75.42,"responsePeakMiB":63.29,"hits":0},
+            {"stage":"user-indexed","pair":3,"arm":"main","rows":0,"bytes":0,"load":3.18,"construct":{"peak":53.4765625,"ms":48.235040999999995},"search":{"peak":62.26953125,"ms":25.308450000000008},"label":"empty","searchMs":74.93,"responsePeakMiB":62.27,"hits":0},
+            {"stage":"user-indexed","pair":3,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":53.8359375,"ms":45.248943},"search":{"peak":62.09375,"ms":24.372192999999996},"label":"empty","searchMs":70.88,"responsePeakMiB":62.15,"hits":0},
+            {"stage":"user-indexed","pair":4,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":53.640625,"ms":45.098613},"search":{"peak":62.2265625,"ms":24.536874999999995},"label":"empty","searchMs":70.88,"responsePeakMiB":62.23,"hits":0},
+            {"stage":"user-indexed","pair":4,"arm":"main","rows":0,"bytes":0,"load":3.08,"construct":{"peak":53.41015625,"ms":44.886605},"search":{"peak":61.9921875,"ms":24.521292999999986},"label":"empty","searchMs":70.67,"responsePeakMiB":62.2,"hits":0},
+            {"stage":"user-indexed","pair":5,"arm":"main","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.48828125,"ms":48.108631},"search":{"peak":61.34375,"ms":24.759436000000008},"label":"empty","searchMs":74.3,"responsePeakMiB":61.37,"hits":0},
+            {"stage":"user-indexed","pair":5,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":53.22265625,"ms":47.74019199999999},"search":{"peak":62.20703125,"ms":25.767419000000018},"label":"empty","searchMs":74.91,"responsePeakMiB":62.24,"hits":0},
+            {"stage":"project-increment","pair":1,"arm":"main","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":58.1796875,"ms":62.13464900000001},"search":{"peak":66.94921875,"ms":26.353959000000003},"label":"empty","searchMs":89.89,"responsePeakMiB":66.95,"hits":0},
+            {"stage":"project-increment","pair":1,"arm":"head","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":55.27734375,"ms":56.52558400000001},"search":{"peak":65.76953125,"ms":26.46888699999998},"label":"empty","searchMs":84.39,"responsePeakMiB":65.77,"hits":0},
+            {"stage":"project-increment","pair":2,"arm":"head","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":53.8046875,"ms":65.00589099999999},"search":{"peak":64.38671875,"ms":27.907419000000004},"label":"empty","searchMs":94.3,"responsePeakMiB":64.39,"hits":0},
+            {"stage":"project-increment","pair":2,"arm":"main","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":58.59765625,"ms":63.19175799999999},"search":{"peak":67.27734375,"ms":25.256619999999998},"label":"empty","searchMs":89.86,"responsePeakMiB":67.28,"hits":0},
+            {"stage":"project-increment","pair":3,"arm":"main","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":57.34375,"ms":56.359492},"search":{"peak":65.53515625,"ms":24.950201000000007},"label":"empty","searchMs":82.56,"responsePeakMiB":65.57,"hits":0},
+            {"stage":"project-increment","pair":3,"arm":"head","rows":1,"bytes":2416,"load":3.08,"construct":{"peak":54.73046875,"ms":56.795238999999995},"search":{"peak":65.171875,"ms":25.57985099999999},"label":"empty","searchMs":83.74,"responsePeakMiB":65.18,"hits":0},
+            {"stage":"project-increment","pair":4,"arm":"head","rows":1,"bytes":2416,"load":3.07,"construct":{"peak":55.21484375,"ms":62.421124000000006},"search":{"peak":65.765625,"ms":26.16498100000001},"label":"empty","searchMs":89.86,"responsePeakMiB":65.77,"hits":0},
+            {"stage":"project-increment","pair":4,"arm":"main","rows":1,"bytes":2416,"load":3.07,"construct":{"peak":57.40234375,"ms":59.290895000000006},"search":{"peak":64.95703125,"ms":25.279404999999997},"label":"empty","searchMs":86.06,"responsePeakMiB":65.16,"hits":0},
+            {"stage":"project-increment","pair":5,"arm":"main","rows":1,"bytes":2416,"load":3.07,"construct":{"peak":57.9296875,"ms":59.893564999999995},"search":{"peak":66.12890625,"ms":25.83177900000001},"label":"empty","searchMs":87.02,"responsePeakMiB":66.14,"hits":0},
+            {"stage":"project-increment","pair":5,"arm":"head","rows":1,"bytes":2416,"load":3.07,"construct":{"peak":54.8046875,"ms":55.821922},"search":{"peak":65.5,"ms":26.321246999999985},"label":"empty","searchMs":83.38,"responsePeakMiB":65.51,"hits":0},
+            {"stage":"user-increment","pair":1,"arm":"main","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":76.453125,"ms":80.20696700000002},"search":{"peak":88.625,"ms":22.907598999999976},"label":"empty","searchMs":104.55,"responsePeakMiB":88.64,"hits":0},
+            {"stage":"user-increment","pair":1,"arm":"head","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":60.953125,"ms":68.910712},"search":{"peak":71.69140625,"ms":24.931736},"label":"empty","searchMs":95.29,"responsePeakMiB":71.74,"hits":0},
+            {"stage":"user-increment","pair":2,"arm":"head","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":60.32421875,"ms":69.760806},"search":{"peak":71.1640625,"ms":23.902537999999993},"label":"empty","searchMs":94.93,"responsePeakMiB":71.25,"hits":0},
+            {"stage":"user-increment","pair":2,"arm":"main","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":76.25390625,"ms":76.85542500000001},"search":{"peak":82.671875,"ms":21.91753},"label":"empty","searchMs":100.05,"responsePeakMiB":82.71,"hits":0},
+            {"stage":"user-increment","pair":3,"arm":"main","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":76.49609375,"ms":73.41807099999998},"search":{"peak":83.57421875,"ms":22.03393299999999},"label":"empty","searchMs":96.72,"responsePeakMiB":83.59,"hits":0},
+            {"stage":"user-increment","pair":3,"arm":"head","rows":1,"bytes":2415,"load":3.07,"construct":{"peak":60.70703125,"ms":69.201009},"search":{"peak":71.69140625,"ms":26.151580999999993},"label":"empty","searchMs":96.72,"responsePeakMiB":71.7,"hits":0},
+            {"stage":"user-increment","pair":4,"arm":"head","rows":1,"bytes":2415,"load":3.47,"construct":{"peak":60.375,"ms":69.200437},"search":{"peak":71.03125,"ms":23.828734999999995},"label":"empty","searchMs":94.31,"responsePeakMiB":71.05,"hits":0},
+            {"stage":"user-increment","pair":4,"arm":"main","rows":1,"bytes":2415,"load":3.47,"construct":{"peak":75.8359375,"ms":74.58587700000001},"search":{"peak":82.68359375,"ms":22.317926},"label":"empty","searchMs":98.17,"responsePeakMiB":82.69,"hits":0},
+            {"stage":"user-increment","pair":5,"arm":"main","rows":1,"bytes":2415,"load":3.47,"construct":{"peak":75.2890625,"ms":75.41478500000001},"search":{"peak":83.24609375,"ms":22.762512999999984},"label":"empty","searchMs":99.45,"responsePeakMiB":83.28,"hits":0},
+            {"stage":"user-increment","pair":5,"arm":"head","rows":1,"bytes":2415,"load":3.47,"construct":{"peak":60.65234375,"ms":67.029785},"search":{"peak":71.171875,"ms":25.098445999999996},"label":"empty","searchMs":93.41,"responsePeakMiB":71.21,"hits":0}
+          ]
+        },
+        {
+          "driver": "894ff918dd3a8b12e9eab280a19c1744d32daf50",
+          "single": true,
+          "fixture": {
+            "shards": 8,
+            "rows": 12800,
+            "databaseBytes": 34263040,
+            "largeDatabaseBytes": [
+              4952064,
+              5586944,
+              4112384
+            ],
+            "projectRows": 1600,
+            "matches": {
+              "broad": 1600,
+              "selective": 40,
+              "empty": 0
+            },
+            "minBytes": 384,
+            "maxBytes": 1820
+          },
+          "trace": false,
+          "logs": [
+            {
+              "user": false,
+              "logs": {
+                "files": 1,
+                "bytes": 19035370,
+                "largest": 19035370
+              }
+            },
+            {
+              "user": true,
+              "logs": {
+                "files": 1,
+                "bytes": 26083645,
+                "largest": 26083645
+              }
+            }
+          ],
+          "samples": [
+            {"stage":"project-catch-up","pair":1,"arm":"main","rows":7865,"bytes":19035370,"load":3.51,"construct":{"peak":255.48828125,"ms":13815.616778000001},"search":{"peak":257.91796875,"ms":20.518167000000176},"label":"empty","searchMs":13837.51,"responsePeakMiB":257.92,"hits":0},
+            {"stage":"project-catch-up","pair":1,"arm":"head","rows":7865,"bytes":19035370,"load":3.55,"construct":{"peak":219.8046875,"ms":13299.917948},"search":{"peak":222.34375,"ms":20.326069999999163},"label":"empty","searchMs":13321.62,"responsePeakMiB":222.35,"hits":0},
+            {"stage":"project-catch-up","pair":2,"arm":"head","rows":7865,"bytes":19035370,"load":3.62,"construct":{"peak":217.31640625,"ms":13418.073739},"search":{"peak":219.94140625,"ms":22.37575300000026},"label":"empty","searchMs":13441.99,"responsePeakMiB":219.99,"hits":0},
+            {"stage":"project-catch-up","pair":2,"arm":"main","rows":7865,"bytes":19035370,"load":3.7,"construct":{"peak":252.5078125,"ms":13867.203413},"search":{"peak":255.10546875,"ms":21.861281000001327},"label":"empty","searchMs":13890.5,"responsePeakMiB":255.11,"hits":0},
+            {"stage":"project-catch-up","pair":3,"arm":"main","rows":7865,"bytes":19035370,"load":3.42,"construct":{"peak":253.703125,"ms":13767.737694000001},"search":{"peak":256.06640625,"ms":21.084514000000127},"label":"empty","searchMs":13790.24,"responsePeakMiB":256.07,"hits":0},
+            {"stage":"project-catch-up","pair":3,"arm":"head","rows":7865,"bytes":19035370,"load":3.32,"construct":{"peak":217.21875,"ms":13361.422155},"search":{"peak":219.921875,"ms":21.56267300000036},"label":"empty","searchMs":13384.64,"responsePeakMiB":219.92,"hits":0},
+            {"stage":"project-catch-up","pair":4,"arm":"head","rows":7865,"bytes":19035370,"load":3.1,"construct":{"peak":217.13671875,"ms":11655.129642},"search":{"peak":219.72265625,"ms":24.240184000000227},"label":"empty","searchMs":11680.95,"responsePeakMiB":219.72,"hits":0},
+            {"stage":"project-catch-up","pair":4,"arm":"main","rows":7865,"bytes":19035370,"load":3.08,"construct":{"peak":252.24609375,"ms":13147.941724},"search":{"peak":254.56640625,"ms":21.713465000000724},"label":"empty","searchMs":13171.11,"responsePeakMiB":254.57,"hits":0},
+            {"stage":"project-catch-up","pair":5,"arm":"main","rows":7865,"bytes":19035370,"load":3.29,"construct":{"peak":252.4609375,"ms":13783.722467},"search":{"peak":254.98828125,"ms":21.57908899999893},"label":"empty","searchMs":13806.76,"responsePeakMiB":254.99,"hits":0},
+            {"stage":"project-catch-up","pair":5,"arm":"head","rows":7865,"bytes":19035370,"load":3.24,"construct":{"peak":216.6796875,"ms":13604.288757},"search":{"peak":219.64453125,"ms":23.135569000000032},"label":"empty","searchMs":13628.81,"responsePeakMiB":219.65,"hits":0},
+            {"stage":"project-indexed","pair":1,"arm":"main","rows":0,"bytes":0,"load":3.26,"construct":{"peak":52.34765625,"ms":44.289834},"search":{"peak":57.65625,"ms":20.272480000000016},"label":"empty","searchMs":65.81,"responsePeakMiB":57.66,"hits":0},
+            {"stage":"project-indexed","pair":1,"arm":"head","rows":0,"bytes":0,"load":3.26,"construct":{"peak":52.98046875,"ms":43.728719},"search":{"peak":57.75,"ms":21.649962999999985},"label":"empty","searchMs":66.64,"responsePeakMiB":57.75,"hits":0},
+            {"stage":"project-indexed","pair":2,"arm":"head","rows":0,"bytes":0,"load":3.26,"construct":{"peak":52.51953125,"ms":44.217724000000004},"search":{"peak":57.65234375,"ms":20.71819400000001},"label":"empty","searchMs":66.16,"responsePeakMiB":57.65,"hits":0},
+            {"stage":"project-indexed","pair":2,"arm":"main","rows":0,"bytes":0,"load":3.26,"construct":{"peak":52.41796875,"ms":46.29075399999999},"search":{"peak":58.140625,"ms":21.640759999999986},"label":"empty","searchMs":69.32,"responsePeakMiB":58.14,"hits":0},
+            {"stage":"project-indexed","pair":3,"arm":"main","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.36328125,"ms":43.58074500000001},"search":{"peak":57.9375,"ms":21.196113999999994},"label":"empty","searchMs":66.01,"responsePeakMiB":57.94,"hits":0},
+            {"stage":"project-indexed","pair":3,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.13671875,"ms":44.103522},"search":{"peak":57.3046875,"ms":20.24953500000001},"label":"empty","searchMs":65.59,"responsePeakMiB":57.31,"hits":0},
+            {"stage":"project-indexed","pair":4,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.49609375,"ms":42.426001},"search":{"peak":57.86328125,"ms":20.952877000000015},"label":"empty","searchMs":64.61,"responsePeakMiB":57.86,"hits":0},
+            {"stage":"project-indexed","pair":4,"arm":"main","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.41015625,"ms":43.484742999999995},"search":{"peak":57.72265625,"ms":20.298236000000003},"label":"empty","searchMs":65.01,"responsePeakMiB":57.72,"hits":0},
+            {"stage":"project-indexed","pair":5,"arm":"main","rows":0,"bytes":0,"load":3.08,"construct":{"peak":52.0546875,"ms":45.43785100000001},"search":{"peak":57.1015625,"ms":21.710156000000012},"label":"empty","searchMs":68.65,"responsePeakMiB":57.11,"hits":0},
+            {"stage":"project-indexed","pair":5,"arm":"head","rows":0,"bytes":0,"load":3.08,"construct":{"peak":51.828125,"ms":43.420328},"search":{"peak":57.35546875,"ms":21.273742000000013},"label":"empty","searchMs":65.93,"responsePeakMiB":57.36,"hits":0},
+            {"stage":"user-catch-up","pair":1,"arm":"main","rows":10780,"bytes":26083645,"load":3.08,"construct":{"peak":315.484375,"ms":17256.403798},"search":{"peak":318.640625,"ms":22.345369999999093},"label":"empty","searchMs":17280.18,"responsePeakMiB":318.64,"hits":0},
+            {"stage":"user-catch-up","pair":1,"arm":"head","rows":10780,"bytes":26083645,"load":3.1,"construct":{"peak":274.67578125,"ms":18948.477658},"search":{"peak":277.6953125,"ms":23.19316400000025},"label":"empty","searchMs":18973.19,"responsePeakMiB":277.7,"hits":0},
+            {"stage":"user-catch-up","pair":2,"arm":"head","rows":10780,"bytes":26083645,"load":3.22,"construct":{"peak":272.625,"ms":18160.366525},"search":{"peak":275.95703125,"ms":21.515622999999323},"label":"empty","searchMs":18183.27,"responsePeakMiB":275.97,"hits":0},
+            {"stage":"user-catch-up","pair":2,"arm":"main","rows":10780,"bytes":26083645,"load":3.1,"construct":{"peak":315.4609375,"ms":17545.658109},"search":{"peak":318.58984375,"ms":20.19841499999893},"label":"empty","searchMs":17567.21,"responsePeakMiB":318.59,"hits":0},
+            {"stage":"user-catch-up","pair":3,"arm":"main","rows":10780,"bytes":26083645,"load":3.14,"construct":{"peak":315.7890625,"ms":17413.986186},"search":{"peak":318.83203125,"ms":20.736448999999993},"label":"empty","searchMs":17436.15,"responsePeakMiB":318.83,"hits":0},
+            {"stage":"user-catch-up","pair":3,"arm":"head","rows":10780,"bytes":26083645,"load":3.17,"construct":{"peak":273.08984375,"ms":18090.150258},"search":{"peak":276.0234375,"ms":23.000951000001805},"label":"empty","searchMs":18114.88,"responsePeakMiB":276.03,"hits":0},
+            {"stage":"user-catch-up","pair":4,"arm":"head","rows":10780,"bytes":26083645,"load":3.37,"construct":{"peak":272.796875,"ms":18576.505968},"search":{"peak":276.0390625,"ms":22.962541000000783},"label":"empty","searchMs":18601.15,"responsePeakMiB":276.04,"hits":0},
+            {"stage":"user-catch-up","pair":4,"arm":"main","rows":10780,"bytes":26083645,"load":3.69,"construct":{"peak":315.3046875,"ms":18479.858018},"search":{"peak":318.26171875,"ms":20.811922999997478},"label":"empty","searchMs":18502.01,"responsePeakMiB":318.27,"hits":0},
+            {"stage":"user-catch-up","pair":5,"arm":"main","rows":10780,"bytes":26083645,"load":4.07,"construct":{"peak":315.0625,"ms":18211.433287000003},"search":{"peak":318.46875,"ms":20.516147999998793},"label":"empty","searchMs":18233.32,"responsePeakMiB":318.48,"hits":0},
+            {"stage":"user-catch-up","pair":5,"arm":"head","rows":10780,"bytes":26083645,"load":4.19,"construct":{"peak":273.33203125,"ms":19047.34761},"search":{"peak":276.4140625,"ms":20.15713699999833},"label":"empty","searchMs":19069,"responsePeakMiB":276.43,"hits":0},
+            {"stage":"user-indexed","pair":1,"arm":"main","rows":0,"bytes":0,"load":3.78,"construct":{"peak":51.4375,"ms":44.23432899999999},"search":{"peak":57.1640625,"ms":20.744617000000005},"label":"empty","searchMs":66.2,"responsePeakMiB":57.17,"hits":0},
+            {"stage":"user-indexed","pair":1,"arm":"head","rows":0,"bytes":0,"load":3.78,"construct":{"peak":52.3984375,"ms":45.154836},"search":{"peak":58.08203125,"ms":21.084177999999994},"label":"empty","searchMs":67.47,"responsePeakMiB":58.09,"hits":0},
+            {"stage":"user-indexed","pair":2,"arm":"head","rows":0,"bytes":0,"load":3.78,"construct":{"peak":51.90234375,"ms":43.183657},"search":{"peak":57.7578125,"ms":20.98989200000001},"label":"empty","searchMs":65.41,"responsePeakMiB":57.76,"hits":0},
+            {"stage":"user-indexed","pair":2,"arm":"main","rows":0,"bytes":0,"load":3.78,"construct":{"peak":52.15234375,"ms":45.58630400000001},"search":{"peak":57.94921875,"ms":22.715052999999983},"label":"empty","searchMs":69.81,"responsePeakMiB":57.95,"hits":0},
+            {"stage":"user-indexed","pair":3,"arm":"main","rows":0,"bytes":0,"load":3.78,"construct":{"peak":51.90234375,"ms":46.46449700000001},"search":{"peak":58.19140625,"ms":21.563278999999994},"label":"empty","searchMs":69.39,"responsePeakMiB":58.19,"hits":0},
+            {"stage":"user-indexed","pair":3,"arm":"head","rows":0,"bytes":0,"load":3.78,"construct":{"peak":52.3984375,"ms":46.51821100000001},"search":{"peak":58.625,"ms":22.327528},"label":"empty","searchMs":70.11,"responsePeakMiB":58.63,"hits":0},
+            {"stage":"user-indexed","pair":4,"arm":"head","rows":0,"bytes":0,"load":3.78,"construct":{"peak":52.51171875,"ms":46.227782000000005},"search":{"peak":59.20703125,"ms":23.04853899999999},"label":"empty","searchMs":70.74,"responsePeakMiB":59.21,"hits":0},
+            {"stage":"user-indexed","pair":4,"arm":"main","rows":0,"bytes":0,"load":3.72,"construct":{"peak":51.92578125,"ms":43.34528200000001},"search":{"peak":58.34375,"ms":22.677314999999993},"label":"empty","searchMs":67.36,"responsePeakMiB":58.36,"hits":0},
+            {"stage":"user-indexed","pair":5,"arm":"main","rows":0,"bytes":0,"load":3.72,"construct":{"peak":52.0078125,"ms":46.653441},"search":{"peak":58.06640625,"ms":22.83403899999999},"label":"empty","searchMs":70.91,"responsePeakMiB":58.07,"hits":0},
+            {"stage":"user-indexed","pair":5,"arm":"head","rows":0,"bytes":0,"load":3.72,"construct":{"peak":52.671875,"ms":46.49737399999999},"search":{"peak":58.76171875,"ms":21.668483999999992},"label":"empty","searchMs":69.55,"responsePeakMiB":58.77,"hits":0},
+            {"stage":"project-increment","pair":1,"arm":"main","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":107.6328125,"ms":98.13722299999999},"search":{"peak":111.125,"ms":20.502798000000013},"label":"empty","searchMs":119.98,"responsePeakMiB":111.13,"hits":0},
+            {"stage":"project-increment","pair":1,"arm":"head","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":70.4765625,"ms":80.96080200000002},"search":{"peak":75.4765625,"ms":19.760163000000006},"label":"empty","searchMs":102.29,"responsePeakMiB":75.61,"hits":0},
+            {"stage":"project-increment","pair":2,"arm":"head","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":71.0078125,"ms":83.79343600000001},"search":{"peak":75.96875,"ms":19.965197999999987},"label":"empty","searchMs":105.07,"responsePeakMiB":75.97,"hits":0},
+            {"stage":"project-increment","pair":2,"arm":"main","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":108.43359375,"ms":96.887676},"search":{"peak":111.64453125,"ms":19.564896000000005},"label":"empty","searchMs":117.74,"responsePeakMiB":111.65,"hits":0},
+            {"stage":"project-increment","pair":3,"arm":"main","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":106.84375,"ms":98.12970899999999},"search":{"peak":109.71484375,"ms":20.64700399999998},"label":"empty","searchMs":120.1,"responsePeakMiB":109.72,"hits":0},
+            {"stage":"project-increment","pair":3,"arm":"head","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":70.90234375,"ms":75.37103},"search":{"peak":75.859375,"ms":19.148808000000002},"label":"empty","searchMs":95.77,"responsePeakMiB":75.86,"hits":0},
+            {"stage":"project-increment","pair":4,"arm":"head","rows":1,"bytes":2416,"load":3.72,"construct":{"peak":71.4921875,"ms":84.624776},"search":{"peak":76.296875,"ms":19.937476000000004},"label":"empty","searchMs":105.86,"responsePeakMiB":76.3,"hits":0},
+            {"stage":"project-increment","pair":4,"arm":"main","rows":1,"bytes":2416,"load":3.5,"construct":{"peak":107.2578125,"ms":94.82673399999999},"search":{"peak":111.86328125,"ms":19.309894000000014},"label":"empty","searchMs":115.41,"responsePeakMiB":111.87,"hits":0},
+            {"stage":"project-increment","pair":5,"arm":"main","rows":1,"bytes":2416,"load":3.5,"construct":{"peak":107.3359375,"ms":99.192321},"search":{"peak":111.7890625,"ms":19.67017100000001},"label":"empty","searchMs":120.28,"responsePeakMiB":111.79,"hits":0},
+            {"stage":"project-increment","pair":5,"arm":"head","rows":1,"bytes":2416,"load":3.5,"construct":{"peak":70.55078125,"ms":82.61281},"search":{"peak":75.69140625,"ms":20.850342000000012},"label":"empty","searchMs":105.04,"responsePeakMiB":75.69,"hits":0},
+            {"stage":"user-increment","pair":1,"arm":"main","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":126.21875,"ms":114.66897999999999},"search":{"peak":131.63671875,"ms":20.41382299999998},"label":"empty","searchMs":136.59,"responsePeakMiB":131.64,"hits":0},
+            {"stage":"user-increment","pair":1,"arm":"head","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":76.3125,"ms":91.494043},"search":{"peak":82.5,"ms":19.35224500000001},"label":"empty","searchMs":112.12,"responsePeakMiB":82.51,"hits":0},
+            {"stage":"user-increment","pair":2,"arm":"head","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":76.63671875,"ms":86.334713},"search":{"peak":82.8359375,"ms":19.125778999999994},"label":"empty","searchMs":106.7,"responsePeakMiB":82.84,"hits":0},
+            {"stage":"user-increment","pair":2,"arm":"main","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":126.34765625,"ms":108.744185},"search":{"peak":131.5,"ms":19.039557000000002},"label":"empty","searchMs":129.05,"responsePeakMiB":131.5,"hits":0},
+            {"stage":"user-increment","pair":3,"arm":"main","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":112,"ms":322.720819},"search":{"peak":112,"ms":19.891930000000002},"label":"empty","searchMs":343.91,"responsePeakMiB":112,"hits":0},
+            {"stage":"user-increment","pair":3,"arm":"head","rows":1,"bytes":2415,"load":3.5,"construct":{"peak":76.8125,"ms":92.16199900000001},"search":{"peak":82.859375,"ms":19.380709999999993},"label":"empty","searchMs":112.81,"responsePeakMiB":82.81,"hits":0},
+            {"stage":"user-increment","pair":4,"arm":"head","rows":1,"bytes":2415,"load":3.54,"construct":{"peak":77.3125,"ms":87.14644399999999},"search":{"peak":83.51953125,"ms":19.468346999999994},"label":"empty","searchMs":107.87,"responsePeakMiB":83.52,"hits":0},
+            {"stage":"user-increment","pair":4,"arm":"main","rows":1,"bytes":2415,"load":3.54,"construct":{"peak":125.68359375,"ms":112.61325400000001},"search":{"peak":131.19140625,"ms":19.04076599999999},"label":"empty","searchMs":132.92,"responsePeakMiB":131.2,"hits":0},
+            {"stage":"user-increment","pair":5,"arm":"main","rows":1,"bytes":2415,"load":3.54,"construct":{"peak":125.73046875,"ms":114.64240599999998},"search":{"peak":130.796875,"ms":19.22593900000001},"label":"empty","searchMs":135.16,"responsePeakMiB":130.8,"hits":0},
+            {"stage":"user-increment","pair":5,"arm":"head","rows":1,"bytes":2415,"load":3.54,"construct":{"peak":77.03125,"ms":90.380893},"search":{"peak":83.39453125,"ms":19.34940499999999},"label":"empty","searchMs":111,"responsePeakMiB":83.4,"hits":0}
+          ]
+        }
+      ]
+    },
+    "detail": {
+      "load": [
+        [
+          3.14,
+          3.3,
+          2.88
+        ],
+        [
+          2.97,
+          3.23,
+          2.88
+        ],
+        [
+          2.97,
+          3.23,
+          2.88
+        ],
+        [
+          3.39,
+          3.31,
+          2.92
+        ]
+      ],
+      "times": [
+        "2026-12-15T04:33:33.000Z",
+        "2026-12-15T04:34:09.000Z",
+        "2026-12-15T04:34:09.000Z",
+        "2026-12-15T04:34:47.000Z"
+      ],
+      "groups": [
+        {
+          "driver": "894ff918dd3a8b12e9eab280a19c1744d32daf50",
+          "single": false,
+          "fixture": {
+            "shards": 8,
+            "rows": 12800,
+            "databaseBytes": 34263040,
+            "largeDatabaseBytes": [
+              4952064,
+              5586944,
+              4112384
+            ],
+            "projectRows": 1600,
+            "matches": {
+              "broad": 1600,
+              "selective": 40,
+              "empty": 0
+            },
+            "minBytes": 384,
+            "maxBytes": 1820
+          },
+          "trace": true,
+          "logs": [
+            {
+              "user": false,
+              "logs": {
+                "files": 36,
+                "bytes": 19035370,
+                "largest": 1500755
+              }
+            },
+            {
+              "user": true,
+              "logs": {
+                "files": 36,
+                "bytes": 26083645,
+                "largest": 8302070
+              }
+            }
+          ],
+          "samples": [
+            {"stage":"project-catch-up","load":3.05,"decodeOnly":{"initial":47.2890625,"read":85.73046875,"decoded":179.74609375,"readMs":35.59001500000001,"decodeMs":136.82175,"rows":7865,"bytes":19035370}},
+            {"stage":"project-catch-up","pair":1,"arm":"head","rows":7865,"bytes":19035370,"load":3.05,"construct":{"peak":211.3984375,"ms":12712.097544},"search":{"peak":214.8125,"ms":22.445841999999175},"label":"empty","searchMs":12735.87,"responsePeakMiB":214.87,"hits":0,"phases":{"rows":7865,"decodeMs":383.13531600004546,"applyMs":11909.393382999915,"ftsMs":11316.54233400004,"maxFtsRise":0.03515625,"initial":{"peak":52.5703125,"rss":52.5703125,"heap":2.3069467544555664},"readMs":36.457539,"bytes":19035370,"read":{"peak":90.2109375,"rss":90.2109375,"heap":33.553969383239746},"decode":{"peak":193.4375,"rss":193.4375,"heap":60.8266544342041,"row":7680},"apply":{"peak":193.4375,"rss":193.4375,"heap":60.8266544342041,"row":7680},"applied":{"peak":193.59765625,"rss":193.59765625,"heap":60.8266544342041},"snapshotMs":36.363649999999325,"snapshot":{"peak":219.44921875,"rss":219.44921875,"heap":60.8266544342041},"snapshotRows":7866,"reduceMs":54.40677599999981,"reduced":{"peak":220.1015625,"rss":220.1015625,"heap":80.24809169769287},"prunes":0,"indexed":{"peak":220.1015625,"rss":220.1015625,"heap":80.24809169769287},"commitMs":203.39536200000111,"committed":{"peak":211.5,"rss":211.5,"heap":80.24809169769287}}},
+            {"stage":"user-catch-up","load":2.89,"decodeOnly":{"initial":34.5,"read":87.30078125,"decoded":214.75,"readMs":44.735951,"decodeMs":178.77318,"rows":10780,"bytes":26083645}},
+            {"stage":"user-catch-up","pair":1,"arm":"head","rows":10780,"bytes":26083645,"load":2.89,"construct":{"peak":271.1328125,"ms":17599.294889},"search":{"peak":275.23046875,"ms":24.411471999999776},"label":"empty","searchMs":17625.01,"responsePeakMiB":275.23,"hits":0,"phases":{"rows":10780,"decodeMs":508.8558549999818,"applyMs":16525.78634900008,"ftsMs":15707.441001000068,"maxFtsRise":0.1640625,"initial":{"peak":48.16796875,"rss":48.16796875,"heap":2.2979793548583984},"readMs":47.921575000000004,"bytes":26083645,"read":{"peak":99.90625,"rss":99.90625,"heap":24.439531326293945},"decode":{"peak":236.60546875,"rss":236.60546875,"heap":63.51097011566162,"row":8192},"apply":{"peak":236.60546875,"rss":236.60546875,"heap":63.51097011566162,"row":8192},"applied":{"peak":236.28125,"rss":236.28125,"heap":70.54655170440674},"snapshotMs":53.12676099999953,"snapshot":{"peak":269.2578125,"rss":269.2578125,"heap":94.03660202026367},"snapshotRows":10781,"reduceMs":80.46169100000043,"reduced":{"peak":271.296875,"rss":271.296875,"heap":127.8882246017456},"prunes":0,"indexed":{"peak":271.3046875,"rss":271.3046875,"heap":127.8882246017456},"commitMs":276.95654600000125,"committed":{"peak":270.41015625,"rss":270.41015625,"heap":127.8882246017456}}}
+          ]
+        },
+        {
+          "driver": "894ff918dd3a8b12e9eab280a19c1744d32daf50",
+          "single": true,
+          "fixture": {
+            "shards": 8,
+            "rows": 12800,
+            "databaseBytes": 34263040,
+            "largeDatabaseBytes": [
+              4952064,
+              5586944,
+              4112384
+            ],
+            "projectRows": 1600,
+            "matches": {
+              "broad": 1600,
+              "selective": 40,
+              "empty": 0
+            },
+            "minBytes": 384,
+            "maxBytes": 1820
+          },
+          "trace": true,
+          "logs": [
+            {
+              "user": false,
+              "logs": {
+                "files": 1,
+                "bytes": 19035370,
+                "largest": 19035370
+              }
+            },
+            {
+              "user": true,
+              "logs": {
+                "files": 1,
+                "bytes": 26083645,
+                "largest": 26083645
+              }
+            }
+          ],
+          "samples": [
+            {"stage":"project-catch-up","load":3.14,"decodeOnly":{"initial":44.87109375,"read":82.58984375,"decoded":182.5078125,"readMs":32.332173999999995,"decodeMs":133.270291,"rows":7865,"bytes":19035370}},
+            {"stage":"project-catch-up","pair":1,"arm":"head","rows":7865,"bytes":19035370,"load":3.14,"construct":{"peak":218.28515625,"ms":13837.566042999999},"search":{"peak":221.04296875,"ms":25.2635709999995},"label":"empty","searchMs":13864.45,"responsePeakMiB":221.04,"hits":0,"phases":{"rows":7865,"decodeMs":396.0998479999844,"applyMs":13008.66595000003,"ftsMs":12293.212160999909,"maxFtsRise":0.05078125,"initial":{"peak":52.34375,"rss":52.34375,"heap":2.2968673706054688},"readMs":38.092906,"bytes":19035370,"read":{"peak":89.5,"rss":89.5,"heap":39.72153091430664},"decode":{"peak":191.29296875,"rss":191.29296875,"heap":62.54231929779053,"row":7168},"apply":{"peak":191.29296875,"rss":191.29296875,"heap":62.54231929779053,"row":7168},"applied":{"peak":191.56640625,"rss":191.56640625,"heap":62.54231929779053},"snapshotMs":37.97032799999943,"snapshot":{"peak":219.83203125,"rss":219.83203125,"heap":62.54231929779053},"snapshotRows":7866,"reduceMs":58.12340399999994,"reduced":{"peak":220.53515625,"rss":220.53515625,"heap":81.56089878082275},"prunes":0,"indexed":{"peak":220.53515625,"rss":220.53515625,"heap":81.56089878082275},"commitMs":206.33843200000047,"committed":{"peak":218.3984375,"rss":218.3984375,"heap":81.56089878082275}}},
+            {"stage":"user-catch-up","load":3.26,"decodeOnly":{"initial":34.68359375,"read":86.27734375,"decoded":160.49609375,"readMs":45.991592000000004,"decodeMs":158.29155500000002,"rows":10780,"bytes":26083645}},
+            {"stage":"user-catch-up","pair":1,"arm":"head","rows":10780,"bytes":26083645,"load":3.26,"construct":{"peak":300.26953125,"ms":18956.690322000002},"search":{"peak":303.29296875,"ms":21.62142500000118},"label":"empty","searchMs":18979.9,"responsePeakMiB":303.29,"hits":0,"phases":{"rows":10780,"decodeMs":516.6597440000604,"applyMs":17858.04367399996,"ftsMs":17041.87975500001,"maxFtsRise":0.01953125,"initial":{"peak":48.1953125,"rss":48.1953125,"heap":2.297189712524414},"readMs":51.543366000000006,"bytes":26083645,"read":{"peak":99.30859375,"rss":99.30859375,"heap":53.01146697998047},"decode":{"peak":235.50390625,"rss":235.50390625,"heap":82.54636001586914,"row":8192},"apply":{"peak":235.50390625,"rss":235.50390625,"heap":82.54636001586914,"row":8192},"applied":{"peak":234.921875,"rss":234.921875,"heap":83.76078128814697},"snapshotMs":58.05069200000071,"snapshot":{"peak":275.38671875,"rss":275.38671875,"heap":135.50955295562744},"snapshotRows":10781,"reduceMs":88.24591000000146,"reduced":{"peak":300.6953125,"rss":300.6953125,"heap":79.98506355285645},"prunes":0,"indexed":{"peak":300.7734375,"rss":300.7734375,"heap":79.98506355285645},"commitMs":275.5487460000004,"committed":{"peak":299.86328125,"rss":299.86328125,"heap":79.98506355285645}}}
+          ]
+        }
+      ]
+    }
   }
 }

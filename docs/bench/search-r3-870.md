@@ -479,7 +479,49 @@ The follow-up at `78b9bca` ran two more fresh processes per case. The first open
 
 **Reading and decoding alone crossed 200 MiB in three of four cases.** The tagged reader reads the whole file, compares a second read of its complete prefix, caches a copy and returns a separate suffix copy. The index then splits a whole decoded segment and, for each ordinary note, re-encodes the line and validates it through a one-row legacy segment. In the full trace the single-file split alone raised current RSS by about 19 MiB for the project and 25 MiB for the user. These observations point to input copies and temporary decoding allocations. They do not identify an exact live heap size or a separate SQLite share.
 
-After application the large batch also triggered a snapshot of all 7,866 project or 10,781 user rows. Even with zero prune rows, the reducer validated source identities. This raised peaks further before commit. The first proposed change targets file copies and per-line decoding, leaving the snapshot, proof checks, FTS writes and transaction boundaries intact. A new paired run is needed to establish the effect on the 200 MiB target.
+After application the large batch also triggered a snapshot of all 7,866 project or 10,781 user rows. Even with zero prune rows, the reducer validated source identities. This raised peaks further before commit.
+
+### Release and candidate comparison
+
+**The candidate missed the 200 MiB target in all 20 large refreshes, at both construction and first search.** The largest candidate peaks were 274.96 MiB at construction and 278.72 MiB at search completion. Project catch-up across 36 files regressed from 197.47 to 213.02 MiB at first search by median. Median completion peaks fell for the other three large cases. All 40 candidate controls stayed below 84 MiB.
+
+The candidate reads one physical line at a time from the captured suffix. Ordinary generation rows reuse the parsed value for `checkedEntry`. The reader compares every complete byte again with a 64 KiB buffer and keeps the first allocation in its private prefix cache only for a complete, mutable file. The returned suffix remains a separate copy. The cache and the captured suffix still scale with input size. The index format and atomic transaction stayed unchanged.
+
+The driver at `894ff918dd3a8b12e9eab280a19c1744d32daf50` used v0.62.1 as `main` and the candidate (source tree `c8783db34943a25d91f8a636db64d509f7f9e9ac`) as `head`. Both source trees were checked against Git. This compares the release and the branch, including intervening changes on main. Both arms ran without tracing. Each case used five alternating pairs on the same host with the same fixture and restoration procedure as above. One-minute load ranged from 3.07 to 4.19. Every peak and elapsed time is in [the raw records](search-923.json) under `candidate.paired`.
+
+Peak cells again show median / maximum / count at or above 200 MiB. Caller times are release / candidate medians. The largest increase in control time was 2.49 ms for the unchanged 36-file project. The single-file user catch-up took 5.89% longer by median. These are observations from five pairs.
+
+| Scope / files | Change | Release open MiB | Candidate open MiB | Release search MiB | Candidate search MiB | Caller ms | Change in time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| project / 36 | catch-up | 194.10 / 204.80 / 1 | 209.32 / 210.00 / 5 | 197.47 / 204.80 / 1 | 213.02 / 213.55 / 5 | 13740.97 / 13466.98 | -1.99% |
+| project / 36 | indexed | 53.16 / 53.29 / 0 | 52.81 / 53.61 / 0 | 57.90 / 58.73 / 0 | 57.91 / 58.70 / 0 | 69.42 / 71.91 | +3.59% |
+| user / 36 | catch-up | 293.87 / 294.73 / 5 | 271.06 / 274.96 / 5 | 297.62 / 298.36 / 5 | 275.07 / 278.72 / 5 | 17902.03 / 17735.28 | -0.93% |
+| user / 36 | indexed | 53.48 / 54.35 / 0 | 53.30 / 53.84 / 0 | 62.27 / 63.25 / 0 | 62.09 / 62.23 / 0 | 74.93 / 72.72 | -2.95% |
+| project / 36 | increment | 57.93 / 58.60 / 0 | 54.80 / 55.28 / 0 | 66.13 / 67.28 / 0 | 65.50 / 65.77 / 0 | 87.02 / 84.39 | -3.02% |
+| user / 36 | increment | 76.25 / 76.50 / 0 | 60.65 / 60.95 / 0 | 83.25 / 88.63 / 0 | 71.17 / 71.69 / 0 | 99.45 / 94.93 | -4.54% |
+| project / 1 | catch-up | 252.51 / 255.49 / 5 | 217.22 / 219.80 / 5 | 255.11 / 257.92 / 5 | 219.92 / 222.34 / 5 | 13806.76 / 13384.64 | -3.06% |
+| project / 1 | indexed | 52.36 / 52.42 / 0 | 52.50 / 52.98 / 0 | 57.72 / 58.14 / 0 | 57.65 / 57.86 / 0 | 66.01 / 65.93 | -0.12% |
+| user / 1 | catch-up | 315.46 / 315.79 / 5 | 273.09 / 274.68 / 5 | 318.59 / 318.83 / 5 | 276.04 / 277.70 / 5 | 17567.21 / 18601.15 | +5.89% |
+| user / 1 | indexed | 51.93 / 52.15 / 0 | 52.40 / 52.67 / 0 | 58.07 / 58.34 / 0 | 58.63 / 59.21 / 0 | 69.39 / 69.55 | +0.23% |
+| project / 1 | increment | 107.34 / 108.43 / 0 | 70.90 / 71.49 / 0 | 111.64 / 111.86 / 0 | 75.86 / 76.30 / 0 | 119.98 / 105.04 | -12.45% |
+| user / 1 | increment | 125.73 / 126.35 / 0 | 76.81 / 77.31 / 0 | 131.19 / 131.64 / 0 | 82.86 / 83.52 / 0 | 135.16 / 111.00 | -17.88% |
+
+### Remaining memory use
+
+A separate `--catch-up-detail` run used the candidate's line decoder and sampled the peak before and after one FTS call every 512 rows, starting at the first. The decode-only process opened no database. The full process measured the end of capture, the end of row application just before `snapshot(false)`, the snapshot, `reducePruneRows` and the return from the transaction. The FTS rise column is the largest observed increase across a single sampled call. FTS time includes every call. All memory readings are in MiB. These four diagnostic opens are separate from the paired results.
+
+| Scope / files | Decode only | Capture | Applied | Snapshot | Reduced | Committed | FTS rise | FTS ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| project / 36 | 179.75 | 90.21 | 193.60 | 219.45 | 220.10 | 211.50 | 0.04 | 11316.54 |
+| user / 36 | 214.75 | 99.91 | 236.28 | 269.26 | 271.30 | 270.41 | 0.16 | 15707.44 |
+| project / 1 | 182.51 | 89.50 | 191.57 | 219.83 | 220.54 | 218.40 | 0.05 | 12293.21 |
+| user / 1 | 160.50 | 99.31 | 234.92 | 275.39 | 300.70 | 299.86 | 0.02 | 17041.88 |
+
+- In both project traces the snapshot crossed 200 MiB. It materialized 7,866 rows and added 25.85 MiB across 36 files or 28.27 MiB for one file. Reduction added less than 1 MiB in each case.
+- Both user traces already exceeded 200 MiB during row processing. The 10,781-row snapshot added another 32.98 or 40.46 MiB. Reduction then added 2.04 or 25.31 MiB, respectively. There were no prune rows. Source identity checks still ran.
+- The 36-file user decoder alone reached 214.75 MiB. The sample across individual FTS calls cannot rule out cumulative FTS or allocator effects. The full traces cannot partition the row-processing peak between decoding and application.
+
+The run stopped at the agreed limit. No further production change or transaction batching was attempted. The snapshot is a measurable source of pressure, but eliminating its entire increase would still leave both user traces above 200 MiB during application.
 
 ## Capture-size fixture
 
@@ -865,7 +907,9 @@ For the #922 baseline, give both `head` and `main` the tagged `src/`, `bin/` and
 
 For the #922 streaming comparison, use the same layout with `src/`, `bin/` and `package.json` from `11789de` in `main` and `3c162ef` in `head`. Give both packages the three benchmark scripts and inspection helper from `3c162ef`. Verify both packages against their Git revisions and set `AMEM_BENCH_COMMIT` to the full ID of `3c162ef`. Run `--paired-construct ../main` once from `head`. Run `--construct-phases` separately from `head` for the diagnostic controls.
 
-For #923, replay `--curated-probe` with the release scripts. Use the same two tagged packages as for #922 with the #923 driver and helper from `c4b544e` for the paired run. For the additional diagnostic run use `78b9bca` in a tagged package. Run each new command once with the original layout and once with `--single`. Keep the diagnostic source anchors on the tagged runtime. Omit `--trace` when comparing two production revisions.
+For the #923 baseline, replay `--curated-probe` with the release scripts. Use the two tagged packages from the #922 baseline with the #923 driver and helper from `c4b544e` for the paired run. For the additional diagnostic run use `78b9bca` in a tagged package. The diagnostic source anchors match the runtime in each of those runs.
+
+For the #923 candidate run, use the tagged runtime in `main` and the runtime from `894ff91` in `head`. Copy both `scripts/measure-search-r3-870*.ts` files and the inspection helper from `894ff91` into both packages. Run `--paired-catch-up ../main` without tracing from `head`. Run `--catch-up-detail` separately from `head`. For both the baseline and candidate repeat each new command with `--single` for the one-file fixture.
 
 The data preserves the IDs used for measurement. After the rebase onto #937, the corresponding revisions for `e078a86`, `204fe64`, `2b1dd29` and `3c162ef` are `8d15cd3`, `0f9c737`, `c1400b2` and `4b20c83` respectively. Their benchmark scripts and measured source trees are identical to the originals. When reproducing from a rebased revision, record the ID actually used.
 
@@ -884,6 +928,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
 | `bun scripts/measure-search-r3-870.ts --paired-catch-up ../main --trace` | Five fresh pairs per case, tagging only the head arm's large refreshes for phase timing (#923) |
-| `bun scripts/measure-search-r3-870.ts --catch-up-detail` | Independent decoder and instrumented validation boundaries on the release source (#923) |
+| `bun scripts/measure-search-r3-870.ts --catch-up-detail` | Independent decoder and instrumented validation boundaries on the matching runtime (#923) |
+| `bun scripts/measure-search-r3-870.ts --paired-catch-up ../main` | Five uninstrumented release and candidate pairs per case (#923) |
 
 Adding `--smoke` to the capture or history command selects a small functional check. The history output prints one JSON object per line. Phase tuples give the name, wall ms, peak MiB, peak-raised flag and shared-window flag, in that order.
