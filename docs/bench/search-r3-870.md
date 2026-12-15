@@ -423,6 +423,64 @@ With both indexes current, the first curated call finished at **209.82 MiB** ver
 
 The probe also observed method-boundary peaks of 211.88 MiB for project catch-up and 262.06 MiB for user catch-up. The largest single peak rises in screened append and final selection were 2.71 and 0.00 MiB. The heap column samples `process.memoryUsage().heapUsed` around the first synchronous call. It includes garbage collection and allocator effects. A zero reading cannot rule out an allocation. The enclosing operation includes the SQL reads, map construction and global relation fold. Its method-boundary peak reached 224.91 MiB. These probes cannot partition the remaining peak among those operations. Cross-project and promoted-copy relations require the global fold. Neither indexing nor lifecycle code changed in this comparison.
 
+## Opening a large unindexed suffix (#923)
+
+The original v0.62.1 `--curated-probe` reproduced the user overage. With 36 segments, the project open and first empty search reached 189.91 and 193.13 MiB. The corresponding user peaks were 295.35 and 299.58 MiB. The largest one-row completion was 87.93 MiB. This probe instruments synchronous methods. The paired runs below use separate children for attribution.
+
+### Tagged measurements
+
+Both packages used v0.62.1 (`11789deba6cd40f50d052946e134b3abfd88a821`, source tree `5d63a3cb0ae70877e8012873cb97dd9bde14d619`) on one Linux x86_64 host with 224 CPUs and Bun 1.4.4. [All samples](search-923.json) include process peaks, elapsed times, load, fixture counts and driver revisions. The load arrays give one-, five- and fifteen-minute averages at the command boundaries. Each paired sample records the one-minute average before launch. Across the 120 paired children it ranged from 1.32 to 2.42.
+
+- The driver at `c4b544e` used the small #870 capture (12,800 rows in eight shards), one writer, no long placement history and initially current project and user indexes. All homes were disposable. The first FTS5 query matched no rows.
+- The project suffix contained 7,865 notes in 19,035,370 bytes. The user suffix contained 10,780 notes in 26,083,645 bytes. The single-segment fixture kept the original text, row order and lengths, using one fixed-width writer ID per scope and recomputing entry IDs. The unchanged open followed each large refresh. With both indexes current the driver appended one project row (2,416 bytes), then one user row (2,415 bytes) to the first file in each scope.
+- Before every child the parent restored the closed curated and search databases for the affected shard. Source bytes and stamps stayed in place. The driver checked the empty response and the counts in `entries` and FTS `refs` after every child. The two arms alternated first position across five pairs per case. Only the second arm (`head`) traced large refreshes. The table uses `main` throughout, with no phase probes.
+- Peak cells give median / maximum / count at or above 200 MiB, from the construct and completed search telemetry respectively. Each reading covers the whole process to that point. Times are median milliseconds. Caller time includes construction. The JSON also retains the tool duration and response-time peak.
+
+| Scope / files | Change | Construct MiB | First search MiB | Construct ms | Caller ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| project / 36 | catch-up | 194.51 / 198.27 / 0 | 195.46 / 202.11 / 1 | 12674.30 | 12698.17 |
+| project / 36 | indexed | 52.51 / 52.83 / 0 | 57.64 / 58.29 / 0 | 45.54 | 69.45 |
+| user / 36 | catch-up | 293.03 / 295.69 / 5 | 297.03 / 299.57 / 5 | 17998.29 | 18025.15 |
+| user / 36 | indexed | 53.33 / 54.14 / 0 | 61.89 / 62.74 / 0 | 44.90 | 70.62 |
+| project / 36 | increment | 57.64 / 58.27 / 0 | 67.11 / 68.21 / 0 | 56.31 | 82.69 |
+| user / 36 | increment | 76.29 / 76.90 / 0 | 83.56 / 87.85 / 0 | 71.48 | 94.75 |
+| project / 1 | catch-up | 252.97 / 255.17 / 5 | 255.39 / 257.94 / 5 | 13127.93 | 13150.19 |
+| project / 1 | indexed | 52.04 / 52.64 / 0 | 57.44 / 58.14 / 0 | 45.57 | 67.98 |
+| user / 1 | catch-up | 316.24 / 341.55 / 5 | 319.27 / 344.31 / 5 | 17968.97 | 17990.57 |
+| user / 1 | indexed | 52.41 / 53.45 / 0 | 58.76 / 59.73 / 0 | 44.69 | 67.85 |
+| project / 1 | increment | 106.66 / 108.03 / 0 | 110.37 / 111.93 / 0 | 91.03 | 111.50 |
+| user / 1 | increment | 126.56 / 126.77 / 0 | 131.61 / 131.91 / 0 | 106.41 | 126.65 |
+
+**The 200 MiB target failed on both layouts.** At the same byte and row counts, the single file raised median construction by 58.46 MiB for the project and 23.21 MiB for the user. Both unchanged and one-row controls stayed below 132 MiB. The single-file one-row case still verifies a much larger committed prefix. These fixtures do not estimate normal sync sizes or establish a release regression.
+
+### What drives the peak
+
+The second arm records timings inside the tagged source. The first five numeric columns are median Linux VmHWM readings in MiB before and after input capture, at the highest RSS observed after a block of 512 rows, at the end of `GenerationIndex.index` and after its transaction. The kernel readings at successive boundaries sometimes fell, so the data retains each one. The last six columns are median milliseconds. The apply interval starts after canonicalization and includes `MemoryStore.apply`, FTS writes and generation row bookkeeping. The FTS interval is nested within apply. Commit measures the return from the transaction callback through completion of `.immediate()`.
+
+| Scope / files | Start | Read | Applying | Indexed | Committed | Read ms | Split ms | Decode ms | Apply ms | FTS ms | Commit ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| project / 36 | 49.69 | 101.16 | 177.58 | 212.14 | 205.12 | 46.02 | 15.82 | 527.90 | 12677.63 | 12078.40 | 209.76 |
+| user / 36 | 48.38 | 136.42 | 239.71 | 272.60 | 265.38 | 68.93 | 19.04 | 720.49 | 17313.43 | 16522.56 | 282.25 |
+| project / 1 | 49.81 | 105.30 | 225.64 | 252.51 | 251.76 | 43.13 | 12.07 | 527.96 | 11365.43 | 10774.40 | 206.03 |
+| user / 1 | 48.40 | 124.27 | 285.10 | 315.63 | 314.43 | 62.32 | 17.09 | 738.72 | 16491.48 | 15658.76 | 276.35 |
+
+The largest increase came during the interleaved decode and application loop. Median RSS growth from capture to the highest sampled post-apply boundary was 76.28 and 103.30 MiB for 36 project and user files, and 120.41 and 160.84 MiB for single files. FTS writes took 87.79% to 88.80% of construction time by median per-child share. Timing alone cannot identify which allocations remained resident.
+
+### Decoding and validation controls
+
+The follow-up at `78b9bca` ran two more fresh processes per case. The first opened no SQLite database. It read the new segments through `SegmentReader`, kept the captured buffers, split lines and exercised the tagged note parser, ID checks and canonicalization. The second ran a full instrumented open with additional readings around `snapshot(false)` and `reducePruneRows`. The first two columns of figures are from the independent decoder. The remaining columns are from the full open. Peaks are MiB, with one observation per boundary.
+
+| Scope / files | Read only | After decoding | After applying | Snapshot | Reduction | Snapshot ms | Reduction ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| project / 36 | 97.20 | 171.51 | 169.69 | 197.55 | 221.13 | 40.39 | 65.56 |
+| user / 36 | 112.97 | 249.86 | 264.19 | 289.26 | 293.95 | 50.21 | 80.76 |
+| project / 1 | 101.68 | 214.65 | 252.88 | 272.43 | 273.94 | 34.40 | 60.24 |
+| user / 1 | 136.29 | 303.73 | 318.69 | 347.94 | 349.63 | 53.45 | 89.21 |
+
+**Reading and decoding alone crossed 200 MiB in three of four cases.** The tagged reader reads the whole file, compares a second read of its complete prefix, caches a copy and returns a separate suffix copy. The index then splits a whole decoded segment and, for each ordinary note, re-encodes the line and validates it through a one-row legacy segment. In the full trace the single-file split alone raised current RSS by about 19 MiB for the project and 25 MiB for the user. These observations point to input copies and temporary decoding allocations. They do not identify an exact live heap size or a separate SQLite share.
+
+After application the large batch also triggered a snapshot of all 7,866 project or 10,781 user rows. Even with zero prune rows, the reducer validated source identities. This raised peaks further before commit. The first proposed change targets file copies and per-line decoding, leaving the snapshot, proof checks, FTS writes and transaction boundaries intact. A new paired run is needed to establish the effect on the 200 MiB target.
+
 ## Capture-size fixture
 
 On 2026-12-14 the original capture-size fixture on a Linux host did not reproduce the **200 MiB** R3 overage in #870. Its 36 searches did not cover construction on a home with long placement history. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. The macOS observations in #870 remain unexplained by this run.
@@ -807,6 +865,8 @@ For the #922 baseline, give both `head` and `main` the tagged `src/`, `bin/` and
 
 For the #922 streaming comparison, use the same layout with `src/`, `bin/` and `package.json` from `11789de` in `main` and `3c162ef` in `head`. Give both packages the three benchmark scripts and inspection helper from `3c162ef`. Verify both packages against their Git revisions and set `AMEM_BENCH_COMMIT` to the full ID of `3c162ef`. Run `--paired-construct ../main` once from `head`. Run `--construct-phases` separately from `head` for the diagnostic controls.
 
+For #923, replay `--curated-probe` with the release scripts. Use the same two tagged packages as for #922 with the #923 driver and helper from `c4b544e` for the paired run. For the additional diagnostic run use `78b9bca` in a tagged package. Run each new command once with the original layout and once with `--single`. Keep the diagnostic source anchors on the tagged runtime. Omit `--trace` when comparing two production revisions.
+
 The data preserves the IDs used for measurement. After the rebase onto #937, the corresponding revisions for `e078a86`, `204fe64`, `2b1dd29` and `3c162ef` are `8d15cd3`, `0f9c737`, `c1400b2` and `4b20c83` respectively. Their benchmark scripts and measured source trees are identical to the originals. When reproducing from a rebased revision, record the ID actually used.
 
 After `bun install --frozen-lockfile`, run one command at a time.
@@ -823,5 +883,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --history` | Cumulative history matrix and separate placement proof probes |
 | `bun scripts/measure-search-r3-870.ts --history --journal-only` | Live and frozen first calls only, with current indexes, from `aa56360` onward |
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
+| `bun scripts/measure-search-r3-870.ts --paired-catch-up ../main --trace` | Five fresh pairs per case, tagging only the head arm's large refreshes for phase timing (#923) |
+| `bun scripts/measure-search-r3-870.ts --catch-up-detail` | Independent decoder and instrumented validation boundaries on the release source (#923) |
 
 Adding `--smoke` to the capture or history command selects a small functional check. The history output prints one JSON object per line. Phase tuples give the name, wall ms, peak MiB, peak-raised flag and shared-window flag, in that order.
