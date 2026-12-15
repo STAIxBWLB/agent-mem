@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
@@ -10,6 +10,8 @@ import { WorkListStore } from "../src/memory/work-lists.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
+import { PLACEMENT_PROJECT_ENTRY_LIMIT } from "../src/memory/sync-placement-project-directories.ts";
 
 afterEach(closeInventoryFixtures);
 const privateVisibility = async () => "private" as const;
@@ -191,6 +193,60 @@ test("remote staging refuses source or policy drift and remains abandonable", as
     await expect(remoteRealmAdmission(b.home, target, { mode: "resume", visibility: privateVisibility })).rejects.toThrow("Local sources, policy, aliases, writers or journal changed");
     expect(existsSync(join(shardDir(b.home, target), "generation.json"))).toBe(false);
     expect(await remoteRealmAdmission(b.home, target, { mode: "abandon", confirm: true })).toMatchObject({ state: "abandoned" });
+  }
+}, 120_000);
+
+test("#896 AC1: remote admission names a local source bound in text and JSON without changing files", async () => {
+  const shared = "example.test/adoption-bound/shared", target = "example.test/adoption-bound/target";
+  const a = await inventoryFixture(2, [shared, target], true), b = await inventoryFixture(1, [shared], true), remote = bareRemote();
+  expect((await sync(a.home, a.opts(remote))).ok).toBe(true);
+  expect((await sync(b.home, b.opts(remote))).ok).toBe(true);
+  const projects = join(b.home, "projects"), names = new Set(readdirSync(projects));
+  for (let i = 0; names.size <= PLACEMENT_PROJECT_ENTRY_LIMIT; i++) {
+    const name = i.toString(16).padStart(16, "0");
+    if (names.has(name)) continue;
+    mkdirSync(join(projects, name), { mode: 0o700 }); names.add(name);
+  }
+  const before = inspectionFilesystemSnapshot(b.home), prior = process.env.AMEM_HOME; process.env.AMEM_HOME = b.home;
+  try {
+    for (const env of [{}, { CLAUDECODE: "1" }]) for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
+      const args = ["migrate", "--sync-placement", "--admit", target, "--from-remote", mode, ...(jsonMode ? ["--json"] : [])];
+      if (jsonMode) {
+        let exitCode = 0;
+        const output = await runCli(args, { cwd: b.root, env, visibility: privateVisibility, onExitCode: code => { exitCode = code; } });
+        expect(exitCode).toBe(1);
+        expect(JSON.parse(output)).toMatchObject({ state: "unavailable", sourceBlocker: { kind: "bound",
+          bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+          nextStep: expect.stringContaining("amem gc --empty-shards") } });
+        expect(output).not.toContain(target); expect(output).not.toContain(b.root);
+      } else {
+        const error = await runCli(args, { cwd: b.root, env, visibility: privateVisibility }).then(() => undefined, caught => caught as Error);
+        expect(error?.message).toContain(`source-files source bound (observed ${PLACEMENT_PROJECT_ENTRY_LIMIT + 1}, limit ${PLACEMENT_PROJECT_ENTRY_LIMIT})`);
+        expect(error?.message).toContain("amem gc --empty-shards");
+        expect(error?.message).not.toContain(target); expect(error?.message).not.toContain(b.root);
+      }
+    }
+    expect(inspectionFilesystemSnapshot(b.home)).toEqual(before);
+  } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+}, 120_000);
+
+test("#896 AC3: a remote metadata fault is not relabeled or exposed as a bound", async () => {
+  const shared = "example.test/adoption-metadata/shared", target = "example.test/adoption-metadata/target";
+  const b = await inventoryFixture(1, [shared], true), remote = bareRemote();
+  expect((await sync(b.home, b.opts(remote))).ok).toBe(true);
+  const descriptor = join(b.home, "projects", shardKeyHash(shared), "project.json"), privateText = `PRIVATE_METADATA_FAULT_${b.root}`;
+  writeFileSync(descriptor, `${privateText}\n`, { mode: 0o600 });
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = b.home;
+  try {
+    for (const mode of ["--dry-run", "--apply"] as const) {
+      const error = await runCli(["migrate", "--sync-placement", "--admit", target, "--from-remote", mode], { cwd: b.root, env: { CLAUDECODE: "1" }, visibility: privateVisibility })
+        .then(() => undefined, caught => caught as Error);
+      expect(error?.message).not.toContain("source bound");
+      expect(error?.message).not.toContain(privateText);
+      expect(error?.message).not.toContain(b.root);
+    }
+  } finally {
+    if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior;
   }
 }, 120_000);
 

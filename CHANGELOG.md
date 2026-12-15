@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Remote `--from-remote` admission and marked `migrate --sync-placement --apply` now preserve fixed source-bound and writer-renewal causes, observed values, limits and recovery steps. Metadata and modified or non-fixed errors remain masked for marked sessions. Refs #896.
 - `amem setup` no longer warns about an install root that placement sync already admits through its local writer proof (an agent-suite install with its receipt), so it asks for no needless inventory renewal. A root sync refuses keeps the warning and renewal commands, and human output now names the same cause as `--json`. Refs #927.
 - `amem alias compare` reports a forgotten key as `forgotten` even when an index is stale. The `archived` effect says when `amem sync` stops publishing an admitted realm that ends up archived. A curated index whose logs exceed the 256 MiB freshness limit shows `limited` with its own reason and no futile rebuild advice. Refs #889.
 - SessionStart can show a shorter, screened prefix of the newest Recap or fallback Compact when the full excerpt would exceed the brief budget. It keeps Records whole and marks shortened or omitted summaries as partial. Refs #932.
