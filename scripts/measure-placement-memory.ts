@@ -111,7 +111,7 @@ async function appendUpdate(root: string) {
 
 async function child(root: string, pass: string) {
   // Linux maxRSS can include the launcher before exec. Never switch counters mid-pass.
-  let missingPeak = false;
+  let missingPeak = false, highestKB = 0;
   function peakKB(): number {
     const kb = process.platform === "linux" ? processImageRssKB("self") : process.resourceUsage().maxRSS;
     // SyncProgress drops a throwing sink. Surface a lost reading again at return.
@@ -119,7 +119,9 @@ async function child(root: string, pass: string) {
       missingPeak = true;
       throw Error("placement child peak RSS unavailable");
     }
-    return kb;
+    // A later /proc reading can be lower than a peak already seen at a phase boundary.
+    highestKB = Math.max(highestKB, kb);
+    return highestKB;
   }
   const reading = (kb = peakKB()) => ({ ...usage(), peak: mib(kb * 1024) });
   const startKB = peakKB(), startReading = reading(startKB);
