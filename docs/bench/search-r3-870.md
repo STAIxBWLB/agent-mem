@@ -13,7 +13,7 @@ The rule set before the run required a decrease of at least 20 MiB for the curat
 | empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
 | empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
 
-**Cases above 200 MiB remain.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
+**Cases above 200 MiB remain.** This comparison covers current indexes and a short placement history. The [earlier frozen journal run](#paired-construction-result) exceeded 200 MiB in four of ten samples with compact anchors. The [streaming digest comparison](#streaming-the-projection-digest-922) below revisits that case. The [19 and 26 MB catch-ups](#small-increments-and-curated-page-allocations) also crossed 200 MiB. Indexing is unchanged. The [broad capture query](#separate-latency-finding) remains a separate latency finding.
 
 ### What changed
 
@@ -47,6 +47,71 @@ The MiB columns give the raw process peak at search completion. All 30 samples h
 | empty | 4 | head | 61.78515625 | 61.7109375 | 24.951 | 24.805 | 70.90 | 72.84 |
 | empty | 5 | main | 62.6015625 | 61.34765625 | 25.083 | 25.040 | 72.24 | 70.74 |
 
+## Streaming the projection digest (#922)
+
+**All 15 candidate constructions stayed below 200 MiB on 2026-12-15.** With 14,280 frozen records, the median fell 37.84 MiB and the maximum fell 69.51 MiB. The candidate used less memory in seven of ten frozen pairs. The largest candidate peak was 187.99609375 MiB. The [tagged control and phase study](#frozen-journal-construction-on-v0621-922) below motivated the change.
+
+| Journal | Source | Median MiB | Max MiB | At least 200 MiB | Median ms | Max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| live | v0.62.1 | 170.18 | 173.68 | 0 of 5 | 2311.12 | 2343.38 |
+| live | streaming | 170.65 | 172.38 | 0 of 5 | 2303.67 | 2318.60 |
+| frozen | v0.62.1 | 222.54 | 257.51 | 6 of 10 | 2440.86 | 2471.69 |
+| frozen | streaming | 184.70 | 188.00 | 0 of 10 | 2435.52 | 2486.46 |
+
+With the same records live, the median increased by 0.47 MiB and the maximum decreased by 1.30 MiB. The live median difference is smaller than the 12.70 MiB difference between two identical release packages in the earlier control. Construction time medians fell by 7.45 ms live and 5.34 ms frozen. The slowest frozen candidate took 14.76 ms longer than the slowest tagged sample. These samples establish the peak result for this synthetic fixture only. Other history sizes and index catch-up remain outside this run.
+
+### What the digest retains
+
+`PlacementProjection.digest()` now sorts the keys of one map at a time and sends each canonical key/value pair directly to SHA-256. This avoids holding all three sorted entry arrays and their combined canonical string. The v1 tag, epoch, sequence, head, state and row identity pairs, and request seals retain their original order and encoding. Both full and compact replay still compare the recomputed digest with the sealed projection.
+
+Tests at `bfcc3f5` compare both modes to `hashJSON` of the original array at ten frontiers, including empty maps and an out-of-order request, and retain the golden digest. The same tests passed before and after streaming. They cover a wrong projection digest, a missing or same-size replaced archive member after warm reads, an invalid record seal, a changed selector and full versus compact evidence.
+
+### Tagged versus streaming samples
+
+The [raw data](search-922.json) separates the paired run (`paired-construction`) from the earlier tagged runs and instrumented probes. Both arms ran the same driver from `3c162ef` on the same Linux x86_64 host with Bun 1.4.4. The candidate also includes the changes from #928 and #929 since the tag. Only the digest changed in placement code. The run checked the packages against the following Git source trees.
+
+| Driver label | Revision | Source tree |
+| --- | --- | --- |
+| main | v0.62.1, `11789de` | `5d63a3cb0ae70877e8012873cb97dd9bde14d619` |
+| head | streaming, `3c162ef` | `948236d4d379bb955e14f2235302632aa1600ce7` |
+
+One disposable home held 879,000 captures across 242 databases, 18 writer roots and 10 checkpoints. The parent primed the project and user indexes (65,433,600 and 89,624,576 bytes). It ran five pairs with the journal live, froze those records in checkpoint 11, verified replay and ran ten frozen pairs. The first arm alternated continuously. One-minute load after each child ranged from 2.94 to 3.33.
+
+Each fresh `--smol` child received one empty first query. The table shows the process peak at construction completion and elapsed time inside construction, before search. Medians and differences use unrounded samples. For ten samples the median averages the middle two.
+
+| Journal | Pair | First | Tag MiB | Streaming MiB | Tag ms | Streaming ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| live | 1 | v0.62.1 | 170.18359375 | 172.375 | 2343.38 | 2318.60 |
+| live | 2 | streaming | 173.67578125 | 169.91796875 | 2285.81 | 2253.80 |
+| live | 3 | v0.62.1 | 153.82421875 | 171.875 | 2304.97 | 2303.67 |
+| live | 4 | streaming | 151.30078125 | 155.24609375 | 2316.64 | 2302.17 |
+| live | 5 | v0.62.1 | 170.765625 | 170.65234375 | 2311.12 | 2318.40 |
+| frozen | 1 | streaming | 224.44921875 | 162.44140625 | 2446.00 | 2453.84 |
+| frozen | 2 | v0.62.1 | 226.3984375 | 186.02734375 | 2471.69 | 2486.46 |
+| frozen | 3 | streaming | 179.8125 | 162.546875 | 2422.36 | 2446.85 |
+| frozen | 4 | v0.62.1 | 255.45703125 | 163.33984375 | 2406.90 | 2405.37 |
+| frozen | 5 | streaming | 168.421875 | 184.5625 | 2443.93 | 2413.94 |
+| frozen | 6 | v0.62.1 | 172.89453125 | 187.99609375 | 2459.00 | 2458.14 |
+| frozen | 7 | streaming | 220.625 | 185.15234375 | 2432.59 | 2411.51 |
+| frozen | 8 | v0.62.1 | 154.91796875 | 184.83203125 | 2437.78 | 2430.66 |
+| frozen | 9 | streaming | 257.5078125 | 185.77734375 | 2462.38 | 2440.38 |
+| frozen | 10 | v0.62.1 | 227.62890625 | 159.265625 | 2415.03 | 2403.40 |
+
+### Validation after streaming
+
+A separate run of the [phase controls](#isolating-projection-validation) at `3c162ef` used 40 fresh children, five per applicable mode and layout (load 3.34 to 3.72). The `streaming-phases` records include every observation. All populated projections still covered 238 chunks, 9,613,614 bytes and 14,280 records. The live digest controls matched the sealed frozen digest. No phase or archive recheck reading reached 200 MiB. The largest reading was 173.438 MiB.
+
+For direct frozen opens, the median VmHWM at replay completion was nearly unchanged. At validation completion it was 27.628 MiB lower. The extra live digest showed a similar decrease. These are separate diagnostic runs, so their medians do not enter the paired result.
+
+| Direct open | Source | After replay MiB | After validation MiB | Validation ms | At open MiB | Max at open MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| frozen | v0.62.1 | 94.094 | 153.523 | 101.012 | 221.699 | 247.977 |
+| frozen | streaming | 94.148 | 125.895 | 100.870 | 152.102 | 157.352 |
+| live with extra digest | v0.62.1 | 95.629 | 153.703 | 100.986 | 153.180 | 243.809 |
+| live with extra digest | streaming | 95.859 | 127.613 | 103.095 | 149.066 | 152.773 |
+
+All five direct frozen opens still made 22 archive rechecks apiece. The highest reading around those checks was 156.375 MiB. The process continued to grow after validation. The measurements do not explain the late rise seen around checks 2 through 5 on the release, or guarantee a bound on other workloads.
+
 ## Frozen journal construction on v0.62.1 (#922)
 
 **The release reproduced the overage on 2026-12-15.** With 14,280 records live, none of 10 cold constructions reached 200 MiB. After freezing those records in checkpoint 11, 12 of 20 reached that limit. The largest was 255.33 MiB. The median across the two identical copies rose from 159.51 to 224.56 MiB. R3 requires each construction to stay below 200 MiB.
@@ -60,7 +125,7 @@ The [individual construction and phase samples](search-922.json) include elapsed
 | frozen | main | 10 | 226.33 | 255.33 | 6 | 2418.64 |
 | frozen | head | 10 | 224.17 | 253.48 | 6 | 2411.08 |
 
-All three runs used one Linux x86_64 host, Bun 1.4.4 and fresh `--smol` children. The driver created a disposable synthetic home per run with 879,000 captures in 242 databases, 18 writer roots, a post-activation realm extension and 10 checkpoints before freezing the journal. The parent brought both indexes current. The project and user indexes measured 65,425,408 and 89,649,152 bytes in the baseline. The same home served both layouts within each run.
+The three release-only runs used one Linux x86_64 host, Bun 1.4.4 and fresh `--smol` children. The driver created a disposable synthetic home per run with 879,000 captures in 242 databases, 18 writer roots, a post-activation realm extension and 10 checkpoints before freezing the journal. The parent brought both indexes current. The project and user indexes measured 65,425,408 and 89,649,152 bytes in the baseline. The same home served both layouts within each run.
 
 In the baseline, five live pairs and ten frozen pairs alternated starting package continuously across the checkpoint. Each child issued only an empty first query and reported one unshared `construct` rise before query execution. The table uses the raw process peak at that point and the time inside construction.
 
@@ -90,7 +155,7 @@ The follow-up (`2b1dd29`, 40 children, load 2.86 to 3.18) added `open-digest` an
 
 The direct frozen opens reached a median 153.523 MiB at validation. Among the four over budget, the first reading at or above 200 MiB came around archive recheck 2 in one child, recheck 3 in two and recheck 5 in one, out of 22 checks each. One direct live open with the extra digest crossed at recheck 2. The primed opens stayed below the limit through 24 rechecks. Each pair in `rechecks` records VmHWM before enumeration and just before hashing the stamp key. Readings sometimes fell between observations, including 246.117 to 243.809 MiB by the end of the live outlier. The JSON retains each reading and phase VmRSS.
 
-Process peaks cannot identify individual allocations. The digest currently builds sorted entry arrays and a full canonical string. Hashing the same canonical bytes incrementally is a candidate for a paired test. The later rise remains unexplained and the R3 gap stays open.
+Process peaks cannot identify individual allocations. The release constructed sorted entry arrays and a full canonical string. These observations motivated the [paired test of incremental hashing](#streaming-the-projection-digest-922). The cause of the later rise during archive rechecks remains open.
 
 ## Paired construction result
 
@@ -739,6 +804,8 @@ To reproduce the paired construction comparison, use a clean checkout at `3ff846
 For the #924 caller comparison, use the measurement checkout for C. Prepare sibling packages `tag` and `paging` with `src/`, `bin/` and `package.json` from `11789de` and `69a6cbe` respectively. Give them the two `measure-search-r3-870*.ts` scripts from C and link the same installed dependencies. The driver uses a private home, checks the ordered responses by digest and emits one numeric record per timed call in execution order. The stage 2 injection script depends on the earlier source layout and is available at `0a814fd` only for reproduction.
 
 For the #922 baseline, give both `head` and `main` the tagged `src/`, `bin/` and `package.json` from `11789de`. Copy both `scripts/measure-search-r3-870*.ts` files and `test/fakes/sync-placement-inspection.ts` from `e078a86`, link the same installed dependencies and run the paired construction command from `head`. For each phase run, prepare only `head` with the same tagged files and include `scripts/measure-construct-922.ts`. Use scripts and helper from `204fe64` for the first run or `2b1dd29` for the follow-up. Set `AMEM_BENCH_COMMIT` to the full driver commit ID in these temporary packages. Verify the tagged source against `git rev-parse v0.62.1:src` before running.
+
+For the #922 streaming comparison, use the same layout with `src/`, `bin/` and `package.json` from `11789de` in `main` and `3c162ef` in `head`. Give both packages the three benchmark scripts and inspection helper from `3c162ef`. Verify both packages against their Git revisions and set `AMEM_BENCH_COMMIT` to the full ID of `3c162ef`. Run `--paired-construct ../main` once from `head`. Run `--construct-phases` separately from `head` for the diagnostic controls.
 
 After `bun install --frozen-lockfile`, run one command at a time.
 
