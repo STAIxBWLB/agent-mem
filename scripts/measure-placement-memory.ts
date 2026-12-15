@@ -149,15 +149,15 @@ function remoteDigest(remote: string): string {
 }
 
 function matrix() {
-  const runs = Number(value("--runs") ?? 3), wanted = value("--scenario")?.split(",") ?? Object.keys(SCENARIOS), extra = has("--no-sample") ? ["--no-sample"] : [];
+  const runs = Number(value("--runs") ?? 3), wanted = value("--scenario")?.split(",") ?? Object.keys(SCENARIOS), extra = has("--no-sample") ? ["--no-sample"] : value("--sample-ms") ? ["--sample-ms", value("--sample-ms")!] : [];
   const bun = process.execPath, run = (args: string[]) => {
     const out = spawnSync(bun, [self, ...args], { encoding: "utf8", maxBuffer: 256 << 20 });
     if (out.status !== 0) throw Error(`child ${args[0]} exited ${out.status}: ${out.stderr.trim().split("\n").slice(-3).join(" | ")}`);
     return JSON.parse(out.stdout.trim().split("\n").at(-1)!);
   };
-  const git = spawnSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8", cwd: join(self, "..") }).stdout.trim();
+  const git = spawnSync("git", ["rev-parse", "--short=12", "HEAD"], { encoding: "utf8", cwd: join(self, "..") }).stdout?.trim() ?? "";
   const loadavg = (() => { try { return readFileSync("/proc/loadavg", "utf8").trim().split(" ").slice(0, 3).join(" "); } catch { return null; } })();
-  console.log(JSON.stringify({ environment: { bun: Bun.version, revision: git, platform: `${process.platform}-${process.arch}`, loadavg, runs, sampling: extra.length ? "off" : `${value("--sample-ms") ?? 50} ms`, total: TOTAL, rowBytes: BYTES } }));
+  console.log(JSON.stringify({ environment: { bun: Bun.version, revision: git, platform: `${process.platform}-${process.arch}`, loadavg, runs, sampling: has("--no-sample") ? "off" : `${value("--sample-ms") ?? 50} ms`, total: TOTAL, rowBytes: BYTES } }));
   for (const name of wanted) {
     const shape = SCENARIOS[name]; if (!shape) throw Error(`unknown scenario ${name}`);
     {
@@ -177,13 +177,14 @@ function matrix() {
             // One appended note republishes its project realm; the user realm was observed to republish with it (2 committed).
             updateOk: update.ok && [1, 2].includes(update.outcomes.committed ?? 0) && (update.outcomes["not-needed"] ?? 0) === expected - (update.outcomes.committed ?? 0) && finalDigest !== digest };
           // Final records are the remote after the update pass; equivalence across runs compares these, from passing runs only.
-          if (checks.firstOk && checks.unchangedOk && checks.updateOk) digests.push(finalDigest);
+          if (checks.firstOk && checks.unchangedOk && checks.updateOk) digests.push(finalDigest); else process.exitCode = 1;
           for (const pass of [first, unchanged, update]) console.log(JSON.stringify({ scenario: name, run: i + 1, rows: prepared.rows, sourceBytes: prepared.sourceBytes, expectedRealms: expected, ...pass }));
           console.log(JSON.stringify({ scenario: name, run: i + 1, checks, firstDigest: digest, finalDigest }));
-        } catch (error) { console.log(JSON.stringify({ scenario: name, run: i + 1, failure: error instanceof Error ? error.message : String(error) })); }
+        } catch (error) { process.exitCode = 1; console.log(JSON.stringify({ scenario: name, run: i + 1, failure: error instanceof Error ? error.message : String(error) })); }
         finally { rmSync(root, { recursive: true, force: true }); }
       }
-      console.log(JSON.stringify({ scenario: name, equivalentFinalRecords: new Set(digests).size === 1 && digests.length === runs }));
+      const equivalent = new Set(digests).size === 1 && digests.length === runs; if (!equivalent) process.exitCode = 1;
+      console.log(JSON.stringify({ scenario: name, equivalentFinalRecords: equivalent }));
     }
   }
 }

@@ -104,7 +104,7 @@ Post-review smoke (macOS arm64, Bun 1.4.4, `bun scripts/measure-placement-memory
 
 - One Linux host, three runs per scenario, synthetic rows with plain ASCII text (mem:c390a851 notes that plain-ASCII fixtures overstate screen speedups on real capture).
 - No scenario approaches the size of the observed home; a 2600-row thirteen-realm first pass already takes about 27 minutes, so larger shapes need a longer budget or a narrower harness.
-- Readings at phase boundaries miss intra-phase peaks; the 50 ms sampler covers them (`sampledRssMax` tracks `peak` within 1-4 MiB).
+- Readings at phase boundaries miss intra-phase peaks; the 50 ms sampler narrows the gap but does not close it: across the 63 sampled passes, `peak` exceeds `sampledRssMax` by 0 to 21.9 MiB, so short peaks between samples remain.
 
 ## Recommendation (AC4)
 
