@@ -425,6 +425,8 @@ The probe also observed method-boundary peaks of 211.88 MiB for project catch-up
 
 ## Opening a large unindexed suffix (#923)
 
+**The candidate was withdrawn.** All 20 large refreshes exceeded 200 MiB at both construction and first search. The 36-file project regressed from a first-search median of 197.47 MiB to 213.02 MiB. Decoding the 26 MB user suffix across 36 files reached 214.75 MiB even without SQLite. The production reader and index remain unchanged. The regression tests and [measurements](search-923.json) remain available, and #923 stays open.
+
 The original v0.62.1 `--curated-probe` reproduced the user overage. With 36 segments, the project open and first empty search reached 189.91 and 193.13 MiB. The corresponding user peaks were 295.35 and 299.58 MiB. The largest one-row completion was 87.93 MiB. This probe instruments synchronous methods. The paired runs below use separate children for attribution.
 
 ### Tagged measurements
@@ -485,7 +487,7 @@ After application the large batch also triggered a snapshot of all 7,866 project
 
 **The candidate missed the 200 MiB target in all 20 large refreshes, at both construction and first search.** The largest candidate peaks were 274.96 MiB at construction and 278.72 MiB at search completion. Project catch-up across 36 files regressed from 197.47 to 213.02 MiB at first search by median. Median completion peaks fell for the other three large cases. All 40 candidate controls stayed below 84 MiB.
 
-The candidate reads one physical line at a time from the captured suffix. Ordinary generation rows reuse the parsed value for `checkedEntry`. The reader compares every complete byte again with a 64 KiB buffer and keeps the first allocation in its private prefix cache only for a complete, mutable file. The returned suffix remains a separate copy. The cache and the captured suffix still scale with input size. The index format and atomic transaction stayed unchanged.
+The withdrawn candidate read one physical line at a time from the captured suffix. Ordinary generation rows reused the parsed value for `checkedEntry`. The reader compared every complete byte again with a 64 KiB buffer and kept the first allocation in its private prefix cache only for a complete, mutable file. The returned suffix remained a separate copy. The cache and the captured suffix still scaled with input size. The index format and atomic transaction stayed unchanged.
 
 The driver at `894ff918dd3a8b12e9eab280a19c1744d32daf50` used v0.62.1 as `main` and the candidate (source tree `c8783db34943a25d91f8a636db64d509f7f9e9ac`) as `head`. Both source trees were checked against Git. This compares the release and the branch, including intervening changes on main. Both arms ran without tracing. Each case used five alternating pairs on the same host with the same fixture and restoration procedure as above. One-minute load ranged from 3.07 to 4.19. Every peak and elapsed time is in [the raw records](search-923.json) under `candidate.paired`.
 
@@ -521,7 +523,7 @@ A separate `--catch-up-detail` run used the candidate's line decoder and sampled
 - Both user traces already exceeded 200 MiB during row processing. The 10,781-row snapshot added another 32.98 or 40.46 MiB. Reduction then added 2.04 or 25.31 MiB, respectively. There were no prune rows. Source identity checks still ran.
 - The 36-file user decoder alone reached 214.75 MiB. The sample across individual FTS calls cannot rule out cumulative FTS or allocator effects. The full traces cannot partition the row-processing peak between decoding and application.
 
-The run stopped at the agreed limit. No further production change or transaction batching was attempted. The snapshot is a measurable source of pressure, but eliminating its entire increase would still leave both user traces above 200 MiB during application.
+Both project traces crossed the limit during the snapshot. Both user traces were already above it during application, so removing the snapshot increase alone would leave the user overage. The experiment stopped here. The production changes in `e19b241` and `19cb9d2` were reverted. The benchmark's decoder and timing hooks again follow the original reader.
 
 ## Capture-size fixture
 

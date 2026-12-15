@@ -197,11 +197,7 @@ export class GenerationIndex {
     for (const segment of captured.segments) {
       const consumed = (db.query("SELECT offset FROM generation_segments WHERE source=? AND path=?").get(segment.source, segment.path) as { offset: number } | null)?.offset ?? 0;
       if ((segment.start ?? 0) > consumed) return fail();
-      const suffix = segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0)));
-      for (const raw of completeLines(suffix)) {
-        if (!raw.length) continue;
-        // Preserve the lossy UTF-8 decode and let JSON.parse reject whitespace-only rows.
-        const line = raw.toString("utf8");
+      for (const line of segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0))).toString("utf8").split("\n").filter(Boolean)) {
         let parsed: unknown;
         try { parsed = JSON.parse(line); } catch { if (segment.source === "generation") return fail(); this.recordSkipped(segment); continue; }
         if (segment.source === "generation" && parsed && typeof parsed === "object" && (parsed as { op?: string }).op === "prune") {
@@ -216,13 +212,9 @@ export class GenerationIndex {
           db.query("INSERT OR IGNORE INTO generation_vault_links VALUES (?,?,?,?,?,?)").run(row.id, row.target, row.rowHash, row.project, row.path, row.at);
           continue;
         }
-        let row: Entry | undefined;
-        if (segment.source === "generation") row = checkedEntry(parsed);
-        else {
-          const bytes = Buffer.from(line + "\n");
-          row = legacyEntries([{ ...segment, bytes, offset: bytes.length, hash: digest(bytes) }], { onMalformed: () => this.recordSkipped(segment) })[0];
-          if (!row) continue;
-        }
+        const bytes = Buffer.from(line + "\n");
+        const row = legacyEntries([{ ...segment, bytes, offset: bytes.length, hash: digest(bytes) }], { strict: segment.source === "generation", onMalformed: () => this.recordSkipped(segment) })[0];
+        if (!row) continue;
         const canonical = canonicalJSON(row), old = db.query("SELECT line,local,public,own,legacy FROM generation_rows WHERE id=?").get(row.id) as { line: string; local: number; public: number; own: number; legacy: number } | null;
         if (old && old.line !== canonical) fail();
         this.options.apply(line, segment.path);
