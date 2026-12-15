@@ -55,6 +55,7 @@ const statStamp = (stat: { dev: bigint | number; ino: bigint | number; size: big
 /** Handle-local SHA state: unchanged persisted metadata costs no data read or hashing, including reopen. */
 export class SegmentReader {
   private readonly prefixes = new Map<string, PrefixState>();
+  private comparison?: Buffer;
   private measured: SegmentReadMetrics = { bytesRead: 0, bytesHashed: 0, coldChanged: 0 };
   private remainingSourceBytes: number;
   private remainingRows: number;
@@ -106,15 +107,26 @@ export class SegmentReader {
     try {
       const opened = fstatSync(fd, { bigint: true });
       if (statStamp(opened) !== stamp) failure();
-      const read = (length: number): Buffer => {
-        if (length > this.remainingBytes) throw new SegmentReadBudgetError();
-        const bytes = Buffer.alloc(length); let at = 0;
-        while (at < length) { const n = readSync(fd, bytes, at, length - at, at); if (!n) failure(); at += n; this.measured.bytesRead += n; this.remainingBytes -= n; }
-        return bytes;
-      };
-      const all = read(size), end = all.lastIndexOf(10) + 1, bytes = all.subarray(0, end);
+      if (size > this.remainingBytes) throw new SegmentReadBudgetError();
+      const all = Buffer.alloc(size);
+      for (let at = 0; at < size;) {
+        const n = readSync(fd, all, at, size - at, at);
+        if (!n) failure();
+        at += n; this.measured.bytesRead += n; this.remainingBytes -= n;
+      }
+      const end = all.lastIndexOf(10) + 1, bytes = all.subarray(0, end);
       if (prior && end < prior.offset) failure();
-      if (!read(end).equals(bytes) || fstatSync(fd, { bigint: true }).size < opened.size) failure();
+      // Reserve the entire comparison before its first read, including on bounded inspection paths.
+      if (end > this.remainingBytes) throw new SegmentReadBudgetError();
+      for (let at = 0; at < end;) {
+        const scratch = this.comparison ??= Buffer.alloc(64 * 1024);
+        const length = Math.min(scratch.length, end - at);
+        const n = readSync(fd, scratch, 0, length, at);
+        this.measured.bytesRead += n; this.remainingBytes -= n;
+        if (n !== length || !scratch.subarray(0, n).equals(bytes.subarray(at, at + n))) failure();
+        at += n;
+      }
+      if (fstatSync(fd, { bigint: true }).size < opened.size) failure();
       // Count physical nonblank source rows before any canonical source map can grow.
       if (this.remainingRows !== Infinity) for (const line of completeLines(bytes)) if (line.toString("utf8").trim()) {
         if (this.remainingRows < 1) throw new SegmentReadBudgetError({ kind: "rows", limit: this.sourceRowLimit!, observed: this.sourceRows + 1 });
@@ -142,7 +154,8 @@ export class SegmentReader {
         } else { hasher.update(bytes); this.measured.bytesHashed += bytes.length; }
       }
       const hash = hasher.copy().digest("hex");
-      if (!immutable) this.prefixes.set(path, { offset: end, hash, hasher, bytes: Buffer.from(bytes) });
+      // Keep the verified allocation private. Never pin an incomplete tail or alias the caller's suffix.
+      if (!immutable) this.prefixes.set(path, { offset: end, hash, hasher, bytes: end === size ? all : Buffer.from(bytes) });
       const start = !full && prior ? prior.offset : 0;
       // A concurrent append is outside the captured length; retain the earlier stamp so the next read notices it.
       return { bytes: Buffer.from(bytes.subarray(start)), ...(start ? { start } : {}), offset: end, hash, tailBytes: size - end, stamp };
