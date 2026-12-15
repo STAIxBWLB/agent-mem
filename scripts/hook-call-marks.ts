@@ -30,7 +30,7 @@ export const callAnchors: Record<string, [string, string, string?][]> = {
   "src/hooks.ts": [
     ["worker-deadline", "stop(); resolve(undefined);"],
     ["worker-capture-confirmed", "    result.captured = parsed.captured === true;", "parsed.captured === true"],
-    ["session-stage-done", "  if (!pending && !full) return undefined;"],
+    ["session-stage-done", "  if (!pending && !full && !contextOnly) return undefined;"],
     ["intake-done", '    if (args[0] === "SessionStart" && metricInputString(input, "source")'],
     ["intake-start", "    const reader = Bun.stdin.stream().getReader();"],
     ["stage-start", "  try { pending = await stageHookCapture(event, input, { ...options, base, deferAtCapacity: true }); }\n  catch (error) {\n    if (!(error instanceof HookSpoolFull)) throw error;"],
@@ -41,7 +41,7 @@ export const callAnchors: Record<string, [string, string, string?][]> = {
     ["identity-reaped", "    usage.rssSources = combineRssSources(...[...pending.values()].map(child => child.usage.rssSources));"],
   ],
   "src/hook-spool.ts": [
-    ["screen-start", "  if (!await policy.screen(input)) return undefined;\n  const value = structuredClone(input)"],
+    ["screen-start", "    if (!await policy.screen(input)) return undefined;\n    const clone: unknown = structuredClone(input)"],
     ["screen-done", "  return publishCapture(event, capture, { ...options, cwd, base });"],
   ],
 };
