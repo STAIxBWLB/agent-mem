@@ -45,14 +45,14 @@ test("a main check that skipped its heavy jobs by reusing a PR proof is refused 
   expect(completeMatrix(wrongN,{test:4,"test-macos":4})).toBe(false);
   expect(completeMatrix(wrongN,{test:1,"test-macos":1})).toBe(true);
   const workflow=readFileSync(join(import.meta.dir,"..",".github","workflows","check.yml"),"utf8");
-  expect(workflowShards(workflow)).toEqual({test:4,"test-macos":4});
+  expect(workflowShards(workflow)).toEqual({test:4,"test-macos":8});
   expect(workflowShards(workflow.replace("shard: [1, 2, 3, 4]","shard: [1, 2, 4]"))).toBeNull();
   expect(workflowShards("jobs: {}")).toBeNull();
 });
 test("the release matrix is read at the target commit through the API, so a shallow checkout's older dispatch target still proves (#503 AC4)",async()=>{
   const workflow=readFileSync(join(import.meta.dir,"..",".github","workflows","check.yml"),"utf8"),paths:string[]=[];
   const api=(body:unknown)=>async(path:string)=>{paths.push(path);return body;};
-  expect(await releaseShards(api({type:"file",encoding:"base64",content:Buffer.from(workflow).toString("base64")}),commit)).toEqual({test:4,"test-macos":4});
+  expect(await releaseShards(api({type:"file",encoding:"base64",content:Buffer.from(workflow).toString("base64")}),commit)).toEqual({test:4,"test-macos":8});
   expect(paths).toEqual([`contents/.github/workflows/check.yml?ref=${commit}`]);
   for(const body of [{type:"dir"},{type:"file",encoding:"none",content:""},{type:"file",encoding:"base64",content:Buffer.from("jobs: {}").toString("base64")}])
     await expect(releaseShards(api(body),commit)).rejects.toThrow("Push the release tree to main");

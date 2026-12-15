@@ -244,7 +244,7 @@ test('workflow retains required names and installs docs tools only for light che
   }
   type Matrix = { os: string[]; shard?: number[]; total?: number[] };
   expect(tests!.strategy!.matrix as Matrix).toEqual({ os: ['ubuntu-latest'], shard: [1, 2, 3, 4], total: [4] });
-  expect(testsMac.strategy!.matrix as Matrix).toEqual({ os: ['macos-latest'], shard: [1, 2, 3, 4], total: [4] });
+  expect(testsMac.strategy!.matrix as Matrix).toEqual({ os: ['macos-latest'], shard: [1, 2, 3, 4, 5, 6, 7, 8], total: [8] }); // #950
   expect(measure!.strategy!.matrix.os).toEqual(['ubuntu-latest']);
   expect(measureMac.strategy!.matrix.os).toEqual(['macos-latest']);
   expect(testsMac.steps).toEqual(tests!.steps);
@@ -284,9 +284,9 @@ test('workflow retains required names and installs docs tools only for light che
 
 describe('#503 identical-tree main push reuse', () => {
   const REPO = 'STAIxBWLB/agent-mem', PUSHED = 'a'.repeat(40), HEAD = 'b'.repeat(40), TREE = 'c'.repeat(40), OTHER = 'd'.repeat(40);
-  const SHARDS = { test: 4, 'test-macos': 4 };
+  const SHARDS = { test: 4, 'test-macos': 8 }; // #950: macOS runs 8 shards
   const ok = (name: string) => ({ name, status: 'completed', conclusion: 'success' });
-  const heavyJobs = (n = 4, m = 4) => [...Array.from({ length: n }, (_, s) => ok(`test (ubuntu-latest, ${s + 1}, ${n})`)), ...Array.from({ length: m }, (_, s) => ok(`test-macos (macos-latest, ${s + 1}, ${m})`)),
+  const heavyJobs = (n = SHARDS.test, m = SHARDS['test-macos']) => [...Array.from({ length: n }, (_, s) => ok(`test (ubuntu-latest, ${s + 1}, ${n})`)), ...Array.from({ length: m }, (_, s) => ok(`test-macos (macos-latest, ${s + 1}, ${m})`)),
     ok('measure (ubuntu-latest)'), ok('measure-macos (macos-latest)')];
   const fullJobs = (tree = TREE) => [ok('decision'), ok(`checkout-tree ${tree}`), ...heavyJobs(), ok('check (ubuntu-latest)'), ok('check (macos-latest)')];
   const skipped = (name: string) => ({ name, status: 'completed', conclusion: 'skipped' });
