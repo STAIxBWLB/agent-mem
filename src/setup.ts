@@ -1086,7 +1086,7 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
       warningCount++; // #927: the cause comes from the same note --json prints; a renewal command that could not be built only changes the next step.
       const outside = plan.placementWriter.includes("outside the active") || plan.placementWriter.includes("not yet in the active");
       report.bullet("warn", outside ? writerCommands[0] === "amem doctor"
-        ? "This install root is outside the active placement writer inventory; sync may refuse until it is renewed. The renewal command could not be built here because a recorded writer root could not be resolved."
+        ? "This install root is outside the active placement writer inventory; sync may refuse until it is renewed. The renewal command could not be built here safely; amem doctor shows why."
         : "This install root is outside the active placement writer inventory; sync may refuse until it is renewed."
         : "The active placement writer inventory could not be verified.");
       for (const command of writerCommands) report.next(command);
