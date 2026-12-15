@@ -668,10 +668,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     throw error;
   }
   const dispatch = () => runParsedCommand(argv, context, parsed);
-  // Cross-project listings budget each shard separately. Keep snapshot-only
-  // inspection and commands that can write out of the display scope.
+  // Cross-project listings budget each shard separately. Fenced history,
+  // snapshot-only inspection and commands that can write keep their own waits.
   const display = ["search", "list", "show", "graph", "goal list", "goal show", "review list", "review show", "brief", "vault-candidates"];
   return display.includes(parsed.path.join(" ")) && !parsed.options["--all-projects"] && !parsed.options["--read-only"]
+    && !parsed.options["--history"] && parsed.options["--as-of"] === undefined
     && !(parsed.path[0] === "vault-candidates" && parsed.options["--project"] !== undefined) ? withReadDeadline(dispatch) : dispatch();
 }
 

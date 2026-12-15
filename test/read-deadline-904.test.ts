@@ -25,6 +25,22 @@ for (const marked of [false, true]) test("#904.5 admission and unsharded prepara
   } finally { h.close(); }
 }, 15_000);
 
+test("#904 fenced history and as-of recall keep their own waits", async () => {
+  const h = legacy(), recall = MemoryStore.prototype.recallState, seen: (number | undefined)[] = [];
+  const spy = spyOn(MemoryStore.prototype, "recallState").mockImplementation(function (this: MemoryStore, ...args) {
+    seen.push(readDeadline());
+    return recall.apply(this, args);
+  });
+  try {
+    for (const command of [["search", "inventory"], ["list"], ["show", h.noteId]]) {
+      for (const flags of [["--history"], ["--as-of", new Date().toISOString()]]) {
+        expect(await runCli([...command, ...flags, "--json"], { cwd: h.cwd, env: {} })).toContain("inventory");
+      }
+    }
+    expect(seen).toEqual(Array(6).fill(undefined));
+  } finally { spy.mockRestore(); h.close(); }
+}, 15_000);
+
 test("#904.5 marked goal show checks and displays from one open", async () => {
   const h = legacy(), closed = spyOn(MemoryStore.prototype, "close");
   try {
@@ -39,10 +55,9 @@ test("#904.5 a lazy shared MCP open and first read have one deadline, the next c
   const context: SessionContext = { sessionId: "deadline", cwd: h.cwd, env: { AMEM_HOME: h.home } };
   const search = () => shared.tools.amem_search!({ query: "inventory" }, context);
   try {
-    await consecutive(join(h.home, "reader-admission.db"), join(h.home, "mutation-lock.db"), search);
-    const release = hold(join(h.home, "mutation-lock.db")), start = performance.now();
-    try { await boundedBusy(search); } finally { release(); }
-    expect(performance.now() - start).toBeGreaterThan(300);
+    const first = await consecutive(join(h.home, "reader-admission.db"), join(h.home, "mutation-lock.db"), search);
+    const release = hold(join(h.home, "mutation-lock.db"));
+    try { expect(await boundedBusy(search)).toBeGreaterThan(first); } finally { release(); }
     expect(JSON.stringify(await search())).toContain("inventory");
   } finally { await shared.close?.(); h.close(); }
 }, 15_000);

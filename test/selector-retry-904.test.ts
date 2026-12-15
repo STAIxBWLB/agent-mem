@@ -7,6 +7,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { canonicalJSON, hashJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
 import * as platform from "../src/memory/platform.ts";
+import * as diagnostic from "../src/memory/profile-lock-diagnostic.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import * as advance from "../src/memory/public-prune-advance.ts";
 import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
@@ -151,19 +152,22 @@ test("#904.3 no intent requires the same live lock across the check and a cohere
   for (const run of [f.start, () => search(mcp)]) expect(await outcome(run)).toContain("profile lock prevents reader admission");
 }, 60_000);
 
-test("#904.3 a v3 writer finishes between the lock refusal and MCP classification", async () => {
+for (const point of ["diagnostic", "classification"]) test("#904.3 a v3 writer finishes before " + point, async () => {
   const f = await fixture(3), mcp = f.start(), lock = join(f.home, "profile.lock");
   const seen: string[] = [];
   await advance.advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
     if (phase !== "after-profile") return;
     for (const hide of [[f.intent, lock], [f.intent], [lock]]) for (const run of [f.start, () => search(mcp)]) {
-      const classify = advance.livePlacementAdvance;
+      const classify = advance.livePlacementAdvance, recovery = diagnostic.profileLockRecoveryError;
       const hidden: string[] = [];
-      const spy = spyOn(advance, "livePlacementAdvance").mockImplementation((...args) => {
+      const finish = () => {
+        expect(fs.lstatSync(f.intent).nlink).toBe(1);
         // The writer removes intent first. Lock-only disappearance leaves an orphan.
         for (const file of hide) { fs.renameSync(file, file + ".held"); hidden.push(file); }
-        return classify(...args);
-      });
+      };
+      const spy = point === "diagnostic"
+        ? spyOn(diagnostic, "profileLockRecoveryError").mockImplementation(home => { finish(); return recovery(home); })
+        : spyOn(advance, "livePlacementAdvance").mockImplementation(home => { finish(); return classify(home); });
       try {
         const result = await outcome(run);
         expect(spy).toHaveBeenCalledTimes(1);

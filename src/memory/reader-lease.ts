@@ -95,23 +95,22 @@ function admitReader(memoryDir: string): void {
   assertNoPendingPurge(memoryDir);
   // The profile lock is created under the same reader admission fence, then held across migration awaits.
   // Even a malformed or stale marker refuses admission; only the profile-lock owner may reclaim it.
-  let staging = false;
+  let observedIntent = false;
   let lockOnly: BigIntStats | undefined;
   try {
     waitForPublicPruneWriter(memoryDir);
     const lock = lstatSync(join(memoryDir, "profile.lock"), { bigint: true, throwIfNoEntry: false });
     if (!lock) return;
-    // The single-link diagnostic below can miss staging or its transition
-    // to one link. Only MCP checks the writer identity, outside this fence.
-    const intent = lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false });
-    if (!intent) lockOnly = lock;
-    staging = intent?.nlink === 2;
+    // The diagnostic can miss a staged intent or one removed after this
+    // observation. Only MCP verifies the writer or completion, outside this fence.
+    observedIntent = !!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false });
+    if (!observedIntent) lockOnly = lock;
   } catch { /* Refuse admission below, including when a check could not run. */ }
   const diagnostic = profileLockRecoveryError(memoryDir);
   if (diagnostic) throw diagnostic;
   const message = "profile lock prevents reader admission; finish or resume the migration with amem migrate --resume";
   if (lockOnly) throw new ProfileLockWithoutIntent(message, lockOnly);
-  throw staging ? new PendingPruneIntent(message) : new Error(message);
+  throw observedIntent ? new PendingPruneIntent(message) : new Error(message);
 }
 
 /** One lease per process/physical home/namespace, reference-counted across handles.
