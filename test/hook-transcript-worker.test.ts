@@ -221,6 +221,11 @@ for (const event of ["Stop", "SessionEnd"] as const) test(`#838 recovers a sibli
       expect(displayed.exitCode, displayed.stderr.toString()).toBe(0);
       const context = JSON.parse(displayed.stdout.toString()).hookSpecificOutput.additionalContext as string;
       expect(context).toContain("final recap written after the previous Stop");
+      expect(JSON.parse(displayed.stdout.toString()).systemMessage).toBeUndefined();
+      if (source === "compact") {
+        expect(context).toContain("other session");
+        expect(context).toContain("capture history deferred for current session");
+      }
       expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
     }
     const resumed = f.runFunctional("SessionStart", { source: "resume", session_id: "display-resume", transcript_path: current });

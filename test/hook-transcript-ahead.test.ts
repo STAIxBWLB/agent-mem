@@ -1,0 +1,191 @@
+import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { HOOK_TRANSCRIPT_BYTES as cap, scanHookTranscriptTail } from "../src/hook-transcript.ts";
+import { isHookTranscriptProgress } from "../src/hook-contract.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
+
+const fixtures: ReturnType<typeof hookFixture>[] = [];
+afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
+const pad = (size: number) => (" ".repeat(4095) + "\n").repeat(Math.floor(size / 4096)) + (size % 4096 ? " ".repeat(size % 4096 - 1) + "\n" : "");
+
+function fixture() {
+  const f = hookFixture(); fixtures.push(f);
+  const session = "current", file = join(f.root, session + ".jsonl");
+  const cursor = join(f.base, "hook-transcripts", captureSessionKey(session) + ".db");
+  const payload = { session_id: session, cwd: f.cwd, transcript_path: file };
+  const line = (fields: object, delta = 0) => JSON.stringify({ cwd: f.cwd, sessionId: session, timestamp: new Date(Date.now() + delta).toISOString(), ...fields }) + "\n";
+  const recap = (content: string, extra: object = {}) => line({ type: "system", subtype: "away_summary", content, ...extra });
+  const compact = line({ type: "user", isCompactSummary: true, message: { content: "cached compact" } }, -1000);
+  const record = line({ type: "assistant", message: { id: "late", role: "assistant", content: "amem: finding | src/a.ts | delayed record" } });
+  const hook = (event: string, extra: object = {}) => {
+    const result = f.runFunctional(event, { ...payload, ...extra });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    if (event !== "SessionStart") { expect(result.stdout.length).toBe(0); return ""; }
+    const output = JSON.parse(result.stdout.toString());
+    expect(output.systemMessage).toBeUndefined();
+    const context = output.hookSpecificOutput.additionalContext as string;
+    expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+    return context;
+  };
+  const show = (source = "compact", extra: object = {}) => hook("SessionStart", { source, ...extra });
+  const scan = (extra: Partial<Parameters<typeof scanHookTranscriptTail>[1]> = {}) => scanHookTranscriptTail(payload,
+    { base: f.base, cwd: f.cwd, deadline: performance.now() + 2000, finishSummaries: true, backlog: true, ...extra });
+  const sql = (query: string) => {
+    const db = new Database(cursor);
+    try { return db.query(query).all() as { start: number }[]; } finally { db.close(); }
+  };
+  const marks = () => sql("SELECT start FROM ahead WHERE start >= 0");
+  return { ...f, session, file, cursor, payload, line, recap, compact, record, hook, show, scan, sql, marks };
+}
+
+for (const event of ["Stop", "SessionEnd"]) test("#931 " + event + " stages only the newest of each kind ahead and leaves Records for forward replay", () => {
+  const f = fixture();
+  const final = f.recap("newest verified");
+  // Split a marker at a chunk edge. The last, incomplete line is never accepted.
+  const suffix = f.recap("older summary") + f.compact.replace("cached", "former") + f.record + f.compact + final;
+  writeFileSync(f.file, pad(3 * cap) + suffix + pad(cap - final.length + 1) + "{");
+  f.hook(event);
+  const metric = readMetrics(f.base).findLast(row => row.transcriptOffset !== undefined)!;
+  expect(metric.transcriptOffset).toBe(cap);
+  expect(f.marks()).toHaveLength(2);
+  const first = f.rows();
+  expect(first.filter(row => row.event === "Recap").map(row => row.excerpt)).toEqual(["newest verified"]);
+  expect(first.filter(row => row.event === "Compact").map(row => row.excerpt)).toEqual(["cached compact"]);
+  expect(first.some(row => row.event === "Record")).toBe(false);
+  expect(f.show("startup", { transcript_path: join(f.root, "absent.jsonl"), session_id: f.session })).toContain("newest verified");
+  for (let step = 0; step < 5; step++) f.hook("Stop");
+  expect(f.marks()).toEqual([]);
+  const rows = f.rows();
+  expect(rows.filter(row => row.excerpt === "newest verified")).toHaveLength(1);
+  expect(rows.filter(row => row.excerpt === "cached compact")).toHaveLength(1);
+  expect(rows.filter(row => row.event === "Record" && row.excerpt.includes("delayed record"))).toHaveLength(1);
+});
+
+test("#931 old cursor writer passes marks, new writer discards them and accepts changed bytes at the same offset", async () => {
+  const f = fixture(), data = pad(3 * cap) + f.recap("old sample");
+  writeFileSync(f.file, data);
+  f.hook("Stop");
+  expect(f.marks()).toHaveLength(1);
+  // The v0.61.0 and v0.62.x writer updates only cursor, with no knowledge of ahead.
+  const db = new Database(f.cursor);
+  try {
+    expect(db.query("PRAGMA table_info(cursor)").all().map(row => (row as { name: string }).name)).toEqual(
+      ["id", "offset", "dev", "ino", "size", "title", "at", "readStart", "readAt", "skipping"]);
+    db.query("UPDATE cursor SET offset=?,dev=dev,ino=ino,size=?,title='',at='',skipping=0 WHERE id=1").run(data.length, data.length);
+  } finally { db.close(); }
+  expect(f.marks()).toHaveLength(1);
+  await f.scan();
+  expect(f.marks()).toHaveLength(0);
+  writeFileSync(f.file, "");
+  await f.scan();
+  writeFileSync(f.file, data.replace("old sample", "new sample"));
+  f.hook("SessionEnd");
+  expect(f.rows().some(row => row.excerpt === "new sample")).toBe(true);
+});
+
+test("#931 guard mismatch drops even uncovered marks, and changed bytes cannot match a valid mark", async () => {
+  const f = fixture(), data = pad(5 * cap) + f.recap("one");
+  writeFileSync(f.file, data);
+  f.hook("Stop");
+  expect(f.marks()).toHaveLength(1);
+  f.sql("UPDATE cursor SET title=lower(hex(randomblob(32)))");
+  await f.scan({ finishSummaries: false });
+  expect(f.marks()).toEqual([]);
+  f.hook("Stop");
+  expect(f.marks()).toHaveLength(1);
+  writeFileSync(f.file, data.replace('"one"', '"two"'));
+  f.hook("Stop");
+  expect(f.rows().filter(row => row.event === "Recap").map(row => row.excerpt).sort()).toEqual(["one", "two"]);
+  renameSync(f.file, f.file + ".old");
+  writeFileSync(f.file, "");
+  await f.scan();
+  expect(f.marks()).toEqual([]);
+});
+
+test("#931 a full ledger, replay pressure and expired work defer only lookahead with numeric reasons", async () => {
+  const f = fixture();
+  writeFileSync(f.file, pad(6 * cap) + f.recap("delayed"));
+  const check = async (reason: number, offset: number, extra: Parameters<typeof f.scan>[0]) => {
+    const progress = await f.scan(extra);
+    expect(progress).toMatchObject({ aheadDeferred: reason, offset, stopReason: "cap" });
+    expect(isHookTranscriptProgress(progress)).toBe(true);
+    expect(isHookTranscriptProgress({ ...progress, aheadDeferred: "private" })).toBe(false);
+  };
+  await check(1, cap, { workBudgetMs: 0 });
+  await check(2, cap * 2, { allowAhead: () => false });
+  await f.scan();
+  expect(f.marks()).toHaveLength(1);
+  f.sql("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<511) INSERT INTO ahead SELECT 1400000+i,1400001+i,'dummy' FROM n");
+  appendFileSync(f.file, f.recap("too many"));
+  await check(3, cap * 4, {});
+  expect(f.marks()).toHaveLength(512);
+});
+
+test("#931 compact selects the late current Recap once without advancing the cursor or persisting a summary", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.compact);
+  f.hook("Stop");
+  const before = readFileSync(f.cursor);
+  appendFileSync(f.file, f.recap("latest current recap"));
+  writeFileSync(join(f.root, "other.jsonl"), f.recap("newer other session", { sessionId: "other", timestamp: new Date(Date.now() + 1000).toISOString() }));
+  expect(f.show("startup")).not.toContain("latest current recap");
+  expect(f.show("resume")).not.toContain("latest current recap");
+  const context = f.show();
+  expect(context.match(/latest current recap/g)).toHaveLength(1);
+  expect(context).not.toContain("cached compact");
+  expect(context).not.toContain("newer other session");
+  expect(readFileSync(f.cursor).equals(before)).toBe(true);
+  expect(f.rows().some(row => row.event === "Recap")).toBe(false);
+  f.hook("Stop");
+  expect(f.show().match(/latest current recap/g)).toHaveLength(1);
+  f.hook("SessionEnd");
+  expect(f.rows().filter(row => row.excerpt === "latest current recap")).toHaveLength(1);
+});
+
+test("#931 compact never substitutes cached history when the current transcript is unsafe or absent", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.recap("old cached history"));
+  f.hook("Stop");
+  const real = f.file + ".original";
+  renameSync(f.file, real);
+  symlinkSync(real, f.file);
+  for (const extra of [{}, { transcript_path: "" }, { session_id: "" }, { agent_id: "child" }]) {
+    const context = f.show("compact", extra);
+    expect(context).not.toContain("old cached history");
+    expect(context).toContain("capture history deferred");
+  }
+});
+
+test("#931 both paths reject foreign, contradictory, private, subagent, policy-refused and incomplete rows", () => {
+  const f = fixture();
+  mkdirSync(f.base, { recursive: true });
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["policy marker"] }));
+  const denied = [{ cwd: f.root }, { cwd: join(f.root, "missing") }, { sessionId: "other" }, { agentId: "worker" },
+    { isSidechain: true }, { agent_id: "child" }, { private: true }, { detail: "policy marker" }, { timestamp: "unknown" }];
+  writeFileSync(f.file, pad(3 * cap) + denied.map(row => f.recap("rejected row", row)).join("") + f.recap("incomplete recap").trimEnd());
+  expect(f.show()).toContain("capture history deferred");
+  expect(existsSync(f.cursor)).toBe(false);
+  f.hook("Stop");
+  expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(0);
+  linkSync(f.file, join(f.root, "hardlink"));
+  appendFileSync(f.file, "\n" + f.recap("unsafe link"));
+  expect(f.show()).not.toContain("unsafe link");
+});
+
+test("#931 wrong file name and current row identity, path policy and subagent payload cannot publish lookahead", async () => {
+  const f = fixture(), data = pad(cap * 3) + f.recap("wrong binding");
+  writeFileSync(f.file, data);
+  expect(f.show("compact", { agent_id: "child" })).not.toContain("wrong binding");
+  const wrong = join(f.root, "wrong.jsonl");
+  writeFileSync(wrong, data);
+  expect(f.show("compact", { transcript_path: wrong })).not.toContain("wrong binding");
+  const options = { cwd: f.cwd, base: f.base, finishSummaries: true, deadline: performance.now() + 2000 };
+  await scanHookTranscriptTail({ ...f.payload, agent_id: "child" }, options);
+  await scanHookTranscriptTail({ ...f.payload, transcript_path: wrong }, options);
+  await f.scan({ policy: { denyPaths: ["current.jsonl"] } });
+  expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
+});
