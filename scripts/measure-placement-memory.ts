@@ -33,20 +33,29 @@ const self = fileURLToPath(import.meta.url);
 
 /** Notes per project realm, in realm order (project keys sort by index), plus one shared realm. */
 interface Shape { realms: number[]; shared: number; rowBytes: number }
-const TOTAL = Number(value("--total") ?? 2600), BYTES = Number(value("--row-bytes") ?? 1000);
-const oneLarge = (large: number, at: number): number[] => { const rest = Math.round((TOTAL - large) / 12); const out = Array<number>(13).fill(rest); out[at] = large; return out; };
+const TOTAL = Number(has("--total") ? value("--total") : 2600), BYTES = Number(value("--row-bytes") ?? 1000);
+if (!Number.isSafeInteger(TOTAL) || TOTAL < 1) throw Error("--total must be a positive safe integer");
+function splitRows(total: number, parts: number): number[] {
+  const base = Math.floor(total / parts), remainder = total % parts;
+  return Array.from({ length: parts }, (_, i) => base + (i < remainder ? 1 : 0));
+}
+function oneLarge(fraction: number, at: number): number[] {
+  const large = Math.round(TOTAL * fraction), realms = splitRows(TOTAL - large, 12);
+  realms.splice(at, 0, large);
+  return realms;
+}
 const SCENARIOS: Record<string, Shape> = {
   // The #450 default inventory (22 project realms x 20 notes, 200-byte rows), measured in isolated children.
   "baseline-22x20": { realms: Array<number>(22).fill(20), shared: 20, rowBytes: 200 },
   // Equal rows and bytes, different partitioning.
   "equal-1x": { realms: [TOTAL], shared: 0, rowBytes: BYTES },
-  "equal-13x": { realms: Array<number>(13).fill(TOTAL / 13), shared: 0, rowBytes: BYTES },
-  // Thirteen publications; one large batch of varying size and position.
-  "large-half-first": { realms: oneLarge(TOTAL / 2, 0), shared: 0, rowBytes: BYTES },
-  "large-half-middle": { realms: oneLarge(TOTAL / 2, 6), shared: 0, rowBytes: BYTES },
-  "large-half-last": { realms: oneLarge(TOTAL / 2, 12), shared: 0, rowBytes: BYTES },
-  "large-quarter-last": { realms: oneLarge(TOTAL / 4, 12), shared: 0, rowBytes: BYTES },
-  "large-0.85-last": { realms: oneLarge(Math.round(TOTAL * 0.85), 12), shared: 0, rowBytes: BYTES },
+  "equal-13x": { realms: splitRows(TOTAL, 13), shared: 0, rowBytes: BYTES },
+  // Thirteen project realms with one large batch of varying size and position.
+  "large-half-first": { realms: oneLarge(0.5, 0), shared: 0, rowBytes: BYTES },
+  "large-half-middle": { realms: oneLarge(0.5, 6), shared: 0, rowBytes: BYTES },
+  "large-half-last": { realms: oneLarge(0.5, 12), shared: 0, rowBytes: BYTES },
+  "large-quarter-last": { realms: oneLarge(0.25, 12), shared: 0, rowBytes: BYTES },
+  "large-0.85-last": { realms: oneLarge(0.85, 12), shared: 0, rowBytes: BYTES },
 };
 
 if (has("--prepare")) await prepare(value("--prepare")!, JSON.parse(value("--shape")!) as Shape);
@@ -86,8 +95,10 @@ async function prepare(root: string, shape: Shape) {
   writeFileSync(join(home, "shards.json"), json({ ...oldShards, schema: PLACEMENT_SHARDS_SCHEMA, selectorRevision: hashJSON(profile), publicationFormat: PLACEMENT_FORMAT, placementHead: epochHash }), { mode: 0o600 });
   const proof = captureSyncPlacementContext(home, p), mutation = acquireMutation(home, home); if (!mutation) throw Error("home mutation unavailable");
   try { ensurePlacementFence(home, epochHash, { mutation, assertCurrent: proof.assertCurrent }); } finally { mutation(); }
-  const sourceBytes = [...captureSyncPlacementContext(home, p).rows.values()].reduce((sum, row) => sum + Buffer.byteLength(canonicalJSON(row.row)), 0);
-  console.log(JSON.stringify({ prepared: true, rows: shape.shared + shape.realms.reduce((a, b) => a + b, 0), sourceBytes }));
+  const rows = captureSyncPlacementContext(home, p).rows;
+  if (rows.size !== shape.shared + shape.realms.reduce((a, b) => a + b, 0)) throw Error("captured row count differs from fixture shape");
+  const sourceBytes = [...rows.values()].reduce((sum, row) => sum + Buffer.byteLength(canonicalJSON(row.row)), 0);
+  console.log(JSON.stringify({ prepared: true, rows: rows.size, sourceBytes }));
 }
 
 /** One small update in the first project realm, written by its own process so it never sets a measured peak. */
@@ -167,7 +178,9 @@ function matrix() {
         // A placement home binds its own path, so it cannot be copied: each run builds its fixture in a separate process.
         const root = realPathTmp(`amem-925-run-`);
         try {
+          if (shape.realms.includes(0)) throw Error(`--total ${TOTAL} is too small to populate every project realm in ${name}`);
           const prepared = run(["--prepare", root, "--shape", JSON.stringify(shape)]);
+          if (name !== "baseline-22x20" && prepared.rows !== TOTAL) throw Error("captured row count differs from --total");
           const first = run(["--child", root, "--pass", "first", ...extra]); const digest = remoteDigest(join(root, "remote.git"));
           const unchanged = run(["--child", root, "--pass", "no-change", ...extra]); const unchangedDigest = remoteDigest(join(root, "remote.git"));
           run(["--update", root]);

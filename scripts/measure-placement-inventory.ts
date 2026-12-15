@@ -23,7 +23,10 @@ import { ensurePlacementFence } from "../src/memory/sync-placement-journal-stora
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 
-if (["--matrix", "--prepare", "--child"].some(flag => process.argv.includes(flag))) { await import("./measure-placement-memory.ts"); process.exit(0); }
+if (["--matrix", "--prepare", "--child"].some(flag => process.argv.includes(flag))) {
+  await import("./measure-placement-memory.ts");
+  process.exit(); // Preserve the matrix's verification status.
+}
 
 const PROJECTS = Number(process.env.AMEM_MEASURE_PROJECTS ?? 22), NOTES = Number(process.env.AMEM_MEASURE_NOTES ?? 20);
 const json = (value: unknown) => canonicalJSON(value) + "\n";
