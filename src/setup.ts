@@ -1,7 +1,7 @@
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
-import { isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
+import { isAdmittedPlacementWriter, isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
 import { installSkills, skillRoot, type SkillInstallReport } from "./skills-install.ts";
 import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
@@ -325,6 +325,9 @@ function placementWriterInventoryNote(root: string, home: string, repairing = fa
   let canonical: string;
   try { canonical = realPath(root); } catch { return undefined; }
   if (roots.includes(canonical)) return undefined;
+  // #927: sync's writer check (activePlacementWriterContext) also accepts a root proved locally by the same admission rule,
+  // with the same environment; such a root needs no renewal, so setup does not ask for one.
+  if (isAdmittedPlacementWriter(home, canonical)) return undefined;
   // #660 AC4: refreshing a receipt whose recorded install is gone is the repair the refusal asked for; the renewal comes after it.
   if (repairing) return `WARNING: this install root is not yet in the active placement writer inventory. Finish applying setup to repair the stale receipt, then renew the inventory: list the roots with amem migrate --sync-placement --writers and run the command it prints. Setup writes no inventory entry and never refuses on this alone.`;
   // #551 AC2: the suggested argument is shell-quoted, so a root with a space, a quote or a shell metacharacter stays one argument.
@@ -1080,7 +1083,12 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
     report.section("Attention");
     if (plan.mode !== "undo" && plan.placementWriter) {
       const writerCommands = options.writerCommands ?? ["amem doctor"];
-      warningCount++; report.bullet("warn", writerCommands[0] === "amem doctor" ? "The placement writer inventory or its roots could not be verified; check them before renewal." : plan.placementWriter.includes("outside the active") ? "This install root is outside the active placement writer inventory; sync may refuse until it is renewed." : "The active placement writer inventory could not be verified.");
+      warningCount++; // #927: the cause comes from the same note --json prints; a renewal command that could not be built only changes the next step.
+      const outside = plan.placementWriter.includes("outside the active") || plan.placementWriter.includes("not yet in the active");
+      report.bullet("warn", outside ? writerCommands[0] === "amem doctor"
+        ? "This install root is outside the active placement writer inventory; sync may refuse until it is renewed. The renewal command could not be built here because a recorded writer root could not be resolved."
+        : "This install root is outside the active placement writer inventory; sync may refuse until it is renewed."
+        : "The active placement writer inventory could not be verified.");
       for (const command of writerCommands) report.next(command);
     }
     const versionWarnings = warnings.filter(note => /layout verified on/.test(note));

@@ -325,3 +325,46 @@ test("#660 AC4: setup that repairs a receipt whose install was removed says to r
   await runSetup("kimi", "apply", options(next));
   expect((JSON.parse(await runSetup("kimi", "preview", options(install("third install")))) as { placementWriter?: string }).placementWriter).toContain("Rerun setup after renewal");
 }, 300_000);
+
+/** #927: a root sync's writer check admits locally (an agent-suite install with its receipt) draws no warning; a root it refuses keeps it. */
+test("#927: setup does not warn about an install root sync already admits", async () => {
+  const f = await placementActivationFixture(); cleanup.push(f.close);
+  expect((await activateSyncPlacement(f.options("apply"))).active).toBe(true);
+  const suite = join(f.root, "suite"), pkgs = join(suite, "pkgs", "amem");
+  const saved = process.env.AGENT_SUITE_HOME; process.env.AGENT_SUITE_HOME = suite;
+  cleanup.push(() => { if (saved === undefined) delete process.env.AGENT_SUITE_HOME; else process.env.AGENT_SUITE_HOME = saved; });
+  mkdirSync(suite, { mode: 0o700 }); mkdirSync(join(suite, "bin"), { mode: 0o755 });
+  writeFileSync(join(suite, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", { mode: 0o700 });
+  symlinkSync(".asuite-launcher", join(suite, "bin", "asuite"));
+  const admitted = join(pkgs, "0.47.0", "node_modules", "@staix", "agent-mem");
+  mkdirSync(join(admitted, "bin"), { recursive: true, mode: 0o755 }); mkdirSync(join(admitted, "src"), { mode: 0o755 });
+  writeFileSync(join(admitted, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.47.0" }), { mode: 0o644 });
+  for (const file of ["bin/amem.js", "src/cli.ts", "src/index.ts"]) writeFileSync(join(admitted, file), "// fixture only\n", { mode: 0o644 });
+  writeFileSync(join(pkgs, "0.47.0", ".suite.json"), JSON.stringify({ source: "@staix/agent-mem", version: "0.47.0",
+    tree_sha256: "a".repeat(64), resolved_versions: { "node_modules/@staix/agent-mem": "0.47.0" } }), { mode: 0o600 });
+  const { isAdmittedPlacementWriter } = await import("../src/sync-placement-writer-context.ts");
+  expect(isAdmittedPlacementWriter(f.base, realPath(admitted))).toBe(true);
+  const seam: NonNullable<SetupContext["native"]> = () => { throw Error("no native client runs for this target"); };
+  const options = (root: string): SetupContext & { json: true } => ({ env: f.env, root, native: seam, stdinTTY: false, cwd: f.cwd, json: true });
+  // Admitted but outside the sealed inventory: no warning in JSON or human output.
+  expect(JSON.parse(await runSetup("kimi", "preview", options(realPath(admitted)))).placementWriter).toBeUndefined();
+  const human = await runSetup("kimi", "preview", { ...options(realPath(admitted)), json: false } as SetupContext);
+  expect(human).not.toContain("placement writer inventory");
+  // Neither sealed nor admitted: the warning and its renewal commands stay, and human output names the same cause.
+  const outside = join(f.root, "outside");
+  for (const part of [outside, join(outside, "bin"), join(outside, "src")]) mkdirSync(part, { mode: 0o755 });
+  writeFileSync(join(outside, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.21.0" }), { mode: 0o600 });
+  writeFileSync(join(outside, "bin", "amem.js"), "// fixture only\n", { mode: 0o600 }); writeFileSync(join(outside, "src", "cli.ts"), "// fixture only\n", { mode: 0o600 });
+  expect(JSON.parse(await runSetup("kimi", "preview", options(outside))).placementWriter).toContain("outside the active placement writer inventory");
+  const refused = await runSetup("kimi", "preview", { ...options(outside), json: false } as SetupContext);
+  expect(refused).toContain("This install root is outside the active placement writer inventory");
+  expect(refused).toContain("amem migrate --sync-placement --dry-run");
+  // An unreadable inventory is still unverified, even for an admitted root.
+  const epoch = join(f.base, "sync-placement", "epochs", readdirSync(join(f.base, "sync-placement", "epochs"))[0]!);
+  writeFileSync(join(epoch, "writer-revision-00001.json"), "not a writer revision\n", { mode: 0o600 });
+  for (const root of [realPath(admitted), outside]) {
+    const note = JSON.parse(await runSetup("kimi", "preview", options(root))).placementWriter as string;
+    expect(note).toContain("could not be verified here");
+    expect(await runSetup("kimi", "preview", { ...options(root), json: false } as SetupContext)).toContain("The active placement writer inventory could not be verified.");
+  }
+}, 120_000);
