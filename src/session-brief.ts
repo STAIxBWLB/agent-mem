@@ -7,7 +7,7 @@ import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
 import { curatedProfileBinding } from "./memory/curated-cache-state.ts";
-import { captureDisplay, displayText, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
+import { captureDisplay, captureLine, displayText, fitSummaryProjection, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
 import { readWorkBrief, workLogSegments, workPolicyRevision } from "./brief-work.ts";
 import { assertFormatFloor, FormatFloorError } from "./memory/formats.ts";
 import { collectBindingReads } from "./memory/binding-read-set.ts";
@@ -57,9 +57,10 @@ type Section = keyof BriefResult["coverage"];
 const DEFAULT_TOKENS = 1200, PAGE_ROWS = 32, MAX_PAGES = 4, SECTION_RECORDS = 4, RECORD_BYTES = 768;
 class BindingChanged extends Error {}
 interface PreparedCapture { line: string; size: number; partial: boolean }
-interface PreparedSummaryCandidate { event: "Recap" | "Compact"; session?: string; at: string; id: number; prepared: PreparedCapture }
+interface PreparedSummary extends PreparedCapture { data: unknown; sourceText: string }
+interface PreparedSummaryCandidate { event: "Recap" | "Compact"; session?: string; at: string; id: number; prepared: PreparedSummary }
 
-function selectPreparedSummaries(candidates: readonly PreparedSummaryCandidate[], maximum = 3): PreparedCapture[] {
+function selectPreparedSummaries(candidates: readonly PreparedSummaryCandidate[], maximum = 3): PreparedSummary[] {
   const groups = new Map<string, { latest: PreparedSummaryCandidate; recap?: PreparedSummaryCandidate; compact?: PreparedSummaryCandidate }>();
   const newer = (left: PreparedSummaryCandidate, right: PreparedSummaryCandidate) => left.at > right.at || left.at === right.at && left.id > right.id;
   for (const candidate of candidates) {
@@ -205,12 +206,13 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     const summaryCandidates: PreparedSummaryCandidate[] = [];
     const summaryIds = new Set<number>();
     const prepare = (shown: { data: unknown; partial: boolean }): PreparedCapture => {
-      const line = JSON.stringify({ section: "capture", evidence: false, data: shown.data });
+      const line = captureLine(shown.data);
       return { line, size: Buffer.byteLength(line) + 1, partial: shown.partial };
     };
     const addSummary = (source: CaptureRow, shown: { data: unknown; partial: boolean }) => {
       if (source.event !== "Recap" && source.event !== "Compact") return;
-      summaryCandidates.push({ event: source.event, session: source.session, at: source.at, id: source.id, prepared: prepare(shown) });
+      summaryCandidates.push({ event: source.event, session: source.session, at: source.at, id: source.id,
+        prepared: { ...prepare(shown), data: shown.data, sourceText: source.excerpt } });
       summaryIds.add(source.id);
     };
     // Capture diagnostics retain the read-only library projection, including raw chronological fill.
@@ -360,7 +362,8 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           const shown = { data: { event: "Recap", at: recap.at, excerpt: excerpt.text, source }, partial: excerpt.partial };
           if (!await screen(shown.data)) { coverage.capture = "partial"; continue; }
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
-          summaryCandidates.push({ event: "Recap", session: recap.session, at: recap.at, id: Number.MAX_SAFE_INTEGER - index, prepared: prepare(shown) });
+          summaryCandidates.push({ event: "Recap", session: recap.session, at: recap.at, id: Number.MAX_SAFE_INTEGER - index,
+            prepared: { ...prepare(shown), data: shown.data, sourceText: recap.excerpt } });
           if (current) delete reasons.capture;
           verified.set(recap.session, recap.at);
           known.add(`${recap.session}:${recap.at}`);
@@ -371,7 +374,30 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     }
     const preparedSummaries = selectPreparedSummaries(summaryCandidates, 3);
     const newest = preparedSummaries[0];
-    const reservedSummary = newest && newest.size - 1 <= RECORD_BYTES && newest.size <= remaining ? newest : undefined;
+    const notices = () => [...(transitionLine ? [transitionLine] : []), ...(candidateLine ? [candidateLine] : [])];
+    const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
+    // The parent has charged the instruction and capture-loss notice. Each prepared
+    // line includes its leading newline. Work/repo reasons can grow the header later.
+    const summaryRoom = () => maximum - Buffer.byteLength([header(coverage, reasons), ...notices()].join("\n"));
+    const fitNewest = async (row: PreparedSummary): Promise<PreparedCapture | undefined> => {
+      if (row.partial) coverage.capture = "partial";
+      const lineBytes = row.size - 1;
+      let bound = Math.min(RECORD_BYTES, summaryRoom() - 1);
+      if (lineBytes > bound) {
+        coverage.capture = "partial";
+        // The shorter header can free one byte, but the line must still be shortened.
+        bound = Math.min(lineBytes - 1, RECORD_BYTES, summaryRoom() - 1);
+      }
+      const data = fitSummaryProjection(row.data, row.sourceText, bound);
+      if (!data) return;
+      if (data === row.data) return row;
+      if (!await screen(data)) return;
+      const fitted = prepare({ data, partial: true });
+      if (fitted.size - 1 <= bound) return fitted;
+    };
+    let reservedSummary = newest && nativeCache ? await fitNewest(newest)
+      : newest && newest.size - 1 <= RECORD_BYTES && newest.size <= remaining ? newest : undefined;
+    if (newest && nativeCache) remaining = Math.max(0, summaryRoom());
     if (reservedSummary) remaining -= reservedSummary.size;
     else if (newest) { coverage.capture = "partial"; if (compact) reasons.capture = deferred; }
     const firstRecord = coverage.repo ? preparedRecords[0] : undefined;
@@ -534,6 +560,12 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         }
       });
       if (nativeCache) {
+        if (reservedSummary && newest && reservedSummary.size > summaryRoom()) {
+          reservedSummary = await fitNewest(newest);
+          if (!reservedSummary && compact) reasons.capture = deferred;
+          // Charge the current header, notices and emitted lines, then both pending reservations.
+          remaining = maximum - Buffer.byteLength(buildContext()) - (reservedSummary?.size ?? 0) - (reservedRecord?.size ?? 0);
+        }
         if (reservedRecord) { lines.push(reservedRecord.line); if (reservedRecord.partial) coverage.capture = "partial"; }
         for (const row of preparedRecords.slice(reservedRecord ? 1 : 0)) emitPrepared(row);
         emitReserved();
@@ -564,12 +596,10 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         }
       }
       guard(true);
-      const notices = () => [...(transitionLine ? [transitionLine] : []), ...(candidateLine ? [candidateLine] : [])];
-      const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
       let context = buildContext();
       while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
-        const reservedIndex = reservedSummary ? lines.findLastIndex(line => line === reservedSummary.line) : -1;
+        const reservedIndex = reservedSummary ? lines.lastIndexOf(reservedSummary.line) : -1;
         const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex);
         const removeIndex = repoIndex >= 0 ? repoIndex : otherIndex;
         if (removeIndex >= 0) {

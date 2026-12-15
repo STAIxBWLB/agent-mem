@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- SessionStart can show a shorter, screened prefix of the newest Recap or fallback Compact when the full excerpt would exceed the brief budget. It keeps Records whole and marks shortened or omitted summaries as partial. Refs #932.
 - Long Claude sessions can save the latest Recap and Compact while the transcript cursor catches up. After compaction, SessionStart checks the current transcript first and labels any fallback from another session. `amem doctor` reports recent unread bytes and estimated lag. Records still wait for the forward scan. Refs #931.
 - SessionStart keeps verified sibling recaps when another worktree's project lookup times out. Worker hooks can replace old entries in a full project cache, starting with missing directories. `amem doctor` reports cache usage and missing directories. Refs #930.
 - `amem sync` on a shared home no longer reports a busy skip when `sync.lock` is a symbolic link. A link (including one to a live or stale owner's record), a dangling link or a directory now fails locally with the existing message naming `sync.lock` (a human run exits 1; `--json` returns `ok: false` and, like every failed `--json` sync, exits 0), and amem leaves the entry and its target untouched. A regular lock held by a live process still gives the busy skip, and a lock whose owner is gone is still reclaimed. Refs #915.

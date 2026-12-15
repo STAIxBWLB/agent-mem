@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture, workMarker } from "./fakes/hooks-fixture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
@@ -58,6 +58,33 @@ test("resume data contains only the untrusted header after the package instructi
   const result = await runHook("SessionStart", { source: "resume" }, f.options, { deadlineMs: 2000 });
   expect(context(result)).toBe(RESUME);
   expect(context(result)).not.toContain(workMarker);
+});
+
+test("#932 full source screens precede summary fitting for cached and transcript candidates", async () => {
+  const f = fixture(), at = new Date().toISOString(), long = "한".repeat(350) + "rejected-suffix";
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "cached-hidden " + long, at });
+    buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+  } finally { store.close(); }
+  // Tighten the policy only after publication so the reader must reject a previously admitted cache source.
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["rejected-suffix"] }));
+  const foreign = join(f.root, "foreign");
+  mkdirSync(foreign);
+  expect(Bun.spawnSync(["git", "init", "--quiet", foreign], { env: f.env }).exitCode).toBe(0);
+  for (const [id, fields] of [["current", {}], ["sibling", {}], ["side", { isSidechain: true }], ["other", { cwd: foreign }]] as const) {
+    writeFileSync(join(f.root, id + ".jsonl"), JSON.stringify({ type: "system", subtype: "away_summary", sessionId: id,
+      timestamp: at, cwd: f.cwd, content: id + "-hidden " + (id === "side" || id === "other" ? "한".repeat(430) : long), ...fields }) + "\n");
+  }
+  for (const source of ["startup", "compact", "resume"]) {
+    const result = f.runFunctional("SessionStart", { session_id: "current", source, transcript_path: join(f.root, "current.jsonl") });
+    expect(result.exitCode).toBe(0);
+    const body = JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext as string;
+    expect(body).not.toContain("-hidden");
+    expect(body).not.toContain('"event":"Recap"');
+    if (source === "resume") expect(recordContextData(body)).toBe(RESUME);
+    else expect(body).toContain("capture=partial");
+  }
 });
 
 test("Codex resume stays header-only; fork and fresh sources receive the full prepared-row brief", async () => {

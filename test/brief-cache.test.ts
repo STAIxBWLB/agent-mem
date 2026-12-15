@@ -239,10 +239,11 @@ test("equal-budget native and library reserve only the newest recap before satur
   } finally { store.close(); }
 });
 
-test("an oversized newest summary is skipped whole instead of reserving the older one ahead of work", async () => {
+for (const fits of [true, false]) test("#932 newest summary reserves a prefix only when a whole line fits, fits=" + fits, async () => {
   const f = await fixture(), store = new CaptureStore({ memoryDir: f.base, project: f.project });
   try {
-    store.append({ project: f.project, agent: "claude", event: "Recap", paths: ["a".repeat(80), "b".repeat(80)],
+    const fill = fits ? "a" : '"';
+    store.append({ project: f.project, agent: "claude", event: "Recap", paths: [fill.repeat(80), (fits ? "b" : fill).repeat(80)],
       excerpt: "oversized newest " + "x".repeat(224), at: new Date(Date.now() + 1000).toISOString() });
     buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId });
   } finally { store.close(); }
@@ -250,11 +251,41 @@ test("an oversized newest summary is skipped whole instead of reserving the olde
   try { await work.write("must-keep-work", { status: "doing", title: "w".repeat(72), detail: "d".repeat(30) }); }
   finally { work.close(); }
   const native = await sessionStartBrief({ ...f.options, maxTokens: 600, timeRemaining: () => 2000 });
-  expect(native.context).toContain("must-keep-work");
-  expect(native.context).not.toContain("oversized newest");
+  if (fits) {
+    const [row] = captureRows(native.context);
+    expect(row?.excerpt).toStartWith("oversized newest");
+    expect(row.excerpt.length).toBeLessThan(240);
+    expect(row.paths).toEqual(["a".repeat(80), "b".repeat(80)]);
+  } else {
+    expect(native.context).toContain("must-keep-work");
+    expect(native.context).not.toContain("oversized newest");
+  }
   expect(native.context).not.toContain("previous recap");
   expect(native.coverage.capture).toBe("partial");
   expect(native.tokens).toBeLessThanOrEqual(600);
+});
+
+test("#932 over-768 shared cache summary stays canonical and is skipped whole as a later row", async () => {
+  const f = await fixture(false), store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "older " + '"'.repeat(470) });
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "first choice", at: new Date(Date.now() + 1000).toISOString() });
+    buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.root, builtThrough: store.briefCommitId });
+  } finally { store.close(); }
+  const shared = readBriefCache(f.binding)!, selected = readBriefCache(f.binding, 2)!;
+  expect(shared.rows).toEqual(selected.rows);
+  expect(shared.rows).toHaveLength(2);
+  expect(Buffer.byteLength(JSON.stringify(shared.rows[1]!.data))).toBeGreaterThan(768);
+  expect(shared.partial).toBe(false);
+  const ordinary = await sessionStartBrief({ ...f.options, maxTokens: 2400 });
+  expect(captureRows(ordinary.context).map(row => row.excerpt)).toEqual(["first choice"]);
+  expect(ordinary.coverage.capture).toBe("partial"); // No stale witness to set this flag.
+  // Present only the short row in selection 2 and the oversized row through the N-1 witness.
+  writeBriefCache(f.binding, { ...selected, rows: selected.rows.slice(0, 1) }, 2);
+  writeBriefCache(f.binding, { ...shared, rows: shared.rows.slice(1), builtThrough: shared.builtThrough + 1 });
+  const native = await sessionStartBrief({ ...f.options, maxTokens: 2400 });
+  expect(captureRows(native.context).map(row => row.excerpt)).toEqual(["first choice"]);
+  expect(native.coverage.capture).toBe("partial");
 });
 
 test("cache retains five whole Records and two summaries independently of the brief byte pool", async () => {

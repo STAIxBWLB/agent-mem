@@ -1,4 +1,11 @@
 import { test, expect } from "bun:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { RECORD_INSTRUCTION, recordContextData } from "../src/hook-record.ts";
+import { appendMetrics } from "../src/memory/metrics.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 function hasSystemMessage(value: unknown): boolean {
@@ -19,4 +26,67 @@ test("normal SessionStart hook emits only additionalContext and stays silent on 
     expect(output.hookSpecificOutput.additionalContext.length).toBeGreaterThan(0);
     expect(hasSystemMessage(output)).toBe(false);
   } finally { f.close(); }
+});
+
+for (const source of ["cache", "sibling", "compact"]) test("#932 native " + source + " fits a screened prefix after notices and the Record instruction", () => {
+  for (const text of ["한".repeat(430), '한A"\\👍🏿'.repeat(90), '"\\'.repeat(300)]) {
+    const f = hookFixture();
+    try {
+      const session = "summary", at = new Date().toISOString();
+      if (source === "cache") {
+        const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+        try {
+          store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey(session), at, paths: [], excerpt: text });
+          buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+        } finally { store.close(); }
+      } else writeFileSync(join(f.root, session + ".jsonl"), JSON.stringify({
+        type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, sessionId: session, content: text,
+      }) + "\n");
+      const session_id = source === "compact" ? session : "new";
+      const start = () => {
+        const run = f.runFunctional("SessionStart", { source: source === "compact" ? "compact" : "startup", session_id,
+          ...(source === "cache" ? {} : { transcript_path: join(f.root, session_id + ".jsonl") }) });
+        expect(run.exitCode).toBe(0);
+        expect(run.stderr.length).toBe(0);
+        const output = JSON.parse(run.stdout.toString());
+        expect(hasSystemMessage(output)).toBe(false);
+        const context = output.hookSpecificOutput.additionalContext as string;
+        expect(context).toStartWith(RECORD_INSTRUCTION + "\n");
+        expect(context).toContain("work cache missing");
+        expect(context).toContain("capture=partial");
+        return context;
+      };
+      const context = start(), lines = recordContextData(context).split("\n");
+      if (source === "sibling") expect(lines[0]).toContain("capture cache missing");
+      const rows = lines.slice(1).map(line => JSON.parse(line));
+      expect(rows).toHaveLength(1);
+      const row = rows[0], excerpt = row.data.excerpt as string;
+      expect(row).toMatchObject({ section: "capture", evidence: false, data: { event: "Recap", at } });
+      expect(JSON.stringify(row)).toBe(lines[1]!);
+      expect(Buffer.byteLength(lines[1]!)).toBeLessThanOrEqual(768);
+      expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+      expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(480);
+      expect(excerpt.length).toBeGreaterThan(0);
+      expect(text.startsWith(excerpt)).toBe(true);
+      const segments = new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(text);
+      const next = segments.containing(excerpt.length)!;
+      expect(next.index).toBe(excerpt.length);
+      expect(Buffer.byteLength(context) + Buffer.byteLength(JSON.stringify(next.segment)) - 2).toBeGreaterThan(1200);
+      if (source !== "sibling" || text !== "한".repeat(430)) continue;
+
+      // A real lower configuration with a required loss notice and room for exactly one syllable.
+      appendMetrics(f.base, [{ at, kind: "hook", captureDrops: 1, captureDropReason: "spool_full" }]);
+      const notice = "capture dropped: spool full (1)";
+      const minimum = [RECORD_INSTRUCTION, lines[0], notice, JSON.stringify({ ...row, data: { ...row.data, excerpt: "한" } })].join("\n");
+      mkdirSync(f.base, { recursive: true });
+      const configure = (briefBytes: number) => writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ briefBytes }));
+      configure(Buffer.byteLength(minimum));
+      expect(start()).toBe(minimum);
+      configure(Buffer.byteLength(minimum) - 1);
+      const omitted = start();
+      expect(omitted).toContain(notice);
+      expect(omitted).not.toContain('"event":"Recap"');
+      expect(Buffer.byteLength(omitted)).toBeLessThan(Buffer.byteLength(minimum));
+    } finally { f.close(); }
+  }
 });

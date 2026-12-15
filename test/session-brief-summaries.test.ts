@@ -148,3 +148,99 @@ test("a summary that exceeds the remaining bytes does not consume a raw record s
   expect(captureLines(brief.context).map(row => row.excerpt)).toEqual(["r3", "r2", "r1"]);
   expect(brief.tokens).toBeLessThanOrEqual(640);
 });
+
+function nativeSummary(text: string, event = "Recap") {
+  const f = fixture();
+  add(f, event, text, f.now, { session: "a".repeat(16) });
+  buildCaptureBriefCache(f.capture, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: f.capture.briefCommitId });
+  f.closeCapture();
+  const options = { cwd: f.cwd, project: f.project, base: f.base, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 };
+  return (overrides: Partial<Parameters<typeof sessionStartBrief>[0]> = {}) => sessionStartBrief({ ...options, ...overrides });
+}
+
+test("#932 native cap and smaller budgets cut only between flattened graphemes", async () => {
+  for (const [event, cap] of [["Recap", 480], ["Compact", 240]] as const) {
+    for (const cluster of ["é", "👍🏿", "🇰🇷"]) {
+      const prefix = "a".repeat(cap - Buffer.byteLength(cluster) + 1);
+      const result = await nativeSummary(prefix + cluster + "tail", event)();
+      expect(captureLines(result.context).map(row => row.excerpt)).toEqual([prefix]);
+      expect(result.coverage.capture).toBe("partial");
+    }
+  }
+  const source = '한A"\\👨‍👩‍👧‍👦👍🏿', flat = '한A"\\👨 👩 👧 👦👍🏿';
+  const brief = nativeSummary(source + "x".repeat(500));
+  const full = await brief();
+  const shown = captureLines(full.context)[0]!.excerpt;
+  expect(shown).toStartWith(flat);
+  const exact = full.context.replace(JSON.stringify(shown), JSON.stringify(flat));
+  expect((await brief({ maxTokens: Buffer.byteLength(exact) })).context).toBe(exact);
+  const less = await brief({ maxTokens: Buffer.byteLength(exact) - 1 });
+  expect(captureLines(less.context)[0]!.excerpt).toBe(flat.replace("👍🏿", ""));
+  expect(less.coverage.capture).toBe("partial");
+});
+
+test("#932 a host may refuse the fitted projection without being asked for successively shorter text", async () => {
+  const brief = nativeSummary("untrusted " + "한".repeat(430));
+  let shortened = 0;
+  const result = await brief({ maxTokens: 560, policy: { host: { screen: async value => {
+    const row = value as { event?: string; excerpt?: string };
+    if (row?.event === "Recap" && row.excerpt && Buffer.byteLength(row.excerpt) < 475) { shortened++; return false; }
+    return true;
+  } } } });
+  expect(shortened).toBe(1);
+  expect(result.context).not.toContain("untrusted ");
+  expect(result.coverage.capture).toBe("partial");
+});
+
+test("#932 a late work deadline requires a new screen of the shorter projection", async () => {
+  const brief = nativeSummary("한".repeat(430)), screened: string[] = [];
+  const result = await brief({ maxTokens: 680, timeRemaining: () => 5, policy: { host: { screen: async value => {
+    const row = value as { event?: string; excerpt?: string };
+    if (row?.event === "Recap" && row.excerpt && Buffer.byteLength(row.excerpt) < 480) screened.push(row.excerpt);
+    return true;
+  } } } });
+  expect(result.context).toContain("deadline exhausted");
+  expect(screened).toHaveLength(2);
+  expect(screened[1]!.length).toBeLessThan(screened[0]!.length);
+  expect(captureLines(result.context).map(row => row.excerpt)).toEqual([screened[1]!]);
+  expect(result.tokens).toBeLessThanOrEqual(680);
+});
+
+for (const prefix of ["newest ", ""]) test("#932 a late " + (prefix ? "shortening" : "omission") + " frees bytes for a Record and an older summary", async () => {
+  // Consecutive leading Hangul jamo form one grapheme. Losing it frees more
+  // than the late deadline notice costs, even with the JSON line overheads.
+  const f = fixture(), newest = prefix + "ᄀ".repeat(115), record = "amem: decision | - | whole record";
+  add(f, "Record", record, f.now - 2);
+  add(f, "Compact", "older", f.now - 1);
+  add(f, "Recap", newest, f.now);
+  buildCaptureBriefCache(f.capture, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: f.capture.briefCommitId });
+  f.closeCapture();
+  const options = { cwd: f.cwd, project: f.project, base: f.base,
+    nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 5 };
+  const full = await sessionStartBrief(options);
+  expect(captureLines(full.context).map(row => row.excerpt)).toEqual([record, newest, "older"]);
+  const [header, , recap] = full.context.split("\n");
+  expect(header).toContain("deadline exhausted");
+  // The full summary fits before work, then misses by one byte with the new header.
+  const maxTokens = Buffer.byteLength([header, recap].join("\n")) - 1;
+  const result = await sessionStartBrief({ ...options, maxTokens });
+  expect(captureLines(result.context).map(row => row.excerpt)).toEqual(prefix ? [record, prefix, "older"] : [record, "older"]);
+  expect(result.context).toContain("deadline exhausted");
+  expect(result.coverage.capture).toBe("partial");
+  expect(result.tokens).toBeLessThanOrEqual(maxTokens);
+});
+
+test("#932 a shortened summary leaves admitted Records byte-identical and in front", async () => {
+  const f = fixture(), record = "amem: finding | src/a.ts | whole structured record";
+  add(f, "Record", record, f.now - 1, { paths: ["src/a.ts"] });
+  add(f, "Recap", '"'.repeat(440), f.now);
+  buildCaptureBriefCache(f.capture, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: f.capture.briefCommitId });
+  f.closeCapture();
+  const result = await sessionStartBrief({ cwd: f.cwd, project: f.project, base: f.base, maxTokens: 1200,
+    nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
+  const rows = captureLines(result.context);
+  expect(rows.map(row => row.event)).toEqual(["Record", "Recap"]);
+  expect(rows[0]!.excerpt).toBe(record);
+  expect(result.tokens).toBeLessThanOrEqual(1200);
+  expect(result.coverage.capture).toBe("partial");
+});
