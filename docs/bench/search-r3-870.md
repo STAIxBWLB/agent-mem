@@ -807,6 +807,8 @@ For the #922 baseline, give both `head` and `main` the tagged `src/`, `bin/` and
 
 For the #922 streaming comparison, use the same layout with `src/`, `bin/` and `package.json` from `11789de` in `main` and `3c162ef` in `head`. Give both packages the three benchmark scripts and inspection helper from `3c162ef`. Verify both packages against their Git revisions and set `AMEM_BENCH_COMMIT` to the full ID of `3c162ef`. Run `--paired-construct ../main` once from `head`. Run `--construct-phases` separately from `head` for the diagnostic controls.
 
+The data preserves the IDs used for measurement. After the rebase onto #937, the corresponding revisions for `e078a86`, `204fe64`, `2b1dd29` and `3c162ef` are `8d15cd3`, `0f9c737`, `c1400b2` and `4b20c83` respectively. Their benchmark scripts and measured source trees are identical to the originals. When reproducing from a rebased revision, record the ID actually used.
+
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
