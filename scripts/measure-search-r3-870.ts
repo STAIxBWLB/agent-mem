@@ -355,6 +355,7 @@ async function measureConstructPairs(stage: string, cwd: string, home: string, r
   const livePairs = 5, frozen = stage === "frozen-journal", count = frozen ? 10 : livePairs;
   const scripts = { main: mainScript, head: fileURLToPath(import.meta.url) };
   const peaks = { main: [] as number[], head: [] as number[] };
+  const elapsed = { main: [] as number[], head: [] as number[] };
   for (let pair = 1; pair <= count; pair++) {
     const order: ("main" | "head")[] = (pair + (frozen ? livePairs : 0)) % 2 ? ["main", "head"] : ["head", "main"];
     for (const version of order) {
@@ -364,12 +365,16 @@ async function measureConstructPairs(stage: string, cwd: string, home: string, r
       const rows = metrics.filter(row => row.kind === "mcp-phase" && row.tool === "construct");
       const sample = rows[0];
       if (session.calls.length !== 1 || session.calls[0]?.hits !== 0 || rows.length !== 1 || !sample?.rssMB ||
-          !Number.isFinite(sample.rssMB) || !sample.peakRaised || sample.shared) throw Error("expected one isolated construct peak");
+          !Number.isFinite(sample.rssMB) || sample.wallMs === undefined || !Number.isFinite(sample.wallMs)
+          || !sample.peakRaised || sample.shared) throw Error("expected one isolated construct peak");
       peaks[version].push(sample.rssMB);
-      console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB }));
+      elapsed[version].push(sample.wallMs);
+      console.log(JSON.stringify({ stage, pair, version, constructMiB: sample.rssMB, constructMs: sample.wallMs, load: load1() }));
     }
   }
-  console.log(JSON.stringify({ stage, main: peakSummary(peaks.main), head: peakSummary(peaks.head) }));
+  const summary = (version: keyof typeof peaks) => ({ ...peakSummary(peaks[version]),
+    atOrAbove200: peaks[version].filter(value => value >= 200).length, medianMs: median(elapsed[version]) });
+  console.log(JSON.stringify({ stage, main: summary("main"), head: summary("head") }));
 }
 
 async function measureSearchPairs(label: "curated" | "empty", cwd: string, home: string, root: string, idleMs: number, mainScript: string) {
