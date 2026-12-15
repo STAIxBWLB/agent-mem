@@ -192,6 +192,20 @@ test("#932 a host may refuse the fitted projection without being asked for succe
   expect(result.coverage.capture).toBe("partial");
 });
 
+test("#932 a late work deadline requires a new screen of the shorter projection", async () => {
+  const brief = nativeSummary("한".repeat(430)), screened: string[] = [];
+  const result = await brief({ maxTokens: 680, timeRemaining: () => 5, policy: { host: { screen: async value => {
+    const row = value as { event?: string; excerpt?: string };
+    if (row?.event === "Recap" && row.excerpt && Buffer.byteLength(row.excerpt) < 480) screened.push(row.excerpt);
+    return true;
+  } } } });
+  expect(result.context).toContain("deadline exhausted");
+  expect(screened).toHaveLength(2);
+  expect(screened[1]!.length).toBeLessThan(screened[0]!.length);
+  expect(captureLines(result.context).map(row => row.excerpt)).toEqual([screened[1]!]);
+  expect(result.tokens).toBeLessThanOrEqual(680);
+});
+
 test("#932 a shortened summary leaves admitted Records byte-identical and in front", async () => {
   const f = fixture(), record = "amem: finding | src/a.ts | whole structured record";
   add(f, "Record", record, f.now - 1, { paths: ["src/a.ts"] });

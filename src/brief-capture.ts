@@ -4,9 +4,10 @@ import { configuredPolicyOptions } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { BRIEF_CACHE_BYTES, writeBriefCache, type BriefCache, type BriefCacheRow } from "./brief-cache.ts";
 
+const flatten = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
 /** Bound display values only after complete-row policy; flatten controls before serialization. */
 export function displayText(text: string, maximum: number): { text: string; partial: boolean } {
-  const flattened = text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+  const flattened = flatten(text);
   let out = "", bytes = 0;
   for (const character of flattened) {
     const size = Buffer.byteLength(character);
@@ -15,6 +16,37 @@ export function displayText(text: string, maximum: number): { text: string; part
   }
   return { text: out, partial: flattened !== text };
 }
+
+export const captureLine = (data: unknown) => JSON.stringify({ section: "capture", evidence: false, data });
+let graphemes: Intl.Segmenter | undefined;
+
+/** Fit only the native summary excerpt. The caller validates and screens the source and
+ * canonical data before this step and screens any changed projection before display. */
+export function fitSummaryProjection(data: unknown, sourceText: string, maxLineBytes: number) {
+  const fields = data as { event: string; excerpt: string };
+  const fixed = Buffer.byteLength(captureLine({ ...fields, excerpt: "" }));
+  let encoded = maxLineBytes - fixed, raw = fields.event === "Recap" ? 480 : 240;
+  if (encoded <= 0) return;
+  // Segment before either cut. The cached excerpt may already end partway through
+  // a cluster. Flattening includes format controls such as an emoji joiner.
+  const text = flatten(sourceText);
+  if (text === fields.excerpt && text.trim() && !/\p{Cs}/u.test(text) && Buffer.byteLength(captureLine(data)) <= maxLineBytes) return data;
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  let end = 0;
+  for (const { segment } of graphemes.segment(text)) {
+    const bytes = Buffer.byteLength(segment);
+    if (bytes > raw || /\p{Cs}/u.test(segment)) break;
+    const escaped = Buffer.byteLength(JSON.stringify(segment)) - 2;
+    if (escaped > encoded) break;
+    raw -= bytes;
+    encoded -= escaped;
+    end += segment.length;
+  }
+  const excerpt = text.slice(0, end);
+  if (!excerpt.trim()) return;
+  return excerpt === fields.excerpt ? data : { ...fields, excerpt };
+}
+
 export function captureDisplay(row: CaptureRow): { data: unknown; partial: boolean } {
   const excerpt = displayText(row.excerpt, row.event === "Recap" ? 480 : 240), event = displayText(row.event, 64);
   const paths = row.paths.slice(0, 2).map(path => displayText(path, 80));
@@ -59,8 +91,9 @@ export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBrie
       section: "capture", builtThrough: watermark, partial: false, captureSelection: 2, rows: [] })) + 1;
     const keep = (target: BriefCacheRow[], source: CaptureRow, shown: { data: unknown; partial: boolean }) => {
       const row = { source, ...shown }, bytes = Buffer.byteLength(JSON.stringify(row)) + (count ? 1 : 0);
-      const displayBytes = Buffer.byteLength(JSON.stringify({ section: "capture", evidence: false, data: shown.data }));
-      if (displayBytes > 768 || storedBytes + bytes > BRIEF_CACHE_BYTES) { partial = true; return false; }
+      // An escaped summary can fit after display-time shortening. Records must fit whole.
+      if ((target === recordRows && Buffer.byteLength(captureLine(shown.data)) > 768)
+        || storedBytes + bytes > BRIEF_CACHE_BYTES) { partial = true; return false; }
       target.push(row); count++; storedBytes += bytes; partial ||= shown.partial; return true;
     };
     // Screen complete candidates before grouping so a refused Recap can fall back to its session's Compact.
