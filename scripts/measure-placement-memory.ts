@@ -9,8 +9,8 @@
  * child's process peak. A child prints one content-free JSON line: counts, bytes, wall time, readings and outcomes.
  *
  * Readings (MiB): `rss` is the current resident set (process.memoryUsage().rss), `heap` is JS heap in use (heapUsed),
- * `peak` is the process high-water mark (resourceUsage().maxRSS, KiB on every platform). A monotone high-water mark
- * cannot establish retention; compare `rss` after each completed publication and after return instead.
+ * `peak` uses the child's own VmHWM on Linux. Elsewhere a maxRSS that never exceeds its starting value is flagged.
+ * Compare `rss` after each completed publication and after return to assess retention.
  * Readings are taken at process start, after the store opens, at each progress phase entry, at each completed
  * publication, at return, after close and after a forced GC. `--no-sample` drops the interval sampler only.
  * No production code is instrumented: readings come from the package's own SyncProgress sink.
@@ -21,12 +21,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { processImageRssKB } from "../src/hook-resources.ts";
 import { realPath } from "../src/memory/platform.ts";
 import type { PlacementJournalPort } from "../src/memory/sync-placement-journal.ts";
 
 const mib = (bytes: number) => Math.round(bytes / 1048576 * 10) / 10;
-const reading = () => { const m = process.memoryUsage(); return { rss: mib(m.rss), heap: mib(m.heapUsed), peak: mib(process.resourceUsage().maxRSS * 1024) }; };
-const startReading = reading();
+const usage = () => { const m = process.memoryUsage(); return { rss: mib(m.rss), heap: mib(m.heapUsed) }; };
 const argv = process.argv, has = (flag: string) => argv.includes(flag);
 const value = (flag: string) => { const at = argv.indexOf(flag); return at < 0 ? undefined : argv[at + 1]; };
 const self = fileURLToPath(import.meta.url);
@@ -110,12 +110,25 @@ async function appendUpdate(root: string) {
 }
 
 async function child(root: string, pass: string) {
+  // Linux maxRSS can include the launcher before exec. Never switch counters mid-pass.
+  let missingPeak = false;
+  function peakKB(): number {
+    const kb = process.platform === "linux" ? processImageRssKB("self") : process.resourceUsage().maxRSS;
+    // SyncProgress drops a throwing sink. Surface a lost reading again at return.
+    if (missingPeak || kb === undefined || !Number.isFinite(kb) || kb <= 0) {
+      missingPeak = true;
+      throw Error("placement child peak RSS unavailable");
+    }
+    return kb;
+  }
+  const reading = (kb = peakKB()) => ({ ...usage(), peak: mib(kb * 1024) });
+  const startKB = peakKB(), startReading = reading(startKB);
   const { openShardStore } = await import("../src/memory/store.ts"), { syncMemory } = await import("../src/memory/sync.ts"), { SyncProgress } = await import("../src/memory/sync-progress.ts");
   const p = await port(), home = join(root, "memory"), remote = join(root, "remote.git");
   const imported = reading(), started = performance.now(), at = () => Math.round(performance.now() - started);
   const marks: { at: number; event: string; completed?: number; rss: number; heap: number; peak: number }[] = [];
   const samples: { at: number; rss: number; heap: number }[] = [];
-  const sampleMs = Number(value("--sample-ms") ?? 50), sampler = has("--no-sample") ? undefined : setInterval(() => { const r = reading(); samples.push({ at: at(), rss: r.rss, heap: r.heap }); }, sampleMs);
+  const sampleMs = Number(value("--sample-ms") ?? 50), sampler = has("--no-sample") ? undefined : setInterval(() => samples.push({ at: at(), ...usage() }), sampleMs);
   const store = openShardStore({ memoryDir: home, user: true, deferPromotions: true });
   marks.push({ at: at(), event: "store-open", ...reading() });
   let phase = "", completed = -1;
@@ -135,10 +148,12 @@ async function child(root: string, pass: string) {
   marks.push({ at: at(), event: "after-gc", ...reading() });
   const outcomes: Record<string, number> = {};
   for (const item of result.placementRealms ?? []) outcomes[item.outcome] = (outcomes[item.outcome] ?? 0) + 1;
-  const peak = reading().peak, samplePeak = samples.reduce((m, s) => Math.max(m, s.rss), 0);
+  const finalKB = peakKB(), peak = mib(finalKB * 1024), samplePeak = samples.reduce((m, s) => Math.max(m, s.rss), 0);
+  const peakUncertain = process.platform !== "linux" && finalKB <= startKB;
   console.log(JSON.stringify({ pass, ok: result.ok, error: result.ok ? undefined : "sync failed", realms: (result.placementRealms ?? []).length,
     publications: Math.max(0, ...(result.placementRealms ?? []).map(item => item.publication ?? 0)), outcomes, wallMs,
-    start: startReading, imported, peak, sampledRssMax: sampler ? samplePeak : null, sampleCount: samples.length, marks }));
+    start: startReading, imported, peak, ...(peakUncertain ? { peakUncertain } : {}),
+    sampledRssMax: sampler ? samplePeak : null, sampleCount: samples.length, marks }));
 }
 
 /**
