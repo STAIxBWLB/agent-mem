@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { openExistingShardStore, openShardStore } from "../src/memory/store.ts";
@@ -151,4 +151,45 @@ test("#874: unpublished staging never authorizes a store open or an ambiguous pr
   const last = staged.endsWith("0") ? "1" : "0";
   writeFileSync(join(home, staged.slice(0, -1) + last), "{", { flag: "wx", mode: 0o600 });
   expect(read).toThrow();
+}, 60_000);
+
+const PENDING = /\[cause: writer_renewal_pending\]/;
+function message(fn: () => unknown): string {
+  try { fn(); return ""; } catch (error) { return (error as Error).message; }
+}
+
+test("#874: a fresh strict open during a verified renewal names the pending renewal, and only after its intent is published", async () => {
+  const { home, projects, options } = await setup(true);
+  const seen = new Map<string, string>();
+  await activateSyncPlacement({ ...options, renewalCheckpoint(phase) {
+    if (phases.includes(phase)) seen.set(phase, message(() => assertCuratedShardPaths(home, { project: projects[0]! })));
+  } });
+  expect([...seen.keys()]).toEqual(phases);
+  // Unpublished staging cannot be told apart from an abandoned one, so it keeps the generic error (documented limit).
+  expect(seen.get("intent-started")).toMatch(/realm extension metadata is invalid/);
+  for (const phase of ["intent-published", "commit-started", "commit-fsync"]) expect(seen.get(phase), phase).toMatch(PENDING);
+  expect(seen.get("intent-cleared")).toBe("");
+  for (const text of seen.values()) expect(text).not.toMatch(/read_busy/);
+}, 60_000);
+
+test("#874: an undecodable intent or a torn commit tail without an intent keeps the generic error", async () => {
+  const corrupt = await setup(true);
+  await expect(activateSyncPlacement({ ...corrupt.options, renewalCheckpoint(phase) {
+    if (phase === "intent-published") throw Error("fixture interruption");
+  } })).rejects.toThrow();
+  expect(message(() => assertCuratedShardPaths(corrupt.home, { project: corrupt.projects[0]! }))).toMatch(PENDING);
+  const intent = join(corrupt.home, WRITER_RENEWAL_INTENT_FILE);
+  writeFileSync(intent, readFileSync(intent).subarray(0, 7));
+  const damaged = message(() => assertCuratedShardPaths(corrupt.home, { project: corrupt.projects[0]! }));
+  expect(damaged).toMatch(/realm extension metadata is invalid/);
+
+  const torn = await setup(true);
+  await expect(activateSyncPlacement({ ...torn.options, renewalCheckpoint(phase) {
+    if (phase === "commit-started") throw Error("fixture interruption");
+  } })).rejects.toThrow();
+  expect(message(() => assertCuratedShardPaths(torn.home, { project: torn.projects[0]! }))).toMatch(PENDING);
+  unlinkSync(join(torn.home, WRITER_RENEWAL_INTENT_FILE));
+  const generic = message(() => assertCuratedShardPaths(torn.home, { project: torn.projects[0]! }));
+  expect(generic).toMatch(/realm extension metadata is invalid/);
+  expect(generic).not.toMatch(PENDING);
 }, 60_000);
