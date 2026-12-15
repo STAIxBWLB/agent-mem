@@ -4,7 +4,7 @@ import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
 import { placementRuntimeRefusal } from "./sync-placement-guard.ts";
 import { assertFormatFloor } from "./formats.ts";
-import { closeSync, constants, existsSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { rebindPublicPruneProfile } from "./generation.ts";
 import { memoryGitArgv, memoryGitEnv, memoryGitSync, processLiveness, processSignature } from "./platform.ts";
@@ -235,6 +235,26 @@ export async function remoteVisibility(url: string): Promise<Visibility> {
 }
 
 /**
+ * #915: the existing sync.lock entry's owner record, read without following a link. `missing` (gone since the failed create) keeps the
+ * caller's retry; any entry that is not a regular file, or that changed between the checks, is `broken` and is never touched. The dev/ino
+ * comparison between lstat and the open descriptor also covers a platform without O_NOFOLLOW.
+ */
+function readOwnerRecord(file: string): { owner: string; dev: number; ino: number } | "missing" | "broken" {
+  let named;
+  try { named = lstatSync(file); } catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "broken"; }
+  if (!named.isFile()) return "broken";
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)); }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "broken"; }
+  try {
+    const opened = fstatSync(fd);
+    if (!opened.isFile() || opened.dev !== named.dev || opened.ino !== named.ino) return "broken";
+    return { owner: readFileSync(fd, "utf8").trim(), dev: opened.dev, ino: opened.ino };
+  } catch { return "broken"; }
+  finally { closeSync(fd); }
+}
+
+/**
  * One sync per machine at a time: hubs of several projects share the store. A lock whose owner is gone is taken over (a signatureless
  * record too). #911: only an existing record with a signature whose owner is proven live calls `onContention`; an unreadable, malformed,
  * signatureless-live or unknown-liveness record, or an open error other than EEXIST, returns undefined (a broken lock, not contention).
@@ -249,12 +269,17 @@ function lock(dir: string, onContention: () => never): (() => void) | undefined 
       return () => rmSync(file, { force: true });
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") return undefined;
-      let owner = "";
-      try { owner = readFileSync(file, "utf8").trim(); } catch { continue; }
-      const [pid, ...sig] = owner.split(" "), signature = sig.join(" ") || undefined;
+      const record = readOwnerRecord(file);
+      if (record === "missing") continue;
+      if (record === "broken") return undefined;
+      const [pid, ...sig] = record.owner.split(" "), signature = sig.join(" ") || undefined;
       const live = processLiveness(Number(pid), signature);
       if (live === "live" && signature) onContention();
       if (live !== "gone") return undefined;
+      // Reclaim only the regular file whose record was read; a swapped or changed entry is left alone.
+      let current;
+      try { current = lstatSync(file); } catch { continue; }
+      if (!current.isFile() || current.dev !== record.dev || current.ino !== record.ino) return undefined;
       rmSync(file, { force: true });
     }
   }
