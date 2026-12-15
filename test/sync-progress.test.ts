@@ -232,10 +232,10 @@ test("#916: a later completion ranks ahead; eight newer finished operations stil
 test("#916: on equal last observation a real outcome precedes a busy skip, then newer start, then operation id", () => {
   const dir = home(), sink = syncProgressSidecar(dir, { pid: process.pid }), clock = { wall: 3_000_000 }, now = () => clock.wall;
   const real = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "a".repeat(16) });
-  clock.wall += 10; const skip = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "b".repeat(16) });
-  const twinA = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "c".repeat(16) }), twinB = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "d".repeat(16) });
-  clock.wall += 10; skip.skipBusy(); real.finish("succeeded"); twinB.skipBusy(); twinA.skipBusy();
-  // All four end at the same instant: the real outcome first, then skips by newer start, then by operation id.
+  clock.wall += 10; const twinA = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "c".repeat(16) }), twinB = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "d".repeat(16) });
+  clock.wall += 5; const skip = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "b".repeat(16) }); // newer start than c and d
+  clock.wall += 5; skip.skipBusy(); real.finish("succeeded"); twinB.skipBusy(); twinA.skipBusy();
+  // All four end at the same instant: the real outcome first, then the newer-started skip b, then c and d (same start) by operation id.
   expect(readSyncStatus(dir, clock.wall).operations.map(op => op.operationId)).toEqual(["a".repeat(16), "b".repeat(16), "c".repeat(16), "d".repeat(16)]);
 });
 
