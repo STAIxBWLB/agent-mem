@@ -112,6 +112,8 @@ export interface DoctorReport {
     duplicates: Section; stale: Section; candidates: Section; capture: Section; brief: Section; index: Section; readers: Section; policy: Section; cadence: Section;
     /** Added after v1 shipped (#132); additive, so the schema stays amem.doctor/v1. */
     drops: Section;
+    /** Recent forward scans of current transcripts, never a count of distinct sessions. */
+    transcriptBacklog?: Section;
     sessionCoverage?: SessionCoverage;
     /** #776: stat-only upper bound on freshness work for the largest curated source. */
     retiredIndexes?: Section<RetiredIndexReport>;
@@ -594,14 +596,29 @@ function policySection(options: DoctorOptions): Section {
 }
 
 /** #132: capture rows hooks dropped, by reason, from the bounded rolling metrics tail (counts only; no row text is ever recorded there). */
-function dropsSection(options: DoctorOptions): Section {
-  const read = readCaptureDrops(options.home);
+function dropsSection(read: ReturnType<typeof readCaptureDrops>): Section {
   if (!read.readable) return unavailable(read.reason);   // an existing file doctor cannot read is never a healthy zero
   // One torn line (an interrupted append) is reported, not fatal; a tail with lines of which none parses is a file doctor cannot decode.
   if (read.lines > 0 && read.malformedLines === read.lines) return unavailable("metrics.jsonl has no decodable record in its recent tail");
   const counts = read.counts, total = Object.values(counts).reduce((sum, n) => sum + (n ?? 0), 0);
   return { status: total ? "attention" : "ok", window: "recent metrics tail", total, counts, ...(read.malformedLines ? { malformedLines: read.malformedLines } : {}),
     ...(total ? { hint: "capture rows were dropped recently (see counts by reason); amem doctor --json keeps the numbers" } : {}) };
+}
+
+function hookMetricSections(home: string): Pick<DoctorReport["sections"], "drops" | "transcriptBacklog"> {
+  const lag = { samples: 0, behind: 0, maxBytes: 0, timedSamples: 0, maxMs: null as number | null };
+  const valid = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
+  const read = readCaptureDrops(home, ({ transcriptOffset, transcriptBacklogBytes: bytes, transcriptBacklogMs: ms }) => {
+    if (!valid(transcriptOffset) || !valid(bytes) || (ms !== undefined && (!valid(ms) || bytes === 0 && ms !== 0))) return;
+    lag.samples++;
+    if (bytes > 0) lag.behind++;
+    lag.maxBytes = Math.max(lag.maxBytes, bytes);
+    if (ms !== undefined) {
+      lag.timedSamples++;
+      lag.maxMs = Math.max(lag.maxMs ?? 0, ms);
+    }
+  });
+  return { drops: dropsSection(read), ...(lag.samples ? { transcriptBacklog: { status: "ok" as const, ...lag } } : {}) };
 }
 
 function hookProjectCacheSection(home: string): { hookProjectCache?: Section } {
@@ -778,7 +795,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     const writers = await writersSection(options);
     const placementSource = placementSourceSection(options.home);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), ...hookMetricSections(options.home), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);

@@ -129,19 +129,31 @@ for (const event of ["Stop", "SessionEnd"] as const) test(`${event} prepares sum
   const f = hookFixture();
   try {
     await f.seed();
-    const transcript = join(f.root, "summary.jsonl");
-    writeFileSync(transcript, [
+    const sessionId = "summary";
+    const current = { session_id: sessionId, transcript_path: join(f.root, sessionId + ".jsonl"), cwd: f.cwd };
+    writeFileSync(current.transcript_path, [
       { type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), content: "fresh recap marker" },
       { type: "user", isCompactSummary: true, timestamp: new Date().toISOString(), message: { content: "fresh compact marker" } },
-    ].map(row => JSON.stringify(row)).join("\n") + "\n");
-    expect(f.runFunctional(event, { transcript_path: transcript }).exitCode).toBe(0);
-    for (const source of ["startup", "compact"]) {
-      const next = f.runFunctional("SessionStart", { source });
+    ].map(row => JSON.stringify({ ...row, sessionId, cwd: f.cwd })).join("\n") + "\n");
+    expect(f.runFunctional(event, current).exitCode).toBe(0);
+    const start = (input: object) => {
+      const next = f.runFunctional("SessionStart", input);
       expect(next.exitCode, next.stderr.toString()).toBe(0);
-      const context = JSON.parse(next.stdout.toString()).hookSpecificOutput.additionalContext as string;
-      expect(context).toContain("fresh recap marker");
+      const output = JSON.parse(next.stdout.toString());
+      expect(output.systemMessage).toBeUndefined();
+      const context = output.hookSpecificOutput.additionalContext as string;
       expect(context).not.toContain("fresh compact marker");
       expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+      return context;
+    };
+    expect(start({ source: "startup" })).toContain("fresh recap marker");
+    const compact = start({ source: "compact", ...current });
+    expect(compact.match(/fresh recap marker/g)).toHaveLength(1);
+    expect(compact).not.toContain("capture history deferred");
+    for (const session_id of [sessionId, undefined]) {
+      const deferred = start({ source: "compact", session_id });
+      expect(deferred).toContain("capture history deferred for current session");
+      expect(deferred).not.toContain("fresh recap marker");
     }
   } finally { f.close(); }
 });

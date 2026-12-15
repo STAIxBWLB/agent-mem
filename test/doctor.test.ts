@@ -84,6 +84,27 @@ test("doctor is read-only: a home that was never used stays absent, and the FIRS
   const check = new CandidateStore({ memoryDir: r.memory }); try { expect(check.list({ project: r.project, status: "pending" })).toHaveLength(1); } finally { check.close(); }
 });
 
+test("#931 doctor counts recent hook measurements without identifying sessions or treating unknown lag as zero", async () => {
+  const r = rig();
+  const file = join(r.memory, "metrics.jsonl");
+  mkdirSync(r.memory, { recursive: true });
+  const row = { at: new Date().toISOString(), kind: "hook", transcriptOffset: 23 };
+  const write = (samples: object[]) => writeFileSync(file, samples.map(extra => JSON.stringify({ ...row, ...extra })).join("\n") + "\n");
+  write([{}]);
+  expect((await doctor(r)).sections.transcriptBacklog).toBeUndefined();
+  write([{ transcriptBacklogBytes: 22 }]);
+  expect((await doctor(r)).sections.transcriptBacklog).toMatchObject({ samples: 1, timedSamples: 0, maxMs: null });
+  write([{ transcriptBacklogBytes: 9999999 }, ...Array(195).fill({}), { transcriptBacklogBytes: 22 },
+    { transcriptBacklogBytes: 51, transcriptBacklogMs: 7000, session: "hidden-value" }, { transcriptBacklogBytes: 0, transcriptBacklogMs: 0 },
+    { transcriptBacklogBytes: -1 }, { transcriptBacklogBytes: "hidden-value" }, { kind: "search", transcriptBacklogBytes: 500 }]);
+  const before = tree(r.memory);
+  expect((await doctor(r)).sections.transcriptBacklog).toEqual({ status: "ok", samples: 3, behind: 2, maxBytes: 51, timedSamples: 2, maxMs: 7000 });
+  const human = await doctor(r, ["doctor"]);
+  expect(human).toContain("2 of 3 scans");
+  expect(human).not.toContain("hidden-value");
+  expect(tree(r.memory)).toEqual(before);
+});
+
 test("#930 doctor reports full hook-project and missing cwds without publishing paths or touching the cache", async () => {
   const r = rig(), dir = join(r.memory, "hook-project");
   expect((await doctor(r)).sections.hookProjectCache).toBeUndefined();

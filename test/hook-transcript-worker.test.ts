@@ -30,6 +30,31 @@ function reportHookMetrics(f: ReturnType<typeof hookFixture>, label: string) {
 }
 
 
+test("#931 the parent must opt in before a worker extends the strict 0.62 progress frame", () => {
+  const f = hookFixture(), transcript = join(f.root, "private-probe.jsonl");
+  try {
+    writeFileSync(transcript, '{"type":"user","message":"private content"}\n');
+    for (const backlog of [undefined, true]) {
+      const scan = { cwd: f.cwd, base: f.base, event: "Stop", deadlineAt: Date.now() + 2000, backlog,
+        transcript: { session_id: "private-probe", transcript_path: transcript, cwd: f.cwd } };
+      const child = Bun.spawnSync([process.execPath, "--smol", resolve(import.meta.dir, "../src/session-brief-worker.ts")], {
+        detached: true, cwd: f.cwd, env: f.env, stdin: Buffer.from(JSON.stringify({ ownedGroup: true, scan }) + "\n"),
+        stdout: "pipe", stderr: "pipe", timeout: 3000,
+      });
+      const rows = child.stdout.toString().trim().split("\n").map(line => JSON.parse(line)).filter(row => row.transcript);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].transcript).toEqual({ offset: Buffer.byteLength(readFileSync(transcript)), recordValidRecords: 0,
+        recordBasisRecords: 0, recordUnverifiedRecords: 0, ...(backlog ? { backlogBytes: 0, backlogMs: 0 } : {}) });
+    }
+    const result = f.runFunctional("SessionEnd", { session_id: "private-probe", transcript_path: transcript });
+    expect(result.exitCode).toBe(0);
+    const metric = readMetrics(f.base).at(-1);
+    expect(metric).toMatchObject({ transcriptBacklogBytes: 0, transcriptBacklogMs: 0 });
+    expect(JSON.stringify(metric)).not.toContain("private");
+    expect(JSON.stringify(metric)).not.toContain(f.root);
+  } finally { f.close(); }
+});
+
 for (const mode of ["normal", "identity_failure"] as const) test("native receipts precede transcript work: " + mode, async () => {
   const f = hookFixture(), phases = join(f.root, "phases.jsonl"), preload = join(f.root, "phases.ts"), transcript = join(f.root, "transcript.jsonl");
   const worker = resolve(import.meta.dir, "../src/session-brief-worker.ts");
@@ -196,6 +221,11 @@ for (const event of ["Stop", "SessionEnd"] as const) test(`#838 recovers a sibli
       expect(displayed.exitCode, displayed.stderr.toString()).toBe(0);
       const context = JSON.parse(displayed.stdout.toString()).hookSpecificOutput.additionalContext as string;
       expect(context).toContain("final recap written after the previous Stop");
+      expect(JSON.parse(displayed.stdout.toString()).systemMessage).toBeUndefined();
+      if (source === "compact") {
+        expect(context).toContain("other session");
+        expect(context).toContain("capture history deferred for current session");
+      }
       expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
     }
     const resumed = f.runFunctional("SessionStart", { source: "resume", session_id: "display-resume", transcript_path: current });
