@@ -33,6 +33,12 @@ function rows(f: ReturnType<typeof fixture>) { const store = new CaptureStore({ 
 const line = (value: unknown) => JSON.stringify(value) + "\n";
 const codexHeader = (cwd: string) => ({ timestamp: at, type: "session_meta", payload: { id: "synthetic-session", cwd } });
 const codexMessage = (text: string) => ({ timestamp: at, type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
+function kimiIndexedSession(parent: string, id: string, cwd: string, text: string) {
+  const dir = join(parent, id), main = join(dir, "agents", "main"); mkdirSync(main, { recursive: true });
+  writeFileSync(join(dir, "state.json"), JSON.stringify({ cwd }));
+  writeFileSync(join(main, "wire.jsonl"), line({ type: "metadata", protocol_version: "1.5" }) + line({ type: "context.append_message", time: Date.parse(at), message: { role: "assistant", content: text } }));
+  return { dir, file: join(main, "wire.jsonl") };
+}
 
 test("Codex ingestion is incremental, waits for partial tails, and replays a lost cursor idempotently", async () => {
   const f = fixture(); writeFileSync(f.file, line(codexHeader(f.cwd)) + line(codexMessage("first public answer")) + JSON.stringify(codexMessage("partial answer")));
@@ -66,6 +72,39 @@ test("Kimi native wire records use session state cwd and numeric source time", a
   expect((await ingestTranscript("kimi",{...f,files:[file]})).imported).toBe(1); expect(rows(f)[0]?.at).toBe(at);
   writeFileSync(join(session,"state.json"),JSON.stringify({cwd:f.other})); appendFileSync(file,line({type:"context.append_message",time:Date.parse(at),message:{role:"assistant",content:"foreign"}}));
   expect((await ingestTranscript("kimi",{...f,files:[file]})).imported).toBe(0); expect(rows(f)).toHaveLength(1);
+});
+
+test("Kimi native session index prioritizes the current project beyond the recursive discovery bound", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions"), previous = process.env.KIMI_CODE_HOME;
+  mkdirSync(sessions, { recursive: true }); process.env.KIMI_CODE_HOME = native;
+  try {
+    mkdirSync(join(sessions, "a")); mkdirSync(join(sessions, "z"));
+    const first = readdirSync(sessions)[0], blocker = join(sessions, first!), indexed = join(sessions, first === "a" ? "z" : "a");
+    for (let i = 0; i <= 4096; i++) writeFileSync(join(blocker, String(i)), "");
+    const foreign = kimiIndexedSession(indexed, "session_00000000-0000-4000-8000-000000000001", f.other, "foreign indexed");
+    const outside = kimiIndexedSession(f.root, "session_00000000-0000-4000-8000-000000000002", f.cwd, "outside root");
+    const own = kimiIndexedSession(indexed, "session_00000000-0000-4000-8000-000000000003", f.cwd, "current indexed");
+    const linked = join(sessions, "session_00000000-0000-4000-8000-000000000004"); symlinkSync(outside.dir, linked, "dir");
+    writeFileSync(join(native, "session_index.jsonl"), [foreign, outside, { dir: linked }, own].map((session, index) => line({
+      sessionId: index === 2 ? "session_00000000-0000-4000-8000-000000000004" : session.dir.split("/").pop(),
+      sessionDir: session.dir, workDir: index === 0 ? f.other : f.cwd,
+    })).join(""));
+    const receipt = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxFiles: 1 });
+    expect(receipt.imported).toBe(1); expect(receipt.reason).toBeUndefined();
+    expect(rows(f).map(row => row.excerpt)).toEqual(["current indexed"]);
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+}, 20000);
+
+test("Kimi native discovery falls back when the index has no valid in-root session", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions"), previous = process.env.KIMI_CODE_HOME;
+  mkdirSync(sessions, { recursive: true }); process.env.KIMI_CODE_HOME = native;
+  try {
+    const outside = kimiIndexedSession(f.root, "session_00000000-0000-4000-8000-000000000005", f.cwd, "outside root");
+    kimiIndexedSession(sessions, "session_00000000-0000-4000-8000-000000000006", f.cwd, "recursive fallback");
+    writeFileSync(join(native, "session_index.jsonl"), line({ sessionId: "session_00000000-0000-4000-8000-000000000005", sessionDir: outside.dir, workDir: f.cwd }));
+    const receipt = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
+    expect(receipt.imported).toBe(1); expect(rows(f).map(row => row.excerpt)).toEqual(["recursive fallback"]);
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 });
 
 test("bounded passes resume complete records, reset truncation and refuse linked input", async () => {

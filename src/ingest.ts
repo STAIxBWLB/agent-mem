@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, rmSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, writeFileSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
@@ -204,10 +204,64 @@ function lease(file: string): { position: Position; save(value: Position): void;
   }
 }
 
+type Discovery = { files: string[]; preferred: Set<string>; bounded: boolean; unavailable: boolean };
+const pathInside = (root: string, path: string): string | undefined => {
+  const rel = relative(root, path);
+  return rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : undefined;
+};
+
+function discoverKimiIndex(folder: string, root: string, cwd: string): Omit<Discovery, "unavailable"> | undefined {
+  const index = join(dirname(root), "session_index.jsonl");
+  let fd: number | undefined;
+  try {
+    fd = publicFile(index);
+    const stat = fstatSync(fd);
+    if (stat.size > MAX_BYTES) return undefined;
+    const rows = utf8.decode(readBytes(fd, 0, stat.size)).split("\n").filter(row => row.length > 0);
+    const files = new Set<string>(), preferred = new Set<string>(), workDirs = new Map<string, boolean>();
+    let bounded = rows.length > MAX_DISCOVERY;
+    for (const row of rows.slice(0, MAX_DISCOVERY)) {
+      if (row.length > MAX_RECORD) continue;
+      let raw: unknown;
+      try { raw = JSON.parse(row); } catch { continue; }
+      if (!object(raw) || raw.deleted === true || typeof raw.sessionId !== "string" || !/^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(raw.sessionId)
+        || typeof raw.sessionDir !== "string" || !isAbsolute(raw.sessionDir)) continue;
+      const rel = pathInside(folder, raw.sessionDir) ?? pathInside(root, raw.sessionDir);
+      if (!rel || basename(raw.sessionDir) !== raw.sessionId) continue;
+      try {
+        const session = realPath(raw.sessionDir);
+        if (session !== join(root, rel) || !lstatSync(session).isDirectory() || lstatSync(session).isSymbolicLink()) continue;
+        const agents = join(session, "agents"), agentStat = lstatSync(agents);
+        if (!agentStat.isDirectory() || agentStat.isSymbolicLink()) continue;
+        const entries = readdirSync(agents, { withFileTypes: true });
+        if (entries.length > MAX_DISCOVERY) bounded = true;
+        let own = false;
+        if (typeof raw.workDir === "string" && isAbsolute(raw.workDir)) {
+          own = workDirs.get(raw.workDir) ?? false;
+          if (!workDirs.has(raw.workDir)) {
+            try { own = realPath(raw.workDir) === cwd; } catch { own = false; }
+            workDirs.set(raw.workDir, own);
+          }
+        }
+        for (const entry of entries.slice(0, MAX_DISCOVERY)) {
+          if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+          try {
+            const wire = join(agents, entry.name, "wire.jsonl"), stat = lstatSync(wire);
+            if (!stat.isFile() || stat.isSymbolicLink()) continue;
+            files.add(wire); if (own) preferred.add(wire);
+          } catch { /* An agent without a readable wire does not hide its siblings. */ }
+        }
+      } catch { /* An unavailable indexed session does not block the remaining index. */ }
+    }
+    return files.size ? { files: [...files], preferred, bounded } : undefined;
+  } catch { return undefined; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+
 /** Native roots only. Discovery never follows a directory symlink or enters an unbounded tree. */
-function discover(kind: IngestKind): { files: string[]; bounded: boolean; unavailable: boolean } {
-  if (kind === "qwen") return discoverQwen();
-  const roots = nativeRoots(kind), seen = new Set<string>();
+function discover(kind: IngestKind, cwd: string): Discovery {
+  if (kind === "qwen") return { ...discoverQwen(), preferred: new Set<string>() };
+  const roots = nativeRoots(kind), seen = new Set<string>(), preferred = new Set<string>();
   const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0;
   const walk = (folder: string, depth: number) => {
     if (depth > MAX_DEPTH) { bounded = true; return; }
@@ -227,9 +281,19 @@ function discover(kind: IngestKind): { files: string[]; bounded: boolean; unavai
   for (const { folder } of roots) {
     const root = inspectNativeRoot(folder);
     if (root.state !== "ready" || seen.has(root.path)) continue;
-    seen.add(root.path); walk(root.path, 0);
+    seen.add(root.path);
+    if (kind === "kimi") {
+      const indexed = discoverKimiIndex(folder, root.path, cwd);
+      if (indexed) {
+        rootsRead++; bounded ||= indexed.bounded;
+        for (const file of indexed.files) files.push(file);
+        for (const file of indexed.preferred) preferred.add(file);
+        continue;
+      }
+    }
+    walk(root.path, 0);
   }
-  return { files: files.sort(), bounded, unavailable: rootsRead === 0 };
+  return { files: files.sort(), preferred, bounded, unavailable: rootsRead === 0 };
 }
 
 /** Only the native projects/<one directory>/chats/*.jsonl layout, never settings or account files. */
@@ -387,8 +451,9 @@ function extract(kind: IngestKind, raw: Record<string, any>, project: string): C
  * Qwen 1ce173117196ab9a9f77b5d19ac148cbabe25dfd ChatRecord and config/storage.ts.
  * Qwen discovery uses exported environment roots, not merged settings or .env files. For a configured
  * advanced.runtimeOutputDir, export its resolved path as QWEN_RUNTIME_DIR or pass a trusted native file.
- * ponytail: discovery covers at most 4096 directory entries and depth 8. A larger native tree reports
- * remaining/source_bound; a future native index cursor can extend coverage without a resident watcher.
+ * ponytail: Kimi reads at most 4096 native session-index rows and 4096 agent entries per session;
+ * recursive discovery covers at most 4096 directory entries and depth 8 when no valid index exists.
+ * Larger sources report remaining/source_bound; a native index cursor can extend coverage without a resident watcher.
  * Within that bound a durable hash-only rotation admits at most maxFiles source attempts per call, including
  * completed and partial files. A stable full tour without unfinished data may report remaining false.
  * Cursors assume append-only native logs, checking the last 1024 committed bytes plus inode/birthtime. In-place
@@ -478,15 +543,15 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (!real) return undefined;
       const item = new CursorLease(name, real); tracked.push(item); return item;
     };
-    const found = options.files === undefined ? discover(kind) : { files: [...new Set(options.files)], bounded: false, unavailable: false };
+    const found = options.files === undefined ? discover(kind, cwd) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
     const shardless = directory === undefined;
     const candidates = found.files.map(file => {
-      const id = hash(`${kind}\n${file}`);
-      try { const stat = lstatSync(file); return { file, id, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
-      catch { return { file, id, mtime: 0, stamp: "unavailable" }; }
-    }).sort((a, b) => a.id.localeCompare(b.id));
+      const id = hash(`${kind}\n${file}`), preferred = found.preferred.has(file);
+      try { const stat = lstatSync(file); return { file, id, preferred, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
+      catch { return { file, id, preferred, mtime: 0, stamp: "unavailable" }; }
+    }).sort((a, b) => Number(b.preferred) - Number(a.preferred) || a.id.localeCompare(b.id));
     if (!candidates.length) return result;
     rotation = open(`.rotation-${kind}.db`);
     if (!rotation) { fail("cursor_busy", true); return result; }
@@ -497,8 +562,12 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     // #778: with no shard there is no rotation to resume, so the tour starts at the newest source (the session that just ended), keeping id order.
     // ponytail: a shardless call persists no tour, so it restarts at the same source each call; when the maxFiles sources from there admit and
     // attribute nothing (foreign or unfinished), later own sources wait for a newer own session. Persist a shardless tour if that bites.
-    const newest = shardless ? candidates.reduce((best, item, index) => item.mtime > candidates[best]!.mtime ? index : best, 0) : -1;
-    const nextIndex = newest >= 0 ? newest : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
+    const hasPreferred = candidates.some(item => item.preferred);
+    const newest = shardless ? candidates.reduce((best, item, index) => {
+      if (hasPreferred && !item.preferred) return best;
+      return best < 0 || item.mtime > candidates[best]!.mtime ? index : best;
+    }, -1) : -1;
+    const nextIndex = newest >= 0 ? newest : tour.offset === 0 && hasPreferred ? 0 : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
