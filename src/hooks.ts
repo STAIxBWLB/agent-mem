@@ -436,7 +436,9 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature }, projectFromCwd: true, timeRemaining: remaining });
     result.pending = !!pending && !result.captured;
     result.dropped = currentDropped;
-    if (hookCaptureScope(cwd, base) !== scope || !await createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy)).screen({ context: brief.context })) return result;
+    if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope) return result;
+    if (remaining() <= 0 || !await createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy)).screen({ context: brief.context })) return result;
+    if (remaining() <= 0) return result;
     const context = joinedContext(brief.context, dropNotice, contextLimit);
     result.context = context ? instruction + context : "";
     result.valid = result.context.length > 0;

@@ -33,6 +33,7 @@ import { nextSyncAt, readSyncState, remoteConfigured, syncDue, usableState } fro
 import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
+import { readHookProjectCacheStatus } from "../hook-project-cache.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
 import type { PlacementWriterListing } from "./sync-placement-writer-listing.ts";
@@ -117,6 +118,8 @@ export interface DoctorReport {
     curatedLookup?: ReturnType<typeof estimateCuratedFreshness>;
     /** #217, additive: bounded read-only home-wide hook backlog inventory. */
     spool?: Section;
+    /** #930: optional, path-free counts for the derived project cache. */
+    hookProjectCache?: Section;
     /** #188, additive: present only when the project's curated logs hold forget or prune operations. Informational; status is always ok. */
     masked?: Section;
     /** #202, additive: applied native setup registrations checked against the shared path resolver. */
@@ -601,6 +604,16 @@ function dropsSection(options: DoctorOptions): Section {
     ...(total ? { hint: "capture rows were dropped recently (see counts by reason); amem doctor --json keeps the numbers" } : {}) };
 }
 
+function hookProjectCacheSection(home: string): { hookProjectCache?: Section } {
+  try {
+    const cache = readHookProjectCacheStatus(home);
+    if (cache === undefined) return {};
+    if (!cache) return { hookProjectCache: unavailable("hook project cache could not be read safely") };
+    return { hookProjectCache: { ...cache, status: cache.complete ? "ok" : "unavailable",
+      ...(!cache.complete ? { reason: "hook project cache inventory is incomplete" } : {}) } };
+  } catch { return { hookProjectCache: unavailable("hook project cache could not be read safely") }; }
+}
+
 /** Bounded read-only inventory and classification; no replay, claim or retirement. */
 function spoolSection(options: DoctorOptions): Section {
   try {
@@ -765,7 +778,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     const writers = await writersSection(options);
     const placementSource = placementSourceSection(options.home);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), drops: dropsSection(options), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);

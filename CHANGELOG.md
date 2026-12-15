@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- SessionStart keeps verified sibling recaps when another worktree's project lookup times out. Worker hooks can replace old entries in a full project cache, starting with missing directories. `amem doctor` reports cache usage and missing directories. Refs #930.
 - `amem sync` on a shared home no longer reports a busy skip when `sync.lock` is a symbolic link. A link (including one to a live or stale owner's record), a dangling link or a directory now fails locally with the existing message naming `sync.lock` (a human run exits 1; `--json` returns `ok: false` and, like every failed `--json` sync, exits 0), and amem leaves the entry and its target untouched. A regular lock held by a live process still gives the busy skip, and a lock whose owner is gone is still reclaimed. Refs #915.
 
 ## 0.62.2
