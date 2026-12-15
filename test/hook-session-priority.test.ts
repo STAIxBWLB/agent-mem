@@ -11,7 +11,7 @@ import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 
 // Drive the real resolver with local Git answers. Charge the cold miss its supplied
 // deadline on a controlled clock, independently of the test runner's scheduling.
-function recapFixture(cleanupMs = 0.1) {
+function recapFixture(cleanupMs = 0.1, initialLookupMs = 0) {
   const f = hookFixture("https://example.test/owner/root.git");
   const slow = join(f.root, "slow"), marker = join(f.root, "queries"), preload = join(f.root, "clock.ts");
   const git = (...args: string[]) => {
@@ -29,6 +29,7 @@ let now = 0;
 Object.defineProperty(performance, "now", { value: () => now, configurable: true });
 globalThis.__git = (argv, env, left) => {
   const cwd = argv[argv.indexOf("-C") + 1];
+  if (cwd === ${JSON.stringify(f.cwd)}) now = ${initialLookupMs};
   appendFileSync(${JSON.stringify(marker)}, cwd + " " + left + "\\n");
   if (cwd === ${JSON.stringify(slow)}) {
     now += Math.max(0, left) + ${cleanupMs};
@@ -47,6 +48,7 @@ Bun.plugin({ name: "cold-project-clock", setup(builder) {
   const start = () => {
     const result = f.runFunctional("SessionStart", { source: "startup", transcript_path: join(f.root, "current.jsonl") }, { BUN_OPTIONS: "--preload=" + preload }, 140);
     expect(result.exitCode, result.stderr.toString()).toBe(0);
+    if (!result.stdout.length) return "";
     return JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext as string;
   };
   return { ...f, slow, marker, recap, start, git };
@@ -62,6 +64,29 @@ for (const order of ["none", "first", "last", "last with cleanup"]) test("#930 S
     expect(context).toContain("verified payload recap");
     expect(context).toContain("capture=partial");
     expect(context).not.toContain("unresolved recap");
+  } finally { f.close(); }
+});
+
+test("#930 SessionStart reserves final screening time even when the handler has less than 30 ms left", () => {
+  const f = recapFixture(0.1, 115), now = Date.now();
+  try {
+    f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
+    f.recap("cold-session", f.slow, "unresolved recap", now + 1, 99);
+    const context = f.start();
+    // 140 ms less 3 outer, 115 already spent, 5 for output, 2 for merge and 3 for cheap rows.
+    expect(readFileSync(f.marker, "utf8")).toContain(f.slow + " 12\n");
+    expect(context).toContain("verified payload recap");
+    expect(context).not.toContain("unresolved recap");
+  } finally { f.close(); }
+});
+
+test("#930 SessionStart fails open without output if cleanup exhausts the entire handler", () => {
+  const f = recapFixture(120), now = Date.now();
+  try {
+    f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
+    f.recap("cold-session", f.slow, "unresolved recap", now + 1, 99);
+    expect(f.start()).toBe("");
+    expect(readFileSync(f.marker, "utf8")).toContain(f.slow);
   } finally { f.close(); }
 });
 

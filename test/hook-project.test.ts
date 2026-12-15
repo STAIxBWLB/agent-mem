@@ -190,6 +190,33 @@ test("#930 no linked, mismatched, unsafe or unknown entry is an eviction candida
   expect(existsSync(target)).toBe(false);
 });
 
+test("#930 a link in the incoming slot cannot be replaced as a cache refresh", () => {
+  const f = fixture(), { dir, rows, target } = filled(f, 127);
+  symlinkSync(rows[0]!.file, target);
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(fs.readlinkSync(target)).toBe(rows[0]!.file);
+  expect(readdirSync(dir)).toHaveLength(128);
+});
+
+test("#930 a fresh temp claiming the vacancy during publication survives and prevents overfill", () => {
+  const f = fixture(), { dir, target } = filled(f);
+  const competing = join(dir, "." + "b".repeat(64) + "-" + "d".repeat(24)), actual = fs.openSync;
+  let reserved = false;
+  const open = spyOn(fs, "openSync").mockImplementation((...args) => {
+    if (!reserved && args[1] === "wx" && String(args[0]).startsWith(dir + "/.")) {
+      reserved = true;
+      writeFileSync(competing, "other publisher", { mode: 0o600 });
+    }
+    return actual(...args);
+  });
+  try {
+    expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+    expect(readFileSync(competing, "utf8")).toBe("other publisher");
+    expect(existsSync(target)).toBe(false);
+    expect(readdirSync(dir)).toHaveLength(128);
+  } finally { open.mockRestore(); }
+});
+
 test("#930 an expiring budget abandons the victim scan without changing the resolved identity", () => {
   const f = fixture(), { dir, target } = filled(f), actual = fs.openSync;
   let reads = 0;
