@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
@@ -8,7 +8,7 @@ import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { syncMemory, type SyncResult } from "../src/memory/sync.ts";
-import { SYNC_STATE_FILE, syncOutcome } from "../src/memory/sync-cadence.ts";
+import { SYNC_STATE_FILE, syncOutcome, syncTransportAttempt } from "../src/memory/sync-cadence.ts";
 import { busyOrStopped } from "../src/memory/sync-lock-busy.ts";
 import { memoryGitSync, processSignature, realPath } from "../src/memory/platform.ts";
 
@@ -142,6 +142,31 @@ for (const kind of KINDS) {
     }
   }, 120_000);
 
+  test(`#915 ${kind}: a linked or non-regular sync.lock is a local failure; the entry, its target and the home stay unchanged`, async () => {
+    const r = await rig(kind), held = await holder("file", kind, join(temp(), "live.lock"), r.home), aside = temp();
+    const live = join(aside, "live.lock"), stale = join(aside, "stale.lock"), gone = Bun.spawn([process.execPath, "-e", "0"]); await gone.exited;
+    writeFileSync(live, recordFor(kind, held.child.pid, processSignature(held.child.pid)), { mode: 0o600 });
+    writeFileSync(stale, recordFor(kind, gone.pid, "gone-process-signature"), { mode: 0o600 });
+    const cases: [string, string | undefined][] = [["link to a live signed record", live], ["link to a stale record", stale], ["dangling link", join(aside, "missing.lock")], ["directory", undefined]];
+    for (const [label, target] of cases) {
+      if (target) symlinkSync(target, r.syncLock); else mkdirSync(r.syncLock);
+      const targetBytes = target && existsSync(target) ? readFileSync(target, "utf8") : null;
+      let attempts = 0;
+      const before = snapshot(r), result = await syncMemory(r.store, { remote: r.remote, ...privateRemote, [syncTransportAttempt]: () => { attempts++; } });
+      expectBroken(result);
+      expect(result.error ?? "", label).toContain("sync.lock");
+      expect(snapshot(r), label).toEqual(before);
+      expect(attempts, label).toBe(0);
+      if (target) {
+        expect(lstatSync(r.syncLock).isSymbolicLink(), label).toBe(true);
+        expect(readlinkSync(r.syncLock), label).toBe(target);
+        expect(existsSync(target) ? readFileSync(target, "utf8") : null, label).toBe(targetBytes);
+      } else expect(lstatSync(r.syncLock).isDirectory(), label).toBe(true);
+      rmSync(r.syncLock, { recursive: true, force: true });
+    }
+    await held.stop();
+  }, 120_000);
+
   test(`#911 ${kind}: a mutation database error that is not SQLITE_BUSY is a local failure without SQLite text`, async () => {
     const r = await rig(kind), target = r.mutations[0]!, file = join(target.dir, "mutation-lock.db");
     rmSync(file, { force: true }); for (const suffix of ["-wal", "-shm", "-journal"]) rmSync(file + suffix, { force: true });
@@ -185,6 +210,29 @@ for (const env of [{}, { CLAUDECODE: "1" }]) test(`#911 CLI: sync in a busy home
   const human = await runCli(["sync", "--remote", r.remote], { cwd: r.home, env: base, stdinTTY: false });
   expect(human).toContain("sync skipped: another sync or memory write holds a lock");
   expect(human).not.toContain("placement");
+  await held.stop();
+}, 120_000);
+
+for (const output of ["--json", "human"] as const) test(`#915 CLI: a sync.lock link to a live record is a local failure, not the busy skip (${output})`, async () => {
+  const { runCli } = await import("../src/cli.ts");
+  const root = temp(), home = join(root, "memory"), remote = bareRemote(), aside = temp();
+  const store = new MemoryStore({ memoryDir: home, deferPromotions: true });
+  try { store.note(note("a decision for the CLI link fixture")); } finally { store.close(); }
+  const held = await holder("file", "shared", join(aside, "live.lock"), home);
+  symlinkSync(join(aside, "live.lock"), join(home, "sync.lock"));
+  const base = { HOME: root, AGENTHUB_HOME: root, AMEM_HOME: home, NO_COLOR: "1" };
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = home;
+  cleanup.push(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; });
+  let text = "", thrown: unknown, exitCode: number | undefined;
+  try { text = await runCli(["sync", ...(output === "--json" ? ["--json"] : []), "--remote", remote], { cwd: root, env: base, stdinTTY: false, onExitCode: code => { exitCode = code; } }); } catch (error) { thrown = error; }
+  const shown = thrown instanceof Error ? thrown.message : text;
+  expect(shown).toContain("sync.lock");
+  expect(shown).not.toMatch(/skipped/);
+  // Human output throws, so the CLI exits 1. A failed --json sync returns its result and exits 0, as docs/cli.md states for every failed
+  // --json sync; the caller reads ok: false (#915 keeps that contract).
+  if (output === "--json") { expect(thrown).toBeUndefined(); expect(exitCode).toBeUndefined(); expect(JSON.parse(text)).toMatchObject({ ok: false, pushed: false, entries: 0 }); }
+  else expect(thrown).toBeInstanceOf(Error);
+  expect(readlinkSync(join(home, "sync.lock"))).toBe(join(aside, "live.lock"));
   await held.stop();
 }, 120_000);
 
