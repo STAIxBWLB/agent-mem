@@ -25,7 +25,7 @@ export interface RealmExtensionBody {
 export interface RealmExtension extends RealmExtensionBody { seal: string }
 
 /** #874: a strict inventory read refused only because a verified same-epoch writer renewal is pending. */
-export const WRITER_RENEWAL_PENDING_MESSAGE = "sync placement writer renewal in progress [cause: writer_renewal_pending]: this open needs the committed writer inventory. Wait for the running `amem migrate --sync-placement` renewal to finish and retry; if no renewal is running, finish the stalled one with `amem migrate --sync-placement --resume`.";
+export const WRITER_RENEWAL_PENDING_MESSAGE = "sync placement writer renewal in progress [cause: writer_renewal_pending]: this operation needs the committed writer inventory. Wait for the running `amem migrate --sync-placement` renewal to finish and retry; if no renewal is running, finish the stalled one with `amem migrate --sync-placement --resume`.";
 export class RealmExtensionFormatError extends Error {
   // refusal-by-design: world-action a stalled renewal is resumed only by the person who started it.
   constructor(readonly reason?: "writer_renewal_pending") {
