@@ -53,6 +53,18 @@ test("#933 AC1b: a second process opens and closes a store while the parent's re
   } finally { reader.close(); }
 });
 
+test("#933 AC1c: a store that wrote earlier closes over a WAL another close already emptied, and a running read still succeeds", () => {
+  const base = seeded(), reader = open(base), earlier = open(base);
+  try {
+    write(earlier, "an earlier write by the store that closes later"); earlier.list({ limit: 10 }); // total_changes() > 0 on its read connection
+    const other = open(base); write(other, "another store's write"); other.list({ limit: 10 }); other.close(); // its close truncates the WAL
+    reader.list({ limit: 10 });
+    const check = reader.beginRecallRead({ fenced: false });
+    earlier.close();
+    expect(() => check()).not.toThrow();
+  } finally { reader.close(); }
+});
+
 test("#933 AC2: a real write by another connection during the read is still refused with read_busy", () => {
   const base = seeded(), reader = open(base), writer = open(base);
   try {
