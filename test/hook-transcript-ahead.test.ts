@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -106,6 +106,17 @@ test("#931 guard mismatch drops even uncovered marks, and changed bytes cannot m
   expect(f.marks()).toEqual([]);
 });
 
+test("#931 matching marks suppress staging itself when replay reaches both summaries", async () => {
+  const f = fixture();
+  writeFileSync(f.file, pad(3 * cap) + f.compact + f.recap("already ahead"));
+  await f.scan();
+  expect(f.marks()).toHaveLength(2);
+  let attempts = 0;
+  for (let i = 0; i < 3; i++) await f.scan({ onPublication: async () => { attempts++; } });
+  expect(attempts).toBe(0);
+  expect(f.marks()).toHaveLength(0);
+});
+
 test("#931 a full ledger, replay pressure and expired work defer only lookahead with numeric reasons", async () => {
   const f = fixture();
   writeFileSync(f.file, pad(6 * cap) + f.recap("delayed"));
@@ -187,5 +198,54 @@ test("#931 wrong file name and current row identity, path policy and subagent pa
   await scanHookTranscriptTail({ ...f.payload, agent_id: "child" }, options);
   await scanHookTranscriptTail({ ...f.payload, transcript_path: wrong }, options);
   await f.scan({ policy: { denyPaths: ["current.jsonl"] } });
-  expect(existsSync(join(f.base, "hook-spool"))).toBe(false);
+  // SessionStart itself has a normal reserve entry. Neither tier may contain a transcript publication.
+  expect(readdirSync(join(f.base, "hook-spool"), { recursive: true }).some(name => name.includes("hook-v3-"))).toBe(false);
+});
+
+test("#931 current display rechecks the same bytes and file after policy, even on a same-size rewrite", async () => {
+  const { readCurrentTranscriptTail } = await import("../src/hook-transcript-ahead.ts");
+  const f = fixture(), data = f.recap("original");
+  for (const mode of ["rewrite", "replace", "truncate", "deadline", "append"]) {
+    writeFileSync(f.file, data);
+    let expired = false, checked = false;
+    const row = await readCurrentTranscriptTail({ path: f.file, sessionId: f.session, cwd: f.cwd, base: f.base, due: () => expired,
+      screen: async raw => {
+        if (typeof raw === "object" && raw && "content" in raw) {
+          checked = true;
+          if (mode === "rewrite") writeFileSync(f.file, data.replace("original", "modified"));
+          if (mode === "replace") { renameSync(f.file, f.file + ".old"); writeFileSync(f.file, data); }
+          if (mode === "truncate") writeFileSync(f.file, "");
+          if (mode === "deadline") expired = true;
+          if (mode === "append") appendFileSync(f.file, "{}\n");
+        }
+        return true;
+      } });
+    expect(checked).toBe(true);
+    expect(row?.excerpt).toBe(mode === "append" ? "original" : undefined);
+  }
+  expect(existsSync(f.cursor)).toBe(false);
+});
+
+test("#931 a cached startup recap without a verified fresh tail reports deferred history", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.recap("cached before new input"));
+  f.hook("Stop");
+  appendFileSync(f.file, pad(2 * cap) + f.recap("unread latest"));
+  const context = f.show("startup");
+  expect(context).toContain("cached before new input");
+  expect(context).not.toContain("unread latest");
+  expect(context).toContain("capture history deferred");
+});
+
+test("#931 compact screens the entire source and never displays private spans, including as sibling history", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.recap("public part <private>hidden span</private>"));
+  const current = f.show();
+  expect(current).toContain("public part");
+  expect(current).not.toContain("hidden span");
+  expect(existsSync(join(f.base, "hook-project"))).toBe(false);
+  const other = f.show("compact", { transcript_path: join(f.root, "next.jsonl"), session_id: "next" });
+  expect(other).toContain("other session history");
+  expect(other).not.toContain("hidden span");
+  expect(existsSync(f.cursor)).toBe(false);
 });

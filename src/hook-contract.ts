@@ -6,12 +6,13 @@ export const HOOK_INPUT_BYTES = 64 * 1024, HOOK_CONTEXT_BYTES = 1200, HOOK_OUTPU
 export type HookTranscriptStopReason = "cap" | "deadline" | "spool_full" | "unavailable";
 export const HOOK_TRANSCRIPT_STOP_REASONS: readonly HookTranscriptStopReason[] = ["cap", "deadline", "spool_full", "unavailable"];
 export interface HookRecordCounts { recordValidRecords: number; recordBasisRecords: number; recordUnverifiedRecords: number }
-export interface HookTranscriptProgress extends Partial<HookRecordCounts> { offset?: number; stopReason?: HookTranscriptStopReason; records?: RecordIntakeCounts; backlogBytes?: number; backlogMs?: number }
+export interface HookTranscriptProgress extends Partial<HookRecordCounts> { offset?: number; stopReason?: HookTranscriptStopReason; records?: RecordIntakeCounts; backlogBytes?: number; backlogMs?: number; aheadDeferred?: number }
 const numeric = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
 export function isHookTranscriptProgress(value: unknown): value is HookTranscriptProgress {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  return Object.keys(row).every(key => ["offset", "stopReason", "recordValidRecords", "recordBasisRecords", "recordUnverifiedRecords", "records", "backlogBytes", "backlogMs"].includes(key))
+  return Object.keys(row).every(key => ["offset", "stopReason", "recordValidRecords", "recordBasisRecords", "recordUnverifiedRecords", "records", "backlogBytes", "backlogMs", "aheadDeferred"].includes(key))
+    && (row.aheadDeferred === undefined || numeric(row.backlogBytes) && numeric(row.aheadDeferred) && row.aheadDeferred >= 1 && row.aheadDeferred <= 4)
     && (row.backlogBytes === undefined ? row.backlogMs === undefined :
       row.offset !== undefined && numeric(row.backlogBytes) && (row.backlogMs === undefined || numeric(row.backlogMs) && (row.backlogBytes > 0 || row.backlogMs === 0)))
     && (row.records === undefined || isRecordIntakeCounts(row.records))

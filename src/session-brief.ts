@@ -31,7 +31,7 @@ import { taskGroupKey } from "./memory/task-group.ts";
 import { openWorkListStoreIfPresent, type WorkListFields, type WorkListView } from "./memory/work-lists.ts";
 
 export interface BriefOptions { cwd: string; base?: string; project?: string; maxTokens?: number; policy?: StandalonePolicyOptions;
-  /** Claude startup/compact can supply a display-only sibling transcript source; resume is intentionally excluded. */
+  /** Claude startup/compact can supply a display-only transcript source. Resume is excluded. */
   transcript?: { path: string; sessionId: string; source: "startup" | "compact" };
   /** Repository-less hosts use only machine policy and omit the repo section, even if their home lies inside a repository. */
   repository?: false;
@@ -301,7 +301,18 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (error instanceof BindingChanged || drifted) throw new BindingChanged();
       captureFailed = true;
     }
-    if (options.transcript && (options.transcript.source === "startup" || options.transcript.source === "compact")) {
+    const compact = options.transcript?.source === "compact";
+    const deferred = "capture history deferred for current session";
+    if (compact) {
+      // Only a verified current tail can establish freshness after compaction.
+      summaryCandidates.length = 0;
+      coverage.capture = "partial";
+      reasons.capture = deferred;
+    }
+    if (options.transcript?.path && (options.transcript.source === "startup" || compact)) {
+      const cached = summaryCandidates.filter(row => row.event === "Recap");
+      // A cached recap alone cannot prove that the forward scan has caught up.
+      if (cached.length) { coverage.capture = "partial"; reasons.capture = "capture history deferred"; }
       // Leave 5 ms of the handler for final checks and output. Inside the 30 ms cap,
       // keep 2 ms to screen and merge verified rows and 3 ms before that for cheap siblings.
       const scanEnd = performance.now() + 30;
@@ -323,37 +334,46 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             const scope = hookCaptureScope(canonical, base);
             if (scope === undefined || remainingNative() <= 0) return undefined;
             const identityUsage = { rssKB: 0, rawRssKB: 0 };
-            const candidate = await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingNative, prefetch: true }, identityUsage);
+            const candidate = await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingNative, prefetch: true, publishCache: !compact }, identityUsage);
             if (remainingNative() <= 0) return undefined;
             const matches = resolveAlias(base, candidate) === project;
             projectChecks.set(canonical, matches);
             return matches;
           } catch { return undefined; }
         };
-        const recaps = await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
+        const current = compact && remainingRead() > 0
+          ? await (await import("./hook-transcript-ahead.ts")).readCurrentTranscriptTail({
+            ...options.transcript, cwd, base, policy: options.policy, screen, due: () => remainingRead() <= 0,
+          }).catch(() => undefined) : undefined;
+        const recaps = current ? [current] : await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
           cwd, base, policy: options.policy, timeRemaining: remainingRead, maxFiles: 8, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
+        const verified = new Map<string, string>();
         for (let index = 0; index < recaps.length; index++) {
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           const recap = recaps[index]!;
-          if (known.has(`${recap.session}:${recap.at}`)) continue;
+          if (known.has(`${recap.session}:${recap.at}`)) { verified.set(recap.session, recap.at); continue; }
           const excerpt = displayText(recap.excerpt, 480);
-          const shown = { data: { event: "Recap", at: recap.at, excerpt: excerpt.text, source: "transcript-tail" }, partial: excerpt.partial };
+          const source = compact && !current ? "other session history" : "transcript-tail";
+          const shown = { data: { event: "Recap", at: recap.at, excerpt: excerpt.text, source }, partial: excerpt.partial };
           if (!await screen(shown.data)) { coverage.capture = "partial"; continue; }
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           summaryCandidates.push({ event: "Recap", session: recap.session, at: recap.at, id: Number.MAX_SAFE_INTEGER - index, prepared: prepare(shown) });
+          if (current) delete reasons.capture;
+          verified.set(recap.session, recap.at);
           known.add(`${recap.session}:${recap.at}`);
           coverage.capture = "partial";
         }
+        if (cached.length && cached.every(row => row.session && (verified.get(row.session) ?? "") >= row.at)) delete reasons.capture;
       } catch { coverage.capture = "partial"; }
     }
     const preparedSummaries = selectPreparedSummaries(summaryCandidates, 3);
     const newest = preparedSummaries[0];
     const reservedSummary = newest && newest.size - 1 <= RECORD_BYTES && newest.size <= remaining ? newest : undefined;
     if (reservedSummary) remaining -= reservedSummary.size;
-    else if (newest) coverage.capture = "partial";
+    else if (newest) { coverage.capture = "partial"; if (compact) reasons.capture = deferred; }
     const firstRecord = coverage.repo ? preparedRecords[0] : undefined;
     const reservedRecord = firstRecord && firstRecord.size - 1 <= RECORD_BYTES && firstRecord.size <= remaining ? firstRecord : undefined;
     if (reservedRecord) remaining -= reservedRecord.size;
@@ -559,6 +579,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         else if (transitionLine) transitionLine = undefined;
         else if (reservedIndex >= 0) {
           lines.splice(reservedIndex, 1);
+          if (compact) reasons.capture = deferred;
           if (coverage.capture === "complete") coverage.capture = "partial";
         } else break;
         context = buildContext();

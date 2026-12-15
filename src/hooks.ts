@@ -93,7 +93,7 @@ function recordMetricIdentity(event: string, input: unknown, base: string, cwd: 
 }
 function transcriptMetric(scan?: HookTranscriptProgress) {
   return { transcriptOffset: scan?.offset, transcriptStopReason: scan?.stopReason,
-    transcriptBacklogBytes: scan?.backlogBytes, transcriptBacklogMs: scan?.backlogMs };
+    transcriptBacklogBytes: scan?.backlogBytes, transcriptBacklogMs: scan?.backlogMs, transcriptAheadDeferred: scan?.aheadDeferred };
 }
 
 function recordScanMetric(event: string, progress?: HookTranscriptProgress): RecordVariantMetric {
@@ -418,7 +418,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // Reaping native groups and serializing the fail-open result stay inside the handler deadline.
     const nativeRemaining = () => remaining() - 15;
     const metadata = await Promise.allSettled([
-      resolveHookProjectAsync({ cwd, base, scope, timeRemaining: nativeRemaining, prefetch: true }, projectUsage),
+      resolveHookProjectAsync({ cwd, base, scope, timeRemaining: nativeRemaining, prefetch: true, publishCache: normalized.briefOptions.transcript?.source !== "compact" }, projectUsage),
       hookProcessSignature(nativeRemaining, signatureUsage),
       import("./session-brief.ts"),
     ] as const);

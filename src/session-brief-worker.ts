@@ -7,7 +7,7 @@ import { rssSourceCode } from "./hook-rss-wire.ts";
 import { resolveAlias } from "./memory/aliases.ts";
 import { realPath } from "./memory/platform.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES, type HookTranscriptProgress } from "./hook-contract.ts";
-import { drainHookCaptures, hookCaptureScope, hookReplayBudget } from "./hook-spool.ts";
+import { drainHookCaptures, hookCaptureScope, hookPendingCount, hookReplayBudget } from "./hook-spool.ts";
 /** Existing allowance for the scan's own cursor commit; the parent also retains its cleanup reserve. */
 const SCAN_COMMIT_MS = 20;
 
@@ -164,6 +164,7 @@ if (import.meta.main) {
             cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + (scanEnd - now()),
             // #526/#215: a final hook leaves its buffered summaries durable; scanEnd and the handler budget are unchanged.
             finishSummaries: scanEvent === "Stop" || scanEvent === "SessionEnd",
+            allowAhead: () => budget.bytes > 0 && budget.files > hookPendingCount(scan.cwd, scan.base),
             // Same existing oldest-first drain and one shared budget, never a new 32-file allowance per publication.
             // SessionEnd stages its bounded tail first; pressure and the final replay keep the same allowance.
             onPublication: scanEvent === "SessionEnd" ? undefined : async () => { await replay(scanEnd, false); },

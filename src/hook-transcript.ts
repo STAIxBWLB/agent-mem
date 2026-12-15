@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { configuredPolicyOptions, recordsEnabled } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
-import { HookSpoolFull, stageTranscriptCapture, type PendingHookCapture } from "./hook-spool.ts";
+import { hookCaptureScope, HookSpoolFull, stageTranscriptCapture, type PendingHookCapture } from "./hook-spool.ts";
 import { appendMetrics } from "./memory/metrics.ts";
 import type { HookTranscriptProgress } from "./hook-contract.ts";
 
@@ -23,6 +23,7 @@ interface Options { cwd: string; base: string; deadline: number; workBudgetMs?: 
   /** #526: a final hook (Stop, SessionEnd) keeps going past `workBudgetMs` up to `deadline`, but only through summary and
    * non-capturing lines of the tail it already read; a Record-bearing line stops it before the cursor passes that line. */
   finishSummaries?: boolean;
+  allowAhead?: () => boolean;
   /** Older parents reject additional progress keys. Only report lag on explicit request. */
   backlog?: boolean;
   /** Worker-local replay opportunities; no text crosses these callbacks. */
@@ -100,7 +101,7 @@ export interface TranscriptRecapCandidate { event: "Recap"; at: string; session:
 export const SIBLING_SCAN_CAP = 4096;
 export const SIBLING_RECAP_SCAN_BYTES = 16 * 1024 * 1024;
 const SIBLING_RECAP_CHUNK_BYTES = 256 * 1024;
-const SIBLING_RECAP_LINE_BYTES = 64 * 1024;
+export const SIBLING_RECAP_LINE_BYTES = 64 * 1024;
 const SIBLING_RECAP_MARKER = Buffer.from('"away_summary"');
 interface SiblingEntry { name: string; isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }
 export interface SiblingScanOptions {
@@ -262,6 +263,7 @@ export async function readSiblingRecapTails(input: unknown, options: {
           if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
           let raw: unknown;
           try { raw = JSON.parse(line); } catch { continue; }
+          if (!mainSessionRow(raw, sibling.session_id)) continue;
           const screenedLine = Buffer.from(bytes.subarray(lineStartIndex, newline + 1));
           const recordedCwd = summary.cwd;
           let exists = false;
@@ -308,7 +310,7 @@ export async function readSiblingRecapTails(input: unknown, options: {
             || after.size < initial.size || live.size < initial.size || realPath(sibling.transcript_path) !== sibling.transcript_path) {
             foundForSibling = true; break;
           }
-          const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: summary.text, cwd: sourceCwd };
+          const candidate = { event: "Recap" as const, at: summary.at, session: captureSessionKey(sibling.session_id)!, excerpt: stripPrivateSpans(summary.text), cwd: sourceCwd };
           const prior = candidates.get(candidate.session);
           if (!prior || Date.parse(candidate.at) > Date.parse(prior.at)) candidates.set(candidate.session, candidate);
           foundForSibling = true;
@@ -322,6 +324,13 @@ export async function readSiblingRecapTails(input: unknown, options: {
     if (timedOut) break;
   }
   return [...candidates.values()].sort((a, b) => b.at.localeCompare(a.at) || a.session.localeCompare(b.session)).slice(0, 3);
+}
+
+/** Legacy rows can lack the session field. Contradictions never bind to a transcript. */
+export function mainSessionRow(value: unknown, session: string) {
+  const row = object(value);
+  return !!row && (row.sessionId === undefined || row.sessionId === session) && (row.session_id === undefined || row.session_id === session)
+    && !row.agentId && !row.agent_id && !row.isSidechain && !row.is_sidechain && !row.subagent;
 }
 
 /** Claude's three free texts only; ordinary transcript lines never enter JSON.parse. */
@@ -449,14 +458,20 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
     if (!Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || !Number.isSafeInteger(cursor.size) || cursor.size < 0 || cursor.at !== "" && !timestamp(cursor.at)
       || !Number.isSafeInteger(cursor.readStart) || cursor.readStart < 0 || !timestamp(cursor.readAt) || ![0, 1].includes(cursor.skipping) || !/^(?:[a-f0-9]{64})?$/.test(cursor.title)) throw new Error("transcript cursor unavailable");
     const reset = cursor.dev !== String(stat.dev) || cursor.ino !== String(stat.ino) || stat.size < cursor.size || stat.size < cursor.offset;
+    const existingLedger = async (reset: boolean) => db!.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ahead'").get()
+      ? new (await import("./hook-transcript-ahead.ts")).AheadLedger(db!, reset) : undefined;
+    let ledger = await existingLedger(reset);
     if (reset || cursor.offset !== cursor.readStart || cursor.size === 0 && stat.size > 0) {
       // Commit reset metadata before staging too: titles without a native timestamp
       // retain their fallback time if the process dies between publication and cursor advance.
       if (reset) { cursor.offset = 0; cursor.at = ""; cursor.skipping = 0; }
       db.query("UPDATE cursor SET offset=?,dev=?,ino=?,size=?,at=?,readStart=?,readAt=?,skipping=? WHERE id=1")
         .run(cursor.offset, String(stat.dev), String(stat.ino), stat.size, cursor.at, cursor.offset, new Date().toISOString(), cursor.skipping);
+      ledger?.save(cursor.offset);
       db.run("COMMIT"); db.run("BEGIN IMMEDIATE");
       cursor = db.query("SELECT * FROM cursor WHERE id=1").get() as Cursor;
+      if (cursor.dev !== String(stat.dev) || cursor.ino !== String(stat.ino) || cursor.size > stat.size) return;
+      ledger = await existingLedger(false);
     }
     const bytes = Buffer.alloc(Math.min(readLimit, Math.max(0, stat.size - cursor.offset)));
     const length = readSync(fd, bytes, 0, bytes.length, cursor.offset);
@@ -551,6 +566,10 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
       try { summary = transcriptSummary(line); } catch { /* Malformed native JSON is not capture. */ }
       if (summary && (!rowPolicy || options.sourceCwdFromTranscript && (!summary.cwd || !lineCwd)
         || !await rowPolicy.screen(JSON.parse(line)) || options.sourceCwdFromTranscript && !await rowPolicy.screen({ transcript_path: transcript, cwd: lineCwd }))) summary = undefined;
+      // Only an exact, previously staged summary can be skipped. The timestamp and the
+      // forward position below still advance, and Records never consult this ledger.
+      if (summary && summary.event !== "Title" && ledger?.matches(cursor.offset + start, bytes.subarray(start, newline + 1),
+        session, hookCaptureScope(lineCwd, base))) summary = undefined;
       if (summary) {
         if (options.sourceCwdFromTranscript) options.onSourceCwd?.(lineCwd);
         const title = summary.event === "Title" ? hash(summary.text) : "";
@@ -596,14 +615,31 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
     if (Object.keys(recordDrops).length) appendMetrics(base, Object.entries(recordDrops).map(([reason, count]) => ({
       at: new Date().toISOString(), kind: "hook", captureDrops: count!, captureDropReason: reason as RecordDropReason,
     })));
-    assertFormatFloor(base, "hook-spool");
-    db.query("UPDATE cursor SET offset=?,dev=?,ino=?,size=?,title=?,at=?,skipping=? WHERE id=1").run(cursor.offset + start, String(stat.dev), String(stat.ino), stat.size, cursor.title, cursor.at, cursor.skipping);
-    db.run("COMMIT");
     const offset = cursor.offset + start;
+    let aheadDeferred: number | undefined;
+    if (options.finishSummaries && !options.sourceCwdFromTranscript && stat.size - offset > HOOK_TRANSCRIPT_BYTES
+      && mainSessionRow(value, value.session_id)) {
+      const allow = options.allowAhead ?? (() => true);
+      const late = () => budgetDue() || options.deadline - performance.now() < 5;
+      if (stopReason === "deadline" || late()) aheadDeferred = 1;
+      else if (stopReason === "spool_full" || !allow()) aheadDeferred = 2;
+      else if (stopReason === "cap" && bytes.length === HOOK_TRANSCRIPT_BYTES) {
+        const { stageAhead } = await import("./hook-transcript-ahead.ts");
+        const result = await stageAhead({ path: value.transcript_path, sessionId: value.session_id, cwd, base, policy: options.policy,
+          db, ledger, read: { fd, stat, offset, bytes }, allow, due: late, screen: raw => policy.screen(raw) });
+        ledger = result.ledger;
+        aheadDeferred = result.deferred;
+      }
+    }
+    assertFormatFloor(base, "hook-spool");
+    db.query("UPDATE cursor SET offset=?,dev=?,ino=?,size=?,title=?,at=?,skipping=? WHERE id=1").run(offset, String(stat.dev), String(stat.ino), stat.size, cursor.title, cursor.at, cursor.skipping);
+    ledger?.save(offset);
+    db.run("COMMIT");
     const progress: HookTranscriptProgress = { offset, ...recordMetrics, ...(stopReason ? { stopReason } : {}) };
     if (options.backlog && !options.sourceCwdFromTranscript) {
       // Compare the file snapshot with the last consumed native timestamp, never with hook wall time.
       progress.backlogBytes = stat.size - offset;
+      if (aheadDeferred) progress.aheadDeferred = aheadDeferred;
       const ms = progress.backlogBytes ? Math.max(0, Math.floor(stat.mtimeMs) - Date.parse(cursor.at)) : 0;
       if (Number.isSafeInteger(ms)) progress.backlogMs = ms;
     }

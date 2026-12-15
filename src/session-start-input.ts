@@ -14,14 +14,29 @@ function metricInputString(input: unknown, key: "source" | "session_id" | "trans
   } catch { return; }
 }
 
-/** Map host metadata to the existing brief options; only Claude supplies the sibling-tail parser input. */
+function mainSession(input: unknown, cwd: string): boolean {
+  if (!input || typeof input !== "object" || types.isProxy(input)) return false;
+  try {
+    for (const key of ["agent_id", "agentId", "isSidechain", "is_sidechain", "subagent"]) {
+      const field = Object.getOwnPropertyDescriptor(input, key);
+      if (field && (!("value" in field) || field.value)) return false;
+    }
+    const recorded = Object.getOwnPropertyDescriptor(input, "cwd");
+    return !recorded || "value" in recorded && typeof recorded.value === "string" && realPath(recorded.value) === realPath(cwd);
+  } catch { return false; }
+}
+
+/** Only Claude supplies the transcript parser input. */
 export function normalizeSessionStartInput(host: SessionStartHost, input: unknown, defaults: BriefOptions): NormalizedSessionStartInput | undefined {
   const source = metricInputString(input, "source"), sessionId = metricInputString(input, "session_id");
   if (host === "claude") {
     const path = metricInputString(input, "transcript_path");
     const transcriptSource: "startup" | "compact" | undefined = source === "startup" ? "startup" : source === "compact" ? "compact" : undefined;
+    // A compact event with unusable metadata must still suppress stale summaries.
     const transcript = transcriptSource && path && path.length <= 4096 && sessionId && sessionId.length <= 256
-      ? { path, sessionId, source: transcriptSource } : undefined;
+      && (source !== "compact" || mainSession(input, defaults.cwd))
+      ? { path, sessionId, source: transcriptSource }
+      : source === "compact" ? { path: "", sessionId: "", source: "compact" as const } : undefined;
     return { ...(source === undefined ? {} : { source }), ...(sessionId === undefined ? {} : { sessionId }), briefOptions: { ...defaults, ...(transcript ? { transcript } : {}) } };
   }
   const cwd = metricInputString(input, "cwd");
