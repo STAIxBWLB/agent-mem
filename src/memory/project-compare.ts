@@ -11,7 +11,7 @@ import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { countProjectCuratedNotes } from "./read-curated-entries.ts";
+import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
 import { shardDir } from "./shard.ts";
@@ -19,8 +19,9 @@ import { readActivePlacementBinding } from "./sync-placement-active.ts";
 import { placementMarkerState, readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
 
-/** A count that was read, a source that does not exist, or one that exists but could not be read now. */
-export type CompareCount = number | "absent" | "unavailable";
+/** A count that was read, a source that does not exist, one that exists but could not be read now, or (#889, curated only)
+ * one whose logs exceed the freshness limit, so no refresh can prove it. */
+export type CompareCount = number | "absent" | "unavailable" | "limited";
 export type ComparePlacement = "admitted" | "not-admitted" | "not-active" | "unavailable";
 export interface ProjectKeySide {
   key: string;
@@ -78,7 +79,7 @@ function countIn(file: string, sql: string, ...params: string[]): CompareCount {
 }
 
 /** Curated project notes of `key`, proved fresh against its logs by the read-only curated reader. */
-const curatedOf = (home: string, key: string): CompareCount => countProjectCuratedNotes(home, key);
+const curatedOf = (home: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): CompareCount => countProjectCuratedNotes(home, key, freshnessBytes);
 
 /** Capture rows of `key` across its machine scopes; absent when it has none, unavailable when any could not be read. */
 function captureOf(home: string, key: string): CompareCount {
@@ -91,7 +92,7 @@ function captureOf(home: string, key: string): CompareCount {
   let total = 0, any = false;
   for (const name of names) {
     const count = countIn(join(machines, name, "capture.db"), "SELECT COUNT(*) AS n FROM rows");
-    if (count === "unavailable") return "unavailable";
+    if (count === "unavailable" || count === "limited") return "unavailable";
     if (count !== "absent") { total += count; any = true; }
   }
   return any ? total : "absent";
@@ -122,7 +123,7 @@ function logReadable(file: string): boolean {
   try { if (!lstatSync(file, { throwIfNoEntry: false })) return true; closeSync(openSync(file, "r")); return true; } catch { return false; }
 }
 
-export function compareProjectKeys(home: string, oldInput: string, newInput: string): ProjectKeyComparison {
+export function compareProjectKeys(home: string, oldInput: string, newInput: string, opts: { curatedFreshnessBytes?: number } = {}): ProjectKeyComparison {
   const oldKey = oldInput.trim(), newKey = newInput.trim(), add = aliasCommandFor(oldKey, newKey), retry = compareCommand(oldKey, newKey);
   // Evidence that could not be read is named and blocks advice; it is never read as "none".
   const unreadable: string[] = [];
@@ -134,9 +135,10 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     let folder = false;
     try { folder = lstatSync(shardDir(home, key), { throwIfNoEntry: false })?.isDirectory() === true; } catch { unreadable.push(`${label} folder`); }
     const result: ProjectKeySide = { key, canonical: aliases.get(key) ?? key, aliasesIn: aliasedKeys(home, key), folder, ownState: own.get(key) ?? "active", state: state(key),
-      placement: placement(key), curated: curatedOf(home, key), capture: captureOf(home, key) };
+      placement: placement(key), curated: curatedOf(home, key, opts.curatedFreshnessBytes), capture: captureOf(home, key) };
     if (result.placement === "unavailable") unreadable.push(`${label} placement`);
     if (result.curated === "unavailable") unreadable.push(`${label} curated index`);
+    if (result.curated === "limited") unreadable.push(`${label} curated index (over the freshness limit)`);
     return result;
   };
   const a = side(oldKey, "old"), b = side(newKey, "new"), joined = a.canonical === b.canonical;
@@ -153,14 +155,19 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   const twoRealms = "An alias joins recall on this machine only: both realms keep syncing separately, and no rows are merged or moved.";
 
   if (oldKey === newKey) return result("same-key", "Both names are one key; nothing changes.", "Nothing to do.");
+  // #889: forgotten is terminal whatever the other evidence says, so stale or missing indexes never hide it.
+  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
+    "No join is possible; keep the keys apart.");
   if (unreadable.length) {
+    const limited = [a, b].filter(s => s.curated === "limited").map(s => s === a ? "old" : "new");
+    if (limited.length && unreadable.every(item => item.endsWith("(over the freshness limit)")))
+      return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
+        `The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
     const index = unreadable.some(item => item.endsWith("curated index")), archived = [a, b].some(s => s.state === "archived");
     return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
       index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
         : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
   }
-  if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
-    "No join is possible; keep the keys apart.");
   if (joined && state(a.canonical) === "archived") return result("already-joined", `The keys are already joined, but their canonical project ${a.canonical} is archived, so both are out of default recall.`,
     "Unarchive the canonical project to bring both keys back into recall, or leave it archived.", [`amem project unarchive ${shellWord(a.canonical)}`]);
   if (joined) return result("already-joined", "Recall of either key already covers both through the existing alias; sync is unchanged.", "Nothing to do.");
@@ -178,7 +185,11 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     const effect = b.state === "archived"
       ? "The new key is the canonical key and it is archived: after the join both keys resolve to an archived project, out of default recall."
       : "Only the old key is archived: after the join the new key stays active and its recall includes the old key's notes, while the old key's own archived op stays on record.";
-    return result("archived", effect, "Decide first: unarchive the archived key, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
+    // #889: an archived project's realm is reported inactive by amem sync and not published.
+    const stopped = [a, b].filter(s => s.placement === "admitted" && (b.state === "archived" || s.state === "archived")).map(s => s === a ? "old" : "new");
+    const sync = stopped.length ? ` Sync: amem sync reports the ${stopped.join(" and ")} key's admitted realm inactive and stops publishing it until the project is unarchived.`
+      : " Sync: neither key has an admitted placement realm, so no publication changes.";
+    return result("archived", effect + sync, "Decide first: unarchive the archived key, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
   }
   if (a.aliasesIn.length) return result("old-has-aliases", `Keys already alias onto the old key, and an alias target cannot become an alias, so amem alias add is refused until they are moved.${realm(a) && realm(b) ? ` ${twoRealms}` : ""}`,
     `Manual reconciliation: remove each alias onto the old key, join the old key, then alias each removed key onto the new key again.${a.aliasesIn.some(key => state(key) === "forgotten") ? " A forgotten key is left out: amem alias add refuses it." : ""}`,
