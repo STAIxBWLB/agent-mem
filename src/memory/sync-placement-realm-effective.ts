@@ -2,7 +2,7 @@
 import { canonicalJSON } from "./generation.ts";
 import { readPlacementWriterJournalAnchors, placementWriterJournalToken } from "./sync-placement-journal-storage.ts";
 import { readProfileWriterAnchors, readWriterHistory } from "./sync-placement-writer-history.ts";
-import { writerInventoryGenesis } from "./sync-placement-writer-revision-format.ts";
+import { SharedWriterRevisionError, writerInventoryGenesis } from "./sync-placement-writer-revision-format.ts";
 import { readRealmExtensionHistory } from "./sync-placement-realm-extension-storage.ts";
 import { attributeTornRealmAppend } from "./sync-placement-realm-attribution.ts";
 import { pendingRealmInventory } from "./sync-placement-realm-pending.ts";
@@ -30,8 +30,14 @@ export function retainedAdmissionCoversEmptyLog(home: string, epochHash: string,
 export function readEffectiveRealmInventory(home: string, active: ActivePlacementBinding): EffectiveRealmInventory {
   return readEffectiveRealmInventoryFor(home, bindingFor(active));
 }
+/** #874: a sealed-profile read may straddle a renewal phase change; retry a bounded number of times only on `changed`. */
+export const PROFILE_CHANGED_ATTEMPTS = 3;
 export function readSealedProfileRealmInventory(home: string, active: ActivePlacementBinding): EffectiveRealmInventory {
-  return validatedInventory(home, bindingFor(active), readProfileWriterAnchors);
+  for (let attempt = 1; ; attempt++) {
+    const outcome = attemptInventory(home, bindingFor(active), readProfileWriterAnchors);
+    if (outcome.ok) return outcome.inventory;
+    if (outcome.cause !== "changed" || attempt >= PROFILE_CHANGED_ATTEMPTS) throw outcome.error;
+  }
 }
 function bindingFor(active: ActivePlacementBinding): EffectiveRealmBinding {
   return { epochHash: active.profile.placementHead, activationHash: active.activation.seal,
@@ -41,7 +47,38 @@ export function readEffectiveRealmInventoryFor(home: string, binding: EffectiveR
   return validatedInventory(home, binding, readWriterHistory);
 }
 function validatedInventory(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors): EffectiveRealmInventory {
+  const outcome = attemptInventory(home, binding, readAnchors);
+  if (outcome.ok) return outcome.inventory;
+  throw outcome.error;
+}
+type Attempt = { ok: true; inventory: EffectiveRealmInventory } | { ok: false; error: RealmExtensionFormatError; cause: "changed" | "other" };
+/** #874: a strict `pending` is a renewal in progress only when the same binding verifies its intent with pending allowed;
+ * an undecodable intent or a torn log tail without one also raises `pending` and stays the generic error. Staging stays generic. */
+function verifiedRenewalPending(home: string, binding: EffectiveRealmBinding): boolean {
   try {
+    const { epochHash, activationHash, homeHash, generation } = binding;
+    return !!readWriterHistory(home, { epochHash, activationHash, homeHash, generation }, { allowPending: true }).pending;
+  } catch { return false; }
+}
+function attemptInventory(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors): Attempt {
+  const seen: { cause: "changed" | "pending" | "other" } = { cause: "other" };
+  try { return { ok: true, inventory: inventoryOnce(home, binding, readAnchors, value => { seen.cause = value; }) }; }
+  catch {
+    const cause = seen.cause;
+    if (cause === "pending" && readAnchors === readWriterHistory && verifiedRenewalPending(home, binding))
+      return { ok: false, error: new RealmExtensionFormatError("writer_renewal_pending"), cause: "other" };
+    return { ok: false, error: new RealmExtensionFormatError(), cause: cause === "changed" ? "changed" : "other" };
+  }
+}
+function inventoryOnce(home: string, binding: EffectiveRealmBinding, readAnchors: typeof readProfileWriterAnchors, note: (cause: "changed" | "pending") => void): EffectiveRealmInventory {
+  const anchorsFor = (input: Parameters<typeof readProfileWriterAnchors>[1]) => {
+    try { return readAnchors(home, input); }
+    catch (error) {
+      if (error instanceof SharedWriterRevisionError && (error.code === "changed" || error.code === "pending")) note(error.code);
+      throw error;
+    }
+  };
+  {
     const { epochHash, activationHash, homeHash, generation, realms: activated } = binding;
     const initialProjectHashes = activated.flatMap(realm => realm.scope === "project" ? [realm.keyHash] : []);
     // A stop between creating the extension log and its first append leaves a zero-byte file: recover it as the
@@ -53,7 +90,7 @@ function validatedInventory(home: string, binding: EffectiveRealmBinding, readAn
     if (!extensions.records.length) return { realms: activated, extensionHead: realmExtensionGenesis(epochHash, activationHash), assertCurrent: extensions.assertCurrent };
     const token = placementWriterJournalToken(home, epochHash), journal = readPlacementWriterJournalAnchors(home, epochHash);
     if (journal.epoch.homeHash !== homeHash || journal.activation.seal !== activationHash) return fail();
-    const writers = readAnchors(home, { epochHash, activationHash, homeHash, generation });
+    const writers = anchorsFor({ epochHash, activationHash, homeHash, generation });
     const writerHeads = [writerInventoryGenesis(epochHash, activationHash), ...writers.commits.map(commit => commit.seal)];
     let priorWriter = 0;
     for (const record of extensions.records) {
@@ -75,6 +112,8 @@ function validatedInventory(home: string, binding: EffectiveRealmBinding, readAn
         if (placementWriterJournalToken(home, epochHash) !== token || canonicalJSON(realms) !== snapshot) fail();
       } catch { fail(); }
     };
-    assertCurrent(); return { realms, extensionHead: extensions.headHash, assertCurrent };
-  } catch { return fail(); }
+    // A recheck that fails after a complete read means the evidence moved underneath it.
+    try { assertCurrent(); } catch (error) { note("changed"); throw error; }
+    return { realms, extensionHead: extensions.headHash, assertCurrent };
+  }
 }
