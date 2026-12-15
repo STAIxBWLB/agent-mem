@@ -22,7 +22,7 @@ import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy, type StandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { registerReaderLease } from "./memory/reader-lease.ts";
+import { ProfileLockWithoutIntent, registerReaderLease } from "./memory/reader-lease.ts";
 import { isPublicPruneLock } from "./memory/profile-lock-diagnostic.ts";
 import { livePlacementAdvance, settledPlacementAdvance } from "./memory/public-prune-advance.ts";
 import { PendingPruneIntent } from "./memory/public-prune-view.ts";
@@ -137,6 +137,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   // Check the live writer only for a recognized lock refusal, outside the
   // admission fence. Stale or ambiguous evidence retains its recovery text.
   const readFailure = (error: unknown) => {
+    if (error instanceof ProfileLockWithoutIntent && settledPlacementAdvance(base, error.stamp)) return new RecallBusyError("placement-advance");
     if ((isPublicPruneLock(error) || error instanceof PendingPruneIntent)
       && (livePlacementAdvance(base) || settledPlacementAdvance(base))) return new RecallBusyError("placement-advance");
     return readContention(error) ?? error;

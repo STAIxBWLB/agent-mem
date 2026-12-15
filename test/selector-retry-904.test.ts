@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { failureText } from "../src/mcp-session.ts";
 import { canonicalJSON, hashJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
-import { realPath } from "../src/memory/platform.ts";
+import * as platform from "../src/memory/platform.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import * as advance from "../src/memory/public-prune-advance.ts";
 import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
@@ -26,7 +26,7 @@ afterEach(() => {
 
 async function fixture(version: 2 | 3) {
   const project = "example.test/selector/advance";
-  const root = realPath(fs.mkdtempSync(join(tmpdir(), "selector-904-")));
+  const root = platform.realPath(fs.mkdtempSync(join(tmpdir(), "selector-904-")));
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   const home = version === 3 ? (await inventoryFixture(1, [project])).home : join(root, "memory");
   if (version === 2) {
@@ -91,8 +91,8 @@ test("#904.3 only a verified live v3 public-prune advance is read_busy", async (
   const f = await fixture(3), mcp = f.start(), seen: string[] = [];
   let retained = "";
   await advance.advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
-    if (phase === "after-remove") return;
-    retained = fs.readFileSync(f.intent, "utf8");
+    if (phase !== "after-remove") retained = fs.readFileSync(f.intent, "utf8");
+    else expect(fs.existsSync(f.intent)).toBe(false);
     seen.push(await outcome(() => f.start()), await outcome(() => search(mcp)));
     if (phase === "after-intent") {
       const intent = JSON.parse(retained);
@@ -115,7 +115,40 @@ test("#904.3 only a verified live v3 public-prune advance is read_busy", async (
     expect(fs.readFileSync(f.intent, "utf8")).toBe(evidence);
     fs.unlinkSync(f.intent);
   }
-  expect(seen).toEqual(Array(6).fill(RECALL_BUSY_MESSAGE));
+  expect(seen).toEqual(Array(8).fill(RECALL_BUSY_MESSAGE));
+}, 60_000);
+
+test("#904.3 no intent and a dead or stale lock owner keep the admission refusal", async () => {
+  const f = await fixture(3), mcp = f.start(), lock = join(f.home, "profile.lock");
+  const child = Bun.spawn([process.execPath, "-e", "process.exit(0)"]);
+  expect(await child.exited).toBe(0);
+  expect(fs.existsSync(f.intent)).toBe(false);
+  for (const pid of [child.pid, process.pid]) {
+    const bytes = canonicalJSON({ pid, signature: "0".repeat(64), token: "4".repeat(32) });
+    fs.writeFileSync(lock, bytes, { mode: 0o600 });
+    for (const run of [f.start, () => search(mcp)]) expect(await outcome(run)).toContain("profile lock prevents reader admission");
+    expect(fs.readFileSync(lock, "utf8")).toBe(bytes);
+  }
+}, 60_000);
+
+test("#904.3 no intent requires the same live lock across the check and a coherent v3 pair", async () => {
+  const f = await fixture(3), mcp = f.start(), lock = join(f.home, "profile.lock");
+  const bytes = canonicalJSON({ pid: process.pid, signature: platform.processSignature(process.pid), token: "5".repeat(32) });
+  fs.writeFileSync(lock, bytes, { mode: 0o600 });
+  const live = platform.processLiveness;
+  const spy = spyOn(platform, "processLiveness").mockImplementation((...args) => {
+    const result = live(...args);
+    // A replacement with identical contents still invalidates the admission observation.
+    fs.writeFileSync(lock + ".replacement", bytes, { mode: 0o600 });
+    fs.renameSync(lock + ".replacement", lock);
+    return result;
+  });
+  try {
+    for (const run of [f.start, () => search(mcp)]) expect(await outcome(run)).toContain("profile lock prevents reader admission");
+    expect(spy).toHaveBeenCalledTimes(2);
+  } finally { spy.mockRestore(); }
+  writeProfileJSON(f.shards, { ...JSON.parse(fs.readFileSync(f.shards, "utf8")), selectorRevision: "0".repeat(64) });
+  for (const run of [f.start, () => search(mcp)]) expect(await outcome(run)).toContain("profile lock prevents reader admission");
 }, 60_000);
 
 test("#904.3 a v3 writer finishes between the lock refusal and MCP classification", async () => {

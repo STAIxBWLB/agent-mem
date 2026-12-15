@@ -1,6 +1,6 @@
 import { readDeadline, remainingReadMs } from "./read-deadline.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmSync, type BigIntStats } from "node:fs";
 import { basename, join } from "node:path";
 import { readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { readerAdmissionDatabase } from "./mutation.ts";
@@ -84,21 +84,33 @@ function removeGoneLeases(memoryDir: string, scope: LeaseScope, own: string): vo
   }
 }
 
+/** Preserve the observed inode and times for MCP without serializing them with the error. */
+export class ProfileLockWithoutIntent extends Error {
+  readonly #stamp: BigIntStats;
+  constructor(message: string, stamp: BigIntStats) { super(message); this.#stamp = stamp; }
+  get stamp(): BigIntStats { return this.#stamp; }
+}
+
 function admitReader(memoryDir: string): void {
   assertNoPendingPurge(memoryDir);
   // The profile lock is created under the same reader admission fence, then held across migration awaits.
   // Even a malformed or stale marker refuses admission; only the profile-lock owner may reclaim it.
   let staging = false;
+  let lockOnly: BigIntStats | undefined;
   try {
     waitForPublicPruneWriter(memoryDir);
-    if (!lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) return;
+    const lock = lstatSync(join(memoryDir, "profile.lock"), { bigint: true, throwIfNoEntry: false });
+    if (!lock) return;
     // The single-link diagnostic below can miss staging or its transition
     // to one link. Only MCP checks the writer identity, outside this fence.
-    staging = lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false })?.nlink === 2;
+    const intent = lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false });
+    if (!intent) lockOnly = lock;
+    staging = intent?.nlink === 2;
   } catch { /* Refuse admission below, including when a check could not run. */ }
   const diagnostic = profileLockRecoveryError(memoryDir);
   if (diagnostic) throw diagnostic;
   const message = "profile lock prevents reader admission; finish or resume the migration with amem migrate --resume";
+  if (lockOnly) throw new ProfileLockWithoutIntent(message, lockOnly);
   throw staging ? new PendingPruneIntent(message) : new Error(message);
 }
 

@@ -1,7 +1,10 @@
 import { validatePlacementProfile, validatePlacementShards } from "./sync-placement-format.ts";
+import { sameMetadataStamp } from "./profile-marker-cache.ts";
+import { PLACEMENT_ACTIVATION_INTENT } from "./sync-placement-activation-path.ts";
+import { WRITER_RENEWAL_INTENT_FILE } from "./sync-placement-writer-revision-format.ts";
 /** Already-v2 monotone commit. Native rows stay unchanged; readers apply the proved growing mask on rebind. */
 import { createHash } from "node:crypto";
-import { constants, closeSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants, closeSync, fsyncSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { join, dirname } from "node:path";
 import { canonicalJSON, fsyncDirectory, hashJSON, readSelector, withProfileLock } from "./generation.ts";
 import { aliasLogPath, shardDir, userShardDir, resolveStrictShardProfile, SHARDED_V2_FIELDS } from "./shard.ts";
@@ -123,20 +126,22 @@ export function livePlacementAdvance(home: string): boolean {
     return publishedIntent(file) === bytes && raw(lock) === ownerBytes;
   } catch { return false; }
 }
-/** The writer unlinks its intent before releasing profile.lock. An orphaned
- * intent or a stale lock still needs inspection, even with a coherent pair. */
-export function settledPlacementAdvance(home: string): boolean {
+/** If admission saw only a lock, it must still be that same live lock.
+ * Only an earlier prune refusal can establish completion after both names vanish. */
+export function settledPlacementAdvance(home: string, lockOnly?: BigIntStats): boolean {
   try {
-    const file = join(home, PUBLIC_PRUNE_INTENT), lock = join(home, "profile.lock");
-    if (lstatSync(file, { throwIfNoEntry: false })) return false;
+    const lock = join(home, "profile.lock");
+    const pending = () => [PUBLIC_PRUNE_INTENT, PLACEMENT_ACTIVATION_INTENT, WRITER_RENEWAL_INTENT_FILE]
+      .some(name => lstatSync(join(home, name), { throwIfNoEntry: false }));
+    if (pending()) return false;
     owned(home, true);
     const profile = validatePlacementProfile(JSON.parse(raw(join(home, "profile.json"))));
     validatePlacementShards(JSON.parse(raw(join(home, "shards.json"))), profile);
-    if (lstatSync(lock, { throwIfNoEntry: false })) {
+    if (lockOnly || lstatSync(lock, { throwIfNoEntry: false })) {
       try { guard(liveOwner(lock) === raw(lock)); }
-      catch { if (lstatSync(lock, { throwIfNoEntry: false })) return false; }
+      catch { if (lockOnly || lstatSync(lock, { throwIfNoEntry: false })) return false; }
     }
-    return !lstatSync(file, { throwIfNoEntry: false });
+    return !pending() && (!lockOnly || sameMetadataStamp(lockOnly, lstatSync(lock, { bigint: true })));
   } catch { return false; }
 }
 function validPhase(intent: AdvanceIntent, profile: string, shards: string): boolean {
