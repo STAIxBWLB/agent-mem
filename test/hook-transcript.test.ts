@@ -355,6 +355,16 @@ test("#846 follow-up: a refused newest recap falls back to an older eligible rec
   expect(rows).toMatchObject([{ session: captureSessionKey(id), excerpt: "older eligible recap" }]);
 });
 
+test("#930 an unresolved project marks coverage partial and leaves older eligible lines searchable", async () => {
+  const f = fixture(), path = join(f.root, "mixed-projects.jsonl");
+  writeFileSync(path, recapLine(f.cwd, "eligible") + "\n" + recapLine(f.root, "unresolved") + "\n");
+  let truncated = 0;
+  const rows = await readSiblingRecapTails(f.input, { cwd: f.cwd, base: f.base, timeRemaining: () => 1000,
+    screen: async () => true, isCurrentProject: async cwd => cwd === f.cwd ? true : undefined, onTruncated: () => truncated++ });
+  expect(rows.map(r => r.excerpt)).toEqual(["eligible"]);
+  expect(truncated).toBe(1);
+});
+
 test("#846 follow-up: deadline exhaustion before selected siblings are searched marks coverage partial", async () => {
   const f = fixture(), crowd = crowdedDirectory(f, 2);
   let time = 1000, truncated = 0;

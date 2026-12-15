@@ -84,6 +84,35 @@ test("doctor is read-only: a home that was never used stays absent, and the FIRS
   const check = new CandidateStore({ memoryDir: r.memory }); try { expect(check.list({ project: r.project, status: "pending" })).toHaveLength(1); } finally { check.close(); }
 });
 
+test("#930 doctor reports full hook-project and missing cwds without publishing paths or touching the cache", async () => {
+  const r = rig(), dir = join(r.memory, "hook-project");
+  expect((await doctor(r)).sections.hookProjectCache).toBeUndefined();
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (let i = 0; i < 128; i++) {
+    const cwd = join(r.root, "private-worktree-" + i);
+    if (i < 40) mkdirSync(cwd);
+    const file = join(dir, createHash("sha256").update(cwd).digest("hex") + ".json");
+    writeFileSync(file, JSON.stringify({ schema: "agent-mem.hook-project/v1", cwd, scope: "a".repeat(64),
+      validity: "b".repeat(64), binary: "c".repeat(64), project: "private-project" }), { mode: 0o600 });
+  }
+  const before = tree(dir);
+  expect((await doctor(r)).sections.hookProjectCache).toEqual({
+    status: "ok", entries: 128, limit: 128, atCapacity: true, missingCwds: 88, complete: true,
+  });
+  const output = await doctor(r, ["doctor"]);
+  expect(output).toContain("at capacity");
+  expect(output).toContain("88 missing");
+  expect(output).not.toContain("private-worktree");
+  expect(tree(dir)).toEqual(before);
+  writeFileSync(join(dir, "unexpected"), "unrelated");
+  expect((await doctor(r)).sections.hookProjectCache).toMatchObject({ complete: false, atCapacity: true });
+  fs.renameSync(dir, dir + "-other");
+  symlinkSync(dir + "-other", dir);
+  const unavailable = (await doctor(r)).sections.hookProjectCache;
+  expect(unavailable).toMatchObject({ status: "unavailable" });
+  expect(JSON.stringify(unavailable)).not.toContain(r.root);
+});
+
 test("doctor leaves a live index that is behind the logs untouched: a foreign machine segment and a writer that died before closing", async () => {
   const r = rig(); r.note("indexed by this machine");
   // Another machine's segment arrives (a sync pull) after this machine's index was last refreshed, so the live index is behind the logs.
