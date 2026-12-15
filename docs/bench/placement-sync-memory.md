@@ -11,13 +11,15 @@ bun scripts/measure-placement-memory.ts --matrix --runs 3 --scenario baseline-22
 bun scripts/measure-placement-memory.ts --matrix --runs 3 --no-sample --scenario baseline-22x20,equal-1x
 ```
 
-`scripts/measure-placement-inventory.ts` without flags prints the same #450 two-line comparison as before; `--matrix` there forwards to the new harness.
+`scripts/measure-placement-inventory.ts` without flags prints the same #450 first and unchanged comparisons followed by the home digest. With `--matrix` it forwards to the new harness. Both entry points keep printing the remaining runs after a failed verification and exit with status 1 if any run, outcome check or final comparison fails.
+
+The commands above use the current harness. To reproduce the original workload shapes and checks in the raw data, use revision `9b423776291d`. Since `fd2c900`, `--total` must be a positive integer. The equal split distributes remaining rows one by one. A large-batch scenario rounds the designated batch once and divides the remaining rows among the other twelve realms in the same way. A scenario fails if the total cannot populate every project realm. The fixed baseline always uses 460 rows.
 
 Each run builds its fixture in its own process (a placement home binds its own path, so a prepared home cannot be copied), then measures three passes, each in a fresh child: the first publication, an unchanged second pass, and one small update appended by a separate child. Neither the fixture builder nor an earlier pass can set a measured child's peak.
 
 ## Environment
 
-- Host: one Linux container on dgx01 (`linux-x64`, kernel 6.8.0-147, 224 CPUs) through `dot remote run`, one scenario per run, serial. dgx02 was unreachable on 2026-12-15 (network unreachable) and the first combined run lost its ssh connection after the baseline scenario; the scenarios were then rerun one per remote run. No run failed a check.
+- The matrix ran serially on one Linux host (`linux-x64`, kernel 6.8.0-147, 224 CPUs) through `dot remote run`. The first combined attempt lost its connection after the baseline on 2026-12-15. The recorded matrix used one scenario per invocation. No recorded run failed a check.
 - Bun 1.4.4. Source revision: branch `perf/925-sync-memory` at `9b423776291d` (the mirror carries no Git history, so the harness records an empty revision there).
 - Host load (1/5/15-minute loadavg at each invocation): 1.46 to 3.68 on 224 CPUs.
 - Raw samples: [`placement-sync-memory-925.jsonl`](placement-sync-memory-925.jsonl), one JSON line per measured pass, per-run check line and per-scenario equivalence line.
@@ -45,7 +47,7 @@ Rows are synthetic notes of `rowBytes` characters (1000 unless noted). Every fix
 | large-quarter-last (`--total 1040`) | 1 x 260 + 12 x 65 | 1040 | 1,343,680 |
 | large-0.85-last (`--total 1040`) | 1 x 884 + 12 x 13 | 1040 | 1,343,680 |
 
-`large-half-middle` is defined in the harness but was not run, since publication order does not follow the fixture index (finding 4). The batch-size scenarios use 1040 rows because a 2600-row thirteen-realm first pass takes about 27 minutes per run.
+The batch-size scenarios requested 1040 rows because a 2600-row thirteen-realm first pass takes about 27 minutes per run. In the recorded half-size scenarios, rounding each of the twelve smaller realms to 43 left four rows out. The corrected split is 520 + 4 x 44 + 8 x 43 = 1040. The table retains the measured 1036 rows. The two equal-volume scenarios at 2600 rows are unaffected. `large-half-middle` was not run because publication order does not follow the fixture index (finding 4).
 
 ## Results
 
@@ -89,16 +91,24 @@ Summing RSS increases between consecutive readings by the phase they fall in: eq
 
 ### Checks (AC3)
 
-All 27 measured runs passed: the first pass committed every realm, the unchanged pass committed none and left the remote's per-ref record counts unchanged, and the update committed two realms (the touched project realm and one other; the harness does not name realms) with the rest not-needed. Each scenario's three runs ended the first pass with equal record counts per ref (`equivalentFinalRecords: true` in the data file). In the 27-run matrix that comparison used the remote after the first pass, not after the update, and a failed git inspection would have produced an empty summary instead of a failure. Both were fixed after review: the harness now compares the remote after the update pass (`finalDigest`), counts only runs whose three checks passed, requires the update to change the remote, and records a run failure when any git inspection fails or finds no ref. The matrix was not rerun. The post-update comparison is shown by a smoke run below. Bytes differ by design because each fixture has its own machine identity and timestamps, so the harness compares counts and layout, not bytes.
+All 27 recorded runs passed the original checks. The first pass committed every realm. The unchanged pass committed none and left the remote's per-ref record counts unchanged. The update committed two realms and marked the rest `not-needed`. Each scenario's three runs ended the first pass with equal record counts per ref (`equivalentFinalRecords: true` in the data file). That comparison covered the first pass only, and a failed Git inspection could have produced an empty summary.
 
-Post-review smoke (macOS arm64, Bun 1.4.4, `bun scripts/measure-placement-memory.ts --matrix --runs 2 --scenario baseline-22x20`, a functional check, not a memory measurement): both runs passed all three checks. Each ended with a first-pass digest of 23 refs at 20 records and a post-update digest of 23 refs with one ref at 21 (the update note). The post-update digests were equal across runs (`equivalentFinalRecords: true`).
+The current harness compares the remote **after the update** (`finalDigest`), counts only runs whose three checks passed, requires the update to change the remote and fails a run if any Git inspection fails or finds no ref. It compares counts and layout because each fixture has its own machine identity and timestamps. Only the smoke runs below exercised the new checks. The original matrix was not rerun.
+
+Both runs of `bun scripts/measure-placement-memory.ts --matrix --runs 2 --scenario baseline-22x20` passed all three checks on macOS arm64 with Bun 1.4.4. Each ended with a first-pass digest of 23 refs at 20 records and a post-update digest of 23 refs with one ref at 21 (the update note). The post-update digests were equal across runs (`equivalentFinalRecords: true`).
+
+Additional functional checks at `fd2c900` used Bun 1.4.4 on Linux x86_64. These checks are separate from the memory matrix.
+
+- `bun scripts/measure-placement-inventory.ts --matrix --runs 1 --total 27 --scenario equal-1x,equal-13x,large-half-last --sample-ms 20` captured 27 rows and 34,884 bytes in each fixture. All three checks passed per scenario. Each remote contained 27 records before the update and 28 afterward.
+- `bun scripts/measure-placement-memory.ts --matrix --runs 2 --total 4 --scenario equal-1x --no-sample` produced matching final counts of five records.
+- With Git absent from the test PATH, both entry points reported both failures, printed `equivalentFinalRecords: false` and exited 1. With `--runs 1 --total 4 --scenario equal-13x,equal-1x`, the forwarding path reported the impossible split, finished the valid scenario and still exited 1.
 
 ## Findings
 
 1. **Not reproduced within the tested bounds.** Up to 2600 rows, 3.4 MB of source and 23 realms (12 publications), no process exceeded 410 MiB. The macOS observation (928 MiB and 2.02 GiB samples on an operational 13-publication home) is a separate observation on a different platform and home size and is not compared to these numbers.
 2. **Equal bytes, different partitioning.** Thirteen realms reach a similar or slightly lower peak than one realm (333 vs 364) but take 5.4x the wall time (1624 s vs 302 s). Journal and acknowledgment time per publication grows with the publication number (equal-13x: about 108 s for the fourth publication up to about 248 s for the seventh).
-3. **Resident memory ratchets across publications while the JS heap does not.** RSS after each completed publication climbs (baseline 113 to 189, equal-13x 153 to 311), and even the unchanged pass climbs (baseline 98 to 150). The heap stays flat, and a forced GC releases only part of it. The growth is in native or allocator-held memory, not in retained JS objects. This measurement cannot say whether it is reusable allocator slack or a native retention.
-4. **One large batch.** With 1040 rows, a single realm holding 25 to 85 percent of the rows moves the peak only within 246-268 MiB. The jump appears at the publication that contains the large realm, and the RSS after it stays near that level for the remaining publications. Publication order follows the placement plan, not the fixture's project index: in the `-last` fixtures the large realm was published second, so the `first`/`last` suffix does not control position.
+3. **RSS grows across publications.** RSS after completed publications rises overall (baseline 113 to 189, equal-13x 153 to 311), even on the unchanged pass (baseline 98 to 150). The sampled JS heap shows no comparable trend. Native allocations and allocator reuse need separate measurements to explain the difference.
+4. **One large batch.** With 1036 to 1040 rows, a single realm holding 25 to 85 percent of the rows gave median peaks of 246 to 268 MiB. The jump appears at the publication that contains the large realm, and the RSS after it stays near that level for the remaining publications. The placement plan published the large realm second in the `-last` fixtures, so the `first`/`last` suffix identifies the project index only.
 
 ## Limits
 
