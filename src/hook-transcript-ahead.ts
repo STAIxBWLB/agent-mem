@@ -112,6 +112,9 @@ export class AheadLedger {
   }
 }
 
+// Abort only the optional publication. The worker reports the numeric deferral below.
+class ChangedTranscript extends Error {}
+
 // Each deferred run contributes one numeric reason, even if one kind already staged.
 export async function stageAhead(options: TailOptions & {
   db: Database; ledger?: AheadLedger; read: ForwardRead; allow: () => boolean;
@@ -130,7 +133,7 @@ export async function stageAhead(options: TailOptions & {
         return { ledger, deferred: 3 };
       const staged = await stageTranscriptCapture({ agent: "claude", event: row.event, excerpt: row.excerpt, at: row.at, session: row.session },
         { cwd, base, policy: options.policy, deferAtCapacity: true }, undefined, undefined, () => {
-          if (hookCaptureScope(cwd, base) !== scope || !row.verify()) throw new Error("transcript changed");
+          if (hookCaptureScope(cwd, base) !== scope || !row.verify()) throw new ChangedTranscript();
         });
       if (!staged) continue;
       if (!ledger) {
