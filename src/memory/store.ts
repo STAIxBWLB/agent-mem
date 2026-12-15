@@ -38,7 +38,7 @@ import { registerReaderLease, type ReaderLease } from "./reader-lease.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
 import { groupByTask, taskGroupKey } from "./task-group.ts";
 import { foldLiveState } from "./live-state.ts";
-import { boundWal, truncateWal } from "./sqlite-wal.ts";
+import { boundWal, closeWal, truncateWal } from "./sqlite-wal.ts";
 import { bindStoreProjectScope, projectScopeMatches } from "./store-project-scope.ts";
 
 /**
@@ -551,7 +551,7 @@ export class MemoryStore {
   close(): void {
     const release = this.releaseReaderLease;
     this.releaseReaderLease = undefined;
-    try { truncateWal(this.db, false); this.db.close(); this.mutationDb.close(); this.searchIndex.close(); }
+    try { closeWal(this.db); this.db.close(); this.mutationDb.close(); this.searchIndex.close(); }
     finally { try { this.userOverlay?.close(); } finally { try { for (const store of this.aliasStores) store.close(); } finally { release?.(); } } }
   }
 

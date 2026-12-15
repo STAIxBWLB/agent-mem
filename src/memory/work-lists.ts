@@ -1,6 +1,6 @@
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
-import { boundWal, truncateWal } from "./sqlite-wal.ts";
+import { boundWal, closeWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -377,7 +377,7 @@ export class WorkListStore {
     if (this.closed) return;
     this.closed = true;
     let failure: unknown;
-    for (const close of [...this.readers, () => { if (!this.ephemeral && this.directoryMatches()) truncateWal(this.db, false); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
+    for (const close of [...this.readers, () => { if (!this.ephemeral && this.directoryMatches()) closeWal(this.db); this.db.close(); }, () => this.mutation.close(), ...this.aliased.map(store => () => store.close())]) {
       try { close(); } catch (error) { failure ??= error; }
     }
     if (failure !== undefined) throw failure;

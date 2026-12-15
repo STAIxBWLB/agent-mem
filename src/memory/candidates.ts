@@ -1,7 +1,7 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
-import { boundWal, truncateWal } from "./sqlite-wal.ts";
+import { boundWal, closeWal } from "./sqlite-wal.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -319,7 +319,7 @@ export class CandidateStore {
   setBusyTimeout(ms: number): void {
     this.db.run(`PRAGMA busy_timeout = ${clampBusyTimeout(ms)}`);
   }
-  close(): void { truncateWal(this.db, false); this.db.close(); }
+  close(): void { closeWal(this.db); this.db.close(); }
   /** Keep only identity and disposition after payload retention, never source text or target lists. */
   private retainConsolidationReviews(): void {
     const overflow = this.db.query(`SELECT project, count(*) AS n FROM consolidation_reviews GROUP BY project HAVING count(*) > ?

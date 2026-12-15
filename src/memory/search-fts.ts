@@ -1,4 +1,4 @@
-import { boundWal, truncateWal } from "./sqlite-wal.ts";
+import { boundWal, closeWal, truncateWal } from "./sqlite-wal.ts";
 import { captureEventWeightSql, rankedScoreSql, rankedScoreSqlDetails, type ScoreFactors } from "./search-score.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync } from "node:fs";
@@ -214,7 +214,7 @@ export class SearchIndex {
       .all(...bind, window.limit) as { candidate_id: string; at: string; candidate_position: number }[]).map(readRef);
   }
 
-  close(): void { if (this.db) truncateWal(this.db, false); this.db?.close(); }
+  close(): void { if (this.db) closeWal(this.db); this.db?.close(); }
 }
 
 const SCREENED_SUBSTRING_SCORE = rankedScoreSql("-1.0");
