@@ -5,7 +5,7 @@ import { PREFERENCE_SLOT } from "./preference-brief.ts";
 import { curatedProfileBinding, invalidateCuratedCaches, type CuratedCacheCandidate } from "./curated-cache-state.ts";
 import { assertPlacementRuntime, placementSelectorRefusal, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
 import { assertFormatFloor, floorRaiseHint, formatFloorAtLeast, PREFERENCE_MIN_READER } from "./formats.ts";
-import { readPublicPruneView } from "./public-prune-view.ts";
+import { readPublicPruneView, SelectorMoving } from "./public-prune-view.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { cliAttribution } from "./cli-attribution.ts";
@@ -347,6 +347,7 @@ export class RecallBusyError extends Error {
 export function readContention(error: unknown): RecallBusyError | undefined {
   for (let current = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
     if (current instanceof RecallBusyError) return current;
+    if (current instanceof SelectorMoving) return new RecallBusyError("selector-moving");
     if (lockedDatabase(current)) return new RecallBusyError("store busy");
   }
   return undefined;

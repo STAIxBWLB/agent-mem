@@ -8,7 +8,7 @@ import { aliasLogPath, shardDir, userShardDir, resolveStrictShardProfile, SHARDE
 import { acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { createPublicPruneReplayCache, type PublicPruneProjection } from "./public-prune-inputs.ts";
 import { PUBLIC_PRUNE_INTENT, publicPruneViewHash, readPublicPruneViewForActivation, validatePublicPruneView, type PublicPruneViewV1 } from "./public-prune-view.ts";
-import { realPath } from "./platform.ts";
+import { processLiveness, realPath } from "./platform.ts";
 import { invalidateCuratedCaches } from "./curated-cache-state.ts";
 
 export type PublicPruneAdvanceStage = "after-intent" | "after-shards" | "after-profile" | "after-remove";
@@ -90,6 +90,26 @@ function checked(value: unknown, home: string): AdvanceIntent {
   let prior="";for(const item of value.bindings){guard(object(item)&&exact(item,["key","dir","dev","ino","metadata"])&&typeof item.key==="string"&&item.key>prior&&item.dir===realmDir(home,item.key)&&hex(item.metadata,64));prior=item.key;}
   guard(Buffer.byteLength(canonicalJSON(value))<=MAX);return {...value,view} as unknown as AdvanceIntent;
 }
+/** Only classify an already refused MCP read. Never wait, admit, replay or repair. */
+export function livePlacementAdvance(home: string): boolean {
+  try {
+    const lock = join(home, "profile.lock"), file = join(home, PUBLIC_PRUNE_INTENT);
+    const ownerBytes = raw(lock), owner: unknown = JSON.parse(ownerBytes);
+    guard(object(owner) && exact(owner, ["pid", "signature", "token"]) && hex(owner.signature, 64) && hex(owner.token, 32));
+    guard(canonicalJSON(owner) === ownerBytes && processLiveness(owner.pid, owner.signature) === "live");
+    const bytes = raw(file), intent = checked(JSON.parse(bytes), home), root = owned(home, true);
+    guard(bytes === canonicalJSON(intent) + "\n" && JSON.parse(intent.previousProfile).schema === "agent-mem.profile/v3");
+    guard(root.dev === intent.root.dev && root.ino === intent.root.ino && owned(lock).mtimeMs <= owned(file).mtimeMs);
+    const profile = raw(join(home, "profile.json")), shards = raw(join(home, "shards.json"));
+    guard(validPhase(intent, profile, shards));
+    return raw(file) === bytes && raw(lock) === ownerBytes;
+  } catch { return false; }
+}
+function validPhase(intent: AdvanceIntent, profile: string, shards: string): boolean {
+  return (profile === intent.previousProfile || profile === intent.finalProfile)
+    && (shards === intent.previousShards || shards === intent.finalShards)
+    && !(profile === intent.finalProfile && shards !== intent.finalShards);
+}
 function proofs(intent: AdvanceIntent): (()=>void)[] {
   const previous=JSON.parse(intent.previousProfile),old=readPublicPruneViewForActivation(intent.home,previous.pruneInputSetHash,intent.generation);
   guard(Object.keys(old.realms).every(key=>Object.hasOwn(intent.view.realms,key)));
@@ -117,7 +137,7 @@ function run(intent: AdvanceIntent, provided: readonly MutationHandle[]|undefine
     };
     const stages=function*():Generator<PublicPruneAdvanceStage,PublicPruneAdvanceResult>{
       verify();let profile=raw(join(intent.home,"profile.json")),shards=raw(join(intent.home,"shards.json"));
-      guard((profile===intent.previousProfile||profile===intent.finalProfile)&&(shards===intent.previousShards||shards===intent.finalShards)&&!(profile===intent.finalProfile&&shards!==intent.finalShards));
+      guard(validPhase(intent,profile,shards));
       const viewHash=publicPruneViewHash(intent.view),file=join(intent.home,PUBLIC_PRUNE_INTENT),text=canonicalJSON(intent)+"\n";
       if(profile===intent.finalProfile&&shards===intent.finalShards&&!lstatSync(file,{throwIfNoEntry:false}))return{revision:intent.finalProfileHash,viewHash};
       immutable(join(intent.home,"public-prune-input-sets",viewHash+".json"),canonicalJSON(intent.view)+"\n");

@@ -1,0 +1,159 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { failureText } from "../src/mcp-session.ts";
+import { canonicalJSON, hashJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
+import { realPath } from "../src/memory/platform.ts";
+import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
+import { advancePublicPruneView } from "../src/memory/public-prune-advance.ts";
+import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
+import { PUBLIC_PRUNE_INTENT, publicPruneViewHash, readPublicPruneViewForActivation } from "../src/memory/public-prune-view.ts";
+import { resolveShardProfile } from "../src/memory/shard.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
+import { MemoryStore, openExistingShardStore, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import * as placement from "../src/memory/sync-placement-guard.ts";
+import { closeInventoryFixtures, inventoryFixture, note } from "./fakes/sync-placement-inventory.ts";
+
+const saved = process.env.AMEM_HOME, cleanup: (() => void)[] = [];
+afterEach(() => {
+  for (const close of cleanup.splice(0).reverse()) close();
+  closeInventoryFixtures();
+  if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved;
+});
+
+async function fixture(version: 2 | 3) {
+  const project = "example.test/selector/advance";
+  const root = realPath(fs.mkdtempSync(join(tmpdir(), "selector-904-")));
+  cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = version === 3 ? (await inventoryFixture(1, [project])).home : join(root, "memory");
+  if (version === 2) {
+    const seed = new MemoryStore({ memoryDir: home });
+    try { seed.note(note("inventory", project)); } finally { seed.close(); }
+    await migrateShards({ memoryDir: home, generation: "7".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+    await activatePublicPruneView({ memoryDir: home, mode: "apply", authorizedPerson: true, tty: true });
+  }
+  process.env.AMEM_HOME = home;
+  const user = resolveShardProfile(home, { user: true }), generation = user.generation!;
+  const current = readPublicPruneViewForActivation(home, user.pruneInputSetHash!, generation);
+  const binding = { realm: { scope: "user" as const }, receivingGeneration: generation, selectorRevision: user.selectorRevision, inputSetHash: current.realms.user ?? null };
+  const next = persistPublicPruneInput(preparePublicPruneInput({ dir: user.dir, binding, current: () => binding, input: null }));
+  const view = { ...current, realms: { ...current.realms, user: next.inputSetHash } }, hash = publicPruneViewHash(view);
+  const profile = join(home, "profile.json"), shards = join(home, "shards.json"), intent = join(home, PUBLIC_PRUNE_INTENT);
+  const target = { ...JSON.parse(fs.readFileSync(profile, "utf8")), pruneInputSetHash: hash };
+  const split = { ...JSON.parse(fs.readFileSync(shards, "utf8")), selectorRevision: hashJSON(target) };
+  const publish = () => {
+    writeProfileJSON(join(home, "public-prune-input-sets", hash + ".json"), view);
+    writeProfileJSON(shards, split);
+    writeProfileJSON(profile, target);
+  };
+  const start = () => {
+    const mcp = createMemoryMcp({ cwd: root, base: home, project });
+    cleanup.push(mcp.close);
+    return mcp;
+  };
+  return { home, project, profile, shards, intent, publish, start, view, expectedRevision: user.selectorRevision, generation };
+}
+const search = (mcp: ReturnType<typeof createMemoryMcp>) => mcp.tools.amem_search({ query: "inventory", limit: 1 });
+async function outcome(run: () => unknown) {
+  try { await run(); return "ok"; }
+  catch (error) { return failureText(error) ?? (error as Error).message; }
+}
+
+for (const point of ["start", "admission", "call"]) test("#904.1 v3 pair moves between marker reads at " + point, async () => {
+  const f = await fixture(3), session = point === "call" ? f.start() : undefined;
+  const read = placement.readPlacementV3Marker;
+  let moved = false;
+  const spy = spyOn(placement, "readPlacementV3Marker").mockImplementation(file => {
+    const value = read(file);
+    if (!moved && file === (point === "admission" ? f.profile : f.shards)) { moved = true; f.publish(); }
+    return value;
+  });
+  let answer: string;
+  try {
+    answer = await outcome(() => point === "admission"
+      ? openExistingShardStore({ memoryDir: f.home, project: f.project })!.close() : session ? search(session) : f.start());
+  } finally { spy.mockRestore(); }
+  expect(moved).toBe(true);
+  expect(["ok", RECALL_BUSY_MESSAGE]).toContain(answer);
+  expect(await outcome(() => search(session ?? f.start()))).toBe("ok");
+}, 60_000);
+
+test("#904.1 a stable invalid pair is not contention at startup or on a later read", async () => {
+  const f = await fixture(3), mcp = f.start();
+  writeProfileJSON(f.shards, { ...JSON.parse(fs.readFileSync(f.shards, "utf8")), selectorRevision: "0".repeat(64) });
+  for (const run of [f.start, () => search(mcp)]) expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(await outcome(run));
+}, 60_000);
+
+test("#904.3 only a verified live v3 public-prune advance is read_busy", async () => {
+  const f = await fixture(3), mcp = f.start(), seen: string[] = [];
+  let retained = "";
+  await advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
+    if (phase === "after-remove") return;
+    retained = fs.readFileSync(f.intent, "utf8");
+    seen.push(await outcome(() => f.start()), await outcome(() => search(mcp)));
+    if (phase === "after-intent") {
+      const intent = JSON.parse(retained);
+      for (const change of [{ home: tmpdir() }, { generation: "0".repeat(32) }, { finalProfileHash: "0".repeat(64) },
+        { root: { ...intent.root, ino: 0 } }]) {
+        const bytes = canonicalJSON({ ...intent, ...change }) + "\n";
+        fs.writeFileSync(f.intent, bytes);
+        try {
+          expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(await outcome(() => search(mcp)));
+          expect(fs.readFileSync(f.intent, "utf8")).toBe(bytes);
+        } finally { fs.writeFileSync(f.intent, retained); }
+      }
+    }
+  } });
+  expect(await outcome(() => search(mcp))).toBe("ok");
+  for (const evidence of [retained, "{", JSON.stringify({ ...JSON.parse(retained), home: tmpdir() })]) {
+    fs.writeFileSync(f.intent, evidence, { mode: 0o600 });
+    const refused = await outcome(() => search(mcp));
+    expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(refused);
+    expect(fs.readFileSync(f.intent, "utf8")).toBe(evidence);
+    fs.unlinkSync(f.intent);
+  }
+  expect(seen).toEqual(Array(6).fill(RECALL_BUSY_MESSAGE));
+}, 60_000);
+
+for (const point of ["start", "call", "selector"]) test("#904.7 v2 profile replaced after open before fstat at " + point, async () => {
+  const f = await fixture(2), session = point === "call" ? f.start() : undefined;
+  writeProfileJSON(f.intent, { schema: "agent-mem.public-prune-advance/v1", home: f.home, generation: f.generation });
+  const open = fs.openSync;
+  let moved = false;
+  const spy = spyOn(fs, "openSync").mockImplementation(((...args: Parameters<typeof open>) => {
+    const fd = Reflect.apply(open, fs, args);
+    if (!moved && args[0] === f.profile && args[1] === (fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)) {
+      moved = true; f.publish(); fs.unlinkSync(f.intent);
+    }
+    return fd;
+  }) as typeof open);
+  let answer: string;
+  try { answer = await outcome(() => point === "selector" ? readSelector(f.home) : session ? search(session) : f.start()); } finally { spy.mockRestore(); }
+  expect(moved).toBe(true);
+  expect(["ok", RECALL_BUSY_MESSAGE]).toContain(answer);
+  expect(await outcome(() => search(session ?? f.start()))).toBe("ok");
+}, 60_000);
+
+for (const point of ["start", "call"]) test("#904.11 v2 intent appears after the writer wait and settles at " + point, async () => {
+  const f = await fixture(2), session = point === "call" ? f.start() : undefined;
+  const stat = fs.lstatSync, lock = join(f.home, "profile.lock");
+  let prior: unknown, moved = false;
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof stat>) => {
+    const late = !moved && args[0] === f.intent && prior === lock;
+    prior = args[0];
+    if (late) {
+      moved = true;
+      writeProfileJSON(f.intent, { schema: "agent-mem.public-prune-advance/v1", home: f.home, generation: f.generation });
+    }
+    const observed = Reflect.apply(stat, fs, args);
+    if (late) { f.publish(); fs.unlinkSync(f.intent); }
+    return observed;
+  }) as typeof stat);
+  let answer: string;
+  try { answer = await outcome(() => session ? search(session) : f.start()); } finally { spy.mockRestore(); }
+  expect(moved).toBe(true);
+  expect(["ok", RECALL_BUSY_MESSAGE]).toContain(answer);
+  expect(await outcome(() => search(session ?? f.start()))).toBe("ok");
+}, 60_000);

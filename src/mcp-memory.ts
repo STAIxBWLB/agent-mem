@@ -22,6 +22,8 @@ import { createStandalonePolicy, type StandalonePolicy, type StandalonePolicyOpt
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
+import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
+import { livePlacementAdvance } from "./memory/public-prune-advance.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
@@ -127,7 +129,11 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   let release: ReturnType<typeof registerReaderLease>;
   // #893: one start deadline covers admission and the initial store opens; later calls take a fresh budget each.
   const startDeadline = performance.now() + READ_BUDGET_MS;
-  try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readContention(error) ?? error; }
+  // Check the live writer only for a recognized lock refusal, outside the
+  // admission fence. Stale or ambiguous evidence retains its recovery text.
+  const readFailure = (error: unknown) => safeProfileLockMessage(error) && livePlacementAdvance(base)
+    ? new RecallBusyError("placement-advance") : readContention(error) ?? error;
+  try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readFailure(error); }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
   // is built per row.
@@ -640,7 +646,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           if (ended?.peakKB !== undefined && (ended.raised || ended.shared)) appendMetricsLater(base, [{ at: new Date().toISOString(), kind: "mcp-phase", tool: `failed:${name}`, wallMs: performance.now() - started, rssMB: ended.peakKB / 1024, peakRaised: ended.raised, ...(ended.shared ? { shared: true } : {}) }]);
         } catch { /* observational only */ }
         // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
-        throw readContention(error) ?? error;
+        throw readFailure(error);
       } finally { lifecycle?.close(); }
     };
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
@@ -668,7 +674,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     }
     return { tools: exposed, close, onEmitted };
   // #887: construction only opens stores to read them; a lock here stored nothing and is read_busy.
-  } catch (error) { close(); throw readContention(error) ?? error; }
+  } catch (error) { close(); throw readFailure(error); }
 }
 
 /** Build only from screened project rows; even an absent starting node does not leak its label. */

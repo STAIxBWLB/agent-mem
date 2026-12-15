@@ -1,5 +1,6 @@
 import { assertPlacementRuntime, doctorScratchBinding, doctorScratchInventory, readPlacementV3Marker, selectorMarkers, SyncPlacementRuntimeError } from "./sync-placement-guard.ts";
-import { assertNoPublicPruneIntent, readPublicPruneView } from "./public-prune-view.ts";
+import { assertNoPublicPruneIntent, readPublicPruneView, SelectorMoving } from "./public-prune-view.ts";
+import { SyncPlacementFormatError } from "./sync-placement-format.ts";
 import { indexFileName } from "./index-file.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, linkSync, lstatSync, mkdirSync, opendirSync, readFileSync, rmSync, writeFileSync, type Dir } from "node:fs";
@@ -14,19 +15,9 @@ const placementActive = lazyModule(() => require("./sync-placement-active.ts") a
 const realmEffective = lazyModule(() => require("./sync-placement-realm-effective.ts") as typeof import("./sync-placement-realm-effective.ts"));
 const searchFts = lazyModule(() => require("./search-fts.ts") as typeof import("./search-fts.ts"));
 
-/**
- * #15 T1: the per-project shard layout under the user home. One shard per project key at `projects/<key-hash>/`;
- * the machine scope (capture tier, spool, per-machine config) lives one level down at `machine/<id>/`, so the
- * layout already matches the #15 scope table (machine scope never syncs) while D1's `projects/<key-hash>/` stays
- * the shard root the later phases put the curated logs and index into. Each shard holds its own locks (its own
- * sqlite files), so two projects never contend.
- *
- * Identity (D2): the project key is `memoryProjectKey` (the normalized origin URL), unchanged; a worktree, a
- * submodule and the main checkout share the repository's key, and two unrelated same-named repositories without a
- * remote get distinct path-hash keys, flagged `local` in the shard's `project.json` and in the catalog. A
- * person-reviewed alias op maps a renamed, moved or claude-mem-imported key onto the canonical one; aliases are
- * append-only ops in `aliases.jsonl`, resolved one hop, and never merged automatically on a name match.
- */
+/** #15: projects/<key-hash>/ has its own curated locks. Its machine/<id>/ capture and spool never sync.
+ * memoryProjectKey uses the normalized remote or a local path hash. Only a reviewed, one-hop aliases.jsonl
+ * operation joins keys. Never merge by display name. */
 
 export { SHARD_SCHEMA, aliasLogPath, appendAlias, appendUnalias, listAliases, effectiveAliases, resolveAlias, aliasedKeys, type AliasOp, type UnaliasOp, type AliasLogOp } from "./aliases.ts";
 
@@ -138,6 +129,9 @@ function compatibleShardAdvance(before: ShardedJournal, after: ShardedJournal): 
   return canonicalJSON(old) === canonicalJSON(next);
 }
 function shardSnapshot(memoryDir: string, deadline: number) {
+  return settledPair(memoryDir, deadline, () => readSnapshot(memoryDir, deadline));
+}
+function readSnapshot(memoryDir: string, deadline: number) {
   assertPlacementRuntime(memoryDir);
   assertNoPublicPruneIntent(memoryDir, deadline);
   let journal = shardJournal(memoryDir);
@@ -146,7 +140,7 @@ function shardSnapshot(memoryDir: string, deadline: number) {
     try { selector = readSelector(memoryDir, deadline); }
     catch (error) {
       if(safeProfileLockMessage(error))throw error;
-      if (error instanceof SyncPlacementRuntimeError) throw error;
+      if (error instanceof SyncPlacementRuntimeError || error instanceof SyncPlacementFormatError || error instanceof SelectorMoving) throw error;
       // The writer's spent wait budget or unavailable proof is never restarted here.
       if (error instanceof Error && error.message === "public prune view unavailable") throw error;
       const current = shardJournal(memoryDir);
@@ -165,17 +159,22 @@ function shardSnapshot(memoryDir: string, deadline: number) {
   throw new Error("curated shard selector changed");
 }
 export function readShardedSelection(memoryDir: string): ShardedSelection {
-  const deadline = Date.now() + PROFILE_LOCK_TIMEOUT_MS;
+  const { journal } = shardSnapshot(memoryDir, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
+  return { schema: journal.schema, generation: journal.generation, phase: "active", selectorRevision: journal.selectorRevision };
+}
+
+// Both file orders can straddle the same publication. Keep inventory validation
+// outside this retry and require marker movement even for a format error.
+function settledPair<T>(memoryDir: string, deadline: number, read: () => T): T {
   for (let attempt = 0; ; attempt++) {
     const markers = selectorMarkers(memoryDir);
-    try {
-      const { journal } = shardSnapshot(memoryDir, deadline);
-      return { schema: journal.schema, generation: journal.generation, phase: "active", selectorRevision: journal.selectorRevision };
-    } catch (error) {
+    try { return read(); }
+    catch (error) {
       if (safeProfileLockMessage(error)) throw error;
-      // #893: a placement refusal from a pair read torn by a publication that already finished is read again, within the
-      // same attempts and deadline, only when the markers provably moved; a stable refusal still refuses.
-      if (error instanceof SyncPlacementRuntimeError && attempt < 5 && Date.now() <= deadline && selectorMarkers(memoryDir) !== markers) continue;
+      if ((error instanceof SyncPlacementRuntimeError || error instanceof SyncPlacementFormatError) && selectorMarkers(memoryDir) !== markers) {
+        if (attempt < 5 && Date.now() <= deadline) continue;
+        throw new SelectorMoving();
+      }
       throw profileLockRecoveryError(memoryDir) ?? error;
     }
   }
@@ -204,12 +203,7 @@ export class PlacementRealmRefusal extends Error {
   }
 }
 
-/**
- * The fixed layout of one curated shard, checked with `lstat` and never followed: a symlinked directory or metadata file
- * would redirect a write out of the home. Split from `assertCuratedShardPaths` so a writer that has not yet created the
- * shard can refuse a redirecting scaffold before it creates anything, while the inventory gate stays with the callers that
- * open an existing one.
- */
+/** Reject redirected paths before shard creation. Existing shards also need the inventory gate. */
 export function assertCuratedShardLayout(memoryDir: string, opts: { project?: string; user?: boolean }): void {
   const dir = opts.user === true ? userShardDir(memoryDir) : shardDir(memoryDir, opts.project!);
   const check = (path: string, directory: boolean) => {
@@ -231,12 +225,17 @@ export function assertCuratedShardPaths(memoryDir: string, opts: { project?: str
   checkShardPaths(memoryDir, opts, origin, "strict");
 }
 function checkShardPaths(memoryDir: string, opts: { project?: string; user?: boolean }, origin: "cwd binding" | "remote" | "local binding" = "local binding", purpose: "strict" | "profile"): void {
-  assertPlacementRuntime(memoryDir);
-  const selector = readShardMarker(join(memoryDir, "profile.json"));
-  let recheckInventory: (() => void) | undefined;
-  if (selector?.schema === "agent-mem.profile/v3") {
+  const binding = settledPair(memoryDir, Date.now() + PROFILE_LOCK_TIMEOUT_MS, () => {
+    assertPlacementRuntime(memoryDir);
+    const selector = readShardMarker(join(memoryDir, "profile.json"));
+    if (selector?.schema !== "agent-mem.profile/v3") return;
     const scratch = doctorScratchBinding(memoryDir);
     const active = scratch ?? placementActive().readActivePlacementBinding(memoryDir, selector, readShardMarker(join(memoryDir, "shards.json")));
+    return { scratch, active };
+  });
+  let recheckInventory: (() => void) | undefined;
+  if (binding) {
+    const { scratch, active } = binding;
     const keyHash = opts.user ? undefined : createHash("sha256").update(opts.project!).digest("hex");
     // An appended same-epoch extension is part of the inventory a curated write may open (#448); a realm it does not name stays refused.
     const inventory = scratch ? doctorScratchInventory(memoryDir) : !active ? undefined
