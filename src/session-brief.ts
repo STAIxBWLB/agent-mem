@@ -375,6 +375,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     const preparedSummaries = selectPreparedSummaries(summaryCandidates, 3);
     const newest = preparedSummaries[0];
     const notices = () => [...(transitionLine ? [transitionLine] : []), ...(candidateLine ? [candidateLine] : [])];
+    const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
     // The parent has charged the instruction and capture-loss notice. Each prepared
     // line includes its leading newline. Work/repo reasons can grow the header later.
     const summaryRoom = () => maximum - Buffer.byteLength([header(coverage, reasons), ...notices()].join("\n"));
@@ -562,6 +563,8 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         if (reservedSummary && newest && reservedSummary.size > summaryRoom()) {
           reservedSummary = await fitNewest(newest);
           if (!reservedSummary && compact) reasons.capture = deferred;
+          // Charge the current header, notices and emitted lines, then both pending reservations.
+          remaining = maximum - Buffer.byteLength(buildContext()) - (reservedSummary?.size ?? 0) - (reservedRecord?.size ?? 0);
         }
         if (reservedRecord) { lines.push(reservedRecord.line); if (reservedRecord.partial) coverage.capture = "partial"; }
         for (const row of preparedRecords.slice(reservedRecord ? 1 : 0)) emitPrepared(row);
@@ -593,7 +596,6 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         }
       }
       guard(true);
-      const buildContext = () => [header(coverage, reasons), ...notices(), ...lines].join("\n");
       let context = buildContext();
       while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
