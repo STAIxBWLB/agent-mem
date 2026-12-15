@@ -51,7 +51,7 @@ import { bindStoreProjectScope, projectScopeMatches } from "./store-project-scop
  */
 export const MEMORY_SCHEMA = "agent-hub.memory/v1";
 export const MEMORY_DB_BUSY_TIMEOUT_MS = 3000;
-/** SQLite's own lock refusal: a concurrent writer caused it, and a later read retries it. */
+/** Only for deferred refresh retries outside display reads. Keep the message fallback out of read_busy. */
 function lockedDatabase(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
   return (typeof code === "string" && code.startsWith("SQLITE_BUSY")) || /database is locked|SQLITE_BUSY/i.test(`${(error as Error | null)?.message ?? error}`);
@@ -324,14 +324,17 @@ export class CallBusyError extends Error {
   readonly cause = "call_busy" as const;
   constructor(note?: string) { super(note ? `${CALL_BUSY_MESSAGE} ${note}` : CALL_BUSY_MESSAGE); this.name = "CallBusyError"; }
 }
+/** #903: check one link in the cause chain. Lock wording can be part of a path or project name. */
+function sqliteLockCode(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)/.test(code);
+}
 /** #893: a raw store lock, not a named refusal that carries its own fixed text (placement fence, checkpoint, realm admission, partial apply). */
 export function rawStoreLock(error: unknown): boolean {
   if (!(error instanceof Error) || error instanceof RecallBusyError) return false;
   if (error.constructor !== Error && error.name !== "SQLiteError") return false;
-  // SQLite's own identity or code only, also as a cause: a message that merely contains the words (a file name) is no lock.
   for (let current: unknown = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
-    const code = (current as { code?: unknown }).code;
-    if (typeof code === "string" && /^SQLITE_(?:BUSY|LOCKED)/.test(code)) return true;
+    if (sqliteLockCode(current)) return true;
   }
   return false;
 }
@@ -349,7 +352,7 @@ export function readContention(error: unknown): RecallBusyError | undefined {
   for (let current = error, depth = 0; current && depth < 4; current = (current as { cause?: unknown }).cause, depth++) {
     if (current instanceof RecallBusyError) return current;
     if (current instanceof SelectorMoving) return new RecallBusyError("selector-moving");
-    if (lockedDatabase(current)) return new RecallBusyError("store busy");
+    if (sqliteLockCode(current)) return new RecallBusyError("store busy");
   }
   return undefined;
 }
@@ -1825,7 +1828,7 @@ export class MemoryStore {
     try { withReadDeadline(work, deadline); }
     catch (error) {
       if (error instanceof RecallBusyError || error instanceof Error && error.message === PURGE_PENDING) throw error;
-      if (lockedDatabase(error)) throw new RecallBusyError("index busy");
+      if (sqliteLockCode(error)) throw new RecallBusyError("index busy");
       let moved = true;
       try { moved = importFenceHeld(this.profile.home) || this.recallFingerprint(false) !== before; } catch { /* unprovable: treat as moved */ }
       if (moved) throw new RecallBusyError("recall inputs changed during preparation");
@@ -1848,7 +1851,7 @@ export class MemoryStore {
   private withMutationWithin<T>(budgetMs: number, work: () => T): T {
     this.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(budgetMs, MUTATION_BUSY_TIMEOUT_MS)}`);
     try { return this.withMutation(work); }
-    catch (error) { if (/SQLITE_BUSY|database is locked/i.test(String((error as { code?: unknown }).code ?? "") + (error as Error).message)) throw new RecallBusyError("store busy"); throw error; }
+    catch (error) { if (sqliteLockCode(error)) throw new RecallBusyError("store busy"); throw error; }
     finally { this.mutationDb.run(`PRAGMA busy_timeout = ${MUTATION_BUSY_TIMEOUT_MS}`); }
   }
   /** One lifecycle fold for a bounded exact-project set of useful intent-brief genres. */

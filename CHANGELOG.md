@@ -16,6 +16,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - On a home with an admitted realm, existing project bindings keep their sealed-profile checks during a same-epoch writer renewal, using only committed writer anchors (#876). Refs #874.
 - On a home with realm extensions, every strict inventory read during a verified pending writer renewal now reports `[cause: writer_renewal_pending]` and says to wait or run `amem migrate --sync-placement --resume`. A damaged intent, a torn commit tail and unpublished intent staging keep the generic invalid-realm error. A sealed-profile recheck retries up to three attempts only when its evidence changes under it. Refs #874.
 - CLI and MCP display reads now share one 500 ms lock budget per project across opening, preparation and later refreshes. Readers retry selector pairs that changed during publication. MCP reports `read_busy` for a verified live placement advance, and `review walk` warns when a locked action may have saved part of a change. Refs #904.
+- CLI and MCP reads now report `read_busy` for SQLite table locks, including extended lock codes. A file or project name such as `SQLITE_BUSY.json` no longer turns an unrelated failure into a retry prompt. Refs #903.
 
 ## 0.62.2
 
