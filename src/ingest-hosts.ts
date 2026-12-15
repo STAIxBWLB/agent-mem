@@ -22,7 +22,7 @@ export { replayGemini } from "./gemini-transcript.ts";
  * #647: session transcript capture for OpenCode, Gemini CLI and Antigravity (agy). Owner decisions 2026-11-28 (#647 D3, D4):
  * a session is attributed as a whole to the one project directory it is bound to (any other session is skipped), and only
  * messages final at read time are captured, keyed by session and message id, never retracted. Native stores are read only:
- * a JSONL file through one non-following descriptor, a SQLite store from an in-memory copy of its main file, so no -wal,
+ * a JSONL file through one non-following descriptor, a SQLite store from its main file and committed WAL frames in memory, so no -wal,
  * -shm or journal file is ever created in the host's data directory. No watcher, daemon, model or network call.
  * Sources (verified 2026-11-28 against the installed CLIs, structure only):
  * - Gemini CLI 0.67.0 packages/core/src/services/chatRecordingService.ts: `<home>/.gemini/tmp/<slug>/chats/session-*.jsonl`,
@@ -106,9 +106,13 @@ function applyWal(main: Uint8Array, wal: Uint8Array, pageSize: number): Uint8Arr
   if ((wal.length - 32) % frameSize !== 0) return undefined;
   let s0 = c0, s1 = c1, finalPages = Math.floor(main.length / pageSize);
   const pending = new Map<number, Uint8Array>(), applied = new Map<number, Uint8Array>();
+  let oldTail = false;
   for (let off = 32; off + frameSize <= wal.length; off += frameSize) {
     const pgno = view.getUint32(off), dbPages = view.getUint32(off + 4);
-    if (view.getUint32(off + 8) !== salt1 || view.getUint32(off + 12) !== salt2) break;
+    if (view.getUint32(off + 8) !== salt1 || view.getUint32(off + 12) !== salt2) { oldTail = true; continue; }
+    // SQLite can leave an older generation at the end. A current frame after
+    // a salt gap makes the committed prefix ambiguous, so refuse the image.
+    if (oldTail) return undefined;
     [s0, s1] = walChecksum(wal, off, 8, s0, s1, bigEndian);
     [s0, s1] = walChecksum(wal, off + 24, pageSize, s0, s1, bigEndian);
     if (s0 !== view.getUint32(off + 16) || s1 !== view.getUint32(off + 20)) return undefined;
@@ -126,43 +130,11 @@ function applyWal(main: Uint8Array, wal: Uint8Array, pageSize: number): Uint8Arr
   for (const [pgno, data] of applied) if (pgno <= finalPages) image.set(data, (pgno - 1) * pageSize);
   return image;
 }
-function readPrefix(file: string, limit: number): Buffer {
-  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd), named = lstatSync(file);
-    if (!stat.isFile() || stat.nlink !== 1 || !same(stat, named) || named.isSymbolicLink()) throw UNAVAILABLE;
-    const size = Math.min(stat.size, limit), bytes = Buffer.alloc(size); let read = 0;
-    while (read < size) { const n = readSync(fd, bytes, read, size - read, read); if (n <= 0) break; read += n; }
-    return bytes.subarray(0, read);
-  } finally { closeSync(fd); }
-}
-function isReplayableWal(dbPath: string, walPath: string): boolean {
-  try {
-    const walStat = lstatSync(walPath, { throwIfNoEntry: false });
-    if (!walStat || !walStat.isFile() || walStat.isSymbolicLink() || walStat.size < 32 || walStat.size > MAX_DB_BYTES) return false;
-    const dbHead = readPrefix(dbPath, 100);
-    if (dbHead.length < 100 || Buffer.from(dbHead.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") return false;
-    const rawPageSize = new DataView(dbHead.buffer, dbHead.byteOffset, dbHead.byteLength).getUint16(16);
-    const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
-    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return false;
-    if ((walStat.size - 32) % (24 + pageSize) !== 0) return false;
-    const walHead = readPrefix(walPath, 32);
-    if (walHead.length !== 32) return false;
-    const view = new DataView(walHead.buffer, walHead.byteOffset, walHead.byteLength);
-    const magic = view.getUint32(0);
-    if (magic !== 0x377f0682 && magic !== 0x377f0683) return false;
-    const bigEndian = magic === 0x377f0683;
-    if (view.getUint32(4) !== 3007000 || view.getUint32(8) !== pageSize) return false;
-    const [c0, c1] = walChecksum(walHead, 0, 24, 0, 0, bigEndian);
-    return c0 === view.getUint32(24) && c1 === view.getUint32(28);
-  } catch { return false; }
-}
 /**
  * A SQLite store opened from an in-memory copy of its main file (with any committed WAL frames replayed in memory): nothing is created or
  * written in the host's directory. A store whose WAL cannot be safely replayed reports `walPending` instead of falling back to stale data.
  */
-function snapshotDatabase(file: string): { db: Database; stat: Stats } | { walPending: true } {
-  const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+function snapshotDatabase(file: string, wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false })): { db: Database; stat: Stats } | { walPending: true } {
   if (wal && (!wal.isFile() || wal.isSymbolicLink() || wal.size > MAX_DB_BYTES)) return { walPending: true };
   const { bytes, stat } = readPublic(file, MAX_DB_BYTES);
   if (bytes.length < 100 || Buffer.from(bytes.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") throw UNAVAILABLE;
@@ -427,14 +399,16 @@ export function hostIngestSource(kind: HostIngestKind, env: NodeJS.ProcessEnv = 
   const path = kind === "gemini" ? join(geminiRoot(env), "tmp") : kind === "opencode" ? opencodeDatabase(env) : join(agyRoot(env), "brain");
   const present = lstatSync(path, { throwIfNoEntry: false });
   if (!present) return { path, state: "absent" };
-  if (kind === "opencode") {
-    const wal = lstatSync(`${path}-wal`, { throwIfNoEntry: false });
-    if (wal && wal.size > 0 && !isReplayableWal(path, `${path}-wal`)) return { path, state: "wal_pending" };
-  }
-  if (kind === "agy") {
-    const dbPath = join(agyRoot(env), "conversation_summaries.db");
-    const wal = lstatSync(`${dbPath}-wal`, { throwIfNoEntry: false });
-    if (wal && wal.size > 0 && !isReplayableWal(dbPath, `${dbPath}-wal`)) return { path, state: "wal_pending" };
+  if (kind !== "gemini") {
+    const file = kind === "opencode" ? path : join(agyRoot(env), "conversation_summaries.db");
+    try {
+      const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+      if (wal && (!wal.isFile() || wal.size > 0)) {
+        const snapshot = snapshotDatabase(file, wal);
+        if ("walPending" in snapshot) return { path, state: "wal_pending" };
+        snapshot.db.close();
+      }
+    } catch { return { path, state: "wal_pending" }; }
   }
   return { path, state: "ready" };
 }
@@ -489,7 +463,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       if (!lstatSync(file, { throwIfNoEntry: false })) { fail("source_unavailable"); return result; }
       let opened: ReturnType<typeof snapshotDatabase>;
       try { opened = snapshotDatabase(file); } catch { fail("source_unavailable"); return result; }
-      // Condition 2: a store with uncheckpointed WAL frames is skipped and reported, never read stale.
+      // Committed WAL frames replay in memory. Never fall back to stale main-file rows on replay failure.
       if ("walPending" in opened) { fail("source_unavailable", true); return result; }
       try { sessions.push(...opencodeSessions(opened.db, now())); } catch { fail("schema_or_time"); } finally { opened.db.close(); }
     } else {
@@ -501,6 +475,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       if (!summaries) { fail("source_unavailable"); return result; }
       if ("walPending" in summaries) { fail("source_unavailable", true); return result; }
       if (summaries.bounded) { result.remaining = true; result.reason = "source_bound"; }
+      let attempts = 0;
       for (const { id, workspace } of summaries.entries) {
         if (!/^[0-9a-f-]{8,64}$/.test(id)) continue;
         // D3 before any read: the conversation's workspace list is in the summaries, so a foreign or multi-root one is never parsed.
@@ -514,13 +489,16 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         const file = join(convDir, ".system_generated", "logs", "transcript.jsonl");
         const stat = lstatSync(file, { throwIfNoEntry: false });
         if (!stat) continue;
-        const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${JSON.stringify(workspace)}`;
+        // The cursor must notice changed titles and bindings without retaining either.
+        const workspaceHash = hash(JSON.stringify(workspace));
+        const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${workspaceHash}`;
         // Warm pass: an unchanged file whose cursor matches is not read again, and does not consume MAX_SESSIONS.
         if (unchanged(stamp, file)) { result.files++; continue; }
-        if (sessions.length >= MAX_SESSIONS) { result.remaining = true; result.reason ??= "source_bound"; break; }
+        if (attempts >= MAX_SESSIONS) { result.remaining = true; result.reason = "source_bound"; break; }
+        attempts++;
         try {
           const { bytes, stat: read } = readPublic(file, MAX_SOURCE_BYTES);
-          const session = agySession(id, file, bytes, `${read.ino}:${read.size}:${read.mtimeMs}:${JSON.stringify(workspace)}`, workspace);
+          const session = agySession(id, file, bytes, `${read.ino}:${read.size}:${read.mtimeMs}:${workspaceHash}`, workspace);
           if (session) sessions.push(session); else fail("schema_or_time");
         } catch { fail("source_unavailable"); }
       }

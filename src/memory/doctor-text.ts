@@ -100,7 +100,7 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     : `freshness estimate unavailable, limit ${detail.limitBytes} bytes`];
   if (name === "capture" && detail.clis && typeof detail.clis === "object") {
     return Object.entries(detail.clis as Record<string, Record<string, unknown>>).map(([cli, row]) =>
-      `${cli} hook ${row.hook}${row.setup ? ` (${row.setup})` : ""}, capture ${row.capture}${row.lastCaptureAt ? ` ${relativeTime(String(row.lastCaptureAt), now)}` : ""}, ${row.rows} rows; machine-wide ${row.machineCapture ?? "unknown"}${row.machineLastCaptureAt ? ` ${relativeTime(String(row.machineLastCaptureAt), now)}` : ""}${row.note ? `, ${row.note}` : ""}`);
+      `${cli} hook ${row.hook}${row.setup ? ` (${row.setup})` : ""}, capture ${row.capture}${row.lastCaptureAt ? ` ${relativeTime(String(row.lastCaptureAt), now)}` : ""}, ${row.rows} rows; machine-wide ${row.machineCapture ?? "unknown"}${row.machineLastCaptureAt ? ` ${relativeTime(String(row.machineLastCaptureAt), now)}` : ""}${row.note ? `, ${row.note}` : ""}${row.source ? `, ${row.source}` : ""}`);
   }
   if (name === "cadence") {
     const sync = (detail.sync ?? {}) as Record<string, unknown>, ingest = (detail.ingest ?? {}) as Record<string, string>;

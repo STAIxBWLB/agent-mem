@@ -343,6 +343,6 @@ General memory candidates are separate from curated evidence. `amem review accep
 | `foreign` | anything else, including other symlinks | `none` | none |
 | `absent` | no directory | `none` | in a setup root, `amem setup <host> --apply` or the asuite sync when suite-bound; none for agy |
 
-`linkedRoot` names the first symlinked skill root or ancestor, which `asuite sync` skips. An agent-marked run screens the report with the configured policy.
+`linkedRoot` names the first symlinked skill root or ancestor, which `asuite sync` skips. For agy user fallbacks, `~/.gemini/config/skills` is unmanaged. A stale suite link in `~/.gemini/skills` gets the Gemini sync command only when neither the root nor any ancestor is a symlink and `GEMINI_CLI_HOME` is unset or resolves to `HOME`. An agent-marked run screens the report with the configured policy.
 
 `amem skills remove claude|codex|kimi|qwen [--apply] [--json]` removes only amem's verified skill directories from that host's skill root, without touching host configuration, hooks, MCP entries or setup receipts (#751). It previews unless `--apply`; `--json` prints setup's skill rows. It exits 1 when any directory is refused, modified or foreign. Other hosts are refused before any filesystem access.

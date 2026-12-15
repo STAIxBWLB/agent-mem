@@ -120,7 +120,8 @@ test("#822: agy user scope discovers ~/.gemini/config/skills and ~/.gemini/skill
   expect(row(report, "agy", "user", SKILL_NAMES[1])).toMatchObject({ root: configSkills, owner: "export-copy", ownerEvidence: "marker", version: "0.0.1", repair: null });
   symlinkSync(join(skills, SKILL_NAMES[0]), join(configSkills, SKILL_NAMES[0]));
   const unmanaged = row(skillsStatus({ cwd: f.work, env: f.env, workspace: f.work }), "agy", "user");
-  expect(unmanaged).toMatchObject({ root: configSkills, owner: "suite-link", repair: null, note: expect.stringContaining("unmanaged") });
+  expect(unmanaged).toMatchObject({ root: configSkills, owner: "suite-link", repair: null });
+  expect(unmanaged.note).toContain("unmanaged");
   expect(unmanaged.note).not.toContain("--workspace");
 
   // Primary: ~/.gemini/antigravity-cli/skills overrides both fallbacks

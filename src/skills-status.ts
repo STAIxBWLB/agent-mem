@@ -58,14 +58,21 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   const rows: SkillStatusRow[] = [];
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
-  type RootCandidate = { root: string; sync: string | null };
+  const geminiHome = env.GEMINI_CLI_HOME?.trim();
+  let targetsHome = !geminiHome;
+  if (geminiHome) {
+    try { targetsHome = realPath(resolve(geminiHome)) === home; } catch { targetsHome = false; }
+  }
+  type RootCandidate = { root: string; sync: string | null; reason?: string };
   type Root = { host: SkillStatusRow["host"]; scope: SkillStatusRow["scope"]; root: string | null; managed: boolean; suite: boolean; sync: string | null; fallbacks?: RootCandidate[] };
   const roots: Root[] = SKILL_REMOVE_TARGETS.map(host => ({ host, scope: "user" as const, root: skillRoot(host, env, home) ?? null, managed: true, suite: skillHostSuiteBound(host, env), sync: `asuite sync --tools amem --hosts ${host} --apply` }));
   roots.push({
     host: "agy", scope: "user", root: join(home, ".gemini", "antigravity-cli", "skills"), managed: false, suite: false, sync: agySync,
     fallbacks: [
-      { root: join(home, ".gemini", "config", "skills"), sync: null },
-      { root: join(home, ".gemini", "skills"), sync: "asuite sync --tools amem --hosts gemini --apply" },
+      { root: join(home, ".gemini", "config", "skills"), sync: null, reason: "this skill root is unmanaged" },
+      { root: join(home, ".gemini", "skills"), ...(targetsHome
+        ? { sync: "asuite sync --tools amem --hosts gemini --apply" }
+        : { sync: null, reason: "GEMINI_CLI_HOME does not resolve to HOME" }) },
     ],
   });
   roots.push({ host: "agy", scope: "project", root: workspace ? join(workspace, ".agents", "skills") : null, managed: false, suite: false, sync: agySync });
@@ -77,10 +84,12 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
       }
       const candidates: RootCandidate[] = [{ root: r.root, sync: r.sync }, ...(r.fallbacks ?? [])];
       const matched = candidates.find(candidate => lstat(join(candidate.root, name))) ?? candidates[0]!;
-      const matchedRoot = matched.root, linkedRoot = linkedAncestor(matchedRoot), sync = matched.sync;
+      const matchedRoot = matched.root, linkedRoot = linkedAncestor(matchedRoot);
+      const sync = linkedRoot && matchedRoot !== r.root ? null : matched.sync;
       const base = { host: r.host, scope: r.scope, root: matchedRoot, linkedRoot, name };
       const path = join(matchedRoot, name), stat = lstat(path);
-      const linkNote = linkedRoot ? { note: "the skill root or an ancestor is a symlink, which asuite sync skips" } : {};
+      const linkNote = matched.reason ? { note: matched.reason }
+        : linkedRoot ? { note: "the skill root or an ancestor is a symlink, which asuite sync skips" } : {};
       if (!stat) {
         rows.push({ ...base, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, ...linkNote,
           repair: r.managed ? (r.suite ? sync : `amem setup ${r.host} --apply`) : null });
@@ -92,10 +101,12 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
         // Upgrade path: a documented agent-suite skill receipt contract, filed as an agent-suite spec issue, lets this row report receipt evidence instead.
         if (target && suitePkgs && target.startsWith(suitePkgs)) {
           const version = packageVersionOf(target);
+          const reason = matchedRoot !== r.root ? linkNote.note
+            : version !== packageVersion && !sync ? "pass --workspace <dir> to name the agy sync" : undefined;
           rows.push({ ...base, owner: "suite-link", ownerEvidence: "inferred", version, versionSource: version ? "package.json" : null,
             repair: version !== packageVersion ? sync : null,
-            note: `agent-suite receipt not verifiable by amem; inferred from the link target${version !== packageVersion && !sync ? "; pass --workspace <dir> to name the agy sync" : ""}` });
-        } else rows.push({ ...base, owner: "foreign", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: target ? `symlink to ${target}` : "dangling symlink" });
+            note: `agent-suite receipt not verifiable by amem; inferred from the link target${reason ? `; ${reason}` : ""}` });
+        } else rows.push({ ...base, owner: "foreign", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: matched.reason ?? (target ? `symlink to ${target}` : "dangling symlink") });
         continue;
       }
       const marker = stat.isDirectory() ? verifiedSkillMarker(path) : undefined;

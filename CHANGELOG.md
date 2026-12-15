@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - A store open blocked by a live realm admission, checkpoint or writer renewal now names the operation and asks the caller to retry. Hosts can recognize the exported `ProfileLockError`. A verified orphan gets recovery guidance, and an unknown owner is reported as unknown. Refs #890.
+- OpenCode and Antigravity ingest now read committed WAL updates in memory, and `amem doctor` flags WALs that cannot be replayed. Antigravity checks recent conversations first, keeps titles and URIs out of new cursor stamps and reports skills found in fallback directories. Refs #647, Refs #822.
 - `amem setup` no longer warns about an install root that placement sync already admits through its local writer proof (an agent-suite install with its receipt), so it asks for no needless inventory renewal. A root sync refuses keeps the warning and renewal commands, and human output now names the same cause as `--json`. Refs #927.
 - `amem alias compare` reports a forgotten key as `forgotten` even when an index is stale. The `archived` effect says when `amem sync` stops publishing an admitted realm that ends up archived. A curated index whose logs exceed the 256 MiB freshness limit shows `limited` with its own reason and no futile rebuild advice. Refs #889.
 - SessionStart can show a shorter, screened prefix of the newest Recap or fallback Compact when the full excerpt would exceed the brief budget. It keeps Records whole and marks shortened or omitted summaries as partial. Refs #932.
