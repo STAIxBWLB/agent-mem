@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -408,6 +408,13 @@ test("#839 B2: an Antigravity title becomes one Title row; a title set later is 
   agyTitled(g, id, `Title ${SECRET}`, steps);
   await ingestHost("agy", { cwd: g.cwd, base: g.base, env: g.env });
   expect(JSON.stringify(rows(g))).not.toContain(SECRET); expect(rows(g).some(row => row.event === "Title")).toBe(false);
+  const dir = cursorFiles(g), cursors = listing(dir).filter(name => name.startsWith("agy-"));
+  expect(cursors).toHaveLength(1);
+  const cursor = readFileSync(join(dir, cursors[0]!), "utf8");
+  expect(cursor).not.toContain(SECRET);
+  expect(cursor).not.toContain(pathToFileURL(g.cwd).href);
+  expect(JSON.parse(cursor).stamp).toMatch(/:[a-f0-9]{64}$/);
+  expect(await ingestHost("agy", { cwd: g.cwd, base: g.base, env: g.env })).toMatchObject({ imported: 0, read: 0 });
 });
 
 test("#839 B2 review: a Gemini session resumed after its summary keeps one Recap, even after the cursor is lost", async () => {
@@ -470,6 +477,59 @@ test("agy rejects corrupt or unreplayable WAL with source_unavailable and remain
   expect(result).toMatchObject({ reason: "source_unavailable", remaining: true, imported: 0 });
 });
 
+// Save an actual main + WAL before close checkpoints it. Only mutate the saved copies.
+function twoCommits(file: string, first: (writer: Database) => void) {
+  const db = new Database(file);
+  try {
+    db.run("PRAGMA journal_mode = WAL");
+    db.run("PRAGMA wal_autocheckpoint = 0");
+    first(db);
+    db.run("PRAGMA user_version = 2");
+    const wal = readFileSync(file + "-wal"), frame = 24 + wal.readUInt32BE(8);
+    expect(wal.length).toBeGreaterThanOrEqual(32 + 2 * frame);
+    return { main: readFileSync(file), wal, frame };
+  } finally { db.close(); }
+}
+
+for (const kind of ["agy", "opencode"] as const) test(`${kind}: doctor and ingest both reject a bad frame with a valid WAL header`, async () => {
+  const f = fixture();
+  const file = kind === "agy" ? join(agy(f, []), "conversation_summaries.db") : join(opencode(f, []), "opencode.db");
+  const { main, wal } = twoCommits(file, db => db.run("PRAGMA user_version = 1"));
+  wal[32 + 16] = wal[32 + 16]! ^ 1;
+  writeFileSync(file, main);
+  writeFileSync(file + "-wal", wal);
+  expect(hostIngestSource(kind, f.env).state).toBe("wal_pending");
+  expect(await ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ imported: 0, remaining: true, reason: "source_unavailable" });
+});
+
+test("agy refuses a gap before current WAL frames but accepts a previous-generation tail", async () => {
+  const f = fixture(), opts = { cwd: f.cwd, base: f.base, env: f.env };
+  const root = agy(f, [{ id: "77777777-aaaa", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "stale binding")] }]);
+  const file = join(root, "conversation_summaries.db");
+  const { main, wal, frame } = twoCommits(file, db => db.query("UPDATE conversation_summaries SET workspace_uris = ?").run(JSON.stringify([pathToFileURL(f.other).href])));
+  writeFileSync(file, main);
+  const gap = Buffer.from(wal);
+  gap[32 + 8] = gap[32 + 8]! ^ 1;
+  writeFileSync(file + "-wal", gap);
+  expect(hostIngestSource("agy", f.env).state).toBe("wal_pending");
+  expect(await ingestHost("agy", opts)).toMatchObject({ reason: "source_unavailable", remaining: true, imported: 0 });
+  const salt = wal.length - frame + 8;
+  wal[salt] = wal[salt]! ^ 1;
+  writeFileSync(file + "-wal", wal);
+  expect(hostIngestSource("agy", f.env).state).toBe("ready");
+  expect(await ingestHost("agy", opts)).toMatchObject({ errors: 0, remaining: false, imported: 0, unattributed: 1 });
+});
+
+test("agy charges invalid UTF-8 transcripts to the 256 changed-read budget", async () => {
+  const f = fixture(), uris = [pathToFileURL(f.cwd).href];
+  const items = Array.from({ length: 257 }, (_, i) => ({ id: `10000000-${String(i).padStart(4, "0")}`, uris, idle: true, steps: [] }));
+  const root = agy(f, items);
+  for (const { id } of items) writeFileSync(join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), Buffer.from([255]));
+  expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({
+    errors: 256, imported: 0, remaining: true, reason: "source_bound",
+  });
+});
+
 test("agy discovery orders by last_modified_time DESC and warm sessions do not starve newer or remaining sessions", async () => {
   const f = fixture();
   const root = join(f.home, ".gemini", "antigravity-cli"); mkdirSync(join(root, "brain"), { recursive: true });
@@ -490,6 +550,11 @@ test("agy discovery orders by last_modified_time DESC and warm sessions do not s
   // First pass takes 256 newest matching sessions and reports remaining: true
   const first = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
   expect(first).toMatchObject({ imported: 256, remaining: true, reason: "source_bound", errors: 0, unattributed: 1 });
+  const admitted = rows(f, 500).map(row => row.excerpt);
+  expect(admitted).toContain("warm 259");
+  expect(admitted).toContain("warm 4");
+  expect(admitted).not.toContain("warm 3");
+  expect(admitted).not.toContain("warm 0");
   // Second pass skips warm sessions and picks up the remaining 4 without stalling
   const second = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
   expect(second).toMatchObject({ imported: 4, remaining: false, errors: 0, unattributed: 1 });

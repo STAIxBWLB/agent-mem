@@ -6,7 +6,7 @@ import { readSelector } from "../src/memory/generation.ts";
 import { appendAlias, resolveShardProfile } from "../src/memory/shard.ts";
 import { publicPruneGraph } from "./fixtures/public-prune-graph.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -23,6 +23,16 @@ import { PLACEMENT_PROJECT_ENTRY_WARNING_AT } from "../src/memory/sync-placement
 import { readSetupWriterRoots } from "../src/setup.ts";
 
 const cleanup: (() => void)[] = [];
+beforeEach(() => {
+  // doctor also probes native CLI stores outside AMEM_HOME, including in child processes.
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-doctor-native-")));
+  cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  for (const [name, value] of Object.entries({ HOME: home, XDG_DATA_HOME: join(home, ".local", "share"), GEMINI_CLI_HOME: home })) {
+    const prior = process.env[name];
+    cleanup.push(() => { if (prior === undefined) delete process.env[name]; else process.env[name] = prior; });
+    process.env[name] = value;
+  }
+});
 afterEach(() => { for (const fn of cleanup.splice(0).reverse()) fn(); });
 function rig() {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-doctor-test-"))); cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -1111,7 +1121,7 @@ test("#916: a recent writer refusal behind eight busy skips stays reported; a ne
 
 test("doctor reports wal pending for agy only when its WAL is not replayable", async () => {
   const r = rig(); r.note("n");
-  const home = join(r.root, "home"), agyDir = join(home, ".gemini", "antigravity-cli");
+  const agyDir = join(process.env.HOME!, ".gemini", "antigravity-cli");
   mkdirSync(join(agyDir, "brain"), { recursive: true });
   const { Database } = await import("bun:sqlite");
   const db = new Database(join(agyDir, "conversation_summaries.db"));
@@ -1119,17 +1129,16 @@ test("doctor reports wal pending for agy only when its WAL is not replayable", a
   db.run("PRAGMA journal_mode = WAL");
   db.run("PRAGMA wal_autocheckpoint = 0");
   db.query("INSERT INTO conversation_summaries VALUES ('11111111-aaaa', '[]', 'CASCADE_RUN_STATUS_IDLE')").run();
-  const savedHome = process.env.HOME;
-  process.env.HOME = home;
   try {
     const replayable = await doctor(r, ["doctor", "--json"]);
     expect(replayable.sections.capture.clis.agy.source).toBeUndefined();
-    db.close();
-    writeFileSync(join(agyDir, "conversation_summaries.db-wal"), "frames");
-    const pending = await doctor(r, ["doctor", "--json"]);
-    expect(pending.sections.capture.clis.agy.source).toBe("wal pending: ingest waits until Antigravity checkpoints its database");
-  } finally {
-    try { db.close(); } catch {}
-    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  } finally { db.close(); }
+  writeFileSync(join(agyDir, "conversation_summaries.db-wal"), "frames");
+  const warning = "wal pending: ingest waits until Antigravity checkpoints its database";
+  expect((await doctor(r)).sections.capture.clis.agy.source).toBe(warning);
+  for (const args of [["doctor"], ["doctor", "--verbose"]]) {
+    const text = await doctor(r, args);
+    expect(text).toContain("agy hook");
+    expect(text).toContain(warning);
   }
 });
