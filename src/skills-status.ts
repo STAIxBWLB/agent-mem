@@ -58,20 +58,32 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   const rows: SkillStatusRow[] = [];
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
-  type Root = { host: SkillStatusRow["host"]; scope: SkillStatusRow["scope"]; root: string | null; managed: boolean; suite: boolean; sync: string | null };
+  type RootCandidate = { root: string; sync: string | null };
+  type Root = { host: SkillStatusRow["host"]; scope: SkillStatusRow["scope"]; root: string | null; managed: boolean; suite: boolean; sync: string | null; fallbacks?: RootCandidate[] };
   const roots: Root[] = SKILL_REMOVE_TARGETS.map(host => ({ host, scope: "user" as const, root: skillRoot(host, env, home) ?? null, managed: true, suite: skillHostSuiteBound(host, env), sync: `asuite sync --tools amem --hosts ${host} --apply` }));
-  roots.push({ host: "agy", scope: "user", root: join(home, ".gemini", "antigravity-cli", "skills"), managed: false, suite: false, sync: agySync });
+  roots.push({
+    host: "agy", scope: "user", root: join(home, ".gemini", "antigravity-cli", "skills"), managed: false, suite: false, sync: agySync,
+    fallbacks: [
+      { root: join(home, ".gemini", "config", "skills"), sync: null },
+      { root: join(home, ".gemini", "skills"), sync: "asuite sync --tools amem --hosts gemini --apply" },
+    ],
+  });
   roots.push({ host: "agy", scope: "project", root: workspace ? join(workspace, ".agents", "skills") : null, managed: false, suite: false, sync: agySync });
   for (const r of roots) {
-    const linkedRoot = r.root ? linkedAncestor(r.root) : null;
     for (const name of SKILL_NAMES) {
-      const base = { host: r.host, scope: r.scope, root: r.root, linkedRoot, name };
-      if (!r.root) { rows.push({ ...base, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: noWorkspace }); continue; }
-      const path = join(r.root, name), stat = lstat(path);
+      if (!r.root) {
+        rows.push({ host: r.host, scope: r.scope, root: null, linkedRoot: null, name, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: noWorkspace });
+        continue;
+      }
+      const candidates: RootCandidate[] = [{ root: r.root, sync: r.sync }, ...(r.fallbacks ?? [])];
+      const matched = candidates.find(candidate => lstat(join(candidate.root, name))) ?? candidates[0]!;
+      const matchedRoot = matched.root, linkedRoot = linkedAncestor(matchedRoot), sync = matched.sync;
+      const base = { host: r.host, scope: r.scope, root: matchedRoot, linkedRoot, name };
+      const path = join(matchedRoot, name), stat = lstat(path);
       const linkNote = linkedRoot ? { note: "the skill root or an ancestor is a symlink, which asuite sync skips" } : {};
       if (!stat) {
         rows.push({ ...base, owner: "absent", ownerEvidence: "none", version: null, versionSource: null, ...linkNote,
-          repair: r.managed ? (r.suite ? r.sync : `amem setup ${r.host} --apply`) : null });
+          repair: r.managed ? (r.suite ? sync : `amem setup ${r.host} --apply`) : null });
         continue;
       }
       if (stat.isSymbolicLink()) {
@@ -81,8 +93,8 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
         if (target && suitePkgs && target.startsWith(suitePkgs)) {
           const version = packageVersionOf(target);
           rows.push({ ...base, owner: "suite-link", ownerEvidence: "inferred", version, versionSource: version ? "package.json" : null,
-            repair: version !== packageVersion ? r.sync : null,
-            note: `agent-suite receipt not verifiable by amem; inferred from the link target${version !== packageVersion && !r.sync ? "; pass --workspace <dir> to name the agy sync" : ""}` });
+            repair: version !== packageVersion ? sync : null,
+            note: `agent-suite receipt not verifiable by amem; inferred from the link target${version !== packageVersion && !sync ? "; pass --workspace <dir> to name the agy sync" : ""}` });
         } else rows.push({ ...base, owner: "foreign", ownerEvidence: "none", version: null, versionSource: null, repair: null, note: target ? `symlink to ${target}` : "dangling symlink" });
         continue;
       }
@@ -91,7 +103,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
       if (!marker) { rows.push({ ...base, owner: "foreign", ownerEvidence: "none", version: null, versionSource: null, repair: null, ...linkNote }); continue; }
       const stale = marker.version !== packageVersion;
       rows.push({ ...base, owner: r.managed ? "setup-copy" : "export-copy", ownerEvidence: "marker", version: marker.version, versionSource: "marker",
-        repair: r.managed && stale ? (r.suite ? r.sync : `amem setup ${r.host} --apply`) : null, ...linkNote });
+        repair: r.managed && stale ? (r.suite ? sync : `amem setup ${r.host} --apply`) : null, ...linkNote });
     }
   }
   return { schema: SKILLS_STATUS_SCHEMA, packageVersion, workspace, rows };

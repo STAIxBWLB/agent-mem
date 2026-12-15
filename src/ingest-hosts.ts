@@ -14,7 +14,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir } from "./memory/shard.ts";
+import { captureShardDir, effectiveAliases, shardDir } from "./memory/shard.ts";
 import { replayGemini } from "./gemini-transcript.ts";
 export { replayGemini } from "./gemini-transcript.ts";
 
@@ -52,6 +52,8 @@ export interface HostIngestReceipt {
 }
 
 const MAX_SOURCE_BYTES = 16 * 1024 * 1024, MAX_DB_BYTES = 64 * 1024 * 1024, MAX_SESSIONS = 256, MAX_MESSAGES = 4096, MAX_DISCOVERY = 4096;
+// ponytail: cap Antigravity summary scan at 65,536 rows within the 64 MiB DB bound; switch to a project-filtered SQL query or cursor if stores exceed this.
+const MAX_AGY_SUMMARIES = 65_536;
 /** OpenCode rows are rewritten while a reply streams; a finished assistant message is taken only once its session has been quiet this long. */
 export const OPENCODE_QUIET_MS = 30_000;
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -80,25 +82,130 @@ function readPublic(file: string, max: number): { bytes: Buffer; stat: Stats } {
     return { bytes: bytes.subarray(0, read), stat };
   } finally { closeSync(fd); }
 }
+function walChecksum(buf: Uint8Array, start: number, len: number, s0: number, s1: number, bigEndian: boolean): [number, number] {
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  for (let i = start; i < start + len; i += 8) {
+    const x0 = view.getUint32(i, !bigEndian);
+    const x1 = view.getUint32(i + 4, !bigEndian);
+    s0 = (s0 + x0 + s1) >>> 0;
+    s1 = (s1 + x1 + s0) >>> 0;
+  }
+  return [s0, s1];
+}
+function applyWal(main: Uint8Array, wal: Uint8Array, pageSize: number): Uint8Array | undefined {
+  if (wal.length < 32) return undefined;
+  const view = new DataView(wal.buffer, wal.byteOffset, wal.byteLength);
+  const magic = view.getUint32(0);
+  if (magic !== 0x377f0682 && magic !== 0x377f0683) return undefined;
+  const bigEndian = magic === 0x377f0683;
+  if (view.getUint32(4) !== 3007000 || view.getUint32(8) !== pageSize) return undefined;
+  const salt1 = view.getUint32(16), salt2 = view.getUint32(20), hck0 = view.getUint32(24), hck1 = view.getUint32(28);
+  const [c0, c1] = walChecksum(wal, 0, 24, 0, 0, bigEndian);
+  if (c0 !== hck0 || c1 !== hck1) return undefined;
+  const frameSize = 24 + pageSize;
+  if ((wal.length - 32) % frameSize !== 0) return undefined;
+  let s0 = c0, s1 = c1, finalPages = Math.floor(main.length / pageSize);
+  const pending = new Map<number, Uint8Array>(), applied = new Map<number, Uint8Array>();
+  for (let off = 32; off + frameSize <= wal.length; off += frameSize) {
+    const pgno = view.getUint32(off), dbPages = view.getUint32(off + 4);
+    if (view.getUint32(off + 8) !== salt1 || view.getUint32(off + 12) !== salt2) break;
+    [s0, s1] = walChecksum(wal, off, 8, s0, s1, bigEndian);
+    [s0, s1] = walChecksum(wal, off + 24, pageSize, s0, s1, bigEndian);
+    if (s0 !== view.getUint32(off + 16) || s1 !== view.getUint32(off + 20)) return undefined;
+    if (pgno === 0) return undefined;
+    pending.set(pgno, wal.subarray(off + 24, off + 24 + pageSize));
+    if (dbPages > 0) {
+      for (const [page, data] of pending) applied.set(page, data);
+      pending.clear();
+      finalPages = dbPages;
+    }
+  }
+  if (finalPages < 1 || finalPages * pageSize > MAX_DB_BYTES) return undefined;
+  const image = new Uint8Array(finalPages * pageSize);
+  image.set(main.subarray(0, Math.min(main.length, image.length)));
+  for (const [pgno, data] of applied) if (pgno <= finalPages) image.set(data, (pgno - 1) * pageSize);
+  return image;
+}
+function readPrefix(file: string, limit: number): Buffer {
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd), named = lstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1 || !same(stat, named) || named.isSymbolicLink()) throw UNAVAILABLE;
+    const size = Math.min(stat.size, limit), bytes = Buffer.alloc(size); let read = 0;
+    while (read < size) { const n = readSync(fd, bytes, read, size - read, read); if (n <= 0) break; read += n; }
+    return bytes.subarray(0, read);
+  } finally { closeSync(fd); }
+}
+function isReplayableWal(dbPath: string, walPath: string): boolean {
+  try {
+    const walStat = lstatSync(walPath, { throwIfNoEntry: false });
+    if (!walStat || !walStat.isFile() || walStat.isSymbolicLink() || walStat.size < 32 || walStat.size > MAX_DB_BYTES) return false;
+    const dbHead = readPrefix(dbPath, 100);
+    if (dbHead.length < 100 || Buffer.from(dbHead.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") return false;
+    const rawPageSize = new DataView(dbHead.buffer, dbHead.byteOffset, dbHead.byteLength).getUint16(16);
+    const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
+    if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) return false;
+    if ((walStat.size - 32) % (24 + pageSize) !== 0) return false;
+    const walHead = readPrefix(walPath, 32);
+    if (walHead.length !== 32) return false;
+    const view = new DataView(walHead.buffer, walHead.byteOffset, walHead.byteLength);
+    const magic = view.getUint32(0);
+    if (magic !== 0x377f0682 && magic !== 0x377f0683) return false;
+    const bigEndian = magic === 0x377f0683;
+    if (view.getUint32(4) !== 3007000 || view.getUint32(8) !== pageSize) return false;
+    const [c0, c1] = walChecksum(walHead, 0, 24, 0, 0, bigEndian);
+    return c0 === view.getUint32(24) && c1 === view.getUint32(28);
+  } catch { return false; }
+}
 /**
- * A SQLite store opened from an in-memory copy of its main file (condition 2 of the plan review): nothing is created or written in the
- * host's directory. A store whose WAL holds frames not yet checkpointed cannot be read this way; it reports `walPending` instead of
- * falling back to stale data, and doctor names it.
+ * A SQLite store opened from an in-memory copy of its main file (with any committed WAL frames replayed in memory): nothing is created or
+ * written in the host's directory. A store whose WAL cannot be safely replayed reports `walPending` instead of falling back to stale data.
  */
 function snapshotDatabase(file: string): { db: Database; stat: Stats } | { walPending: true } {
   const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-  if (wal && (!wal.isFile() || wal.isSymbolicLink() || wal.size > 0)) return { walPending: true };
+  if (wal && (!wal.isFile() || wal.isSymbolicLink() || wal.size > MAX_DB_BYTES)) return { walPending: true };
   const { bytes, stat } = readPublic(file, MAX_DB_BYTES);
-  const image = new Uint8Array(bytes);
-  if (image.length < 100 || Buffer.from(image.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") throw UNAVAILABLE;
+  if (bytes.length < 100 || Buffer.from(bytes.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") throw UNAVAILABLE;
+  const rawPageSize = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(16);
+  const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) throw UNAVAILABLE;
+  let image: Uint8Array;
+  if (wal && wal.size > 0) {
+    let walRead: { bytes: Buffer; stat: Stats };
+    try { walRead = readPublic(`${file}-wal`, MAX_DB_BYTES); } catch { return { walPending: true }; }
+    const dbNow = lstatSync(file, { throwIfNoEntry: false }), walNow = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
+    if (!dbNow || !dbNow.isFile() || dbNow.isSymbolicLink() || !same(dbNow, stat) || dbNow.size !== stat.size || dbNow.mtimeMs !== stat.mtimeMs
+      || !walNow || !walNow.isFile() || walNow.isSymbolicLink() || !same(walNow, walRead.stat) || walNow.size !== walRead.stat.size || walNow.mtimeMs !== walRead.stat.mtimeMs) return { walPending: true };
+    const merged = applyWal(bytes, walRead.bytes, pageSize);
+    if (!merged) return { walPending: true };
+    image = merged;
+  } else {
+    image = new Uint8Array(bytes);
+  }
   // WAL mode is a header flag; an in-memory image must use rollback mode or SQLite reaches for the sidecar files.
   if (image[18] === 2) image[18] = 1;
   if (image[19] === 2) image[19] = 1;
-  const db = Database.deserialize(image, { readonly: true });
-  db.run("PRAGMA busy_timeout = 0");
-  return { db, stat };
+  try {
+    const db = Database.deserialize(image, { readonly: true });
+    db.run("PRAGMA busy_timeout = 0");
+    return { db, stat };
+  } catch (error) {
+    if (wal && wal.size > 0) return { walPending: true };
+    throw error;
+  }
 }
 
+function existingIngestDir(base: string, project: string): string | null {
+  try {
+    const machineFile = join(base, "machine.json"), machineStat = lstatSync(machineFile);
+    if (!machineStat.isFile() || machineStat.isSymbolicLink() || machineStat.size > 4096) return null;
+    const machine = (JSON.parse(readFileSync(machineFile, "utf8")) as { id?: unknown }).id;
+    if (typeof machine !== "string" || !/^[a-f0-9]{16}$/.test(machine)) return null;
+    const dir = join(captureShardDir(base, project, machine), "ingest");
+    const stat = lstatSync(dir);
+    return stat.isDirectory() && !stat.isSymbolicLink() ? dir : null;
+  } catch { return null; }
+}
 /** A per-source cursor of message ids already taken. Private, bounded, replaced atomically; it only saves work, receipts dedupe. */
 interface Seen { stamp: string; ids: string[] }
 const MAX_SEEN = 8192;
@@ -265,22 +372,26 @@ function opencodeSessions(db: Database, now: number): Session[] {
 
 // --- Antigravity ----------------------------------------------------------------------------------------------------
 function agyRoot(env: NodeJS.ProcessEnv): string { return join(env.HOME?.trim() || homedir(), ".gemini", "antigravity-cli"); }
-function agyWorkspaces(root: string): Map<string, { uris: string[]; idle: boolean; title?: string }> | { walPending: true } | undefined {
+interface AgySummaryEntry { id: string; workspace: { uris: string[]; idle: boolean; title?: string } }
+function agySummaries(root: string): { entries: AgySummaryEntry[]; bounded: boolean } | { walPending: true } | undefined {
   let opened: ReturnType<typeof snapshotDatabase>;
   try { opened = snapshotDatabase(join(root, "conversation_summaries.db")); } catch { return undefined; }
   if ("walPending" in opened) return opened;
   try {
     // #839 B2: the title column is read only where the database has it, so an older store still ingests its messages. raw_summary is never read.
-    const titled = (opened.db.query("PRAGMA table_info(conversation_summaries)").all() as { name: string }[]).some(column => column.name === "title");
-    const rows = opened.db.query(`SELECT conversation_id, workspace_uris, status${titled ? ", title" : ""} FROM conversation_summaries LIMIT ?`).all(MAX_DISCOVERY) as { conversation_id: string; workspace_uris: string; status: string; title?: unknown }[];
-    const out = new Map<string, { uris: string[]; idle: boolean; title?: string }>();
-    for (const row of rows) {
+    const columns = new Set((opened.db.query("PRAGMA table_info(conversation_summaries)").all() as { name: string }[]).map(column => column.name));
+    const titled = columns.has("title"), dated = columns.has("last_modified_time");
+    const rows = opened.db.query(`SELECT conversation_id, workspace_uris, status${titled ? ", title" : ""} FROM conversation_summaries${dated ? " ORDER BY last_modified_time DESC" : ""} LIMIT ?`).all(MAX_AGY_SUMMARIES + 1) as { conversation_id: string; workspace_uris: string; status: string; title?: unknown }[];
+    const bounded = rows.length > MAX_AGY_SUMMARIES;
+    const entries: AgySummaryEntry[] = [];
+    for (const row of rows.slice(0, MAX_AGY_SUMMARIES)) {
+      if (typeof row.conversation_id !== "string") continue;
       let uris: unknown; try { uris = JSON.parse(row.workspace_uris); } catch { uris = undefined; }
       const title = typeof row.title === "string" ? row.title.trim() : "";
       // The title enters the workspace record, and so the session stamp: a title set after the last step is still read.
-      out.set(row.conversation_id, { uris: Array.isArray(uris) ? uris.filter(uri => typeof uri === "string") : [], idle: row.status === "CASCADE_RUN_STATUS_IDLE", ...(title ? { title } : {}) });
+      entries.push({ id: row.conversation_id, workspace: { uris: Array.isArray(uris) ? uris.filter(uri => typeof uri === "string") : [], idle: row.status === "CASCADE_RUN_STATUS_IDLE", ...(title ? { title } : {}) } });
     }
-    return out;
+    return { entries, bounded };
   } catch { return undefined; } finally { opened.db.close(); }
 }
 function agySession(id: string, file: string, bytes: Buffer, stamp: string, workspace: { uris: string[]; idle: boolean; title?: string } | undefined): Session | undefined {
@@ -311,27 +422,20 @@ function agySession(id: string, file: string, bytes: Buffer, stamp: string, work
   if (workspace?.title && first) out.push({ key: `title:${hash(workspace.title)}`, at: first, input: { agent: "agy", event: "Title", excerpt: workspace.title }, sources: [workspace.title] });
   return { source: file, stamp, id, origin, ambiguous: uris.length !== 1, messages: out };
 }
-function agyFiles(root: string): { files: { id: string; file: string }[]; bounded: boolean; unavailable: boolean } {
-  const brain = join(root, "brain"), files: { id: string; file: string }[] = []; let visited = 0, bounded = false;
-  let dir: ReturnType<typeof opendirSync>;
-  const unavailable = { files, bounded, unavailable: true };
-  try { if (lstatSync(brain).isSymbolicLink()) return unavailable; dir = opendirSync(brain); } catch { return unavailable; }
-  try {
-    for (let item = dir.readSync(); item; item = dir.readSync()) {
-      if (++visited > MAX_DISCOVERY) { bounded = true; break; }
-      if (!item.isDirectory() || item.isSymbolicLink() || !/^[0-9a-f-]{8,64}$/.test(item.name)) continue;
-      files.push({ id: item.name, file: join(brain, item.name, ".system_generated", "logs", "transcript.jsonl") });
-    }
-  } finally { dir.closeSync(); }
-  return { files: files.sort((a, b) => a.id.localeCompare(b.id)), bounded, unavailable: false };
-}
-
 /** Where a host's capture is read from; doctor reports this, never content. */
 export function hostIngestSource(kind: HostIngestKind, env: NodeJS.ProcessEnv = process.env): { path: string; state: "ready" | "absent" | "wal_pending" } {
   const path = kind === "gemini" ? join(geminiRoot(env), "tmp") : kind === "opencode" ? opencodeDatabase(env) : join(agyRoot(env), "brain");
   const present = lstatSync(path, { throwIfNoEntry: false });
   if (!present) return { path, state: "absent" };
-  if (kind === "opencode") { const wal = lstatSync(`${path}-wal`, { throwIfNoEntry: false }); if (wal && wal.size > 0) return { path, state: "wal_pending" }; }
+  if (kind === "opencode") {
+    const wal = lstatSync(`${path}-wal`, { throwIfNoEntry: false });
+    if (wal && wal.size > 0 && !isReplayableWal(path, `${path}-wal`)) return { path, state: "wal_pending" };
+  }
+  if (kind === "agy") {
+    const dbPath = join(agyRoot(env), "conversation_summaries.db");
+    const wal = lstatSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+    if (wal && wal.size > 0 && !isReplayableWal(dbPath, `${dbPath}-wal`)) return { path, state: "wal_pending" };
+  }
   return { path, state: "ready" };
 }
 
@@ -359,10 +463,10 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
     };
     // Discovery first, so a host with no store opens no capture shard.
     const sessions: Session[] = [];
-    // The cursor directory is found through a read-only capture view, which creates nothing; when the shard does not exist yet nothing is warm.
+    // The cursor directory is resolved read-only from machine.json and shard path, creating nothing and independent of capture row count.
     let cursorRoot: string | null | undefined;
     const unchanged = (stamp: string, source: string) => {
-      if (cursorRoot === undefined) { try { const view = new CaptureStore({ memoryDir: base, project, readOnly: true }); cursorRoot = join(view.dir, "ingest"); view.close(); } catch { cursorRoot = null; } }
+      if (cursorRoot === undefined) cursorRoot = existingIngestDir(base, project);
       return cursorRoot !== null && loadSeen(seenFile(cursorRoot, kind, source)).stamp === stamp;
     };
     if (kind === "gemini") {
@@ -389,24 +493,34 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       if ("walPending" in opened) { fail("source_unavailable", true); return result; }
       try { sessions.push(...opencodeSessions(opened.db, now())); } catch { fail("schema_or_time"); } finally { opened.db.close(); }
     } else {
-      const root = agyRoot(env), found = agyFiles(root);
-      if (found.unavailable) { fail("source_unavailable"); return result; }
-      if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
-      const workspaces = agyWorkspaces(root);
-      if (workspaces && "walPending" in workspaces) { fail("source_unavailable", true); return result; }
-      for (const { id, file } of found.files.slice(0, MAX_SESSIONS)) {
-        const stat = lstatSync(file, { throwIfNoEntry: false });
-        if (!stat) continue;
-        const workspace = workspaces?.get(id), stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${JSON.stringify(workspace ?? null)}`;
+      const root = agyRoot(env), brain = join(root, "brain");
+      let brainStat: Stats | undefined;
+      try { brainStat = lstatSync(brain); } catch { brainStat = undefined; }
+      if (!brainStat || !brainStat.isDirectory() || brainStat.isSymbolicLink()) { fail("source_unavailable"); return result; }
+      const summaries = agySummaries(root);
+      if (!summaries) { fail("source_unavailable"); return result; }
+      if ("walPending" in summaries) { fail("source_unavailable", true); return result; }
+      if (summaries.bounded) { result.remaining = true; result.reason = "source_bound"; }
+      for (const { id, workspace } of summaries.entries) {
+        if (!/^[0-9a-f-]{8,64}$/.test(id)) continue;
         // D3 before any read: the conversation's workspace list is in the summaries, so a foreign or multi-root one is never parsed.
-        const uris = workspace?.uris ?? [];
+        const uris = workspace.uris;
         let origin: string | undefined; if (uris.length === 1) { try { origin = fileURLToPath(uris[0]!); } catch { origin = undefined; } }
         if (uris.length !== 1 || !ownProject(origin)) { result.files++; result.unattributed!++; continue; }
-        // Warm pass: an unchanged file whose cursor matches is not read again.
+        const convDir = join(brain, id);
+        let convStat: Stats | undefined;
+        try { convStat = lstatSync(convDir); } catch { convStat = undefined; }
+        if (!convStat || !convStat.isDirectory() || convStat.isSymbolicLink()) continue;
+        const file = join(convDir, ".system_generated", "logs", "transcript.jsonl");
+        const stat = lstatSync(file, { throwIfNoEntry: false });
+        if (!stat) continue;
+        const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${JSON.stringify(workspace)}`;
+        // Warm pass: an unchanged file whose cursor matches is not read again, and does not consume MAX_SESSIONS.
         if (unchanged(stamp, file)) { result.files++; continue; }
+        if (sessions.length >= MAX_SESSIONS) { result.remaining = true; result.reason ??= "source_bound"; break; }
         try {
           const { bytes, stat: read } = readPublic(file, MAX_SOURCE_BYTES);
-          const session = agySession(id, file, bytes, `${read.ino}:${read.size}:${read.mtimeMs}:${JSON.stringify(workspace ?? null)}`, workspace);
+          const session = agySession(id, file, bytes, `${read.ino}:${read.size}:${read.mtimeMs}:${JSON.stringify(workspace)}`, workspace);
           if (session) sessions.push(session); else fail("schema_or_time");
         } catch { fail("source_unavailable"); }
       }

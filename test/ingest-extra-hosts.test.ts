@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { ingestHost, OPENCODE_QUIET_MS, replayGemini } from "../src/ingest-hosts.ts";
+import { hostIngestSource, ingestHost, OPENCODE_QUIET_MS, replayGemini } from "../src/ingest-hosts.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { realPath } from "../src/memory/platform.ts";
@@ -22,9 +22,9 @@ function fixture() {
   mkdirSync(home); mkdirSync(cwd); mkdirSync(other);
   return { root, home, cwd, other, base, env: { HOME: home } as NodeJS.ProcessEnv };
 }
-function rows(f: ReturnType<typeof fixture>) {
+function rows(f: ReturnType<typeof fixture>, limit = 100) {
   const capture = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) });
-  try { return capture.rows({ limit: 100 }); } finally { capture.close(); }
+  try { return capture.rows({ limit }); } finally { capture.close(); }
 }
 const listing = (dir: string) => readdirSync(dir).sort();
 
@@ -420,4 +420,86 @@ test("#839 B2 review: a Gemini session resumed after its summary keeps one Recap
   rmSync(cursorFiles(f), { recursive: true, force: true });
   await ingestHost("gemini", { cwd: f.cwd, base: f.base, env: f.env });
   expect(rows(f).filter(row => row.event === "Recap").map(row => [row.excerpt, row.at])).toEqual([["Invented resumed summary", at(2)]]);
+});
+
+test("agy and opencode replay committed uncheckpointed WAL frames in memory without touching the host directory", async () => {
+  const f = fixture(), now = day + 3600000, quiet = now - OPENCODE_QUIET_MS - 1;
+  const root = agy(f, [{ id: "55555555-eeee", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "base agy ask")] }]);
+  const agyWriter = new Database(join(root, "conversation_summaries.db"));
+  const opDir = opencode(f, [{ id: "ses-base", directory: f.cwd, updated: quiet, messages: [{ id: "m0", role: "user", created: quiet - 2000, parts: [{ type: "text", text: "base opencode ask" }] }, { id: "m1", role: "assistant", finish: "stop", created: quiet - 1000, parts: [{ type: "text", text: "base opencode reply" }] }] }]);
+  const opWriter = new Database(join(opDir, "opencode.db"));
+  try {
+    agyWriter.run("PRAGMA journal_mode = WAL");
+    agyWriter.run("PRAGMA wal_autocheckpoint = 0");
+    agyWriter.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run("66666666-ffff", JSON.stringify([pathToFileURL(f.cwd).href]), "CASCADE_RUN_STATUS_IDLE");
+    const walLogs = join(root, "brain", "66666666-ffff", ".system_generated", "logs"); mkdirSync(walLogs, { recursive: true });
+    writeFileSync(join(walLogs, "transcript.jsonl"), [step(0, "USER_INPUT", "DONE", "wal-only agy ask")].map(line).join(""));
+
+    opWriter.run("PRAGMA journal_mode = WAL");
+    opWriter.run("PRAGMA wal_autocheckpoint = 0");
+    opWriter.query("INSERT INTO session VALUES (?, NULL, ?, ?, ?, ?)").run("ses-wal", f.cwd, "WAL session", quiet - 5000, quiet);
+    opWriter.query("INSERT INTO message VALUES (?, ?, ?, ?)").run("mw1", "ses-wal", quiet - 1000, JSON.stringify({ role: "assistant", finish: "stop", time: { created: quiet - 1000 } }));
+    opWriter.query("INSERT INTO part VALUES (?, ?, ?, ?)").run("mw1-p0", "mw1", "ses-wal", JSON.stringify({ type: "text", text: "wal-only opencode reply" }));
+
+    expect(hostIngestSource("agy", f.env).state).toBe("ready");
+    expect(hostIngestSource("opencode", f.env).state).toBe("ready");
+    const agyBefore = listing(root), opBefore = listing(opDir);
+    const agyWalSize = require("node:fs").statSync(join(root, "conversation_summaries.db-wal")).size;
+    expect(agyWalSize).toBeGreaterThan(0);
+
+    const agyRes = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+    const opRes = await ingestHost("opencode", { cwd: f.cwd, base: f.base, env: f.env, now: () => now });
+    expect(agyRes).toMatchObject({ errors: 0, imported: 2 });
+    expect(opRes).toMatchObject({ errors: 0, imported: 4 });
+    expect(listing(root)).toEqual(agyBefore);
+    expect(listing(opDir)).toEqual(opBefore);
+    expect(rows(f).map(r => r.excerpt)).toContain("wal-only agy ask");
+    expect(rows(f).map(r => r.excerpt)).toContain("wal-only opencode reply");
+  } finally {
+    agyWriter.close();
+    opWriter.close();
+  }
+});
+
+test("agy rejects corrupt or unreplayable WAL with source_unavailable and remaining: true", async () => {
+  const f = fixture();
+  const root = agy(f, [{ id: "77777777-aaaa", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "unreached")] }]);
+  writeFileSync(join(root, "conversation_summaries.db-wal"), "frames");
+  expect(hostIngestSource("agy", f.env).state).toBe("wal_pending");
+  const result = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(result).toMatchObject({ reason: "source_unavailable", remaining: true, imported: 0 });
+});
+
+test("agy discovery orders by last_modified_time DESC and warm sessions do not starve newer or remaining sessions", async () => {
+  const f = fixture();
+  const root = join(f.home, ".gemini", "antigravity-cli"); mkdirSync(join(root, "brain"), { recursive: true });
+  const db = new Database(join(root, "conversation_summaries.db"));
+  db.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT NOT NULL, status TEXT NOT NULL, last_modified_time TEXT)");
+  // 260 older warm sessions + 1 newest session + 1 foreign session + 1 entry without a transcript
+  const insert = db.query("INSERT INTO conversation_summaries VALUES (?, ?, 'CASCADE_RUN_STATUS_IDLE', ?)");
+  for (let i = 0; i < 260; i++) {
+    const id = `00000000-${String(i).padStart(4, "0")}`;
+    insert.run(id, JSON.stringify([pathToFileURL(f.cwd).href]), `2026-11-01 00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}+00:00`);
+    const logs = join(root, "brain", id, ".system_generated", "logs"); mkdirSync(logs, { recursive: true });
+    writeFileSync(join(logs, "transcript.jsonl"), line(step(0, "USER_INPUT", "DONE", `warm ${i}`)));
+  }
+  insert.run("ffffffff-9999", JSON.stringify([pathToFileURL(f.other).href]), "2026-12-15 00:00:00+00:00");
+  insert.run("ffffffff-8888", JSON.stringify([pathToFileURL(f.cwd).href]), "2026-12-15 00:01:00+00:00"); // no transcript on disk
+  db.close();
+
+  // First pass takes 256 newest matching sessions and reports remaining: true
+  const first = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(first).toMatchObject({ imported: 256, remaining: true, reason: "source_bound", errors: 0, unattributed: 1 });
+  // Second pass skips warm sessions and picks up the remaining 4 without stalling
+  const second = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(second).toMatchObject({ imported: 4, remaining: false, errors: 0, unattributed: 1 });
+  // Add a brand-new session with an older UUID but newer last_modified_time
+  const db2 = new Database(join(root, "conversation_summaries.db"));
+  db2.query("INSERT INTO conversation_summaries VALUES (?, ?, 'CASCADE_RUN_STATUS_IDLE', ?)").run("00000000-000a", JSON.stringify([pathToFileURL(f.cwd).href]), "2026-12-16 00:00:00+00:00");
+  db2.close();
+  const newLogs = join(root, "brain", "00000000-000a", ".system_generated", "logs"); mkdirSync(newLogs, { recursive: true });
+  writeFileSync(join(newLogs, "transcript.jsonl"), line(step(0, "USER_INPUT", "DONE", "newest modified session")));
+  const third = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(third).toMatchObject({ imported: 1, remaining: false, errors: 0 });
+  expect(rows(f, 500).map(r => r.excerpt)).toContain("newest modified session");
 });

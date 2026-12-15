@@ -1108,3 +1108,28 @@ test("#916: a recent writer refusal behind eight busy skips stays reported; a ne
   recordSyncAttempt(r.memory, true, clock.wall + 1000); // a newer successful sync
   expect((await doctor(r)).sections.cadence.sync.writerRefusal).toBeUndefined();
 }, 60_000);
+
+test("doctor reports wal pending for agy only when its WAL is not replayable", async () => {
+  const r = rig(); r.note("n");
+  const home = join(r.root, "home"), agyDir = join(home, ".gemini", "antigravity-cli");
+  mkdirSync(join(agyDir, "brain"), { recursive: true });
+  const { Database } = await import("bun:sqlite");
+  const db = new Database(join(agyDir, "conversation_summaries.db"));
+  db.run("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, status TEXT)");
+  db.run("PRAGMA journal_mode = WAL");
+  db.run("PRAGMA wal_autocheckpoint = 0");
+  db.query("INSERT INTO conversation_summaries VALUES ('11111111-aaaa', '[]', 'CASCADE_RUN_STATUS_IDLE')").run();
+  const savedHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const replayable = await doctor(r, ["doctor", "--json"]);
+    expect(replayable.sections.capture.clis.agy.source).toBeUndefined();
+    db.close();
+    writeFileSync(join(agyDir, "conversation_summaries.db-wal"), "frames");
+    const pending = await doctor(r, ["doctor", "--json"]);
+    expect(pending.sections.capture.clis.agy.source).toBe("wal pending: ingest waits until Antigravity checkpoints its database");
+  } finally {
+    try { db.close(); } catch {}
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  }
+});
