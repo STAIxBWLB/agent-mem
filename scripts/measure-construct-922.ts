@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PlacementProjection } from "../src/memory/sync-placement-projection.ts";
 
-type Mode = "window" | "anchors" | "open" | "extra-digest";
+type Mode = "window" | "anchors" | "open" | "extra-digest" | "open-digest";
 const round = (n: number) => Math.round(n * 1000) / 1000;
 function memory() {
   const status = readFileSync("/proc/self/status", "utf8");
@@ -19,6 +19,7 @@ function memory() {
 function observeProof(mode: Mode) {
   const phases: Record<string, { ms: number; peak: number; rss: number }> = {};
   const counts = { members: 0, verifiedBytes: 0, chunks: 0, decodedBytes: 0, records: 0 };
+  const rechecks: [number, number][] = [];
   const start = () => performance.now();
   const end = (name: string, since: number) => {
     if (phases[name]) throw Error("unexpected repeated " + name);
@@ -26,7 +27,11 @@ function observeProof(mode: Mode) {
   };
   let replay = 0, validation = 0, digest = "";
   Object.assign(globalThis, { __proof: {
-    start,
+    verify() {
+      if (counts.records) rechecks.push([memory().peak, 0]);
+      return start();
+    },
+    checked() { if (counts.records) rechecks.at(-1)![1] = memory().peak; },
     verified(since: number, members: number, bytes: number) {
       counts.members = members; counts.verifiedBytes = bytes;
       end("verify", since);
@@ -41,7 +46,7 @@ function observeProof(mode: Mode) {
       if (!digest) end("replay", replay);
       // Live-only positive control: add the same full digest to the same
       // projection, after applying every row. Never omit a frozen comparison.
-      if (mode === "extra-digest") {
+      if (mode === "extra-digest" || mode === "open-digest") {
         const since = start();
         digest = projection.digest();
         end("validation", since);
@@ -57,8 +62,9 @@ function observeProof(mode: Mode) {
         source = parts.join(code + "\n" + needle);
       };
       if (path.endsWith("checkpoint-storage.ts")) {
-        before("const stamps: unknown[] = [];", "const verifyStart = globalThis.__proof.start();");
+        before("const stamps: unknown[] = [];", "const verifyStart = globalThis.__proof.verify();");
         before("archiveProof = key;", "globalThis.__proof.verified(verifyStart, members, bytes);");
+        before("return sha(Buffer.from(key));", "globalThis.__proof.checked();");
       } else {
         before("let start = 0;", "globalThis.__proof.chunk(bytes.length);");
         before("const archive = replayArchive(", "globalThis.__proof.replay();");
@@ -69,7 +75,7 @@ function observeProof(mode: Mode) {
       return { contents: source, loader: "ts" };
     });
   } });
-  return { start, end, phases, counts, digest: () => digest };
+  return { start, end, phases, counts, rechecks, digest: () => digest };
 }
 
 async function traceConstruct(mode: Mode, home: string) {
@@ -88,7 +94,7 @@ async function traceConstruct(mode: Mode, home: string) {
     resolvePlacementWindow(home, hash);
     probe.end("window", since);
   } else {
-    if (mode !== "open") {
+    if (mode === "anchors" || mode === "extra-digest") {
       const since = probe.start();
       readPlacementWriterJournalAnchors(home, hash);
       probe.end("anchors", since);
@@ -97,17 +103,17 @@ async function traceConstruct(mode: Mode, home: string) {
       const since = probe.start();
       const store = openExistingShardStore({ memoryDir: home, project, deferPromotions: true });
       if (!store) throw Error("synthetic shard missing");
-      try { probe.end(mode === "open" ? "coldOpen" : "warmOpen", since); }
+      try { probe.end(mode === "anchors" ? "warmOpen" : "coldOpen", since); }
       finally { store.close(); }
     }
   }
-  return { initial, phases: probe.phases, counts: probe.counts, digest: probe.digest() };
+  return { initial, phases: probe.phases, counts: probe.counts, rechecks: probe.rechecks, digest: probe.digest() };
 }
 
 if (import.meta.main) {
   const root = process.env.HOME, mode = process.argv[2];
   if (!root?.includes("/amem-search-r3-870-") || process.env.TMPDIR !== root || process.cwd() !== join(root, "project")
-    || process.env.AMEM_HOME !== join(root, "memory") || !["window", "anchors", "open", "extra-digest"].includes(mode ?? ""))
+    || process.env.AMEM_HOME !== join(root, "memory") || !["window", "anchors", "open", "extra-digest", "open-digest"].includes(mode ?? ""))
     throw Error("use the isolated --construct-phases driver");
   console.log(JSON.stringify(await traceConstruct(mode as Mode, process.env.AMEM_HOME)));
 }
@@ -117,7 +123,7 @@ let liveDigest: string | undefined;
 export async function measureConstructPhases(root: string, home: string, cwd: string, stage: string, smoke: boolean) {
   const frozen = stage === "frozen-journal";
   const modes: Mode[] = ["window", "anchors", "open"];
-  if (!frozen) modes.push("extra-digest");
+  if (!frozen) modes.push("extra-digest", "open-digest");
   const env = { HOME: root, AMEM_HOME: home, TMPDIR: root, PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   for (let run = 0; run < (smoke ? 1 : 5); run++) {
     const first = run % modes.length;
@@ -129,8 +135,8 @@ export async function measureConstructPhases(root: string, home: string, cwd: st
       if (!phases.verify || !counts.members || !counts.verifiedBytes || (mode !== "window" &&
         (!phases.replay || counts.chunks !== (smoke ? 2 : 238) || counts.records !== (smoke ? 8 : 14280) || !counts.decodedBytes)))
         throw Error("unexpected construction probe counts");
-      if (mode === "extra-digest") liveDigest ??= digest;
-      if ((mode === "extra-digest" || (frozen && mode !== "window")) && (!phases.validation || !digest || digest !== liveDigest))
+      if (mode.endsWith("-digest")) liveDigest ??= digest;
+      if ((mode.endsWith("-digest") || (frozen && mode !== "window")) && (!phases.validation || !digest || digest !== liveDigest))
         throw Error("synthetic projection validation mismatch");
       const load = Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]);
       if (!Number.isFinite(load)) throw Error("missing Linux load");
