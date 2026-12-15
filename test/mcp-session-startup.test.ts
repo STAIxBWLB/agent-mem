@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { SessionContext } from "@staix/mcp-stdio";
 import { mcpSessionOptions } from "../src/mcp-session.ts";
 import { capacityReport } from "../src/memory/capacity.ts";
-import { readMetrics } from "../src/memory/metrics.ts";
+import { readMetrics, type MetricSample } from "../src/memory/metrics.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { inspectionGit } from "./fakes/sync-placement-inspection.ts";
 
@@ -61,9 +61,12 @@ try {
   await backend.tools.amem_search({query:"preload-probe-empty",limit:1},a);
   postGap=new Uint8Array(2*1024*1024);for(let i=0;i<postGap.length;i+=4096)postGap[i]=1;
   await backend.tools.amem_search({query:"preload-probe-empty",limit:1},a);
-  await Bun.sleep(150);
-  for(let i=0;i<200;i++){await Bun.sleep(5);const rows=readMetrics(${JSON.stringify(home)}).filter(row=>row.kind==="mcp-phase");if(rows.some(row=>row.tool==="preload"))break;}
-  const rows=readMetrics(${JSON.stringify(home)}).filter(row=>row.kind==="mcp-phase");
+  let rows = [];
+  for (let i = 0; i < 200; i++) {
+    await Bun.sleep(5);
+    rows = readMetrics(${JSON.stringify(home)}).filter(row => row.kind === "mcp-phase" || row.kind === "search");
+    if (rows.filter(row => row.kind === "search" && row.tool === "amem_search").length === 2) break;
+  }
   console.log(JSON.stringify({rows}));
 } finally { await backend.close?.(); preGap=undefined; held=undefined; postGap=undefined; }
 `;
@@ -72,21 +75,26 @@ try {
       cwd, env: { ...process.env, HOME: root, AMEM_HOME: home }, stdout: "pipe", stderr: "pipe", timeout: 30_000,
     });
     expect(result.success, result.stderr.toString()).toBe(true);
-    const output = JSON.parse(result.stdout.toString()) as {
-      rows: { tool?: string; at: string; peakRaised?: boolean; rssMB?: number }[];
-    };
-    const preloadRows = output.rows.filter(row => row.tool === "preload");
-    const idleRows = output.rows.filter(row => row.tool === "idle-gap");
+    const output = JSON.parse(result.stdout.toString()) as { rows: MetricSample[] };
+    expect(output.rows.filter(row => row.kind === "search" && row.tool === "amem_search")).toHaveLength(2);
+    const phases = output.rows.filter(row => row.kind === "mcp-phase");
+    const preloadRows = phases.filter(row => row.tool === "preload");
+    const idleRows = phases.filter(row => row.tool === "idle-gap");
     expect(preloadRows).toHaveLength(1);
     expect(preloadRows[0]).toMatchObject({ peakRaised: true });
     expect(idleRows.every(row => row.peakRaised === false), JSON.stringify(output)).toBe(true);
     const preload = preloadRows[0]!;
     const preloadIndex = output.rows.indexOf(preload);
-    const before = output.rows.slice(0, preloadIndex).filter(row => row.tool === "idle-gap");
-    const after = output.rows.slice(preloadIndex + 1).filter(row => row.tool === "idle-gap");
+    const before = output.rows.slice(0, preloadIndex).filter(row => row.kind === "mcp-phase" && row.tool === "idle-gap");
     expect(before.length, JSON.stringify(output)).toBeGreaterThan(0);
     expect(preload.rssMB! - Math.max(...before.map(row => row.rssMB ?? 0))).toBeGreaterThanOrEqual(32);
-    const highestAfter = Math.max(preload.rssMB!, ...after.map(row => row.rssMB ?? preload.rssMB!));
-    expect(highestAfter - preload.rssMB!).toBeLessThanOrEqual(8);
+    // The lifetime peak includes construction and the first search. Charge only the rise in each later gap.
+    let highest = 0;
+    for (const [index, row] of output.rows.entries()) {
+      if (index > preloadIndex && row.kind === "mcp-phase" && row.tool === "idle-gap") {
+        expect(row.rssMB! - highest, JSON.stringify(output)).toBeLessThanOrEqual(8);
+      }
+      highest = Math.max(highest, row.rssMB ?? 0);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 }, 45_000);
