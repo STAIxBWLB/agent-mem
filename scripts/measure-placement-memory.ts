@@ -3,8 +3,8 @@
  *
  *   bun scripts/measure-placement-memory.ts --matrix [--runs 3] [--scenario <name>[,<name>]] [--no-sample] [--sample-ms 50]
  *
- * The orchestrator builds each scenario's fixture once in its own process (`--prepare`), copies it per run, and measures
- * every pass in a fresh child (`--child`): first publication, unchanged second pass, then one small update (the update
+ * For every run the orchestrator builds a new fixture in its own process (`--prepare`; a placement home binds its own
+ * path, so a prepared home cannot be copied), then measures every pass in a fresh child (`--child`): first publication, unchanged second pass, then one small update (the update
  * note is appended by a separate fixture child). The fixture builder and an earlier pass therefore cannot set a measured
  * child's process peak. A child prints one content-free JSON line: counts, bytes, wall time, readings and outcomes.
  *
@@ -135,8 +135,14 @@ async function child(root: string, pass: string) {
  * carry each fixture home's own machine identity and timestamps, so runs compare by record counts and layout, not bytes.
  */
 function remoteDigest(remote: string): string {
-  const git = (...args: string[]) => spawnSync("git", ["-C", remote, ...args], { encoding: "utf8", maxBuffer: 1 << 30 }).stdout;
+  // Any failed git inspection throws, so the run records a failure instead of comparing an empty summary.
+  const git = (...args: string[]) => {
+    const out = spawnSync("git", ["-C", remote, ...args], { encoding: "utf8", maxBuffer: 1 << 30 });
+    if (out.status !== 0 || out.error) throw Error(`remote inspection failed: git ${args[0]} exited ${out.status}`);
+    return out.stdout;
+  };
   const refs = git("for-each-ref", "--format=%(refname)").trim().split("\n").filter(Boolean);
+  if (!refs.length) throw Error("remote inspection found no published ref");
   const counts = refs.map(ref => git("ls-tree", "-r", "--name-only", ref).trim().split("\n").filter(path => path.startsWith("rows/"))
     .reduce((sum, path) => sum + git("show", `${ref}:${path}`).split("\n").filter(Boolean).length, 0)).sort((x, y) => x - y);
   return `${refs.length}refs:${counts.join(",")}`;
@@ -162,16 +168,18 @@ function matrix() {
         const root = realPathTmp(`amem-925-run-`);
         try {
           const prepared = run(["--prepare", root, "--shape", JSON.stringify(shape)]);
-          const first = run(["--child", root, "--pass", "first", ...extra]); const digest = remoteDigest(join(root, "remote.git")); digests.push(digest);
+          const first = run(["--child", root, "--pass", "first", ...extra]); const digest = remoteDigest(join(root, "remote.git"));
           const unchanged = run(["--child", root, "--pass", "no-change", ...extra]); const unchangedDigest = remoteDigest(join(root, "remote.git"));
           run(["--update", root]);
-          const update = run(["--child", root, "--pass", "update", ...extra]);
+          const update = run(["--child", root, "--pass", "update", ...extra]); const finalDigest = remoteDigest(join(root, "remote.git"));
           const checks = { firstOk: first.ok && first.realms === expected && (first.outcomes.committed ?? 0) === expected,
             unchangedOk: unchanged.ok && (unchanged.outcomes.committed ?? 0) === 0 && unchangedDigest === digest,
             // One appended note republishes its project realm; the user realm was observed to republish with it (2 committed).
-            updateOk: update.ok && [1, 2].includes(update.outcomes.committed ?? 0) && (update.outcomes["not-needed"] ?? 0) === expected - (update.outcomes.committed ?? 0) };
+            updateOk: update.ok && [1, 2].includes(update.outcomes.committed ?? 0) && (update.outcomes["not-needed"] ?? 0) === expected - (update.outcomes.committed ?? 0) && finalDigest !== digest };
+          // Final records are the remote after the update pass; equivalence across runs compares these, from passing runs only.
+          if (checks.firstOk && checks.unchangedOk && checks.updateOk) digests.push(finalDigest);
           for (const pass of [first, unchanged, update]) console.log(JSON.stringify({ scenario: name, run: i + 1, rows: prepared.rows, sourceBytes: prepared.sourceBytes, expectedRealms: expected, ...pass }));
-          console.log(JSON.stringify({ scenario: name, run: i + 1, checks, remoteDigest: digest }));
+          console.log(JSON.stringify({ scenario: name, run: i + 1, checks, firstDigest: digest, finalDigest }));
         } catch (error) { console.log(JSON.stringify({ scenario: name, run: i + 1, failure: error instanceof Error ? error.message : String(error) })); }
         finally { rmSync(root, { recursive: true, force: true }); }
       }
