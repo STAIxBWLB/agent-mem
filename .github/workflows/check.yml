@@ -87,20 +87,22 @@ jobs:
           key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
-      # Whole-file milliseconds from a dgx02 Linux full-suite run, balancing four shards on both OSes (#402).
+      # Whole-file milliseconds from a dgx02 Linux full-suite run, balancing the Ubuntu and macOS shard totals declared below (4 and 8 since #950, #402).
       # ponytail: one weight set serves both layouts and new files use Bun's median; split per OS if a shard drifts past 1.5x the mean.
       # Refresh on dgx02: bun test --timings=test/ci-timings.json --update-timings
       - run: bun test --timeout 20000 --shard=${{ matrix.shard }}/${{ matrix.total }} --timings=test/ci-timings.json
   test-macos:
     needs: decision
     if: needs.decision.outputs.run_full != 'false' && needs.decision.outputs.macos_deferred != 'true'
+    # #950: on 4 shards the slowest macOS shard took 1626-1800 s against this 30-minute timeout and was cancelled at 1800 s.
+    # 8 shards target at least 25% headroom (each shard under 1350 s); the timeout is not raised. scripts/ci-scope.ts reads this total.
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest]
-        shard: [1, 2, 3, 4]
-        total: [4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        total: [8]
     runs-on: ${{ matrix.os }}
     steps: *test-steps
   measure:
