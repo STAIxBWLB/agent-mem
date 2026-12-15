@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- Read-only ID lookup now verifies up to 32 MiB per source. `amem show --json --read-only` gives each project, alias and user profile a separate allowance. Both readers still verify the entire indexed prefix. At 80% of the limit, `amem doctor` reports `attention` for `curatedLookup` and the overall report. A separate warning identifies estimates above the limit, where lookups may be incomplete. Refs #921.
+
 ## 0.62.1
 
 ### Performance

@@ -357,16 +357,15 @@ function cachedGit(cache: string, args: string[], allowMissing = false): Buffer 
   if (run.error || run.signal || run.status !== 0) { if (allowMissing && !run.error && !run.signal && run.status === 1) return undefined; failure(); }
   return run.stdout;
 }
-/** Last explicitly fetched legacy main, not a claim about the current remote state. Never fetches or writes. */
-function head(homeM: string, generation: string, maximumArchiveBytes?: number, maximumArchiveSegments?: number): string | undefined {
+/** Validated metadata of the last explicitly fetched legacy main. Never fetches, writes or opens a segment. */
+export function activeLegacyArchive(homeM: string, generation: string, maximumArchiveBytes?: number, maximumArchiveSegments?: number): LegacyArchive | undefined {
   const root = realPath(homeM); directory(root);
   const dir = fixedGeneration(root, generation);
   if (!directory(dir, true)) return undefined;
   const active = readProfileJSON(join(dir, "bridge-snapshot.json"), 4096) as { schema?: unknown; generation?: unknown; commit?: unknown } | undefined;
   if (!active) return undefined;
   if (active.schema !== "agent-mem.legacy-head/v1" || active.generation !== generation || typeof active.commit !== "string" || !commitId(active.commit)) failure();
-  archived(root, generation, active.commit, maximumArchiveBytes, maximumArchiveSegments);
-  return active.commit;
+  return archived(root, generation, active.commit, maximumArchiveBytes, maximumArchiveSegments);
 }
 
 
@@ -382,7 +381,7 @@ export function inspectLegacySnapshot(homeM: string, options: LegacySnapshotOpti
   return snapshot(homeM, options, inspect);
 }
 export function legacyHead(homeM: string, generation: string, maximumArchiveBytes?: number, maximumArchiveSegments?: number): string | undefined {
-  try { return head(homeM, generation, maximumArchiveBytes, maximumArchiveSegments); } catch (error) { if (error instanceof SegmentReadBudgetError) throw error; return failure(); }
+  try { return activeLegacyArchive(homeM, generation, maximumArchiveBytes, maximumArchiveSegments)?.commit; } catch (error) { if (error instanceof SegmentReadBudgetError) throw error; return failure(); }
 }
 
 
