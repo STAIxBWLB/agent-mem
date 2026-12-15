@@ -33,6 +33,15 @@ function cacheNames(dir: string, hasTime: () => boolean, cleanup?: Stats): strin
   } finally { scan.closeSync(); }
 }
 
+// A non-maintaining miss and the post-reservation check only need a count.
+function fits(dir: string, limit: number, hasTime: () => boolean): boolean {
+  const scan = opendirSync(dir);
+  try {
+    for (let i = 0; i <= limit && hasTime(); i++) if (!scan.readSync()) return true;
+    return false;
+  } finally { scan.closeSync(); }
+}
+
 function inspectBindings(dir: string, names: string[], hasTime: () => boolean) {
   let victim: { file: string; stat: Stats; missing: boolean } | undefined;
   let missingCwds = 0, complete = names.length <= CACHE_CWDS;
@@ -83,17 +92,17 @@ export function publish(dir: string, file: string, text: string, maintain: boole
   const prior = lstatSync(file, { throwIfNoEntry: false });
   // A refresh also replaces a name. Never overwrite a link or an unrelated file.
   if (prior && !readHookProjectBinding(file)) return;
-  if (maintain || !prior) {
-    const names = cacheNames(dir, hasTime, maintain ? stat : undefined);
+  if (maintain) {
+    const names = cacheNames(dir, hasTime, stat);
     if (!names) return;
     if (!prior && names.length >= CACHE_CWDS) {
-      if (!maintain || names.length !== CACHE_CWDS) return;
+      if (names.length !== CACHE_CWDS) return;
       const { complete, victim } = inspectBindings(dir, names, hasTime);
       if (!complete || !victim || !hasTime() || !sameDirectory(dir, stat)
         || !unchangedCacheEntry(victim.file, victim.stat) || !hasTime()) return;
       unlinkSync(victim.file);
     }
-  }
+  } else if (!prior && !fits(dir, CACHE_CWDS - 1, hasTime)) return;
   if (!hasTime() || !sameDirectory(dir, stat)) return;
   const temporary = join(dir, `.${basename(file, ".json")}-${randomBytes(12).toString("hex")}`);
   const fd = openSync(temporary, "wx", 0o600);
@@ -101,10 +110,7 @@ export function publish(dir: string, file: string, text: string, maintain: boole
   try {
     writeFileSync(fd, text);
     // Recount after reserving our slot. A competing writer can have taken the vacancy.
-    if (!prior) {
-      const reserved = cacheNames(dir, hasTime);
-      if (!reserved || reserved.length > CACHE_CWDS) return;
-    }
+    if (!prior && !fits(dir, CACHE_CWDS, hasTime)) return;
     if (!hasTime() || !sameDirectory(dir, stat) || !unchangedCacheEntry(temporary, fstatSync(fd))) return;
     if (prior ? !unchangedCacheEntry(file, prior) : lstatSync(file, { throwIfNoEntry: false })) return;
     renameSync(temporary, file);

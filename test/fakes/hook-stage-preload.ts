@@ -32,10 +32,12 @@ export const hookStageAnchors = {
     ["project-validity-done", "const dir = join(base"],
     ["project-completion-start", "const currentValidity = hookCaptureScope"],
     ["project-completion-read-done", "if (currentValidity !== validity"],
-    ["cache-maintenance-start", "const scan = opendirSync(dir);"],
-    ["cache-publication-start", "const text = JSON.stringify(value);"],
     ["project-cache-hit", "return cached.project;"],
     ["project-cache-miss", "const project = memoryProjectKey"],
+  ],
+  "src/hook-project-cache.ts": [
+    ["cache-maintenance-start", "const names = cacheNames(dir, hasTime, stat);"],
+    ["cache-publication-start", "const temporary = join(dir,"],
   ],
   "src/session-brief.ts": [
     ["work-store-start", "const work = openWorkListStoreIfPresent({ base: measured?.workBase ?? base, project, aliases, policy: screen, ...(options.nativeSession ? { busyTimeoutMs: 0, timeRemaining: options.timeRemaining } : {}) });"],
@@ -83,7 +85,7 @@ const child=process.argv[1]===${JSON.stringify(worker)},file=${JSON.stringify(tr
 const samples=[];const note=(stage)=>{if(samples.length>=256)throw new Error('diagnostic sample bound');samples.push({child,stage,at:performance.timeOrigin+performance.now()});};
 process.on('exit',()=>appendFileSync(file,samples.map(row=>JSON.stringify(row)).join('\\n')+'\\n'));
 globalThis.__amemHookStage=note;
-Bun.plugin({name:'hook-stage-markers',setup(b){b.onLoad({filter:/(session-brief-worker|hook-project|session-brief|hooks|hook-native)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
+Bun.plugin({name:'hook-stage-markers',setup(b){b.onLoad({filter:/(session-brief-worker|hook-project|hook-project-cache|session-brief|hooks|hook-native)\\.ts$|[/]bin[/]amem\\.js$/},({path})=>{
  const file=path.endsWith('/bin/amem.js')?'bin/amem.js':'src/'+path.slice(path.lastIndexOf('/')+1);
  let contents;
  try { contents=instrumentHookStageSource(file,readFileSync(path,'utf8')); }
