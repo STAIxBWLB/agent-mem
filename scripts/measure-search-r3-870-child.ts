@@ -1,11 +1,11 @@
 // Fixture coordinator for --history and opt-in capture timing for #924.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { appendFileSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { legacyEntries, SegmentReader } from "../src/memory/bridge.ts";
+import { checkedEntry, completeLines, SegmentReader } from "../src/memory/bridge.ts";
 import { GenerationIndex } from "../src/memory/generation-index.ts";
 import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -322,7 +322,7 @@ export async function measureCatchUp(root: string, home: string, project: string
 }
 
 // Independent note-only control. Retain the same SegmentReader and captured
-// bytes, do the tagged line validation and canonicalization, never open SQLite.
+// bytes, run the candidate's line validation and canonicalization without SQLite.
 export function traceDecode(home: string, project: string, user: boolean) {
   const dir = user ? join(home, "user") : shardDir(home, project);
   const reader = new SegmentReader(), peak = () => processPeakRssKB()! / 1024;
@@ -335,11 +335,10 @@ export function traceDecode(home: string, project: string, user: boolean) {
   let rows = 0, bytes = 0;
   for (const segment of segments) {
     bytes += segment.bytes.length;
-    for (const line of segment.bytes.toString("utf8").split("\n").filter(Boolean)) {
-      if (JSON.parse(line).op !== "note") throw Error("expected synthetic notes");
-      const data = Buffer.from(line + "\n"), hash = createHash("sha256").update(data).digest("hex");
-      const row = legacyEntries([{ ...segment, bytes: data, offset: data.length, hash }], { strict: true })[0];
-      if (!row || canonicalJSON(row) !== line) throw Error("invalid fixture note");
+    for (const raw of completeLines(segment.bytes)) {
+      if (!raw.length) continue;
+      const line = raw.toString("utf8"), row = checkedEntry(JSON.parse(line));
+      if (row.op !== "note" || canonicalJSON(row) !== line) throw Error("invalid fixture note");
       rows++;
     }
   }
@@ -353,7 +352,6 @@ export function traceDecode(home: string, project: string, user: boolean) {
 // Diagnostic arm only. Preload before the shared child's static imports. Keep
 // every read, validation and write, and fail if a timing anchor changes.
 export function traceCatchUp(root: string) {
-  const lines = 'segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0))).toString("utf8").split("\\n").filter(Boolean)';
   const edits = [
     ["try { input = this.capture(reader); }", `try {
       const initial = probe.memory(), start = performance.now();
@@ -362,10 +360,7 @@ export function traceCatchUp(root: string) {
       const bytes = input.segments.reduce((n, s) => n + s.bytes.length, 0);
       if (bytes) Object.assign(probe.data, { initial, readMs, bytes, read: probe.memory() });
     }`],
-    [`for (const line of ${lines}) {`, `const split = performance.now(), lines = ${lines};
-      probe.data.splitMs += performance.now() - split;
-      if (lines.length) probe.observe("split");
-      for (const line of lines) { const decode = performance.now();`],
+    ['const line = raw.toString("utf8");', 'const decode = performance.now(), line = raw.toString("utf8");'],
     ["const canonical = canonicalJSON(row), old =", `const canonical = canonicalJSON(row);
       probe.data.decodeMs += performance.now() - decode;
       if (probe.data.rows % 512 === 0) probe.observe("decode");
@@ -387,15 +382,21 @@ export function traceCatchUp(root: string) {
   ];
   const store = [
     ["if (inserted && !this.rebuildingSearch && !this.recapScratch) this.searchIndex.addCurated(",
-      "const ftsStart = performance.now(); if (inserted && !this.rebuildingSearch && !this.recapScratch) this.searchIndex.addCurated("],
-    ["for (const node of e.about)", "probe.data.ftsMs += performance.now() - ftsStart; for (const node of e.about)"],
+      `const beforeFts = probe.data.rows % 512 === 0 ? probe.memory() : undefined;
+      const ftsStart = performance.now(); if (inserted && !this.rebuildingSearch && !this.recapScratch) this.searchIndex.addCurated(`],
+    ["for (const node of e.about)", `probe.data.ftsMs += performance.now() - ftsStart;
+      if (beforeFts) {
+        const after = probe.memory();
+        probe.data.maxFtsRise = Math.max(probe.data.maxFtsRise, after.peak - beforeFts.peak);
+      }
+      for (const node of e.about)`],
   ];
   put(join(root, "catch-up-probe.ts"), `
     import { readFileSync, writeFileSync } from "node:fs";
     const root = ${JSON.stringify(root)};
     if (process.env.HOME !== root || process.env.AMEM_HOME !== root + "/memory" || process.env.TMPDIR !== root)
       throw Error("catch-up probe needs the isolated benchmark home");
-    const data = { rows: 0, splitMs: 0, decodeMs: 0, applyMs: 0, ftsMs: 0 };
+    const data = { rows: 0, decodeMs: 0, applyMs: 0, ftsMs: 0, maxFtsRise: 0 };
     function memory() {
       const status = readFileSync("/proc/self/status", "utf8");
       const peak = Number(/^VmHWM:\\s+(\\d+)/m.exec(status)?.[1]) / 1024;
