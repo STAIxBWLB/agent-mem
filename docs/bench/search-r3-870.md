@@ -525,6 +525,73 @@ A separate `--catch-up-detail` run used the candidate's line decoder and sampled
 
 Both project traces crossed the limit during the snapshot. Both user traces were already above it during application, so removing the snapshot increase alone would leave the user overage. The experiment stopped here. The production changes in `e19b241` and `19cb9d2` were reverted. The benchmark's decoder and timing hooks again follow the original reader.
 
+### What survives a large refresh (#923)
+
+**The reader holds two copies of the new bytes. The snapshot briefly adds two more representations.** After application, none of the decoded note objects survived collection. The largest RSS increase happened even in a decoder without SQLite. In the parked 36-file user case, RSS reached 221.20 MiB after collection and fell to 99.40 MiB after a 200 ms wait and another collection, while both input buffers were still live. The 200 MiB goal remains open.
+
+On 2026-12-15 the [retention runs](search-923.json) used the same synthetic project and user suffixes on one Linux x86_64 host with Bun 1.4.4 and `--smol`. Main was the 0.62.2 source at `ee056d0`. Parked was the withdrawn candidate at `894ff91`. Each layout used a fresh fixture and one child per control per scope. The one-minute load ranged from 1.53 to 1.92. The data includes a separate exploratory 36-file run before adding the isolation controls, excluded from these tables.
+
+These are diagnostic samples. The preload counts allocations and checks references during the ordinary refresh. It leaves the transaction, validation, FTS writes and reduction in place. Each boundary releases the synchronous job's weak-reference protections and calls JavaScriptCore's `gcAndSweep()`. The tables report post-collection live heap (`heapStats().heapSize`, including external string and buffer storage) and current Linux `VmRSS` in MiB. Forced collections, probes and waiting change the timing and reuse of memory. Use the earlier uninstrumented pairs for the budget decision.
+
+#### Decoding without SQLite
+
+To measure a decoded row, the decoder child first finishes its normal scan. It then parses all the same lines again, keeps one array of rows, collects, drops the array elements and collects again. The difference includes the row objects, arrays and their strings. Across both layouts and runtimes the project set occupied 18.07 MiB for 7,865 rows (2,409 bytes per row vs 2,420 raw including newline). The user set occupied 24.74 MiB for 10,780 rows (2,406 vs 2,420 bytes). The note text alone accounted for 16.06 and 22.02 MiB of UTF-8 payload. These synthetic notes contain long ASCII text.
+
+The first six columns give independent RSS changes from capture to the end of each scan. Text decodes individual lines. Parse adds `JSON.parse`. Hash computes SHA-256 on the decoded line without parsing it. Serialize and ID each start from Parse and call `generation.ts:canonicalJSON` on the row or `store.ts:entryId` on its body, respectively. Full follows the matching runtime's decode and validation path. The last three columns show the full decoder's heap increase and absolute RSS immediately and after the wait, before calibration.
+
+| Runtime / scope / files | Text | Parse | Hash | Serialize | ID | Full | Heap rise | RSS | RSS after 200 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| main / project / 36 | 21.67 | 46.99 | 48.14 | 99.39 | 96.11 | 99.31 | 0.28 | 189.64 | 94.80 |
+| main / user / 36 | 32.68 | 63.19 | 64.57 | 123.10 | 126.21 | 117.36 | 0.28 | 230.53 | 105.96 |
+| main / project / 1 | 23.13 | 33.61 | 35.45 | 86.22 | 83.86 | 101.23 | 0.29 | 192.39 | 84.20 |
+| main / user / 1 | 12.94 | 44.26 | 44.18 | 113.15 | 109.66 | 133.39 | 0.29 | 243.73 | 102.25 |
+| parked / project / 36 | 23.54 | 46.79 | 48.71 | 99.38 | 97.04 | 102.77 | 0.20 | 177.36 | 85.55 |
+| parked / user / 36 | 32.81 | 62.95 | 65.05 | 134.38 | 127.54 | 132.55 | 0.20 | 221.20 | 99.40 |
+| parked / project / 1 | 24.09 | 47.96 | 49.37 | 102.57 | 98.80 | 101.85 | 0.20 | 174.48 | 82.71 |
+| parked / user / 1 | 33.99 | 63.54 | 66.61 | 134.09 | 129.60 | 132.89 | 0.20 | 219.67 | 97.13 |
+
+For the parked 36-file user input, parsing raised RSS by 62.95 MiB. Serializing the parsed rows reproduced 134.38 MiB of growth and recomputing their IDs reproduced 127.54 MiB. Either path alone approached the full decoder's 132.55 MiB increase. They share work and those numbers cannot be added. Only 0.20 MiB of extra live heap remained. The controls locate transient pressure in canonical string construction and ID verification, but do not identify which native allocator or runtime pages stayed resident. The same samples show why collecting garbage synchronously does not guarantee a lower peak.
+
+#### Application, snapshot and reduction
+
+The first table gives absolute live heap by stage. SQL is just after `.all()`. Overlap is the last `.map()` callback with the input array and parsed rows present. Sources is inside the reducer with its map live. Settled is 200 ms after the first empty search, before the shared session closes.
+
+| Runtime / scope / files | Captured | Applied | SQL | Overlap | Snapshot | Sources | Reduced | Settled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| main / project / 36 | 39.81 | 41.21 | 60.06 | 78.61 | 59.80 | 60.44 | 60.44 | 22.98 |
+| main / user / 36 | 53.11 | 54.06 | 79.84 | 105.27 | 79.51 | 80.13 | 79.50 | 29.29 |
+| main / project / 1 | 39.69 | 41.10 | 59.95 | 78.48 | 59.67 | 60.31 | 60.31 | 22.82 |
+| main / user / 1 | 52.99 | 54.01 | 79.80 | 105.20 | 79.45 | 80.06 | 79.43 | 29.21 |
+| parked / project / 36 | 39.88 | 41.20 | 60.05 | 78.60 | 59.79 | 60.43 | 60.44 | 23.00 |
+| parked / user / 36 | 53.18 | 54.05 | 79.84 | 105.26 | 79.51 | 80.12 | 79.50 | 29.29 |
+| parked / project / 1 | 39.76 | 41.09 | 59.93 | 78.47 | 59.66 | 60.30 | 60.30 | 22.82 |
+| parked / user / 1 | 53.06 | 53.93 | 79.71 | 105.11 | 79.36 | 79.97 | 79.35 | 29.17 |
+
+Current RSS at the same boundaries shows where resident memory diverged from live heap.
+
+| Runtime / scope / files | Captured | Applied | Overlap | Snapshot | Sources | Settled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| main / project / 36 | 105.43 | 196.95 | 197.91 | 197.95 | 239.59 | 125.26 |
+| main / user / 36 | 127.28 | 249.13 | 249.64 | 249.71 | 286.06 | 113.04 |
+| main / project / 1 | 107.12 | 210.34 | 211.39 | 211.50 | 231.64 | 123.04 |
+| main / user / 1 | 124.67 | 261.34 | 261.70 | 261.82 | 290.45 | 112.95 |
+| parked / project / 36 | 89.11 | 192.72 | 193.45 | 193.58 | 230.89 | 123.95 |
+| parked / user / 36 | 100.04 | 237.34 | 238.91 | 238.96 | 290.85 | 114.04 |
+| parked / project / 1 | 88.70 | 191.56 | 192.35 | 192.40 | 230.90 | 122.43 |
+| parked / user / 1 | 99.62 | 236.43 | 237.10 | 237.17 | 290.40 | 112.25 |
+
+- **Capture.** `bridge.ts:SegmentReader.read` retains a private prefix cache and returns a separate suffix to `generation-index.ts:GenerationIndex.capture`. The probe counted distinct backing buffers. With all-new files each copy held 18.15 MiB for project or 24.88 MiB for user (36.31 or 49.75 MiB together). After the search the sampled prefix was still live in all eight runs. The sampled suffix was gone.
+- **Apply.** The probe watched every row parsed in `generation-index.ts:GenerationIndex.index`, every additional validated object returned by `bridge.ts:legacyEntries` on main, and every row parsed by `store.ts:MemoryStore.apply`. All weak references cleared before the snapshot. The parked decoder validated the original object. After removing the probe's weak references, the heap increase over capture was 0.87 to 1.41 MiB. The `touched` set held 7,865 or 10,780 IDs (0.24 or 0.33 MiB of ID text). The original input buffers dominated. The parent checked both the derived entry count and FTS reference count after close.
+- **Snapshot.** `generation-index.ts:GenerationIndex.snapshot(false)` reads every canonical line from SQLite's `generation_rows`, including one seed row. The query copied 18.15 or 24.87 MiB of line text into JS. The SQL result added 18.84 to 18.85 or 25.78 to 25.79 MiB of live heap. Mapping it into fresh parsed entries and placement wrappers brought the increase over applied to 37.38 to 37.40 or 51.19 to 51.21 MiB. After return, the parsed snapshot still held about 18.6 or 25.4 MiB above applied. There were no explicit expiries.
+- **Reduction.** More than 64 touched IDs forced a proof check through `GenerationIndex.foreignBatchSatisfied`. Even with zero prune rows, `prune.ts:reducePruneRows` called `sources` to validate every identity. All 7,866 or 10,781 map values were the exact snapshot wrappers. The map stage added only 0.61 to 0.64 MiB of live heap. RSS still rose by 51.88 MiB at this step in the parked 36-file user run. The probe found no second set of copied note objects here. Neither the SQL array nor the snapshot array survived until the settled reading.
+
+#### Bounded designs for review
+
+The estimates below describe live storage that could be avoided on these inputs. A smaller live heap may reuse resident pages without lowering the process peak. In particular, the user decoder already crosses the target on its own.
+
+- **Cap cached prefixes first.** Give each `SegmentReader` a 1 MiB total prefix payload budget. On a miss, verify the entire previous prefix against its checkpoint by hashing again. Keep the independent suffix, second read, stamp and file identity checks, and the existing byte accounting. At the cap this would save about 17.15 MiB for project or 23.88 MiB for user while applying and after the search, at the cost of extra hashing on later appends. Leave the transaction unchanged. Test eviction followed by rewrite, shrink, append, interruption and full rebuild equality.
+- **Stream the refresh-only proof.** Within the same transaction, validate every source row in order with a cursor. Use indexed target and basis lookups for each prune instead of building a public snapshot and a second lookup map. Preserve duplicate and public-witness rules, identity checks even with no prunes, pending and invalid results, foreign replay and atomic replacement of targets. Leave public snapshots and full-prefix capture intact. On this fixture the potential saving is about 37 or 51 MiB at overlap and about 19 or 26 MiB during reduction, less cursor and proof scratch space. These are different moments. Compare every derived table with rebuild and interrupt both the scan and target replacement to verify rollback.
+
 ## Capture-size fixture
 
 On 2026-12-14 the original capture-size fixture on a Linux host did not reproduce the **200 MiB** R3 overage in #870. Its 36 searches did not cover construction on a home with long placement history. The largest observed peak was **117.97 MiB** on the third selective call in the shared process without contention. The call raised the peak with no shared-window flag. The largest fresh stdio reading was 116.82 MiB at search completion and 116.86 MiB after the response. The macOS observations in #870 remain unexplained by this run.
@@ -913,6 +980,8 @@ For the #923 baseline, replay `--curated-probe` with the release scripts. Use th
 
 For the #923 candidate run, use the tagged runtime in `main` and the runtime from `894ff91` in `head`. Copy both `scripts/measure-search-r3-870*.ts` files and the inspection helper from `894ff91` into both packages. Run `--paired-catch-up ../main` without tracing from `head`. Run `--catch-up-detail` separately from `head`. For both the baseline and candidate repeat each new command with `--single` for the one-file fixture.
 
+For the #923 retention controls, prepare private packages from `ee056d0` and `894ff91` using the same layout. Verify each source tree against `retention.main.srcTree` or `retention.parked.srcTree` in [the JSON](search-923.json). Give each package both benchmark scripts and the inspection helper from `c5018321904dcb65d37eaf84bfa8c2b97e191096`. Set `AMEM_BENCH_COMMIT` to that full driver ID. Run `--catch-up-detail --retention` once per package and repeat with `--single`. Each command prints the controls and full trace in execution order. The nested `retention.live` readings are in bytes. Subtract unrounded readings before converting to MiB.
+
 The data preserves the IDs used for measurement. After the rebase onto #937, the corresponding revisions for `e078a86`, `204fe64`, `2b1dd29` and `3c162ef` are `8d15cd3`, `0f9c737`, `c1400b2` and `4b20c83` respectively. Their benchmark scripts and measured source trees are identical to the originals. When reproducing from a rebased revision, record the ID actually used.
 
 After `bun install --frozen-lockfile`, run one command at a time.
@@ -931,6 +1000,7 @@ After `bun install --frozen-lockfile`, run one command at a time.
 | `bun scripts/measure-search-r3-870.ts --curated-probe` | Full curated logs with small capture and no long history, synchronous method probes and, on the second pass, single-row increments |
 | `bun scripts/measure-search-r3-870.ts --paired-catch-up ../main --trace` | Five fresh pairs per case, tagging only the head arm's large refreshes for phase timing (#923) |
 | `bun scripts/measure-search-r3-870.ts --catch-up-detail` | Independent decoder and instrumented validation boundaries on the matching runtime (#923) |
+| `bun scripts/measure-search-r3-870.ts --catch-up-detail --retention` | Isolated decoder controls, calibrated row size and live objects during refresh (#923) |
 | `bun scripts/measure-search-r3-870.ts --paired-catch-up ../main` | Five uninstrumented release and candidate pairs per case (#923) |
 
 Adding `--smoke` to the capture or history command selects a small functional check. The history output prints one JSON object per line. Phase tuples give the name, wall ms, peak MiB, peak-raised flag and shared-window flag, in that order.
