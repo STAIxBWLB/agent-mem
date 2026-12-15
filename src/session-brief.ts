@@ -302,37 +302,47 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       captureFailed = true;
     }
     if (options.transcript && (options.transcript.source === "startup" || options.transcript.source === "compact")) {
-      const scanStarted = performance.now(), scanEnd = scanStarted + 30;
-      const remainingScan = () => Math.min(options.timeRemaining?.() ?? 1000, scanEnd - performance.now());
+      // Leave 5 ms of the handler for final checks and output. Inside the 30 ms cap,
+      // keep 2 ms to screen and merge verified rows and 3 ms before that for cheap siblings.
+      const scanEnd = performance.now() + 30;
+      const remainingScan = () => Math.min((options.timeRemaining?.() ?? 1000) - 5, scanEnd - performance.now());
+      const remainingRead = () => remainingScan() - 2;
+      const remainingNative = () => remainingRead() - 3;
       try {
         const { readSiblingRecapTails, SIBLING_RECAP_SCAN_BYTES } = await import("./hook-transcript.ts");
-        const projectChecks = new Map<string, boolean>([[cwd, true]]);
-        const isCurrentProject = async (sourceCwd: string): Promise<boolean> => {
-          if (!project || remainingScan() <= 0) return false;
-          const canonical = realPath(sourceCwd), known = projectChecks.get(canonical);
-          if (known !== undefined) return known;
+        const projectChecks = new Map<string, boolean | undefined>([[cwd, true]]);
+        const isCurrentProject = async (sourceCwd: string): Promise<boolean | undefined> => {
+          if (!project || remainingRead() <= 0) return undefined;
           try {
+            const canonical = realPath(sourceCwd);
+            if (projectChecks.has(canonical)) return projectChecks.get(canonical);
+            if (remainingNative() <= 0) return undefined;
+            projectChecks.set(canonical, undefined); // A failed lookup stays unresolved for this scan.
             const [{ resolveHookProjectAsync }, { hookCaptureScope }] = await Promise.all([import("./hook-project.ts"), import("./hook-spool.ts")]);
+            if (remainingNative() <= 0) return undefined;
             const scope = hookCaptureScope(canonical, base);
-            if (scope === undefined || remainingScan() <= 0) return false;
+            if (scope === undefined || remainingNative() <= 0) return undefined;
             const identityUsage = { rssKB: 0, rawRssKB: 0 };
-            const candidate = resolveAlias(base, await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingScan, prefetch: true }, identityUsage));
-            const matches = candidate === project;
+            const candidate = await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingNative, prefetch: true }, identityUsage);
+            if (remainingNative() <= 0) return undefined;
+            const matches = resolveAlias(base, candidate) === project;
             projectChecks.set(canonical, matches);
             return matches;
-          } catch { projectChecks.set(canonical, false); return false; }
+          } catch { return undefined; }
         };
         const recaps = await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
-          cwd, base, policy: options.policy, timeRemaining: remainingScan, maxFiles: 8, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
+          cwd, base, policy: options.policy, timeRemaining: remainingRead, maxFiles: 8, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
-        for (let index = 0; index < recaps.length && remainingScan() > 0; index++) {
+        for (let index = 0; index < recaps.length; index++) {
+          if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           const recap = recaps[index]!;
           if (known.has(`${recap.session}:${recap.at}`)) continue;
           const excerpt = displayText(recap.excerpt, 480);
           const shown = { data: { event: "Recap", at: recap.at, excerpt: excerpt.text, source: "transcript-tail" }, partial: excerpt.partial };
           if (!await screen(shown.data)) { coverage.capture = "partial"; continue; }
+          if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           summaryCandidates.push({ event: "Recap", session: recap.session, at: recap.at, id: Number.MAX_SAFE_INTEGER - index, prepared: prepare(shown) });
           known.add(`${recap.session}:${recap.at}`);
           coverage.capture = "partial";

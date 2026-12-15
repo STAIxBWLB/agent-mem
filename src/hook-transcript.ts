@@ -188,7 +188,8 @@ export function readSiblingTranscriptInputs(input: unknown, options: SiblingScan
 /** SessionStart's bounded display projection. It reads only transcript tails and never opens or advances a cursor. */
 export async function readSiblingRecapTails(input: unknown, options: {
   cwd: string; base: string; timeRemaining: () => number; screen: (value: unknown) => Promise<boolean>;
-  isCurrentProject: (sourceCwd: string) => Promise<boolean>;
+  /** False is a known mismatch. An unresolved lookup leaves coverage partial. */
+  isCurrentProject: (sourceCwd: string) => Promise<boolean | undefined>;
   maxEntries?: number; maxFiles?: number; maxBytesPerFile?: number; policy?: StandalonePolicyOptions;
   onTruncated?: () => void; listing?: SiblingScanOptions["listing"];
   /** Test seam: mutate a candidate file after its screens and project check, before final byte/identity verification. */
@@ -288,8 +289,11 @@ export async function readSiblingRecapTails(input: unknown, options: {
           const displayAllowed = await options.screen(raw);
           if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
           if (!displayAllowed) continue;
-          const projectAllowed = await options.isCurrentProject(sourceCwd);
+          let projectAllowed: boolean | undefined;
+          try { projectAllowed = await options.isCurrentProject(sourceCwd); }
+          catch { projectAllowed = undefined; }
           if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
+          if (projectAllowed === undefined) { markTruncated(); continue; }
           if (!projectAllowed) continue;
 
           options.afterRead?.();

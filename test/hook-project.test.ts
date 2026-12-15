@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hookFixture, workMarker } from "./fakes/hooks-fixture.ts";
@@ -120,6 +122,134 @@ test("a local key from a symlinked core.worktree is never cached", () => {
   expect(result.exitCode).toBe(0);
   resolveHookProject(binding(f));
   expect(existsSync(join(f.base, "hook-project"))).toBe(false);
+});
+
+function filled(f: ReturnType<typeof fixture>, count = 128) {
+  const dir = join(f.base, "hook-project");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = (cwd: string) => join(dir, createHash("sha256").update(cwd).digest("hex") + ".json");
+  const keys = { schema: "agent-mem.hook-project/v1", project: f.project, scope: "a".repeat(64), validity: "b".repeat(64), binary: "c".repeat(64) };
+  const rows = Array.from({ length: count }, (_, i) => {
+    const cwd = join(f.root, "previous-" + i);
+    mkdirSync(cwd);
+    writeFileSync(file(cwd), JSON.stringify({ ...keys, cwd }), { mode: 0o600 });
+    utimesSync(file(cwd), 100 + i, 100 + i);
+    return { file: file(cwd), cwd };
+  });
+  return { dir, rows, target: file(f.cwd) };
+}
+
+test("#930 maintenance admits a new cwd over a newer missing directory, then serves a verified hit", () => {
+  const f = fixture(), { dir, rows, target } = filled(f), missing = rows[111]!;
+  rmSync(missing.cwd, { recursive: true });
+  expect(resolveHookProject(binding(f))).toBe(f.project);
+  expect(existsSync(target)).toBe(false); // SessionStart has no maintenance budget.
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(readdirSync(dir)).toHaveLength(128);
+  expect(existsSync(missing.file)).toBe(false);
+  expect(existsSync(rows[0]!.file)).toBe(true);
+  expect(JSON.parse(readFileSync(target, "utf8")).cwd).toBe(f.cwd);
+  expect(resolveHookProject({ ...binding(f), maintainCache: true, gitRead() { throw Error("unexpected Git"); } })).toBe(f.project);
+});
+
+test("#930 a full live cache breaks an oldest mtime tie by filename", () => {
+  const f = fixture(), { dir, rows, target } = filled(f);
+  const pair = [rows[0]!.file, rows[1]!.file].sort();
+  for (const file of pair) utimesSync(file, 100, 100);
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(readdirSync(dir)).toHaveLength(128);
+  expect(existsSync(pair[0]!)).toBe(false);
+  expect(existsSync(pair[1]!)).toBe(true);
+  expect(existsSync(target)).toBe(true);
+});
+
+test("#930 full live cache replaces only the oldest valid binding and leaves a fresh publisher alone", () => {
+  const f = fixture(), { dir, rows, target } = filled(f, 127);
+  const temporary = join(dir, "." + "a".repeat(64) + "-" + "b".repeat(24));
+  writeFileSync(temporary, "in progress", { mode: 0o600 });
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(readdirSync(dir)).toHaveLength(128);
+  expect(readFileSync(temporary, "utf8")).toBe("in progress");
+  expect(existsSync(rows[0]!.file)).toBe(false);
+  expect(existsSync(rows[1]!.file)).toBe(true);
+  expect(existsSync(target)).toBe(true);
+});
+
+test("#930 no linked, mismatched, unsafe or unknown entry is an eviction candidate", () => {
+  const f = fixture(), { dir, rows, target } = filled(f);
+  const outside = join(f.root, "private");
+  fs.renameSync(rows[0]!.file, outside);
+  symlinkSync(outside, rows[0]!.file);
+  fs.linkSync(rows[1]!.file, join(f.root, "alias"));
+  writeFileSync(rows[2]!.file, readFileSync(rows[3]!.file));
+  chmodSync(rows[3]!.file, 0o644);
+  for (const { file } of rows.slice(4)) writeFileSync(file, "{}");
+  const before = readdirSync(dir).sort();
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(readdirSync(dir).sort()).toEqual(before);
+  expect(existsSync(target)).toBe(false);
+});
+
+test("#930 a link in the incoming slot cannot be replaced as a cache refresh", () => {
+  const f = fixture(), { dir, rows, target } = filled(f, 127);
+  symlinkSync(rows[0]!.file, target);
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(fs.readlinkSync(target)).toBe(rows[0]!.file);
+  expect(readdirSync(dir)).toHaveLength(128);
+});
+
+test("#930 a fresh temp claiming the vacancy during publication survives and prevents overfill", () => {
+  const f = fixture(), { dir, target } = filled(f);
+  const competing = join(dir, "." + "b".repeat(64) + "-" + "d".repeat(24)), actual = fs.openSync;
+  let reserved = false;
+  const open = spyOn(fs, "openSync").mockImplementation((...args) => {
+    if (!reserved && args[1] === "wx" && String(args[0]).startsWith(dir + "/.")) {
+      reserved = true;
+      writeFileSync(competing, "other publisher", { mode: 0o600 });
+    }
+    return actual(...args);
+  });
+  try {
+    expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+    expect(readFileSync(competing, "utf8")).toBe("other publisher");
+    expect(existsSync(target)).toBe(false);
+    expect(readdirSync(dir)).toHaveLength(128);
+  } finally { open.mockRestore(); }
+});
+
+test("#930 an expiring budget abandons the victim scan without changing the resolved identity", () => {
+  const f = fixture(), { dir, target } = filled(f), actual = fs.openSync;
+  let reads = 0;
+  const open = spyOn(fs, "openSync").mockImplementation((...args) => {
+    if (String(args[0]).startsWith(dir + "/")) reads++;
+    return actual(...args);
+  });
+  try {
+    expect(resolveHookProject({ ...binding(f), maintainCache: true, timeRemaining: () => reads >= 8 ? 4 : 3000 })).toBe(f.project);
+    expect(reads).toBe(8);
+    expect(existsSync(target)).toBe(false);
+    expect(readdirSync(dir)).toHaveLength(128);
+  } finally { open.mockRestore(); }
+});
+
+test("#930 a publisher replacing the selected victim during inspection wins", () => {
+  const f = fixture(), { rows, target } = filled(f), oldest = rows[0]!, actual = fs.lstatSync;
+  let changed = false;
+  const stat = spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof fs.lstatSync>) => {
+    if (!changed && args[0] === oldest.cwd) {
+      changed = true;
+      const next = join(f.root, "replacement");
+      writeFileSync(next, readFileSync(oldest.file), { mode: 0o600 });
+      fs.renameSync(next, oldest.file);
+    }
+    return Reflect.apply(actual, fs, args);
+  }) as typeof fs.lstatSync);
+  try {
+    expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+    expect(changed).toBe(true);
+    expect(existsSync(oldest.file)).toBe(true);
+    expect(existsSync(target)).toBe(false);
+  } finally { stat.mockRestore(); }
 });
 
 test("stale owned cache publication temps cannot fill the cwd cache", () => {

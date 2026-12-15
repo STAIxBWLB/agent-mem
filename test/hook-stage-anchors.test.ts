@@ -3,12 +3,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { assertHookStageAnchorsHealthy, hookStageAnchors, hookStagePreload, instrumentHookStageSource, validateHookStageSources, type HookStageFile } from "./fakes/hook-stage-preload.ts";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 const root = resolve(import.meta.dir, "..");
 const files = Object.keys(hookStageAnchors) as HookStageFile[];
 
 test("every stage anchor occurs exactly once in the current source tree", () => {
-  expect(files).toHaveLength(6);
+  expect(files).toHaveLength(7);
   expect(files.reduce((count, file) => count + hookStageAnchors[file].length, 0)).toBe(32);
   validateHookStageSources(root);
   const names = new Set<string>();
@@ -22,6 +23,21 @@ test("every stage anchor occurs exactly once in the current source tree", () => 
       expect(instrumented.split(`__amemHookStage('${name}')`).length - 1).toBe(1);
     }
   }
+});
+
+test("#930 the stage preload observes maintenance and publication on a cold worker miss", () => {
+  const f = hookFixture("https://example.test/owner/root.git");
+  try {
+    const preload = join(f.root, "preload.ts"), trace = join(f.root, "trace.jsonl"), failure = join(f.root, "failure.txt");
+    writeFileSync(failure, "");
+    writeFileSync(preload, hookStagePreload(join(root, "src/session-brief-worker.ts"), trace, preload, failure));
+    const result = f.runFunctional("PreToolUse", { tool_name: "Read" }, { BUN_OPTIONS: "--preload=" + preload });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    assertHookStageAnchorsHealthy(failure);
+    const stages = readFileSync(trace, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line))
+      .filter(row => !row.child && row.stage.startsWith("cache-")).map(row => row.stage);
+    expect(stages).toEqual(["cache-maintenance-start", "cache-publication-start"]);
+  } finally { f.close(); }
 });
 
 test("every missing or duplicate anchor names its stage and source file", () => {

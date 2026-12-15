@@ -15,6 +15,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   writers: "placement writers",
   placementSource: "placement source inventory",
   spool: "pending hook spool",
+  hookProjectCache: "hook project cache",
   retiredIndexes: "retired index files",
   curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
@@ -110,6 +111,9 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     if (detail.counts === undefined) return [];
     const counts = Object.entries((detail.counts ?? {}) as Record<string, number>);
     return [`${counts.length ? counts.map(([reason, n]) => `${reason.replaceAll("_", " ")} ${n}`).join(", ") : "none"} in the recent metrics tail${detail.malformedLines ? `, ${detail.malformedLines} malformed lines skipped` : ""}`];
+  }
+  if (name === "hookProjectCache" && detail.entries !== undefined) {
+    return [`${detail.entries} of ${detail.limit} slots${detail.atCapacity ? " (at capacity)" : ""}, ${detail.missingCwds} missing working directories`];
   }
   if (name === "spool") {
     if (!detail.active || !detail.reserve) return [];

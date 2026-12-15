@@ -1,7 +1,8 @@
 import { combineRssSources } from "./hook-resources.ts";
-import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type Stats } from "node:fs";
+import { lazyModule } from "./memory/lazy-module.ts";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { hookGit, hookGitBinary } from "./hook-git.ts";
 import { hookCaptureScope } from "./hook-spool.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
@@ -10,12 +11,18 @@ import { memoryGitArgv, memoryGitEnv } from "./memory/platform.ts";
 import { hookNative, type HookNativeUsage } from "./hook-native.ts";
 
 // Bump the derived cache schema if the shared native project-key mapping changes.
-const SCHEMA = "agent-mem.hook-project/v1", CACHE_BYTES = 4096, CACHE_CWDS = 128;
+const SCHEMA = "agent-mem.hook-project/v1", CACHE_BYTES = 4096;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 interface Binding { schema: typeof SCHEMA; cwd: string; scope: string; validity: string; binary: string; project: string }
 /** One-invocation parent/child transport, not an authentication token or a reusable cache. */
 export interface HookProjectReceipt { cwd: string; base: string; scope: string; validity?: string; binary: string; project: string }
-function read(file: string): Binding | undefined {
+export function unchangedCacheEntry(file: string, before: Stats): boolean {
+  const after = lstatSync(file, { throwIfNoEntry: false });
+  return after?.dev === before.dev && after.ino === before.ino && after.size === before.size
+    && after.mtimeMs === before.mtimeMs && after.ctimeMs === before.ctimeMs
+    && after.mode === before.mode && after.uid === before.uid && after.nlink === before.nlink;
+}
+export function readHookProjectBinding(file: string): { value: Binding; stat: Stats } | undefined {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -23,49 +30,20 @@ function read(file: string): Binding | undefined {
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > CACHE_BYTES || stat.mode & 0o077 || stat.uid !== process.getuid?.()) return undefined;
     const bytes = Buffer.alloc(stat.size);
     if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) return undefined;
-    const after = lstatSync(file);
-    if (after.dev !== stat.dev || after.ino !== stat.ino || after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) return undefined;
+    if (!unchangedCacheEntry(file, stat)) return undefined;
     const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
     if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).sort().join() !== "binary,cwd,project,schema,scope,validity"
       || value.schema !== SCHEMA || typeof value.cwd !== "string" || typeof value.scope !== "string" || !/^[a-f0-9]{64}$/.test(value.scope)
       || typeof value.validity !== "string" || !/^[a-f0-9]{64}$/.test(value.validity) || typeof value.binary !== "string" || !/^[a-f0-9]{64}$/.test(value.binary) || typeof value.project !== "string" || !value.project || value.project.length > 2048 || /[\x00-\x1f\x7f]/.test(value.project)) return undefined;
-    return value;
+    if (!isAbsolute(value.cwd) || value.cwd.includes("\0") || basename(file) !== hash(value.cwd) + ".json") return undefined;
+    return { value, stat };
   } catch { return undefined; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
-function publish(dir: string, file: string, value: Binding, maintain: boolean): void {
-  let temporary: string | undefined;
-  try {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(dir); if (!stat.isDirectory() || stat.isSymbolicLink()) return;
-    chmodSync(dir, 0o700);
-    // Only old, owned publication names are eligible; a recent writer keeps its temp.
-    if (maintain) {
-      const scan = opendirSync(dir);
-      try {
-        for (let count = 0; count < CACHE_CWDS * 2; count++) {
-          const entry = scan.readSync(); if (!entry) break;
-          if (!/^\.[a-f0-9]{64}-[a-f0-9]{24}$/.test(entry.name)) continue;
-          const stale = join(dir, entry.name), before = lstatSync(stale, { throwIfNoEntry: false });
-          if (!before?.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || Date.now() - before.mtimeMs < 60_000) continue;
-          const after = lstatSync(stale, { throwIfNoEntry: false });
-          if (after?.dev === before.dev && after.ino === before.ino && after.size === before.size && after.mtimeMs === before.mtimeMs) rmSync(stale);
-        }
-      } finally { scan.closeSync(); }
-    }
-    // ponytail: 128 cached cwd identities, one bounded derived value each. New cwd misses
-    // still resolve natively; a future cache policy may retire old entries without touching capture.
-    if (!lstatSync(file, { throwIfNoEntry: false })) {
-      const entries = opendirSync(dir);
-      try { for (let count = 0; count <= CACHE_CWDS; count++) { if (!entries.readSync()) break; if (count === CACHE_CWDS - 1) return; } }
-      finally { entries.closeSync(); }
-    }
-    const text = JSON.stringify(value); if (Buffer.byteLength(text) > CACHE_BYTES) return;
-    temporary = join(dir, `.${hash(value.cwd)}-${randomBytes(12).toString("hex")}`);
-    writeFileSync(temporary, text, { mode: 0o600, flag: "wx" }); renameSync(temporary, file);
-  } catch { /* Derived cache I/O never changes a successfully resolved identity. */ }
-  finally { if (temporary) try { rmSync(temporary, { force: true }); } catch { /* Cache cleanup stays advisory too. */ } }
-}
+// ponytail: 128 slots of <=4096 bytes. Worker misses can retire one missing cwd or the
+// oldest binding. Use an indexed lookup before growing this bounded scan. Hits skip the publisher.
+const cachePublisher = lazyModule(() => require("./hook-project-cache.ts") as typeof import("./hook-project-cache.ts"));
+
 interface ResolverOptions { cwd: string; base: string; scope?: string; timeRemaining: () => number; maintainCache?: boolean; gitRead?: ProjectGitRead; assertComplete?: () => void; env?: NodeJS.ProcessEnv }
 
 /** Prepare filesystem/cache binding once; suspended native reads replay only the shared resolver. */
@@ -85,7 +63,7 @@ function prepareHookProject(options: ResolverOptions) {
   const validity = scope === undefined ? undefined : hookCaptureScope(cwd, base, true, prefixConfig);
   const dir = join(base, "hook-project"), named = lstatSync(dir, { throwIfNoEntry: false });
   const file = join(dir, `${hash(cwd)}.json`);
-  const cached = scope !== undefined && (!named || named.isDirectory() && !named.isSymbolicLink() && !(named.mode & 0o077)) ? read(file) : undefined;
+  const cached = scope !== undefined && (!named || named.isDirectory() && !named.isSymbolicLink() && !(named.mode & 0o077)) ? readHookProjectBinding(file)?.value : undefined;
   const hit = cached?.cwd === cwd && cached.scope === scope && validity && cached.validity === validity && cached.binary === binary.revision && cacheableLocal(cwd, cached.project);
   const verifyBinary = () => {
     checkDeadline();
@@ -132,7 +110,11 @@ function prepareHookProject(options: ResolverOptions) {
     assertComplete?.(); verify();
     if (scope !== undefined && validity && cacheableLocal(cwd, project)) {
       checkDeadline();
-      publish(dir, file, { schema: SCHEMA, cwd, scope, validity, binary: binary.revision, project }, options.maintainCache === true);
+      const text = JSON.stringify({ schema: SCHEMA, cwd, scope, validity, binary: binary.revision, project });
+      if (Buffer.byteLength(text) <= CACHE_BYTES && options.timeRemaining() > 5) {
+        try { cachePublisher().publish(dir, file, text, options.maintainCache === true, options.timeRemaining); }
+        catch { /* An unavailable cache cannot invalidate a resolved identity. */ }
+      }
     }
     checkDeadline();
     return project;

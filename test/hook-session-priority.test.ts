@@ -1,10 +1,128 @@
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { hookFixture, workMarker } from "./fakes/hooks-fixture.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 import { seedHookBacklog } from "./fakes/hooks-backlog.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+
+// Drive the real resolver with local Git answers. Charge the cold miss its supplied
+// deadline on a controlled clock, independently of the test runner's scheduling.
+function recapFixture(cleanupMs = 0.1, elapsedBeforeBriefMs = 0) {
+  const f = hookFixture("https://example.test/owner/root.git");
+  const slow = join(f.root, "slow"), marker = join(f.root, "queries"), preload = join(f.root, "clock.ts");
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", "-C", f.cwd, ...args], { env: f.env, stdout: "pipe", stderr: "pipe" });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  };
+  git("init", "-q", slow);
+  const recap = (id: string, cwd: string, text: string, time: number, modified: number) => {
+    const file = join(f.root, id + ".jsonl");
+    writeFileSync(file, JSON.stringify({ type: "system", subtype: "away_summary", cwd, timestamp: new Date(time).toISOString(), content: text }) + "\n");
+    utimesSync(file, modified, modified);
+  };
+  writeFileSync(preload, `import { readFileSync, appendFileSync } from "node:fs";
+let now = 0;
+Object.defineProperty(performance, "now", { value: () => now, configurable: true });
+// Charge elapsed time only after both Git prefetch and the real ps supervisor have settled.
+globalThis.__beginBrief = () => { now = ${elapsedBeforeBriefMs}; };
+globalThis.__git = (argv, env, left) => {
+  const cwd = argv[argv.indexOf("-C") + 1];
+  appendFileSync(${JSON.stringify(marker)}, cwd + " " + left + "\\n");
+  if (cwd === ${JSON.stringify(slow)}) {
+    now += Math.max(0, left) + ${cleanupMs};
+    throw Error("native metadata deadline");
+  }
+  const result = Bun.spawnSync(argv, { env, stdout: "pipe", stderr: "pipe" });
+  return { status: result.exitCode, stdout: result.stdout.toString() };
+};
+Bun.plugin({ name: "cold-project-clock", setup(builder) {
+  builder.onLoad({ filter: /[/]hooks[.]ts$/ }, ({path}) => {
+    const source = readFileSync(path, "utf8"), anchor = "const brief = await sessionStartBrief";
+    if (source.split(anchor).length !== 2) throw Error("brief clock anchor changed");
+    return { loader: "ts", contents: source.replace(anchor, "globalThis.__beginBrief(); " + anchor) };
+  });
+  builder.onLoad({ filter: /[/]hook-native[.]ts$/ }, ({path}) => {
+    const source = readFileSync(path, "utf8"), anchor = "if (signal?.aborted) throw";
+    if (source.split(anchor).length !== 2) throw Error("native probe anchor changed");
+    return { loader: "ts", contents: source.replace(anchor, 'if (argv.includes("-C")) return globalThis.__git(argv, env, timeRemaining()); ' + anchor) };
+  });
+} });`);
+  const start = () => {
+    const result = f.runFunctional("SessionStart", { source: "startup", transcript_path: join(f.root, "current.jsonl") }, { BUN_OPTIONS: "--preload=" + preload }, 140);
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    if (!result.stdout.length) return "";
+    return JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext as string;
+  };
+  return { ...f, slow, marker, recap, start, git };
+}
+
+for (const order of ["none", "first", "last", "last with cleanup"]) test("#930 SessionStart keeps the verified recap with a cold timeout " + order, () => {
+  const f = recapFixture(order === "last with cleanup" ? 3.1 : 0.1), now = Date.now();
+  try {
+    f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
+    if (order !== "none") f.recap("cold-session", f.slow, "unresolved recap", now + 1, order === "first" ? 101 : 99);
+    const context = f.start();
+    expect(readFileSync(f.marker, "utf8").includes(f.slow)).toBe(order !== "none");
+    expect(context).toContain("verified payload recap");
+    expect(context).toContain("capture=partial");
+    expect(context).not.toContain("unresolved recap");
+  } finally { f.close(); }
+});
+
+test("#930 SessionStart reserves final screening time even when the handler has less than 30 ms left", () => {
+  const f = recapFixture(0.1, 115), now = Date.now();
+  try {
+    f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
+    f.recap("cold-session", f.slow, "unresolved recap", now + 1, 99);
+    const context = f.start();
+    // 140 ms less 3 outer, 115 already spent, 5 for output, 2 for merge and 3 for cheap rows.
+    expect(readFileSync(f.marker, "utf8")).toContain(f.slow + " 12\n");
+    expect(context).toContain("verified payload recap");
+    expect(context).not.toContain("unresolved recap");
+  } finally { f.close(); }
+});
+
+test("#930 SessionStart fails open without output if cleanup exhausts the entire handler", () => {
+  const f = recapFixture(120), now = Date.now();
+  try {
+    f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
+    f.recap("cold-session", f.slow, "unresolved recap", now + 1, 99);
+    expect(f.start()).toBe("");
+    expect(readFileSync(f.marker, "utf8")).toContain(f.slow);
+  } finally { f.close(); }
+});
+
+test("#930 SessionStart ranks verified worktree recaps and deduplicates the capture cache", () => {
+  const f = recapFixture(), now = Date.now(), first = join(f.root, "linked-a"), second = join(f.root, "linked-b");
+  try {
+    f.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+    for (const dir of [first, second]) f.git("worktree", "add", "--detach", "-q", dir);
+    const foreign = join(f.root, "foreign"); mkdirSync(foreign);
+    f.git("init", "-q", foreign);
+    f.recap("first-worktree", first, "older linked recap", now - 1, 105);
+    f.recap("foreign-project", foreign, "foreign recap", now + 1, 104);
+    f.recap("second-worktree", second, "newest linked recap", now, 103);
+    f.recap("cached-session", f.cwd, "transcript duplicate", now - 2, 102);
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    try {
+      store.append({ project: f.project, agent: "claude", event: "Recap", at: new Date(now - 2).toISOString(),
+        session: captureSessionKey("cached-session"), excerpt: "cached payload recap" });
+      buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+    } finally { store.close(); }
+    const context = f.start(), calls = readFileSync(f.marker, "utf8");
+    for (const cwd of [first, second, foreign]) expect(calls).toContain(cwd);
+    expect(context).toContain("newest linked recap");
+    expect(context).toContain("older linked recap");
+    expect(context.indexOf("newest linked recap")).toBeLessThan(context.indexOf("older linked recap"));
+    expect(context).toContain("cached payload recap");
+    expect(context).not.toContain("transcript duplicate");
+    expect(context).not.toContain("foreign recap");
+  } finally { f.close(); }
+});
 
 test("functional SessionStart preserves known work when the optional capture module cannot load", async () => {
   const f = hookFixture(), preload = join(f.root, "optional-capture-fault.ts"), worker = resolve(import.meta.dir, "../src/session-brief-worker.ts"), marker = join(f.root, "optional-attempted");
