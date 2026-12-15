@@ -142,8 +142,8 @@ async function child(root: string, pass: string) {
 }
 
 /**
- * Content-free summary of what the remote holds: ref count and published row lines per ref (sorted). Paths and bytes
- * carry each fixture home's own machine identity and timestamps, so runs compare by record counts and layout, not bytes.
+ * Hash [ref, published row count] pairs in ref-name order. Realm refs are stable across fixture homes,
+ * while the row files contain each home's machine identity and timestamps.
  */
 function remoteDigest(remote: string): string {
   // Any failed git inspection throws, so the run records a failure instead of comparing an empty summary.
@@ -154,9 +154,12 @@ function remoteDigest(remote: string): string {
   };
   const refs = git("for-each-ref", "--format=%(refname)").trim().split("\n").filter(Boolean);
   if (!refs.length) throw Error("remote inspection found no published ref");
-  const counts = refs.map(ref => git("ls-tree", "-r", "--name-only", ref).trim().split("\n").filter(path => path.startsWith("rows/"))
-    .reduce((sum, path) => sum + git("show", `${ref}:${path}`).split("\n").filter(Boolean).length, 0)).sort((x, y) => x - y);
-  return `${refs.length}refs:${counts.join(",")}`;
+  const pairs = refs.sort().map(ref => {
+    const paths = git("ls-tree", "-r", "--name-only", ref).trim().split("\n").filter(path => path.startsWith("rows/"));
+    const count = paths.reduce((sum, path) => sum + git("show", `${ref}:${path}`).split("\n").filter(Boolean).length, 0);
+    return [ref, count];
+  });
+  return createHash("sha256").update(JSON.stringify(pairs)).digest("hex");
 }
 
 function matrix() {
@@ -173,7 +176,7 @@ function matrix() {
     const shape = SCENARIOS[name]; if (!shape) throw Error(`unknown scenario ${name}`);
     {
       // The user realm always publishes (the shared notes land there), so it counts as one realm.
-      const expected = shape.realms.length + 1, digests: string[] = [];
+      const expected = shape.realms.length + 1, digests: string[] = [], firstPublications: number[] = [];
       for (let i = 0; i < runs; i++) {
         // A placement home binds its own path, so it cannot be copied: each run builds its fixture in a separate process.
         const root = realPathTmp(`amem-925-run-`);
@@ -185,10 +188,12 @@ function matrix() {
           const unchanged = run(["--child", root, "--pass", "no-change", ...extra]); const unchangedDigest = remoteDigest(join(root, "remote.git"));
           run(["--update", root]);
           const update = run(["--child", root, "--pass", "update", ...extra]); const finalDigest = remoteDigest(join(root, "remote.git"));
-          const checks = { firstOk: first.ok && first.realms === expected && (first.outcomes.committed ?? 0) === expected,
+          const checks = { firstOk: first.ok && first.realms === expected && (first.outcomes.committed ?? 0) === expected
+              && Number.isSafeInteger(first.publications) && first.publications >= 1 && first.publications <= expected,
             unchangedOk: unchanged.ok && (unchanged.outcomes.committed ?? 0) === 0 && unchangedDigest === digest,
             // One appended note republishes its project realm; the user realm was observed to republish with it (2 committed).
             updateOk: update.ok && [1, 2].includes(update.outcomes.committed ?? 0) && (update.outcomes["not-needed"] ?? 0) === expected - (update.outcomes.committed ?? 0) && finalDigest !== digest };
+          if (checks.firstOk) firstPublications.push(first.publications);
           // Final records are the remote after the update pass; equivalence across runs compares these, from passing runs only.
           if (checks.firstOk && checks.unchangedOk && checks.updateOk) digests.push(finalDigest); else process.exitCode = 1;
           for (const pass of [first, unchanged, update]) console.log(JSON.stringify({ scenario: name, run: i + 1, rows: prepared.rows, sourceBytes: prepared.sourceBytes, expectedRealms: expected, ...pass }));
@@ -196,8 +201,11 @@ function matrix() {
         } catch (error) { process.exitCode = 1; console.log(JSON.stringify({ scenario: name, run: i + 1, failure: error instanceof Error ? error.message : String(error) })); }
         finally { rmSync(root, { recursive: true, force: true }); }
       }
-      const equivalent = new Set(digests).size === 1 && digests.length === runs; if (!equivalent) process.exitCode = 1;
-      console.log(JSON.stringify({ scenario: name, equivalentFinalRecords: equivalent }));
+      const equivalentFinalRecords = new Set(digests).size === 1 && digests.length === runs;
+      const consistentPublications = new Set(firstPublications).size === 1 && firstPublications.length === runs;
+      if (!equivalentFinalRecords || !consistentPublications) process.exitCode = 1;
+      console.log(JSON.stringify({ scenario: name, publications: consistentPublications ? firstPublications[0] : null,
+        consistentPublications, equivalentFinalRecords }));
     }
   }
 }

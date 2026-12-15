@@ -1,6 +1,6 @@
 # Placement sync memory across publications (#925)
 
-Measurement only. No production code, CLI, policy, telemetry or live home changed. All homes are synthetic, every remote is a local bare repository, and the output carries counts, bytes, timings and memory readings only.
+Measurement only. No production code, CLI, policy, telemetry or live home changed. All homes are synthetic, every remote is a local bare repository, and the output carries measurements and content-free verification results.
 
 ## Reproduce
 
@@ -91,9 +91,20 @@ Summing RSS increases between consecutive readings by the phase they fall in: eq
 
 ### Checks (AC3)
 
-All 27 recorded runs passed the original checks. The first pass committed every realm. The unchanged pass committed none and left the remote's per-ref record counts unchanged. The update committed two realms and marked the rest `not-needed`. Each scenario's three runs ended the first pass with equal record counts per ref (`equivalentFinalRecords: true` in the data file). That comparison covered the first pass only, and a failed Git inspection could have produced an empty summary.
+All 27 recorded runs passed the original checks. The first pass committed every realm. The unchanged pass committed none. The update committed two realms and marked the rest `not-needed`. The original harness compared sorted counts without ref names. Its `equivalentFinalRecords` field compared first-pass counts across runs, and a failed Git inspection could have produced an empty summary. The publication counts in the table came from the recorded first passes. The original matrix was not rerun.
 
-The current harness compares the remote **after the update** (`finalDigest`), counts only runs whose three checks passed, requires the update to change the remote and fails a run if any Git inspection fails or finds no ref. It compares counts and layout because each fixture has its own machine identity and timestamps. Only the smoke runs below exercised the new checks. The original matrix was not rerun.
+The current harness checks two independent properties.
+
+- Each first pass must report an integer publication count between one and the expected number of realms, inclusive. The scenario summary reports the common first-pass count in `publications` and sets `consistentPublications` to true only when every run passes the first-pass checks and agrees on the count. Otherwise the count is null and the matrix exits 1.
+- `firstDigest` and `finalDigest` are SHA-256 hashes of JSON arrays of `[ref name, published row count]` pairs sorted by ref name. The user ref is fixed and each project ref depends on its project key. This keeps the comparison stable across fixture homes with different machine identities and timestamps. Moving a count to another ref changes the digest. Changes inside rows that preserve every ref's count are outside this check.
+
+The unchanged pass must preserve the first digest and the update must change it. The harness fails a run if any Git inspection fails or finds no ref. It compares `finalDigest` **after the update** across passing runs and requires all runs to pass for `equivalentFinalRecords` to be true. A failed comparison exits 1.
+
+To exercise both checks on small fixtures, run `bun scripts/measure-placement-inventory.ts --matrix --runs 2 --total 14 --scenario equal-1x,equal-13x`. Check both summary flags and the first-pass counts of one and seven publications respectively.
+
+### Earlier smoke checks
+
+These checks used the intermediate harness with post-update counts. They predate the ref-name and publication-count checks.
 
 Both runs of `bun scripts/measure-placement-memory.ts --matrix --runs 2 --scenario baseline-22x20` passed all three checks on macOS arm64 with Bun 1.4.4. Each ended with a first-pass digest of 23 refs at 20 records and a post-update digest of 23 refs with one ref at 21 (the update note). The post-update digests were equal across runs (`equivalentFinalRecords: true`).
 
