@@ -189,7 +189,7 @@ function matrix() {
           run(["--update", root]);
           const update = run(["--child", root, "--pass", "update", ...extra]); const finalDigest = remoteDigest(join(root, "remote.git"));
           const checks = { firstOk: first.ok && first.realms === expected && (first.outcomes.committed ?? 0) === expected
-              && Number.isSafeInteger(first.publications) && first.publications >= 1 && first.publications <= expected,
+              && first.publications === Math.ceil(expected / 2),
             unchangedOk: unchanged.ok && (unchanged.outcomes.committed ?? 0) === 0 && unchangedDigest === digest,
             // One appended note republishes its project realm; the user realm was observed to republish with it (2 committed).
             updateOk: update.ok && [1, 2].includes(update.outcomes.committed ?? 0) && (update.outcomes["not-needed"] ?? 0) === expected - (update.outcomes.committed ?? 0) && finalDigest !== digest };
