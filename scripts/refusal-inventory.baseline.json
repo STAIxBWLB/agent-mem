@@ -442,7 +442,6 @@
   {"file":"src/memory/policy.ts","message":"invalid <dynamic:1aca80e8b55c802f>"},
   {"file":"src/memory/policy.ts","message":"invalid standalone policy options"},
   {"file":"src/memory/policy.ts","message":"invalid host policy"},
-  {"file":"src/memory/profile-lock-diagnostic.ts","message":""},
   {"file":"src/memory/project-export.ts","message":"export needs --to <file>"},
   {"file":"src/memory/project-export.ts","message":"--to names a file, not a directory root"},
   {"file":"src/memory/project-export.ts","message":""},

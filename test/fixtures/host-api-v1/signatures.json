@@ -1242,6 +1242,50 @@
       "calls": [],
       "constructors": []
     },
+    "ProfileLockError": {
+      "type": "typeof ProfileLockError",
+      "calls": [],
+      "constructors": [
+        "(operation: \"unknown\" | \"admit\" | \"checkpoint\" | \"renewal\", ownerState: \"unknown\" | \"live\" | \"gone\", recovery?: \"staging\" | \"renewal\" | \"admission\" | undefined): ProfileLockError"
+      ],
+      "members": {
+        "cause": {
+          "type": "\"profile_lock\"",
+          "calls": [],
+          "constructors": []
+        },
+        "message": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "name": {
+          "type": "string",
+          "calls": [],
+          "constructors": []
+        },
+        "operation": {
+          "type": "\"unknown\" | \"admit\" | \"checkpoint\" | \"renewal\"",
+          "calls": [],
+          "constructors": []
+        },
+        "ownerState": {
+          "type": "\"unknown\" | \"live\" | \"gone\"",
+          "calls": [],
+          "constructors": []
+        },
+        "retryable": {
+          "type": "boolean",
+          "calls": [],
+          "constructors": []
+        },
+        "stack": {
+          "type": "string | undefined",
+          "calls": [],
+          "constructors": []
+        }
+      }
+    },
     "BoundProfile": {
       "type": "BoundProfile",
       "calls": [],

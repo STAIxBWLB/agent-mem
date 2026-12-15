@@ -6,7 +6,7 @@ import { readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { readerAdmissionDatabase } from "./mutation.ts";
 import { processLiveness, processSignature, realPath } from "./platform.ts";
 import { waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT, PendingPruneIntent } from "./public-prune-view.ts";
-import { profileLockRecoveryError } from "./profile-lock-diagnostic.ts";
+import { ProfileLockError, profileLockRecoveryError } from "./profile-lock-diagnostic.ts";
 
 const READER_LEASE_SCHEMA = "agent-mem.reader-lease/v1";
 const RENEW_MS = 25_000;
@@ -85,9 +85,9 @@ function removeGoneLeases(memoryDir: string, scope: LeaseScope, own: string): vo
 }
 
 /** Preserve the observed inode and times for MCP without serializing them with the error. */
-export class ProfileLockWithoutIntent extends Error {
+export class ProfileLockWithoutIntent extends ProfileLockError {
   readonly #stamp: BigIntStats;
-  constructor(message: string, stamp: BigIntStats) { super(message); this.#stamp = stamp; }
+  constructor(stamp: BigIntStats) { super("unknown", "unknown"); this.#stamp = stamp; }
   get stamp(): BigIntStats { return this.#stamp; }
 }
 
@@ -106,11 +106,11 @@ function admitReader(memoryDir: string): void {
     observedIntent = !!lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false });
     if (!observedIntent) lockOnly = lock;
   } catch { /* Refuse admission below, including when a check could not run. */ }
-  const diagnostic = profileLockRecoveryError(memoryDir);
+  const diagnostic = profileLockRecoveryError(memoryDir, lockOnly);
   if (diagnostic) throw diagnostic;
-  const message = "profile lock prevents reader admission; finish or resume the migration with amem migrate --resume";
-  if (lockOnly) throw new ProfileLockWithoutIntent(message, lockOnly);
-  throw observedIntent ? new PendingPruneIntent(message) : new Error(message);
+  if (lockOnly) throw new ProfileLockWithoutIntent(lockOnly);
+  if (observedIntent) throw new PendingPruneIntent("profile lock prevents reader admission. The owner state is unknown.");
+  throw new ProfileLockError("unknown", "unknown");
 }
 
 /** One lease per process/physical home/namespace, reference-counted across handles.
@@ -192,7 +192,8 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
   return Object.assign(release, {
     verify(): void {
       if (released || process.pid !== pid || !open.has(file)) throw new Error("reader lease ownership is unavailable");
-      // The held lifetime lease blocks legitimate migration. Verification reads only: no ps, DB fence or refcount mutation.
+      // The held lifetime lease blocks legitimate migration. No DB fence or refcount mutation.
+      // Only a refusal with a tagged placement lock can probe the owner's process identity.
       // ponytail: no atomic same-user concurrent path-swap claim; descriptor-relative ownership checks are the upgrade path.
       admitReader(memoryDir);
       ownedLease(memoryDir, file, signature, scope);
