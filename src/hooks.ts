@@ -91,6 +91,11 @@ function recordMetricIdentity(event: string, input: unknown, base: string, cwd: 
       recordInstructionInvalid: Number(selection.invalid), recordEnabled: Number(recordsEnabled(base, cwd)) };
   } catch { return units; } // Telemetry cannot turn a successful hook into a refusal.
 }
+function transcriptMetric(scan?: HookTranscriptProgress) {
+  return { transcriptOffset: scan?.offset, transcriptStopReason: scan?.stopReason,
+    transcriptBacklogBytes: scan?.backlogBytes, transcriptBacklogMs: scan?.backlogMs };
+}
+
 function recordScanMetric(event: string, progress?: HookTranscriptProgress): RecordVariantMetric {
   if (event !== "Stop" && event !== "SessionEnd") return {};
   const recordScanIncomplete = Number(!progress || progress.stopReason !== undefined || progress.recordValidRecords === undefined);
@@ -298,7 +303,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   try {
     if (early) {
       spawn();
-      send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
+      send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, backlog: true, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
     const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
@@ -534,7 +539,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
     if (base) appendRecordVariant(base, event, { at: new Date().toISOString(), kind: "hook", ...recordMetric, ...emittedCost });
     if (base) try { const self = hookRssReading(); appendMetrics(base, [{ at: new Date().toISOString(), kind: "hook", ...(brief ? { brief } : {}), wallMs: performance.now() - started, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
       rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
-      ...(transcriptProgress ? { transcriptOffset: transcriptProgress.offset, transcriptStopReason: transcriptProgress.stopReason } : {}), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}) }]); } catch { /* Metrics never change the native tool outcome. */ }
+      ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}) }]); } catch { /* Metrics never change the native tool outcome. */ }
   }
 }
 
@@ -637,7 +642,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
         appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
           rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
-          ...(transcriptProgress ? { transcriptOffset: transcriptProgress.offset, transcriptStopReason: transcriptProgress.stopReason } : {}), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}) }]);
+          ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}) }]);
       } catch { /* Invalid input and unavailable homes still fail open. */ }
     }
   }

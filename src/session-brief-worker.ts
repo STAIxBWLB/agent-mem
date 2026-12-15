@@ -64,7 +64,7 @@ if (import.meta.main) {
     const line = await next();
     if (line === undefined) stop();
     const first = JSON.parse(line) as Record<string, unknown>;
-    type Scan = { cwd: string; base: string; transcript: unknown; policy?: BriefOptions["policy"]; deadlineAt: number; event?: "Stop" | "SessionEnd" };
+    type Scan = { cwd: string; base: string; transcript: unknown; policy?: BriefOptions["policy"]; deadlineAt: number; event?: "Stop" | "SessionEnd"; backlog?: boolean };
     type DrainOptions = BriefOptions & { current: string; event: string; identity?: unknown; deadlineAt: number; ownedGroup: boolean; hookStartAt?: number; session?: string };
     const scan = first.scan as Scan | undefined;
     const scanEvent = scan?.event === "Stop" || scan?.event === "SessionEnd" ? scan.event : undefined;
@@ -160,6 +160,7 @@ if (import.meta.main) {
         else try {
           const { scanHookTranscriptTail, scanSiblingTranscriptTails } = await import("./hook-transcript.ts");
           const scanned = await scanHookTranscriptTail(scan.transcript, {
+            backlog: scan.backlog === true,
             cwd: scan.cwd, base: scan.base, policy: scan.policy, workBudgetMs: 60, deadline: performance.now() + (scanEnd - now()),
             // #526/#215: a final hook leaves its buffered summaries durable; scanEnd and the handler budget are unchanged.
             finishSummaries: scanEvent === "Stop" || scanEvent === "SessionEnd",

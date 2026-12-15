@@ -23,6 +23,8 @@ interface Options { cwd: string; base: string; deadline: number; workBudgetMs?: 
   /** #526: a final hook (Stop, SessionEnd) keeps going past `workBudgetMs` up to `deadline`, but only through summary and
    * non-capturing lines of the tail it already read; a Record-bearing line stops it before the cursor passes that line. */
   finishSummaries?: boolean;
+  /** Older parents reject additional progress keys. Only report lag on explicit request. */
+  backlog?: boolean;
   /** Worker-local replay opportunities; no text crosses these callbacks. */
   onPublication?: (pending: PendingHookCapture) => Promise<void>;
   onBackpressure?: () => Promise<boolean>;
@@ -597,7 +599,15 @@ export async function scanHookTranscriptTail(input: unknown, options: Options): 
     assertFormatFloor(base, "hook-spool");
     db.query("UPDATE cursor SET offset=?,dev=?,ino=?,size=?,title=?,at=?,skipping=? WHERE id=1").run(cursor.offset + start, String(stat.dev), String(stat.ino), stat.size, cursor.title, cursor.at, cursor.skipping);
     db.run("COMMIT");
-    return { offset: cursor.offset + start, ...recordMetrics, ...(stopReason ? { stopReason } : {}) };
+    const offset = cursor.offset + start;
+    const progress: HookTranscriptProgress = { offset, ...recordMetrics, ...(stopReason ? { stopReason } : {}) };
+    if (options.backlog && !options.sourceCwdFromTranscript) {
+      // Compare the file snapshot with the last consumed native timestamp, never with hook wall time.
+      progress.backlogBytes = stat.size - offset;
+      const ms = progress.backlogBytes ? Math.max(0, Math.floor(stat.mtimeMs) - Date.parse(cursor.at)) : 0;
+      if (Number.isSafeInteger(ms)) progress.backlogMs = ms;
+    }
+    return progress;
   } finally {
     try { if (db) { try { db.run("ROLLBACK"); } catch { /* Already committed. */ } db.close(); } } finally { closeSync(fd); }
   }

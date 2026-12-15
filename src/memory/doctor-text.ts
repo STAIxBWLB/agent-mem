@@ -16,6 +16,7 @@ const SECTION_TITLE: Record<keyof DoctorReport["sections"], string> = {
   placementSource: "placement source inventory",
   spool: "pending hook spool",
   hookProjectCache: "hook project cache",
+  transcriptBacklog: "transcript backlog",
   retiredIndexes: "retired index files",
   curatedLookup: "curated lookup freshness",
   setup: "native setup registrations",
@@ -111,6 +112,10 @@ function sectionFact(name: string, detail: Record<string, unknown>, now: number)
     if (detail.counts === undefined) return [];
     const counts = Object.entries((detail.counts ?? {}) as Record<string, number>);
     return [`${counts.length ? counts.map(([reason, n]) => `${reason.replaceAll("_", " ")} ${n}`).join(", ") : "none"} in the recent metrics tail${detail.malformedLines ? `, ${detail.malformedLines} malformed lines skipped` : ""}`];
+  }
+  if (name === "transcriptBacklog") {
+    const lag = detail.maxMs === null ? "time lag unknown" : `max estimated lag ${detail.maxMs} ms (${detail.timedSamples} timed)`;
+    return [`${detail.behind} of ${detail.samples} scans behind in the recent hook window, max ${humanBytes(Number(detail.maxBytes))} unread, ${lag}`];
   }
   if (name === "hookProjectCache" && detail.entries !== undefined) {
     return [`${detail.entries} of ${detail.limit} slots${detail.atCapacity ? " (at capacity)" : ""}, ${detail.missingCwds} missing working directories`];
