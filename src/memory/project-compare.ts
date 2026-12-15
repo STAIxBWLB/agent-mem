@@ -188,7 +188,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     // #889: an archived project's realm is reported inactive by amem sync and not published.
     const stopped = [a, b].filter(s => s.placement === "admitted" && (b.state === "archived" || s.state === "archived")).map(s => s === a ? "old" : "new");
     const sync = stopped.length ? ` Sync: amem sync reports the ${stopped.join(" and ")} key's admitted realm inactive and stops publishing it until the project is unarchived.`
-      : " Sync: neither key has an admitted placement realm, so no publication changes.";
+      : " Sync: no admitted placement realm ends up archived, so publication is unchanged.";
     return result("archived", effect + sync, "Decide first: unarchive the archived key, or keep the keys apart.", which.map(key => `amem project unarchive ${shellWord(key)}`));
   }
   if (a.aliasesIn.length) return result("old-has-aliases", `Keys already alias onto the old key, and an alias target cannot become an alias, so amem alias add is refused until they are moved.${realm(a) && realm(b) ? ` ${twoRealms}` : ""}`,

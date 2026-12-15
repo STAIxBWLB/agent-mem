@@ -331,9 +331,22 @@ test("#889 the archived effect says what happens to sync for an admitted realm",
     expect(c.outcome).toBe("archived");
     expect(c.effect).toContain("Sync: amem sync reports the old and new key's admitted realm inactive and stops publishing it");
   } finally { closeInventoryFixtures(); }
+  // Only the old key is archived and it has no realm; the new key's admitted realm stays active and published.
+  const g = await inventoryFixture(1);
+  try {
+    const [admitted] = g.projects as [string];
+    const store = new CaptureStore({ memoryDir: g.home, project: OLD });
+    try { store.append({ project: OLD, agent: "fixture", event: "PostToolUse", excerpt: "capture" }); } finally { store.close(); }
+    appendLifecycle(g.home, { op: "archive", key: OLD, actor: "person", machine: "m" });
+    const c = compareProjectKeys(g.home, OLD, admitted);
+    expect(c.new.placement).toBe("admitted");
+    expect(c.outcome).toBe("archived");
+    expect(c.effect).toContain("Sync: no admitted placement realm ends up archived, so publication is unchanged.");
+    expect(c.effect).not.toContain("neither key");
+  } finally { closeInventoryFixtures(); }
   const h = await home(); h.curated(OLD, 1); h.capture(NEW, 1);
   appendLifecycle(h.base, { op: "archive", key: NEW, actor: "person", machine: "m" });
-  expect(h.compare(OLD, NEW).effect).toContain("no publication changes");
+  expect(h.compare(OLD, NEW).effect).toContain("publication is unchanged");
 }, 120_000);
 
 test("#889 logs over the freshness limit give their own reason and no futile rebuild", async () => {
