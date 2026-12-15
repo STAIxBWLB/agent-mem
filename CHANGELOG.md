@@ -4,9 +4,17 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.62.2
+
 ### Fixed
 
 - Read-only ID lookup now verifies up to 32 MiB per source. `amem show --json --read-only` gives each project, alias and user profile a separate allowance. Both readers still verify the entire indexed prefix. At 80% of the limit, `amem doctor` reports `attention` for `curatedLookup` and the overall report. A separate warning identifies estimates above the limit, where lookups may be incomplete. Refs #921.
+- Closing an idle memory store no longer interrupts another session's read with `read_busy` when the store made no writes and the write-ahead log is within its size limit. A concurrent write can still interrupt the read. Refs #933, Refs #938.
+
+### Performance
+
+- Broad `amem_search` queries now page through matching capture IDs and group writes to the temporary search index. Every candidate still passes through policy screening, with the same results and ranking. On a synthetic Linux workload with 248,000 matches, median search time fell by about 31% in both shared and stdio sessions. Refs #924, Refs #929.
+- Opening a memory home with a frozen placement journal now uses less memory to verify its checkpoint. The verifier hashes the projection incrementally. On a synthetic Linux workload with 14,280 frozen records, the median peak fell from 223 to 185 MiB. Catching up a large unindexed log can still exceed 200 MiB. Refs #922, Refs #934.
 
 ## 0.62.1
 
