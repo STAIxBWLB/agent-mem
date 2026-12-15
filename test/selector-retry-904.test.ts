@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +8,7 @@ import { failureText } from "../src/mcp-session.ts";
 import { canonicalJSON, hashJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
-import { advancePublicPruneView } from "../src/memory/public-prune-advance.ts";
+import * as advance from "../src/memory/public-prune-advance.ts";
 import { persistPublicPruneInput, preparePublicPruneInput } from "../src/memory/public-prune-inputs.ts";
 import { PUBLIC_PRUNE_INTENT, publicPruneViewHash, readPublicPruneViewForActivation } from "../src/memory/public-prune-view.ts";
 import { resolveShardProfile } from "../src/memory/shard.ts";
@@ -89,7 +90,7 @@ test("#904.1 a stable invalid pair is not contention at startup or on a later re
 test("#904.3 only a verified live v3 public-prune advance is read_busy", async () => {
   const f = await fixture(3), mcp = f.start(), seen: string[] = [];
   let retained = "";
-  await advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
+  await advance.advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
     if (phase === "after-remove") return;
     retained = fs.readFileSync(f.intent, "utf8");
     seen.push(await outcome(() => f.start()), await outcome(() => search(mcp)));
@@ -115,6 +116,60 @@ test("#904.3 only a verified live v3 public-prune advance is read_busy", async (
     fs.unlinkSync(f.intent);
   }
   expect(seen).toEqual(Array(6).fill(RECALL_BUSY_MESSAGE));
+}, 60_000);
+
+test("#904.3 a v3 writer finishes between the lock refusal and MCP classification", async () => {
+  const f = await fixture(3), mcp = f.start(), lock = join(f.home, "profile.lock");
+  const seen: string[] = [];
+  await advance.advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
+    if (phase !== "after-profile") return;
+    for (const hide of [[f.intent, lock], [f.intent], [lock]]) for (const run of [f.start, () => search(mcp)]) {
+      const classify = advance.livePlacementAdvance;
+      const hidden: string[] = [];
+      const spy = spyOn(advance, "livePlacementAdvance").mockImplementation((...args) => {
+        // The writer removes intent first. Lock-only disappearance leaves an orphan.
+        for (const file of hide) { fs.renameSync(file, file + ".held"); hidden.push(file); }
+        return classify(...args);
+      });
+      try {
+        const result = await outcome(run);
+        expect(spy).toHaveBeenCalledTimes(1);
+        if (hide.includes(f.intent)) seen.push(result);
+        else expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(result);
+      } finally {
+        spy.mockRestore();
+        for (const file of hidden.reverse()) fs.renameSync(file + ".held", file);
+      }
+    }
+  } });
+  expect(seen).toEqual(Array(4).fill(RECALL_BUSY_MESSAGE));
+  expect(await outcome(() => search(mcp))).toBe("ok");
+}, 60_000);
+
+test("#904.3 only the writer's matching two-link v3 staging inode gives read_busy", async () => {
+  const f = await fixture(3), mcp = f.start(), seen: string[] = [];
+  await advance.advancePublicPruneView({ memoryDir: f.home, view: f.view, expectedRevision: f.expectedRevision, checkpoint: async phase => {
+    if (phase !== "after-intent") return;
+    const bytes = fs.readFileSync(f.intent);
+    const pending = f.intent + ".pending-" + createHash("sha256").update(bytes).digest("hex");
+    const other = f.intent + ".unrelated";
+    fs.linkSync(f.intent, other);
+    try {
+      // Neither an unrelated hardlink nor a separate staging file with identical bytes suffices.
+      expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(await outcome(() => search(mcp)));
+      fs.writeFileSync(pending, bytes, { mode: 0o600 });
+      try { expect(["ok", RECALL_BUSY_MESSAGE]).not.toContain(await outcome(f.start)); }
+      finally { fs.unlinkSync(pending); }
+    } finally { fs.unlinkSync(other); }
+    fs.linkSync(f.intent, pending);
+    try {
+      seen.push(await outcome(f.start), await outcome(() => search(mcp)));
+      expect(fs.lstatSync(f.intent).nlink).toBe(2);
+      expect(fs.readFileSync(pending)).toEqual(bytes);
+    } finally { fs.unlinkSync(pending); }
+  } });
+  expect(seen).toEqual([RECALL_BUSY_MESSAGE, RECALL_BUSY_MESSAGE]);
+  expect(await outcome(() => search(mcp))).toBe("ok");
 }, 60_000);
 
 for (const point of ["start", "call", "selector"]) test("#904.7 v2 profile replaced after open before fstat at " + point, async () => {

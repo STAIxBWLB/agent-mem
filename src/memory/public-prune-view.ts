@@ -6,6 +6,7 @@ import { canonicalJSON, hashJSON, PROFILE_LOCK_TIMEOUT_MS } from "./generation.t
 import { realPath } from "./platform.ts";
 
 export const PUBLIC_PRUNE_INTENT = "public-prune-view.intent.json";
+export class PendingPruneIntent extends Error {}
 /** Internal signal for observed publication races, never for an unverifiable selector. */
 export class SelectorMoving extends Error {
   constructor() { super("curated shard selector changed"); }
@@ -128,7 +129,8 @@ export function assertNoPublicPruneIntent(home: string, absoluteDeadline?: numbe
     const settled = writerSettled(home, deadline);
     if (!protectedCall(() => gone(lstatSync(file, { throwIfNoEntry: false })))) return;
     // Only a new publication after an empty observation can restart the check.
-    guard(settled && Date.now() < deadline);
+    if (!settled) throw new PendingPruneIntent("public prune view unavailable");
+    guard(Date.now() < deadline);
     if (attempt === 5) {
       guard(writerSettled(home, deadline));
       throw new SelectorMoving();

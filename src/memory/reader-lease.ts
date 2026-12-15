@@ -5,8 +5,8 @@ import { basename, join } from "node:path";
 import { readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { readerAdmissionDatabase } from "./mutation.ts";
 import { processLiveness, processSignature, realPath } from "./platform.ts";
-import { waitForPublicPruneWriter } from "./public-prune-view.ts";
-import { profileLockRecoveryError, safeProfileLockMessage } from "./profile-lock-diagnostic.ts";
+import { waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT, PendingPruneIntent } from "./public-prune-view.ts";
+import { profileLockRecoveryError } from "./profile-lock-diagnostic.ts";
 
 const READER_LEASE_SCHEMA = "agent-mem.reader-lease/v1";
 const RENEW_MS = 25_000;
@@ -88,10 +88,18 @@ function admitReader(memoryDir: string): void {
   assertNoPendingPurge(memoryDir);
   // The profile lock is created under the same reader admission fence, then held across migration awaits.
   // Even a malformed or stale marker refuses admission; only the profile-lock owner may reclaim it.
+  let staging = false;
   try {
     waitForPublicPruneWriter(memoryDir);
-    if (lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) throw profileLockRecoveryError(memoryDir) ?? new Error("profile lock prevents reader admission; finish or resume the migration with amem migrate --resume");
-  } catch (error) { if(safeProfileLockMessage(error))throw error;throw profileLockRecoveryError(memoryDir) ?? new Error("profile lock prevents reader admission; finish or resume the migration with amem migrate --resume"); }
+    if (!lstatSync(join(memoryDir, "profile.lock"), { throwIfNoEntry: false })) return;
+    // The single-link diagnostic below can miss staging or its transition
+    // to one link. Only MCP checks the writer identity, outside this fence.
+    staging = lstatSync(join(memoryDir, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false })?.nlink === 2;
+  } catch { /* Refuse admission below, including when a check could not run. */ }
+  const diagnostic = profileLockRecoveryError(memoryDir);
+  if (diagnostic) throw diagnostic;
+  const message = "profile lock prevents reader admission; finish or resume the migration with amem migrate --resume";
+  throw staging ? new PendingPruneIntent(message) : new Error(message);
 }
 
 /** One lease per process/physical home/namespace, reference-counted across handles.

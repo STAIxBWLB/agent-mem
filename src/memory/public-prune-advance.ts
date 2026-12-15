@@ -51,9 +51,10 @@ function metadata(dir: string): string {
   return hashJSON(["project.json","generation.json","generation-seal.json","migration-sources.json","machine.json"].map(name=>[name,optional(join(dir,name))]));
 }
 function realmDir(home: string, key: string): string { return key === "user" ? userShardDir(home) : key.startsWith("project:") ? shardDir(home,key.slice(8)) : fail(); }
+const pendingName = (file: string, bytes: string) => file + ".pending-" + createHash("sha256").update(bytes).digest("hex");
 function immutable(file: string, bytes: string): void {
   const base = dirname(file); if (!lstatSync(base,{throwIfNoEntry:false})) {mkdirSync(base,{mode:0o700});fsyncDirectory(dirname(base));} owned(base,true);
-  const temp = file+".pending-"+createHash("sha256").update(bytes).digest("hex");
+  const temp = pendingName(file, bytes);
   if (lstatSync(file,{throwIfNoEntry:false})) {
     const stat = lstatSync(file);
     if (stat.nlink === 2) { const pending = owned(temp,false,2); owned(file,false,2); guard(pending.ino === stat.ino && pending.dev === stat.dev && raw(file,2) === bytes); unlinkSync(temp);fsyncDirectory(base); }
@@ -90,19 +91,52 @@ function checked(value: unknown, home: string): AdvanceIntent {
   let prior="";for(const item of value.bindings){guard(object(item)&&exact(item,["key","dir","dev","ino","metadata"])&&typeof item.key==="string"&&item.key>prior&&item.dir===realmDir(home,item.key)&&hex(item.metadata,64));prior=item.key;}
   guard(Buffer.byteLength(canonicalJSON(value))<=MAX);return {...value,view} as unknown as AdvanceIntent;
 }
+// immutable() briefly names one inode twice. Accept exactly that pairing.
+function publishedIntent(file: string): string {
+  if (lstatSync(file).nlink !== 2) return raw(file);
+  try {
+    const stat = owned(file, false, 2), bytes = raw(file, 2);
+    const temp = pendingName(file, bytes), staged = owned(temp, false, 2);
+    guard(staged.dev === stat.dev && staged.ino === stat.ino && raw(temp, 2) === bytes);
+    return bytes;
+  } catch {
+    // The writer may have unlinked the staging name during the check.
+    return raw(file);
+  }
+}
+function liveOwner(lock: string): string {
+  const bytes = raw(lock), owner: unknown = JSON.parse(bytes);
+  guard(object(owner) && exact(owner, ["pid", "signature", "token"]) && hex(owner.signature, 64) && hex(owner.token, 32));
+  guard(canonicalJSON(owner) === bytes && processLiveness(owner.pid, owner.signature) === "live");
+  return bytes;
+}
 /** Only classify an already refused MCP read. Never wait, admit, replay or repair. */
 export function livePlacementAdvance(home: string): boolean {
   try {
     const lock = join(home, "profile.lock"), file = join(home, PUBLIC_PRUNE_INTENT);
-    const ownerBytes = raw(lock), owner: unknown = JSON.parse(ownerBytes);
-    guard(object(owner) && exact(owner, ["pid", "signature", "token"]) && hex(owner.signature, 64) && hex(owner.token, 32));
-    guard(canonicalJSON(owner) === ownerBytes && processLiveness(owner.pid, owner.signature) === "live");
-    const bytes = raw(file), intent = checked(JSON.parse(bytes), home), root = owned(home, true);
+    const ownerBytes = liveOwner(lock);
+    const bytes = publishedIntent(file), intent = checked(JSON.parse(bytes), home), root = owned(home, true);
     guard(bytes === canonicalJSON(intent) + "\n" && JSON.parse(intent.previousProfile).schema === "agent-mem.profile/v3");
-    guard(root.dev === intent.root.dev && root.ino === intent.root.ino && owned(lock).mtimeMs <= owned(file).mtimeMs);
+    guard(root.dev === intent.root.dev && root.ino === intent.root.ino && owned(lock).mtimeMs <= lstatSync(file).mtimeMs);
     const profile = raw(join(home, "profile.json")), shards = raw(join(home, "shards.json"));
     guard(validPhase(intent, profile, shards));
-    return raw(file) === bytes && raw(lock) === ownerBytes;
+    return publishedIntent(file) === bytes && raw(lock) === ownerBytes;
+  } catch { return false; }
+}
+/** The writer unlinks its intent before releasing profile.lock. An orphaned
+ * intent or a stale lock still needs inspection, even with a coherent pair. */
+export function settledPlacementAdvance(home: string): boolean {
+  try {
+    const file = join(home, PUBLIC_PRUNE_INTENT), lock = join(home, "profile.lock");
+    if (lstatSync(file, { throwIfNoEntry: false })) return false;
+    owned(home, true);
+    const profile = validatePlacementProfile(JSON.parse(raw(join(home, "profile.json"))));
+    validatePlacementShards(JSON.parse(raw(join(home, "shards.json"))), profile);
+    if (lstatSync(lock, { throwIfNoEntry: false })) {
+      try { guard(liveOwner(lock) === raw(lock)); }
+      catch { if (lstatSync(lock, { throwIfNoEntry: false })) return false; }
+    }
+    return !lstatSync(file, { throwIfNoEntry: false });
   } catch { return false; }
 }
 function validPhase(intent: AdvanceIntent, profile: string, shards: string): boolean {

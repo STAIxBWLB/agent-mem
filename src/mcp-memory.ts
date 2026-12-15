@@ -23,8 +23,9 @@ import { createStandalonePolicy, type StandalonePolicy, type StandalonePolicyOpt
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { memoryProjectKey } from "./memory/project.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
-import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
-import { livePlacementAdvance } from "./memory/public-prune-advance.ts";
+import { isPublicPruneLock } from "./memory/profile-lock-diagnostic.ts";
+import { livePlacementAdvance, settledPlacementAdvance } from "./memory/public-prune-advance.ts";
+import { PendingPruneIntent } from "./memory/public-prune-view.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
@@ -135,8 +136,11 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const startDeadline = readDeadline()!;
   // Check the live writer only for a recognized lock refusal, outside the
   // admission fence. Stale or ambiguous evidence retains its recovery text.
-  const readFailure = (error: unknown) => safeProfileLockMessage(error) && livePlacementAdvance(base)
-    ? new RecallBusyError("placement-advance") : readContention(error) ?? error;
+  const readFailure = (error: unknown) => {
+    if ((isPublicPruneLock(error) || error instanceof PendingPruneIntent)
+      && (livePlacementAdvance(base) || settledPlacementAdvance(base))) return new RecallBusyError("placement-advance");
+    return readContention(error) ?? error;
+  };
   try { release = registerReaderLease(base, { admissionTimeoutMs: remainingReadMs(startDeadline) }); } catch (error) { throw readFailure(error); }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
