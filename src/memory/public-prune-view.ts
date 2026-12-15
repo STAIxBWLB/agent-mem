@@ -59,6 +59,10 @@ function writerSettled(home: string, absoluteDeadline?: number): boolean {
     const deadline = Math.min(absoluteDeadline ?? Infinity, Date.now() + PROFILE_LOCK_TIMEOUT_MS);
     const intentFile = join(home, PUBLIC_PRUNE_INTENT), lockFile = join(home, "profile.lock");
     if (!lstatSync(intentFile, { throwIfNoEntry: false }) && !lstatSync(lockFile, { throwIfNoEntry: false })) return true;
+    // Keep the display clock off the eager hook path.
+    const { readDeadline, remainingReadMs } = require("./read-deadline.ts") as typeof import("./read-deadline.ts");
+    const display = readDeadline();
+    const left = () => Math.min(deadline - Date.now(), display === undefined ? Infinity : remainingReadMs(display));
     // Never use bytes from an unlinked fd. Reopen by name under the same deadline.
     const unlinked = (stat: Stats): void => { if (stat.nlink === 0) throw Object.assign(new Error("publication unlinked while open"), { code: "ENOENT" }); };
     const small = (file: string, limit: number): Record<string, unknown> => {
@@ -81,7 +85,7 @@ function writerSettled(home: string, absoluteDeadline?: number): boolean {
       catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         const next = lstatSync(profileFile);
-        guard((before.dev !== next.dev || before.ino !== next.ino) && Date.now() < deadline);
+        guard((before.dev !== next.dev || before.ino !== next.ino) && left() > 0);
         before = next; // Discard the unlinked fd. Validate the new name from scratch.
       }
     }
@@ -111,7 +115,7 @@ function writerSettled(home: string, absoluteDeadline?: number): boolean {
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; // Publication disappeared normally; retry the bounded observation.
       }
-      const remaining = deadline - Date.now(); guard(remaining > 0); Bun.sleepSync(Math.min(5, remaining));
+      const remaining = left(); guard(remaining > 0); Bun.sleepSync(Math.min(5, remaining));
     }
   });
 }

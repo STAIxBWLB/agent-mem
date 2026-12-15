@@ -1,3 +1,4 @@
+import { DISPLAY_TOOLS, withReadDeadline } from "./memory/read-deadline.ts";
 import type { SessionContext } from "@staix/mcp-stdio";
 import { userInfo } from "node:os";
 import { isAbsolute, resolve } from "node:path";
@@ -147,9 +148,13 @@ export function mcpSessionOptions(options: {
   return {
     version: options.version, skills: options.skills,
     tools: Object.fromEntries(MCP_TOOLS.map(({ name }) => [name, async (args: Record<string, unknown>, context: SessionContext) => {
-      const entry = await get(context);
-      if (closing) throw new SessionCapacityError();
-      return run(entry, () => entry.memory.tools[name](args));
+      const call = async () => {
+        const entry = await get(context);
+        if (closing) throw new SessionCapacityError();
+        return run(entry, () => entry.memory.tools[name](args));
+      };
+      // The first shared call pays for constructing its context too.
+      return DISPLAY_TOOLS.some(tool => tool === name) ? withReadDeadline(call) : call();
     }])) as ContextualMcpOptions["tools"],
     onEmitted(name, id, value, context) {
       const entry = context && byContext.get(context);

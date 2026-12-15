@@ -1,3 +1,4 @@
+import { readDeadline, remainingReadMs } from "./read-deadline.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { lstatSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -120,7 +121,9 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
   const file = fileFor(memoryDir, process.pid, signature, scope);
   const busyTimeoutMs = open.get(file)?.busyTimeoutMs ?? requestedTimeout;
   // A nested registration takes its own admission wait, capped by the lease's established wait.
-  const admissionMs = Math.min(busyTimeoutMs, options.admissionTimeoutMs ?? busyTimeoutMs);
+  const deadline = readDeadline();
+  const admissionMs = Math.min(busyTimeoutMs, options.admissionTimeoutMs ?? busyTimeoutMs,
+    deadline === undefined ? Infinity : remainingReadMs(deadline));
   withFence(memoryDir, () => {
     admitReader(memoryDir);
     const current = open.get(file);

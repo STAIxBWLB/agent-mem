@@ -1,3 +1,4 @@
+import { immediate, withReadWait } from "./read-deadline.ts";
 import { createPublicPruneReplayCache, type PublicPruneProjection } from "./public-prune-inputs.ts";
 import { readPublicPruneView, readPublicPruneViewForActivation } from "./public-prune-view.ts";
 import { SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
@@ -110,11 +111,12 @@ export class GenerationIndex {
   constructor(private readonly options: GenerationIndexOptions) {
     this.profile = options.profile;
     const db = options.db;
-    db.run("CREATE TABLE IF NOT EXISTS generation_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    const run = (sql: string) => withReadWait(db, () => db.run(sql));
+    run("CREATE TABLE IF NOT EXISTS generation_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     if (this.profile.foreignPruneFormat) {
-      db.run("CREATE TABLE IF NOT EXISTS generation_foreign_inputs (id TEXT PRIMARY KEY)");
-      db.run("CREATE TABLE IF NOT EXISTS generation_foreign_rows (id TEXT PRIMARY KEY, hash TEXT NOT NULL)");
-      db.run("CREATE TABLE IF NOT EXISTS generation_foreign_targets (id TEXT PRIMARY KEY)");
+      run("CREATE TABLE IF NOT EXISTS generation_foreign_inputs (id TEXT PRIMARY KEY)");
+      run("CREATE TABLE IF NOT EXISTS generation_foreign_rows (id TEXT PRIMARY KEY, hash TEXT NOT NULL)");
+      run("CREATE TABLE IF NOT EXISTS generation_foreign_targets (id TEXT PRIMARY KEY)");
       // #466: a stored stamp is the proof that the three tables below came from this view, so a reopen replays nothing.
       // A missing stamp (an index written before it existed) still rebuilds once when the view holds a realm for it.
       this.foreignStamp = this.persistedForeignStamp();
@@ -123,13 +125,13 @@ export class GenerationIndex {
       // view still falls back to rebuild().
       this.replayProvenance = this.foreignStamp === undefined && this.foreignReplayNeeded(); // persistent SQLite never supplies foreign membership by itself
     }
-    db.run("CREATE TABLE IF NOT EXISTS generation_rows (id TEXT PRIMARY KEY, line TEXT NOT NULL, local INTEGER NOT NULL, public INTEGER NOT NULL, own INTEGER NOT NULL, legacy INTEGER NOT NULL)");
-    if (!(db.query("PRAGMA table_info(generation_rows)").all() as { name: string }[]).some(row => row.name === "legacy")) { db.run("ALTER TABLE generation_rows ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0"); this.replayProvenance = true; }
-    db.run("CREATE TABLE IF NOT EXISTS generation_vault_links (id TEXT PRIMARY KEY, target TEXT NOT NULL, row_hash TEXT NOT NULL, project TEXT NOT NULL, path TEXT NOT NULL, at TEXT NOT NULL)");
-    db.run("CREATE TABLE IF NOT EXISTS generation_prunes (id TEXT PRIMARY KEY, line TEXT NOT NULL, local INTEGER NOT NULL)");
-    db.run("CREATE TABLE IF NOT EXISTS generation_targets (id TEXT PRIMARY KEY)");
-    db.run("CREATE TABLE IF NOT EXISTS generation_segments (source TEXT NOT NULL, path TEXT NOT NULL, offset INTEGER NOT NULL, hash TEXT NOT NULL, commit_id TEXT, stamp TEXT, PRIMARY KEY(source,path))");
-    if (!(db.query("PRAGMA table_info(generation_segments)").all() as { name: string }[]).some(row => row.name === "stamp")) db.run("ALTER TABLE generation_segments ADD COLUMN stamp TEXT");
+    run("CREATE TABLE IF NOT EXISTS generation_rows (id TEXT PRIMARY KEY, line TEXT NOT NULL, local INTEGER NOT NULL, public INTEGER NOT NULL, own INTEGER NOT NULL, legacy INTEGER NOT NULL)");
+    if (!(db.query("PRAGMA table_info(generation_rows)").all() as { name: string }[]).some(row => row.name === "legacy")) { run("ALTER TABLE generation_rows ADD COLUMN legacy INTEGER NOT NULL DEFAULT 0"); this.replayProvenance = true; }
+    run("CREATE TABLE IF NOT EXISTS generation_vault_links (id TEXT PRIMARY KEY, target TEXT NOT NULL, row_hash TEXT NOT NULL, project TEXT NOT NULL, path TEXT NOT NULL, at TEXT NOT NULL)");
+    run("CREATE TABLE IF NOT EXISTS generation_prunes (id TEXT PRIMARY KEY, line TEXT NOT NULL, local INTEGER NOT NULL)");
+    run("CREATE TABLE IF NOT EXISTS generation_targets (id TEXT PRIMARY KEY)");
+    run("CREATE TABLE IF NOT EXISTS generation_segments (source TEXT NOT NULL, path TEXT NOT NULL, offset INTEGER NOT NULL, hash TEXT NOT NULL, commit_id TEXT, stamp TEXT, PRIMARY KEY(source,path))");
+    if (!(db.query("PRAGMA table_info(generation_segments)").all() as { name: string }[]).some(row => row.name === "stamp")) run("ALTER TABLE generation_segments ADD COLUMN stamp TEXT");
   }
   private ownSegments(reader: SegmentReader = this.reader, full = this.fullCapture, inspect?: LegacySegmentInspector): LegacySegment[] {
     const prior = sourceMetadataRows<LegacyCheckpoint & { stamp: string | null }>(this.options.db, "SELECT source,path,offset,hash,commit_id,stamp FROM generation_segments WHERE source='generation'", !!inspect);
@@ -321,7 +323,7 @@ export class GenerationIndex {
   }
   /** An unchanged frontier still re-proves the committed foreign inputs; only the table rewrite waits for a moved stamp. */
   private refreshForeign(): void {
-    this.options.db.transaction(() => this.applyForeign(false, { set: this.foreignSet() })).immediate();
+    immediate(this.options.db, () => this.applyForeign(false, { set: this.foreignSet() }));
   }
   private recordSkipped(segment: LegacySegment): void {
     this.options.db.query("INSERT INTO generation_state VALUES (?,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)").run(`skipped:${segment.source}:${segment.path}`);
@@ -349,8 +351,12 @@ export class GenerationIndex {
     const currentCommit = (db.query("SELECT value FROM generation_state WHERE key='legacyCommit'").get() as { value: string } | null)?.value;
     const unchanged = known.length === input.segments.length && currentCommit === input.commit && input.segments.every(segment => known.some(row => row.source === segment.source && row.path === segment.path && row.offset === segment.offset && row.hash === segment.hash && row.commit_id === (segment.commit ?? null) && row.stamp === (segment.stamp ?? null)));
     if (unchanged) { if (this.profile.foreignPruneFormat) this.refreshForeign(); this.retainedTail = input.segments.some(segment => segment.tailBytes > 0); this.pruned = new Set((db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id)); return; }
-    const committed = db.transaction(() => { if (this.frontier() !== before) return false; this.index(input); return true; }).immediate();
-    if (!committed) { if (attempt < 5) return this.refresh(attempt + 1, reader); return fail(); }
+    // Keep the commit observable at the transaction boundary for traceCatchUp.
+    const applied = withReadWait(db, () => {
+      const committed = db.transaction(() => { if (this.frontier() !== before) return false; this.index(input); return true; }).immediate();
+      return committed;
+    });
+    if (!applied) { if (attempt < 5) return this.refresh(attempt + 1, reader); return fail(); }
     this.retainedTail = input.segments.some(segment => segment.tailBytes > 0);
   }
   rebuild(attempt = 0, reader: SegmentReader = this.reader): void {
@@ -359,13 +365,13 @@ export class GenerationIndex {
     try { this.fullCapture = true; input = this.capture(reader); }
     catch (error) { this.fullCapture = false; if (attempt < 5 && (error instanceof PublicPruneViewChanged || this.frontier() !== before)) return this.rebuild(attempt + 1, reader); throw error; }
     finally { this.fullCapture = false; }
-    const committed = this.options.db.transaction(() => {
+    const committed = immediate(this.options.db, () => {
       if (this.frontier() !== before) return false;
       for (const table of ["entries", "ops", "edges", "goals", "segments", "heads", "unsettled_tasks", ...GENERATION_TABLES, ...(this.profile.foreignPruneFormat ? FOREIGN_TABLES : [])]) this.options.db.run(`DELETE FROM ${table}`);
       // The stamp described the tables just deleted, so the rebuild below proves them again instead of trusting it.
       this.foreignStamp = undefined;
       this.index(input); return true;
-    }).immediate();
+    });
     if (!committed) { if (attempt < 5) return this.rebuild(attempt + 1, reader); return fail(); }
     this.replayProvenance = false;
     this.retainedTail = input.segments.some(segment => segment.tailBytes > 0);

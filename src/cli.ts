@@ -35,7 +35,8 @@ import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
-import { CallBusyError, DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, looksSecret, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { readDeadline, withReadDeadline } from "./memory/read-deadline.ts";
+import { CALL_BUSY_MESSAGE, CallBusyError, DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, looksSecret, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -589,9 +590,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
  * then hits the module cache, so an install replaced in place under a running server never mixes two versions in one process.
  * `test/coexistence.test.ts` fails when a new lazy import is neither listed here nor named there as CLI-only.
  */
-export const MCP_PRELOAD = ["./memory/store.ts", "./memory/capture.ts", "./memory/capture-open.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
+export const MCP_PRELOAD = ["./memory/read-deadline.ts", "./memory/store.ts", "./memory/capture.ts", "./memory/capture-open.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts"] as const;
 // The boundary check admits only literal specifiers, so the list above is spelled out again here; the test compares the two.
-const preloadMcp = () => Promise.all([import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/capture-open.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
+const preloadMcp = () => Promise.all([import("./memory/read-deadline.ts"), import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/capture-open.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts")]);
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
@@ -666,6 +667,15 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (argv.find(arg => !arg.startsWith("--")) === "completion") Object.assign(error as Error, { exitCode: 2 });
     throw error;
   }
+  const dispatch = () => runParsedCommand(argv, context, parsed);
+  // Cross-project listings budget each shard separately. Keep snapshot-only
+  // inspection and commands that can write out of the display scope.
+  const display = ["search", "list", "show", "graph", "goal list", "goal show", "review list", "review show", "brief", "vault-candidates"];
+  return display.includes(parsed.path.join(" ")) && !parsed.options["--all-projects"] && !parsed.options["--read-only"]
+    && !(parsed.path[0] === "vault-candidates" && parsed.options["--project"] !== undefined) ? withReadDeadline(dispatch) : dispatch();
+}
+
+async function runParsedCommand(argv: readonly string[], context: CliContext, parsed: ReturnType<typeof parseCommand>): Promise<string> {
   const { definition, options, rawArgs: args } = parsed;
   const identity = cliAttribution() ?? { actor: "person" as const, peer: "person" }, actor = identity.actor;
   if (parsed.path[0] === "migrate" && options["--sync-placement"] === true) {
@@ -902,7 +912,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (paths.length > 150 || symbols.length > 150 || [...paths, ...symbols].some(value => value.length > 512)) throw Error("brief paths and symbols exceed the input bound");
     // #887: brief stays fail-open: a store it cannot open within the read budget gives an unknown brief, not an error.
     let store: MemoryStore;
-    try { store = curatedStore(project, { deferPromotions: true, readDeadline: performance.now() + READ_BUDGET_MS }); }
+    try { store = curatedStore(project, { deferPromotions: true, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS }); }
     catch (error) {
       if (!readContention(error)) throw error;
       return options["--json"] ? JSON.stringify({ brief: "", bytes: 0, truncated: false, state: "unknown" }, null, 2) : "";
@@ -1432,12 +1442,9 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     if (sub === "walk" && context.write === undefined && !(context.stdoutTTY ?? process.stdout.isTTY)) throw new Error("review walk prints each candidate and asks about it, so stdout must be a terminal (not redirected to a file or a pipe)");
     const { ModelReviewStore, assertReviewImportFloor, importReviewProposals, reviewImportInput } = require("./memory/review-import.ts") as typeof import("./memory/review-import.ts");
     if (sub === "import") assertReviewImportFloor(memoryHome());
-    // #893: the display-only listing spends one read budget across every wait (candidate store open and reads, overlap open);
-    // accept, decide, walk and import keep the default wait.
-    const listDeadline = sub === "list" ? performance.now() + READ_BUDGET_MS : undefined;
-    const listRemaining = () => Math.max(0, Math.floor(listDeadline! - performance.now()));
+    // Each synchronous candidate and host query uses the display deadline
+    // for list/show. Accept, decide, walk and import keep their usual waits.
     const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore({
-      ...(listDeadline === undefined ? {} : { busyTimeoutMs: listRemaining() }),
       ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
     let overlapStore: MemoryStore | undefined;
     let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
@@ -1456,7 +1463,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       ? JSON.stringify({ ...receipt, ...(failed ? { shadowLabelFailed: failed } : {}) }, null, 2)
       : text + shadowLabelNote(failed);
     try {
-      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import", listDeadline === undefined ? 1000 : listRemaining());
+      const queue = hostQueue = new ModelReviewStore(candidates.dir, sub === "import");
       const withHostTargets = async <T>(run: (bound: import("./memory/review-import.ts").ReviewImportContext) => T | Promise<T>): Promise<T> => {
         const store = curatedStore(project, { deferPromotions: true, screen: note => policyOf().screenStandalone(note) ? "promote" : "keep" });
         try { return await run({ store, project, screen: value => policyOf().screenStandalone(value), assertCurrent: commandBinding(store.profile.home, project) }); }
@@ -1496,7 +1503,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       }
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
-        overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: performance.now() + READ_BUDGET_MS });
+        overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
         if (!overlapStore) return [];
         const assertCurrent = commandBinding(memoryHome(), project); assertCurrent();
         const overlaps = await candidateOverlaps(candidate, overlapStore, { project, policy: policyOf,
@@ -1609,6 +1616,10 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         const done = { accepted: 0, edited: 0, rejected: 0, skipped: 0, failed: 0 };
         const lines = { push: (...texts: string[]) => { for (const text of texts) write(text); return 0; } };
         let shadowLabelFailed = 0;
+        const itemFailure = (error: unknown) => {
+          lines.push(`  ${rawStoreLock(error) ? CALL_BUSY_MESSAGE : (error as Error).message.split("\n")[0]}`);
+          done.failed++;
+        };
         const step = async (args: string[]) => {
           try {
             const result = await runCli(args, context);
@@ -1617,7 +1628,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
             } catch { /* A withheld receipt does not undo the review. */ }
             return true;
           } catch (error) {
-            lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; return false;
+            itemFailure(error); return false;
           }
         };
         for (const candidate of hostRows) {
@@ -1636,7 +1647,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
               const edited = await edit(candidate.input.text ?? ""); assertWalkCurrent();
               await acceptHost(candidate, edited); done.edited++;
             } else done.skipped++;
-          } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
+          } catch (error) { itemFailure(error); }
         }
         for (const [index, candidate] of rows.entries()) {
           assertWalkCurrent();
@@ -1665,14 +1676,13 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
               finally { store.close(); }
               candidates.reject(candidate.id, { project, actor, verdict: "public" }); done.edited++;
               shadowLabelFailed += await recordKindLabelFailure(candidate.id, "accepted");
-            } catch (error) { lines.push(`  ${(error as Error).message.split("\n")[0]}`); done.failed++; }
+            } catch (error) { itemFailure(error); }
           } else done.skipped++;
         }
         return `accepted ${done.accepted}, edited ${done.edited}, rejected ${done.rejected}, skipped ${done.skipped}, failed ${done.failed}`
           + shadowLabelNote(shadowLabelFailed);
       }
       if (sub === "list") {
-        candidates.setBusyTimeout(listRemaining());
         const rows = candidates.list({ project, ...(options["--status"] ? { status: options["--status"] as CandidateFilter["status"] } : {}),
           ...(options["--kind"] ? { kind: options["--kind"] as CandidateFilter["kind"] } : {}), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) });
         const limit = Number(options["--limit"] ?? 500);
@@ -1683,7 +1693,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
         // `--json` may be piped to a program. So `review list` stamps nothing, exactly like the hook; only `review walk`, which prints each candidate before it asks, does.
         if (options["--json"]) {
           const revision = JSON.stringify(configuredPolicyOptions(memoryHome(), policyCwd)), assertCurrent = commandBinding(memoryHome(), project);
-          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: listDeadline! });
+          if (rows.some(candidate => candidate.status === "pending")) overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: readDeadline()! });
           const sourceCurrent = overlapStore?.beginRecallRead({ fenced: false });
           // Project identity can require Git processes: fence it around the whole read, not once per note.
           // The helper still checks source and policy revisions after every awaited screen.
@@ -1742,7 +1752,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();
     assertProjectActive(base, project);
-    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: performance.now() + READ_BUDGET_MS });
+    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
     try {
       const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
@@ -2165,19 +2175,11 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   // Reads can trigger held-note reconciliation. Defer it unless this command is one that moves notes across the boundary (promote, sync, import, review accept), and then the configured policy decides each note.
   const readOnlyProjectCommand = goal ? ["list", "show"].includes(sub) : ["list", "search", "show", "graph"].includes(sub);
   const open = () => {
-    const project = boundProject(), opts = { ...(readOnlyProjectCommand ? { readDeadline: performance.now() + READ_BUDGET_MS } : {}), ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
+    const project = boundProject(), opts = { ...(readOnlyProjectCommand ? { readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS } : {}), ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
     return readOnlyProjectCommand ? curatedStoreForRead(project, opts) : curatedStore(project, opts);
   };
   // A person's reads are unscreened. A write is screened by the configured policy, which includes the built-in secret screen.
-  if (goal && actor === "agent") {
-    const ids = sub === "new" ? repeated(argv, "--depends") : parsed.positionals.slice(0, 1);
-    if (ids.length) {
-      const targetStore = open();
-      try { for (const id of ids) { const target = targetStore.goalOf(id.replace(/^goal:/, ""), boundProject()); if (!target) throw Error("Memory operation unavailable or refused; no partial result is shown."); administrative(target); } }
-      finally { targetStore.close(); }
-    }
-  }
-  if (goal) return rawGoalCommand(args, cwd, { project: boundProject(), open, clean: (title, milestones) => !mutating || configured.screenStandalone({ title, milestones }),
+  const runGoal = (store?: MemoryStore) => rawGoalCommand(args, cwd, { project: boundProject(), open, ...(store ? { store } : {}), clean: (title, milestones) => !mutating || configured.screenStandalone({ title, milestones }),
     onDone: async (done, store) => {
       const project = boundProject(), base = realPath(store.profile.home), assertCurrent = commandBinding(store.profile.home, project);
       if (readSelector(base).revision !== store.profile.selectorRevision) throw new Error("goal promotion store selector changed");
@@ -2188,6 +2190,17 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       try { return await offerGoalPromotions(store, candidates, project, done.id, { policy: () => configuredPolicy(base, cwd), assertCurrent }); }
       finally { candidates.close(); }
     } });
+  if (goal && actor === "agent") {
+    const ids = sub === "new" ? repeated(argv, "--depends") : parsed.positionals.slice(0, 1);
+    if (ids.length) {
+      const targetStore = open();
+      try {
+        for (const id of ids) { const target = targetStore.goalOf(id.replace(/^goal:/, ""), boundProject()); if (!target) throw Error("Memory operation unavailable or refused; no partial result is shown."); administrative(target); }
+        if (sub === "show") return await runGoal(targetStore);
+      } finally { targetStore.close(); }
+    }
+  }
+  if (goal) return runGoal();
   const receipt: { bridgeStatus?: { skippedRows: number } } = {};
   // F16: `sync --if-due` is the entry for the person's own shell (an EXIT trap; it needs a terminal like every mutating command). amem registers no sync hook and runs nothing between sessions. It does nothing without a
   // configured remote, nothing when the schedule or the failure backoff says it is not due (`--force` skips that), and it stops a running git step after 30 seconds.

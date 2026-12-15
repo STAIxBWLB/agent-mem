@@ -1,3 +1,4 @@
+import { DISPLAY_TOOLS, readDeadline, remainingReadMs, withReadDeadline } from "./memory/read-deadline.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { packEvidence } from "./memory/evidence.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -110,6 +111,9 @@ function collapseToolRuns(entries: readonly TimelineEntry[], distance: (at: stri
 
 /** All identities are resolved once. Per-call arguments cannot change projects, homes, profiles or policy. */
 export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
+  return withReadDeadline(() => openMemoryMcp(options));
+}
+function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const permitted = () => { try { return options.allowed?.() !== false; } catch { return false; } };
   if (!permitted()) return unavailable();
   const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome());
@@ -128,12 +132,12 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   // release keep the lease's default wait.
   let release: ReturnType<typeof registerReaderLease>;
   // #893: one start deadline covers admission and the initial store opens; later calls take a fresh budget each.
-  const startDeadline = performance.now() + READ_BUDGET_MS;
+  const startDeadline = readDeadline()!;
   // Check the live writer only for a recognized lock refusal, outside the
   // admission fence. Stale or ambiguous evidence retains its recovery text.
   const readFailure = (error: unknown) => safeProfileLockMessage(error) && livePlacementAdvance(base)
     ? new RecallBusyError("placement-advance") : readContention(error) ?? error;
-  try { release = registerReaderLease(base, { admissionTimeoutMs: READ_BUDGET_MS }); } catch (error) { throw readFailure(error); }
+  try { release = registerReaderLease(base, { admissionTimeoutMs: remainingReadMs(startDeadline) }); } catch (error) { throw readFailure(error); }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
   // is built per row.
@@ -186,8 +190,8 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     let userStore: MemoryStore | undefined;
     let placementRefusal: PlacementRealmRefusal | undefined;
     const storeOptions = { memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
-    // #887: each open waits on an index lock only within a fresh read budget, then reports read_busy.
-    const openOptions = () => ({ ...storeOptions, readDeadline: performance.now() + READ_BUDGET_MS });
+    // A late open spends the current read's remaining allowance.
+    const openOptions = () => ({ ...storeOptions, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
     const keepStore = (opened: MemoryStore | undefined): MemoryStore | undefined => {
       if (opened) closers.push(() => opened.close());
       return opened;
@@ -602,10 +606,9 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       async amem_capacity(args) { bound(args, []); guard(); const report = capacityReport({ memoryDir: base }); if (!await policy.screen(report)) unavailable(); guard(); return report; },
     };
     const exposed = { ...tools };
-    const readTools = ["amem_search", "amem_evidence", "amem_show", "amem_timeline", "amem_graph", "amem_brief", "amem_vault_candidates"] as const;
     // #485: the process peak is monotonic, so a call can be credited with raising it only when no other read call was
     // in flight while it grew; the tracker owns that rule and the observed baseline.
-    for (const name of readTools) exposed[name] = async args => {
+    for (const name of DISPLAY_TOOLS) exposed[name] = args => withReadDeadline(async () => {
       // #485: the sample measures the served span, so the clock and the peak window open at entry, before the guard, the
       // policy snapshot and `beginRecallRead()` - whose preparation (an index refresh, a prune) the caller waits for.
       const started = performance.now();
@@ -648,7 +651,7 @@ export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
         throw readFailure(error);
       } finally { lifecycle?.close(); }
-    };
+    });
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
     // path instead of verifying the whole placement once per row. It is not one of the #485 sampled read tools, so it
     // takes neither the metrics sample nor the recall-source preparation; the checks around the call are the read
