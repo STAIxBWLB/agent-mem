@@ -206,6 +206,30 @@ test("#932 a late work deadline requires a new screen of the shorter projection"
   expect(result.tokens).toBeLessThanOrEqual(680);
 });
 
+for (const prefix of ["newest ", ""]) test("#932 a late " + (prefix ? "shortening" : "omission") + " frees bytes for a Record and an older summary", async () => {
+  // Consecutive leading Hangul jamo form one grapheme. Losing it frees more
+  // than the late deadline notice costs, even with the JSON line overheads.
+  const f = fixture(), newest = prefix + "ᄀ".repeat(115), record = "amem: decision | - | whole record";
+  add(f, "Record", record, f.now - 2);
+  add(f, "Compact", "older", f.now - 1);
+  add(f, "Recap", newest, f.now);
+  buildCaptureBriefCache(f.capture, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: f.capture.briefCommitId });
+  f.closeCapture();
+  const options = { cwd: f.cwd, project: f.project, base: f.base,
+    nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 5 };
+  const full = await sessionStartBrief(options);
+  expect(captureLines(full.context).map(row => row.excerpt)).toEqual([record, newest, "older"]);
+  const [header, , recap] = full.context.split("\n");
+  expect(header).toContain("deadline exhausted");
+  // The full summary fits before work, then misses by one byte with the new header.
+  const maxTokens = Buffer.byteLength([header, recap].join("\n")) - 1;
+  const result = await sessionStartBrief({ ...options, maxTokens });
+  expect(captureLines(result.context).map(row => row.excerpt)).toEqual(prefix ? [record, prefix, "older"] : [record, "older"]);
+  expect(result.context).toContain("deadline exhausted");
+  expect(result.coverage.capture).toBe("partial");
+  expect(result.tokens).toBeLessThanOrEqual(maxTokens);
+});
+
 test("#932 a shortened summary leaves admitted Records byte-identical and in front", async () => {
   const f = fixture(), record = "amem: finding | src/a.ts | whole structured record";
   add(f, "Record", record, f.now - 1, { paths: ["src/a.ts"] });
