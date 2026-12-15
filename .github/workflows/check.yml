@@ -87,7 +87,7 @@ jobs:
           key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
           restore-keys: ${{ runner.os }}-bun-
       - run: bun install --frozen-lockfile
-      # Whole-file milliseconds from a dgx02 Linux full-suite run, balancing four shards on both OSes (#402).
+      # Whole-file milliseconds from a dgx02 Linux full-suite run, balancing the Ubuntu and macOS shard totals declared below (4 and 8 since #950, #402).
       # ponytail: one weight set serves both layouts and new files use Bun's median; split per OS if a shard drifts past 1.5x the mean.
       # Refresh on dgx02: bun test --timings=test/ci-timings.json --update-timings
       - run: bun test --timeout 20000 --shard=${{ matrix.shard }}/${{ matrix.total }} --timings=test/ci-timings.json
