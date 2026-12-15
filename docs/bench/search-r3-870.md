@@ -47,6 +47,51 @@ The MiB columns give the raw process peak at search completion. All 30 samples h
 | empty | 4 | head | 61.78515625 | 61.7109375 | 24.951 | 24.805 | 70.90 | 72.84 |
 | empty | 5 | main | 62.6015625 | 61.34765625 | 25.083 | 25.040 | 72.24 | 70.74 |
 
+## Frozen journal construction on v0.62.1 (#922)
+
+**The release reproduced the overage on 2026-12-15.** With 14,280 records live, none of 10 cold constructions reached 200 MiB. After freezing those records in checkpoint 11, 12 of 20 reached that limit. The largest was 255.33 MiB. The median across the two identical copies rose from 159.51 to 224.56 MiB. R3 requires each construction to stay below 200 MiB.
+
+The [individual construction and phase samples](search-922.json) include elapsed milliseconds and Linux one-minute load. The two columns of `--paired-construct` used separate packages with identical `src/` from `v0.62.1` (`11789de`, tree `5d63a3cb0ae70877e8012873cb97dd9bde14d619`). This measures run-to-run variation before a candidate. Driver `e078a86` also reports the existing construct timer and load in the parent. Load after each baseline child ranged from 2.82 to 3.04.
+
+| Journal | Driver label | Calls | Median MiB | Max MiB | At least 200 MiB | Median ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| live | main | 5 | 165.86 | 173.47 | 0 | 2274.28 |
+| live | head | 5 | 153.16 | 171.18 | 0 | 2266.17 |
+| frozen | main | 10 | 226.33 | 255.33 | 6 | 2418.64 |
+| frozen | head | 10 | 224.17 | 253.48 | 6 | 2411.08 |
+
+All three runs used one Linux x86_64 host, Bun 1.4.4 and fresh `--smol` children. The driver created a disposable synthetic home per run with 879,000 captures in 242 databases, 18 writer roots, a post-activation realm extension and 10 checkpoints before freezing the journal. The parent brought both indexes current. The project and user indexes measured 65,425,408 and 89,649,152 bytes in the baseline. The same home served both layouts within each run.
+
+In the baseline, five live pairs and ten frozen pairs alternated starting package continuously across the checkpoint. Each child issued only an empty first query and reported one unshared `construct` rise before query execution. The table uses the raw process peak at that point and the time inside construction.
+
+### Isolating projection validation
+
+**The full projection digest accounts for a rise of about 58 to 60 MiB during validation. The first observed crossings came later in the store open.** Two separate diagnostic runs used the same release source and fixture recipe. The children stopped before search. A benchmark-only loader inserted timers and Linux process readings in memory, preserving all proof checks. Each mode ran five times per applicable layout, rotating the first mode. These samples stay separate from the baseline.
+
+- `window` stopped after `resolvePlacementWindow`. Cold verification enumerated, statted and hashed 2,134 archive members (92,530,318 bytes) live and 2,377 (102,231,089 bytes) frozen. The verify timer ended before hashing the stamp key.
+- Every other mode decoded 238 journal chunks (9,613,614 bytes) and checked the compact frontier against 14,280 record seals. Frozen replay ended just before comparing chunk count, sequence, head and projection digest with the checkpoint. Live replay included the empty archived projection check, live tail, fence and inventory checks.
+- `anchors` timed `readPlacementWriterJournalAnchors` and then opened the store with those anchors warm. `open` called `openExistingShardStore` directly in a fresh process.
+- Two live controls added a full digest of the populated projection. `extra-digest` stopped after reading anchors. `open-digest` continued through a direct store open. The parent compared the added digests with the validated frozen digest for the same records. All matched.
+
+The first run (`204fe64`, 35 children, load 2.89 to 3.58) saw direct open medians of 145.875 MiB live (max 147.934, 0 of 5 at or above 200) and 219.859 MiB frozen (max 229.398, 3 of 5). In the frozen anchor control the median rose from 99.617 MiB after replay to 159.082 after validation and 166.078 after the warm open. The extra live digest reproduced the rise from 101.438 to 160.605 MiB.
+
+The follow-up (`2b1dd29`, 40 children, load 2.86 to 3.18) added `open-digest` and readings around later archive checks. Each phase cell gives **median ms / median process VmHWM in MiB**. Timers nest. The last operation is window resolution, the warm open after a separately timed anchor read, the anchor read alone for `extra-digest`, or a direct open. The final columns use readings at the end of that operation.
+
+| Layout | Mode | Verify | Replay | Validate | Prior anchor read | Last operation | Max MiB | At least 200 MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| live | `window` | 131.67 / 65.273 | - | - | - | 166.07 / 66.219 | 67.555 | 0 |
+| live | `anchors` | 131.01 / 64.625 | 1023.53 / 102.180 | - | 1193.91 / 104.336 | 895.23 / 159.969 | 161.660 | 0 |
+| live | `extra-digest` | 131.15 / 65.605 | 1026.64 / 101.922 | 98.34 / 159.355 | - | 1302.82 / 161.199 | 162.352 | 0 |
+| live | `open` | 131.51 / 65.867 | 992.35 / 95.621 | - | - | 2070.08 / 143.816 | 144.445 | 0 |
+| live | `open-digest` | 133.82 / 66.348 | 994.18 / 95.629 | 100.99 / 153.703 | - | 2171.73 / 153.180 | 243.809 | 1 |
+| frozen | `window` | 146.24 / 69.219 | - | - | - | 182.94 / 70.047 | 70.297 | 0 |
+| frozen | `anchors` | 145.10 / 68.660 | 1025.21 / 99.746 | 98.86 / 157.922 | 1309.74 / 159.410 | 957.92 / 165.293 | 173.156 | 0 |
+| frozen | `open` | 146.21 / 68.961 | 999.48 / 94.094 | 101.01 / 153.523 | - | 2207.04 / 221.699 | 247.977 | 4 |
+
+The direct frozen opens reached a median 153.523 MiB at validation. Among the four over budget, the first reading at or above 200 MiB came around archive recheck 2 in one child, recheck 3 in two and recheck 5 in one, out of 22 checks each. One direct live open with the extra digest crossed at recheck 2. The primed opens stayed below the limit through 24 rechecks. Each pair in `rechecks` records VmHWM before enumeration and just before hashing the stamp key. Readings sometimes fell between observations, including 246.117 to 243.809 MiB by the end of the live outlier. The JSON retains each reading and phase VmRSS.
+
+Process peaks cannot identify individual allocations. The digest currently builds sorted entry arrays and a full canonical string. Hashing the same canonical bytes incrementally is a candidate for a paired test. The later rise remains unexplained and the R3 gap stays open.
+
 ## Paired construction result
 
 **Keep compact writer anchors.** On one synthetic fixture on a Linux host, the median construction peak fell **28.27 MiB** with the journal frozen and **37.27 MiB** with the same records live. The decision rule set before the run required at least a 20 MiB decrease in the frozen median and no increase in the live median. Both conditions passed.
@@ -693,12 +738,15 @@ To reproduce the paired construction comparison, use a clean checkout at `3ff846
 
 For the #924 caller comparison, use the measurement checkout for C. Prepare sibling packages `tag` and `paging` with `src/`, `bin/` and `package.json` from `11789de` and `69a6cbe` respectively. Give them the two `measure-search-r3-870*.ts` scripts from C and link the same installed dependencies. The driver uses a private home, checks the ordered responses by digest and emits one numeric record per timed call in execution order. The stage 2 injection script depends on the earlier source layout and is available at `0a814fd` only for reproduction.
 
+For the #922 baseline, give both `head` and `main` the tagged `src/`, `bin/` and `package.json` from `11789de`. Copy both `scripts/measure-search-r3-870*.ts` files and `test/fakes/sync-placement-inspection.ts` from `e078a86`, link the same installed dependencies and run the paired construction command from `head`. For each phase run, prepare only `head` with the same tagged files and include `scripts/measure-construct-922.ts`. Use scripts and helper from `204fe64` for the first run or `2b1dd29` for the follow-up. Set `AMEM_BENCH_COMMIT` to the full driver commit ID in these temporary packages. Verify the tagged source against `git rev-parse v0.62.1:src` before running.
+
 After `bun install --frozen-lockfile`, run one command at a time.
 
 | Command | Coverage |
 | --- | --- |
 | `bun scripts/measure-search-r3-870.ts --paired-search ../main` | Completion peaks and call times for ten curated pairs and five empty pairs with current indexes |
 | `bun scripts/measure-search-r3-870.ts --paired-construct ../main` | Paired construct peaks for five live and ten frozen pairs, empty first query only |
+| `bun scripts/measure-search-r3-870.ts --construct-phases` | Archive verification, compact replay, projection digest and store open in fresh children (#922). Add `--smoke` for a small fixture. |
 | `bun scripts/measure-search-r3-870.ts` | Capture-size matrix with shared and stdio sessions, clear and locked |
 | `bun scripts/measure-search-r3-870.ts --capture-phases` | Same capture matrix with fixed scoring time and per-call phase timers (#924) |
 | `bun scripts/measure-search-r3-870.ts --capture-feasibility` | Check out `0a814fd` first for the isolated read and TEMP commit measurements (#924) |
