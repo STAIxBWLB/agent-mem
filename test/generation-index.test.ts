@@ -4,6 +4,9 @@ import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, ren
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GenerationIndex } from "../src/memory/generation-index.ts";
+import { SegmentReader, SegmentReadBudgetError } from "../src/memory/bridge.ts";
+import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { INDEX_VERSION, indexFileName } from "../src/memory/index-file.ts";
 import { buildPublicPruneIndex, entryId, machineId, MEMORY_SCHEMA, MemoryStore, openShardStore, type Entry, type NoteInput } from "../src/memory/store.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
@@ -415,6 +418,161 @@ async function noRealmHome() {
   expect(resolveShardProfile(f.memoryDir, { project: PROJECT }).foreignPruneFormat).toBeString();
   return f;
 }
+const suffixMachine = "9230000000000001";
+function suffixLine(project: string, text: string, machine = suffixMachine) {
+  const body = { ...note(text), project, tier: "long", schema: MEMORY_SCHEMA, machine, at: new Date(NOW).toISOString() } as const;
+  return canonicalJSON({ ...body, id: entryId(body) }) + "\n";
+}
+
+function compareSuffix(store: MemoryStore, project: string, count: number) {
+  const search = () => store.search("suffixneedle", { project, groupTasks: false, limit: 300 });
+  const tables = store.derivedTables(), result = search();
+  expect(result.hits).toHaveLength(count);
+  store.rebuild();
+  expect(store.derivedTables()).toEqual(tables);
+  expect(search()).toEqual(result);
+}
+
+for (const version of ["v2", "v3"] as const) test(`#923 ${version} large suffix, partial line, completion and no-op match rebuild`, async () => {
+  const f = await placementActivationFixture();
+  try {
+    if (version === "v3") expect((await activateSyncPlacement(f.options("apply"))).active).toBe(true);
+    expect(readSelector(f.base).selector?.schema).toBe(`agent-mem.profile/${version}` as const);
+    const store = openShardStore({ memoryDir: f.base, project: f.project, now, deferPromotions: true });
+    try {
+      const file = join(store.dir, "log", suffixMachine + ".jsonl");
+      const large = Array.from({ length: 160 }, (_, i) => suffixLine(f.project, "suffixneedle " + i + " " + "index row ".repeat(160))).join("");
+      const last = Buffer.from(suffixLine(f.project, "suffixneedle 끝"));
+      const split = last.indexOf("끝") + 1;
+      expect(split).toBeGreaterThan(1);
+      let expected = Buffer.alloc(0);
+      const step = (part: Buffer, count: number) => {
+        if (part.length) appendFileSync(file, part);
+        expected = Buffer.concat([expected, part]);
+        store.refresh();
+        compareSuffix(store, f.project, count);
+        expect(readFileSync(file).equals(expected)).toBe(true);
+      };
+      step(Buffer.from(large), 160);
+      step(last.subarray(0, split), 160);
+      step(last.subarray(split), 161);
+      step(Buffer.alloc(0), 161);
+    } finally { store.close(); }
+  } finally { f.close(); }
+}, 60_000);
+
+test("#923 generation lines preserve lossy UTF-8 and reject whitespace on refresh and rebuild", async () => {
+  const f = await noRealmHome(), store = open(f.memoryDir);
+  try {
+    const file = join(store.dir, "log", suffixMachine + ".jsonl");
+    const invalid = Buffer.alloc(1, 255), replacement = invalid.toString("utf8");
+    const line = Buffer.from("\n" + suffixLine(PROJECT, "suffixneedle " + replacement));
+    const at = line.indexOf(replacement);
+    expect(at).toBeGreaterThan(0);
+    const input = Buffer.concat([line.subarray(0, at), invalid, line.subarray(at + Buffer.byteLength(replacement))]);
+    writeFileSync(file, input);
+    store.refresh();
+    compareSuffix(store, PROJECT, 1);
+    expect(readFileSync(file)).toEqual(input);
+    const before = store.derivedTables();
+    appendFileSync(file, "  \t\n");
+    for (const read of [() => store.refresh(), () => store.rebuild()]) {
+      expect(read).toThrow("generation input unavailable");
+      expect(store.derivedTables()).toEqual(before);
+    }
+  } finally { store.close(); }
+});
+
+test("#923 a changed database frontier discards the captured suffix and takes a fresh checkpoint", async () => {
+  const f = await noRealmHome(), store = open(f.memoryDir), other = open(f.memoryDir);
+  try {
+    const file = join(store.dir, "log", suffixMachine + ".jsonl");
+    const first = suffixLine(PROJECT, "suffixneedle first"), second = suffixLine(PROJECT, "suffixneedle second");
+    writeFileSync(file, first);
+    let reads = 0;
+    class RacingReader extends SegmentReader {
+      override read(...args: Parameters<SegmentReader["read"]>) {
+        const input = super.read(...args);
+        if (args[0] === file && ++reads === 1) {
+          appendFileSync(file, second);
+          other.refresh();
+        }
+        return input;
+      }
+    }
+    (store as unknown as { generationIndex: GenerationIndex }).generationIndex.refresh(0, new RacingReader());
+    expect(reads).toBe(2);
+    expect(store.derivedTables()).toEqual(other.derivedTables());
+    compareSuffix(store, PROJECT, 2);
+    expect(readFileSync(file, "utf8")).toBe(first + second);
+  } finally { other.close(); store.close(); }
+});
+
+test("#923 an interrupted refresh publishes no rows or offsets, then reopening matches rebuild", async () => {
+  const f = await noRealmHome(), store = open(f.memoryDir), observer = open(f.memoryDir);
+  const first = join(store.dir, "log", suffixMachine + ".jsonl"), nextMachine = "9230000000000002";
+  const second = join(store.dir, "log", nextMachine + ".jsonl");
+  const initial = suffixLine(PROJECT, "suffixneedle first");
+  const rest = Array.from({ length: 100 }, (_, i) => suffixLine(PROJECT, "suffixneedle " + i, nextMachine)).join("");
+  const target = store as unknown as { apply(line: string, path: string): void };
+  const apply = target.apply.bind(store), before = observer.derivedTables();
+  let applied = 0;
+  const hook = spyOn(target, "apply").mockImplementation((line, path) => {
+    apply(line, path);
+    if (++applied === 75) {
+      expect(observer.derivedTables()).toEqual(before);
+      throw Error("interrupted during suffix");
+    }
+  });
+  try {
+    writeFileSync(first, initial);
+    writeFileSync(second, rest);
+    expect(() => store.refresh()).toThrow("interrupted during suffix");
+    expect(applied).toBe(75);
+    expect(observer.derivedTables()).toEqual(before);
+    expect(store.derivedTables()).toEqual(before);
+  } finally { hook.mockRestore(); observer.close(); store.close(); }
+  const reopened = open(f.memoryDir);
+  try {
+    compareSuffix(reopened, PROJECT, 101);
+    expect(readFileSync(first, "utf8")).toBe(initial);
+    expect(readFileSync(second, "utf8")).toBe(rest);
+  } finally { reopened.close(); }
+});
+
+test("#923 rewrite and truncation of a committed prefix refuse without moving any table", async () => {
+  const f = await noRealmHome(), store = open(f.memoryDir);
+  try {
+    const file = join(store.dir, "log", suffixMachine + ".jsonl");
+    const first = suffixLine(PROJECT, "prefix A"), last = suffixLine(PROJECT, "prefix B");
+    writeFileSync(file, first + last);
+    store.refresh();
+    const before = store.derivedTables();
+    for (const bytes of [suffixLine(PROJECT, "prefix C") + last, first]) {
+      writeFileSync(file, bytes);
+      expect(() => store.refresh()).toThrow("person inspection required");
+      expect(store.derivedTables()).toEqual(before);
+      expect(readFileSync(file, "utf8")).toBe(bytes);
+    }
+  } finally { store.close(); }
+});
+
+test("#923 reserve the whole comparison before reading and keep returned bytes independent of the prefix cache", () => {
+  const dir = mkdtempSync(join(tmpdir(), "amem-prefix-")); roots.push(dir);
+  const file = join(dir, "prefix"), complete = "a".repeat(2 * 65536 + 7) + "\n";
+  writeFileSync(file, complete);
+  const short = new SegmentReader(2 * complete.length - 1);
+  expect(() => short.read(file)).toThrow(SegmentReadBudgetError);
+  expect(short.metrics().bytesRead).toBe(complete.length);
+  const reader = new SegmentReader(), prior = { ...reader.read(file), source: "generation", path: "log/prefix.jsonl" };
+  expect(reader.metrics().bytesRead).toBe(2 * complete.length);
+  prior.bytes.fill(0);
+  appendFileSync(file, "new\ntail");
+  reader.resetMetrics();
+  expect(reader.read(file, prior)).toMatchObject({ start: complete.length, tailBytes: 4, bytes: Buffer.from("new\n") });
+  expect(reader.metrics()).toEqual({ bytesRead: 2 * complete.length + 12, bytesHashed: 4, coldChanged: 0 });
+});
+
 function countRebuilds<T>(work: () => T): { result: T; rebuilds: (string | undefined)[] } {
   const rebuilds: (string | undefined)[] = [], rebuild = GenerationIndex.prototype.rebuild;
   GenerationIndex.prototype.rebuild = function (this: GenerationIndex, ...args: Parameters<typeof rebuild>) { rebuilds.push(this.profile.shardKey); return rebuild.apply(this, args); };
