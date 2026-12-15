@@ -11,7 +11,7 @@ import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 
 // Drive the real resolver with local Git answers. Charge the cold miss its supplied
 // deadline on a controlled clock, independently of the test runner's scheduling.
-function recapFixture(cleanupMs = 0.1, initialLookupMs = 0) {
+function recapFixture(cleanupMs = 0.1, elapsedBeforeBriefMs = 0) {
   const f = hookFixture("https://example.test/owner/root.git");
   const slow = join(f.root, "slow"), marker = join(f.root, "queries"), preload = join(f.root, "clock.ts");
   const git = (...args: string[]) => {
@@ -27,9 +27,10 @@ function recapFixture(cleanupMs = 0.1, initialLookupMs = 0) {
   writeFileSync(preload, `import { readFileSync, appendFileSync } from "node:fs";
 let now = 0;
 Object.defineProperty(performance, "now", { value: () => now, configurable: true });
+// Charge elapsed time only after both Git prefetch and the real ps supervisor have settled.
+globalThis.__beginBrief = () => { now = ${elapsedBeforeBriefMs}; };
 globalThis.__git = (argv, env, left) => {
   const cwd = argv[argv.indexOf("-C") + 1];
-  if (cwd === ${JSON.stringify(f.cwd)}) now = ${initialLookupMs};
   appendFileSync(${JSON.stringify(marker)}, cwd + " " + left + "\\n");
   if (cwd === ${JSON.stringify(slow)}) {
     now += Math.max(0, left) + ${cleanupMs};
@@ -39,6 +40,11 @@ globalThis.__git = (argv, env, left) => {
   return { status: result.exitCode, stdout: result.stdout.toString() };
 };
 Bun.plugin({ name: "cold-project-clock", setup(builder) {
+  builder.onLoad({ filter: /[/]hooks[.]ts$/ }, ({path}) => {
+    const source = readFileSync(path, "utf8"), anchor = "const brief = await sessionStartBrief";
+    if (source.split(anchor).length !== 2) throw Error("brief clock anchor changed");
+    return { loader: "ts", contents: source.replace(anchor, "globalThis.__beginBrief(); " + anchor) };
+  });
   builder.onLoad({ filter: /[/]hook-native[.]ts$/ }, ({path}) => {
     const source = readFileSync(path, "utf8"), anchor = "if (signal?.aborted) throw";
     if (source.split(anchor).length !== 2) throw Error("native probe anchor changed");
