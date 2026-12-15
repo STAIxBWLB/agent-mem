@@ -152,6 +152,17 @@ test("#930 maintenance admits a new cwd over a newer missing directory, then ser
   expect(resolveHookProject({ ...binding(f), maintainCache: true, gitRead() { throw Error("unexpected Git"); } })).toBe(f.project);
 });
 
+test("#930 a full live cache breaks an oldest mtime tie by filename", () => {
+  const f = fixture(), { dir, rows, target } = filled(f);
+  const pair = [rows[0]!.file, rows[1]!.file].sort();
+  for (const file of pair) utimesSync(file, 100, 100);
+  expect(resolveHookProject({ ...binding(f), maintainCache: true })).toBe(f.project);
+  expect(readdirSync(dir)).toHaveLength(128);
+  expect(existsSync(pair[0]!)).toBe(false);
+  expect(existsSync(pair[1]!)).toBe(true);
+  expect(existsSync(target)).toBe(true);
+});
+
 test("#930 full live cache replaces only the oldest valid binding and leaves a fresh publisher alone", () => {
   const f = fixture(), { dir, rows, target } = filled(f, 127);
   const temporary = join(dir, "." + "a".repeat(64) + "-" + "b".repeat(24));

@@ -11,7 +11,7 @@ import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 
 // Drive the real resolver with local Git answers. Charge the cold miss its supplied
 // deadline on a controlled clock, independently of the test runner's scheduling.
-function recapFixture() {
+function recapFixture(cleanupMs = 0.1) {
   const f = hookFixture("https://example.test/owner/root.git");
   const slow = join(f.root, "slow"), marker = join(f.root, "queries"), preload = join(f.root, "clock.ts");
   const git = (...args: string[]) => {
@@ -31,7 +31,7 @@ globalThis.__git = (argv, env, left) => {
   const cwd = argv[argv.indexOf("-C") + 1];
   appendFileSync(${JSON.stringify(marker)}, cwd + " " + left + "\\n");
   if (cwd === ${JSON.stringify(slow)}) {
-    now += Math.max(0, left) + 0.1;
+    now += Math.max(0, left) + ${cleanupMs};
     throw Error("native metadata deadline");
   }
   const result = Bun.spawnSync(argv, { env, stdout: "pipe", stderr: "pipe" });
@@ -39,7 +39,7 @@ globalThis.__git = (argv, env, left) => {
 };
 Bun.plugin({ name: "cold-project-clock", setup(builder) {
   builder.onLoad({ filter: /[/]hook-native[.]ts$/ }, ({path}) => {
-    const source = readFileSync(path, "utf8"), anchor = "if (signal?.aborted)";
+    const source = readFileSync(path, "utf8"), anchor = "if (signal?.aborted) throw";
     if (source.split(anchor).length !== 2) throw Error("native probe anchor changed");
     return { loader: "ts", contents: source.replace(anchor, 'if (argv.includes("-C")) return globalThis.__git(argv, env, timeRemaining()); ' + anchor) };
   });
@@ -52,8 +52,8 @@ Bun.plugin({ name: "cold-project-clock", setup(builder) {
   return { ...f, slow, marker, recap, start, git };
 }
 
-for (const order of ["none", "first", "last"]) test("#930 SessionStart keeps the verified recap with a cold timeout " + order, () => {
-  const f = recapFixture(), now = Date.now();
+for (const order of ["none", "first", "last", "last with cleanup"]) test("#930 SessionStart keeps the verified recap with a cold timeout " + order, () => {
+  const f = recapFixture(order === "last with cleanup" ? 3.1 : 0.1), now = Date.now();
   try {
     f.recap("payload-session", f.cwd, "verified payload recap", now, 100);
     if (order !== "none") f.recap("cold-session", f.slow, "unresolved recap", now + 1, order === "first" ? 101 : 99);
