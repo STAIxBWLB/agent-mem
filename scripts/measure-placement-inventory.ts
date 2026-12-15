@@ -2,6 +2,10 @@
  * #450 AC4: time and memory of one whole-inventory placement sync on a synthetic home with the user realm plus 22 project
  * realms (23 realms, matching the observed machine), against a local bare remote. Diagnostic only: it changes no budget.
  * Runs the first sync (all realms committed) and a second no-change sync; prints wall time and the process's peak RSS.
+ *
+ * #925: `--matrix` (and `--prepare`/`--child`, its own sub-processes) measures memory across a multi-publication sync with a
+ * fresh child process per measured pass; see scripts/measure-placement-memory.ts and docs/bench/placement-sync-memory.md.
+ * Without those flags this script's output is unchanged.
  */
 import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -18,6 +22,11 @@ import { acquireMutation } from "../src/memory/mutation.ts";
 import { ensurePlacementFence } from "../src/memory/sync-placement-journal-storage.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_SHARDS_SCHEMA } from "../src/memory/sync-placement-format.ts";
 import { syncMemory } from "../src/memory/sync.ts";
+
+if (["--matrix", "--prepare", "--child"].some(flag => process.argv.includes(flag))) {
+  await import("./measure-placement-memory.ts");
+  process.exit(); // Preserve the matrix's verification status.
+}
 
 const PROJECTS = Number(process.env.AMEM_MEASURE_PROJECTS ?? 22), NOTES = Number(process.env.AMEM_MEASURE_NOTES ?? 20);
 const json = (value: unknown) => canonicalJSON(value) + "\n";
