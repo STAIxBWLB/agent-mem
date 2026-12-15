@@ -339,6 +339,7 @@ async function runSharedChild(cwd: string, home: string, runs: number, idleMs: n
       for (const label of first ? [first] : order(run)) calls.push(await call(label, run));
     }
     await Bun.sleep(200);
+    (globalThis as { __retention?: { settled(): void } }).__retention?.settled();
     console.log(JSON.stringify({ startupMs: round(ready), idle, calls, observations }));
   } finally { await backend.close?.(); }
 }
@@ -483,7 +484,9 @@ async function main(): Promise<void> {
   const probe = process.argv.includes("--curated-probe");
   const catchUp = process.argv[2] === "--paired-catch-up";
   const detail = process.argv[2] === "--catch-up-detail";
-  if (detail && process.argv.slice(3).some(arg => arg !== "--single")) throw Error("use --catch-up-detail [--single]");
+  const retention = process.argv.includes("--retention");
+  if (retention && !detail || detail && process.argv.slice(3).some(arg => !["--single", "--retention"].includes(arg)))
+    throw Error("use --catch-up-detail [--single] [--retention]");
   const pairedSearch = process.argv.includes("--paired-search");
   const paired = process.argv.indexOf(catchUp ? "--paired-catch-up" : pairedSearch ? "--paired-search" : "--paired-construct");
   const mainDir = paired < 0 ? undefined : process.argv[paired + 1];
@@ -523,17 +526,20 @@ async function main(): Promise<void> {
     if (catchUp || detail) {
       const { measureCatchUp, traceCatchUp } = await import("./measure-search-r3-870-child.ts");
       const single = process.argv.includes("--single"), trace = detail || process.argv.includes("--trace");
-      if (trace) traceCatchUp(root);
-      console.log(JSON.stringify({ commit, bun: Bun.version, fixture, single, trace, detail }));
+      if (trace) traceCatchUp(root, retention);
+      console.log(JSON.stringify({ commit, bun: Bun.version, fixture, single, trace, detail, ...(retention ? { retention } : {}) }));
       await measureCatchUp(root, home, project, single, detail, async (stage, pair, arm, rows, bytes) => {
-        if (detail) {
+        if (detail) for (const control of retention ? ["text", "parse", "hash", "serialize", "id", ""] : [""]) {
           const load = load1();
           const child = Bun.spawnSync([process.execPath, "--smol", import.meta.path, "--shared-child", cwd, home, "1", "0",
-            stage.startsWith("user-") ? "decode-user" : "decode-project", ...(single ? ["--single"] : [])],
+            stage.startsWith("user-") ? "decode-user" : "decode-project", ...(single ? ["--single"] : []),
+            ...(retention ? ["--retention"] : []), ...(control ? ["--control=" + control] : [])],
             { cwd, env: allowedEnv(home, root), stdout: "pipe", stderr: "pipe" });
           if (!child.success) throw Error(child.stderr.toString().slice(-600));
           const decodeOnly = JSON.parse(child.stdout.toString());
           if (decodeOnly.rows !== rows || decodeOnly.bytes !== bytes) throw Error("decode control size mismatch");
+          if (retention && (decodeOnly.control !== (control || undefined) || !decodeOnly.retention?.live.settled
+            || !control && !decodeOnly.retention.rowSetBytes)) throw Error("missing decoder retention control");
           console.log(JSON.stringify({ stage, load, decodeOnly }));
         }
         rmSync(join(home, "metrics.jsonl"), { force: true });
@@ -555,6 +561,13 @@ async function main(): Promise<void> {
           rmSync(file);
           if (phases.bytes !== bytes || phases.rows !== rows || !phases.committed || !phases.ftsMs) throw Error("invalid catch-up trace");
           if (detail && (!phases.reduced || phases.prunes !== 0 || phases.snapshotRows < rows)) throw Error("missing reduction trace");
+          if (retention) {
+            const r = phases.retention;
+            if (!r?.live.committed || !r.live.overlap || !r.live.settled || r.touched !== rows || r.prefixBytes !== bytes || r.suffixBytes !== bytes
+              || r.parsed.count !== rows || r.store.count !== rows || r.validated.count !== (r.parked ? 0 : rows)
+              || r.sqlRows !== rows + 1 || r.sqlRows !== phases.snapshotRows || r.identical !== r.sqlRows || r.mapSize !== r.sqlRows)
+              throw Error("incomplete retention trace");
+          }
         }
         console.log(JSON.stringify({ stage, pair, arm, rows, bytes, load, construct: metric("mcp-phase", "construct"),
           search: metric("search", "amem_search"), ...call, phases }));
@@ -656,7 +669,7 @@ if (process.argv[2] === "--shared-child") {
   }
   if (first === "decode-project" || first === "decode-user") {
     const { traceDecode } = await import("./measure-search-r3-870-child.ts");
-    console.log(JSON.stringify(traceDecode(home, memoryProjectKey(cwd), first === "decode-user")));
+    console.log(JSON.stringify(await traceDecode(home, memoryProjectKey(cwd), first === "decode-user")));
   } else if (first === "trace") {
     const { traceHistory } = await import("./measure-search-r3-870-child.ts");
     traceHistory(home, memoryProjectKey(cwd));

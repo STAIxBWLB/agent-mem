@@ -1,11 +1,11 @@
 // Fixture coordinator for --history and opt-in capture timing for #924.
 // Use production formats and the isolated bulk-fixture patterns in the placement tests.
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, copyFileSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { legacyEntries, SegmentReader } from "../src/memory/bridge.ts";
+import { checkedEntry, completeLines, legacyEntries, SegmentReader } from "../src/memory/bridge.ts";
 import { GenerationIndex } from "../src/memory/generation-index.ts";
 import { applyFormatRaise, installVersion, planFormatRaise } from "../src/memory/formats-raise.ts";
 import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
@@ -321,20 +321,143 @@ export async function measureCatchUp(root: string, home: string, project: string
   }
 }
 
-// Independent note-only control. Retain the same SegmentReader and captured
-// bytes, do the tagged line validation and canonicalization, never open SQLite.
-export function traceDecode(home: string, project: string, user: boolean) {
+// #923, diagnostics only. Also serialized into the preload so the production
+// modules are first loaded *after* installing its hooks. All sizes in bytes.
+function census(jsc: typeof import("bun:jsc"), read: typeof readFileSync, parked: boolean) {
+  const live: Record<string, { beforeRss: number; rss: number; heap: number; extra: number }> = {};
+  const rss = () => {
+    const bytes = Number(/^VmRSS:\s+(\d+)/m.exec(read("/proc/self/status", "utf8"))?.[1]) * 1024;
+    if (!bytes) throw Error("missing VmRSS");
+    return bytes;
+  };
+  function collect(stage: string) {
+    const beforeRss = rss();
+    jsc.releaseWeakRefs();
+    jsc.gcAndSweep();
+    const { heapSize: heap, extraMemorySize: extra } = jsc.heapStats();
+    return live[stage] = { beforeRss, rss: rss(), heap, extra };
+  }
+  const refs = { parsed: [] as WeakRef<object>[], validated: [] as WeakRef<object>[], store: [] as WeakRef<object>[] };
+  function watch(kind: keyof typeof refs, row: object) {
+    refs[kind].push(new WeakRef(row));
+    // Otherwise JSC keeps every target alive until this synchronous job ends.
+    jsc.releaseWeakRefs();
+  }
+  function survivors(list: WeakRef<object>[]) {
+    const count = list.length, alive = list.filter(ref => ref.deref() !== undefined).length;
+    list.length = 0;
+    return { count, alive };
+  }
+  const data: Record<string, unknown> = { parked, live };
+  const samples: Record<string, WeakRef<object>> = {};
+  function sample(name: string, value: object) {
+    samples[name] = new WeakRef(value);
+    jsc.releaseWeakRefs();
+  }
+  return {
+    data, collect, watch, sample,
+    settled() {
+      collect("settled");
+      data.alive = Object.fromEntries(Object.entries(samples).map(([name, ref]) => [name, !!ref.deref()]));
+    },
+    capture(reader: SegmentReader, segments: { bytes: Buffer }[]) {
+      const prefixes = [...reader["prefixes"].values()];
+      const buffers = new Set(prefixes.map(p => p.bytes.buffer));
+      if (segments.some(s => s.bytes.length && buffers.has(s.bytes.buffer))) throw Error("aliased capture");
+      data.prefixBytes = prefixes.reduce((n, p) => n + p.bytes.length, 0);
+      data.suffixBytes = segments.reduce((n, s) => n + s.bytes.length, 0);
+      sample("prefix", prefixes.find(p => p.bytes.length)!.bytes);
+      sample("suffix", segments.find(s => s.bytes.length)!.bytes);
+      collect("captured");
+    },
+    applied(touched: Set<string>) {
+      data.touched = touched.size;
+      data.idBytes = [...touched].reduce((n, id) => n + Buffer.byteLength(id), 0);
+      collect("withWeakRefs");
+      for (const key of Object.keys(refs) as (keyof typeof refs)[]) data[key] = survivors(refs[key]);
+      collect("applied");
+    },
+    sql(rows: { line: string }[]) {
+      data.sqlRows = rows.length;
+      sample("sql", rows);
+      data.lineBytes = rows.reduce((n, r) => n + Buffer.byteLength(r.line), 0);
+      collect("sql");
+      return rows;
+    },
+    mapped(row: object, i: number, rows: object[]) {
+      // The last callback still has the input array and all earlier outputs.
+      if (i === rows.length - 1) collect("overlap");
+      return row;
+    },
+    sources(all: Map<string, object>, rows: { row: { id: string } }[]) {
+      data.mapSize = all.size;
+      data.identical = rows.reduce((n, r) => n + Number(all.get(r.row.id) === r), 0);
+      collect("sources");
+    },
+  };
+}
+
+const parkedReader = () => readFileSync(join(ownRoot, "src/memory/generation-index.ts"), "utf8").includes("for (const raw of completeLines(suffix))");
+
+// Calibrate one full set of JSON.parse results in the decoder *after* its
+// peak has been recorded. Compare live heap with and without those roots.
+function calibrate(probe: ReturnType<typeof census>, segments: { bytes: Buffer }[], expected: number) {
+  const rows: NoteEntry[] = [];
+  let textBytes = 0;
+  for (const segment of segments) for (const raw of completeLines(segment.bytes)) {
+    const row = JSON.parse(raw.toString("utf8")) as NoteEntry;
+    textBytes += Buffer.byteLength(row.text);
+    rows.push(row);
+  }
+  if (rows.length !== expected) throw Error("incomplete decoder calibration");
+  const held = probe.collect("held").heap;
+  rows.length = 0;
+  const dropped = probe.collect("dropped").heap;
+  if (held <= dropped) throw Error("decoder control did not release rows");
+  return { ...probe.data, textBytes, rowSetBytes: held - dropped };
+}
+
+// Independent note-only controls. Keep the same reader and captured bytes.
+// Each isolation arm starts a fresh process and never opens SQLite.
+export async function traceDecode(home: string, project: string, user: boolean) {
   const dir = user ? join(home, "user") : shardDir(home, project);
+  const parked = process.argv.includes("--retention") && parkedReader();
+  const probe = process.argv.includes("--retention") ? census(require("bun:jsc"), readFileSync, parked) : undefined;
+  const control = probe && process.argv.find(arg => arg.startsWith("--control="))?.slice(10);
+  probe?.collect("initial");
   const reader = new SegmentReader(), peak = () => processPeakRssKB()! / 1024;
   const initial = peak(), start = performance.now();
   const segments = Array.from({ length: process.argv.includes("--single") ? 1 : 36 }, (_, i) => {
     const path = "log/" + writer(user, i) + ".jsonl";
     return { ...reader.read(join(dir, path)), source: "generation", path, local: false };
   });
-  const readMs = performance.now() - start, read = peak(), decodeStart = performance.now();
+  const readMs = performance.now() - start, read = peak();
+  probe?.capture(reader, segments);
+  const decodeStart = performance.now();
   let rows = 0, bytes = 0;
   for (const segment of segments) {
     bytes += segment.bytes.length;
+    if (parked || control) {
+      for (const raw of completeLines(segment.bytes)) {
+        const line = raw.toString("utf8");
+        if (control === "text") {
+          if (line.length !== raw.length) throw Error("unexpected synthetic line");
+        } else if (control === "hash") {
+          if (createHash("sha256").update(line).digest("hex").length !== 64) throw Error("missing hash");
+        } else {
+          const row = JSON.parse(line) as NoteEntry;
+          if (row.op !== "note") throw Error("expected synthetic note");
+          if (control === "id") {
+            const { id, ...body } = row;
+            if (entryId(body) !== id) throw Error("invalid synthetic id");
+          } else if (control === "serialize") {
+            if (canonicalJSON(row) !== line) throw Error("invalid canonical line");
+          } else if (control !== "parse" && canonicalJSON(checkedEntry(row)) !== line) throw Error("invalid fixture note");
+        }
+        rows++;
+      }
+      continue;
+    }
     for (const line of segment.bytes.toString("utf8").split("\n").filter(Boolean)) {
       if (JSON.parse(line).op !== "note") throw Error("expected synthetic notes");
       const data = Buffer.from(line + "\n"), hash = createHash("sha256").update(data).digest("hex");
@@ -344,15 +467,22 @@ export function traceDecode(home: string, project: string, user: boolean) {
     }
   }
   const decodeMs = performance.now() - decodeStart, decoded = peak();
+  if (probe) {
+    probe.collect("decoded");
+    await Bun.sleep(200);
+    probe.settled();
+  }
+  const retention = probe && (control ? probe.data : calibrate(probe, segments, rows));
   const metrics = reader.metrics();
   if (!initial || !read || !decoded || metrics.bytesRead !== 2 * bytes || metrics.bytesHashed !== bytes)
     throw Error("unexpected decode control");
-  return { initial, read, decoded, readMs, decodeMs, rows, bytes };
+  return { initial, read, decoded, readMs, decodeMs, rows, bytes, retention, control };
 }
 
 // Diagnostic arm only. Preload before the shared child's static imports. Keep
 // every read, validation and write, and fail if a timing anchor changes.
-export function traceCatchUp(root: string) {
+export function traceCatchUp(root: string, retention = false) {
+  const parked = retention && parkedReader();
   const lines = 'segment.bytes.subarray(Math.max(0, consumed - (segment.start ?? 0))).toString("utf8").split("\\n").filter(Boolean)';
   const edits = [
     ["try { input = this.capture(reader); }", `try {
@@ -362,6 +492,7 @@ export function traceCatchUp(root: string) {
       const bytes = input.segments.reduce((n, s) => n + s.bytes.length, 0);
       if (bytes) Object.assign(probe.data, { initial, readMs, bytes, read: probe.memory() });
     }`],
+    parked ? ['const line = raw.toString("utf8");', 'const decode = performance.now(), line = raw.toString("utf8");'] :
     [`for (const line of ${lines}) {`, `const split = performance.now(), lines = ${lines};
       probe.data.splitMs += performance.now() - split;
       if (lines.length) probe.observe("split");
@@ -396,12 +527,35 @@ export function traceCatchUp(root: string) {
       }
       for (const node of e.about)`],
   ];
+  const prune: string[][] = [];
+  if (retention) {
+    const sql = 'this.options.db.query("SELECT line,local,public,own,legacy FROM generation_rows ORDER BY id").all()';
+    edits.push(
+      ["if (bytes) Object.assign(probe.data,", "if (bytes) retain.capture(reader, input.segments); if (bytes) Object.assign(probe.data,"],
+      ["const canonical = canonicalJSON(row);", `retain.watch("parsed", parsed);
+        if (row !== parsed) retain.watch("validated", row);
+        const canonical = canonicalJSON(row);`],
+      ["probe.data.applied = probe.memory();", "probe.data.applied = probe.memory(); retain.applied(touched);"],
+      [sql, `retain.sql(${sql})`],
+      [".map(r => ({ row: JSON.parse(r.line) as Entry, placement:", ".map((r, i, input) => retain.mapped({ row: JSON.parse(r.line) as Entry, placement:"],
+      ["legacy: !!r.legacy }));", "legacy: !!r.legacy }, i, input));"],
+      ["probe.data.snapshotRows = snapshot.rows.length;", `probe.data.snapshotRows = snapshot.rows.length;
+        retain.data.expiries = snapshot.expiries.length; retain.sample("snapshot", snapshot.rows); retain.collect("snapshot");`],
+      ["probe.data.prunes = prunes.length;", 'probe.data.prunes = prunes.length; retain.collect("reduced");'],
+      ["probe.data.committed = probe.memory();", 'probe.data.committed = probe.memory(); retain.collect("committed");'],
+    );
+    store.push(["for (const node of e.about)", 'retain.watch("store", e); for (const node of e.about)']);
+    prune.push(["const all = sources(snapshot);", "const all = sources(snapshot); retain.sources(all, snapshot.rows);"]);
+  }
   put(join(root, "catch-up-probe.ts"), `
     import { readFileSync, writeFileSync } from "node:fs";
     const root = ${JSON.stringify(root)};
     if (process.env.HOME !== root || process.env.AMEM_HOME !== root + "/memory" || process.env.TMPDIR !== root)
       throw Error("catch-up probe needs the isolated benchmark home");
     const data = { rows: 0, splitMs: 0, decodeMs: 0, applyMs: 0, ftsMs: 0, maxFtsRise: 0 };
+    ${retention ? `const retain = (${census.toString()})(require("bun:jsc"), readFileSync, ${parked});
+      globalThis.__retention = retain;
+      data.retention = retain.data;` : ""}
     function memory() {
       const status = readFileSync("/proc/self/status", "utf8");
       const peak = Number(/^VmHWM:\\s+(\\d+)/m.exec(status)?.[1]) / 1024;
@@ -415,15 +569,16 @@ export function traceCatchUp(root: string) {
     } };
     process.once("exit", () => writeFileSync(root + "/catch-up.json", JSON.stringify(data), { flag: "wx", mode: 0o600 }));
     Bun.plugin({ name: "catch-up", setup(builder) {
-      builder.onLoad({ filter: /[/]src[/]memory[/](generation-index|store)[.]ts$/ }, ({ path }) => {
+      builder.onLoad({ filter: /[/]src[/]memory[/](generation-index|store${retention ? "|prune" : ""})[.]ts$/ }, ({ path }) => {
         let source = readFileSync(path, "utf8");
-        const edits = path.endsWith("/store.ts") ? ${JSON.stringify(store)} : ${JSON.stringify(edits)};
+        const edits = path.endsWith("/store.ts") ? ${JSON.stringify(store)}
+          : path.endsWith("/prune.ts") ? ${JSON.stringify(prune)} : ${JSON.stringify(edits)};
         for (const [needle, replacement] of edits) {
           const parts = source.split(needle);
           if (parts.length !== 2) throw Error("catch-up timing anchor changed: " + needle);
           source = parts.join(replacement);
         }
-        return { loader: "ts", contents: "const probe = globalThis.__catchUp;\\n" + source };
+        return { loader: "ts", contents: "const probe = globalThis.__catchUp; ${retention ? 'const retain = globalThis.__retention;' : ''}\\n" + source };
       });
     } });
   `);
