@@ -1041,3 +1041,20 @@ test("#782: doctor counts recent authored notes by source without modifying the 
   expect(exact(r)).toEqual(before);
   expect(await doctor(r, ["status"])).toContain("Run amem doctor for note session coverage");
 });
+
+test("#916: a recent writer refusal behind eight busy skips stays reported; a newer success hides an older refusal; skips touch no cadence state", async () => {
+  const r = rig(); r.note("a note so the home exists");
+  const { SyncProgress, syncProgressSidecar, syncStatusSnapshot } = await import("../src/memory/sync-progress.ts");
+  const { readSyncState, recordSyncAttempt } = await import("../src/memory/sync-cadence.ts");
+  const clock = { wall: Date.now() - 60_000 }, now = () => clock.wall, sink = syncProgressSidecar(r.memory), refusal = { causeClass: "missing", rootCategory: "setup receipt" } as const;
+  const holder = new SyncProgress({ sink: snapshot => sink(syncStatusSnapshot(snapshot, refusal)), intervalMs: 0, now, mono: now, operationId: "f".repeat(16) });
+  holder.phase("writer-verification");
+  for (let index = 0; index < 8; index++) { clock.wall += 1000; new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: (index + 1).toString(16).padStart(16, "0") }).skipBusy(); }
+  clock.wall += 1000; holder.finish("failed", "unavailable", "writer-pin");
+  const state = readSyncState(r.memory);
+  const first = await doctor(r);
+  expect(first.sections.cadence.sync.writerRefusal).toEqual(refusal);
+  expect(readSyncState(r.memory)).toEqual(state); // skips neither record a failure nor refresh the last success
+  recordSyncAttempt(r.memory, true, clock.wall + 1000); // a newer successful sync
+  expect((await doctor(r)).sections.cadence.sync.writerRefusal).toBeUndefined();
+}, 60_000);

@@ -188,3 +188,65 @@ test("#806: failed status names a category and both CLI versions accept a busy s
     expect(doctor.sections.cadence).toMatchObject({ status: "ok", sync: { failures: 0 } });
   }
 });
+
+/** #916: one holder starts, eight busy skips start and finish while it runs, then the holder ends with `end`. Deterministic clocks. */
+function overlapping(dir: string, end: (p: SyncProgress) => void, clock = { wall: 2_000_000 }) {
+  const now = () => clock.wall, sink = syncProgressSidecar(dir, { pid: process.pid }), id = (n: number) => n.toString(16).padStart(16, "0");
+  const holder = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "f".repeat(16) });
+  holder.phase("source-capture");
+  for (let index = 0; index < 8; index++) { clock.wall += 1000; new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: id(index + 1) }).skipBusy(); }
+  const during = readSyncStatus(dir, clock.wall, () => "live");
+  clock.wall += 1000; end(holder);
+  return { during, clock, id };
+}
+for (const [label, end, state] of [
+  ["success", (p: SyncProgress) => p.finish("succeeded"), "succeeded"],
+  ["failure with category", (p: SyncProgress) => p.finish("failed", "unavailable", "writer-pin"), "failed"],
+  ["ordinary cancellation", (p: SyncProgress) => p.finish("cancelled", "cancelled"), "cancelled"],
+] as const) test(`#916: a holder that finishes after eight overlapping busy skips stays first with seven skips (${label})`, () => {
+  const dir = home(), { during, clock } = overlapping(dir, end);
+  expect(during.operations).toHaveLength(8);
+  expect(during.operations[0]).toMatchObject({ operationId: "f".repeat(16), state: "running" });
+  const files = readdirSync(join(dir, SYNC_PROGRESS_DIR)).sort(), bytes = files.map(name => readFileSync(join(dir, SYNC_PROGRESS_DIR, name), "utf8"));
+  const after = readSyncStatus(dir, clock.wall);
+  expect(after.operations).toHaveLength(8);
+  expect(after.operations[0]).toMatchObject({ operationId: "f".repeat(16), state });
+  if (state === "failed") expect(after.operations[0]!.category).toBe("writer-pin");
+  expect(after.operations.slice(1).every(op => op.skipped === "busy")).toBe(true);
+  // Stable and read-only: repeated reads return the same ids, files are unchanged, and JSON and human output agree on order.
+  expect(readSyncStatus(dir, clock.wall).operations.map(op => op.operationId)).toEqual(after.operations.map(op => op.operationId));
+  expect(readdirSync(join(dir, SYNC_PROGRESS_DIR)).sort()).toEqual(files);
+  expect(files.map(name => readFileSync(join(dir, SYNC_PROGRESS_DIR, name), "utf8"))).toEqual(bytes);
+  const text = renderSyncStatus(after, clock.wall), order = after.operations.map(op => text.indexOf(op.operationId));
+  expect(order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1]!))).toBe(true);
+});
+
+test("#916: a later completion ranks ahead; eight newer finished operations still evict the holder", () => {
+  const dir = home(), { clock, id } = overlapping(dir, p => p.finish("succeeded")), sink = syncProgressSidecar(dir, { pid: process.pid }), now = () => clock.wall;
+  clock.wall += 1000; new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "e".repeat(16) }).finish("succeeded");
+  expect(readSyncStatus(dir, clock.wall).operations.slice(0, 2).map(op => op.operationId)).toEqual(["e".repeat(16), "f".repeat(16)]);
+  for (let index = 0; index < 8; index++) { clock.wall += 1000; new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: id(0x100 + index) }).finish("succeeded"); }
+  expect(readSyncStatus(dir, clock.wall).operations.map(op => op.operationId)).not.toContain("f".repeat(16));
+});
+
+test("#916: on equal last observation a real outcome precedes a busy skip, then newer start, then operation id", () => {
+  const dir = home(), sink = syncProgressSidecar(dir, { pid: process.pid }), clock = { wall: 3_000_000 }, now = () => clock.wall;
+  const real = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "a".repeat(16) });
+  clock.wall += 10; const skip = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "b".repeat(16) });
+  const twinA = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "c".repeat(16) }), twinB = new SyncProgress({ sink, intervalMs: 0, now, mono: now, operationId: "d".repeat(16) });
+  clock.wall += 10; skip.skipBusy(); real.finish("succeeded"); twinB.skipBusy(); twinA.skipBusy();
+  // All four end at the same instant: the real outcome first, then skips by newer start, then by operation id.
+  expect(readSyncStatus(dir, clock.wall).operations.map(op => op.operationId)).toEqual(["a".repeat(16), "b".repeat(16), "c".repeat(16), "d".repeat(16)]);
+});
+
+test("#916: an unknown owner stays running and first; an exited owner is interrupted and ranks by its last observation", () => {
+  const dir = home(), clock = { wall: 4_000_000 }, now = () => clock.wall, unknownOwner = { pid: 2 ** 22 + 1 }, goneOwner = { pid: 2 ** 22 + 2 };
+  const unknown = new SyncProgress({ sink: syncProgressSidecar(dir, unknownOwner), intervalMs: 0, now, mono: now, operationId: "1".repeat(16) }); unknown.phase("import");
+  clock.wall += 1000; const gone = new SyncProgress({ sink: syncProgressSidecar(dir, goneOwner), intervalMs: 0, now, mono: now, operationId: "2".repeat(16) }); gone.phase("journal");
+  clock.wall += 1000; new SyncProgress({ sink: syncProgressSidecar(dir, { pid: process.pid }), intervalMs: 0, now, mono: now, operationId: "3".repeat(16) }).skipBusy();
+  clock.wall += 1000; gone.alive(); // observed after the skip finished
+  writeFileSync(join(dir, SYNC_PROGRESS_DIR, "9".repeat(16) + ".json"), "{not json", { mode: 0o600 });
+  const report = readSyncStatus(dir, clock.wall, pid => pid === unknownOwner.pid ? "unknown" : pid === goneOwner.pid ? "gone" : "live");
+  expect(report.malformed).toBe(1);
+  expect(report.operations.map(op => [op.operationId, op.state])).toEqual([["1".repeat(16), "running"], ["2".repeat(16), "interrupted"], ["3".repeat(16), "cancelled"]]);
+});
