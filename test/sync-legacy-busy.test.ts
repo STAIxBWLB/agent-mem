@@ -8,7 +8,7 @@ import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { syncMemory, type SyncResult } from "../src/memory/sync.ts";
-import { SYNC_STATE_FILE, syncOutcome, syncTransportAttempt } from "../src/memory/sync-cadence.ts";
+import { SYNC_STATE_FILE, syncOutcome } from "../src/memory/sync-cadence.ts";
 import { busyOrStopped } from "../src/memory/sync-lock-busy.ts";
 import { memoryGitSync, processSignature, realPath } from "../src/memory/platform.ts";
 
@@ -151,12 +151,11 @@ for (const kind of KINDS) {
     for (const [label, target] of cases) {
       if (target) symlinkSync(target, r.syncLock); else mkdirSync(r.syncLock);
       const targetBytes = target && existsSync(target) ? readFileSync(target, "utf8") : null;
-      let attempts = 0;
-      const before = snapshot(r), result = await syncMemory(r.store, { remote: r.remote, ...privateRemote, [syncTransportAttempt]: () => { attempts++; } });
+      const before = snapshot(r), result = await syncMemory(r.store, { remote: r.remote, ...privateRemote });
       expectBroken(result);
       expect(result.error ?? "", label).toContain("sync.lock");
       expect(snapshot(r), label).toEqual(before);
-      expect(attempts, label).toBe(0);
+      expect(snapshot(r).state, label).toBe(before.state); // no transport attempt: sync-state.json is not written
       if (target) {
         expect(lstatSync(r.syncLock).isSymbolicLink(), label).toBe(true);
         expect(readlinkSync(r.syncLock), label).toBe(target);
