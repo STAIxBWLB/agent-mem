@@ -649,6 +649,8 @@ Each shared process can retire contexts after 60 seconds idle. Interleaving thre
 
 **Keep paging and grouped TEMP commits together.** Paging alone reduced the broad median by 29.70% shared and 29.64% stdio in the clear scenarios. Both changes reduced it by 30.72% and 30.93%, respectively. The largest clear median increase with both was 0.19% for empty stdio (0.045 ms). The combined arm peaked at 122.45 MiB across all scenarios. No response-time process peak reached 200 MiB in any arm. The broad margin over the target was under one percentage point in both clear scenarios. These results apply to this synthetic ASCII corpus.
 
+Both changes target FTS paging and TEMP commits, so the tendency of plain ASCII to overstate screening speedups is less relevant here, though costlier screening on mixed text could still reduce the overall gain.
+
 The [540 timed calls in execution order](search-924-v2.json) use the protocol committed at `3dabe68` and driver `06a94fa` on Linux x86_64 with Bun 1.4.4. The regenerated 242 databases had the same 2,483,871,744 bytes and 248,000 / 6,200 / 0 matches as the tagged baseline. The 27 interrupted samples, the separate 108-call smoke and 72 shared warm-up calls are excluded. No v2 calls were refused or retried. Every timed response matched the tagged reference for its query, including order. The longest observed shared idle interval was 17,236.60 ms. The sample file records the running maximum in each shared process and null for stdio.
 
 | Arm | Revision | Source tree |
