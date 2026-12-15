@@ -74,6 +74,9 @@ for (const scenario of ["initial realms", "admitted at genesis", "admitted after
         if (extended) {
           expect(observed.inventory).toBeInstanceOf(Error);
           expect(observed.paths).toBeInstanceOf(Error);
+          if (phase !== "intent-started") expect(observed.inventory, phase).toMatchObject({
+            message: expect.stringContaining("this operation needs the committed writer inventory"),
+          });
         }
       }
     }
@@ -167,7 +170,12 @@ test("#874: a fresh strict open during a verified renewal names the pending rene
   expect([...seen.keys()]).toEqual(phases);
   // Unpublished staging cannot be told apart from an abandoned one, so it keeps the generic error (documented limit).
   expect(seen.get("intent-started")).toMatch(/realm extension metadata is invalid/);
-  for (const phase of ["intent-published", "commit-started", "commit-fsync"]) expect(seen.get(phase), phase).toMatch(PENDING);
+  for (const phase of ["intent-published", "commit-started", "commit-fsync"]) {
+    const text = seen.get(phase);
+    expect(text, phase).toMatch(PENDING);
+    expect(text, phase).toContain("Wait for the running `amem migrate --sync-placement` renewal to finish and retry");
+    expect(text, phase).toContain("`amem migrate --sync-placement --resume`");
+  }
   expect(seen.get("intent-cleared")).toBe("");
   for (const text of seen.values()) expect(text).not.toMatch(/read_busy/);
 }, 60_000);

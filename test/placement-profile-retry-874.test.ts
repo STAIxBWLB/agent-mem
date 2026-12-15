@@ -1,21 +1,24 @@
 import { afterEach, expect, mock, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON } from "../src/memory/generation.ts";
+import { REALM_EXTENSION_LOG } from "../src/memory/sync-placement-realm-extension-storage.ts";
 import * as history from "../src/memory/sync-placement-writer-history.ts";
 import { SharedWriterRevisionError } from "../src/memory/sync-placement-writer-revision-format.ts";
 import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 // #874 (B): a sealed-profile read that straddles a renewal phase change retries a bounded number of times, only on `changed`.
 const real = { ...history };
-let script: (SharedWriterRevisionError["code"] | undefined)[] = [];
+let script: (SharedWriterRevisionError["code"] | (() => void) | undefined)[] = [];
 let calls = 0;
 mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
   ...real,
   readProfileWriterAnchors: (...args: Parameters<typeof real.readProfileWriterAnchors>) => {
-    const code = script[calls++];
-    if (code) throw new SharedWriterRevisionError(code);
-    return real.readProfileWriterAnchors(...args);
+    const step = script[calls++];
+    if (typeof step === "string") throw new SharedWriterRevisionError(step);
+    const anchors = real.readProfileWriterAnchors(...args);
+    step?.();
+    return anchors;
   },
 }));
 const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
@@ -38,6 +41,15 @@ test("#874: a profile read retries `changed` up to the bound and then succeeds",
   script = Array(PROFILE_CHANGED_ATTEMPTS - 1).fill("changed"); calls = 0;
   expect(resolveShardProfile(home, { project })).toEqual(before);
   expect(calls).toBe(PROFILE_CHANGED_ATTEMPTS);
+}, 60_000);
+
+test("#874: a moved extension at the final recheck retries once after a complete anchor read", async () => {
+  const { home, project } = await admitted();
+  const before = resolveShardProfile(home, { project });
+  // Change the captured stamp once without changing the valid chain or relying on clock resolution.
+  script = [() => utimesSync(join(home, REALM_EXTENSION_LOG), 1, 1)]; calls = 0;
+  expect(resolveShardProfile(home, { project })).toEqual(before);
+  expect(calls).toBe(2);
 }, 60_000);
 
 test("#874: `changed` past the bound, and every other cause on the first read, fail closed", async () => {
