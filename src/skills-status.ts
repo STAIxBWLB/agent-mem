@@ -59,7 +59,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
   const geminiHome = env.GEMINI_CLI_HOME;
-  let targetsHome = geminiHome === undefined;
+  let targetsHome = geminiHome === undefined || geminiHome === "";
   if (geminiHome && isAbsolute(geminiHome)) {
     try { targetsHome = realPath(resolve(geminiHome)) === home; } catch { targetsHome = false; }
   }
@@ -72,7 +72,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
       { root: join(home, ".gemini", "config", "skills"), sync: null, reason: "this skill root is unmanaged" },
       { root: join(home, ".gemini", "skills"), ...(targetsHome
         ? { sync: "asuite sync --tools amem --hosts gemini --apply" }
-        : { sync: null, reason: "GEMINI_CLI_HOME must be unset or an absolute path resolving to HOME" }) },
+        : { sync: null, reason: "GEMINI_CLI_HOME must be unset, empty or an absolute path resolving to HOME" }) },
     ],
   });
   roots.push({ host: "agy", scope: "project", root: workspace ? join(workspace, ".agents", "skills") : null, managed: false, suite: false, sync: agySync });
