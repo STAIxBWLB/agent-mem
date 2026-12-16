@@ -9,7 +9,10 @@ import { hostIngestSource, ingestHost, OPENCODE_QUIET_MS, replayGemini } from ".
 import { CaptureStore } from "../src/memory/capture.ts";
 import * as projectKeys from "../src/memory/project.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { realPath } from "../src/memory/platform.ts";
+import { memoryGitSync, realPath } from "../src/memory/platform.ts";
+import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
+import { MemoryStore } from "../src/memory/store.ts";
+import { syncMemory } from "../src/memory/sync.ts";
 
 // #647: synthetic host stores in a temp HOME only; no real user home is read.
 const roots: string[] = [];
@@ -546,15 +549,18 @@ test("agy refuses a gap before current WAL frames but accepts a previous-generat
   expect(await ingestHost("agy", opts)).toMatchObject({ errors: 0, remaining: false, imported: 0, unattributed: 1 });
 });
 
-test("agy charges invalid UTF-8 transcripts to the 256 changed-read budget", async () => {
+test("#965: agy charges invalid UTF-8 transcripts to the 256 changed-read budget and advances past them", async () => {
   const f = fixture(), uris = [pathToFileURL(f.cwd).href];
   const items = Array.from({ length: 257 }, (_, i) => ({ id: `10000000-${String(i).padStart(4, "0")}`, uris, idle: true, steps: [] }));
   const root = agy(f, items);
-  for (const { id } of items) writeFileSync(join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), Buffer.from([255]));
+  for (const { id } of items.slice(0, 256)) writeFileSync(join(root, "brain", id, ".system_generated", "logs", "transcript.jsonl"), Buffer.from([255]));
+  writeFileSync(join(root, "brain", items[256]!.id, ".system_generated", "logs", "transcript.jsonl"), line(step(0, "USER_INPUT", "DONE", "eligible")));
   expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({
     errors: 256, imported: 0, remaining: true, reason: "source_bound",
   });
-});
+  expect(existsSync(join(f.base, "projects"))).toBe(false);
+  expect(await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env })).toMatchObject({ errors: 0, imported: 1, remaining: false });
+}, 30_000);
 
 test("agy discovery orders by last_modified_time DESC and warm sessions do not starve newer or remaining sessions", async () => {
   const f = fixture();
@@ -597,3 +603,133 @@ test("agy discovery orders by last_modified_time DESC and warm sessions do not s
   expect(third).toMatchObject({ imported: 1, remaining: false, errors: 0 });
   expect(rows(f, 500).map(r => r.excerpt)).toContain("newest modified session");
 });
+
+function filteredPage(f: ReturnType<typeof fixture>) {
+  const uris = [pathToFileURL(f.cwd).href];
+  const root = agy(f, Array.from({ length: 257 }, (_, i) => ({
+    id: `12345678-${String(i).padStart(4, "0")}`, uris, idle: true,
+    steps: [step(0, "USER_INPUT", i === 0 || i % 2 ? "DONE" : "RUNNING", i ? SECRET : "older eligible question")],
+  })));
+  const db = new Database(join(root, "conversation_summaries.db"));
+  db.run("ALTER TABLE conversation_summaries ADD COLUMN last_modified_time INTEGER");
+  db.run("UPDATE conversation_summaries SET last_modified_time = rowid");
+  db.close();
+  const key = memoryProjectKey(f.cwd, { repositoryIsolation: true });
+  return { root, pending: join(f.base, "ingest-pending", shardKeyHash(key), "agy-next.json"), shard: shardDir(f.base, key) };
+}
+
+test("#965: a filtered first agy page advances without a shard and sync leaves its position local", async () => {
+  const f = fixture(), { pending, shard } = filteredPage(f);
+  const run = () => ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+  expect(await run()).toMatchObject({ imported: 0, files: 256, remaining: true, reason: "source_bound", errors: 0 });
+  expect(existsSync(shard)).toBe(false);
+  const position = JSON.parse(readFileSync(pending, "utf8"));
+  expect(position).toMatch(/^[a-f0-9]{64}$/);
+  expect(fs.lstatSync(pending).mode & 0o777).toBe(0o600);
+
+  const remote = join(f.root, "bare");
+  const git = (...args: string[]) => {
+    const output = memoryGitSync(args, { encoding: "utf8" });
+    expect(output.status).toBe(0);
+    return output.stdout;
+  };
+  git("init", "-q", "--bare", remote);
+  const store = new MemoryStore({ memoryDir: f.base, profile: "shared-v1", deferPromotions: true });
+  try {
+    store.note({ op: "note", project: "example.test/fixture/sync", scope: "project", tier: "long", kind: "finding",
+      peer: "fixture", source: "person", text: "published synthetic control", about: [] });
+    expect(await syncMemory(store, { remote, visibility: async () => "private" })).toMatchObject({ ok: true, pushed: true });
+  } finally { store.close(); }
+  const commits = git("-C", remote, "rev-list", "--all").trim().split("\n");
+  const history = commits.map(commit => git("-C", remote, "show", "--format=", "--root", commit)).join("");
+  expect(history).toContain("published synthetic control");
+  expect(history).not.toContain("ingest-pending");
+  expect(history).not.toContain(position);
+  expect(existsSync(shard)).toBe(false);
+
+  expect(await run()).toMatchObject({ imported: 1, errors: 0, remaining: false });
+  expect(existsSync(pending)).toBe(false);
+  expect(rows(f).map(row => row.excerpt)).toEqual(["older eligible question"]);
+  expect((await run()).imported).toBe(0);
+}, 30_000);
+
+test("#965: unsafe agy continuation falls back to newest first and never follows the link", async () => {
+  const f = fixture(), { root, pending, shard } = filteredPage(f);
+  const opts = { cwd: f.cwd, base: f.base, env: f.env };
+  await ingestHost("agy", opts);
+  const target = join(f.root, "saved");
+  fs.renameSync(pending, target);
+  const saved = readFileSync(target, "utf8");
+  fs.symlinkSync(target, pending);
+  expect(await ingestHost("agy", opts)).toMatchObject({ imported: 0, remaining: true, errors: 0 });
+  expect(existsSync(shard)).toBe(false);
+  expect(fs.lstatSync(pending).isSymbolicLink()).toBe(true);
+  expect(readFileSync(target, "utf8")).toBe(saved);
+  rmSync(pending);
+  fs.renameSync(target, pending);
+  const db = new Database(join(root, "conversation_summaries.db"));
+  db.run("DELETE FROM conversation_summaries WHERE rowid=1");
+  db.close();
+  writeFileSync(join(root, "brain", "12345678-0256", ".system_generated", "logs", "transcript.jsonl"),
+    line(step(0, "USER_INPUT", "DONE", "now eligible")));
+  expect(await ingestHost("agy", opts)).toMatchObject({ imported: 1, errors: 0 });
+}, 30_000);
+
+for (const kind of ["gemini", "agy"] as const) {
+  function source() {
+    const f = fixture();
+    if (kind === "gemini") geminiSession(f, "proj", f.cwd, [header("keep"), gem("m", "user", "original", 1)]);
+    else agy(f, [{ id: "12345678-abcd", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "original")] }]);
+    return { f, run: () => ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env }) };
+  }
+  test(`#965: ${kind} ignores both stamps and seen IDs after losing the capture DB`, async () => {
+    const { f, run } = source();
+    expect((await run()).imported).toBe(1);
+    const dir = cursorFiles(f);
+    rmSync(join(dir, "..", "capture.db"));
+    expect(await run()).toMatchObject({ imported: 1, read: 1, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["original"]);
+    expect(await run()).toMatchObject({ imported: 0, read: 0 });
+  });
+  test(`#965: ${kind} validates the database identity, accepts legacy stamps and refuses a mismatched descriptor`, async () => {
+    const { f, run } = source();
+    expect((await run()).imported).toBe(1);
+    const dir = cursorFiles(f), file = join(dir, listing(dir).find(name => name.startsWith(kind + "-"))!);
+    const saved = readFileSync(file, "utf8"), { stamp, ids } = JSON.parse(saved);
+    writeFileSync(file, JSON.stringify({ stamp: stamp.replace(/^db-[a-f0-9]{64}:/, ""), ids }));
+    expect(await run()).toMatchObject({ imported: 0, read: 0, errors: 0 });
+    writeFileSync(file, saved);
+    fs.renameSync(join(dir, "..", "capture.db"), join(f.root, "old.db"));
+    expect(rows(f)).toEqual([]); // Another writer has created a valid, different capture DB.
+    expect(await run()).toMatchObject({ imported: 1, read: 1, errors: 0 });
+    const descriptor = join(shardDir(f.base, memoryProjectKey(f.cwd)), "project.json");
+    writeFileSync(descriptor, JSON.stringify({ ...JSON.parse(readFileSync(descriptor, "utf8")), key: "other" }));
+    expect(await run()).toMatchObject({ imported: 0, reason: "scope_changed" });
+  });
+}
+
+for (const kind of ["agy", "opencode"] as const) for (const initial of ["absent", "empty", "nonempty"]) {
+  test(`#965: ${kind} refuses a WAL changed during the main read (initially ${initial})`, async () => {
+    const f = fixture(), quiet = day + 1000;
+    const file = kind === "agy"
+      ? join(agy(f, [{ id: "12345678-abcd", uris: [pathToFileURL(f.cwd).href], idle: true, steps: [step(0, "USER_INPUT", "DONE", "stale")] }]), "conversation_summaries.db")
+      : join(opencode(f, [{ id: "ses", directory: f.cwd, updated: quiet,
+        messages: [{ id: "m", role: "user", created: quiet, parts: [{ type: "text", text: "stale" }] }] }]), "opencode.db");
+    const { main, wal, frame } = twoCommits(file, db => db.run("PRAGMA user_version = 1"));
+    writeFileSync(file, main);
+    if (initial !== "absent") writeFileSync(file + "-wal", wal.subarray(0, initial === "empty" ? 0 : 32 + frame));
+    const original = fs.openSync;
+    let changed = false;
+    const open = spyOn(fs, "openSync").mockImplementation((name, flags, mode) => {
+      const fd = original(name, flags, mode);
+      if (name === file && !changed) { changed = true; writeFileSync(file + "-wal", wal); }
+      return fd;
+    });
+    try {
+      const result = await ingestHost(kind, { cwd: f.cwd, base: f.base, env: f.env });
+      expect(changed).toBe(true);
+      expect(result).toMatchObject({ reason: "source_unavailable", remaining: true, imported: 0 });
+      expect(existsSync(join(f.base, "projects"))).toBe(false);
+    } finally { open.mockRestore(); }
+  });
+}

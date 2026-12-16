@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { exportSkills, installSkills, SKILL_NAMES } from "../src/skills-install.ts";
@@ -107,6 +107,10 @@ test("#822: agy user scope discovers ~/.gemini/config/skills and ~/.gemini/skill
   });
   const override = (dir: string) => row(skillsStatus({ cwd: f.work, env: { ...f.env, GEMINI_CLI_HOME: dir }, workspace: f.work }), "agy", "user");
   expect(override(f.work)).toMatchObject({ repair: null, note: expect.stringContaining("GEMINI_CLI_HOME") });
+  // #965: the suite rejects relative overrides even when this process resolves one to HOME.
+  const relativeHome = relative(process.cwd(), f.home);
+  expect(realPath(relativeHome)).toBe(f.home);
+  expect(override(relativeHome)).toMatchObject({ repair: null, note: expect.stringContaining("GEMINI_CLI_HOME") });
   const alias = join(f.base, "home-link");
   symlinkSync(f.home, alias);
   expect(override(alias).repair).toBe("asuite sync --tools amem --hosts gemini --apply");
