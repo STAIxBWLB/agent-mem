@@ -1,10 +1,12 @@
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { appendAlias } from "../src/memory/shard.ts";
 
@@ -94,6 +96,44 @@ test("Kimi native session index prioritizes the current project beyond the recur
     expect(rows(f).map(row => row.excerpt)).toEqual(["current indexed"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 }, 20000);
+
+// The wire path includes a random fixture root. Assign projects by the resulting ID rank.
+for (const scenario of [
+  { name: "lower preferred ID", own: [0], visits: [0, 1] },
+  { name: "higher preferred ID", own: [1], visits: [1, 0] },
+  { name: "newest preferred first, then wrap", own: [0, 2], visits: [2, 1, 0] },
+  { name: "previous source removed", own: [0, 2], visits: [2, 0, 1], removeFirst: true },
+]) test("#948: Kimi indexed rotation visits each wire once with maxFiles=1, " + scenario.name, async () => {
+  const f = fixture(), native = join(realPath(f.root), "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const byId = scenario.visits.map((_, n) => {
+      const sessionId = "session_00000000-0000-4000-8000-00000000000" + n;
+      const wire = join(sessions, sessionId, "agents", "main", "wire.jsonl");
+      return { sessionId, id: createHash("sha256").update("kimi\n" + wire).digest("hex") };
+    }).sort((a, b) => a.id.localeCompare(b.id));
+    const index = byId.map(({ sessionId }, rank) => {
+      const workDir = scenario.own.includes(rank) ? f.cwd : f.other;
+      const { dir, file } = kimiIndexedSession(sessions, sessionId, workDir, "indexed answer " + rank);
+      const modified = new Date(timeAt(rank + 1));
+      utimesSync(file, modified, modified);
+      return line({ sessionId, sessionDir: dir, workDir });
+    });
+    writeFileSync(join(native, "session_index.jsonl"), index.join(""));
+
+    for (const [step, rank] of scenario.visits.entries()) {
+      const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxFiles: 1 });
+      expect(result).toMatchObject({ files: 1, errors: 0, imported: scenario.own.includes(rank) ? 1 : 0, remaining: step + 1 < byId.length });
+      // A foreign wire produces no capture row, so check the attempted source even on a zero-import call.
+      const store = new CaptureStore({ memoryDir: f.base, project: memoryProjectKey(f.cwd) });
+      const cursors = join(store.dir, "ingest"); store.close();
+      expect(existsSync(join(cursors, byId[rank]!.id + ".db"))).toBe(true);
+      if (step === 0 && scenario.removeFirst) rmSync(join(sessions, byId[rank]!.sessionId), { recursive: true });
+    }
+    expect(rows(f).map(row => row.excerpt).sort()).toEqual(scenario.own.map(rank => "indexed answer " + rank));
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
 
 test("Kimi native discovery falls back when the index has no valid in-root session", async () => {
   const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions"), previous = process.env.KIMI_CODE_HOME;

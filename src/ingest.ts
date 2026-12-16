@@ -557,17 +557,27 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (!rotation) { fail("cursor_busy", true); return result; }
     const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
     const tour = rotation.position;
-    if (tour.anchor !== fingerprint || tour.offset >= candidates.length) { tour.offset = 0; tour.scope = "unknown"; }
+    // Preferred wires sort before other IDs. Resume in that order, even if the next ID is smaller.
+    const hasPreferred = candidates[0]!.preferred;
+    const previous = hasPreferred && tour.offset > 0 ? candidates.findIndex(item => item.id === tour.identity) : -1;
+    if (tour.anchor !== fingerprint || tour.offset >= candidates.length || (hasPreferred && previous < 0)) {
+      tour.offset = 0; tour.scope = "unknown";
+    }
     tour.anchor = fingerprint; tour.protocol = "rotation-v1"; tour.cutoff = since ?? "";
-    // #778: with no shard there is no rotation to resume, so the tour starts at the newest source (the session that just ended), keeping id order.
+    // #778: without a cursor directory start at the newest preferred source, or newest overall.
     // ponytail: a shardless call persists no tour, so it restarts at the same source each call; when the maxFiles sources from there admit and
     // attribute nothing (foreign or unfinished), later own sources wait for a newer own session. Persist a shardless tour if that bites.
-    const hasPreferred = candidates.some(item => item.preferred);
-    const newest = shardless ? candidates.reduce((best, item, index) => {
-      if (hasPreferred && !item.preferred) return best;
-      return best < 0 || item.mtime > candidates[best]!.mtime ? index : best;
-    }, -1) : -1;
-    const nextIndex = newest >= 0 ? newest : tour.offset === 0 && hasPreferred ? 0 : candidates.findIndex(item => item.id > tour.identity), start = nextIndex < 0 ? 0 : nextIndex;
+    let start: number;
+    if (shardless) {
+      start = candidates.reduce((best, item, index) => {
+        if (hasPreferred && !item.preferred) return best;
+        return item.mtime > candidates[best]!.mtime ? index : best;
+      }, 0);
+    } else if (hasPreferred) {
+      start = tour.offset === 0 ? 0 : (previous + 1) % candidates.length;
+    } else {
+      start = Math.max(0, candidates.findIndex(item => item.id > tour.identity));
+    }
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
