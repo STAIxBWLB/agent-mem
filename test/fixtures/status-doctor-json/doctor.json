@@ -53,7 +53,7 @@
           "machineCapture": "unknown",
           "machineLastCaptureAt": null,
           "machineRows": 0,
-          "hint": "run amem setup kimi --apply, or amem ingest kimi by hand"
+          "hint": "Kimi capture is not set up. Run amem setup kimi --apply to register the hook."
         },
         "pi": {
           "hook": "manual",

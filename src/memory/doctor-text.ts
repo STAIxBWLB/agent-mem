@@ -2,6 +2,7 @@ import { CURATED_LOOKUP_NEAR_LIMIT, CURATED_LOOKUP_OVER_LIMIT } from "./read-cur
 import { retiredIndexLines } from "./retired-index-text.ts";
 import type { RetiredIndexReport } from "./retired-indexes.ts";
 import { CLIS, type DoctorReport, type Section, type SectionStatus } from "./doctor.ts";
+import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./kimi-ingest.ts";
 import { humanBytes, relativeTime, singleLine, wordedFacts, wordedKey, PLAIN, type Style } from "./style.ts";
 import { validPlacementWriterRefusal } from "./sync-placement-refusal-category.ts";
 import { writerRefusalText } from "./sync-progress-text.ts";
@@ -59,6 +60,16 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
 };
 /** Capture hints name a CLI; each maps to a finding and the commands for that CLI. */
 export function captureFinding(cli: string, hint: string): Finding {
+  if (cli === "kimi") {
+    if (hint.includes("unsafe symlink")) return { text: "kimi: unsafe sessions symlink. Use a private directory inside HOME, then open a Kimi session.", next: [] };
+    if (hint.includes("amem setup kimi")) return { text: "kimi: capture is not set up", next: ["amem setup kimi --apply"] };
+    const limit = Object.values(KIMI_DISCOVERY_HINTS).find(message => hint.includes(message));
+    const retry = /Reachable work remains\. Run amem ingest kimi(?: --since (\S+))? to continue\.$/.exec(hint);
+    const state = hint.includes("capture is stale") ? "stale" : hint.includes("capture is fresh") ? "fresh" : "not fresh";
+    const where = hint.includes("on this machine") ? "on this machine" : "in this project";
+    const advice = retry ? "Reachable work remains." : limit ? "" : "Open a Kimi session in this project and check its SessionEnd hook.";
+    return { text: [`kimi: capture is ${state} ${where}.`, limit, advice].filter(Boolean).join(" "), next: retry ? [kimiRetry(retry[1])] : [] };
+  }
   const known = new Set<string>(CLIS);
   const ingest = known.has(cli) && cli !== "claude" ? [`amem ingest ${cli}`] : [];
   if (hint.startsWith(`the ${cli} `) && hint.includes("unsafe symlink")) return { text: `${cli}: a native session root is an unsafe symlink and was skipped`, next: ingest };

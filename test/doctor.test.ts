@@ -1,4 +1,4 @@
-import { writerFinding } from "../src/memory/doctor-text.ts";
+import { captureFinding, writerFinding } from "../src/memory/doctor-text.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { preparePublicPruneInput, persistPublicPruneInput } from "../src/memory/public-prune-inputs.ts";
@@ -13,7 +13,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { DOCTOR_GIT_TIMEOUT_MS, doctorReport, sweepStaleScratch } from "../src/memory/doctor.ts";
+import { DOCTOR_GIT_TIMEOUT_MS, captureHint, doctorReport, sweepStaleScratch } from "../src/memory/doctor.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
@@ -902,8 +902,77 @@ test("#510 AC2: a registered CLI stale across every shard is flagged, with a mac
   const report = await doctor(r);
   expect(report.sections.capture.clis.kimi).toMatchObject({ capture: "stale", machineCapture: "stale", machineRows: 2 });
   expect(report.sections.capture.clis.kimi.hint).toContain("on this machine");
+  expect(report.sections.capture.clis.kimi.hint).not.toContain("amem ingest kimi");
+  expect(report.sections.capture.clis.kimi.hint).toContain("SessionEnd");
   expect(report.sections.capture.status).toBe("attention");
 });
+
+test("#926: Kimi doctor names each discovery limit and recommends a retry only for reachable work", () => {
+  for (const [discoveryLimit, check] of [
+    ["index", "session_index.jsonl"], ["agents", "agent entries"],
+    ["tree", "session_index.jsonl"], ["rotation", "state.json"],
+  ] as const) {
+    for (const remaining of [false, true]) {
+      const hint = captureHint("kimi", true, "stale", "machine", [], { discoveryLimit, remaining });
+      const finding = captureFinding("kimi", hint);
+      expect(hint).toContain(check);
+      expect(finding.text).toContain(check);
+      expect(hint.includes("amem ingest kimi")).toBe(remaining);
+      expect(finding.next).toEqual(remaining ? ["amem ingest kimi"] : []);
+      expect(finding.text).not.toContain("amem ingest");
+    }
+  }
+  const unsafe = captureHint("kimi", true, "stale", "project", ["sessions"], { remaining: true });
+  expect(unsafe).toContain("unsafe symlink");
+  expect(captureFinding("kimi", unsafe).next).toEqual([]);
+});
+
+test("#926: doctor JSON and text distinguish a resumable Kimi tour from unreachable index rows without touching the home", async () => {
+  const r = rig(); r.note("n");
+  const previous = process.env.KIMI_CODE_HOME, native = join(r.root, "native"), index = join(native, "session_index.jsonl");
+  cleanup.push(() => { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; });
+  process.env.KIMI_CODE_HOME = native;
+  r.capture("kimi", new Date(Date.now() - 30 * 86400_000).toISOString());
+  const rows = Array.from({ length: 33 }, (_, n) => {
+    const sessionId = "session_00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+    const sessionDir = join(native, "sessions", sessionId);
+    mkdirSync(join(sessionDir, "agents", "main"), { recursive: true });
+    writeFileSync(join(sessionDir, "state.json"), JSON.stringify({ cwd: r.cwd }));
+    writeFileSync(join(sessionDir, "agents", "main", "wire.jsonl"), "");
+    return JSON.stringify({ sessionId, sessionDir, workDir: r.cwd }) + "\n";
+  }).join("");
+  const ingest = () => doctor(r, ["ingest", "kimi", "--json"], { AMEM_HOME: r.memory });
+  const check = async (retry: boolean, limited: boolean, cutoff?: string) => {
+    const before = exact(r);
+    const hint = (await doctor(r)).sections.capture.clis.kimi.hint;
+    for (const text of [hint, await doctor(r, ["doctor"])]) {
+      expect(text.includes("amem ingest kimi")).toBe(retry);
+      if (cutoff) expect(text).toContain("amem ingest kimi --since " + cutoff);
+      expect(text.includes("session_index.jsonl")).toBe(limited);
+      expect(text).not.toContain(native);
+    }
+    expect(exact(r)).toEqual(before);
+  };
+  writeFileSync(index, rows);
+  expect(await ingest()).toMatchObject({ files: 32, remaining: true });
+  await check(true, false);
+  // The same visible wires, plus an unreachable tail.
+  writeFileSync(index, "{}\n".repeat(4096) + rows);
+  await check(true, true);
+  expect(await ingest()).toMatchObject({ files: 1, remaining: false, discoveryLimit: "index" });
+  await check(false, true);
+  expect(await ingest()).toMatchObject({ files: 32, remaining: true });
+  // A stale tour must not recommend a repeat against an empty window.
+  writeFileSync(index, rows + "{}\n".repeat(4096));
+  await check(false, true);
+  expect(await ingest()).toMatchObject({ files: 0, remaining: false, reason: "source_bound", discoveryLimit: "index" });
+  await check(false, true);
+  const cutoff = "2026-12-01T00:00:00.000Z";
+  writeFileSync(index, rows);
+  const summary = await doctor(r, ["ingest", "kimi", "--since", cutoff], { AMEM_HOME: r.memory });
+  expect(summary).toContain("amem ingest kimi --since " + cutoff);
+  await check(true, false, cutoff);
+}, 60000);
 
 test("#510: an unreadable other-shard capture.db makes the machine-wide state unknown, not never, and is not an error", async () => {
   const r = rig(); r.note("n");
