@@ -13,7 +13,7 @@ The rule set before the run required a decrease of at least 20 MiB for the curat
 | empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
 | empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
 
-**Large index catch-ups can still exceed 200 MiB.** The comparison above covers current indexes and a short placement history. In separate synthetic runs, [streaming the projection digest](#streaming-the-projection-digest-922) kept all ten frozen-journal opens below 200 MiB, and [paging capture candidates and grouping writes](#caller-results-under-protocol-v2) cut median broad search time by about 31%. The [19 and 26 MB catch-up experiment](#opening-a-large-unindexed-suffix-923) missed the memory target, so indexing is unchanged in 0.62.2.
+**Large index catch-ups can still exceed 200 MiB.** The comparison above covers current indexes and a short placement history. In separate synthetic runs, [streaming the projection digest](#streaming-the-projection-digest-922) kept all ten frozen-journal opens below 200 MiB, and [paging capture candidates and grouping writes](#caller-results-under-protocol-v2) cut median broad search time by about 31%. For 0.62.3 the 200 MiB search limit applies to current indexes and small suffixes. In the [one-time catch-up measurements](#one-time-catch-up-and-apply-controls-2026-12-16), first-search peaks reached 219.43 MiB for a 19 MB project suffix and 306.05 MiB for a 26 MB user suffix.
 
 ### What changed
 
