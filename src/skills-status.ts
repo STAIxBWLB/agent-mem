@@ -1,6 +1,6 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { realPath } from "./memory/platform.ts";
 import { skillHostSuiteBound, SKILL_REMOVE_TARGETS } from "./setup.ts";
@@ -59,8 +59,8 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
   const geminiHome = env.GEMINI_CLI_HOME?.trim();
-  let targetsHome = !geminiHome;
-  if (geminiHome) {
+  let targetsHome = env.GEMINI_CLI_HOME === undefined;
+  if (geminiHome && isAbsolute(geminiHome)) {
     try { targetsHome = realPath(resolve(geminiHome)) === home; } catch { targetsHome = false; }
   }
   type RootCandidate = { root: string; sync: string | null; reason?: string };
@@ -72,7 +72,7 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
       { root: join(home, ".gemini", "config", "skills"), sync: null, reason: "this skill root is unmanaged" },
       { root: join(home, ".gemini", "skills"), ...(targetsHome
         ? { sync: "asuite sync --tools amem --hosts gemini --apply" }
-        : { sync: null, reason: "GEMINI_CLI_HOME does not resolve to HOME" }) },
+        : { sync: null, reason: "GEMINI_CLI_HOME must be unset or an absolute path resolving to HOME" }) },
     ],
   });
   roots.push({ host: "agy", scope: "project", root: workspace ? join(workspace, ".agents", "skills") : null, managed: false, suite: false, sync: agySync });

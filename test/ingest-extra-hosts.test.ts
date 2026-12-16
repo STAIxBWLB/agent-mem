@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hostIngestSource, ingestHost, OPENCODE_QUIET_MS, replayGemini } from "../src/ingest-hosts.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import * as captureOpen from "../src/memory/capture-open.ts";
 import * as projectKeys from "../src/memory/project.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
@@ -591,8 +592,13 @@ test("agy discovery orders by last_modified_time DESC and warm sessions do not s
   expect(admitted).not.toContain("warm 3");
   expect(admitted).not.toContain("warm 0");
   // Second pass skips warm sessions and picks up the remaining 4 without stalling
-  const second = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
-  expect(second).toMatchObject({ imported: 4, remaining: false, errors: 0, unattributed: 1 });
+  const probe = spyOn(captureOpen, "openCaptureStoreIfPresent");
+  try {
+    const second = await ingestHost("agy", { cwd: f.cwd, base: f.base, env: f.env });
+    expect(second).toMatchObject({ imported: 4, remaining: false, errors: 0, unattributed: 1 });
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(probe.mock.calls[0]![0]).toMatchObject({ readOnly: true, maxReadRows: 1 });
+  } finally { probe.mockRestore(); }
   // Add a brand-new session with an older UUID but newer last_modified_time
   const db2 = new Database(join(root, "conversation_summaries.db"));
   db2.query("INSERT INTO conversation_summaries VALUES (?, ?, 'CASCADE_RUN_STATUS_IDLE', ?)").run("00000000-000a", JSON.stringify([pathToFileURL(f.cwd).href]), "2026-12-16 00:00:00+00:00");
@@ -696,6 +702,7 @@ for (const kind of ["gemini", "agy"] as const) {
     expect((await run()).imported).toBe(1);
     const dir = cursorFiles(f), file = join(dir, listing(dir).find(name => name.startsWith(kind + "-"))!);
     const saved = readFileSync(file, "utf8"), { stamp, ids } = JSON.parse(saved);
+    expect(stamp).toMatch(/^db-[a-f0-9]{64}:/);
     writeFileSync(file, JSON.stringify({ stamp: stamp.replace(/^db-[a-f0-9]{64}:/, ""), ids }));
     expect(await run()).toMatchObject({ imported: 0, read: 0, errors: 0 });
     writeFileSync(file, saved);
