@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync, existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { activationOwnRoot, placementActivationFixture } from "./fakes/sync-placement-activation.ts";
@@ -6,6 +6,8 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { runCli } from "../src/cli.ts";
 import { resolvePlacementWindow } from "../src/memory/sync-placement-checkpoint-storage.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import * as activationModule from "../src/memory/sync-placement-activation.ts";
+import { WriterRenewalError } from "../src/memory/sync-placement-writer-renewal.ts";
 import { openShardStore } from "../src/memory/store.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { inspectSyncPlacement } from "../src/memory/sync-placement-inspection.ts";
@@ -20,7 +22,7 @@ import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.
 import { syncPlacementMemory } from "../src/memory/sync-placement-transport.ts";
 import { acquireMutation } from "../src/memory/mutation.ts";
 import { appendPlacementEvent } from "../src/memory/sync-placement-journal-storage.ts";
-import { captureSyncPlacementContext, placementCaptureContextHash, previewSyncPlacementSources, previewOwnedSyncPlacementSources } from "../src/memory/sync-placement-capture.ts";
+import { captureSyncPlacementContext, placementCaptureContextHash, previewSyncPlacementSources, previewOwnedSyncPlacementSources, PlacementSourceBoundError } from "../src/memory/sync-placement-capture.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import type { PlacementActivationOwner } from "../src/memory/sync-placement-activation-proof.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
@@ -254,6 +256,65 @@ test("#702 AC1/AC2: the renewal dry-run returns a typed writer bound instead of 
     const text = await runCli(["migrate","--sync-placement","--dry-run","--writer-root",activationOwnRoot,"--writer-root",f.extra,"--writer-root",big], { cwd: f.root, env: {} });
     expect(text.split("\n")[1]).toContain("the writer root at measured position 2 (counting from 0 in the measured --writer-root list or stored inventory; amem migrate --sync-placement --writers marks the over-bound root by path) exceeds its files bound (observed 4097, limit 4096)");
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+});
+
+test("#896 AC2: marked renewal apply preserves the fixed source-bound refusal", async () => {
+  const f = await fixture();
+  floor(f.base);
+  const projects = join(f.base, "projects");
+  for (let i = 0, added = 0; added < PLACEMENT_PROJECT_ENTRY_LIMIT; i++) {
+    const dir = join(projects, `f${i.toString(16).padStart(15, "0")}`);
+    if (existsSync(dir)) continue;
+    mkdirSync(dir, { mode: 0o700 }); added++;
+  }
+  const before = inspectionFilesystemSnapshot(f.base);
+  const previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const expected = new PlacementSourceBoundError({ kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT }).message;
+  for (const env of [{ PATH: "" }, { PATH: "", CLAUDECODE: "1" }]) {
+    const error = await runCli(["migrate", "--sync-placement", "--apply", "--writer-root", activationOwnRoot, "--writer-root", f.extra], { cwd: f.root, env })
+      .then(() => undefined, caught => caught as Error);
+    expect(error?.message).toBe(expected);
+    expect(error?.message).not.toContain(f.root);
+    expect(error?.message).not.toContain(f.project);
+  }
+  expect(inspectionFilesystemSnapshot(f.base)).toEqual(before);
+});
+
+test("#896 AC2/AC3: marked apply passes only fixed renewal refusal text", async () => {
+  const f = await fixture(), previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const activation = spyOn(activationModule, "activateSyncPlacement");
+  cleanup.push(() => activation.mockRestore());
+  const causes = ["pending", "source", "prune-plans-bound", "selector-history-bound", "unreadable-prune-plans", "unreadable-journal", "candidate", "changed", "capacity", "authorization"] as const;
+  for (const cause of causes) {
+    const expected = new WriterRenewalError(cause, cause === "capacity" ? "(remaining 63 revision slots before the independent 64-revision ceiling)" : "");
+    activation.mockImplementation(async () => { throw expected; });
+    for (const env of [{ PATH: "" }, { PATH: "", CLAUDECODE: "1" }]) for (const jsonMode of [false, true]) {
+      const error = await runCli(["migrate", "--sync-placement", "--apply", "--writer-root", activationOwnRoot, "--writer-root", f.extra, ...(jsonMode ? ["--json"] : [])], { cwd: f.root, env })
+        .then(() => undefined, caught => caught as Error);
+      expect(error?.message).toBe(expected.message);
+      expect(error?.message).not.toContain(f.root);
+      expect(error?.message).not.toContain(f.project);
+      expect(error?.message).not.toContain("NEVER_PUBLIC_ACTIVATION_BODY");
+    }
+  }
+  const composed = [
+    Object.assign(new WriterRenewalError("source"), { message: `Writer renewal source refusal ${f.root} ${f.project} PRIVATE_ROW_TEXT` }),
+    Object.assign(new PlacementSourceBoundError({ kind: "source-files", observed: 2049, limit: 2048 }), { message: `Source bound ${f.root} ${f.project} PRIVATE_ROW_TEXT` }),
+    Error(`Metadata fault ${f.root} ${f.project} PRIVATE_ROW_TEXT`),
+  ];
+  for (const expected of composed) {
+    activation.mockImplementation(async () => { throw expected; });
+    for (const jsonMode of [false, true]) {
+      const error = await runCli(["migrate", "--sync-placement", "--apply", "--writer-root", activationOwnRoot, "--writer-root", f.extra, ...(jsonMode ? ["--json"] : [])], { cwd: f.root, env: { PATH: "", CLAUDECODE: "1" } })
+        .then(() => undefined, caught => caught as Error);
+      expect(error?.message).toBe("Memory operation unavailable or refused; no partial result is shown.");
+      expect(error?.message).not.toContain("PRIVATE_ROW_TEXT");
+    }
+  }
 });
 
 test("#863 S4: renewal dry-run distinguishes a project-entry bound in JSON and human output", async () => {
