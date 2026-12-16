@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
-test("local APFS: observe generation counts for synthetic writes and inherited file descriptors", () => {
+test.skipIf(process.platform !== "darwin")("local APFS: observe generation counts for synthetic writes and inherited file descriptors", () => {
   expect(process.platform).toBe("darwin");
   const dir = mkdtempSync(join(import.meta.dir, "../.apfs-921-"));
   const probe = join(dir, "probe"), file = join(dir, "input");
@@ -17,7 +17,7 @@ test("local APFS: observe generation counts for synthetic writes and inherited f
   };
   try {
     run("/usr/bin/clang", ["-std=c11", "-D_DARWIN_C_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror",
-      join(import.meta.dir, "../bin/amem-curated-revision-darwin.c"), "-o", probe]);
+      join(import.meta.dir, "fakes/curated-revision-darwin.c"), "-o", probe]);
     console.log(run(probe, ["--synthetic"]));
 
     writeFileSync(file, Buffer.alloc(256 * 1024, "A"), { flag: "wx", mode: 0o600 });

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildRevisionHelper, growCuratedSegment } from "./fakes/curated-revision.ts";
 import { runCli } from "../src/cli.ts";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
@@ -515,3 +516,139 @@ test("#780: lookup and stdout export apply the configured floor before the calle
   await expect(readCuratedEntries(f.base, ids, { policy: bare })).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
   await expect(exportReadOnlyProjectJsonl(f.base, f.project, bare)).rejects.toThrow(/home-policy-unavailable.*amem doctor/);
 });
+
+const onApfs = test.skipIf(process.platform !== "darwin");
+
+for (const split of [false, true]) onApfs(`#921: verified ${split ? "shard" : "shared"} prefix over 32 MiB survives reopen, append and rebuild`, async () => {
+  const f = await fixture(split);
+  const open = () => split ? openShardStore({ memoryDir: f.base, project: f.project, deferPromotions: true })
+    : new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  const seed = open();
+  const id = seed.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract",
+    text: "large source", peer: "person", source: "person", about: [] });
+  const segment = growCuratedSegment(seed.dir, seed.machine.id);
+  seed.refresh();
+  seed.close();
+  const lookup = async (ok: boolean) => {
+    const before = tree(f.base);
+    const result = await readCuratedEntries(f.base, [id, "f".repeat(32)], { policy: allow });
+    expect(result.incomplete).toBe(!ok);
+    expect([...result.entries.keys()]).toEqual(ok ? [id] : []);
+    expect(tree(f.base)).toEqual(before);
+  };
+  const show = () => runCli(["show", id, "--json", "--read-only"], { cwd: f.root, env: {} });
+  await lookup(false);
+  await expect(show()).rejects.toThrow("cause: bounds");
+  const helper = buildRevisionHelper(f.base);
+  await lookup(false); // A read must never seed a receipt.
+  const writer = open();
+  try {
+    await lookup(true);
+    const tables = writer.derivedTables();
+    writer.rebuild();
+    expect(writer.derivedTables()).toEqual(tables);
+    await lookup(true);
+  } finally { writer.close(); }
+  const snapshot = tree(f.base);
+  expect(JSON.parse(await show())[0]).toMatchObject({ id, found: true });
+  expect(tree(f.base)).toEqual(snapshot);
+  expect(estimateCuratedFreshness(f.base)).toMatchObject({ status: "attention", limitBytes: proofLimit });
+  await lookup(true);
+  const fresh = open();
+  try {
+    fresh.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract",
+      text: "a later append", peer: "person", source: "person", about: [] });
+    await lookup(true); // Pending index frames must use a private copy.
+  } finally { fresh.close(); }
+  const receipts = join(f.base, "curated-proof-v1");
+  const receipt = join(receipts, readdirSync(receipts).find(name => name.endsWith(".json"))!);
+  const saved = readFileSync(receipt);
+  expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
+  expect(saved.toString()).not.toContain(f.base);
+  expect(saved.toString()).not.toContain("large source");
+  writeFileSync(receipt, saved.subarray(0, 20));
+  await lookup(false);
+  writeFileSync(receipt, saved);
+  await lookup(true);
+  chmodSync(receipt, 0o644);
+  await lookup(false);
+  chmodSync(receipt, 0o600);
+  for (const mode of [0o722, 0o4700, 0o2700]) {
+    chmodSync(helper, mode);
+    await lookup(false);
+  }
+  chmodSync(helper, 0o700);
+  linkSync(helper, helper + ".other");
+  await lookup(false);
+  rmSync(helper + ".other");
+  renameSync(helper, helper + ".real");
+  symlinkSync(helper + ".real", helper);
+  await lookup(false);
+  rmSync(helper);
+  await lookup(false);
+  renameSync(helper + ".real", helper);
+  await lookup(true);
+  // Late writes must invalidate a fast read even if SQLite and its WAL did not move.
+  setReadCuratedAfterReadHook(file => {
+    if (file.startsWith(join(segment, "..", "..") + "/")) appendFileSync(segment, "{}\n");
+  });
+  try {
+    const result = await readCuratedEntries(f.base, [id], { policy: allow });
+    expect(result).toEqual({ entries: new Map(), incomplete: true });
+  } finally { setReadCuratedAfterReadHook(undefined); }
+  await lookup(false);
+  await expect(show()).rejects.toThrow();
+}, 60000);
+
+onApfs("#921: a current large receipt never permits an earlier rewrite, reorder, truncate or rewrite with growth", async () => {
+  const f = await fixture(false), helper = buildRevisionHelper(f.base);
+  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  const segment = growCuratedSegment(store.dir, store.machine.id);
+  store.refresh();
+  store.close();
+  const read = () => readCuratedEntries(f.base, [f.ids.live!], { policy: allow });
+  let left = 0;
+  setReadCuratedFreshnessHook(value => { left = value; });
+  try {
+    expect((await read()).incomplete).toBe(false);
+    expect(proofLimit - left).toBeLessThanOrEqual(2 * 65536);
+  } finally { setReadCuratedFreshnessHook(undefined); }
+  const fd = openSync(segment, "r+"), bytes = Buffer.alloc(8192), size = lstatSync(segment).size;
+  try {
+    expect(readSync(fd, bytes, 0, bytes.length, 0)).toBe(bytes.length);
+    const end = bytes.indexOf(10) + 1, next = bytes.indexOf(10, end) + 1;
+    expect(next).toBeGreaterThan(end);
+    const changed = Buffer.from(bytes);
+    changed[10] = changed[10]! ^ 1;
+    for (const overwrite of [changed, Buffer.concat([bytes.subarray(end, next), bytes.subarray(0, end)])]) {
+      writeSync(fd, overwrite, 0, overwrite.length, 0);
+      expect(await read()).toEqual({ entries: new Map(), incomplete: true });
+      writeSync(fd, bytes, 0, bytes.length, 0);
+      expect((await read()).incomplete).toBe(true); // Identical bytes still need a new attestation.
+      new MemoryStore({ memoryDir: f.base, deferPromotions: true }).close();
+      expect((await read()).incomplete).toBe(false);
+    }
+    writeSync(fd, changed, 0, changed.length, 0);
+    appendFileSync(segment, "x");
+    expect((await read()).incomplete).toBe(true);
+    truncateSync(segment, size - 1);
+    expect((await read()).incomplete).toBe(true);
+  } finally { closeSync(fd); }
+  expect(existsSync(helper)).toBe(true);
+}, 60000);
+
+onApfs("#921: legacy inputs share the read-only show budget and keep their own proofs", async () => {
+  const f = await fixture(false);
+  const { profile } = await migrate({ memoryDir: f.base, generation: "b".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const machine = JSON.parse(readFileSync(join(f.base, "machine.json"), "utf8")).id;
+  const segment = growCuratedSegment(f.base, machine);
+  buildRevisionHelper(f.base);
+  new MemoryStore({ memoryDir: f.base, profile: { generation: profile.generation! }, deferPromotions: true }).close();
+  const show = () => runCli(["show", f.ids.live!, "--json", "--read-only"], { cwd: f.root, env: {} });
+  const snapshot = tree(f.base);
+  expect(JSON.parse(await show())[0]).toMatchObject({ id: f.ids.live, found: true });
+  expect(tree(f.base)).toEqual(snapshot);
+  const fd = openSync(segment, "r+");
+  try { writeSync(fd, "!", 10); } finally { closeSync(fd); }
+  await expect(show()).rejects.toThrow();
+}, 60000);
