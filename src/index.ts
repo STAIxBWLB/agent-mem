@@ -73,7 +73,7 @@ export { WorkListStore, type WorkListFields, type WorkListPolicy, type WorkListS
 export * from "./memory/vault.ts";
 
 export * from "./hooks.ts";
-export * from "./ingest.ts";
+export { ingestTranscript, type IngestKind, type IngestOptions, type IngestReceipt } from "./ingest.ts";
 export * from "./session-brief.ts";
 export { prepareCuratedBriefCache } from "./curated-brief-cache.ts";
 
