@@ -7,10 +7,13 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { canonicalJSON, withProfileLock } from "../src/memory/generation.ts";
 import * as platform from "../src/memory/platform.ts";
 import { safeProfileLockMessage } from "../src/memory/profile-lock-diagnostic.ts";
+import { PendingPruneIntent, PUBLIC_PRUNE_INTENT } from "../src/memory/public-prune-view.ts";
+import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { shardKeyHash } from "../src/memory/shard.ts";
 import { withPlacementMutationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { createPlacementActivationOwner } from "../src/memory/sync-placement-activation-proof.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
+import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
 import { activationOwnRoot } from "./fakes/sync-placement-activation.ts";
 import { closeInventoryFixtures, digest, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
@@ -134,6 +137,39 @@ for (const [point, existing] of crashes) test(`#890: the named command reclaims 
   open(f);
 }, 90_000);
 
+test("#890: the named command recovers a first renewal interrupted before intent with MCP still open", async () => {
+  const f = await inventoryFixture(1, [project], true);
+  checkout(f);
+  writeFileSync(join(f.home, "formats.json"), JSON.stringify([{ surface: "home", minReader: "0.22.0", since: "2026-11-06" }]) + "\n");
+  expect(readEffectiveSyncPlacementWriters(f.home).revisionSequence).toBe(0);
+  const mcp = createMemoryMcp({ cwd: f.root, base: f.home, project });
+  try {
+    const leases = () => readdirSync(join(f.home, "readers")).filter(name => name.endsWith(".json"));
+    const held = leases();
+    expect(held).toHaveLength(1);
+    const point = "first-renewal-before-intent";
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "fakes/profile-admission-crash-890.ts"), f.home, project, point],
+      { cwd: f.root, env: { ...process.env, AMEM_HOME: f.home, HOME: f.root }, timeout: 40_000 });
+    expect(child.signalCode, child.stderr.toString()).toBe("SIGKILL");
+    expect(child.stdout.toString().trim()).toBe(point);
+    expect(readdirSync(f.home).some(name => name.startsWith("sync-placement-writer-renewal.json"))).toBe(false);
+    const message = check(f, "renewal", "gone");
+    const command = "amem migrate --sync-placement --checkpoint --resume";
+    expect(message).toContain("If no checkpoint is pending");
+    expect(message).toContain(command);
+    const before = image(f.home);
+    const result = await cli(f, command.split(" ").slice(1));
+    expect(existsSync(lock(f))).toBe(false);
+    expect(leases()).toEqual(held);
+    expect(result).toContain("nothing pending");
+    expect(image(f.home)).toEqual(before);
+    expect(readEffectiveSyncPlacementWriters(f.home).revisionSequence).toBe(0);
+    const reply = await mcp.tools.amem_search({ query: "inventory", limit: 1 }) as { hits: unknown[] };
+    expect(reply.hits).toHaveLength(1);
+    open(f);
+  } finally { mcp.close(); }
+}, 90_000);
+
 function goneAdmission(f: Fixture) {
   const child = Bun.spawnSync([process.execPath, "-e", "process.exit(0)"]);
   expect(child.exitCode).toBe(0);
@@ -170,8 +206,20 @@ test("#890: no operation inference from an untagged, invalid, unsafe or moving l
   const owner = { pid: process.pid, signature: platform.processSignature(process.pid), token: "a".repeat(32) };
   for (const record of [owner, { ...owner, operation: "PRIVATE_CANARY" }, { ...owner, operation: "admit", extra: true }, { operation: "admit" }]) {
     writeFileSync(file, canonicalJSON(record), { mode: 0o600 });
-    expect(check(f, "unknown", "unknown")).toContain("unknown");
+    const message = check(f, "unknown", "unknown");
+    expect(message).toMatch(/unknown.*retry.*amem status/i);
+    expect(message).not.toContain("migrate");
   }
+  const held = readFileSync(file);
+  expect(await cli(f, ["status"])).toContain("shards active");
+  expect(readFileSync(file)).toEqual(held);
+  const prune = join(f.home, PUBLIC_PRUNE_INTENT);
+  writeFileSync(prune, "PRIVATE_CANARY", { mode: 0o600 });
+  const pending = refused(() => registerReaderLease(f.home)());
+  expect(pending).toBeInstanceOf(PendingPruneIntent);
+  expect(pending.message).toMatch(/unknown.*retry.*amem status/i);
+  expect(pending.message).not.toContain("PRIVATE_CANARY");
+  rmSync(prune);
   const tagged = canonicalJSON({ ...owner, operation: "admit" });
   rmSync(file);
   writeFileSync(file, tagged, { mode: 0o600 });
@@ -181,7 +229,7 @@ test("#890: no operation inference from an untagged, invalid, unsafe or moving l
   writeFileSync(file, tagged, { mode: 0o600 });
   const spy = spyOn(platform, "processLiveness").mockReturnValue("unknown");
   try {
-    expect(check(f, "admit", "unknown")).toContain("unknown");
+    expect(check(f, "admit", "unknown")).toMatch(/unknown.*retry.*amem status/i);
     spy.mockReturnValue("gone");
     const intent = join(f.home, `placement-realm-intent-${digest(project)}.json`);
     writeFileSync(intent, "PRIVATE_CANARY", { mode: 0o600 });
