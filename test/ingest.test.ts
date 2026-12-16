@@ -97,7 +97,15 @@ test("Kimi native session index prioritizes the current project beyond the recur
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 }, 20000);
 
-// The wire path includes a random fixture root. Assign projects by the resulting ID rank.
+// The wire path includes a random fixture root. Assign projects and mtimes by the resulting ID rank.
+function kimiWiresById(sessions: string, count: number) {
+  return Array.from({ length: count }, (_, n) => {
+    const sessionId = "session_00000000-0000-4000-8000-00000000000" + n;
+    const wire = join(sessions, sessionId, "agents", "main", "wire.jsonl");
+    return { sessionId, wire, id: createHash("sha256").update("kimi\n" + wire).digest("hex") };
+  }).sort((a, b) => a.id.localeCompare(b.id));
+}
+
 for (const scenario of [
   { name: "lower preferred ID", own: [0], visits: [0, 1] },
   { name: "higher preferred ID", own: [1], visits: [1, 0] },
@@ -108,11 +116,7 @@ for (const scenario of [
   const previous = process.env.KIMI_CODE_HOME;
   process.env.KIMI_CODE_HOME = native;
   try {
-    const byId = scenario.visits.map((_, n) => {
-      const sessionId = "session_00000000-0000-4000-8000-00000000000" + n;
-      const wire = join(sessions, sessionId, "agents", "main", "wire.jsonl");
-      return { sessionId, id: createHash("sha256").update("kimi\n" + wire).digest("hex") };
-    }).sort((a, b) => a.id.localeCompare(b.id));
+    const byId = kimiWiresById(sessions, scenario.visits.length);
     const index = byId.map(({ sessionId }, rank) => {
       const workDir = scenario.own.includes(rank) ? f.cwd : f.other;
       const { dir, file } = kimiIndexedSession(sessions, sessionId, workDir, "indexed answer " + rank);
@@ -132,6 +136,34 @@ for (const scenario of [
       if (step === 0 && scenario.removeFirst) rmSync(join(sessions, byId[rank]!.sessionId), { recursive: true });
     }
     expect(rows(f).map(row => row.excerpt).sort()).toEqual(scenario.own.map(rank => "indexed answer " + rank));
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi rotation reaches a later preferred wire that grows between bounded calls", async () => {
+  const f = fixture(), native = join(realPath(f.root), "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const wires = kimiWiresById(sessions, 2);
+    const index = wires.map(({ sessionId }, rank) => {
+      const { dir, file } = kimiIndexedSession(sessions, sessionId, f.cwd, "initial " + rank);
+      const modified = new Date(timeAt(2 - rank)); // Start the shardless pass at the lower ID.
+      utimesSync(file, modified, modified);
+      return line({ sessionId, sessionDir: dir, workDir: f.cwd });
+    });
+    writeFileSync(join(native, "session_index.jsonl"), index.join(""));
+    const pass = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxFiles: 1 });
+    expect(await pass()).toMatchObject({ files: 1, errors: 0, imported: 1, remaining: true });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["initial 0"]);
+
+    // The changed set of stamps invalidates completion on each pass. Visits still alternate B, A, B.
+    for (const [step, imported] of [2, 0, 2].entries()) {
+      appendFileSync(wires[1]!.wire, line({ type: "context.append_message", time: Date.parse(timeAt(3 + step)),
+        message: { role: "assistant", content: "append " + step } }));
+      expect(await pass()).toMatchObject({ files: 1, errors: 0, imported, remaining: true });
+    }
+    expect(await pass()).toMatchObject({ files: 1, errors: 0, imported: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt).sort()).toEqual(["append 0", "append 1", "append 2", "initial 0", "initial 1"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 });
 

@@ -557,9 +557,11 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     if (!rotation) { fail("cursor_busy", true); return result; }
     const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
     const tour = rotation.position;
-    // Preferred wires sort before other IDs. Resume in that order, even if the next ID is smaller.
+    // Save the position before resetting coverage. An append invalidates the count, but the
+    // next attempt still follows the last wire in preference order, even across smaller IDs.
     const hasPreferred = candidates[0]!.preferred;
-    const previous = hasPreferred && tour.offset > 0 ? candidates.findIndex(item => item.id === tour.identity) : -1;
+    const previous = hasPreferred && tour.offset > 0 && tour.cutoff === (since ?? "")
+      ? candidates.findIndex(item => item.id === tour.identity) : -1;
     if (tour.anchor !== fingerprint || tour.offset >= candidates.length || (hasPreferred && previous < 0)) {
       tour.offset = 0; tour.scope = "unknown";
     }
@@ -574,7 +576,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         return item.mtime > candidates[best]!.mtime ? index : best;
       }, 0);
     } else if (hasPreferred) {
-      start = tour.offset === 0 ? 0 : (previous + 1) % candidates.length;
+      start = (previous + 1) % candidates.length;
     } else {
       start = Math.max(0, candidates.findIndex(item => item.id > tour.identity));
     }
