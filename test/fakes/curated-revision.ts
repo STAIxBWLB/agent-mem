@@ -8,7 +8,11 @@ export function buildRevisionHelper(home: string): string {
   const build = spawnSync("/usr/bin/clang", ["-std=c11", "-D_DARWIN_C_SOURCE", "-O2", "-Wall", "-Wextra", "-Werror",
     join(import.meta.dir, "../../bin/amem-curated-revision-darwin.c"), "-o", file], { encoding: "utf8" });
   if (build.status !== 0) throw build.error ?? Error(build.stderr);
-  chmodSync(file, 0o700);
+  chmodSync(file, 0o500);
+  // Separate the OS's first launch assessment of the freshly linked binary from
+  // the reader's 100 ms deadline. Missing descriptors must fail without output.
+  const invalid = spawnSync(file, ["1"], { env: {}, cwd: "/", timeout: 10000 });
+  if (invalid.status !== 1 || invalid.stdout.length) throw invalid.error ?? Error("expected missing-fd refusal");
   return file;
 }
 

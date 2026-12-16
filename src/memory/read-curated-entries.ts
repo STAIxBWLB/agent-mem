@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, isAbsolute } from "node:path";
+import { openCuratedProof, type CuratedProof } from "./curated-proof.ts";
 import { realPath } from "./platform.ts";
 import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { INDEX_VERSION, indexFileName } from "./index-file.ts";
@@ -34,7 +35,7 @@ export const READ_CURATED_MAX_IDS = 256;
 const MAX_SHARDS = 64;
 
 // ponytail: 32 MiB per source for prefix proof and tail scan, at most 2 GiB for readCuratedEntries (64 sources).
-// An offset and tail alone miss earlier rewrites. Require independently verified append-only history before skipping prefix bytes.
+// Reuse a full hash only on an independently attested object revision. Other volumes still need a qualified provider.
 const FRESHNESS_HASH_BYTES = 32 * 1024 * 1024;
 const FRESHNESS_TAIL_CHUNK = 65536;
 /** Test seam (#692): bytes left in the last source's proof budget. */
@@ -44,7 +45,7 @@ export function setReadCuratedFreshnessHook(hook: ((bytes: number) => void) | un
 export const READ_CURATED_COPY_MAX_BYTES = 128 * 1024 * 1024;
 export const READ_CURATED_COPY_CALL_MAX_BYTES = 256 * 1024 * 1024;
 
-interface Source { dir: string; key?: string; generation: boolean; foreign: boolean; /** Shared-v1 holds every project in one store: rows are filtered by their project's lifecycle. */ admits?: (project: string) => boolean }
+interface Source { profile?: BoundProfile; dir: string; key?: string; generation: boolean; foreign: boolean; /** Shared-v1 holds every project in one store: rows are filtered by their project's lifecycle. */ admits?: (project: string) => boolean }
 
 export async function readCuratedEntries(base: string, ids: readonly string[], options: ReadCuratedEntriesOptions): Promise<ReadCuratedEntriesResult> {
   if (!options || typeof options.policy?.screen !== "function") throw new Error(/* refusal-by-design: operator-knowledge a host programming error, fixed in the calling code */ "readCuratedEntries needs a policy");
@@ -61,7 +62,7 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
   if (!wanted.length) return { entries, incomplete };
   const sources = curatedSources(base, options.includeArchived === true);
   if (sources.incomplete) incomplete = true;
-  const budget = { bytes: FRESHNESS_HASH_BYTES, copyBytes: READ_CURATED_COPY_CALL_MAX_BYTES, home: realHome(base) };
+  const budget = { deadline: performance.now() + 1000, bytes: FRESHNESS_HASH_BYTES, copyBytes: READ_CURATED_COPY_CALL_MAX_BYTES, home: realHome(base) };
   const found = new Map<string, View>();
   for (const source of sources.list) {
     const missing = wanted.filter(id => !found.has(id));
@@ -85,23 +86,26 @@ export async function readCuratedEntries(base: string, ids: readonly string[], o
 function curatedSources(base: string, includeArchived: boolean): { list: Source[]; incomplete: boolean } {
   if (!existsSync(join(base, "shards.json"))) {
     // Shared-v1 (or a generation profile in the home itself): one store.
-    const selected = readSelector(base).selector;
+    const { selector: selected, revision: selectorRevision } = readSelector(base);
     if (selected?.kind === "generation" && selected.generation) {
       const state = lifecycleResolver(base);
       const admits = (project: string) => { const lifecycle = state(project); return lifecycle === "active" || lifecycle === "archived" && includeArchived; };
-      return { list: [{ dir: join(base, "generations", selected.generation), generation: true, foreign: false, admits }], incomplete: false };
+      const dir = join(base, "generations", selected.generation);
+      const profile: BoundProfile = { kind: "generation", dir, home: base, generation: selected.generation, selectorRevision };
+      return { list: [{ dir, generation: true, foreign: false, admits, profile }], incomplete: false };
     }
     if (!existsSync(join(base, "log")) && !existsSync(join(base, "local"))) return { list: [], incomplete: false };
     const state = lifecycleResolver(base);
     const admits = (project: string) => { const lifecycle = state(project); return lifecycle === "active" || lifecycle === "archived" && includeArchived; };
-    return { list: [{ dir: base, generation: false, foreign: false, admits }], incomplete: false };
+    const profile: BoundProfile = { kind: "shared-v1", dir: base, home: base, selectorRevision };
+    return { list: [{ dir: base, generation: false, foreign: false, admits, profile }], incomplete: false };
   }
   readShardedSelection(base);
   const state = lifecycleResolver(base), list: Source[] = [];
   let incomplete = false;
   const userDir = userShardDir(base);
   if (existsSync(join(userDir, "generation.json"))) {
-    try { const profile = resolveShardProfile(base, { user: true }); list.push({ dir: userDir, generation: true, foreign: !!profile.foreignPruneFormat }); } catch { incomplete = true; }
+    try { const profile = resolveShardProfile(base, { user: true }); list.push({ profile, dir: userDir, generation: true, foreign: !!profile.foreignPruneFormat }); } catch { incomplete = true; }
   }
   let hashes: string[] = [];
   try { hashes = readdirSync(join(base, "projects"), { withFileTypes: true }).filter(e => e.isDirectory() && /^[0-9a-f]{16}$/.test(e.name)).map(e => e.name).sort(); } catch { /* no shards */ }
@@ -113,7 +117,7 @@ function curatedSources(base: string, includeArchived: boolean): { list: Source[
     const dir = shardDir(base, descriptor.key);
     if (!existsSync(join(dir, "generation.json"))) continue; // capture-only: no curated store
     if (list.length >= MAX_SHARDS) { incomplete = true; break; }
-    try { const profile = resolveShardProfile(base, { project: descriptor.key }); list.push({ dir, key: descriptor.key, generation: true, foreign: !!profile.foreignPruneFormat }); }
+    try { const profile = resolveShardProfile(base, { project: descriptor.key }); list.push({ profile, dir, key: descriptor.key, generation: true, foreign: !!profile.foreignPruneFormat }); }
     catch { incomplete = true; }
   }
   return { list, incomplete };
@@ -326,7 +330,7 @@ function completeLength(file: string, budget: { bytes: number; limited?: boolean
  * Proves the index holds every complete line of the store's own segments, without reading the segments into it: the version, each segment's
  * recorded offset equal to its complete length, and the recorded prefix hash equal to the bytes on disk. Any doubt means stale.
  */
-function indexFresh(db: Database, source: Source, budget: { bytes: number; limited?: boolean }): boolean {
+function indexFresh(db: Database, source: Source, budget: { bytes: number; limited?: boolean }, proof?: CuratedProof): boolean {
   try {
     if ((db.query("PRAGMA user_version").get() as { user_version: number }).user_version !== INDEX_VERSION) return false;
     const files = segmentFiles(source.dir);
@@ -341,7 +345,10 @@ function indexFresh(db: Database, source: Source, budget: { bytes: number; limit
       const row = byFile.get(file);
       if (!row) { if (length > 0) return false; continue; }
       if (row.offset !== length) return false;
-      if (length > 0 && (row.hash === null || prefixHash(join(source.dir, file), length, budget) !== row.hash)) return false;
+      if (length > 0) {
+        const path = join(source.dir, file);
+        if (row.hash === null || (!proof?.covers(path, length, row.hash) && prefixHash(path, length, budget) !== row.hash)) return false;
+      }
     }
     // Imported (legacy) sources of a generation shard: their checkpoints must still cover the sealed migration inputs.
     if (source.generation) {
@@ -366,8 +373,26 @@ function indexStamp(file: string): string {
 let afterRead: ((file: string) => void) | undefined;
 export function setReadCuratedAfterReadHook(hook: ((file: string) => void) | undefined): void { afterRead = hook; }
 
-interface Budget { bytes: number; copyBytes: number; home: string | undefined }
+interface Budget { deadline: number; bytes: number; copyBytes: number; home: string | undefined }
 const realHome = (base: string): string | undefined => { try { return realPath(base); } catch { return undefined; } };
+
+// The revision batch covers indexed nonempty files. Pin membership and the
+// remaining files as well, like read-only show, including on the WAL copy path.
+function lookupProof(source: Source, db: Database, deadline: number): CuratedProof | undefined {
+  const proof = openCuratedProof(source.profile, db, deadline, false);
+  if (!proof) return;
+  const inventory = () => canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(file => [file, exportStamp(file)]));
+  try {
+    const initial = inventory();
+    return {
+      covers: proof.covers,
+      current() {
+        try { return proof.current() && inventory() === initial; }
+        catch { return false; }
+      },
+    };
+  } catch { return; }
+}
 
 function readSource(source: Source, ids: readonly string[], budget: Budget): View[] | undefined {
   const file = join(source.dir, indexFileName(source.foreign));
@@ -376,16 +401,17 @@ function readSource(source: Source, ids: readonly string[], budget: Budget): Vie
   const before = indexStamp(file);
   const db = openIndex(file);
   if (!db) return undefined;
+  const proof = lookupProof(source, db, budget.deadline);
   let views: View[] | undefined;
   try {
-    if (!indexFresh(db, source, budget)) return undefined;
+    if (!indexFresh(db, source, budget, proof)) return undefined;
     views = readViews(db, source, ids);
   } catch { return undefined; }
   finally { db.close(); }
   afterRead?.(file);
   // Without locking, a writer that started meanwhile may have checkpointed into the main file: any change to it or its WAL drops this read.
   const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-  if (wal && wal.size > 0 || indexStamp(file) !== before) return undefined;
+  if ((proof && !proof.current()) || wal && wal.size > 0 || indexStamp(file) !== before) return undefined;
   return views;
 }
 
@@ -445,11 +471,12 @@ function readViaPrivateCopy(file: string, source: Source, ids: readonly string[]
     // Read-only on the private copy: SQLite replays its WAL and keeps its -shm there, never in the home.
     db = new Database(copy, sqlite.SQLITE_OPEN_READONLY);
     let read: View[] | undefined;
-    if (indexFresh(db, source, budget)) read = readViews(db, source, ids);
+    const proof = lookupProof(source, db, budget.deadline);
+    if (indexFresh(db, source, budget, proof)) read = readViews(db, source, ids);
     db.close(); db = undefined;
     if (read === undefined) return undefined;
     afterRead?.(file);
-    if (indexStamp(file) !== before) return undefined;
+    if ((proof && !proof.current()) || indexStamp(file) !== before) return undefined;
     views = read;
   } catch { return undefined; }
   finally {
@@ -525,7 +552,7 @@ function exportOwnFiles(dir: string, allowMissing = false): string[] {
   });
 }
 
-function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes: number; limited?: boolean }, pin: (file: string) => void): void {
+function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes: number; limited?: boolean }, pin: (file: string) => void, proof?: CuratedProof): void {
   const rows = db.query("SELECT source,path,offset,hash,commit_id AS `commit` FROM generation_segments WHERE source != 'generation' LIMIT ?")
     .all(PROJECT_EXPORT_MAX_FILES + 1) as LegacyCheckpoint[];
   if (rows.length > PROJECT_EXPORT_MAX_FILES) throw boundedExport;
@@ -538,7 +565,7 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
     const offset = completeLength(file, budget);
     if (offset === undefined) throw budget.limited ? boundedExport : unprovableExport;
     if ((prior?.offset ?? 0) !== offset) throw staleExport;
-    const hash = prefixHash(file, offset, budget);
+    const hash = prior && proof?.covers(file, offset, prior.hash) ? prior.hash : prefixHash(file, offset, budget);
     if (hash === undefined) throw budget.limited ? boundedExport : unprovableExport;
     if (prior && prior.hash !== hash) throw staleExport;
     indexed.delete(context.source + ":" + context.path);
@@ -578,6 +605,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
   const incomplete = (reason: ProjectExportReason): ProjectSnapshot => ({ views: [], incomplete: true, reason });
   try {
     const guards = new Map<string, string>();
+    const proofs: CuratedProof[] = [], deadline = performance.now() + 1000;
     const pin = (file: string) => {
       const stamp = exportStamp(file), previous = guards.get(file);
       if (previous !== undefined && previous !== stamp) throw unprovableExport;
@@ -644,8 +672,10 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
       const db = openIndex(file);
       if (!db) return incomplete("unprovable");
       try {
-        if (!indexFresh(db, { dir: profile.dir, generation: profile.kind === "generation", foreign: !!profile.foreignPruneFormat }, budget)) return incomplete(budget.limited ? showIds ? "bounds" : "unprovable" : "stale");
-        if (profile.kind === "generation") verifyExportLegacy(db, profile, budget, pin);
+        const proof = showIds ? openCuratedProof(profile, db, deadline, true) : undefined;
+        if (proof) proofs.push(proof);
+        if (!indexFresh(db, { dir: profile.dir, generation: profile.kind === "generation", foreign: !!profile.foreignPruneFormat }, budget, proof)) return incomplete(budget.limited ? showIds ? "bounds" : "unprovable" : "stale");
+        if (profile.kind === "generation") verifyExportLegacy(db, profile, budget, pin, proof);
         if (profile.foreignPruneFormat) {
           if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return incomplete("unprovable");
           const view = readPublicPruneView(profile.home, profile.pruneInputSetHash, profile.generation);
@@ -690,7 +720,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
     const assertCurrent = () => {
       assertNoPendingPurge(base);
       assertFormatFloor(base, "curated");
-      if (canonicalJSON(resolveSources()) !== canonicalJSON(profiles)
+      if (proofs.some(proof => !proof.current()) || canonicalJSON(resolveSources()) !== canonicalJSON(profiles)
         || profiles.some((profile, index) => canonicalJSON(exportOwnFiles(profile.dir, profile.kind === "shared-v1")) !== canonicalJSON(ownFiles[index]))
         || [...guards].some(([file, stamp]) => exportStamp(file) !== stamp)) throw unprovableExport;
     };

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
@@ -554,30 +555,40 @@ for (const split of [false, true]) onApfs(`#921: verified ${split ? "shard" : "s
   expect(tree(f.base)).toEqual(snapshot);
   expect(estimateCuratedFreshness(f.base)).toMatchObject({ status: "attention", limitBytes: proofLimit });
   await lookup(true);
+  const receipts = join(f.base, "curated-proof-v1");
+  const receipt = join(receipts, readdirSync(receipts).find(name => name.endsWith(".json"))!);
+  const previous = readFileSync(receipt);
   const fresh = open();
   try {
     fresh.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "contract",
       text: "a later append", peer: "person", source: "person", about: [] });
-    await lookup(true); // Pending index frames must use a private copy.
+    let copied = false;
+    setReadCuratedAfterCopyHook(() => { copied = true; });
+    try { await lookup(true); } finally { setReadCuratedAfterCopyHook(undefined); }
+    expect(copied).toBe(true);
   } finally { fresh.close(); }
-  const receipts = join(f.base, "curated-proof-v1");
-  const receipt = join(receipts, readdirSync(receipts).find(name => name.endsWith(".json"))!);
   const saved = readFileSync(receipt);
+  expect(lstatSync(receipts).mode & 0o777).toBe(0o700);
   expect(lstatSync(receipt).mode & 0o777).toBe(0o600);
   expect(saved.toString()).not.toContain(f.base);
   expect(saved.toString()).not.toContain("large source");
+  writeFileSync(receipt, previous); // A receipt from before the append cannot vouch for the new prefix.
+  await lookup(false);
   writeFileSync(receipt, saved.subarray(0, 20));
   await lookup(false);
   writeFileSync(receipt, saved);
+  linkSync(receipt, receipt + ".other");
+  await lookup(false);
+  rmSync(receipt + ".other");
   await lookup(true);
   chmodSync(receipt, 0o644);
   await lookup(false);
   chmodSync(receipt, 0o600);
-  for (const mode of [0o722, 0o4700, 0o2700]) {
+  for (const mode of [0o755, 0o700, 0o722, 0o4500, 0o2500]) {
     chmodSync(helper, mode);
     await lookup(false);
   }
-  chmodSync(helper, 0o700);
+  chmodSync(helper, 0o500);
   linkSync(helper, helper + ".other");
   await lookup(false);
   rmSync(helper + ".other");
@@ -589,6 +600,15 @@ for (const split of [false, true]) onApfs(`#921: verified ${split ? "shard" : "s
   renameSync(helper + ".real", helper);
   await lookup(true);
   // Late writes must invalidate a fast read even if SQLite and its WAL did not move.
+  const added = join(segment, "..", "1234567890abcdef.jsonl");
+  setReadCuratedAfterReadHook(file => {
+    if (file.startsWith(join(segment, "..", "..") + "/")) writeFileSync(added, "{}\n", { flag: "wx" });
+  });
+  try {
+    expect(await readCuratedEntries(f.base, [id], { policy: allow })).toEqual({ entries: new Map(), incomplete: true });
+    expect(existsSync(added)).toBe(true);
+  } finally { setReadCuratedAfterReadHook(undefined); rmSync(added, { force: true }); }
+  await lookup(true);
   setReadCuratedAfterReadHook(file => {
     if (file.startsWith(join(segment, "..", "..") + "/")) appendFileSync(segment, "{}\n");
   });
@@ -613,6 +633,18 @@ onApfs("#921: a current large receipt never permits an earlier rewrite, reorder,
     expect((await read()).incomplete).toBe(false);
     expect(proofLimit - left).toBeLessThanOrEqual(2 * 65536);
   } finally { setReadCuratedFreshnessHook(undefined); }
+  const change = (sql: string) => {
+    const db = new Database(join(f.base, indexFileName(false)));
+    try { db.run(sql); } finally { db.close(); }
+  };
+  const previous = createHash("sha256").update(readFileSync(segment)).digest("hex");
+  change("UPDATE heads SET hash='" + "0".repeat(64) + "' WHERE file LIKE 'log/%'");
+  expect((await read()).incomplete).toBe(true);
+  change("UPDATE heads SET hash='" + previous + "' WHERE file LIKE 'log/%'");
+  change("UPDATE segments SET offset = offset - 1 WHERE file LIKE 'log/%'");
+  expect((await read()).incomplete).toBe(true);
+  change("UPDATE segments SET offset = offset + 1 WHERE file LIKE 'log/%'");
+  expect((await read()).incomplete).toBe(false);
   const fd = openSync(segment, "r+"), bytes = Buffer.alloc(8192), size = lstatSync(segment).size;
   try {
     expect(readSync(fd, bytes, 0, bytes.length, 0)).toBe(bytes.length);
@@ -651,4 +683,34 @@ onApfs("#921: legacy inputs share the read-only show budget and keep their own p
   const fd = openSync(segment, "r+");
   try { writeSync(fd, "!", 10); } finally { closeSync(fd); }
   await expect(show()).rejects.toThrow();
+}, 60000);
+
+onApfs("#921: a stale user proof drops only that source, and an attested torn tail still consumes the budget", async () => {
+  const f = await fixture(true);
+  buildRevisionHelper(f.base);
+  const open = () => openShardStore({ memoryDir: f.base, user: true, deferPromotions: true });
+  const user = open();
+  const id = user.note({ op: "note", project: f.project, scope: "shared", tier: "long", kind: "contract",
+    text: "user shard", peer: "person", source: "person", about: [] });
+  const segment = growCuratedSegment(user.dir, user.machine.id);
+  user.refresh();
+  user.close();
+  const read = async (complete: boolean) => {
+    const before = tree(f.base);
+    const result = await readCuratedEntries(f.base, [id, f.ids.live!], { policy: allow });
+    expect(result.incomplete).toBe(!complete);
+    expect([...result.entries.keys()]).toEqual(complete ? [id, f.ids.live!] : [f.ids.live!]);
+    expect(tree(f.base)).toEqual(before);
+  };
+  await read(true);
+  appendFileSync(segment, "x");
+  await read(false);
+  open().close();
+  await read(true);
+  const receipts = join(f.base, "curated-proof-v1"), receipt = join(receipts, readdirSync(receipts)[0]!);
+  const old = readFileSync(receipt);
+  truncateSync(segment, lstatSync(segment).size + proofLimit);
+  open().close();
+  expect(readFileSync(receipt)).not.toEqual(old); // A new proof cannot waive the tail scan.
+  await read(false);
 }, 60000);

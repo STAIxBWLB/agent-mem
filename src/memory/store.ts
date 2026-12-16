@@ -1,5 +1,6 @@
 import { immediate, READ_BUDGET_MS, readDeadline, remainingReadMs, withReadDeadline, withReadWait } from "./read-deadline.ts";
 import { assertNoPendingPurge, PURGE_PENDING } from "./purge-intent.ts";
+import { publishCuratedProof } from "./curated-proof.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { buildCuratedBriefCache, buildPreferenceBriefCache } from "../brief-curated.ts";
 import { PREFERENCE_SLOT } from "./preference-brief.ts";
@@ -463,6 +464,7 @@ export class MemoryStore {
       this.memoryBaseDir = home;
       try { chmodSync(indexFile, 0o600); } catch { /* best effort */ }
       if (this.profile.kind === "generation") this.generationIndex = new GenerationIndex({ profile: this.profile, db, now: this.now,
+        afterIndex: () => this.publishProof(),
         apply: (line, source) => this.apply(line, source), withMutation: work => this.withMutation(work), beforeCuratedWrite: targets => {
           const rows = this.db.query("SELECT project, scope, kind FROM entries WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify(targets)) as { project: string; scope: string; kind: string }[];
           // #424: only the touched projects' prebuilt briefs; a shared or preference row (or an unknown target) can reach every project's slot.
@@ -1192,6 +1194,10 @@ export class MemoryStore {
     } finally { this.promoting = false; }
   }
 
+  private publishProof(): void {
+    if (!this.bootstrapOnly && !this.recapScratch) publishCuratedProof(this.profile, this.db);
+  }
+
   /** Index what the segments gained since the last read. A line still being written (no newline yet) waits for the next read. */
   refresh(attempt = 0): void {
     if (this.generationIndex) { this.generationIndex.refresh(); return; }
@@ -1244,6 +1250,7 @@ export class MemoryStore {
     this.seen = seen;
     this.prune();
     this.promoteHeld();
+    if (!raced) this.publishProof();
   }
   /**
    * Each segment's size, times and inode: what a read compares to know whether anything was written since (ctime and
@@ -1268,6 +1275,7 @@ export class MemoryStore {
     try {
       immediate(this.db, () => { for (const t of ["segments", "heads", "entries", "ops", "edges", "goals", "unsettled_tasks"]) this.db.run(`DELETE FROM ${t}`); this.refresh(); });
     } finally { this.rebuildingSearch = false; }
+    this.publishProof();
     truncateWal(this.db); // #687: the rebuild wrote the whole index into the WAL; shrink it when no reader holds it back
     this.syncSearchIndex(); // one batched derived write, not one search.db transaction per rebuilt entry
   }
