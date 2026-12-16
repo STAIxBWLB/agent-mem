@@ -5,6 +5,7 @@ import { canonicalJSON } from "./generation.ts";
 import { homeIdentityMatches } from "./home-identity.ts";
 import { assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { processSignature, realPath } from "./platform.ts";
+import { isPlacementMutation, type PlacementMutationSurface } from "./profile-lock-diagnostic.ts";
 import type { PlacementActivationMarkerSnapshot } from "./sync-placement-capture.ts";
 import { readPlacementActivationIntent, validatePlacementActivationIntent, placementActivationFinalMarkers, type PlacementActivationIntent } from "./sync-placement-activation-storage.ts";
 
@@ -28,12 +29,14 @@ function lockBytes(home: string): { text: string; stamp: string } {
     return { text: new TextDecoder("utf-8",{fatal:true}).decode(out), stamp: stamp(opened) };
   } finally { closeSync(fd); }
 }
-export function createPlacementActivationOwner(homeInput: string, mutation: MutationHandle): PlacementActivationOwner {
+export function createPlacementActivationOwner(homeInput: string, mutation: MutationHandle, operation?: PlacementMutationSurface): PlacementActivationOwner {
   try {
     const home = realPath(homeInput); assertMutationHandle(mutation,home);
     const root = lstatSync(home,{bigint:true}), lock = lockBytes(home), value = JSON.parse(lock.text) as Record<string,unknown>;
     if (!root.isDirectory() || root.isSymbolicLink() || root.uid !== BigInt(process.getuid?.() ?? -1) || (root.mode & 0o077n) !== 0n
-      || Object.keys(value).sort().join() !== "pid,signature,token" || value.pid !== process.pid || value.signature !== processSignature(process.pid)
+      || operation !== undefined && !isPlacementMutation(operation)
+      || Object.keys(value).sort().join() !== (operation ? "operation,pid,signature,token" : "pid,signature,token") || value.operation !== operation
+      || value.pid !== process.pid || value.signature !== processSignature(process.pid)
       || typeof value.signature !== "string" || !value.signature || typeof value.token !== "string" || !/^[a-f0-9]{32}$/.test(value.token)) fail();
     const token = Object.freeze({}) as PlacementActivationOwner;
     owners.set(token,{home,mutation,root,lock:lock.text,lockStamp:lock.stamp}); return token;

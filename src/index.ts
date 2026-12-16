@@ -1,4 +1,5 @@
 export { HOST_API_VERSION, HOST_API_MIN } from "./memory/platform.ts";
+export { ProfileLockError } from "./memory/profile-lock-diagnostic.ts";
 export {
   MEMORY_SCHEMA, MEMORY_DB_BUSY_TIMEOUT_MS, KINDS, PROMOTED_KINDS, DEFAULT_TTL_MS, UNSETTLED_MS,
   GOAL_STATES, DEFAULT_LEASE_MS, SUGGESTED, entryId, looksSecret, extractNodes, taskKey, machineId,

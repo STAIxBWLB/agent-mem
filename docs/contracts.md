@@ -1418,10 +1418,22 @@ If a kill leaves only unpublished intent staging, ordinary placement effects ref
 
 ## Interrupted person migration read refusals (#290)
 
-After an existing selector or reader-admission refusal with `profile.lock` retained, bounded lock/selector/intent metadata can identify a captured shard migration, public-prune view migration, sync-placement activation or writer-inventory renewal. The error names that family and its exact person resume command. Supported abandon alternatives retain their original marker/commit conditions; unpublished renewal staging names abandon followed by a fresh dry-run. Unsafe, changed, conflicting or unidentifiable metadata keeps the existing generic refusal. Active selectors alone do not identify which operation was killed.
+The package root exports `ProfileLockError` for a refused reader admission (#890). Hosts can check `instanceof ProfileLockError` and `cause === "profile_lock"`. The error reports `operation` (`admit`, `checkpoint`, `renewal` or `unknown`) and `ownerState` (`live`, `gone` or `unknown`). Only a known operation with a verified live owner sets `retryable` to true. The caller can retry after the operation ends. The reader never waits for a placement mutation, retries admission or removes the lock.
 
-This is an error hint, not owner-death proof or recovery authority: no process probe, extra wait, lock removal, admission change, source/index/journal scan or mutation is performed by the classifier. It runs only after the existing path has already decided to refuse. It reads the existing 4 KiB lock, 256 KiB selectors, 1 MiB intents and bounded renewal-staging names. Agent-marked CLI reads receive the same fixed metadata-only cause and person-command text; arbitrary caught errors remain redacted, and the recovery command retains its own checks.
+Realm admission, checkpoint and writer renewal add the operation to their temporary `profile.lock` at creation. Only a stable, private lock with a recognized tag and a matching v3 selector pair permits a process identity check. An absent or unrecognized tag leaves the operation unknown. Unsafe, conflicting or changing evidence cannot select a placement recovery command. A known operation with an unverifiable owner reports the unknown state. The fixed messages omit paths, process IDs, keys and row data. Agent-marked CLI reads can show these messages and still redact arbitrary caught errors.
 
+When the owner is proven gone, the recovery command takes its own locks and rechecks its prerequisites.
+
+- For a retained realm admission, run `amem migrate --sync-placement --admit . --resume` from the project being admitted.
+- If admission stopped before writing its intent or after clearing it and no checkpoint is pending, run `amem migrate --sync-placement --checkpoint --resume`. It reclaims the orphaned lock and reports nothing pending. Taking the existing SQLite mutation fence can create a zero-byte `mutation-lock.db` in the newly admitted realm if that file was missing. No checkpoint or memory data changes.
+- For a checkpoint, run `amem migrate --sync-placement --checkpoint --resume`.
+- For a writer renewal, run `amem migrate --sync-placement --resume`. A retained renewal keeps the existing abandon condition. Unpublished staging alone calls for abandon followed by a fresh dry-run.
+
+Mixed versions still exclude readers. Older readers expect exactly `pid`, `signature` and `token` and give their generic refusal for a four-field lock. Older writers can still reclaim it when the recorded process is proven gone because they check the pid and signature independently of the tag. Other lock holders keep the three-field shape.
+
+The existing #290 hints for captured shard migration, public-prune view migration, placement activation and renewal still use their retained metadata and preserve the conditions for abandon. Active selectors alone never identify an interrupted operation. These hints require no process probe on an untagged lock. A verified live public-prune advance retains its MCP `read_busy` handling.
+
+Inspection runs only after refusal. It reads at most 4 KiB for the lock, 256 KiB per selector and 1 MiB per migration intent. The directory scan stops at 20,000 names or 8 MiB of names, with at most 256 renewal staging files. For a gone admission it checks at most one project key, with a 16 KiB local intent and a 4 MiB remote adoption record. It never scans source rows, indexes or journals.
 
 ## Placement history checkpoint windows (#288)
 
@@ -1431,7 +1443,7 @@ Placement mutation fences (#578, #658). Checkpoint confirm, resume and abandon t
 
 This is safe because the checkpoint writes only under `sync-placement-checkpoints/<epoch>/` and never rewrites the binding markers (`epoch.json`, `activation.json`, `active.json`, `profile.json`, `shards.json`) or a curated shard. A reader whose effective inventory has a realm extension log reads writer history through the window resolver. During the pending interval it refuses with `checkpoint-pending`. A reader opened before the commit fails `changed` on its next `assertCurrent`, because the writer-journal token names the window. Neither reads a partial window. Setup's inventory note prints its unverified warning while a checkpoint is pending, and host attestation refuses until the commit.
 
-The held profile lock still refuses new reader admission (`admitReader`), so a session, server or hook that starts mid-checkpoint is refused and retries. On a 254-object isolated fixture, the confirm (replan, staging and commit) held the fence for about 0.3 s. Real 64 KiB record chunks take longer to copy.
+The held profile lock still refuses new reader admission (`admitReader`), so the caller of a session, server or hook that starts mid-checkpoint can retry after the checkpoint finishes. On a 254-object isolated fixture, the confirm (replan, staging and commit) held the fence for about 0.3 s. Real 64 KiB record chunks take longer to copy.
 
 A `busy` refusal from this fence has its own fixed text (`PLACEMENT_CHECKPOINT_BUSY_MESSAGE`): wait for the sync, admission or renewal holding the lock (`amem sync --status`), then rerun the same checkpoint command. Initial activation keeps `withPlacementActivationFences` and still refuses live reader leases. Admission lock conflicts point to `amem sync --status` and the admission dry-run. Marked CLI sessions receive these fixed busy remedies.
 
