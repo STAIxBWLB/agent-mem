@@ -902,32 +902,21 @@ test("#510 AC2: a registered CLI stale across every shard is flagged, with a mac
   const report = await doctor(r);
   expect(report.sections.capture.clis.kimi).toMatchObject({ capture: "stale", machineCapture: "stale", machineRows: 2 });
   expect(report.sections.capture.clis.kimi.hint).toContain("on this machine");
-  expect(report.sections.capture.clis.kimi.hint).not.toContain("amem ingest kimi");
-  expect(report.sections.capture.clis.kimi.hint).toContain("SessionEnd");
+  expect(report.sections.capture.clis.kimi.hint).toContain("amem ingest kimi --json");
   expect(report.sections.capture.status).toBe("attention");
 });
 
-test("#926: Kimi doctor names each discovery limit and recommends a retry only for reachable work", () => {
-  for (const [discoveryLimit, check] of [
-    ["index", "session_index.jsonl"], ["agents", "agent entries"],
-    ["tree", "session_index.jsonl"], ["rotation", "state.json"],
-  ] as const) {
-    for (const remaining of [false, true]) {
-      const hint = captureHint("kimi", true, "stale", "machine", [], { discoveryLimit, remaining });
-      const finding = captureFinding("kimi", hint);
-      expect(hint).toContain(check);
-      expect(finding.text).toContain(check);
-      expect(hint.includes("amem ingest kimi")).toBe(remaining);
-      expect(finding.next).toEqual(remaining ? ["amem ingest kimi"] : []);
-      expect(finding.text).not.toContain("amem ingest");
-    }
-  }
-  const unsafe = captureHint("kimi", true, "stale", "project", ["sessions"], { remaining: true });
+test("#926: Kimi doctor keeps setup and unsafe root advice separate from the stale capture check", () => {
+  const unsafe = captureHint("kimi", true, "stale", "project", ["sessions"]);
   expect(unsafe).toContain("unsafe symlink");
   expect(captureFinding("kimi", unsafe).next).toEqual([]);
+  const setup = captureHint("kimi", false, "never", "setup");
+  expect(captureFinding("kimi", setup).next).toEqual(["amem setup kimi --apply"]);
+  const stale = captureHint("kimi", false, "stale", "project");
+  expect(captureFinding("kimi", stale).next).toEqual(["amem ingest kimi --json"]);
 });
 
-test("#926: doctor JSON and text distinguish a resumable Kimi tour from unreachable index rows without touching the home", async () => {
+test("#926: stale Kimi advice in doctor JSON and text requires no ingest or index reads", async () => {
   const r = rig(); r.note("n");
   const previous = process.env.KIMI_CODE_HOME, native = join(r.root, "native"), index = join(native, "session_index.jsonl");
   cleanup.push(() => { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; });
@@ -942,37 +931,34 @@ test("#926: doctor JSON and text distinguish a resumable Kimi tour from unreacha
     return JSON.stringify({ sessionId, sessionDir, workDir: r.cwd }) + "\n";
   }).join("");
   const ingest = () => doctor(r, ["ingest", "kimi", "--json"], { AMEM_HOME: r.memory });
-  const check = async (retry: boolean, limited: boolean, cutoff?: string) => {
+  const check = async () => {
     const before = exact(r);
-    const hint = (await doctor(r)).sections.capture.clis.kimi.hint;
-    for (const text of [hint, await doctor(r, ["doctor"])]) {
-      expect(text.includes("amem ingest kimi")).toBe(retry);
-      if (cutoff) expect(text).toContain("amem ingest kimi --since " + cutoff);
-      expect(text.includes("session_index.jsonl")).toBe(limited);
-      expect(text).not.toContain(native);
+    const open = spyOn(fs, "openSync"), read = spyOn(fs, "readFileSync");
+    try {
+      const hint = (await doctor(r)).sections.capture.clis.kimi.hint;
+      for (const text of [hint, await doctor(r, ["doctor"])]) {
+        expect(text.replace(/\s+/g, " ")).toContain("Open a Kimi session in this project");
+        expect(text).toContain("amem ingest kimi --json");
+        expect(text).not.toMatch(/amem ingest kimi(?! --json)/);
+        expect(text).toContain("unreachable");
+        expect(text).toContain("remaining");
+        expect(text).not.toContain(native);
+      }
+      const files = [...open.mock.calls, ...read.mock.calls].map(args => String(args[0]));
+      expect(files.filter(file => file === index || file.includes("/ingest/") || file.includes("/ingest-pending/"))).toEqual([]);
+      return hint;
+    } finally {
+      open.mockRestore(); read.mockRestore();
+      expect(exact(r)).toEqual(before);
     }
-    expect(exact(r)).toEqual(before);
   };
   writeFileSync(index, rows);
-  expect(await ingest()).toMatchObject({ files: 32, remaining: true });
-  await check(true, false);
-  // The same visible wires, plus an unreachable tail.
-  writeFileSync(index, "{}\n".repeat(4096) + rows);
-  await check(true, true);
-  expect(await ingest()).toMatchObject({ files: 1, remaining: false, discoveryLimit: "index" });
-  await check(false, true);
-  expect(await ingest()).toMatchObject({ files: 32, remaining: true });
-  // A stale tour must not recommend a repeat against an empty window.
+  expect(await ingest()).toMatchObject({ files: 32, remaining: true, unreachable: false });
+  const retryHint = await check();
   writeFileSync(index, rows + "{}\n".repeat(4096));
-  await check(false, true);
-  expect(await ingest()).toMatchObject({ files: 0, remaining: false, reason: "source_bound", discoveryLimit: "index" });
-  await check(false, true);
-  const cutoff = "2026-12-01T00:00:00.000Z";
-  writeFileSync(index, rows);
-  const summary = await doctor(r, ["ingest", "kimi", "--since", cutoff], { AMEM_HOME: r.memory });
-  expect(summary).toContain("amem ingest kimi --since " + cutoff);
-  await check(true, false, cutoff);
-}, 60000);
+  expect(await ingest()).toMatchObject({ files: 0, remaining: false, unreachable: true, reason: "source_bound" });
+  expect(await check()).toBe(retryHint);
+}, 30000);
 
 test("#510: an unreadable other-shard capture.db makes the machine-wide state unknown, not never, and is not an error", async () => {
   const r = rig(); r.note("n");

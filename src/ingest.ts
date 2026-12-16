@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
-import type { KimiDiscoveryLimit, KimiIngestStatus } from "./memory/kimi-ingest.ts";
+import type { KimiDiscoveryLimit } from "./memory/kimi-ingest.ts";
 import { canonicalPath, processLiveness, processSignature, realPath } from "./memory/platform.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { stripPrivateSpans } from "./memory/private-spans.ts";
@@ -17,7 +17,7 @@ import { drainHookCaptures, stageTranscriptCapture } from "./hook-spool.ts";
 import { recordIntakeCounts, recordRefusal, type RecordIntakeCounts, type RecordDropReason } from "./hook-record.ts";
 import { IngestRecordReader, recordMainHeader, type NativeRecordTurn } from "./ingest-records.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { effectiveAliases, shardDir, shardKeyHash, shardMachineDir } from "./memory/shard.ts";
+import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 
 export type IngestKind = "codex" | "kimi" | "pi" | "qwen";
 export interface IngestOptions {
@@ -29,7 +29,8 @@ export interface IngestOptions {
 export interface IngestReceipt {
   files: number; read: number; imported: number; skipped: number; spooled: number; remaining: boolean; errors: number;
   reason?: "source_bound" | "source_unavailable" | "schema_or_time" | "cursor_busy" | "scope_changed" | "unsupported_version";
-  /** A repeat can finish remaining work inside the window, but cannot extend discovery. */
+  /** Kimi sets this on every receipt. A retry cannot extend discovery past a limit. */
+  unreachable?: boolean;
   discoveryLimit?: KimiDiscoveryLimit;
   /** With `unsupported_version` (#136): the first native writer version seen that this decoder does not support. A validated version token, never transcript text. */
   version?: string;
@@ -294,9 +295,9 @@ function discoverKimiIndex(folder: string, root: string, cwd: string): KimiIndex
 }
 
 /** Native roots only. Discovery never follows a directory symlink or enters an unbounded tree. */
-function discover(kind: IngestKind, cwd: string, env: NodeJS.ProcessEnv = process.env): Discovery {
+function discover(kind: IngestKind, cwd: string): Discovery {
   if (kind === "qwen") return { ...discoverQwen(), preferred: new Set<string>() };
-  const roots = nativeRoots(kind, env), seen = new Set<string>(), preferred = new Set<string>();
+  const roots = nativeRoots(kind), seen = new Set<string>(), preferred = new Set<string>();
   const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0;
   const walk = (folder: string, depth: number, deleted?: ReadonlySet<string>) => {
     if (depth > MAX_DEPTH) { bounded = true; return; }
@@ -315,7 +316,7 @@ function discover(kind: IngestKind, cwd: string, env: NodeJS.ProcessEnv = proces
     } finally { dir.closeSync(); }
   };
   for (const { folder } of roots) {
-    const root = inspectNativeRoot(folder, env.HOME?.trim() || undefined);
+    const root = inspectNativeRoot(folder);
     if (root.state !== "ready" || seen.has(root.path)) continue;
     seen.add(root.path);
     if (kind === "kimi") {
@@ -331,51 +332,6 @@ function discover(kind: IngestKind, cwd: string, env: NodeJS.ProcessEnv = proces
   }
   return { files: files.sort(), preferred, bounded, unavailable: rootsRead === 0,
     ...(kind === "kimi" && bounded ? { discoveryLimit: "tree" } : {}) };
-}
-
-function rankSources(kind: IngestKind, found: Discovery) {
-  return found.files.map(file => {
-    const id = hash(`${kind}\n${file}`), preferred = found.preferred.has(file);
-    try { const stat = lstatSync(file); return { file, id, preferred, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
-    catch { return { file, id, preferred, mtime: 0, stamp: "unavailable" }; }
-  }).sort((a, b) => Number(b.preferred) - Number(a.preferred) || a.id.localeCompare(b.id));
-}
-function tourFingerprint(candidates: ReturnType<typeof rankSources>, since: string) {
-  return hash(JSON.stringify([since, candidates.map(item => [item.id, item.stamp])]));
-}
-
-/** Read a closed rotation from a bounded snapshot. Opening the live database can create sidecars. */
-function pendingKimiCutoff(file: string, found: Discovery): string | undefined {
-  let fd: number | undefined, db: Database | undefined;
-  try {
-    if (realPath(file) !== file || ["-journal", "-wal", "-shm"].some(suffix => lstatSync(file + suffix, { throwIfNoEntry: false }))) return undefined;
-    fd = publicFile(file);
-    const { size } = fstatSync(fd);
-    if (!size || size > MAX_CURSOR_BYTES) return undefined;
-    db = Database.deserialize(readBytes(fd, 0, size), true);
-    const tour = db.query("SELECT identity, offset, anchor, cutoff FROM cursor WHERE id=1 AND protocol='rotation-v1' AND token IS NULL").get() as Position | null;
-    if (!tour || !Number.isSafeInteger(tour.offset) || tour.offset <= 0 || tour.offset >= found.files.length) return undefined;
-    if (typeof tour.cutoff !== "string" || (tour.cutoff && new Date(tour.cutoff).toISOString() !== tour.cutoff)) return undefined;
-    const sources = rankSources("kimi", found);
-    return sources.some(item => item.id === tour.identity) && tour.anchor === tourFingerprint(sources, tour.cutoff) ? tour.cutoff : undefined;
-  } catch { return undefined; }
-  finally { if (fd !== undefined) closeSync(fd); db?.close(); }
-}
-
-/** Doctor has no receipt log. Report current discovery bounds and only suggest a repeat
- * when a matching unfinished tour can continue with its original cutoff (#926). */
-export function inspectKimiDiscovery(options: { home: string; cwd: string; project: string; env?: NodeJS.ProcessEnv }, machine: string | undefined): KimiIngestStatus | undefined {
-  try {
-    const found = discover("kimi", realPath(options.cwd), options.env);
-    if (found.unavailable) return undefined;
-    const home = realPath(options.home), project = options.project;
-    const shard = existsSync(join(shardDir(home, project), "project.json"));
-    const pending = join(home, "ingest-pending", shardKeyHash(project));
-    const dir = shard ? machine && join(shardMachineDir(home, project, machine), "ingest") : existsSync(pending) ? pending : undefined;
-    const since = dir && found.files.length > 1 ? pendingKimiCutoff(join(dir, ".rotation-kimi.db"), found) : undefined;
-    const discoveryLimit = found.discoveryLimit ?? (!shard && !dir && !found.preferred.size && found.files.length > DEFAULT_FILES ? "rotation" : undefined);
-    return since !== undefined || discoveryLimit ? { remaining: since !== undefined, discoveryLimit, since } : undefined;
-  } catch { return undefined; }
 }
 
 /** Only the native projects/<one directory>/chats/*.jsonl layout, never settings or account files. */
@@ -535,7 +491,7 @@ function extract(kind: IngestKind, raw: Record<string, any>, project: string): C
  * advanced.runtimeOutputDir, export its resolved path as QWEN_RUNTIME_DIR or pass a trusted native file.
  * ponytail: Kimi reads up to the newest 4096 session-index rows within 16 MiB and 4096 agent entries in total;
  * recursive discovery covers at most 4096 directory entries and depth 8 when no valid index exists.
- * Larger Kimi sources report discoveryLimit/source_bound. A native cursor could extend discovery across calls.
+ * Larger Kimi sources report unreachable, discoveryLimit and source_bound. A native cursor could extend discovery across calls.
  * Within that bound a durable hash-only rotation admits at most maxFiles source attempts per call, including
  * completed and partial files. A stable full tour without unfinished data may report remaining false.
  * Cursors assume append-only native logs, checking the last 1024 committed bytes plus inode/birthtime. In-place
@@ -546,6 +502,12 @@ function extract(kind: IngestKind, raw: Record<string, any>, project: string): C
 export async function ingestTranscript(kind: IngestKind, options: IngestOptions): Promise<IngestReceipt> {
   const recordCounts = recordIntakeCounts(kind !== "qwen");
   const result: IngestReceipt = { records: recordCounts, files: 0, read: 0, imported: 0, skipped: 0, spooled: 0, remaining: false, errors: 0 };
+  if (kind === "kimi") result.unreachable = false;
+  const limitDiscovery = (limit: KimiDiscoveryLimit) => {
+    result.unreachable = true;
+    result.discoveryLimit ??= limit;
+    result.reason ??= "source_bound";
+  };
   const fail = (reason: NonNullable<IngestReceipt["reason"]>, remaining = false) => { result.errors++; result.reason ??= reason; result.remaining ||= remaining; };
   // An unsupported writer version explains its records better than the generic schema reason, so it replaces only that one; cursors and replay are untouched.
   // The version is screened by the current policy every time it would be reported, including one restored from a cursor written under an older policy.
@@ -627,17 +589,18 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     };
     const found: Discovery = options.files === undefined ? discover(kind, cwd) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
-    if (found.bounded) {
-      result.reason = "source_bound";
-      if (found.discoveryLimit) result.discoveryLimit = found.discoveryLimit;
-      else result.remaining = true;
-    }
+    if (found.discoveryLimit) limitDiscovery(found.discoveryLimit);
+    else if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
     const shardless = directory === undefined;
-    const candidates = rankSources(kind, found);
+    const candidates = found.files.map(file => {
+      const id = hash(`${kind}\n${file}`), preferred = found.preferred.has(file);
+      try { const stat = lstatSync(file); return { file, id, preferred, mtime: stat.mtimeMs, stamp: hash(`${id}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`) }; }
+      catch { return { file, id, preferred, mtime: 0, stamp: "unavailable" }; }
+    }).sort((a, b) => Number(b.preferred) - Number(a.preferred) || a.id.localeCompare(b.id));
     if (!candidates.length) return result;
     rotation = open(`.rotation-${kind}.db`);
     if (!rotation) { fail("cursor_busy", true); return result; }
-    const fingerprint = tourFingerprint(candidates, since ?? "");
+    const fingerprint = hash(JSON.stringify([since ?? "", candidates.map(item => [item.id, item.stamp])]));
     const tour = rotation.position;
     // Save the position before resetting coverage. An append invalidates the count, but the
     // next attempt still follows the last wire in preference order, even across smaller IDs.
@@ -898,8 +861,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const completeTour = tour.offset >= candidates.length;
     if (kind === "kimi" && options.files === undefined && directory === undefined && !completeTour) {
       // A foreign-only call persists no tour (#778). An identical retry starts at the same wire.
-      result.discoveryLimit ??= "rotation";
-      result.reason ??= "source_bound";
+      limitDiscovery("rotation");
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     guard();

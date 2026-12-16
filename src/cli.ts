@@ -2447,7 +2447,8 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
   const report = new Report(columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
   report.header("amem", `Ingest ${kind}`); report.section("Receipt");
   report.bullet(state === "complete" ? "ok" : state === "skipped" ? "absent" : "warn", state === "complete" ? "Ingest completed." : state === "skipped" ? "No transcript imported." : "Ingest needs attention.");
-  report.kv([["State", state], ["Files", String(result.files)], ["Read", String(result.read)], ["Imported", String(result.imported)], ["Skipped", String(result.skipped)], ["Spooled", String(result.spooled)], ["Errors", String(result.errors)], ["Remaining", result.remaining ? "yes" : "no"], ...(reason ? [["Reason", reason.replace(/_/g, " ") + (version ? ` (version ${version})` : "")] as [string, string]] : [])]);
+  report.kv([["State", state], ["Files", String(result.files)], ["Read", String(result.read)], ["Imported", String(result.imported)], ["Skipped", String(result.skipped)], ["Spooled", String(result.spooled)], ["Errors", String(result.errors)], ["Remaining", result.remaining ? "yes" : "no"],
+    ...(kind === "kimi" && result.unreachable !== undefined ? [["Unreachable", result.unreachable ? "yes" : "no"] as [string, string]] : []), ...(reason ? [["Reason", reason.replace(/_/g, " ") + (version ? ` (version ${version})` : "")] as [string, string]] : [])]);
   if (action) { report.section("Attention"); report.bullet(state === "attention" ? "warn" : "absent", action); }
   if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(kind === "kimi" ? kimiRetry(since) : `amem ingest ${kind}`);
   report.line(""); report.line(`Summary: ${result.imported} imported, ${result.skipped} skipped, ${result.errors} errors`);

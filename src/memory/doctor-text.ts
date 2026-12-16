@@ -2,7 +2,6 @@ import { CURATED_LOOKUP_NEAR_LIMIT, CURATED_LOOKUP_OVER_LIMIT } from "./read-cur
 import { retiredIndexLines } from "./retired-index-text.ts";
 import type { RetiredIndexReport } from "./retired-indexes.ts";
 import { CLIS, type DoctorReport, type Section, type SectionStatus } from "./doctor.ts";
-import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./kimi-ingest.ts";
 import { humanBytes, relativeTime, singleLine, wordedFacts, wordedKey, PLAIN, type Style } from "./style.ts";
 import { validPlacementWriterRefusal } from "./sync-placement-refusal-category.ts";
 import { writerRefusalText } from "./sync-progress-text.ts";
@@ -63,12 +62,9 @@ export function captureFinding(cli: string, hint: string): Finding {
   if (cli === "kimi") {
     if (hint.includes("unsafe symlink")) return { text: "kimi: unsafe sessions symlink. Use a private directory inside HOME, then open a Kimi session.", next: [] };
     if (hint.includes("amem setup kimi")) return { text: "kimi: capture is not set up", next: ["amem setup kimi --apply"] };
-    const limit = Object.values(KIMI_DISCOVERY_HINTS).find(message => hint.includes(message));
-    const retry = /Reachable work remains\. Run amem ingest kimi(?: --since (\S+))? to continue\.$/.exec(hint);
-    const state = hint.includes("capture is stale") ? "stale" : hint.includes("capture is fresh") ? "fresh" : "not fresh";
+    const state = hint.includes("capture is stale") ? "stale" : "not fresh";
     const where = hint.includes("on this machine") ? "on this machine" : "in this project";
-    const advice = retry ? "Reachable work remains." : limit ? "" : "Open a Kimi session in this project and check its SessionEnd hook.";
-    return { text: [`kimi: capture is ${state} ${where}.`, limit, advice].filter(Boolean).join(" "), next: retry ? [kimiRetry(retry[1])] : [] };
+    return { text: `kimi: capture is ${state} ${where}. Open a Kimi session in this project or check unreachable in the JSON receipt. If true, check discoveryLimit for the cause. Repeat only if remaining is true.`, next: ["amem ingest kimi --json"] };
   }
   const known = new Set<string>(CLIS);
   const ingest = known.has(cli) && cli !== "claude" ? [`amem ingest ${cli}`] : [];

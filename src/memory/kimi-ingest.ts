@@ -1,4 +1,4 @@
-/** Fixed messages shared by the ingest receipt and doctor's capture advice. */
+/** Fixed causes and next steps for bounded Kimi discovery. */
 export const KIMI_DISCOVERY_HINTS = {
   index: "Older Kimi sessions are outside the index window. Check the newest 4,096 rows within the last 16 MiB of session_index.jsonl for this project.",
   agents: "Kimi agent discovery reached its limit. Check the first 4,096 agent entries across the indexed sessions, starting with this project.",
@@ -8,13 +8,7 @@ export const KIMI_DISCOVERY_HINTS = {
 
 export type KimiDiscoveryLimit = keyof typeof KIMI_DISCOVERY_HINTS;
 
-export interface KimiIngestStatus {
-  remaining: boolean;
-  discoveryLimit?: KimiDiscoveryLimit;
-  since?: string;
-}
-
-/** Never interpolate native or cursor text into a command. */
+/** Keep the original cutoff, formatted as an ISO timestamp. */
 export function kimiRetry(since?: string): string {
   return since && Number.isFinite(Date.parse(since))
     ? `amem ingest kimi --since ${new Date(since).toISOString()}` : "amem ingest kimi";

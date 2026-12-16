@@ -17,7 +17,6 @@ import { openCuratedForRead } from "./curated-read.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { pendingSummary } from "./candidate-pending.ts";
 import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-roots.ts";
-import { KIMI_DISCOVERY_HINTS, kimiRetry, type KimiIngestStatus } from "./kimi-ingest.ts";
 import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
@@ -36,7 +35,6 @@ import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
 import { readHookProjectCacheStatus } from "../hook-project-cache.ts";
 import { hostIngestSource } from "../ingest-hosts.ts";
-import { inspectKimiDiscovery } from "../ingest.ts";
 import { projectDirectorySnapshot, ProjectDirectoryBoundError, PLACEMENT_PROJECT_ENTRY_LIMIT, PLACEMENT_REALM_LIMIT, placementProjectInventoryNearBound } from "./sync-placement-project-directories.ts";
 import type { PlacementWriterListing } from "./sync-placement-writer-listing.ts";
 
@@ -408,16 +406,13 @@ function stateOf(last: string | null, now: number): CaptureState {
  * The one place a capture hint is chosen (#509 extends it). `trigger` names the state that raised it: the machine-wide one (#510), this project's one
  * (the fallback when another shard could not be read), or a missing setup for a CLI that has never captured anywhere.
  */
-export function captureHint(cli: Cli, registered: boolean, state: CaptureState, trigger: "machine" | "project" | "setup", unsafeRoots: readonly NativeRootKind[] = [], kimi?: KimiIngestStatus): string {
+export function captureHint(cli: Cli, registered: boolean, state: CaptureState, trigger: "machine" | "project" | "setup", unsafeRoots: readonly NativeRootKind[] = []): string {
   if (cli === "kimi") {
     if (unsafeRoots.length) return "The Kimi sessions root is an unsafe symlink. Use a directory inside HOME owned by this user without group or world write access, then open a Kimi session.";
+    if (trigger === "setup") return "Kimi capture is not set up. Run amem setup kimi --apply to register the hook.";
     const where = trigger === "machine" ? "on this machine (all projects)" : "in this project";
     const summary = state === "never" ? `Kimi has never captured a session ${where}.` : `Kimi capture is ${state} ${where}.`;
-    const cause = kimi?.discoveryLimit ? KIMI_DISCOVERY_HINTS[kimi.discoveryLimit] : undefined;
-    const next = kimi?.remaining ? `Reachable work remains. Run ${kimiRetry(kimi.since)} to continue.` : undefined;
-    if (cause || next) return [summary, cause, next].filter(Boolean).join(" ");
-    if (trigger === "setup") return "Kimi capture is not set up. Run amem setup kimi --apply to register the hook.";
-    return `${summary} Open a Kimi session in this project and check its SessionEnd hook.`;
+    return `${summary} Open a Kimi session in this project, or run amem ingest kimi --json and check unreachable. If true, check discoveryLimit for the cause. Repeat only if remaining is true.`;
   }
   if (unsafeRoots.length) return `the ${cli} ${unsafeRoots.join(" and ")} root is an unsafe symlink and was skipped: use a directory inside HOME owned by this user without group or world write access, then rerun amem ingest ${cli}`;
   if (trigger === "setup") return cli === "claude" ? "run amem setup claude --apply to register the capture hooks" : `run amem setup ${cli} --apply, or amem ingest ${cli} by hand`;
@@ -472,9 +467,7 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
     const needs = unsafeRoots.length > 0 || (registered ? decided !== "fresh" : decided === "stale");
     if (needs) attention.push(cli);
     const unusedHere = state !== "fresh" && machineState === "fresh";
-    const kimi = cli === "kimi" && !unsafeRoots.length && !unusedHere ? inspectKimiDiscovery(options, local) : undefined;
-    const hint = needs || kimi ? captureHint(cli, registered, decided, trigger, unsafeRoots, kimi)
-      : !registered && !suiteManagedTargets.has(cli) && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
+    const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && !suiteManagedTargets.has(cli) && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
     // #647 condition 2: an OpenCode or Antigravity store with unreplayable WAL frames is skipped by ingest; doctor names that state, never content.
     const source = cli === "opencode" || cli === "agy" ? hostIngestSource(cli, env as NodeJS.ProcessEnv).state : undefined;
     const walNote = source === "wal_pending"
