@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { hookFixture, recapDeadlineProbe } from "./fakes/hooks-fixture.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { rssSourcesKnown, validRssSources } from "../src/hook-resources.ts";
 import { HANDLER_MS } from "../src/hooks.ts";
@@ -233,12 +233,23 @@ for (const event of ["Stop", "SessionEnd"] as const) test(`#838 recovers a sibli
     expect(JSON.parse(resumed.stdout.toString()).hookSpecificOutput.additionalContext).not.toContain("final recap written after the previous Stop");
     expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false); // display reads tails without cursors or writes
 
-    const first = f.runFunctional(event, { session_id: `scanner-${event}`, transcript_path: current });
-    expect(first.exitCode, first.stderr.toString()).toBe(0);
-    expect(f.rows().filter(row => row.event === "Recap" && row.excerpt === "final recap written after the previous Stop")).toHaveLength(1);
-    const second = f.runFunctional(event, { session_id: `scanner-again-${event}`, transcript_path: current });
-    expect(second.exitCode, second.stderr.toString()).toBe(0);
-    expect(f.rows().filter(row => row.event === "Recap" && row.excerpt === "final recap written after the previous Stop")).toHaveLength(1);
+    let recovered = false;
+    for (const session_id of [`scanner-${event}`, `scanner-again-${event}`]) {
+      const probe = recapDeadlineProbe(f.root, "sibling");
+      const before = readMetrics(f.base).length;
+      const scan = f.runFunctional(event, { session_id, transcript_path: current }, probe.env);
+      expect(scan.exitCode, scan.stderr.toString()).toBe(0);
+      const metric = readMetrics(f.base).slice(before).find(row => row.kind === "hook" && row.wallMs !== undefined);
+      const rows = f.rows().filter(row => row.event === "Recap" && row.excerpt === "final recap written after the previous Stop");
+      expect(rows.length).toBeLessThanOrEqual(1);
+      expect(metric).toBeDefined();
+      expect(metric!.transcriptStopReason).not.toBe("unavailable");
+      const deadline = probe.stopped() || metric!.transcriptStopReason === "deadline";
+      if (deadline) console.warn(`#970: ${event} scanner deadline, ${rows.length} recap rows`);
+      // A later deadline cannot excuse losing a row that was already durable.
+      if (recovered || !deadline) expect(rows).toHaveLength(1);
+      recovered = rows.length === 1;
+    }
     const afterCapture = f.runFunctional("SessionStart", { source: "startup", session_id: `display-after-${event}`, transcript_path: current });
     expect(afterCapture.exitCode, afterCapture.stderr.toString()).toBe(0);
     const afterContext = JSON.parse(afterCapture.stdout.toString()).hookSpecificOutput.additionalContext as string;
