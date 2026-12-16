@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.62.4
+
 ### Fixed
 
 - With the [optional local APFS helper](docs/contracts.md#optional-local-apfs-proof-for-large-sources-921), read-only curated ID lookups and `show --read-only` can verify unchanged indexed logs beyond 32 MiB after a writable open. Other filesystems keep the bounded full hash check. Refs #921.
