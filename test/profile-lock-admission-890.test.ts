@@ -16,6 +16,7 @@ import { activateSyncPlacement } from "../src/memory/sync-placement-activation.t
 import { readEffectiveSyncPlacementWriters } from "../src/memory/sync-placement-effective-writers.ts";
 import { applyRealmAdmission } from "../src/memory/sync-placement-realm-admission.ts";
 import { activationOwnRoot } from "./fakes/sync-placement-activation.ts";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { closeInventoryFixtures, digest, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 afterEach(closeInventoryFixtures);
@@ -44,7 +45,7 @@ function check(f: Fixture, operation: string, ownerState: string) {
   expect(lstatSync(lock(f), { bigint: true })).toMatchObject({ ino: stat.ino, ctimeNs: stat.ctimeNs });
   return error.message;
 }
-async function cli(f: Fixture, args: string[], marked = false) {
+async function cli(f: Pick<Fixture, "home" | "root">, args: string[], marked = false) {
   const previous = process.env.AMEM_HOME;
   process.env.AMEM_HOME = f.home;
   try { return await runCli(args, { cwd: f.root, env: marked ? { AGENTHUB_PEER_ID: "test" } : {}, stdinTTY: false }); }
@@ -147,6 +148,9 @@ test("#890: the named command recovers a first renewal interrupted before intent
     const leases = () => readdirSync(join(f.home, "readers")).filter(name => name.endsWith(".json"));
     const held = leases();
     expect(held).toHaveLength(1);
+    // Compare with the pre-crash home. The killed child leaves temporary SQLite journals
+    // and a sync lock which the normal mutation fences must clear during recovery.
+    const before = image(f.home);
     const point = "first-renewal-before-intent";
     const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "fakes/profile-admission-crash-890.ts"), f.home, project, point],
       { cwd: f.root, env: { ...process.env, AMEM_HOME: f.home, HOME: f.root }, timeout: 40_000 });
@@ -157,7 +161,6 @@ test("#890: the named command recovers a first renewal interrupted before intent
     const command = "amem migrate --sync-placement --checkpoint --resume";
     expect(message).toContain("If no checkpoint is pending");
     expect(message).toContain(command);
-    const before = image(f.home);
     const result = await cli(f, command.split(" ").slice(1));
     expect(existsSync(lock(f))).toBe(false);
     expect(leases()).toEqual(held);
@@ -199,6 +202,26 @@ test("#890: neither noncanonical intent bytes nor an orphan remote stage selects
   rmSync(intent);
   mkdirSync(join(f.home, `.placement-remote-adoption-${key}-${"a".repeat(64)}.stage`), { mode: 0o700 });
   expect(check(f, "unknown", "unknown")).not.toContain("resume");
+}, 60_000);
+
+test("#890: status reports an interrupted shard migration without taking over an unknown lock", async () => {
+  const f = hookFixture();
+  try {
+    const store = new api.MemoryStore({ memoryDir: f.base, deferPromotions: true });
+    try { store.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "finding",
+      peer: "fixture", source: "person", text: "synthetic shard", about: [] }); } finally { store.close(); }
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, "fakes/profile-migration-crash.ts"),
+      f.base, activationOwnRoot, "shards", "after-shard"], { cwd: f.cwd, env: f.env, timeout: 40_000 });
+    expect(child.signalCode, child.stderr.toString()).toBe("SIGKILL");
+    const file = join(f.base, "profile.lock");
+    writeFileSync(file, "{}");
+    const error = refused(() => registerReaderLease(f.base)());
+    expect(error).toMatchObject({ operation: "unknown", ownerState: "unknown", retryable: false });
+    expect(error.message).toContain("amem status");
+    const report = await cli({ home: f.base, root: f.cwd }, ["status"]);
+    expect(report).toContain("shard migration stopped");
+    expect(readFileSync(file, "utf8")).toBe("{}");
+  } finally { f.close(); }
 }, 60_000);
 
 test("#890: no operation inference from an untagged, invalid, unsafe or moving lock", async () => {

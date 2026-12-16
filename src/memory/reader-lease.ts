@@ -6,7 +6,7 @@ import { readProfileJSON, writeProfileJSON } from "./generation.ts";
 import { readerAdmissionDatabase } from "./mutation.ts";
 import { processLiveness, processSignature, realPath } from "./platform.ts";
 import { waitForPublicPruneWriter, PUBLIC_PRUNE_INTENT, PendingPruneIntent } from "./public-prune-view.ts";
-import { ProfileLockError, profileLockRecoveryError } from "./profile-lock-diagnostic.ts";
+import { ProfileLockError, profileLockRecoveryError, UNKNOWN_PROFILE_LOCK_MESSAGE } from "./profile-lock-diagnostic.ts";
 
 const READER_LEASE_SCHEMA = "agent-mem.reader-lease/v1";
 const RENEW_MS = 25_000;
@@ -109,7 +109,7 @@ function admitReader(memoryDir: string): void {
   const diagnostic = profileLockRecoveryError(memoryDir, lockOnly);
   if (diagnostic) throw diagnostic;
   if (lockOnly) throw new ProfileLockWithoutIntent(lockOnly);
-  if (observedIntent) throw new PendingPruneIntent("profile lock prevents reader admission. The owner state is unknown.");
+  if (observedIntent) throw new PendingPruneIntent(UNKNOWN_PROFILE_LOCK_MESSAGE);
   throw new ProfileLockError("unknown", "unknown");
 }
 
