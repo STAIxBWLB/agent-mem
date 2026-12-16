@@ -21,14 +21,16 @@ const messages={
 } as const;
 export type Family = keyof typeof messages;
 const recognised=new WeakMap<object,string>();
+const unknownNext = "Retry after the owning command ends. If the lock persists with no amem command running, check the shard migration state with amem status.";
+export const UNKNOWN_PROFILE_LOCK_MESSAGE = "profile lock prevents reader admission. The operation and owner state are unknown. " + unknownNext;
 
 function lockMessage(operation: ProfileLockError["operation"], state: Liveness, recovery?: "admission" | "renewal" | "staging"): string {
-  if (!isPlacementMutation(operation)) return "profile lock prevents reader admission. The operation and owner state are unknown.";
+  if (!isPlacementMutation(operation)) return UNKNOWN_PROFILE_LOCK_MESSAGE;
   const name = operation === "admit" ? "realm admission" : operation === "checkpoint" ? "checkpoint" : "writer-inventory renewal";
   if (state === "live") return `Sync placement ${name} holds the profile lock. Wait for it to finish and retry the read.`;
-  if (state !== "gone") return `Sync placement ${name} holds the profile lock. The owner state is unknown.`;
+  if (state !== "gone") return `Sync placement ${name} holds the profile lock. The owner state is unknown. ${unknownNext}`;
   if (operation === "renewal") return recovery === "staging" ? messages.staging : recovery === "renewal" ? messages.renewal
-    : "The writer-inventory renewal owner is gone. Run amem migrate --sync-placement --resume to reclaim the profile lock.";
+    : "The writer-inventory renewal owner is gone with no retained renewal. If no checkpoint is pending, run amem migrate --sync-placement --checkpoint --resume to reclaim the profile lock.";
   if (operation === "checkpoint") return "The checkpoint owner is gone. Run amem migrate --sync-placement --checkpoint --resume to reclaim the profile lock.";
   return recovery === "admission"
     ? "The realm admission owner is gone. From the project being admitted, run amem migrate --sync-placement --admit . --resume to reclaim the profile lock."

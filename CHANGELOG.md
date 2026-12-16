@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- If a profile lock has an unknown owner, the refusal now points to `amem status` to check shard migration state. After an interrupted writer renewal leaves only a lock, the recovery hint lets MCP readers stay open. Refs #890.
 - A store open blocked by a live realm admission, checkpoint or writer renewal now names the operation and asks the caller to retry. Hosts can recognize the exported `ProfileLockError`. A verified orphan gets recovery guidance, and an unknown owner is reported as unknown. Refs #890.
 - OpenCode and Antigravity ingest now read committed WAL updates in memory, and `amem doctor` flags WALs that cannot be replayed. Antigravity checks recent conversations first, keeps titles and URIs out of new cursor stamps and reports skills found in fallback directories. Refs #647, Refs #822.
 - `amem setup` no longer warns about an install root that placement sync already admits through its local writer proof (an agent-suite install with its receipt), so it asks for no needless inventory renewal. A root sync refuses keeps the warning and renewal commands, and human output now names the same cause as `--json`. Refs #927.
