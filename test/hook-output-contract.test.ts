@@ -5,8 +5,8 @@ import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { RECORD_INSTRUCTION, recordContextData } from "../src/hook-record.ts";
-import { appendMetrics } from "../src/memory/metrics.ts";
-import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { appendMetrics, readMetrics } from "../src/memory/metrics.ts";
+import { hookFixture, recapDeadlineProbe } from "./fakes/hooks-fixture.ts";
 
 function hasSystemMessage(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
@@ -43,9 +43,10 @@ for (const source of ["cache", "sibling", "compact"]) test("#932 native " + sour
         type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, sessionId: session, content: text,
       }) + "\n");
       const session_id = source === "compact" ? session : "new";
+      const probe = source === "compact" ? recapDeadlineProbe(f.root, "compact") : undefined;
       const start = () => {
         const run = f.runFunctional("SessionStart", { source: source === "compact" ? "compact" : "startup", session_id,
-          ...(source === "cache" ? {} : { transcript_path: join(f.root, session_id + ".jsonl") }) });
+          ...(source === "cache" ? {} : { transcript_path: join(f.root, session_id + ".jsonl") }) }, probe?.env);
         expect(run.exitCode).toBe(0);
         expect(run.stderr.length).toBe(0);
         const output = JSON.parse(run.stdout.toString());
@@ -59,12 +60,21 @@ for (const source of ["cache", "sibling", "compact"]) test("#932 native " + sour
       const context = start(), lines = recordContextData(context).split("\n");
       if (source === "sibling") expect(lines[0]).toContain("capture cache missing");
       const rows = lines.slice(1).map(line => JSON.parse(line));
+      expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+      expect(rows.length).toBeLessThanOrEqual(1);
+      const deadline = probe?.stopped();
+      if (deadline) console.warn(`#970: compact transcript deadline, ${rows.length} recap rows`);
+      if (deadline && !rows.length) {
+        const metric = readMetrics(f.base).find(row => row.kind === "hook" && row.wallMs !== undefined);
+        expect(metric?.brief).toMatchObject({ capture: "partial", captureReason: "history_deferred" });
+        expect(lines[0]).toContain("capture history deferred for current session");
+        continue;
+      }
       expect(rows).toHaveLength(1);
       const row = rows[0], excerpt = row.data.excerpt as string;
       expect(row).toMatchObject({ section: "capture", evidence: false, data: { event: "Recap", at } });
       expect(JSON.stringify(row)).toBe(lines[1]!);
       expect(Buffer.byteLength(lines[1]!)).toBeLessThanOrEqual(768);
-      expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
       expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(480);
       expect(excerpt.length).toBeGreaterThan(0);
       expect(text.startsWith(excerpt)).toBe(true);

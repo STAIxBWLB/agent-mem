@@ -13,7 +13,7 @@ The rule set before the run required a decrease of at least 20 MiB for the curat
 | empty | main | 62.14 | 62.60 | 0 of 5 | 25.08 |
 | empty | head | 61.91 | 63.00 | 0 of 5 | 24.90 |
 
-**Large index catch-ups can still exceed 200 MiB.** The comparison above covers current indexes and a short placement history. In separate synthetic runs, [streaming the projection digest](#streaming-the-projection-digest-922) kept all ten frozen-journal opens below 200 MiB, and [paging capture candidates and grouping writes](#caller-results-under-protocol-v2) cut median broad search time by about 31%. The [19 and 26 MB catch-up experiment](#opening-a-large-unindexed-suffix-923) missed the memory target, so indexing is unchanged in 0.62.2.
+**Large index catch-ups can still exceed 200 MiB.** The comparison above covers current indexes and a short placement history. In separate synthetic runs, [streaming the projection digest](#streaming-the-projection-digest-922) kept all ten frozen-journal opens below 200 MiB, and [paging capture candidates and grouping writes](#caller-results-under-protocol-v2) cut median broad search time by about 31%. For 0.62.3 the 200 MiB search limit applies to current indexes and small suffixes. In the [one-time catch-up measurements](#one-time-catch-up-and-apply-controls-2026-12-16), first-search peaks reached 219.43 MiB for a 19 MB project suffix and 306.05 MiB for a 26 MB user suffix.
 
 ### What changed
 
@@ -111,6 +111,48 @@ For direct frozen opens, the median VmHWM at replay completion was nearly unchan
 | live with extra digest | streaming | 95.859 | 127.613 | 103.095 | 149.066 | 152.773 |
 
 All five direct frozen opens still made 22 archive rechecks apiece. The highest reading around those checks was 156.375 MiB. The process continued to grow after validation. The measurements do not explain the late rise seen around checks 2 through 5 on the release, or guarantee a bound on other workloads.
+
+### 0.62.3 candidate recheck, 2026-12-16
+
+All 15 constructions on `a4db6ea` stayed below 200 MiB. Only the tagged source crossed the limit, on four of ten frozen opens. The candidate reduced the frozen maximum by 66.45 MiB even though its frozen median was 8.27 MiB higher than the tag's.
+
+| Journal | Source | Median MiB | Max MiB | At least 200 MiB | Median ms | Max ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| live | v0.62.1 | 171.41 | 174.84 | 0 of 5 | 2349.02 | 2381.61 |
+| live | candidate | 165.09 | 175.01 | 0 of 5 | 2367.36 | 2486.82 |
+| frozen | v0.62.1 | 173.13 | 256.14 | 4 of 10 | 2513.19 | 2599.47 |
+| frozen | candidate | 181.40 | 189.69 | 0 of 10 | 2493.76 | 2569.80 |
+
+Compared with #934's streaming arm, the candidate's live median fell 5.57 MiB and the frozen median fell 3.29 MiB. The elapsed medians increased by 63.69 ms live (2.76%) and 58.24 ms frozen (2.39%). In the new paired run the candidate took 18.33 ms longer live and 19.43 ms less frozen than the tag. Load also differed between runs. These samples establish the peak result for this fixture and leave the live timing increase open for review.
+
+We ran `--paired-construct ../main` once on Linux x86_64 with Bun 1.4.4. Both packages used the three benchmark scripts and inspection helper from `a4db6ea124502b43dd003aca6792a091a5601739` with that full ID as `AMEM_BENCH_COMMIT`. We checked the extracted `src/`, `bin/` and manifest against Git before starting.
+
+| Package | Revision | Source tree |
+| --- | --- | --- |
+| main | v0.62.1, `11789de` | `5d63a3cb0ae70877e8012873cb97dd9bde14d619` |
+| head | candidate, `a4db6ea` | `d326c89b1886e2c4657ffb90997671c357282c87` |
+
+The disposable fixture held 879,000 captures across 242 databases, 18 writer roots and 14,280 journal records. The parent primed the project and user indexes (65,425,408 and 89,632,768 bytes), then ran five live pairs after ten checkpoints. Checkpoint 11 froze the same records and replay verified the frontier before the ten frozen pairs. Each observation used a fresh `--smol` process and an empty first query. The one-minute load after each child was 17.05 to 17.56 on 224 logical CPUs, compared with 2.94 to 3.33 in #934. [Raw samples](search-922.json) under `candidate-0.62.3` retain execution order and unrounded construction peaks and times.
+
+| Journal | Pair | First | Tag MiB | Candidate MiB | Tag ms | Candidate ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| live | 1 | tag | 173.37 | 153.51 | 2349.02 | 2330.64 |
+| live | 2 | candidate | 150.54 | 172.65 | 2304.88 | 2486.82 |
+| live | 3 | tag | 171.41 | 175.01 | 2277.01 | 2348.39 |
+| live | 4 | candidate | 166.27 | 155.27 | 2381.61 | 2390.83 |
+| live | 5 | tag | 174.84 | 165.09 | 2353.01 | 2367.36 |
+| frozen | 1 | candidate | 170.85 | 184.33 | 2507.38 | 2538.70 |
+| frozen | 2 | tag | 160.32 | 163.29 | 2578.66 | 2510.43 |
+| frozen | 3 | candidate | 255.93 | 189.69 | 2441.55 | 2487.55 |
+| frozen | 4 | tag | 160.77 | 178.47 | 2473.00 | 2482.12 |
+| frozen | 5 | candidate | 158.96 | 155.55 | 2513.46 | 2465.63 |
+| frozen | 6 | tag | 172.12 | 185.98 | 2599.47 | 2545.50 |
+| frozen | 7 | candidate | 223.44 | 184.50 | 2522.04 | 2569.80 |
+| frozen | 8 | tag | 256.14 | 188.91 | 2519.72 | 2466.87 |
+| frozen | 9 | candidate | 224.04 | 154.25 | 2512.92 | 2473.50 |
+| frozen | 10 | tag | 174.15 | 160.72 | 2498.44 | 2499.97 |
+
+Because the tag crossed 200 MiB, we ran `--construct-phases` separately in the tag package with the same driver. In the five frozen cold-open controls the largest readings through archive verification, replay and projection validation were 75.27, 94.54 and 154.21 MiB respectively. The first three cold opens reached 219.63, 219.37 and 218.61 MiB. Their last readings at recheck 2 were 194.81, 199.17 and 196.79 MiB. All three first showed a reading at or above 200 MiB by the end of archive recheck 3. The other two cold opens ended at 151.37 and 154.91 MiB. The controls locate the rise during repeated archive checks after validation. They cannot identify the allocating function in the uninstrumented pairs. The [separate trace](search-922.json) under `candidate-0.62.3-tag-phases` also records one frozen warm open at 244.98 MiB and one live open with an extra digest at 248.09 MiB.
 
 ## Frozen journal construction on v0.62.1 (#922)
 
@@ -591,6 +633,57 @@ The estimates below describe live storage that could be avoided on these inputs.
 
 - **Cap cached prefixes first.** Give each `SegmentReader` a 1 MiB total prefix payload budget. On a miss, verify the entire previous prefix against its checkpoint by hashing again. Keep the independent suffix, second read, stamp and file identity checks, and the existing byte accounting. At the cap this would save about 17.15 MiB for project or 23.88 MiB for user while applying and after the search, at the cost of extra hashing on later appends. Leave the transaction unchanged. Test eviction followed by rewrite, shrink, append, interruption and full rebuild equality.
 - **Stream the refresh-only proof.** Within the same transaction, validate every source row in order with a cursor. Use indexed target and basis lookups for each prune instead of building a public snapshot and a second lookup map. Preserve duplicate and public-witness rules, identity checks even with no prunes, pending and invalid results, foreign replay and atomic replacement of targets. Leave public snapshots and full-prefix capture intact. On this fixture the potential saving is about 37 or 51 MiB at overlap and about 19 or 26 MiB during reduction, less cursor and proof scratch space. These are different moments. Compare every derived table with rebuild and interrupt both the scan and target replacement to verify rollback.
+
+### One-time catch-up and apply controls, 2026-12-16
+
+R3 still requires a peak below 200 MiB for search with a current index or a small suffix. Under the revised #923 AC1, a large unindexed suffix has a separate measured ceiling. With 36 new files, the highest first-search completion readings were **219.43 MiB for project** and **306.05 MiB for user**. These are maxima on the fixtures below. A different file layout or suffix can exceed them.
+
+Five serial runs of `bun scripts/measure-search-r3-870.ts --curated-probe` used the main revision at the start of the study, `a4db6ea124502b43dd003aca6792a091a5601739`. The primary driver and runtime came from that commit. Both it and the diagnostic driver `82ec4b967831b7af5bad462247fe4a9d07b44860` used source tree `d326c89b1886e2c4657ffb90997671c357282c87`. Each package's extracted `src`, `bin` and manifest matched Git. All runs used the same Linux x86_64 host (224 logical CPUs), Bun 1.4.4, disposable homes, eight capture shards with 12,800 rows, one writer and no long journal history.
+
+Each suffix opened in a fresh `--smol` shared child. The first query returned zero hits. Project added 7,865 rows (19,035,370 bytes), user 10,780 (26,083,645 bytes). Peaks are process high-water readings in MiB at construction, search completion and caller response. Tool time excludes construction. Caller time includes it. Load is the one-minute average before and after the whole driver run, shared by the two rows. The [samples](search-923.json) under `applyStudy` include all load averages, controls and timings.
+
+| Run | Scope | Open MiB | Search MiB | Response MiB | Open ms | Tool ms | Caller ms | Load before / after |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | project | 216.30 | 219.43 | 219.44 | 6080.35 | 27.51 | 6109.43 | 20.18 / 20.79 |
+| 1 | user | 300.08 | 304.51 | 304.52 | 9080.64 | 33.43 | 9115.82 | 20.18 / 20.79 |
+| 2 | project | 190.26 | 193.40 | 193.42 | 6230.99 | 30.80 | 6263.41 | 20.79 / 20.50 |
+| 2 | user | 299.19 | 303.40 | 303.40 | 9947.67 | 34.83 | 9984.20 | 20.79 / 20.50 |
+| 3 | project | 198.67 | 201.75 | 201.78 | 7050.91 | 25.93 | 7078.43 | 20.50 / 20.13 |
+| 3 | user | 296.76 | 301.11 | 301.11 | 9484.06 | 29.67 | 9515.25 | 20.50 / 20.13 |
+| 4 | project | 187.23 | 190.57 | 190.65 | 7176.92 | 26.85 | 7205.51 | 20.13 / 22.98 |
+| 4 | user | 300.98 | 305.33 | 305.34 | 9740.92 | 32.31 | 9774.71 | 20.13 / 22.98 |
+| 5 | project | 215.55 | 218.32 | 218.37 | 6809.00 | 27.50 | 6838.12 | 22.98 / 22.27 |
+| 5 | user | 301.68 | 306.05 | 306.05 | 10597.66 | 33.51 | 10632.96 | 22.98 / 22.27 |
+
+Median open / search peaks were 198.67 / 201.75 MiB for project and 300.08 / 304.51 MiB for user. Median caller times were 6,838.12 and 9,774.71 ms. Three project and five user completions reached 200 MiB. All indexed searches (including the curated match) and one-row increments stayed below the gate. Their largest completion readings were 146.30 and 91.13 MiB respectively.
+
+#### Apply measurements
+
+Run `bun scripts/measure-search-r3-870.ts --catch-up-detail --apply-probe=decode`, then repeat with `verify`, `insert` and `sweep`. Five rounds rotated the first mode by one each round. Each invocation measured the same two suffixes in separate children. Development smoke runs are excluded. The benchmark preload instruments `GenerationIndex.index` in memory after the full prefix checks. Every child still ran the real refresh, committed, checked the entries and FTS counts, and returned an empty result.
+
+- `decode` splits new generation segments and reproduces the note fixture's three parses, UTF-8 conversion, line hashes and touched-ID set.
+- `verify` adds bridge validation, canonical serialization and entry ID checks. Both dry passes run before the real loop and supply no rows to it.
+- `insert` measures the real loop through the final row before checkpoint and snapshot work. It includes validation, existing-row checks, SQLite and FTS writes. Differences between these cumulative controls are estimates. They cannot isolate SQLite allocations exactly.
+- `sweep` adds a synchronous collection request every 1,024 touched IDs to the same loop (seven times for project and ten for user). Transaction boundaries, prefix reads and verification stay intact.
+
+Memory columns show median MiB across five children. Start RSS follows an initial collection. End RSS precedes the final collection. Peak is the highest process `VmHWM` seen through this stage, sampled every 1,024 rows and at the end. The end RSS read immediately after the peak sample can exceed it slightly. Live heap uses JSC `heapSize` after collection at each boundary. It excludes native storage outside that accounting. Stage time includes any periodic collections and excludes the boundary collections. These controls add instrumentation and have separate peaks from the primary measurement.
+
+| Scope | Through | Start RSS | End RSS | Peak | RSS after GC | Start live | End live | Stage ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| project | decode | 107.25 | 188.37 | 188.36 | 187.88 | 39.90 | 40.86 | 88.60 |
+| project | verify | 108.75 | 198.30 | 203.64 | 197.90 | 39.90 | 41.01 | 251.00 |
+| project | insert | 111.20 | 198.07 | 198.07 | 197.58 | 39.90 | 41.26 | 6933.40 |
+| project | sweep | 108.88 | 146.71 | 169.65 | 146.29 | 39.90 | 41.25 | 7325.53 |
+| user | decode | 127.55 | 231.52 | 233.19 | 231.21 | 53.19 | 54.28 | 120.23 |
+| user | verify | 127.30 | 243.21 | 246.68 | 243.39 | 53.19 | 54.44 | 362.02 |
+| user | insert | 127.18 | 248.59 | 248.59 | 248.14 | 53.19 | 54.70 | 9431.56 |
+| user | sweep | 127.28 | 145.78 | 184.31 | 145.45 | 53.19 | 54.69 | 9671.81 |
+
+The one-minute load before each diagnostic child ranged from 26.50 to 41.80. The user decode control alone reached a median peak of 233.19 MiB. Adding canonical serialization and ID verification raised the median peak by 15.28 MiB for project and 13.49 MiB for user. The live heap at the end differed by only 0.15 and 0.16 MiB respectively. Most of the difference is transient or outside the measured live heap. The project insert median peak was lower than the verification median. The different allocation and collection schedules prevent assigning an exact RSS cost to SQLite by subtraction.
+
+Periodic collection lowered the median apply peak by 28.42 MiB for project and 64.28 MiB for user. End RSS fell by 51.36 and 102.81 MiB while live heap changed by about 0.01 MiB. Median stage times rose 5.7% and 2.5% in these runs. The FTS portion alone took about 6.0 and 8.1 seconds in the regular insert runs. These timings include host variation.
+
+**The reduction phase still matters.** In the sweep control the median readings after reduction were 200.92 and 238.31 MiB. The later construction telemetry reported 192.66 and 225.32 MiB. As in earlier measurements, some Linux `VmHWM` readings fell between observations. The cause remains unexplained. The table keeps the largest reading sampled through apply, and the JSON preserves the later readings separately. The probe shows a smaller apply transient, with no guarantee on the full open. No production code or R3 limit changed.
 
 ## Capture-size fixture
 

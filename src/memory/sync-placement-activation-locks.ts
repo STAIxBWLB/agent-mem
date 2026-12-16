@@ -4,14 +4,13 @@ import { PURGE_PUBLICATION_BLOCK_FILE, purgePending } from "./purge-intent.ts";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { withProfileLock, writeProfileJSON } from "./generation.ts";
-import { PROFILE_LOCK_CONTENDED_MESSAGE } from "./profile-lock-diagnostic.ts";
+import { PROFILE_LOCK_CONTENDED_MESSAGE, type PlacementMutationSurface } from "./profile-lock-diagnostic.ts";
 import { MUTATION_BUSY_TIMEOUT_MS, acquireMutation, assertMutationHandle, type MutationHandle } from "./mutation.ts";
 import { generationSyncLock } from "./generation-sync.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";
 import { createPlacementActivationOwner } from "./sync-placement-activation-proof.ts";
 /** #578 Q1: a checkpoint fence never refuses for readers; its `busy` means a placement sync, admission or renewal holds a lock. */
 export const PLACEMENT_CHECKPOINT_BUSY_MESSAGE = "Sync placement checkpoint is busy: a placement sync, admission or renewal holds its lock; wait for it to finish (amem sync --status shows recorded operations), then rerun the same checkpoint command.";
-type PlacementMutationSurface = "checkpoint" | "admit" | "renewal";
 export class PlacementInventoryFenceError extends Error {
   constructor(readonly causeClass: "readers" | "busy", surface?: PlacementMutationSurface) {
     const message = causeClass === "readers"
@@ -54,9 +53,9 @@ async function withFences<T>(home: string, directories: readonly string[], work:
       for(const dir of [home,...transports]){const release=generationSyncLock(dir);if(!release)fail("busy");releases.push(release!);}
       // A timer (deadline or AbortSignal.timeout) cannot fire inside a synchronous SQLite wait; give it one turn before work.
       if(bounds){await turn();if(bounds.signal?.aborted || Date.now() > bounds.deadline)fail("busy");}
-      const owner=createPlacementActivationOwner(home,mutation!);if(bounds)bounds.entered.work=true;return await work(mutation!,owner);
+      const owner=createPlacementActivationOwner(home,mutation!,surface);if(bounds)bounds.entered.work=true;return await work(mutation!,owner);
     }finally{for(const release of releases.reverse())release();}
-  }, bounds ? { deadline: bounds.deadline, ...(bounds.signal ? { signal: bounds.signal } : {}) } : {});
+  }, { operation: surface, deadline: bounds?.deadline, signal: bounds?.signal });
   if (!bounds) return run();
   // #805: profile-lock contention before work is the same busy as a held placement lock, with the surface's next step.
   try { return await run(); }

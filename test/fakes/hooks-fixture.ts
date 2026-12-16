@@ -1,4 +1,4 @@
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { MemoryStore } from "../../src/memory/store.ts";
@@ -10,6 +10,37 @@ import { realPath } from "../../src/memory/platform.ts";
 export const hookEvents = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PostToolUseFailure", "Stop", "SessionEnd"] as const;
 export const hookBin = resolve(import.meta.dir, "../../bin/amem.js");
 export const workMarker = "p3-work-marker";
+
+// #970: worker metrics cover the current file only, and even a successfully fitted compact
+// excerpt reports partial coverage. Observe the actual inner deadline checks in this call.
+export function recapDeadlineProbe(root: string, phase: "sibling" | "compact") {
+  const preload = join(root, `recap-${crypto.randomUUID()}.ts`), marker = preload + ".deadline";
+  const worker = resolve(import.meta.dir, "../../src/session-brief-worker.ts");
+  const file = phase === "sibling" ? "hook-transcript.ts" : "session-brief.ts";
+  let source = readFileSync(resolve(import.meta.dir, "../../src", file), "utf8");
+  const replace = (anchor: string, observed: string, count = 1) => {
+    if (source.split(anchor).length !== count + 1) throw Error("recap deadline anchor changed: " + anchor);
+    source = source.replaceAll(anchor, observed);
+  };
+  if (phase === "sibling") {
+    replace("Math.min(options.timeRemaining(), deadline - performance.now())", "globalThis.observeRemaining($&)");
+    replace('if (!progress || progress.stopReason === "unavailable")', 'if (progress?.stopReason === "deadline") globalThis.observeRemaining(0); $&');
+  } else {
+    replace("compact && remainingRead()", "compact && globalThis.observeRemaining(remainingRead())");
+    replace("due: () => remainingRead()", "due: () => globalThis.observeRemaining(remainingRead())");
+    replace("if (remainingScan() <= 0)", "if (globalThis.observeRemaining(remainingScan()) <= 0)", 2);
+  }
+  writeFileSync(preload, `import { writeFileSync } from "node:fs";
+globalThis.observeRemaining = ms => { if (ms <= 0) writeFileSync(${JSON.stringify(marker)}, "deadline"); return ms; };
+Bun.plugin({ name: "recap-deadline", setup(b) {
+  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source)} }));
+} });
+const spawn = Bun.spawn.bind(Bun);
+Bun.spawn = (argv, opts) => Array.isArray(argv) && argv[2] === ${JSON.stringify(worker)}
+  ? spawn([argv[0], argv[1], "--preload", import.meta.path, ...argv.slice(2)], opts) : spawn(argv, opts);`);
+  return { env: { BUN_OPTIONS: `--preload=${preload}` }, stopped: () => existsSync(marker) };
+}
+
 export function hookFixture(remote?: string) {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-hooks-"))), cwd = join(root, "project"), base = join(root, "memory");
   const home = join(root, "home"); mkdirSync(cwd); mkdirSync(home);

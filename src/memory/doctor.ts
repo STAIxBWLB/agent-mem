@@ -461,10 +461,13 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
     if (needs) attention.push(cli);
     const unusedHere = state !== "fresh" && machineState === "fresh";
     const hint = needs ? captureHint(cli, registered, decided, trigger, unsafeRoots) : !registered && !suiteManagedTargets.has(cli) && decided === "never" && cli !== "opencode" && cli !== "agy" ? captureHint(cli, registered, decided, "setup") : undefined;
-    // #647 condition 2: an OpenCode store with uncheckpointed WAL frames is skipped by ingest; doctor names that state, never content.
-    const source = cli === "opencode" ? hostIngestSource("opencode", env as NodeJS.ProcessEnv).state : undefined;
+    // #647 condition 2: an OpenCode or Antigravity store with unreplayable WAL frames is skipped by ingest; doctor names that state, never content.
+    const source = cli === "opencode" || cli === "agy" ? hostIngestSource(cli, env as NodeJS.ProcessEnv).state : undefined;
+    const walNote = source === "wal_pending"
+      ? `wal pending: ingest waits until ${cli === "agy" ? "Antigravity" : "OpenCode"} checkpoints its database`
+      : undefined;
     clis[cli] = { hook: registered ? "registered" : "manual", ...(registered ? { hookEvidence: "setup receipt" } : {}), ...(phase === "prepared" ? { setup: "prepared, not applied" } : {}), capture: state, lastCaptureAt: last, rows: entry?.rows ?? 0,
-      machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(source === "wal_pending" ? { source: "wal pending: ingest waits until OpenCode checkpoints its database" } : {}), ...(hint ? { hint } : {}) };
+      machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(walNote ? { source: walNote } : {}), ...(hint ? { hint } : {}) };
   }
   // #778: a count only, never keys or paths; retirement is the person's `amem gc --empty-shards --confirm`.
   const emptyShards = countEmptyShards(options.home, options.now);

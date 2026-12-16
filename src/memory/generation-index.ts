@@ -24,6 +24,7 @@ export interface GenerationIndexOptions {
   profile: BoundProfile; db: Database; now: () => number;
   apply: (line: string, source: string) => void;
   withMutation: <T>(work: () => T) => T;
+  afterIndex?: () => void;
   beforeCuratedWrite?: (targets: readonly string[]) => void;
   limits?: readonly LegacyCheckpoint[]; commit?: string;
 }
@@ -104,6 +105,7 @@ export class GenerationIndex {
   pruned = new Set<string>();
   private readonly reader = new SegmentReader();
   private fullCapture = false;
+  private firstRefresh = true;
   private retainedTail = false;
   private replayProvenance = false;
   private foreignStamp?: string;
@@ -350,7 +352,15 @@ export class GenerationIndex {
     const known = db.query("SELECT source,path,offset,hash,commit_id,stamp FROM generation_segments").all() as { source: string; path: string; offset: number; hash: string; commit_id: string | null; stamp: string | null }[];
     const currentCommit = (db.query("SELECT value FROM generation_state WHERE key='legacyCommit'").get() as { value: string } | null)?.value;
     const unchanged = known.length === input.segments.length && currentCommit === input.commit && input.segments.every(segment => known.some(row => row.source === segment.source && row.path === segment.path && row.offset === segment.offset && row.hash === segment.hash && row.commit_id === (segment.commit ?? null) && row.stamp === (segment.stamp ?? null)));
-    if (unchanged) { if (this.profile.foreignPruneFormat) this.refreshForeign(); this.retainedTail = input.segments.some(segment => segment.tailBytes > 0); this.pruned = new Set((db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id)); return; }
+    if (unchanged) {
+      if (this.profile.foreignPruneFormat) this.refreshForeign();
+      this.retainedTail = input.segments.some(segment => segment.tailBytes > 0);
+      this.pruned = new Set((db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id));
+      // A first writable open can seed an older index. Avoid probing again on every page.
+      if (this.firstRefresh) this.options.afterIndex?.();
+      this.firstRefresh = false;
+      return;
+    }
     // Keep the commit observable at the transaction boundary for traceCatchUp.
     const applied = withReadWait(db, () => {
       const committed = db.transaction(() => { if (this.frontier() !== before) return false; this.index(input); return true; }).immediate();
@@ -358,6 +368,8 @@ export class GenerationIndex {
     });
     if (!applied) { if (attempt < 5) return this.refresh(attempt + 1, reader); return fail(); }
     this.retainedTail = input.segments.some(segment => segment.tailBytes > 0);
+    this.firstRefresh = false;
+    this.options.afterIndex?.();
   }
   rebuild(attempt = 0, reader: SegmentReader = this.reader): void {
     const before = this.frontier();
@@ -375,6 +387,8 @@ export class GenerationIndex {
     if (!committed) { if (attempt < 5) return this.rebuild(attempt + 1, reader); return fail(); }
     this.replayProvenance = false;
     this.retainedTail = input.segments.some(segment => segment.tailBytes > 0);
+    this.firstRefresh = false;
+    this.options.afterIndex?.();
   }
   /** Inspect canonical outbound sources without refreshing/rebinding the derived index.
    * The returned check must run before the caller declares the whole opened-target inspection complete.

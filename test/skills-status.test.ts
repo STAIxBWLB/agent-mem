@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { exportSkills, installSkills, SKILL_NAMES } from "../src/skills-install.ts";
@@ -87,6 +87,70 @@ test("#822: agy user and project scopes; export copies there name no repair; the
   rmSync(join(other, ".agents", "skills", SKILL_NAMES[1]), { recursive: true }); symlinkSync(join(pkg, "skills", SKILL_NAMES[1]), join(other, ".agents", "skills", SKILL_NAMES[1]));
   report = skillsStatus({ cwd: f.home, env: f.env, workspace: other });
   expect(row(report, "agy", "project", SKILL_NAMES[1])).toMatchObject({ owner: "suite-link", repair: `asuite sync --tools amem --hosts agy --workspace ${other} --apply` });
+});
+
+test("#822: agy user scope discovers ~/.gemini/config/skills and ~/.gemini/skills fallbacks in precedence order", () => {
+  const f = fixture(), pkg = join(f.env.AGENTHUB_HOME, "suite", "pkgs", "amem", "1.0.0"), skills = join(pkg, "skills");
+  mkdirSync(join(skills, SKILL_NAMES[0]), { recursive: true });
+  mkdirSync(join(skills, SKILL_NAMES[1]), { recursive: true });
+  writeFileSync(join(pkg, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.0.9" }));
+
+  // Fallback 2: ~/.gemini/skills suite-link uses gemini asuite sync repair on version mismatch
+  const geminiSkills = join(f.home, ".gemini", "skills");
+  mkdirSync(geminiSkills, { recursive: true });
+  symlinkSync(join(skills, SKILL_NAMES[0]), join(geminiSkills, SKILL_NAMES[0]));
+  symlinkSync(join(skills, SKILL_NAMES[1]), join(geminiSkills, SKILL_NAMES[1]));
+  let report = skillsStatus({ cwd: f.work, env: f.env });
+  expect(row(report, "agy", "user", SKILL_NAMES[0])).toMatchObject({
+    root: geminiSkills, owner: "suite-link", ownerEvidence: "inferred", version: "0.0.9", versionSource: "package.json",
+    repair: "asuite sync --tools amem --hosts gemini --apply", linkedRoot: null,
+  });
+  const override = (dir: string) => row(skillsStatus({ cwd: f.work, env: { ...f.env, GEMINI_CLI_HOME: dir }, workspace: f.work }), "agy", "user");
+  expect(override(f.work)).toMatchObject({ repair: null, note: expect.stringContaining("GEMINI_CLI_HOME") });
+  // #965: the suite rejects relative overrides even when this process resolves one to HOME.
+  const relativeHome = relative(process.cwd(), f.home);
+  expect(realPath(relativeHome)).toBe(f.home);
+  expect(override(relativeHome)).toMatchObject({ repair: null, note: expect.stringContaining("GEMINI_CLI_HOME") });
+  expect(override("").repair).toBe("asuite sync --tools amem --hosts gemini --apply");
+  expect(override(" ").repair).toBeNull();
+  // The suite reads the raw value. A leading space makes it relative and a trailing space changes the directory.
+  expect([override(` ${f.home}`).repair, override(`${f.home} `).repair]).toEqual([null, null]);
+  expect(override(f.home).repair).toBe("asuite sync --tools amem --hosts gemini --apply");
+  const alias = join(f.base, "home-link");
+  symlinkSync(f.home, alias);
+  expect(override(alias).repair).toBe("asuite sync --tools amem --hosts gemini --apply");
+
+  // Fallback 1: ~/.gemini/config/skills overrides ~/.gemini/skills per skill name
+  const configSkills = join(f.home, ".gemini", "config", "skills");
+  exportSkills(configSkills, { env: f.env, packageVersion: "0.0.1" });
+  rmSync(join(configSkills, SKILL_NAMES[0]), { recursive: true });
+  report = skillsStatus({ cwd: f.work, env: f.env });
+  expect(row(report, "agy", "user", SKILL_NAMES[0])).toMatchObject({ root: geminiSkills, owner: "suite-link" });
+  expect(row(report, "agy", "user", SKILL_NAMES[1])).toMatchObject({ root: configSkills, owner: "export-copy", ownerEvidence: "marker", version: "0.0.1", repair: null });
+  symlinkSync(join(skills, SKILL_NAMES[0]), join(configSkills, SKILL_NAMES[0]));
+  const unmanaged = row(skillsStatus({ cwd: f.work, env: f.env, workspace: f.work }), "agy", "user");
+  expect(unmanaged).toMatchObject({ root: configSkills, owner: "suite-link", repair: null });
+  expect(unmanaged.note).toContain("unmanaged");
+  expect(unmanaged.note).not.toContain("--workspace");
+
+  // Primary: ~/.gemini/antigravity-cli/skills overrides both fallbacks
+  exportSkills(join(f.home, ".gemini", "antigravity-cli", "skills"), { env: f.env, packageVersion: version });
+  report = skillsStatus({ cwd: f.work, env: f.env });
+  expect(row(report, "agy", "user", SKILL_NAMES[0])).toMatchObject({ root: join(f.home, ".gemini", "antigravity-cli", "skills"), owner: "export-copy", version });
+
+  // Symlinked fallback root reports linkedRoot
+  const g = fixture(), realGemini = join(g.base, "real-gemini-skills"), gPkg = join(g.env.AGENTHUB_HOME, "suite", "pkgs", "amem", "1.0.0", "skills", SKILL_NAMES[0]);
+  mkdirSync(realGemini, { recursive: true });
+  mkdirSync(gPkg, { recursive: true });
+  writeFileSync(join(g.env.AGENTHUB_HOME, "suite", "pkgs", "amem", "1.0.0", "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.0.9" }));
+  symlinkSync(gPkg, join(realGemini, SKILL_NAMES[0]));
+  mkdirSync(join(g.home, ".gemini"), { recursive: true });
+  symlinkSync(realGemini, join(g.home, ".gemini", "skills"));
+  const linkedReport = skillsStatus({ cwd: g.work, env: g.env });
+  expect(row(linkedReport, "agy", "user", SKILL_NAMES[0])).toMatchObject({
+    root: join(g.home, ".gemini", "skills"), owner: "suite-link", version: "0.0.9", repair: null, note: expect.stringContaining("symlink"),
+    linkedRoot: { path: join(g.home, ".gemini", "skills"), target: realGemini },
+  });
 });
 
 test("#822: amem skills status is read-only and its JSON matches the library", async () => {
