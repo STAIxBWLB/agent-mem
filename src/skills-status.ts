@@ -58,8 +58,8 @@ export function skillsStatus(options: { cwd: string; workspace?: string; env?: N
   const rows: SkillStatusRow[] = [];
   // asuite sync --hosts agy always needs a workspace; without one no agy sync command can be named.
   const agySync = workspace ? `asuite sync --tools amem --hosts agy --workspace ${shellQuote(workspace)} --apply` : null;
-  const geminiHome = env.GEMINI_CLI_HOME?.trim();
-  let targetsHome = env.GEMINI_CLI_HOME === undefined;
+  const geminiHome = env.GEMINI_CLI_HOME;
+  let targetsHome = geminiHome === undefined;
   if (geminiHome && isAbsolute(geminiHome)) {
     try { targetsHome = realPath(resolve(geminiHome)) === home; } catch { targetsHome = false; }
   }

@@ -111,6 +111,9 @@ test("#822: agy user scope discovers ~/.gemini/config/skills and ~/.gemini/skill
   const relativeHome = relative(process.cwd(), f.home);
   expect(realPath(relativeHome)).toBe(f.home);
   expect(override(relativeHome)).toMatchObject({ repair: null, note: expect.stringContaining("GEMINI_CLI_HOME") });
+  // The suite reads the raw value. A leading space makes it relative and a trailing space changes the directory.
+  expect([override(` ${f.home}`).repair, override(`${f.home} `).repair]).toEqual([null, null]);
+  expect(override(f.home).repair).toBe("asuite sync --tools amem --hosts gemini --apply");
   const alias = join(f.base, "home-link");
   symlinkSync(f.home, alias);
   expect(override(alias).repair).toBe("asuite sync --tools amem --hosts gemini --apply");
