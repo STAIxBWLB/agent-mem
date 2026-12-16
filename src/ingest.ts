@@ -210,27 +210,44 @@ const pathInside = (root: string, path: string): string | undefined => {
   return rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? rel : undefined;
 };
 
-function discoverKimiIndex(folder: string, root: string, cwd: string): Omit<Discovery, "unavailable"> | undefined {
-  const index = join(dirname(root), "session_index.jsonl");
+type KimiIndex = Omit<Discovery, "unavailable"> & { deleted: Set<string> };
+
+function discoverKimiIndex(folder: string, root: string, cwd: string): KimiIndex | undefined {
+  const index = join(dirname(folder), "session_index.jsonl");
   let fd: number | undefined;
   try {
     fd = publicFile(index);
-    const stat = fstatSync(fd);
-    if (stat.size > MAX_BYTES) return undefined;
-    const rows = utf8.decode(readBytes(fd, 0, stat.size)).split("\n").filter(row => row.length > 0);
-    const files = new Set<string>(), preferred = new Set<string>(), workDirs = new Map<string, boolean>();
-    let bounded = rows.length > MAX_DISCOVERY;
-    for (const row of rows.slice(0, MAX_DISCOVERY)) {
+    const { size } = fstatSync(fd), offset = Math.max(0, size - MAX_BYTES);
+    const bytes = readBytes(fd, offset, size - offset);
+    // Newest valid record wins. A tombstone only needs an ID. Never take an
+    // old creation row while leaving a later deletion outside the window.
+    const active = new Map<string, { sessionDir: string; rel: string; workDir: unknown }>();
+    const deleted = new Set<string>();
+    let bounded = offset > 0, visited = 0;
+    for (let end = bytes.length; end > 0;) {
+      const start = bytes.lastIndexOf(10, end - 1) + 1;
+      if (start === 0 && offset > 0) break; // The oldest line in the byte window may be partial.
+      const row = bytes.subarray(start, end);
+      end = start - 1;
+      if (!row.length) continue;
+      if (++visited > MAX_DISCOVERY) { bounded = true; break; }
       if (row.length > MAX_RECORD) continue;
       let raw: unknown;
-      try { raw = JSON.parse(row); } catch { continue; }
-      if (!object(raw) || raw.deleted === true || typeof raw.sessionId !== "string" || !/^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(raw.sessionId)
-        || typeof raw.sessionDir !== "string" || !isAbsolute(raw.sessionDir)) continue;
+      try { raw = JSON.parse(utf8.decode(row)); } catch { continue; }
+      if (!object(raw) || typeof raw.sessionId !== "string" || !/^session_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(raw.sessionId)
+        || active.has(raw.sessionId) || deleted.has(raw.sessionId)) continue;
+      if (raw.deleted === true) { deleted.add(raw.sessionId); continue; }
+      if (raw.deleted !== undefined && raw.deleted !== false) continue;
+      if (typeof raw.sessionDir !== "string" || !isAbsolute(raw.sessionDir)) continue;
       const rel = pathInside(folder, raw.sessionDir) ?? pathInside(root, raw.sessionDir);
       if (!rel || basename(raw.sessionDir) !== raw.sessionId) continue;
+      active.set(raw.sessionId, { sessionDir: raw.sessionDir, rel, workDir: raw.workDir });
+    }
+    const files = new Set<string>(), preferred = new Set<string>(), workDirs = new Map<string, boolean>();
+    for (const raw of active.values()) {
       try {
         const session = realPath(raw.sessionDir);
-        if (session !== join(root, rel) || !lstatSync(session).isDirectory() || lstatSync(session).isSymbolicLink()) continue;
+        if (session !== join(root, raw.rel) || !lstatSync(session).isDirectory() || lstatSync(session).isSymbolicLink()) continue;
         const agents = join(session, "agents"), agentStat = lstatSync(agents);
         if (!agentStat.isDirectory() || agentStat.isSymbolicLink()) continue;
         const entries = readdirSync(agents, { withFileTypes: true });
@@ -253,7 +270,7 @@ function discoverKimiIndex(folder: string, root: string, cwd: string): Omit<Disc
         }
       } catch { /* An unavailable indexed session does not block the remaining index. */ }
     }
-    return files.size ? { files: [...files], preferred, bounded } : undefined;
+    return { files: [...files], preferred, bounded, deleted };
   } catch { return undefined; }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -263,7 +280,7 @@ function discover(kind: IngestKind, cwd: string): Discovery {
   if (kind === "qwen") return { ...discoverQwen(), preferred: new Set<string>() };
   const roots = nativeRoots(kind), seen = new Set<string>(), preferred = new Set<string>();
   const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0;
-  const walk = (folder: string, depth: number) => {
+  const walk = (folder: string, depth: number, deleted?: ReadonlySet<string>) => {
     if (depth > MAX_DEPTH) { bounded = true; return; }
     let dir: ReturnType<typeof opendirSync>;
     try { if (lstatSync(folder).isSymbolicLink()) return; dir = opendirSync(folder); if (depth === 0) rootsRead++; } catch { return; }
@@ -272,8 +289,9 @@ function discover(kind: IngestKind, cwd: string): Discovery {
         if (++visited > MAX_DISCOVERY) { bounded = true; break; }
         if (item.isSymbolicLink()) continue;
         const file = join(folder, item.name);
-        if (item.isDirectory()) walk(file, depth + 1);
-        else if (item.isFile() && (kind === "kimi" ? item.name === "wire.jsonl" : item.name.endsWith(".jsonl"))) files.push(file);
+        if (item.isDirectory()) {
+          if (!deleted?.has(item.name)) walk(file, depth + 1, deleted);
+        } else if (item.isFile() && (kind === "kimi" ? item.name === "wire.jsonl" : item.name.endsWith(".jsonl"))) files.push(file);
         if (bounded && visited > MAX_DISCOVERY) break;
       }
     } finally { dir.closeSync(); }
@@ -285,6 +303,8 @@ function discover(kind: IngestKind, cwd: string): Discovery {
     if (kind === "kimi") {
       const indexed = discoverKimiIndex(folder, root.path, cwd);
       if (indexed) {
+        // A partial index may omit tombstones. Fall back only after a complete scan.
+        if (!indexed.files.length && !indexed.bounded) { walk(root.path, 0, indexed.deleted); continue; }
         rootsRead++; bounded ||= indexed.bounded;
         for (const file of indexed.files) files.push(file);
         for (const file of indexed.preferred) preferred.add(file);
@@ -451,7 +471,7 @@ function extract(kind: IngestKind, raw: Record<string, any>, project: string): C
  * Qwen 1ce173117196ab9a9f77b5d19ac148cbabe25dfd ChatRecord and config/storage.ts.
  * Qwen discovery uses exported environment roots, not merged settings or .env files. For a configured
  * advanced.runtimeOutputDir, export its resolved path as QWEN_RUNTIME_DIR or pass a trusted native file.
- * ponytail: Kimi reads at most 4096 native session-index rows and 4096 agent entries per session;
+ * ponytail: Kimi reads up to the newest 4096 session-index rows within 16 MiB and 4096 agent entries per session;
  * recursive discovery covers at most 4096 directory entries and depth 8 when no valid index exists.
  * Larger sources report remaining/source_bound; a native index cursor can extend coverage without a resident watcher.
  * Within that bound a durable hash-only rotation admits at most maxFiles source attempts per call, including

@@ -2,7 +2,7 @@ import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -165,6 +165,98 @@ test("#948: Kimi rotation reaches a later preferred wire that grows between boun
     expect(await pass()).toMatchObject({ files: 1, errors: 0, imported: 0, remaining: false });
     expect(rows(f).map(row => row.excerpt).sort()).toEqual(["append 0", "append 1", "append 2", "initial 0", "initial 1"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi resolves deletions, restores and changed session directories before visiting wires", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const [gone, live] = kimiWiresById(sessions, 2).map(item => item.sessionId);
+    const entry = (sessionId: string, label: string) => {
+      const { dir } = kimiIndexedSession(join(sessions, label), sessionId, f.cwd, label);
+      return line({ sessionId, sessionDir: dir, workDir: f.cwd });
+    };
+    const index = entry(gone!, "deleted") + entry(live!, "old") + line({ sessionId: gone, deleted: true })
+      + line({ sessionId: live, deleted: true }) + entry(live!, "restored") + entry(live!, "latest");
+    writeFileSync(join(native, "session_index.jsonl"), index);
+    const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
+    expect(result).toMatchObject({ files: 1, imported: 1, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["latest"]);
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi fallback skips deleted directories but still finds unindexed sessions", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const sessionId = "session_00000000-0000-4000-8000-000000000001";
+    const gone = kimiIndexedSession(join(sessions, "workspace"), sessionId, f.cwd, "deleted");
+    kimiIndexedSession(sessions, "unindexed", f.cwd, "unindexed");
+    const index = join(native, "session_index.jsonl");
+    writeFileSync(index, line({ sessionId, sessionDir: gone.dir, workDir: f.cwd }) + line({ sessionId, deleted: true }));
+    const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
+    expect(result).toMatchObject({ files: 1, imported: 1, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["unindexed"]);
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi honors a tombstone past the index row bound", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const sessionId = "session_00000000-0000-4000-8000-000000000001";
+    const gone = kimiIndexedSession(sessions, sessionId, f.cwd, "deleted");
+    const record = line({ sessionId, sessionDir: gone.dir, workDir: f.cwd });
+    writeFileSync(join(native, "session_index.jsonl"), "{}\n".repeat(4095) + record + line({ sessionId, deleted: true }));
+    expect(await ingestTranscript("kimi", { cwd: f.cwd, base: f.base }))
+      .toMatchObject({ files: 0, imported: 0, remaining: true, reason: "source_bound" });
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi ignores a partial oldest line and honors deletions in the bounded index tail", async () => {
+  const f = fixture(), native = join(f.root, "native"), sessions = join(native, "sessions");
+  const previous = process.env.KIMI_CODE_HOME;
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const index = join(native, "session_index.jsonl");
+    const [gone, live] = kimiWiresById(sessions, 2).map(({ sessionId }, rank) => {
+      const { dir } = kimiIndexedSession(sessions, sessionId, f.cwd, rank ? "latest" : "deleted");
+      return { sessionId, sessionDir: dir, workDir: f.cwd };
+    });
+    writeFileSync(index, line(gone));
+    truncateSync(index, 16 * 1024 * 1024);
+    appendFileSync(index, "\n" + line(live) + line({ sessionId: gone!.sessionId, deleted: true }));
+    const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
+    expect(result).toMatchObject({ files: 1, imported: 1, remaining: true, reason: "source_bound" });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["latest"]);
+  } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
+});
+
+test("#948: Kimi reads the configured home index for a safe linked sessions root", async () => {
+  const f = fixture(), home = realPath(f.root), native = join(home, "profile"), sessions = join(native, "sessions");
+  const target = join(home, "storage", "sessions"), savedHome = process.env.HOME, previous = process.env.KIMI_CODE_HOME;
+  mkdirSync(native); mkdirSync(target, { recursive: true, mode: 0o700 }); symlinkSync(target, sessions, "dir");
+  process.env.HOME = home; process.env.KIMI_CODE_HOME = native;
+  try {
+    const indexRow = (parent: string, sessionId: string, text: string) => {
+      const { dir } = kimiIndexedSession(parent, sessionId, f.cwd, text);
+      return line({ sessionId, sessionDir: dir, workDir: f.cwd });
+    };
+    writeFileSync(join(native, "session_index.jsonl"),
+      indexRow(sessions, "session_00000000-0000-4000-8000-000000000001", "configured path")
+      + indexRow(target, "session_00000000-0000-4000-8000-000000000002", "physical path"));
+    writeFileSync(join(home, "storage", "session_index.jsonl"),
+      indexRow(target, "session_00000000-0000-4000-8000-000000000003", "wrong index"));
+    const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
+    expect(result).toMatchObject({ files: 2, imported: 2, errors: 0 });
+    expect(rows(f).map(row => row.excerpt).sort()).toEqual(["configured path", "physical path"]);
+  } finally {
+    if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous;
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  }
 });
 
 test("Kimi native discovery falls back when the index has no valid in-root session", async () => {
