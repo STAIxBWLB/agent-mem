@@ -1,10 +1,11 @@
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, constants, chmodSync, mkdirSync, readFileSync, writeFileSync, renameSync, type Stats } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync, constants, chmodSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync, type Stats } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
+import { openCaptureStoreIfPresent } from "./memory/capture-open.ts";
 import { memoryHome } from "./memory/home.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
@@ -14,7 +15,7 @@ import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
 import { parseRecordLines, recordIntakeCounts, recordRefusal, type RecordIntakeCounts } from "./hook-record.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { captureShardDir, effectiveAliases, shardDir } from "./memory/shard.ts";
+import { effectiveAliases, shardDir, shardKeyHash } from "./memory/shard.ts";
 import { replayGemini } from "./gemini-transcript.ts";
 export { replayGemini } from "./gemini-transcript.ts";
 
@@ -130,24 +131,34 @@ function applyWal(main: Uint8Array, wal: Uint8Array, pageSize: number): Uint8Arr
   for (const [pgno, data] of applied) if (pgno <= finalPages) image.set(data, (pgno - 1) * pageSize);
   return image;
 }
+function unchangedFile(before: Stats | undefined, after: Stats | undefined): boolean {
+  if (!before || !after) return before === after;
+  return after.isFile() && after.nlink === 1 && same(before, after) && before.size === after.size
+    && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
 /**
  * A SQLite store opened from an in-memory copy of its main file (with any committed WAL frames replayed in memory): nothing is created or
  * written in the host's directory. A store whose WAL cannot be safely replayed reports `walPending` instead of falling back to stale data.
  */
 function snapshotDatabase(file: string, wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false })): { db: Database; stat: Stats } | { walPending: true } {
-  if (wal && (!wal.isFile() || wal.isSymbolicLink() || wal.size > MAX_DB_BYTES)) return { walPending: true };
+  if (wal && (!wal.isFile() || wal.nlink !== 1 || wal.size > MAX_DB_BYTES)) return { walPending: true };
   const { bytes, stat } = readPublic(file, MAX_DB_BYTES);
+  // Even an initially absent or empty WAL can receive a commit during the main read.
+  let walRead: ReturnType<typeof readPublic> | undefined;
+  try {
+    if (wal?.size) {
+      walRead = readPublic(`${file}-wal`, MAX_DB_BYTES);
+      if (!unchangedFile(wal, walRead.stat) || walRead.bytes.length !== wal.size) return { walPending: true };
+    }
+    if (bytes.length !== stat.size || !unchangedFile(stat, lstatSync(file, { throwIfNoEntry: false }))
+      || !unchangedFile(wal, lstatSync(`${file}-wal`, { throwIfNoEntry: false }))) return { walPending: true };
+  } catch { return { walPending: true }; }
   if (bytes.length < 100 || Buffer.from(bytes.subarray(0, 16)).toString("latin1") !== "SQLite format 3\0") throw UNAVAILABLE;
   const rawPageSize = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint16(16);
   const pageSize = rawPageSize === 1 ? 65536 : rawPageSize;
   if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) throw UNAVAILABLE;
   let image: Uint8Array;
-  if (wal && wal.size > 0) {
-    let walRead: { bytes: Buffer; stat: Stats };
-    try { walRead = readPublic(`${file}-wal`, MAX_DB_BYTES); } catch { return { walPending: true }; }
-    const dbNow = lstatSync(file, { throwIfNoEntry: false }), walNow = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    if (!dbNow || !dbNow.isFile() || dbNow.isSymbolicLink() || !same(dbNow, stat) || dbNow.size !== stat.size || dbNow.mtimeMs !== stat.mtimeMs
-      || !walNow || !walNow.isFile() || walNow.isSymbolicLink() || !same(walNow, walRead.stat) || walNow.size !== walRead.stat.size || walNow.mtimeMs !== walRead.stat.mtimeMs) return { walPending: true };
+  if (walRead) {
     const merged = applyWal(bytes, walRead.bytes, pageSize);
     if (!merged) return { walPending: true };
     image = merged;
@@ -167,26 +178,71 @@ function snapshotDatabase(file: string, wal = lstatSync(`${file}-wal`, { throwIf
   }
 }
 
-function existingIngestDir(base: string, project: string): string | null {
+// A replaced capture.db invalidates both the discovery stamp and its cached message IDs.
+// Keep the existing { stamp, ids } format. Untagged stamps still work on an intact store.
+function captureIdentity(dir: string): string {
+  const s = lstatSync(join(dir, "capture.db"), { bigint: true });
+  return "db-" + hash(`${s.dev}:${s.ino}:${s.birthtimeNs}`) + ":";
+}
+function existingCapture(base: string, project: string, cwd: string) {
+  const store = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, readOnly: true, recentReadRows: true, maxReadRows: 1 });
+  if (!store) return;
   try {
-    const machineFile = join(base, "machine.json"), machineStat = lstatSync(machineFile);
-    if (!machineStat.isFile() || machineStat.isSymbolicLink() || machineStat.size > 4096) return null;
-    const machine = (JSON.parse(readFileSync(machineFile, "utf8")) as { id?: unknown }).id;
-    if (typeof machine !== "string" || !/^[a-f0-9]{16}$/.test(machine)) return null;
-    const dir = join(captureShardDir(base, project, machine), "ingest");
-    const stat = lstatSync(dir);
-    return stat.isDirectory() && !stat.isSymbolicLink() ? dir : null;
-  } catch { return null; }
+    const dir = join(store.dir, "ingest"), stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw UNAVAILABLE;
+    return { dir, identity: captureIdentity(store.dir) };
+  } finally { store.close(); }
+}
+
+// ponytail: one opaque next-summary digest per project, bounded by the 65,536-row discovery window.
+// A larger store would need a paged host query. The hint never authorizes a read or marks a row seen.
+function agyPosition(base: string, project: string, root: string) {
+  const parent = join(base, "ingest-pending"), dir = join(parent, shardKeyHash(project)), file = join(dir, "agy-next.json");
+  const digest = (id: string) => hash(JSON.stringify([project, root, id]));
+  const safe = (create: boolean) => {
+    for (const path of [base, parent, dir]) {
+      if (create && !lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { recursive: path === base, mode: 0o700 });
+      const stat = lstatSync(path, { throwIfNoEntry: false });
+      if (!stat?.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & (path === base ? 0o022 : 0o077))) return false;
+    }
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    return !stat || stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() && !(stat.mode & 0o077) && stat.size <= 128;
+  };
+  const start = (entries: AgySummaryEntry[]) => {
+    try {
+      if (safe(false)) {
+        const value = JSON.parse(readPublic(file, 128).bytes.toString("utf8"));
+        if (typeof value === "string" && value !== digest("") && /^[a-f0-9]{64}$/.test(value))
+          return Math.max(0, entries.findIndex(entry => digest(entry.id) === value));
+      }
+    } catch { /* A missing or unreadable hint starts at the newest summary. */ }
+    return 0;
+  };
+  const save = (next: string | undefined) => {
+    try {
+      if (!safe(next !== undefined)) return;
+      if (next === undefined) { unlinkSync(file); return; }
+      const temp = join(dir, `.agy-next-${randomUUID()}.tmp`);
+      writeFileSync(temp, JSON.stringify(digest(next)), { mode: 0o600, flag: "wx" });
+      try { if (safe(false)) renameSync(temp, file); }
+      finally { try { unlinkSync(temp); } catch { /* Already renamed. */ } }
+    } catch { /* Advisory only. Never turn an unavailable continuation into an ingest failure. */ }
+  };
+  return { start, save };
 }
 /** A per-source cursor of message ids already taken. Private, bounded, replaced atomically; it only saves work, receipts dedupe. */
 interface Seen { stamp: string; ids: string[] }
 const MAX_SEEN = 8192;
 function seenFile(dir: string, kind: HostIngestKind, source: string) { return join(dir, `${kind}-${hash(source).slice(0, 32)}.json`); }
-function loadSeen(file: string): Seen {
+function loadSeen(file: string, identity?: string): Seen {
   try {
     const stat = lstatSync(file);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) return { stamp: "", ids: [] };
     const value = JSON.parse(readFileSync(file, "utf8")) as Seen;
+    if (identity && typeof value.stamp === "string" && value.stamp.startsWith("db-")) {
+      if (!value.stamp.startsWith(identity)) return { stamp: "", ids: [] };
+      value.stamp = value.stamp.slice(identity.length);
+    }
     return typeof value.stamp === "string" && Array.isArray(value.ids) && value.ids.every(id => typeof id === "string" && /^[a-f0-9]{64}$/.test(id)) ? value : { stamp: "", ids: [] };
   } catch { return { stamp: "", ids: [] }; }
 }
@@ -437,11 +493,17 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
     };
     // Discovery first, so a host with no store opens no capture shard.
     const sessions: Session[] = [];
-    // The cursor directory is resolved read-only from machine.json and shard path, creating nothing and independent of capture row count.
-    let cursorRoot: string | null | undefined;
+    // Probe the descriptor and store once. An absent store stays cold for this whole pass,
+    // even when an earlier session in the batch has since created a new capture.db.
+    let prior: ReturnType<typeof existingCapture> | null;
+    const probe = () => {
+      if (prior === undefined) prior = existingCapture(base, project, cwd) ?? null;
+      return prior;
+    };
+    let progress: ReturnType<typeof agyPosition> | undefined, next: string | undefined;
     const unchanged = (stamp: string, source: string) => {
-      if (cursorRoot === undefined) cursorRoot = existingIngestDir(base, project);
-      return cursorRoot !== null && loadSeen(seenFile(cursorRoot, kind, source)).stamp === stamp;
+      const cursor = probe();
+      return !!cursor && loadSeen(seenFile(cursor.dir, kind, source), cursor.identity).stamp === stamp;
     };
     if (kind === "gemini") {
       const found = options.transcript !== undefined ? { files: [options.transcript], bounded: false, unavailable: false } : geminiFiles(env);
@@ -475,8 +537,13 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
       if (!summaries) { fail("source_unavailable"); return result; }
       if ("walPending" in summaries) { fail("source_unavailable", true); return result; }
       if (summaries.bounded) { result.remaining = true; result.reason = "source_bound"; }
+      if (!probe()) progress = agyPosition(base, project, root);
+      const start = progress?.start(summaries.entries) ?? 0;
+      // A completed cold scan resets to newest on the next pass, including newly eligible rows.
+      if (start) next = "";
       let attempts = 0;
-      for (const { id, workspace } of summaries.entries) {
+      for (let index = start; index < summaries.entries.length; index++) {
+        const { id, workspace } = summaries.entries[index]!;
         if (!/^[0-9a-f-]{8,64}$/.test(id)) continue;
         // Summary-only conversations need no Git lookup.
         const convDir = join(brain, id);
@@ -495,7 +562,7 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         const stamp = `${stat.ino}:${stat.size}:${stat.mtimeMs}:${workspaceHash}`;
         // Warm pass: an unchanged file whose cursor matches is not read again, and does not consume MAX_SESSIONS.
         if (unchanged(stamp, file)) { result.files++; continue; }
-        if (attempts >= MAX_SESSIONS) { result.remaining = true; result.reason = "source_bound"; break; }
+        if (attempts >= MAX_SESSIONS) { next = id; result.remaining = true; result.reason = "source_bound"; break; }
         attempts++;
         try {
           const { bytes, stat: read } = readPublic(file, MAX_SOURCE_BYTES);
@@ -504,21 +571,29 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         } catch { fail("source_unavailable"); }
       }
     }
-    if (!sessions.length) return result;
-    // #778: the shard is created on the first admitted row. Until then no seen state is written; the next call rereads at most the same bounded sessions.
-    let cursorDir: string | undefined;
+    if (!sessions.length) {
+      if (next !== undefined) progress?.save(next);
+      return result;
+    }
+    // #778: defer creation until an admitted row. No transcript receipts in the cold scan hint.
+    let cursorDir: string | undefined, stampPrefix = "";
     const materialize = () => {
       capture = new CaptureStore({ memoryDir: base, project, cwd });
-      cursorDir = join(capture.dir, "ingest"); mkdirSync(cursorDir, { recursive: true, mode: 0o700 }); chmodSync(cursorDir, 0o700);
+      if (kind !== "opencode") stampPrefix = captureIdentity(capture.dir);
+      cursorDir = join(capture.dir, "ingest");
+      mkdirSync(cursorDir, { recursive: true, mode: 0o700 });
+      if (!lstatSync(cursorDir).isDirectory()) throw UNAVAILABLE;
+      chmodSync(cursorDir, 0o700);
     };
-    if (existsSync(join(shardDir(base, project), "project.json"))) materialize();
+    if (kind === "opencode" ? existsSync(join(shardDir(base, project), "project.json")) : probe()) materialize();
     const store = (): CaptureStore => { if (!capture) materialize(); return capture!; };
     const enabled = recordsEnabled(base, cwd);
     for (const session of sessions) {
       result.files++;
       // D3: a whole session belongs to the one project directory it is bound to; anything else is skipped.
       if (session.ambiguous || !ownProject(session.origin)) { result.unattributed!++; result.skipped += session.messages.length; continue; }
-      const seen = cursorDir ? loadSeen(seenFile(cursorDir, kind, session.source)) : { stamp: "", ids: [] as string[] };
+      const seen = cursorDir && (kind === "opencode" || prior?.identity === stampPrefix)
+        ? loadSeen(seenFile(cursorDir, kind, session.source), stampPrefix) : { stamp: "", ids: [] as string[] };
       const fresh = session.messages.filter(message => !seen.ids.includes(hash(`${kind}\n${session.id}\n${message.key}`)));
       if (seen.stamp === session.stamp && !fresh.length) continue;
       const sessionKey = captureSessionKey(`${kind}:${session.id}`);
@@ -555,9 +630,11 @@ export async function ingestHost(kind: HostIngestKind, options: HostIngestOption
         }
         seen.ids.push(receipt);
       }
-      seen.stamp = session.stamp;
+      seen.stamp = stampPrefix + session.stamp;
       if (cursorDir) { try { saveSeen(seenFile(cursorDir, kind, session.source), seen); } catch { fail("cursor_busy"); } }
     }
+    if (result.imported) progress?.save(undefined);
+    else if (next !== undefined) progress?.save(next);
   } catch { fail("scope_changed"); }
   finally { capture?.close(); }
   return result;
