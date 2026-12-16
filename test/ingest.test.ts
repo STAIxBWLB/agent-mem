@@ -2,7 +2,7 @@ import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -96,6 +96,104 @@ test("Kimi native session index prioritizes the current project beyond the recur
     expect(rows(f).map(row => row.excerpt)).toEqual(["current indexed"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 }, 20000);
+
+async function kimiDiscoveryFixture(run: (context: {
+  f: ReturnType<typeof fixture>; sessions: string; index: string;
+  add: (n: number, cwd: string, parent?: string) => string;
+  ingest: () => ReturnType<typeof ingestTranscript>;
+}) => Promise<void>) {
+  const f = fixture(), native = join(realPath(f.root), "native"), sessions = join(native, "sessions");
+  const saved = process.env.KIMI_CODE_HOME;
+  mkdirSync(sessions, { recursive: true });
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const add = (n: number, cwd: string, parent = sessions) => {
+      const sessionId = "session_00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+      const { dir } = kimiIndexedSession(parent, sessionId, cwd, "answer " + n);
+      return line({ sessionId, sessionDir: dir, workDir: cwd });
+    };
+    const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, since: timeAt(0) });
+    await run({ f, sessions, index: join(native, "session_index.jsonl"), add, ingest });
+  } finally {
+    if (saved === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = saved;
+  }
+}
+
+test("#926: a complete index reaches the newest own wire beyond the walk limit on the first call", async () => {
+  await kimiDiscoveryFixture(async ({ f, sessions, index, add, ingest }) => {
+    // Use the same enumeration API as the fallback walker. Alphabetical order isn't guaranteed.
+    for (const name of ["a", "b"]) mkdirSync(join(sessions, name));
+    const dir = opendirSync(sessions);
+    let first: string;
+    try { first = dir.readSync()!.name; } finally { dir.closeSync(); }
+    for (let i = 0; i < 4096; i++) writeFileSync(join(sessions, first, String(i)), "");
+    const own = add(1, f.cwd, join(sessions, first === "a" ? "b" : "a"));
+    const outside = join(f.root, "outside"), link = join(sessions, first, "link");
+    mkdirSync(outside);
+    symlinkSync(outside, link, "dir");
+    const linked = add(2, f.cwd, link);
+    // Without the index the first walk exhausts its 4,096 entries before reaching the wire.
+    expect(await ingest()).toMatchObject({ files: 0, imported: 0, errors: 0, remaining: true, reason: "source_bound" });
+    writeFileSync(index, linked + own);
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, errors: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+}, 20000);
+
+test("#926: an unavailable index falls back without following links", async () => {
+  await kimiDiscoveryFixture(async ({ f, sessions, index, add, ingest }) => {
+    const { sessionId } = JSON.parse(add(1, f.cwd));
+    const outside = join(f.root, "outside");
+    const externalIndex = join(f.root, "index.jsonl");
+    add(2, f.cwd, outside);
+    writeFileSync(externalIndex, line({ sessionId, deleted: true }));
+    symlinkSync(externalIndex, index);
+    symlinkSync(outside, join(sessions, "linked"), "dir");
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, errors: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
+
+test("#926: default 32-file limit resumes an indexed tour and finishes on call two", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    writeFileSync(index, Array.from({ length: 33 }, (_, i) => add(i, f.cwd)).join(""));
+    const first = await ingest();
+    expect(first).toMatchObject({ files: 32, imported: 32, remaining: true, errors: 0 });
+    expect(first.reason).toBeUndefined();
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, remaining: false, errors: 0 });
+    expect(new Set(rows(f).map(row => row.excerpt)).size).toBe(33);
+  });
+}, 20000);
+
+test("#926: an own session at the 4,096th index row from the end is captured on call one", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4095));
+    expect(await ingest()).toMatchObject({ files: 2, imported: 1, remaining: false, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
+
+test("#926: an older creation cannot override a tombstone in a newer index window", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4095) + line({ sessionId: JSON.parse(own).sessionId, deleted: true }));
+    for (let call = 0; call < 3; call++) {
+      expect(await ingest()).toMatchObject({ imported: 0, errors: 0 });
+    }
+  });
+});
+
+test("#926: the newest own session just before a full window of foreign rows is reachable", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4096));
+    const first = await ingest();
+    expect(first).toMatchObject({ files: 1, imported: 0, errors: 0, remaining: true });
+    expect(await ingest()).toMatchObject({ imported: 1, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
 
 // The wire path includes a random fixture root. Assign projects and mtimes by the resulting ID rank.
 function kimiWiresById(sessions: string, count: number) {
