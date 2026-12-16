@@ -58,6 +58,7 @@ import { memoryHome, resolveMemoryHome } from "./memory/home.ts";
 import { memoryGitEnv, memoryGitSync, realPath } from "./memory/platform.ts";
 import { RemoteRealmRefusal } from "./memory/sync-placement-remote-refusal.ts";
 import { placementSyncBoundMessage, placementSyncBoundReceipt } from "./memory/sync-placement-bound.ts";
+import { inspectionBoundReceipt } from "./memory/inspection-bound.ts";
 import { hashJSON, readSelector, resolveProfile } from "./memory/generation.ts";
 import { migrate } from "./memory/migrate.ts";
 import { migrationText } from "./memory/migrate-text.ts";
@@ -438,6 +439,29 @@ function receiptText(output: string, parsed: ReturnType<typeof parseCommand>, co
 /** #326: a marked score read the policy refuses names its cause class and where to check it, never the matched value. */
 export const AUDIT_SCORE_REFUSED = "Audit score refused [cause: policy_denied]: the configured policy denies a value in the rendered score (its seed, as-of or project digest); no partial result is shown. Next step: check the policy (amem.config.json in the memory home, narrowed by the repository's .amem/config) against those values, or sample again with a different --seed.";
 
+async function markedMigrateRefusal(error: unknown): Promise<string | undefined> {
+  if (!error || typeof error !== "object" || types.isProxy(error)) return undefined;
+  if (error instanceof Error && error.name === "PlacementSourceBoundError") {
+    const { PlacementSourceBoundError } = await import("./memory/sync-placement-capture.ts");
+    if (!(error instanceof PlacementSourceBoundError)) return undefined;
+    const bound = inspectionBoundReceipt(error), fixed = bound ? new PlacementSourceBoundError(bound) : undefined;
+    return fixed && error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed.message : undefined;
+  }
+  if (error instanceof Error && error.name === "WriterRenewalError") {
+    const { WriterRenewalError } = await import("./memory/sync-placement-writer-renewal.ts");
+    if (!(error instanceof WriterRenewalError)) return undefined;
+    const cause = error.causeClass;
+    if (!(["pending", "source", "prune-plans-bound", "selector-history-bound", "unreadable-prune-plans", "unreadable-journal", "candidate", "changed", "capacity", "authorization"] as readonly unknown[]).includes(cause)) return undefined;
+    let fixed: Error | undefined;
+    if (cause === "capacity") {
+      const details = /^Writer renewal metadata capacity is exhausted (\(remaining [0-9]+ revision slots before the independent 64-revision ceiling\));/.exec(error.message)?.[1];
+      if (details) fixed = new WriterRenewalError(cause, details);
+    } else fixed = new WriterRenewalError(cause);
+    return fixed && error.message === fixed.message ? fixed.message : undefined;
+  }
+  return undefined;
+}
+
 export async function runCli(argv: readonly string[], context: CliContext = {}): Promise<string> {
   if (argv.includes("-h")) argv = argv.map(arg => arg === "-h" ? "--help" : arg);
   // The output flags may precede the command, but capture and MCP dispatch still need the command first.
@@ -536,6 +560,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
       && error instanceof (await import("./memory/sync-placement-realm-admission.ts")).RealmAdmissionError
       && (error.causeClass === "busy" || (error.causeClass === "bound" && error.bound !== undefined)
         || (error.causeClass === "pending-intent" && error.nextStep !== undefined))) throw new Error(error.message);
+    const migrateRefusal = marked ? await markedMigrateRefusal(error) : undefined;
+    if (migrateRefusal) throw new Error(/* refusal-by-design: operator-knowledge validated placement and renewal refusals contain only fixed causes, numeric bounds and recovery steps. */ migrateRefusal);
     const recovery=marked?safeProfileLockMessage(error):undefined;if(recovery)throw new Error(recovery);
     // #520/#551: a placement refusal keeps its fixed data - the receipt case its target and remedy, every other case its
     // category, cause class and remedy - so a marked session prints that instead of the masked line. Every other placement

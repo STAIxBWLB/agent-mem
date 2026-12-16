@@ -20,7 +20,8 @@ import { placementFenceDirectories } from "./sync-placement-writer-renewal.ts";
 import { assertNoLiveReaders } from "./reader-lease.ts";
 import { PlacementInventoryFenceError, withPlacementMutationFences } from "./sync-placement-activation-locks.ts";
 import { assertPlacementActivationOwner } from "./sync-placement-activation-proof.ts";
-import { previewOwnedSyncPlacementSources } from "./sync-placement-capture.ts";
+import { PlacementSourceBoundError, previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
+import { inspectionBoundReceipt } from "./inspection-bound.ts";
 import { activePlacementWriterContext } from "../sync-placement-writer-context.ts";
 import { applyRealmAdmission, planRealmAbandon, previewRealmAdmission, RealmAdmissionError } from "./sync-placement-realm-admission.ts";
 import { SharedWriterRevisionError } from "./sync-placement-writer-revision-format.ts";
@@ -67,6 +68,11 @@ function dirs(home: string, project: string): string[] {
   return directories;
 }
 const nextSync = "amem sync";
+function fixedSourceBound(error: unknown): PlacementSourceBoundError | undefined {
+  if (!(error instanceof PlacementSourceBoundError)) return undefined;
+  const bound = inspectionBoundReceipt(error), fixed = bound ? new PlacementSourceBoundError(bound) : undefined;
+  return fixed && error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed : undefined;
+}
 
 /** Returns identifiers/counts only. A callback is used only for the existing remote visibility check. */
 async function remoteRealmAdmissionInner(homeInput: string, project: string, options: RemoteAdmissionOptions): Promise<RemoteAdmissionResult> {
@@ -198,9 +204,19 @@ export async function remoteRealmAdmission(homeInput: string, project: string, o
   try { return await remoteRealmAdmissionInner(homeInput, project, options); }
   catch (error) {
     if (error instanceof SyncPlacementJournalError && error.code === "checkpoint-pending") throw error;
+    if (error instanceof RemoteRealmRefusal && error.causeClass === "bound") {
+      try { previewSyncPlacementSources(realPath(homeInput)); }
+      catch (sourceError) {
+        const fixed = fixedSourceBound(sourceError);
+        if (fixed) throw new RealmAdmissionError("bound", undefined, fixed.bound, fixed.nextStep);
+      }
+    }
     if (error instanceof RemoteRealmRefusal) throw error;
     if (error instanceof SyncPlacementFormatError || error instanceof Error && error.message === "sync placement activation metadata unavailable or changed; inspect the retained activation before continuing") return unavailable("epoch");
     if (error instanceof PlacementInventoryFenceError || error instanceof Error && error.message === "profile lock held by a live or unknown owner") return unavailable("lock");
+    if (error instanceof RealmAdmissionError && error.causeClass === "bound" && inspectionBoundReceipt(error)) throw error;
+    const fixed = fixedSourceBound(error);
+    if (fixed) throw new RealmAdmissionError("bound", undefined, fixed.bound, fixed.nextStep);
     if (error instanceof RealmAdmissionError) return unavailable(error.causeClass === "busy" || error.causeClass === "readers" ? "lock" : error.causeClass === "pending" ? "pending" : error.causeClass === "changed" ? "drift" : "staging");
     if (error instanceof SharedWriterRevisionError) return unavailable("drift");
     return unavailable();

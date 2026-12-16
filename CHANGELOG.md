@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - `amem ingest kimi` discovers valid sessions through Kimi's native session index and prioritizes the current project, so a large unrelated session tree no longer hides its transcripts behind the recursive 4,096-entry discovery limit. Indexed paths stay confined to the canonical sessions root, and recursive discovery remains the fallback when no valid index exists. Refs #948.
+- Remote `--from-remote` admission and marked `migrate --sync-placement --apply` now preserve fixed source-bound and writer-renewal causes, observed values, limits and recovery steps. Metadata and modified or non-fixed errors remain masked for marked sessions. Refs #896.
 
 ## 0.62.4
 
