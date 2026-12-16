@@ -1,3 +1,5 @@
+import { buildRevisionHelper, growCuratedSegment } from "./fakes/curated-revision.ts";
+import { readCuratedEntries } from "../src/memory/read-curated-entries.ts";
 import { seedPrivateModelReviewRow } from "./fakes/model-review-row.ts";
 import { searchFileName } from "../src/memory/search-fts.ts";
 import { createHash } from "node:crypto";
@@ -85,6 +87,32 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     expect(child.exitCode, child.stderr.toString()).toBe(0);
     return child.stdout.toString().trim();
   };
+
+  test.skipIf(process.platform !== "darwin")("#921: old writer creates the home, then outgrows a new APFS proof", async () => {
+    const f = fixture();
+    const oldWrite = (text: string) => JSON.parse(run(f, `
+      import { MemoryStore } from ${JSON.stringify(prev("src/memory/store.ts"))};
+      const store = new MemoryStore({ memoryDir: ${JSON.stringify(f.base)}, deferPromotions: true });
+      const id = store.note({ op: "note", project: ${JSON.stringify(f.project)}, scope: "project", tier: "long",
+        kind: "contract", peer: "person", source: "person", about: [], text: ${JSON.stringify(text)} });
+      store.close();
+      console.log(JSON.stringify({ id, machine: store.machine.id }));
+    `)) as { id: string; machine: string };
+    const old = oldWrite("before upgrade");
+    growCuratedSegment(f.base, old.machine);
+    oldWrite("indexed by old release");
+    buildRevisionHelper(f.base);
+    const read = () => readCuratedEntries(f.base, [old.id], { policy: { screen: async () => true } });
+    const seed = () => new MemoryStore({ memoryDir: f.base, deferPromotions: true }).close();
+    expect((await read()).incomplete).toBe(true);
+    seed();
+    expect((await read()).entries.get(old.id)?.text).toBe("before upgrade");
+    oldWrite("downgraded append");
+    expect(await read()).toEqual({ entries: new Map(), incomplete: true });
+    seed();
+    expect((await read()).incomplete).toBe(false);
+    expect(existsSync(join(f.base, "formats.json"))).toBe(false);
+  }, 60000);
 
   test("older candidate readers ignore host-only private rows", () => {
     const f = fixture();
