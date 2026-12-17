@@ -6,7 +6,7 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 Choose one route and set up your shell before installation.
 
-- Standalone. With Bun 1.4.2 or later, keep the directory printed by `bun pm bin -g` on `PATH` and run `bun add -g @staix/agent-mem`.
+- Standalone. With Bun 1.4.2 or later, keep the directory printed by `bun pm bin -g` on `PATH` and run `bun add -g @staix/agent-mem`. `amem mcp` and the Claude plugin need Bun 1.4.4 or newer, the engines minimum of the pinned `@staix/mcp-stdio`.
 - [Agent Suite](https://github.com/STAIxBWLB/agent-suite#install). With Bun 1.4.4 or later, put `$HOME/.local/bin` first on `PATH`. Preview with `asuite install amem --dry-run`, then run `asuite install amem`.
 
 Verify the selected executable with `command -v amem` and `amem --version`.
