@@ -278,17 +278,34 @@ test("#988: remote apply refuses before staging when another project takes the l
         causeClass: "drift", message: expect.stringContaining("--from-remote --dry-run"),
       });
     } finally { changed.mockRestore(); }
-    ensureShardDescriptor(b.home, other);
-    expect(readdirSync(projects)).toHaveLength(limit);
     const before = readdirSync(b.home).sort(), dir = shardDir(b.home, target);
-    const { exitCode, receipt } = await invoke(target, "--apply");
-    expect(exitCode).toBe(1);
-    expect(receipt.state).toBe("unavailable");
-    expect(receipt.sourceBlocker).toEqual({ kind: "bound", bound: { kind: "source-files", limit, observed: limit + 1 },
-      nextStep: expect.stringContaining("amem gc --empty-shards") });
-    expect(existsSync(join(dir, "log"))).toBe(false);
-    expect(existsSync(dir)).toBe(false);
-    expect(readdirSync(b.home).sort()).toEqual(before);
+    const expectFull = async () => {
+      const { exitCode, receipt } = await invoke(target, "--apply");
+      expect(exitCode).toBe(1);
+      expect(receipt.state).toBe("unavailable");
+      expect(receipt.sourceBlocker).toEqual({ kind: "bound", bound: { kind: "source-files", limit, observed: limit + 1 },
+        nextStep: expect.stringContaining("amem gc --empty-shards") });
+      expect(existsSync(join(dir, "log"))).toBe(false);
+      expect(existsSync(dir)).toBe(false);
+      expect(readdirSync(b.home).sort()).toEqual(before);
+    };
+    // Take the last slot just after the post-network source snapshot passes.
+    const capture = await import("../src/memory/sync-placement-capture.ts"), preview = capture.previewOwnedSyncPlacementSources;
+    const recheck = spyOn(await import("../src/memory/sync-placement-transport.ts"), "assertRemoteAdoptionCurrent");
+    const race = spyOn(capture, "previewOwnedSyncPlacementSources").mockImplementationOnce((...args) => {
+      const source = preview(...args);
+      return { ...source, assertSourcesUnchanged() {
+        source.assertSourcesUnchanged();
+        if (recheck.mock.calls.length) ensureShardDescriptor(b.home, other);
+      } };
+    });
+    try {
+      await expectFull();
+      expect(readdirSync(projects)).toHaveLength(limit);
+      // A second attempt starts full and must refuse before another remote recheck.
+      await expectFull();
+      expect(recheck).toHaveBeenCalledTimes(1);
+    } finally { race.mockRestore(); recheck.mockRestore(); }
     expect(await invoke(target, "--abandon", "--confirm")).toMatchObject({ exitCode: 0, receipt: { state: "abandoned" } });
     // Completing a project whose directory already exists needs no additional slot.
     expect(await invoke(other, "--apply")).toMatchObject({ exitCode: 0, receipt: { state: "admitted" } });

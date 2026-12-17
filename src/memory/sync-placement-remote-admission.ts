@@ -177,12 +177,15 @@ async function remoteRealmAdmissionInner(homeInput: string, project: string, opt
       if (placementWriterJournalToken(home, frozen.epochHash) !== journalToken) unavailable("drift"); assertPlacementActivationOwner(owner, home); } catch (error) { if (error instanceof SyncPlacementJournalError && error.code === "checkpoint-pending") throw error; return unavailable("drift"); } };
     current();
     const source = previewOwnedSyncPlacementSources(home, owner);
-    // The remote log can create the project directory before local admission runs.
-    try { assertAdmissionCapacity(home, project); }
-    catch (error) {
-      if (error instanceof PlacementSourceBoundError) throw error;
-      return unavailable("drift");
-    }
+    // Refuse a full inventory before the remote check, then recheck before staging.
+    const checkCapacity = (): void => {
+      try { assertAdmissionCapacity(home, project); }
+      catch (error) {
+        if (error instanceof PlacementSourceBoundError) throw error;
+        return unavailable("drift");
+      }
+    };
+    checkCapacity();
     const installed = remoteAdoptionLogMayBeInstalled(home, project, frozen);
     if (source.base.homeHash !== frozen.homeHash || source.base.policyHash !== frozen.policyHash || source.base.aliasesHash !== frozen.aliasesHash
       || !installed && source.base.sourceHash !== frozen.sourceHash) return unavailable("drift");
@@ -190,6 +193,7 @@ async function remoteRealmAdmissionInner(homeInput: string, project: string, opt
     await assertRemoteAdoptionCurrent(home, project, frozen, transport);
     try { source.assertSourcesUnchanged(); } catch { return unavailable("drift"); }
     current();
+    checkCapacity();
     const proof = { mutation, assertCurrent: current };
     assertRemoteAdoptionStageOwnership(home, frozen);
     writeRemoteAdoption(home, frozen, proof); await options.checkpoint?.("after-companion");
