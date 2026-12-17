@@ -114,7 +114,12 @@ test("#930 SessionStart ranks verified worktree recaps and deduplicates the capt
       buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
     } finally { store.close(); }
     const context = f.start(), calls = readFileSync(f.marker, "utf8");
-    for (const cwd of [first, second, foreign]) expect(calls).toContain(cwd);
+    // #995: origin identifies each cold linked checkout in one native call. The
+    // no-origin sibling still needs the resolver's metadata request.
+    const queries = (cwd: string) => calls.split("\n").filter(line => line.startsWith(cwd + " ")).length;
+    expect(queries(first)).toBe(1);
+    expect(queries(second)).toBe(1);
+    expect(queries(foreign)).toBeGreaterThanOrEqual(2);
     expect(context).toContain("newest linked recap");
     expect(context).toContain("older linked recap");
     expect(context.indexOf("newest linked recap")).toBeLessThan(context.indexOf("older linked recap"));

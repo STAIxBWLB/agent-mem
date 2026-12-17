@@ -100,6 +100,7 @@ export interface TranscriptRecapCandidate { event: "Recap"; at: string; session:
 /** #846: the whole directory is enumerated up to this safety cap; a larger directory reports a truncated scan. */
 export const SIBLING_SCAN_CAP = 4096;
 export const SIBLING_RECAP_SCAN_BYTES = 16 * 1024 * 1024;
+const PRIMARY_SIBLINGS = 8, FALLBACK_SIBLINGS = 8;
 const SIBLING_RECAP_CHUNK_BYTES = 256 * 1024;
 export const SIBLING_RECAP_LINE_BYTES = 64 * 1024;
 const SIBLING_RECAP_MARKER = Buffer.from('"away_summary"');
@@ -126,27 +127,33 @@ function* directoryEntries(directory: string): Generator<SiblingEntry> {
  * enumeration started, so the tail reads keep their budget.
  */
 export function readSiblingTranscriptInputs(input: unknown, options: SiblingScanOptions = {}): TranscriptInput[] {
+  return Array.from(orderedSiblingInputs(input, options, PRIMARY_SIBLINGS));
+}
+
+// The worker collects only its primary batch. Display can resume the same listing
+// after an empty batch, without resolving older names on a primary hit.
+function* orderedSiblingInputs(input: unknown, options: SiblingScanOptions, ceiling: number): Generator<TranscriptInput> {
   const value = object(input);
-  if (!value || typeof value.transcript_path !== "string" || !value.transcript_path || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return [];
-  const requestedEntries = options.maxEntries ?? SIBLING_SCAN_CAP, requestedFiles = options.maxFiles ?? 8;
-  if (!Number.isSafeInteger(requestedEntries) || requestedEntries < 1 || !Number.isSafeInteger(requestedFiles) || requestedFiles < 1) return [];
-  const maxEntries = Math.min(requestedEntries, SIBLING_SCAN_CAP), maxFiles = Math.min(requestedFiles, 8);
+  if (!value || typeof value.transcript_path !== "string" || !value.transcript_path || typeof value.session_id !== "string" || !captureSessionKey(value.session_id)) return;
+  const requestedEntries = options.maxEntries ?? SIBLING_SCAN_CAP, requestedFiles = options.maxFiles ?? ceiling;
+  if (!Number.isSafeInteger(requestedEntries) || requestedEntries < 1 || !Number.isSafeInteger(requestedFiles) || requestedFiles < 1) return;
+  const maxEntries = Math.min(requestedEntries, SIBLING_SCAN_CAP), maxFiles = Math.min(requestedFiles, ceiling);
   let current: string, directory: string;
   try {
     const transcript = lstatSync(value.transcript_path);
-    if (transcript.isSymbolicLink()) return [];
+    if (transcript.isSymbolicLink()) return;
     current = realPath(value.transcript_path); directory = dirname(current);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return [];
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return;
     try {
       directory = realPath(dirname(value.transcript_path));
       current = join(directory, basename(value.transcript_path));
-    } catch { return []; }
+    } catch { return; }
   }
   try {
     const stat = lstatSync(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
-  } catch { return []; }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return;
+  } catch { return; }
   // The share is measured on the caller's own clock: enumeration stops once half of the time left at its start is used.
   const timed = options.timeRemaining, floor = timed ? Math.max(0, timed()) / 2 : 0;
   const enumerationLeft = () => timed ? timed() - floor : Infinity;
@@ -170,22 +177,26 @@ export function readSiblingTranscriptInputs(input: unknown, options: SiblingScan
         found.push({ transcript_path: candidate, session_id: rawSession, modified: named.mtimeMs });
       } catch { /* A sibling that races enumeration is skipped. */ }
     }
-  } catch { return []; }
+  } catch { return; }
   if (truncated) options.onTruncated?.();
   found.sort((a, b) => b.modified - a.modified || a.transcript_path.localeCompare(b.transcript_path));
-  const out: TranscriptInput[] = [];
+  let yielded = 0;
   for (const sibling of found) {
-    if (out.length >= maxFiles) break;
+    if (yielded >= maxFiles) break;
+    if (timed && timed() <= 0) {
+      if (!truncated) options.onTruncated?.();
+      break;
+    }
     try {
       // Every returned file passes the same checks as before: still a single-link regular file, resolving inside this directory, not the current one.
       const named = lstatSync(sibling.transcript_path);
       if (!named.isFile() || named.isSymbolicLink() || named.nlink !== 1) continue;
       const path = realPath(sibling.transcript_path);
       if (path === current || dirname(path) !== directory) continue;
-      out.push({ ...sibling, transcript_path: path });
+      yielded++;
+      yield { ...sibling, transcript_path: path };
     } catch { /* A sibling that races enumeration is skipped. */ }
   }
-  return out;
 }
 
 /** SessionStart's bounded display projection. It reads only transcript tails and never opens or advances a cursor. */
@@ -203,10 +214,10 @@ export async function readSiblingRecapTails(input: unknown, options: {
   const started = performance.now(), remaining = () => Math.min(options.timeRemaining(), 30 - (performance.now() - started));
   let truncated = false, timedOut = false;
   const markTruncated = () => { if (!truncated) { truncated = true; options.onTruncated?.(); } };
-  const cwd = realPath(options.cwd), base = canonicalPath(options.base), paths = readSiblingTranscriptInputs(input, {
-    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? 8,
+  const cwd = realPath(options.cwd), base = canonicalPath(options.base), paths = orderedSiblingInputs(input, {
+    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), ...(options.maxFiles !== undefined ? { maxFiles: options.maxFiles } : {}),
     timeRemaining: remaining, onTruncated: markTruncated, ...(options.listing ? { listing: options.listing } : {}),
-  });
+  }, PRIMARY_SIBLINGS + FALLBACK_SIBLINGS);
   // One chunk plus one maximum-line overlap finds boundary-split markers without allocating by file size.
   const bytes = Buffer.alloc(SIBLING_RECAP_CHUNK_BYTES + SIBLING_RECAP_LINE_BYTES + 1), decoder = new TextDecoder("utf-8", { fatal: true });
   const policies = new Map<string, ReturnType<typeof createStandalonePolicy>>();
@@ -216,9 +227,13 @@ export async function readSiblingRecapTails(input: unknown, options: {
     return policy;
   };
   const candidates = new Map<string, TranscriptRecapCandidate>();
-  for (let siblingIndex = 0; siblingIndex < paths.length; siblingIndex++) {
+  for (let siblingIndex = 0; ; siblingIndex++) {
+    if (siblingIndex === PRIMARY_SIBLINGS && candidates.size) break;
+    const next = paths.next();
+    if (next.done) break;
+    const shallow = siblingIndex >= PRIMARY_SIBLINGS;
     if (remaining() <= 0) { markTruncated(); break; }
-    const sibling = paths[siblingIndex]!;
+    const sibling = next.value;
     let fd: number | undefined;
     try {
       if (!await options.screen({ transcript_path: sibling.transcript_path })) {
@@ -231,13 +246,15 @@ export async function readSiblingRecapTails(input: unknown, options: {
       const initial = fstatSync(fd), named = lstatSync(sibling.transcript_path);
       if (!initial.isFile() || initial.nlink !== 1 || named.isSymbolicLink() || !named.isFile()
         || named.nlink !== 1 || initial.dev !== named.dev || initial.ino !== named.ino) continue;
-      const scanStart = Math.max(0, initial.size - maxBytesPerFile);
+      const window = shallow ? Math.min(maxBytesPerFile, SIBLING_RECAP_LINE_BYTES) : maxBytesPerFile;
+      const scanStart = Math.max(0, initial.size - window);
       let chunkEnd = initial.size, foundForSibling = false;
       while (chunkEnd > scanStart && !foundForSibling) {
         if (remaining() <= 0) { markTruncated(); timedOut = true; break; }
         const chunkStart = Math.max(scanStart, chunkEnd - SIBLING_RECAP_CHUNK_BYTES);
         // Own newline offsets only within this chunk; the overlap supplies a complete preceding line when it crosses a boundary.
-        const readStart = Math.max(scanStart, chunkStart - SIBLING_RECAP_LINE_BYTES - 1);
+        // In a shallow tail only one preceding byte is needed to prove a line starts at the boundary.
+        const readStart = shallow ? Math.max(0, scanStart - 1) : Math.max(scanStart, chunkStart - SIBLING_RECAP_LINE_BYTES - 1);
         const readLength = chunkEnd - readStart;
         const length = readSync(fd, bytes, 0, readLength, readStart);
         if (length !== readLength) break;
@@ -661,7 +678,7 @@ export async function scanSiblingTranscriptTails(input: unknown, options: Siblin
   if (!Number.isSafeInteger(requestedBytes) || requestedBytes < 1) return { scanned: 0, skipped: 0, sourceCwds: [] };
   const maxBytesPerFile = Math.min(requestedBytes, 64 * 1024);
   const transcripts = readSiblingTranscriptInputs(input, {
-    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? 8, timeRemaining: remaining,
+    ...(options.maxEntries !== undefined ? { maxEntries: options.maxEntries } : {}), maxFiles: options.maxFiles ?? PRIMARY_SIBLINGS, timeRemaining: remaining,
     ...(options.onTruncated ? { onTruncated: options.onTruncated } : {}), ...(options.listing ? { listing: options.listing } : {}),
   });
   const sourceCwds = new Set<string>();

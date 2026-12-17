@@ -23,7 +23,7 @@ import { curatedCount, projectTransition, transitionNotice } from "./memory/root
 import { registerReaderLease } from "./memory/reader-lease.ts";
 import { type ReadRef, type ReadWindow } from "./memory/search-fts.ts";
 import { briefFailureReason } from "./memory/metrics.ts";
-import { aliasedKeys, captureShardDir, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
+import { aliasedKeys, captureShardDir, isLocalKey, readShardedSelection, resolveAlias, shardDir } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, nearestRepoRootWithLog, readRepoScope, repoLogNearby, repoLogPresent, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
 import type { MemoryStore, View } from "./memory/store.ts";
@@ -324,6 +324,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       try {
         const { readSiblingRecapTails, SIBLING_RECAP_SCAN_BYTES } = await import("./hook-transcript.ts");
         const projectChecks = new Map<string, boolean | undefined>([[cwd, true]]);
+        // For a remote project, origin alone usually settles a linked checkout.
+        // Leave fallback Git reads to the resolver unless a local key can match.
+        const prefetch = isLocalKey(project) || aliases.some(isLocalKey);
         const isCurrentProject = async (sourceCwd: string): Promise<boolean | undefined> => {
           if (!project || remainingRead() <= 0) return undefined;
           try {
@@ -336,7 +339,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             const scope = hookCaptureScope(canonical, base);
             if (scope === undefined || remainingNative() <= 0) return undefined;
             const identityUsage = { rssKB: 0, rawRssKB: 0 };
-            const candidate = await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingNative, prefetch: true, publishCache: !compact }, identityUsage);
+            const candidate = await resolveHookProjectAsync({ cwd: canonical, base, scope, timeRemaining: remainingNative, prefetch, publishCache: !compact }, identityUsage);
             if (remainingNative() <= 0) return undefined;
             const matches = resolveAlias(base, candidate) === project;
             projectChecks.set(canonical, matches);
@@ -348,7 +351,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             ...options.transcript, cwd, base, policy: options.policy, screen, due: () => remainingRead() <= 0,
           }).catch(() => undefined) : undefined;
         const recaps = current ? [current] : await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
-          cwd, base, policy: options.policy, timeRemaining: remainingRead, maxFiles: 8, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
+          cwd, base, policy: options.policy, timeRemaining: remainingRead, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
