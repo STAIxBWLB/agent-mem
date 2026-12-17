@@ -3,7 +3,7 @@
 ## Commands and verification
 
 - Use `bun install` (Bun 1.4.4, `.bun-version`). Run and report `bun x tsc --noEmit`, `bun scripts/check-boundary.ts` (`boundary: OK`), `bun test <affected files>` and `npm pack --dry-run` before completion. Leave the full suite to PR CI unless unavailable or a reviewer requests it.
-- One heavy Mac job per repo across worktrees. Never reply to slot or progress notices. Read `docs/contributing.md` before remote runs or refusal edits. After refusal edits run `bun scripts/refusal-inventory.ts`.
+- One heavy Mac job per repo across worktrees. Never reply to slot or progress notices. Read `docs/contributing.md` before remote runs or refusal edits.
 
 ## Conventions and structure
 

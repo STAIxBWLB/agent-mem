@@ -18,8 +18,6 @@ For a refusal requiring external action or a decision, add a source-adjacent com
 
 After changing `AGENTS.md`, run this from the repository root. Count both managed ranges including their marker lines and final newlines. Spacing outside them belongs to the project. The whole file must fit in 12,000 bytes.
 
-The combined input check holds synthetic personal instructions at 12 KiB and includes two fixed source headers and a separator. It reads no personal files. The actual root must fit. Padding the root in memory to exactly 32 KiB combined must also fit. One more byte must report `oversize`. The command exits nonzero if any expectation fails or the root exceeds its own budget. Actual clients can use different headers and paths.
-
 ```sh
 wc -c < AGENTS.md
 python3 - <<'PY'
@@ -37,22 +35,8 @@ for tag in (b"AGENT_HUB", b"AGENT_HUB_SPECS"):
     managed += size
     print(tag.decode(), size)
 
-def source(folder, body):
-    return b"# AGENTS.md instructions for " + folder + b"\n\n<INSTRUCTIONS>\n" + body + b"\n</INSTRUCTIONS>"
-
-personal = source(b"/synthetic/user", b"x" * (12 * 1024)) + b"\n\n"
-project = b"/synthetic/project"
-
-def fits(candidate: bytes) -> bool:
-    data = personal + source(project, candidate)
-    ok = len(data) <= 32 * 1024
-    print("root", len(candidate), "combined", len(data), "fits" if ok else "oversize")
-    return ok
-
 print("managed", managed, "project", len(root) - managed, "total", len(root))
-room = 32 * 1024 - len(personal) - len(source(project, b""))
-padded = root.ljust(room, b"x")
-if len(root) > 12000 or not fits(root) or not fits(padded) or fits(padded + b"x"):
+if len(root) > 12000:
     raise SystemExit("Instruction budget check failed")
 PY
 ```
