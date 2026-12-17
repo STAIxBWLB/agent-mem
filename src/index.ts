@@ -74,7 +74,7 @@ export * from "./memory/vault.ts";
 
 export * from "./hooks.ts";
 export * from "./ingest.ts";
-export * from "./session-brief.ts";
+export { sessionStartBrief, type BriefOptions, type BriefResult } from "./session-brief.ts"; // approvedRecapRows stays hook-private (#1005)
 export { prepareCuratedBriefCache } from "./curated-brief-cache.ts";
 
 export * from "./memory/decay-review.ts";

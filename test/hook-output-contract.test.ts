@@ -110,6 +110,21 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
   } finally { f.close(); }
 });
 
+test("#1005 the recap accessor stays off the package root, and expired collection skips projection", async () => {
+  const root = await import("../src/index.ts");
+  expect("approvedRecapRows" in root).toBe(false);
+  expect(typeof root.sessionStartBrief).toBe("function");
+  const output = { hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext: "context" } };
+  const policy = { screen: async () => true } as unknown as Parameters<typeof withSessionRecap>[1]["policy"];
+  const deadline = performance.now() + 20;
+  let projected = 0, collected = false;
+  const data = { get excerpt() { projected++; return "text"; }, event: "Recap" };
+  const rows = () => { while (performance.now() <= deadline); collected = true; return { candidates: [{ data, sourceText: "text" }], otherSession: false }; };
+  expect(await withSessionRecap(output, { rows, source: "startup", policy }, deadline, async () => true)).toEqual(output);
+  expect(collected).toBe(true);
+  expect(projected).toBe(0);
+});
+
 test("#1005 equal summary lines from two sessions show one bullet per retained row", () => {
   const f = hookFixture();
   try {
@@ -138,7 +153,7 @@ test("#1005 equal summary lines from two sessions show one bullet per retained r
 for (const [stage, file, anchor] of [
   ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {"],
   ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {"],
-] as const) test("#1005 " + stage + " that exhausts the deadline leaves the model context unchanged", () => {
+] as const) for (const entry of ["hookMain", "runHook"] as const) test("#1005 " + stage + " that exhausts the deadline leaves the " + entry + " model context unchanged", () => {
   const f = hookFixture();
   try {
     const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran");
@@ -155,7 +170,14 @@ let skew = 0; performance.now = () => now() + skew;
 Bun.plugin({ name: "display-clock", setup(b) {
   b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
 } });`);
-    const start = () => f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, { BUN_OPTIONS: "--preload=../display-clock.ts" });
+    const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
+    // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
+    const library = join(f.root, "library-hook.ts");
+    writeFileSync(library, `import { runHook } from ${JSON.stringify(resolve(import.meta.dir, "../src/hooks.ts"))};
+const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() });
+if (receipt.output) console.log(JSON.stringify(receipt.output));`);
+    const start = () => entry === "hookMain" ? f.runFunctional("SessionStart", payload, env)
+      : Bun.spawnSync([process.execPath, "--smol", library], { cwd: f.cwd, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: 5000 });
     const plain = start();
     expect(plain.exitCode).toBe(0);
     expect(existsSync(marker)).toBe(false);

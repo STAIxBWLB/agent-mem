@@ -105,7 +105,8 @@ function repoDisplay(view: RepoView): { data: unknown; partial: boolean } {
 /** Hook-private and never serialized with the public brief: the retained rows keep their unfitted source (#1005). */
 const nativeRecaps = new WeakMap<BriefResult, { enabled: boolean; rows: () => RecapRows | undefined }>();
 
-/** The SessionStart hook asks only after it approved the context, so the setting cannot change that context. */
+/** The brief snapshots the setting with the rest of its configuration but does no display work for it. The hook
+ * calls this only after the final screen of the context, so the setting cannot change that context. */
 export function approvedRecapRows(result: BriefResult): (() => RecapRows | undefined) | undefined {
   const entry = nativeRecaps.get(result);
   return entry?.enabled ? entry.rows : undefined;
@@ -633,7 +634,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };
-      // The same constant work with the display on or off: only the renderer, after the parent approves this
+      // The same constant work with the display on or off: only the renderer, after the final screen of this
       // context, collects the final rows (after refitting and late removals) and fits them for display.
       if (result.context && nativeCache && options.nativeSession?.requestRecap) {
         const reserved = reservedSummary, otherSession = compactFallback;
