@@ -175,9 +175,10 @@ Bun.plugin({ name: "display-clock", setup(b) {
 } });`);
     const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
     // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
+    // A 2 s budget, as hookMain gets through its host port, keeps a slow runner from skipping approved(); the injected 60 s jump still exhausts it.
     const library = join(f.root, "library-hook.ts");
     writeFileSync(library, `import { runHook } from ${JSON.stringify(resolve(import.meta.dir, "../src/hooks.ts"))};
-const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() });
+const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() }, { deadlineMs: 2000 });
 if (receipt.output) console.log(JSON.stringify(receipt.output));`);
     const start = () => entry === "hookMain" ? f.runFunctional("SessionStart", payload, env)
       : Bun.spawnSync([process.execPath, "--smol", library], { cwd: f.cwd, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: 5000 });
