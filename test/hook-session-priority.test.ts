@@ -8,11 +8,13 @@ import { readMetrics } from "../src/memory/metrics.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { appendAlias, isLocalKey } from "../src/memory/shard.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
 
 // Drive the real resolver with local Git answers. Charge the cold miss its supplied
 // deadline on a controlled clock, independently of the test runner's scheduling.
-function recapFixture(cleanupMs = 0.1, elapsedBeforeBriefMs = 0) {
-  const f = hookFixture("https://example.test/owner/root.git");
+function recapFixture(cleanupMs = 0.1, elapsedBeforeBriefMs = 0, remote: string | null = "https://example.test/owner/root.git") {
+  const f = hookFixture(remote ?? undefined);
   const slow = join(f.root, "slow"), marker = join(f.root, "queries"), preload = join(f.root, "clock.ts");
   const git = (...args: string[]) => {
     const result = Bun.spawnSync(["git", "-C", f.cwd, ...args], { env: f.env, stdout: "pipe", stderr: "pipe" });
@@ -32,6 +34,9 @@ globalThis.__beginBrief = () => { now = ${elapsedBeforeBriefMs}; };
 globalThis.__git = (argv, env, left) => {
   const cwd = argv[argv.indexOf("-C") + 1];
   appendFileSync(${JSON.stringify(marker)}, cwd + " " + left + "\\n");
+  appendFileSync(${JSON.stringify(marker)} + ".argv", cwd + " " + argv.slice(argv.indexOf("-C") + 2).join(" ") + "\\n");
+  // #995: fail origin for one checkout, so only a prefetch issued beside it reaches rev-parse.
+  if (cwd === process.env.AMEM_TEST_FAIL_ORIGIN && argv.includes("get-url")) throw Error("origin unavailable");
   if (cwd === ${JSON.stringify(slow)}) {
     now += Math.max(0, left) + ${cleanupMs};
     throw Error("native metadata deadline");
@@ -51,8 +56,8 @@ Bun.plugin({ name: "cold-project-clock", setup(builder) {
     return { loader: "ts", contents: source.replace(anchor, 'if (argv.includes("-C")) return globalThis.__git(argv, env, timeRemaining()); ' + anchor) };
   });
 } });`);
-  const start = () => {
-    const result = f.runFunctional("SessionStart", { source: "startup", transcript_path: join(f.root, "current.jsonl") }, { BUN_OPTIONS: "--preload=" + preload }, 140);
+  const start = (extra: NodeJS.ProcessEnv = {}) => {
+    const result = f.runFunctional("SessionStart", { source: "startup", transcript_path: join(f.root, "current.jsonl") }, { BUN_OPTIONS: "--preload=" + preload, ...extra }, 140);
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     if (!result.stdout.length) return "";
     return JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext as string;
@@ -126,6 +131,39 @@ test("#930 SessionStart ranks verified worktree recaps and deduplicates the capt
     expect(context).toContain("cached payload recap");
     expect(context).not.toContain("transcript duplicate");
     expect(context).not.toContain("foreign recap");
+  } finally { f.close(); }
+});
+
+// #995: SessionStart prefetches a sibling's rev-parse only when a local key can match the project.
+// Origin fails for the linked checkout, so rev-parse is reached only through the concurrent prefetch.
+const prefetchCases = [
+  { name: "remote", local: false, aliases: [] as ("local" | "remote")[], prefetch: false },
+  { name: "local", local: true, aliases: [], prefetch: true },
+  { name: "remote with local alias", local: false, aliases: ["local"], prefetch: true },
+  { name: "remote with only a remote alias", local: false, aliases: ["remote"], prefetch: false },
+  { name: "remote with a remote then a local alias", local: false, aliases: ["remote", "local"], prefetch: true },
+] as const;
+for (const c of prefetchCases) test("#995 SessionStart sibling rev-parse prefetch for a " + c.name + " project", () => {
+  const f = recapFixture(0.1, 0, c.local ? null : "https://example.test/owner/root.git"), now = Date.now(), linked = join(f.root, "linked");
+  try {
+    f.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+    f.git("worktree", "add", "--detach", "-q", linked);
+    expect(isLocalKey(f.project)).toBe(c.local);
+    for (const [index, kind] of c.aliases.entries()) {
+      let alias = "example.test/owner/renamed-" + index;
+      if (kind === "local") {
+        // A separate no-origin repository keeps the key local even when TMPDIR sits inside an origin-backed checkout.
+        const dir = join(f.root, "old-local-" + index); f.git("init", "-q", dir);
+        alias = memoryProjectKey(dir);
+      }
+      expect(isLocalKey(alias)).toBe(kind === "local");
+      appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
+    }
+    f.recap("linked-worktree", linked, "linked recap", now, 105);
+    f.start({ AMEM_TEST_FAIL_ORIGIN: linked });
+    const calls = readFileSync(f.marker + ".argv", "utf8").split("\n").filter(line => line.startsWith(linked + " "));
+    expect(calls).toContain(linked + " remote get-url origin");
+    expect(calls.some(line => line.startsWith(linked + " rev-parse "))).toBe(c.prefetch);
   } finally { f.close(); }
 });
 
