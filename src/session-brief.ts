@@ -617,7 +617,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       let context = buildContext();
       while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
-        const reservedIndex = reservedSummary ? lines.lastIndexOf(reservedSummary.line) : -1;
+        // The reserved summary is emitted before any other summary row, and a sibling's line can equal it
+        // byte for byte (same timestamp and excerpt): the first copy is the reserved one (#1011).
+        const reservedIndex = reservedSummary ? lines.indexOf(reservedSummary.line) : -1;
         const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex);
         const removeIndex = repoIndex >= 0 ? repoIndex : otherIndex;
         if (removeIndex >= 0) {
