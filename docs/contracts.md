@@ -691,7 +691,11 @@ Kimi's coverage guarantee applies only to the newest 4,096 index rows within the
 
 When the index is unavailable or a complete scan finds no valid wires, the recursive walk is best-effort. It skips known deleted session IDs and stops at 4,096 entries or depth 8. A partial index never triggers the walk because unread rows may contain deletions. Neither repeating a call nor changing `--since` reaches outside these discovery limits.
 
-Kimi receipts include two independent booleans. `unreachable` means a discovery limit prevents a repeat from reaching some sources. The receipt keeps `reason: "source_bound"` and identifies the cause in `discoveryLimit`. The possible causes are the index window (`index`), the shared agent entry limit (`agents`), the fallback walk (`tree`), and a stalled tour before any source could be attributed (`rotation`). `remaining` means a later call can continue work within the reachable set.
+Kimi receipts include two independent booleans. `unreachable` means a discovery limit prevents a repeat from reaching some sources. `remaining` means a later call can continue work within the reachable set. A discovery limit sets `reason` to `source_bound` unless an earlier reason was recorded. The separate `discoveryLimit` field identifies the index window (`index`), the shared agent entry limit (`agents`), the fallback walk (`tree`), or a stalled tour before any source could be attributed (`rotation`).
+
+For `rotation`, Kimi reached the file limit without a saved position. If this project has no Kimi sessions, open one here. Otherwise, check the project's `workDir` in `session_index.jsonl` and `cwd` in `state.json`.
+
+When a file error and a discovery limit occur together, the text receipt gives the recorded error's recovery step first. For example, an unterminated record larger than 256 KiB can set `reason` to `source_bound` before the tour stalls. Check the native record size, then follow the rotation guidance. With zero errors, a `source_bound` discovery limit needs only the discovery guidance.
 
 | `unreachable` | `remaining` | What to do |
 | --- | --- | --- |

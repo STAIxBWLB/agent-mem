@@ -222,6 +222,67 @@ test("#926: a foreign-only first page with no durable position cannot advance by
   });
 });
 
+test("#926 hint: a project with no indexed Kimi sessions can start one before checking metadata", async () => {
+  const { runCli } = await import("../src/cli.ts");
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    writeFileSync(index, Array.from({ length: 33 }, (_, n) => add(n, f.other)).join(""));
+    const context = { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false };
+    const receipt = JSON.parse(await runCli(["ingest", "kimi", "--json"], context));
+    expect(receipt).toMatchObject({ files: 32, imported: 0, errors: 0, remaining: false,
+      reason: "source_bound", unreachable: true, discoveryLimit: "rotation" });
+    const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
+    expect(text).toContain("If this project has no Kimi sessions, open one here.");
+    expect(text).toContain("Otherwise, check");
+    expect(text).toContain("workDir");
+    expect(text).toContain("cwd");
+    expect(text).not.toContain("review the native source size");
+    expect(text).not.toContain("amem ingest kimi");
+  });
+});
+
+test("#926 hint: the writer version remedy survives a simultaneous Kimi rotation limit", async () => {
+  const { runCli } = await import("../src/cli.ts");
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    // This wire ranks first by workDir but its state.json binds another project, so no position is saved.
+    const preferred = JSON.parse(add(0, f.other));
+    const wire = join(preferred.sessionDir, "agents", "main", "wire.jsonl");
+    writeFileSync(wire, readFileSync(wire, "utf8").replace('"protocol_version":"1.5"', '"protocol_version":"1.6"'));
+    writeFileSync(index, line({ ...preferred, workDir: f.cwd }) + Array.from({ length: 32 }, (_, n) => add(n + 1, f.other)).join(""));
+    const context = { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false };
+    const receipt = JSON.parse(await runCli(["ingest", "kimi", "--json"], context));
+    expect(receipt).toMatchObject({ files: 32, imported: 0, errors: 1, remaining: false,
+      reason: "unsupported_version", version: "1.6", unreachable: true, discoveryLimit: "rotation" });
+    const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
+    expect(text).toContain("unsupported version (version 1.6)");
+    expect(text).toContain("check the reported writer version");
+    expect(text).toContain("without a saved position");
+    expect(text.indexOf("check the reported writer version")).toBeLessThan(text.indexOf("without a saved position"));
+    expect(text).not.toContain("amem ingest kimi");
+  });
+});
+
+test("#926 hint: an oversized record keeps its source-size remedy before rotation advice", async () => {
+  const { runCli } = await import("../src/cli.ts");
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    const sessions = Array.from({ length: 33 }, (_, n) => add(n, f.other));
+    writeFileSync(index, sessions.join(""));
+    // A shardless tour starts at the newest wire. Force that order even on coarse timestamps.
+    const wire = join(JSON.parse(sessions[0]!).sessionDir, "agents", "main", "wire.jsonl");
+    appendFileSync(wire, "x".repeat(256 * 1024 + 1)); // No terminating newline.
+    const newest = new Date(Date.now() + 60_000);
+    utimesSync(wire, newest, newest);
+    const context = { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false };
+    const receipt = JSON.parse(await runCli(["ingest", "kimi", "--json"], context));
+    expect(receipt).toMatchObject({ files: 32, imported: 0, errors: 1, remaining: false,
+      reason: "source_bound", unreachable: true, discoveryLimit: "rotation" });
+    const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
+    expect(text).toContain("review the native source size");
+    expect(text).toContain("without a saved position");
+    expect(text.indexOf("review the native source size")).toBeLessThan(text.indexOf("without a saved position"));
+    expect(text).not.toContain("amem ingest kimi");
+  });
+});
+
 test("#926: linked main agents and linked wires are skipped before rotation", async () => {
   await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
     const own = add(1, f.cwd), outside = add(2, f.cwd, f.root);
