@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
-- `docs/contracts.md`, `docs/cli.md` and `docs/setup.md` now match the code for Kimi discovery and admission. A discovery limit records `source_bound` before any file is read, so a later file error is not reported and rotation advice is omitted when the index window also binds. Admission bounds name `rows` (20,000) and `bytes` (64 MiB) beside `source-files` and `metadata-bytes`. Automatic capture needs the host to deliver its session-end event. The Qwen `unsupported_version` example is 0.28.0. Refs #987.
+- `docs/contracts.md`, `docs/cli.md` and `docs/setup.md` now match the code for Kimi discovery and admission. A discovery limit records `source_bound` before any file is read, so a later file error still counts in `errors` while its reason and version go unreported, and rotation advice is omitted when the index window also binds. Admission bounds name `rows` (20,000) and `bytes` (64 MiB) beside `source-files` and `metadata-bytes`. Automatic capture needs the host to deliver its session-end event. The Qwen `unsupported_version` example is 0.28.0. Refs #987.
 
 ## 0.62.5
 
