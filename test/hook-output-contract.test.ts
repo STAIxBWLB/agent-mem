@@ -39,7 +39,7 @@ test("#1001 the optional display is bounded, plain text and safe to discard", as
   const row = (sourceText: string, excerpt = sourceText) => ({ data: { excerpt, event: "Recap" }, sourceText });
   const render = (excerpts: (string | ReturnType<typeof row>)[], deadline = Infinity, allow = async () => true, model = context) =>
     withSessionRecap({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: model } },
-      { rows: { candidates: excerpts.map(text => typeof text === "string" ? row(text) : text), otherSession: false }, source: "startup", policy }, deadline, allow);
+      { rows: () => ({ candidates: excerpts.map(text => typeof text === "string" ? row(text) : text), otherSession: false }), source: "startup", policy }, deadline, allow);
   const red = styleText("red", "example", { validateStream: false });
   expect(red).not.toBe("example");
   expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
@@ -110,25 +110,52 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
   } finally { f.close(); }
 });
 
-test("#1005 display work that exhausts the deadline leaves the model context unchanged", () => {
+test("#1005 equal summary lines from two sessions show one bullet per retained row", () => {
   const f = hookFixture();
   try {
-    const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran"), preload = join(f.root, "display-clock.ts");
+    const cfg = join(f.base, "amem.config.json"), at = new Date().toISOString();
+    for (const session of ["first", "second"]) writeFileSync(join(f.root, session + ".jsonl"), JSON.stringify({
+      type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "same recap text",
+    }) + "\n");
+    mkdirSync(f.base, { recursive: true });
+    let checked = 0;
+    for (let briefBytes = 400; briefBytes <= 900; briefBytes += 25) {
+      writeFileSync(cfg, JSON.stringify({ showSessionRecap: true, briefBytes }));
+      const run = f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") });
+      if (!run.stdout.length) continue;
+      const output = JSON.parse(run.stdout.toString()), context = output.hookSpecificOutput.additionalContext as string;
+      const rows = context.split("\n").filter(line => line.startsWith('{"section":"capture"')).length;
+      const bullets = typeof output.systemMessage === "string" ? output.systemMessage.split("\n").length - 1 : 0;
+      expect(bullets).toBe(rows);
+      if (rows === 1) checked++;
+    }
+    expect(checked).toBeGreaterThan(0); // some budget keeps only one of the two equal rows
+  } finally { f.close(); }
+});
+
+// The display work jumps the clock past every deadline, either while collecting the retained rows or while
+// projecting an excerpt. Both run only after the parent approved the context, so the context cannot change.
+for (const [stage, file, anchor] of [
+  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {"],
+  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {"],
+] as const) test("#1005 " + stage + " that exhausts the deadline leaves the model context unchanged", () => {
+  const f = hookFixture();
+  try {
+    const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran");
     writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
       type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: "tight deadline recap",
     }) + "\n");
-    // The display projection jumps the clock past every deadline. It must run only after the parent approved the context.
-    const file = resolve(import.meta.dir, "../src/brief-capture.ts"), anchor = "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {";
-    const source = readFileSync(file, "utf8");
+    const source = readFileSync(resolve(import.meta.dir, "../src", file), "utf8");
     expect(source.split(anchor).length).toBe(2);
-    writeFileSync(preload, `import { writeFileSync } from "node:fs";
+    // BUN_OPTIONS splits on spaces: name the preload relative to the hook's cwd (f.root/project).
+    writeFileSync(join(f.root, "display-clock.ts"), `import { writeFileSync } from "node:fs";
 const now = performance.now.bind(performance);
 globalThis.displaySkew = () => { writeFileSync(${JSON.stringify(marker)}, "ran"); skew += 60_000; };
 let skew = 0; performance.now = () => now() + skew;
 Bun.plugin({ name: "display-clock", setup(b) {
-  b.onLoad({ filter: /[/]brief-capture[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
+  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
 } });`);
-    const start = () => f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, { BUN_OPTIONS: `--preload=${preload}` });
+    const start = () => f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, { BUN_OPTIONS: "--preload=../display-clock.ts" });
     const plain = start();
     expect(plain.exitCode).toBe(0);
     expect(existsSync(marker)).toBe(false);

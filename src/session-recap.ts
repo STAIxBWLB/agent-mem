@@ -1,20 +1,19 @@
 import { stripVTControlCharacters } from "node:util";
 import { fitSummaryProjection, flattenRecapControls, recapDisplayExcerpt } from "./brief-capture.ts";
-import type { BriefResult } from "./brief-result.ts";
 import { HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
 import type { MemoryPolicy } from "./memory/policy.ts";
 
 /** A retained, screened summary row. Rows other than the reserved one carry their final line bound. */
 export interface RecapCandidate { data: { excerpt: string; event: string }; sourceText: string; maxLineBytes?: number }
 
+export interface RecapRows { candidates: RecapCandidate[]; otherSession: boolean }
+
 export interface RecapDisplay {
-  rows: { candidates: RecapCandidate[]; otherSession: boolean };
+  /** Collects the retained rows. Runs only here, after the parent approved the context (#1005). */
+  rows: () => RecapRows | undefined;
   source: "startup" | "compact";
   policy: MemoryPolicy;
 }
-
-/** Only the native hook reads the retained excerpts. Public briefs keep the v1 shape. */
-export type NativeBriefResult = BriefResult & { recap?: RecapDisplay["rows"] };
 
 type SessionOutput = { hookSpecificOutput: { hookEventName: "SessionStart"; additionalContext: string } };
 
@@ -41,8 +40,8 @@ export async function withSessionRecap(
 ): Promise<SessionOutput & { systemMessage?: string }> {
   if (performance.now() >= deadline) return output;
   try {
-    const { rows, source, policy } = display;
-    if (rows.candidates.length > 3) return output;
+    const { source, policy } = display, rows = display.rows();
+    if (!rows || rows.candidates.length > 3) return output;
     const excerpts = recapExcerpts(rows.candidates);
     if (!excerpts.length || performance.now() >= deadline) return output;
     const title = rows.otherSession ? "Other session history" : source === "compact" ? "Current session recap" : "Recent session recaps";

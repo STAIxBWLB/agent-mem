@@ -1,5 +1,5 @@
 import { briefHeader as header, unavailableBrief as unavailable, type BriefResult } from "./brief-result.ts";
-import type { NativeBriefResult, RecapCandidate } from "./session-recap.ts";
+import type { RecapCandidate, RecapRows } from "./session-recap.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
@@ -102,8 +102,17 @@ function repoDisplay(view: RepoView): { data: unknown; partial: boolean } {
     partial: body.partial || title?.partial === true };
 }
 /** A short-lived, model-free projection. The hook host supplies the hard process deadline; this function owns no timer or child. */
+/** Hook-private and never serialized with the public brief: the retained rows keep their unfitted source (#1005). */
+const nativeRecaps = new WeakMap<BriefResult, { enabled: boolean; rows: () => RecapRows | undefined }>();
+
+/** The SessionStart hook asks only after it approved the context, so the setting cannot change that context. */
+export function approvedRecapRows(result: BriefResult): (() => RecapRows | undefined) | undefined {
+  const entry = nativeRecaps.get(result);
+  return entry?.enabled ? entry.rows : undefined;
+}
+
 export async function sessionStartBrief(options: BriefOptions): Promise<BriefResult> {
-  let result: NativeBriefResult = unavailable();
+  let result = unavailable();
   const closers: (() => void)[] = [];
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
@@ -624,15 +633,23 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };
-      // Only keep final rows, after refitting and late removals. Grapheme fitting for the
-      // display waits for the lazily loaded renderer, after the parent approves this context.
-      if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap) {
-        const candidates: RecapCandidate[] = [];
-        for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
-          if (!row || !lines.includes(row.line)) continue;
-          candidates.push({ data: row.data as RecapCandidate["data"], sourceText: row.sourceText, ...(row === reservedSummary ? {} : { maxLineBytes: row.size - 1 }) });
-        }
-        if (candidates.length) result.recap = { candidates, otherSession: compactFallback };
+      // The same constant work with the display on or off: only the renderer, after the parent approves this
+      // context, collects the final rows (after refitting and late removals) and fits them for display.
+      if (result.context && nativeCache && options.nativeSession?.requestRecap) {
+        const reserved = reservedSummary, otherSession = compactFallback;
+        nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {
+          // Equal lines can come from different sessions: each retained line admits one row.
+          const retained = new Map<string, number>();
+          for (const line of lines) retained.set(line, (retained.get(line) ?? 0) + 1);
+          const candidates: RecapCandidate[] = [];
+          for (const row of [reserved, ...preparedSummaries.slice(1)]) {
+            const left = row ? retained.get(row.line) ?? 0 : 0;
+            if (!row || !left) continue;
+            retained.set(row.line, left - 1);
+            candidates.push({ data: row.data as RecapCandidate["data"], sourceText: row.sourceText, ...(row === reserved ? {} : { maxLineBytes: row.size - 1 }) });
+          }
+          return candidates.length ? { candidates, otherSession } : undefined;
+        } });
       }
     }
   } catch { result = unavailable(); }

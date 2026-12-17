@@ -13,7 +13,7 @@ import { HookWorkerRss } from "./hook-rss-wire.ts";
 import { appendMetrics, briefObservation, captureDropSummary, type BriefObservation, type RecordVariantMetric, type JcodeJournalTiming, type TranscriptTiming, type TranscriptTailPhase } from "./memory/metrics.ts";
 import { stageHookCapture, validateHookContextInput, drainHookCaptures, hookCaptureScope, quarantineHookScope, HookSpoolFull, type HookAgent, type PendingHookCapture } from "./hook-spool.ts";
 import type { SessionStartHost } from "./session-start-input.ts";
-import type { NativeBriefResult, RecapDisplay } from "./session-recap.ts";
+import type { RecapDisplay } from "./session-recap.ts";
 export type { NormalizedSessionStartInput, SessionStartHost } from "./session-start-input.ts";
 import { jcodeHookCapture, jcodeJournalTarget } from "./hook-jcode.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -433,7 +433,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // its recorded key. One bounded read and at most one 0600 append; observeRoot never throws, so it cannot fail the hook.
     observeRoot(base, cwd, identity.value);
     const signature = owner.value;
-    const { sessionStartBrief } = briefModule.value;
+    const { approvedRecapRows, sessionStartBrief } = briefModule.value;
     if (remaining() <= 0) return result;
     // The current SessionStart is durable in its bounded reserve. All replay and
     // retirement belong to a later non-SessionStart hook, never this brief deadline.
@@ -441,7 +441,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== "qwen");
     const { source } = normalized;
     const requestRecap = host === "claude" && options.agent !== "jcode" && (source === "startup" || source === "compact");
-    const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature, requestRecap }, projectFromCwd: true, timeRemaining: remaining }) as NativeBriefResult;
+    const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature, requestRecap }, projectFromCwd: true, timeRemaining: remaining });
     result.pending = !!pending && !result.captured;
     result.dropped = currentDropped;
     if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope) return result;
@@ -451,8 +451,10 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     const context = joinedContext(brief.context, dropNotice, contextLimit);
     result.context = context ? instruction + context : "";
     result.valid = result.context.length > 0;
-    if (requestRecap && brief.recap && context && !context.startsWith(unavailable)) {
-      result.display = { rows: brief.recap, source, policy };
+    // Only now, after approval, may the display setting be read (#1005).
+    if (requestRecap && context && !context.startsWith(unavailable)) {
+      const rows = approvedRecapRows(brief);
+      if (rows) result.display = { rows, source, policy };
     }
     return result;
   } catch { result.dropped = currentDropped; return result; }
