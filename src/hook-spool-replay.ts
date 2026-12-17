@@ -329,16 +329,17 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
           } else retain("claim changed before policy retirement; preview again before applying");
           closeSync(claim.fd); held = undefined; continue;
         }
-        if (captureBriefNeedsRefresh(store!, preparedThrough, "id" in result)) {
-          try {
+        try {
+          if (captureBriefNeedsRefresh(store!, preparedThrough, "id" in result)) {
             buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
             preparedThrough = store!.briefCommitId;
-          } catch (error) {
+          }
+        } catch (error) {
+          // Only a new source change requires publication before retirement. A later append can retry optional repair.
+          if (store!.briefCommitId > preparedThrough) {
             if (!(error instanceof CaptureTempBlockedError)) throw error;
-            // Optional repair must not pin an ordinary claim. A new source change still needs its idempotent retry.
-            if (store!.briefCommitId > preparedThrough)
-              throw new ReplayError("replay_capture_temp_blocked", error.message,
-                "inspect the project's machine directory, move a blocking temporary entry aside and retry the same replay plan");
+            throw new ReplayError("replay_capture_temp_blocked", error.message,
+              "inspect the project's machine directory, move a blocking temporary entry aside and retry the same replay plan");
           }
         }
         const spooled = "spooled" in result;

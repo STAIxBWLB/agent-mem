@@ -55,23 +55,36 @@ export function invalidateBriefCache(binding: BriefCacheBinding, selection?: 2):
 
 /** Writer only. A missing file survives a worker interruption even when its in-memory commit id does not. */
 export function captureBriefNeedsRefresh(store: CaptureStore, preparedThrough: number, probeMissing: boolean): boolean {
-  if (store.briefCommitId > preparedThrough) return true;
-  if (!probeMissing) return false;
+  const required = store.briefCommitId > preparedThrough;
+  if (!required && !probeMissing) return false;
   const binding = { directory: store.dir, project: store.key, section: "capture" as const };
-  const selected = lstatSync(briefCacheFile(binding, 2), { throwIfNoEntry: false });
-  const shared = lstatSync(briefCacheFile(binding), { throwIfNoEntry: false });
+  const selectedFile = briefCacheFile(binding, 2), sharedFile = briefCacheFile(binding);
+  const selected = !required && lstatSync(selectedFile, { throwIfNoEntry: false });
+  const shared = !required && lstatSync(sharedFile, { throwIfNoEntry: false });
   if (selected && shared) return false;
+  // Read-only hint before any snapshot or screening. The locked writer still rechecks and opens exclusively.
+  if (captureTempState(selectedFile + ".tmp") === "blocked" && captureTempState(sharedFile + ".tmp") === "blocked") {
+    if (required) throw new CaptureTempBlockedError();
+    return false;
+  }
   // Avoid creating empty caches for tool-only shards. The same bounded reads supply the eventual snapshot.
   return !!(selected || shared || store.briefCommitId || store.readBriefSummaries(1).rows.length || store.readBriefRecords(1).rows.length);
 }
 
-function removeCaptureTemp(file: string): void {
+function captureTempState(file: string): "absent" | "reclaimable" | "blocked" {
   const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (stat?.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && !(stat.mode & 0o077) && stat.size <= BRIEF_CACHE_BYTES)
-    unlinkSync(file);
+  if (!stat) return "absent";
+  return stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && !(stat.mode & 0o077) && stat.size <= BRIEF_CACHE_BYTES
+    ? "reclaimable" : "blocked";
 }
 
-export class CaptureTempBlockedError extends Error {}
+function removeCaptureTemp(file: string): void {
+  if (captureTempState(file) === "reclaimable") unlinkSync(file);
+}
+
+export class CaptureTempBlockedError extends Error {
+  constructor() { super("capture cache publication cannot safely reuse brief-capture-v2.json.tmp or brief-capture.json.tmp"); }
+}
 
 /** The snapshot lock covers both renames. Either name can safely stage either file, one at a time. */
 function openCaptureTemp(binding: BriefCacheBinding, selection?: 2): { temporary: string; fd: number } {
@@ -83,7 +96,7 @@ function openCaptureTemp(binding: BriefCacheBinding, selection?: 2): { temporary
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
   }
-  throw new CaptureTempBlockedError("capture cache publication cannot safely reuse brief-capture-v2.json.tmp or brief-capture.json.tmp");
+  throw new CaptureTempBlockedError();
 }
 
 /** Only under the capture snapshot transaction, which excludes other publishers, including older writers. */
