@@ -117,6 +117,18 @@ test("#931 matching marks suppress staging itself when replay reaches both summa
   expect(f.marks()).toHaveLength(0);
 });
 
+test("#1014 a lost ahead mark lets forward republish the same Recap and Compact under the ahead receipt, so each stores one row", () => {
+  const f = fixture();
+  writeFileSync(f.file, pad(3 * cap) + f.compact + f.recap("ahead then forward"));
+  f.hook("Stop");
+  expect(f.marks()).toHaveLength(2);
+  // A cursor transaction that rolled back after each ahead publication leaves no mark, so forward publishes again.
+  for (let step = 0; step < 5; step++) { f.sql("DELETE FROM ahead"); f.hook("Stop"); }
+  const rows = f.rows();
+  expect(rows.filter(row => row.excerpt === "ahead then forward")).toHaveLength(1);
+  expect(rows.filter(row => row.excerpt === "cached compact")).toHaveLength(1);
+});
+
 test("#931 a full ledger, replay pressure and expired work defer only lookahead with numeric reasons", async () => {
   const f = fixture();
   writeFileSync(f.file, pad(6 * cap) + f.recap("delayed"));
