@@ -20,6 +20,7 @@ import { isAbsolute, join } from "node:path";
 import { hookCaptureScope, hookLegacyCaptureScope, hookSpoolReplayInternals as spool, type HookSpoolOwnedFile } from "./hook-spool.ts";
 import { aliasedKeys, resolveAlias } from "./memory/aliases.ts";
 import { buildCaptureBriefCache } from "./brief-capture.ts";
+import { captureBriefNeedsRefresh } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { RecordNormalizationRefusal } from "./memory/capture-input.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
@@ -328,7 +329,7 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
           } else retain("claim changed before policy retirement; preview again before applying");
           closeSync(claim.fd); held = undefined; continue;
         }
-        if (store!.briefCommitId > preparedThrough) {
+        if (captureBriefNeedsRefresh(store!, preparedThrough, "id" in result)) {
           // Keep the claim on a cache failure: replay can retry its idempotent append and finish preparation.
           await buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
           preparedThrough = store!.briefCommitId;

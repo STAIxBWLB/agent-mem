@@ -2,7 +2,7 @@ import { parseRecordLines } from "./hook-record.ts";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
-import { BRIEF_CACHE_BYTES, writeBriefCache, type BriefCache, type BriefCacheRow } from "./brief-cache.ts";
+import { BRIEF_CACHE_BYTES, cleanLegacyCaptureTemps, writeBriefCache, type BriefCache, type BriefCacheRow } from "./brief-cache.ts";
 
 const flatten = (text: string) => text.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
 /** Bound display values only after complete-row policy; flatten controls before serialization. */
@@ -147,6 +147,7 @@ export function buildCaptureBriefCache(store: CaptureStore, options: CaptureBrie
     // The selection-2 path is isolated from older writers; the shared path remains usable by N-1 readers.
     writeBriefCache(binding, { ...cache, captureSelection: 2 }, 2);
     writeBriefCache(binding, cache);
+    cleanLegacyCaptureTemps(store.dir);
   });
 }
 

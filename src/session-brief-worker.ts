@@ -1,5 +1,6 @@
 import type { BriefOptions } from "./session-brief.ts";
 import type { CaptureStore } from "./memory/capture.ts";
+import { captureBriefNeedsRefresh } from "./brief-cache.ts";
 import { acceptHookProjectReceipt } from "./hook-project.ts";
 import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
@@ -91,7 +92,7 @@ if (import.meta.main) {
     ready.then(() => { receiptReady = true; }, () => { /* The final drain reports failure inside the owned helper. */ });
     const budget = hookReplayBudget();
     let drainedCount = 0, captured = false, drainStarted = false;
-    let storeBinding: string | undefined, summaryThrough = 0, preparedThrough = 0;
+    let storeBinding: string | undefined, preparedThrough = 0;
     const replayFor = async (context: NonNullable<Awaited<typeof ready>>, cwd: string, project: string, expectedScope: string, until: number, session?: string) => {
       if (!budget.files || !budget.bytes || Math.min(end, until) - now() < 8) return false;
       const { CaptureStore } = await captureModule;
@@ -99,7 +100,7 @@ if (import.meta.main) {
       if (remaining() < 8) return false;
       const binding = JSON.stringify([base, cwd, project]);
       if (store && storeBinding !== binding) {
-        store.close(); store = undefined; summaryThrough = 0; preparedThrough = 0;
+        store.close(); store = undefined; preparedThrough = 0;
       }
       storeBinding = binding;
       if (!drainStarted) {
@@ -108,20 +109,23 @@ if (import.meta.main) {
       }
       // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
       // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
+      let committed = false;
       const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, receipt) => {
         store ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
         const appended = store!.append(input, { receipt });
-        summaryThrough = Math.max(summaryThrough, store!.briefCommitId);
+        committed ||= "id" in appended;
         drain({ drained: ++drainedCount }); // DB commit or durable capture-spool acknowledgement, as in the existing contract.
         return appended;
       });
-      if (summaryThrough > preparedThrough && store) {
-        try {
+      try {
+        if (store && captureBriefNeedsRefresh(store, preparedThrough, committed && remaining() >= 8)) {
           const { buildCaptureBriefCache } = await import("./brief-capture.ts");
-          await buildCaptureBriefCache(store, { base, project, cwd, builtThrough: summaryThrough, policy: options.policy });
-          preparedThrough = summaryThrough;
-        } catch { /* Derived cache failure never loses committed capture. A later summary retries. */ }
-      }
+          if (store.briefCommitId > preparedThrough || remaining() >= 8) {
+            buildCaptureBriefCache(store, { base, project, cwd, builtThrough: store.briefCommitId, policy: options.policy });
+            preparedThrough = store.briefCommitId;
+          }
+        }
+      } catch { /* Committed rows are durable. A later drain can retry either missing file. */ }
       if (cwd === realPath(options.cwd)) captured ||= drained.captured.includes(options.current);
       return drained.captured.length > 0;
     };

@@ -1,8 +1,9 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
-import { readBriefCache } from "../src/brief-cache.ts";
+import { briefCacheFile, readBriefCache } from "../src/brief-cache.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
 import { applyHookSpoolReplay, claimFor, parseReplayPlan, planHookSpoolReplay, type HookSpoolReplayPlan } from "../src/hook-spool-replay.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -335,6 +336,31 @@ test("I3: an open failure other than a vanished file fails the preview with its 
     if (process.getuid?.() === 0) return; // root reads anyway
     await expect(planHookSpoolReplay({ base: f.base })).rejects.toThrow(/EACCES.*ulimit -n|EACCES/);
   } finally { chmodSync(join(f.spool, name), 0o600); }
+});
+
+test("#1013 ordinary replay repairs publication interrupted between the two cache files", async () => {
+  const f = fixture(); await f.seed();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  const blocked = briefCacheFile(binding) + ".tmp", target = join(f.base, "unrelated");
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "durable summary" });
+    writeFileSync(target, "keep", { mode: 0o600 });
+    symlinkSync(target, blocked);
+    expect(() => buildCaptureBriefCache(store, { ...f, builtThrough: store.briefCommitId })).toThrow();
+  } finally { store.close(); }
+  expect(readBriefCache(binding, 2)?.rows).toHaveLength(1);
+  expect(readBriefCache(binding)).toBeUndefined();
+  await f.stage("ordinary follow-up");
+  const plan = await planHookSpoolReplay({ base: f.base });
+  await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow();
+  expect(readFileSync(blocked, "utf8")).toBe("keep");
+  const committed = f.rows();
+  rmSync(blocked);
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+  expect(f.rows()).toEqual(committed);
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
 });
 
 for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a prebuilt ${event} section`, async () => {
