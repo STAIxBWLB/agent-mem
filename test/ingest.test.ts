@@ -248,7 +248,7 @@ for (const [scope, budget] of [["foreign", "byte"], ["foreign", "record"], ["unk
       expect(first).toMatchObject({ files: 1, read, skipped: read, imported: 0, spooled: 0, errors: 0,
         remaining: false, unreachable: true, discoveryLimit: "rotation", reason: "source_bound" });
       const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
-      expect(text).toContain("Kimi cannot resume beyond the file, byte or record limit without a saved position.");
+      expect(text).toContain("Kimi cannot resume without a saved position. Check for a file, byte or record limit.");
       expect(text).not.toContain("amem ingest kimi");
     });
   }, 20000);
@@ -302,6 +302,60 @@ test("#985: a foreign Kimi file error alone is not a rotation stall and keeps pr
     expect(await ingest()).toMatchObject({ ...error, unreachable: false });
     appendFileSync(wire, line({ type: "step.begin" }));
     expect(await ingest()).toMatchObject({ ...error, remaining: false, unreachable: true, discoveryLimit: "rotation" });
+  });
+});
+
+for (const scope of ["foreign", "unknown"]) {
+  test("#994: a fully read Kimi wire with " + scope + " scope reports its error without suggesting a retry", async () => {
+    const { runCli } = await import("../src/cli.ts");
+    await kimiDiscoveryFixture(async ({ f, index, add }) => {
+      const row = add(1, f.other);
+      writeFileSync(index, row);
+      const { sessionDir } = JSON.parse(row);
+      const wire = join(sessionDir, "agents", "main", "wire.jsonl");
+      if (scope === "unknown") rmSync(join(sessionDir, "state.json"));
+      else writeFileSync(wire, readFileSync(wire, "utf8").replace('"protocol_version":"1.5"', '"protocol_version":"1.6"'));
+      const error = scope === "unknown" ? { reason: "schema_or_time" } : { reason: "unsupported_version", version: "1.6" };
+      const context = { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false };
+      const ingest = async () => JSON.parse(await runCli(["ingest", "kimi", "--json"], context));
+      const first = await ingest(), second = await ingest();
+      expect(second).toEqual(first);
+      expect(first).toMatchObject({ ...error, files: 1, read: 2, imported: 0, errors: 1, remaining: false, unreachable: false });
+      expect(first.discoveryLimit).toBeUndefined();
+      expect(existsSync(join(f.base, "ingest-pending"))).toBe(false);
+      expect(existsSync(join(f.base, "projects"))).toBe(false);
+      const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
+      expect(text).toContain(scope === "unknown" ? "check the native transcript format" : "check the reported writer version");
+      expect(text).not.toContain("amem ingest kimi");
+      expect(text).not.toContain("without a saved position");
+    });
+  });
+}
+
+test("#994: Kimi retains the error retry with explicit files or a saved project position", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const row = add(1, f.other);
+    writeFileSync(index, row);
+    const { sessionDir } = JSON.parse(row);
+    const wire = join(sessionDir, "agents", "main", "wire.jsonl");
+    writeFileSync(wire, readFileSync(wire, "utf8").replace('"protocol_version":"1.5"', '"protocol_version":"1.6"'));
+    const error = { errors: 1, reason: "unsupported_version", version: "1.6", remaining: true, unreachable: false };
+    expect(await ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files: [wire] })).toMatchObject(error);
+    writeFileSync(join(sessionDir, "state.json"), JSON.stringify({ cwd: f.cwd }));
+    expect(await ingest()).toMatchObject(error);
+    expect(existsSync(join(f.base, "ingest-pending"))).toBe(true);
+  });
+});
+
+test("#994: Kimi rotation guidance covers an incomplete last line below the read limits", async () => {
+  const { runCli } = await import("../src/cli.ts");
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    const row = add(1, f.other);
+    writeFileSync(index, row);
+    appendFileSync(join(JSON.parse(row).sessionDir, "agents", "main", "wire.jsonl"), '{"type":');
+    const text = (await runCli(["ingest", "kimi"], { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false })).replace(/\s+/g, " ");
+    expect(text).toContain("If the last line is incomplete, wait for the writer to finish it.");
+    expect(text).not.toContain("amem ingest kimi");
   });
 });
 

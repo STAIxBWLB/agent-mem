@@ -861,10 +861,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       }
     }
     const completeTour = tour.offset >= candidates.length;
-    if (kind === "kimi" && options.files === undefined && directory === undefined && (!completeTour || hasUnreadInput)) {
-      // Attribution to this project creates a cursor directory even before the first import (#778).
-      // Without it, a retry reads the same prefix whether the wire is foreign or unbound (#985).
-      limitDiscovery("rotation");
+    if (kind === "kimi" && options.files === undefined && directory === undefined) {
+      // Without a saved position, unread input stalls rotation (#985). An error on a
+      // fully read wire adds no work a retry can advance (#994). Keep explicit retries.
+      if (!completeTour || hasUnreadInput) limitDiscovery("rotation");
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
     guard();
