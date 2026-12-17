@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
@@ -271,6 +271,13 @@ test("#988: remote apply refuses before staging when another project takes the l
       return { exitCode, receipt: JSON.parse(output) };
     };
     expect(await invoke(target, "--dry-run")).toMatchObject({ exitCode: 0, receipt: { state: "preview" } });
+    const admission = await import("../src/memory/sync-placement-realm-admission.ts");
+    const changed = spyOn(admission, "assertAdmissionCapacity").mockImplementationOnce(() => { throw Error("project directory inventory changed"); });
+    try {
+      await expect(invoke(target, "--apply")).rejects.toMatchObject({
+        causeClass: "drift", message: expect.stringContaining("--from-remote --dry-run"),
+      });
+    } finally { changed.mockRestore(); }
     ensureShardDescriptor(b.home, other);
     expect(readdirSync(projects)).toHaveLength(limit);
     const before = readdirSync(b.home).sort(), dir = shardDir(b.home, target);

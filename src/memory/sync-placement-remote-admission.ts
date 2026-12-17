@@ -178,7 +178,11 @@ async function remoteRealmAdmissionInner(homeInput: string, project: string, opt
     current();
     const source = previewOwnedSyncPlacementSources(home, owner);
     // The remote log can create the project directory before local admission runs.
-    assertAdmissionCapacity(home, project);
+    try { assertAdmissionCapacity(home, project); }
+    catch (error) {
+      if (error instanceof PlacementSourceBoundError) throw error;
+      return unavailable("drift");
+    }
     const installed = remoteAdoptionLogMayBeInstalled(home, project, frozen);
     if (source.base.homeHash !== frozen.homeHash || source.base.policyHash !== frozen.policyHash || source.base.aliasesHash !== frozen.aliasesHash
       || !installed && source.base.sourceHash !== frozen.sourceHash) return unavailable("drift");
