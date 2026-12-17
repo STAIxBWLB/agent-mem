@@ -10,13 +10,15 @@ For `dot remote run` or `dot remote verify` on dgx02, take one slot per worktree
 
 ### Refusal messages
 
+Name commands and options from `COMMANDS`. The refusal inventory checks those names, and CI rejects additions to `scripts/refusal-inventory.baseline.json`. Run `bun scripts/refusal-inventory.ts --base <sha>` locally with the full 40-character commit SHA of the PR base to check both the messages and baseline growth. Omitting `--base` skips the growth check.
+
 For a refusal requiring external action or a decision, add a source-adjacent comment of the form `refusal-by-design: operator-knowledge|world-action|human-authority <reason>`. Choose the applicable category.
 
 ### Instruction budget
 
 After changing `AGENTS.md`, run this from the repository root. Count both managed ranges including their marker lines and final newlines. Spacing outside them belongs to the project. The whole file must fit in 12,000 bytes.
 
-The second check uses synthetic personal instructions, two fixed source headers and a separator. It reads no personal files. The 12 KiB case must fit within 32 KiB and the 32 KiB case must report `oversize`. The command exits nonzero if either expectation fails or the root exceeds its budget. Actual clients can use different headers and paths.
+The combined input check holds synthetic personal instructions at 12 KiB and includes two fixed source headers and a separator. It reads no personal files. The actual root must fit. Padding the root in memory to exactly 32 KiB combined must also fit. One more byte must report `oversize`. The command exits nonzero if any expectation fails or the root exceeds its own budget. Actual clients can use different headers and paths.
 
 ```sh
 wc -c < AGENTS.md
@@ -38,15 +40,19 @@ for tag in (b"AGENT_HUB", b"AGENT_HUB_SPECS"):
 def source(folder, body):
     return b"# AGENTS.md instructions for " + folder + b"\n\n<INSTRUCTIONS>\n" + body + b"\n</INSTRUCTIONS>"
 
-def fits(personal_bytes):
-    data = source(b"/synthetic/user", b"x" * personal_bytes) + b"\n\n" + source(b"/synthetic/project", root)
+personal = source(b"/synthetic/user", b"x" * (12 * 1024)) + b"\n\n"
+project = b"/synthetic/project"
+
+def fits(candidate: bytes) -> bool:
+    data = personal + source(project, candidate)
     ok = len(data) <= 32 * 1024
-    print("personal", personal_bytes, "combined", len(data), "fits" if ok else "oversize")
+    print("root", len(candidate), "combined", len(data), "fits" if ok else "oversize")
     return ok
 
 print("managed", managed, "project", len(root) - managed, "total", len(root))
-normal, oversized = fits(12 * 1024), fits(32 * 1024)
-if len(root) > 12000 or not normal or oversized:
+room = 32 * 1024 - len(personal) - len(source(project, b""))
+padded = root.ljust(room, b"x")
+if len(root) > 12000 or not fits(root) or not fits(padded) or fits(padded + b"x"):
     raise SystemExit("Instruction budget check failed")
 PY
 ```

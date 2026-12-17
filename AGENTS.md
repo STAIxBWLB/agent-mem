@@ -7,7 +7,7 @@
 
 ## Conventions and structure
 
-- Strict TypeScript, `noUncheckedIndexedAccess`, explicit relative `.ts`. Under `src/`, keep exports in `index.ts`, arguments and identity in `cli.ts`, portable code in `memory/`. Read `docs/contributing.md` before source, README or AGENTS edits.
+- Strict TypeScript, `noUncheckedIndexedAccess`, explicit relative `.ts`. In `src/` use `index.ts` for exports, `cli.ts` for arguments and identity, `memory/` for portable code. Read `docs/contributing.md` before dependency, import, source, README or AGENTS edits.
 - Use a branch and conventional English commits. Mark shortcuts with `ponytail:`, ceiling and upgrade path.
 
 ## Scope and sessions
@@ -25,7 +25,7 @@
 
 ## Merging
 
-- Only the head's `hub_review` approver merges via `gh pr merge <pr> --squash --match-head-commit <head>`. Require green `check (ubuntu-latest)` and `check (macos-latest)` on that head, resolved threads, no pending/running bot review (codex-connector included) or pending change request. Name blockers and stop. Never `--admin`. Delete remote branch and remove worktree after merge.
+- The head's `hub_review` approver merges via `gh pr merge <pr> --squash --match-head-commit <head>` once `check (ubuntu-latest)` and `check (macos-latest)` pass on that head, threads are resolved, no change request is pending and no bot review (codex-connector included) is pending or running. Name blockers and stop. Never `--admin`. After merge delete remote branch and remove worktree.
 
 ## Releasing
 
@@ -49,7 +49,7 @@
 ## Things agents get wrong
 
 - Preserve hub store schema/hash/path compatibility. Recheck on storage/host changes (2026-10-16).
-- Read `docs/contributing.md` before host or dependency changes (2026-11-24, recheck when agent-hub#1664 ships) and before PRs or commits (2026-10-24, accidental closure in PR #36).
+- Read `docs/contributing.md` before host/dependency changes (2026-11-24, recheck when agent-hub#1664 ships) and PRs/commits (2026-10-24, accidental closure in PR #36).
 - Report each stage and stay `in_progress` between turns. Never use `hub_task_decline` for remaining work. Recheck on decline/handoff changes (2026-11-17).
 - Rule history in `docs/agents-background.md`.
 

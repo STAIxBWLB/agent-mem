@@ -10,8 +10,6 @@ Draft PRs defer macOS tests and measurements to the ready-for-review run. The re
 
 Agents working in this repository run only the typecheck, boundary check, the test files their change affects and `npm pack --dry-run` before reporting a change (#502). The full suite is about 365 files and roughly 43 minutes serial on Linux, and CI already runs it on both operating systems as a merge gate. In one test-only PR, a local full run held this repository's heavy slot for over 30 minutes while other heavy work waited. A local or remote full run is kept for when CI cannot run or a reviewer asks for it. Implement tasks that touch the CLI and policy boundary, a privacy screen or a storage format have their plan reviewed before code is written. Of 34 recently approved board tasks, 14 needed rework over 25 change-request rounds, and most review-loop time went to three tasks whose findings were acceptance-criteria readings and privacy-boundary gaps a plan review catches early. Each rejected round also costs an Ubuntu CI run of about 60 runner minutes.
 
-The refusal inventory checker verifies named commands and options against `COMMANDS`. CI rejects growth in `scripts/refusal-inventory.baseline.json`.
-
 ## Scope and sessions
 
 On 2026-10-17 claude-mem's Chroma held 4.0 GB RSS for 11 hours and blocked heavy-job admission. This was the context for the #13 resource limits.
@@ -38,7 +36,7 @@ The tag workflow rejects stale documentation stamps.
 
 ## 변경 이력
 
-- 2026-12-17: #952 moved procedures to [contributing.md](contributing.md) and the history here. Both managed blocks stayed unchanged.
+- 2026-12-17: #952 moved procedures, including the refusal baseline check, to [contributing.md](contributing.md) and the history here. Review clarified the merge duty and the instruction budget check. Both managed blocks stayed unchanged.
 - 2026-11-27: #587 added the exact mcp-stdio pin at the stdio transport boundary. Writer pins continue to cover only agent-mem source.
 
 - 2026-11-14: Added the draft-first PR flow and ready-for-review handoff in #402.
