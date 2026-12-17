@@ -34,9 +34,11 @@ import { projectDirectorySnapshot, projectDirectorySourceFacts, PLACEMENT_PROJEC
 export const PLACEMENT_CAPTURE_MAX_SOURCE_BYTES = PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_CAPTURE_MAX_ROWS = PLACEMENT_SOURCE_MAX_ROWS;
 /** Source capture refusal before any effect. Code stays "bound" for existing callers; the message names the phase and bound. */
 export class PlacementSourceBoundError extends SyncPlacementJournalError {
+  readonly bound?: InspectionBound;
   readonly nextStep: string;
-  constructor(readonly bound?: InspectionBound) {
+  constructor(bound?: InspectionBound) {
     super("bound");
+    this.bound = bound && { kind: bound.kind, limit: bound.limit, observed: bound.observed };
     const detail = bound ? `${bound.kind} bound (observed ${bound.observed}, limit ${bound.limit})` : "read bound";
     this.nextStep = bound?.kind === "source-files" && bound.limit === PLACEMENT_PROJECT_ENTRY_LIMIT
       ? "Review the project inventory, preview eligible empty shards with amem gc --empty-shards, then rerun amem migrate --sync-placement --dry-run; retain every other input."
