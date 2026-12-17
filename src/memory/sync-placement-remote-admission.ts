@@ -23,7 +23,7 @@ import { assertPlacementActivationOwner } from "./sync-placement-activation-proo
 import { PlacementSourceBoundError, previewOwnedSyncPlacementSources, previewSyncPlacementSources } from "./sync-placement-capture.ts";
 import { inspectionBoundReceipt } from "./inspection-bound.ts";
 import { activePlacementWriterContext } from "../sync-placement-writer-context.ts";
-import { applyRealmAdmission, planRealmAbandon, previewRealmAdmission, RealmAdmissionError } from "./sync-placement-realm-admission.ts";
+import { applyRealmAdmission, assertAdmissionCapacity, planRealmAbandon, previewRealmAdmission, RealmAdmissionError } from "./sync-placement-realm-admission.ts";
 import { SharedWriterRevisionError } from "./sync-placement-writer-revision-format.ts";
 import { assertRemoteAdoptionCurrent, prepareRemotePlacementRealm, recoverRemoteStagedPacks } from "./sync-placement-transport.ts";
 import { assertRemoteAdoptionStageOwnership, clearRemoteAdoption, clearRemoteAdoptionPending, discardRemoteInstalledLog, inspectRemoteAdoptionPending, installRemoteAdoptionLog,
@@ -175,7 +175,11 @@ async function remoteRealmAdmissionInner(homeInput: string, project: string, opt
     const writer = activePlacementWriterContext(home, fileURLToPath(new URL("../..", import.meta.url)));
     const current = () => { try { assertPlacementActivationOwner(owner, home); assertMutationHandle(mutation, home); assertCheckpointClear(home); writer.attest(); expectedWriters.assertCurrent(); inventory.assertCurrent();
       if (placementWriterJournalToken(home, frozen.epochHash) !== journalToken) unavailable("drift"); assertPlacementActivationOwner(owner, home); } catch (error) { if (error instanceof SyncPlacementJournalError && error.code === "checkpoint-pending") throw error; return unavailable("drift"); } };
-    current(); const source = previewOwnedSyncPlacementSources(home, owner), installed = remoteAdoptionLogMayBeInstalled(home, project, frozen);
+    current();
+    const source = previewOwnedSyncPlacementSources(home, owner);
+    // The remote log can create the project directory before local admission runs.
+    assertAdmissionCapacity(home, project);
+    const installed = remoteAdoptionLogMayBeInstalled(home, project, frozen);
     if (source.base.homeHash !== frozen.homeHash || source.base.policyHash !== frozen.policyHash || source.base.aliasesHash !== frozen.aliasesHash
       || !installed && source.base.sourceHash !== frozen.sourceHash) return unavailable("drift");
     try { source.assertSourcesUnchanged(); } catch { return unavailable("drift"); }
