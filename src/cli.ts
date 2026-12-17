@@ -2438,8 +2438,8 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",
   };
   const version = "version" in result && typeof result.version === "string" ? result.version : undefined;
-  // A late rotation limit can accompany an earlier file error. Only source_bound shares its remedy.
-  const action = limit && (!reason || reason === "source_bound") ? undefined
+  // A file error and a discovery limit can both report source_bound. Only a pure limit needs one remedy.
+  const action = limit && result.errors === 0 && (!reason || reason === "source_bound") ? undefined
     : reason ? actions[reason] ?? "review the receipt before retrying"
     : result.errors ? "review the ingest errors and supported native source contract before retrying"
       : result.remaining ? "run the same ingest command again to continue"
