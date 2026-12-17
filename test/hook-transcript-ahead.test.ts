@@ -157,6 +157,33 @@ test("#931 compact selects the late current Recap once without advancing the cur
   expect(f.rows().filter(row => row.excerpt === "latest current recap")).toHaveLength(1);
 });
 
+test("#1001 compact never mixes the current recap with newer sibling history", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.compact);
+  f.hook("Stop");
+  const before = readFileSync(f.cursor);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  const start = () => JSON.parse(f.runFunctional("SessionStart", { ...f.payload, source: "compact" }).stdout.toString());
+  expect(start().systemMessage).toBeUndefined();
+  const now = Date.now();
+  for (const [index, sessionId] of ["first", "second"].entries()) {
+    writeFileSync(join(f.root, sessionId + ".jsonl"), f.recap(sessionId + " sibling", {
+      sessionId, timestamp: new Date(now + index).toISOString(),
+    }));
+  }
+  const fallback = start();
+  expect(fallback.systemMessage).toBe("Other session history\n- second sibling\n- first sibling");
+  expect(fallback.hookSpecificOutput.additionalContext.match(/other session history/g)).toHaveLength(2);
+  appendFileSync(f.file, f.recap("current\r\ntext <private>hidden</private>", { timestamp: new Date(now - 1000).toISOString() }));
+  const output = start();
+  expect(output.systemMessage).toBe("Current session recap\n- current  text");
+  expect(output.hookSpecificOutput.additionalContext).not.toContain("sibling");
+  expect(output.hookSpecificOutput.additionalContext).not.toContain("other session history");
+  expect(JSON.stringify(output)).not.toContain("hidden");
+  expect(readFileSync(f.cursor).equals(before)).toBe(true);
+  expect(f.rows().some(row => row.event === "Recap")).toBe(false);
+});
+
 test("#931 compact never substitutes cached history when the current transcript is unsafe or absent", () => {
   const f = fixture();
   writeFileSync(f.file, f.recap("old cached history"));

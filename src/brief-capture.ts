@@ -18,14 +18,36 @@ export function displayText(text: string, maximum: number): { text: string; part
 }
 
 export const captureLine = (data: unknown) => JSON.stringify({ section: "capture", evidence: false, data });
+const excerptBytes = (event: string) => event === "Recap" ? 480 : 240;
 let graphemes: Intl.Segmenter | undefined;
+
+/** Only the terminal display retains the two Unicode join controls. */
+export const flattenRecapControls = (text: string) => text.replace(/(?!\p{Join_Control})[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ");
+
+/** Restore joiners only inside the screened model prefix. Segment the whole
+ * display source so a model cut inside a joined cluster drops that cluster. */
+export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {
+  if (!/\p{Join_Control}/u.test(source)) return fitted;
+  const text = flattenRecapControls(source);
+  // Each retained joiner occupies one UTF-16 unit, just like its model space.
+  if (!flatten(text).startsWith(fitted)) return "";
+  graphemes ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  let end = 0, remaining = excerptBytes(event);
+  for (const { segment } of graphemes.segment(text)) {
+    if (end + segment.length > fitted.length) break;
+    remaining -= Buffer.byteLength(segment);
+    if (remaining < 0) break;
+    end += segment.length;
+  }
+  return text.slice(0, end);
+}
 
 /** Fit only the native summary excerpt. The caller validates and screens the source and
  * canonical data before this step and screens any changed projection before display. */
 export function fitSummaryProjection(data: unknown, sourceText: string, maxLineBytes: number) {
   const fields = data as { event: string; excerpt: string };
   const fixed = Buffer.byteLength(captureLine({ ...fields, excerpt: "" }));
-  let encoded = maxLineBytes - fixed, raw = fields.event === "Recap" ? 480 : 240;
+  let encoded = maxLineBytes - fixed, raw = excerptBytes(fields.event);
   if (encoded <= 0) return;
   // Segment before either cut. The cached excerpt may already end partway through
   // a cluster. Flattening includes format controls such as an emoji joiner.
@@ -48,7 +70,7 @@ export function fitSummaryProjection(data: unknown, sourceText: string, maxLineB
 }
 
 export function captureDisplay(row: CaptureRow): { data: unknown; partial: boolean } {
-  const excerpt = displayText(row.excerpt, row.event === "Recap" ? 480 : 240), event = displayText(row.event, 64);
+  const excerpt = displayText(row.excerpt, excerptBytes(row.event)), event = displayText(row.event, 64);
   const paths = row.paths.slice(0, 2).map(path => displayText(path, 80));
   return { data: { id: row.id, at: row.at, event: event.text, paths: paths.map(path => path.text), excerpt: excerpt.text },
     partial: excerpt.partial || event.partial || row.paths.length > paths.length || paths.some(path => path.partial) };

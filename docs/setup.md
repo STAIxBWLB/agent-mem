@@ -163,6 +163,22 @@ These interactive checks remain unrun until a person checks them in each install
 
 ## Claude Code hooks and SessionStart context
 
+### Show session recaps automatically
+
+With the Claude Code hooks installed, add `"showSessionRecap": true` to the JSON object in the active [memory home](cli.md#data-directory)'s `amem.config.json`. Keep the other settings in that file. For a new file, use
+
+```json
+{
+  "showSessionRecap": true
+}
+```
+
+At startup, Claude Code shows up to three recent session summaries. After compaction it shows the current recap when available and labels any fallback as "Other session history". Resuming a session does not print a new recap. Anyone who can see the terminal or a screen recording can read the text. A session's scrollback can still contain earlier messages.
+
+The default is off. Remove the key or set it to `false` to stop new messages without reinstalling hooks. Older versions that do not recognize this key reject the configuration, so remove it before downgrading or sharing the home with those versions. The repository's `.amem/config` cannot set it. The console's Recap panel remains available on demand with either setting.
+
+### Plugin and context delivery
+
 The package includes a local Claude Code plugin: `.claude-plugin/plugin.json` and `hooks/hooks.json`. Install the package as above, then explicitly load its package root in a person's Claude Code session. A checkout can be loaded directly:
 
 ```sh

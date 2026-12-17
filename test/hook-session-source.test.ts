@@ -7,6 +7,7 @@ import { recordContextData } from "../src/hook-record.ts";
 import { HOOK_CONTEXT_BYTES, HOOK_INPUT_BYTES, hookMain, runHook } from "../src/hooks.ts";
 import { normalizeSessionStartInput } from "../src/session-start-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { appendMetrics, captureDropSummary } from "../src/memory/metrics.ts";
 import { seedHookBacklog } from "./fakes/hooks-backlog.ts";
 
@@ -60,6 +61,27 @@ test("resume data contains only the untrusted header after the package instructi
   expect(context(result)).not.toContain(workMarker);
 });
 
+test("#1001 library and CLI show selected cached summaries only for Claude", async () => {
+  const f = fixture(), at = Date.now(), store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+  try {
+    for (const [index, event, session, excerpt] of [
+      [0, "Recap", "one", "older recap"], [1, "Recap", "one", "latest recap"], [2, "Compact", "two", "compact fallback"],
+    ] as const) store.append({ project: f.project, agent: "claude", event, session: captureSessionKey(session), excerpt, at: new Date(at + index).toISOString(), paths: [] });
+    buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+  } finally { store.close(); }
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, records: false }));
+  const input = { source: "startup", session_id: "current", cwd: f.cwd, hook_event_name: "SessionStart" };
+  const receipt = await runHook("SessionStart", input, f.options, { deadlineMs: 2000 });
+  const expected = "Recent session recaps\n- compact fallback\n- latest recap";
+  expect(receipt.output?.systemMessage).toBe(expected);
+  expect(JSON.parse(f.runFunctional("SessionStart", input).stdout.toString()).systemMessage).toBe(expected);
+  for (const host of ["codex", "kimi", "qwen"] as const) {
+    const result = await runHook("SessionStart", input, { ...f.options, sessionStartHost: host }, { deadlineMs: 2000 });
+    expect(context(result)).toContain("latest recap");
+    expect(result.output?.systemMessage).toBeUndefined();
+  }
+});
+
 test("#932 full source screens precede summary fitting for cached and transcript candidates", async () => {
   const f = fixture(), at = new Date().toISOString(), long = "한".repeat(350) + "rejected-suffix";
   const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
@@ -68,7 +90,7 @@ test("#932 full source screens precede summary fitting for cached and transcript
     buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
   } finally { store.close(); }
   // Tighten the policy only after publication so the reader must reject a previously admitted cache source.
-  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["rejected-suffix"] }));
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["rejected-suffix"], showSessionRecap: true }));
   const foreign = join(f.root, "foreign");
   mkdirSync(foreign);
   expect(Bun.spawnSync(["git", "init", "--quiet", foreign], { env: f.env }).exitCode).toBe(0);
@@ -79,7 +101,9 @@ test("#932 full source screens precede summary fitting for cached and transcript
   for (const source of ["startup", "compact", "resume"]) {
     const result = f.runFunctional("SessionStart", { session_id: "current", source, transcript_path: join(f.root, "current.jsonl") });
     expect(result.exitCode).toBe(0);
-    const body = JSON.parse(result.stdout.toString()).hookSpecificOutput.additionalContext as string;
+    const output = JSON.parse(result.stdout.toString());
+    expect(output.systemMessage).toBeUndefined();
+    const body = output.hookSpecificOutput.additionalContext as string;
     expect(body).not.toContain("-hidden");
     expect(body).not.toContain('"event":"Recap"');
     if (source === "resume") expect(recordContextData(body)).toBe(RESUME);

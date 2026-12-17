@@ -17,7 +17,7 @@ export const CONFIG_FILE = "amem.config.json";
 export const REPO_CONFIG_DIR = ".amem";
 export const REPO_CONFIG_FILE = "config";
 const MAX_CONFIG_BYTES = 64 * 1024;
-const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "privateRemotes", "review", "syncPlacement", "decide", "captureExportProjects"] as const;
+const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "showSessionRecap", "privateRemotes", "review", "syncPlacement", "decide", "captureExportProjects"] as const;
 const REPO_KEYS = ["denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "records"] as const;
 
 export interface RecordKindShadowSettings { recordKind?: "off" | "shadow"; endpoint?: string }
@@ -34,6 +34,8 @@ export interface AmemConfig {
   review?: { recheck_days?: number; unused_rendered?: number; unused_days?: number };
   /** Static SessionStart record instruction; absent means enabled. Repository false only narrows. */
   records?: boolean;
+  /** Machine-only opt-in to showing Claude session summaries in the terminal. */
+  showSessionRecap?: boolean;
   /** The memory home, when the file moves it (a pointer file: see `configuredHome`). `AMEM_HOME` still wins. Machine file only. */
   home?: string;
   denyPaths: string[];
@@ -113,9 +115,10 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
       return fail(label, "decide.endpoint must be an HTTP origin at 127.0.0.1 or [::1] with an explicit port");
     out.decide = { ...(recordKind === undefined ? {} : { recordKind }), ...(endpoint === undefined ? {} : { endpoint }) };
   }
-  if (Object.hasOwn(body, "records")) {
-    if (typeof body.records !== "boolean") return fail(label, "records is not a boolean");
-    out.records = body.records;
+  for (const key of ["records", "showSessionRecap"] as const) {
+    if (!Object.hasOwn(body, key)) continue;
+    if (typeof body[key] !== "boolean") return fail(label, `${key} is not a boolean`);
+    out[key] = body[key];
   }
   const briefBytes = countOf(body.briefBytes, "briefBytes", label, 1_000_000); if (briefBytes !== undefined) out.briefBytes = briefBytes;
   const excerptBytes = countOf(body.excerptBytes, "excerptBytes", label, 100_000); if (excerptBytes !== undefined) out.excerptBytes = excerptBytes;
@@ -215,6 +218,7 @@ export function loadAmemConfig(base: string, repoRoot?: string): LoadedConfig {
   if (denyPaths.length > 64) fail(machinePath, "denyPaths and the repository's denyPaths name more than 64 entries together");
   if (piiPatterns.length > 64) fail(machinePath, "piiPatterns and the repository's piiPatterns name more than 64 entries together");
   const config: AmemConfig = { denyPaths, piiPatterns, capture: { ...(machine?.capture ?? {}) } };
+  if (machine?.showSessionRecap !== undefined) config.showSessionRecap = machine.showSessionRecap;
   if (machine?.captureExportProjects !== undefined) config.captureExportProjects = machine.captureExportProjects;
   if (machine?.decide !== undefined) config.decide = { ...machine.decide };
   if (machine?.review !== undefined) config.review = { ...machine.review };
