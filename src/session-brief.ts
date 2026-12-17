@@ -38,7 +38,7 @@ export interface BriefOptions { cwd: string; base?: string; project?: string; ma
   /** Host-only monotonic budget probe. The native hook still owns the hard child deadline. */
   timeRemaining?: () => number;
   /** Host-only parent CLI path: precomputed owned process identity and zero-wait stores. */
-  nativeSession?: { signature: string };
+  nativeSession?: { signature: string; requestRecap?: boolean };
   /** Set only by the SessionStart hook, whose `project` was resolved from this very `cwd`: the repo section then finds its root by `lstat` and spawns no git process. */
   projectFromCwd?: true;
   /** Test seam for the pending-candidate line's clock. */
@@ -107,7 +107,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
     const cwdForConfig = options.cwd, baseForConfig = canonicalPath(options.base ?? memoryHome());
-    const configuredBrief = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config.briefBytes;
+    const { briefBytes: configuredBrief, showSessionRecap } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
     // A caller's explicit budget wins over the default; the person's configured budget can only lower either.
     const maximum = Math.min(options.maxTokens ?? DEFAULT_TOKENS, configuredBrief ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(maximum) || maximum < 1) return result;
@@ -382,7 +382,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     // The parent has charged the instruction and capture-loss notice. Each prepared
     // line includes its leading newline. Work/repo reasons can grow the header later.
     const summaryRoom = () => maximum - Buffer.byteLength([header(coverage, reasons), ...notices()].join("\n"));
-    const fitNewest = async (row: PreparedSummary): Promise<PreparedCapture | undefined> => {
+    const fitNewest = async (row: PreparedSummary): Promise<PreparedSummary | undefined> => {
       if (row.partial) coverage.capture = "partial";
       const lineBytes = row.size - 1;
       let bound = Math.min(RECORD_BYTES, summaryRoom() - 1);
@@ -396,7 +396,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (data === row.data) return row;
       if (!await screen(data)) return;
       const fitted = prepare({ data, partial: true });
-      if (fitted.size - 1 <= bound) return fitted;
+      if (fitted.size - 1 <= bound) return { ...fitted, data, sourceText: row.sourceText };
     };
     let reservedSummary = newest && nativeCache ? await fitNewest(newest)
       : newest && newest.size - 1 <= RECORD_BYTES && newest.size <= remaining ? newest : undefined;
@@ -619,6 +619,25 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };
+      // Only project final rows, after refitting and late removals. A failed display
+      // must not replace an already computed brief with the unavailable fallback.
+      if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap && options.timeRemaining!() > 5) {
+        try {
+          const excerpts: string[] = [];
+          let otherSession = false;
+          for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
+            if (!row || !lines.includes(row.line)) continue;
+            const data = row.data as { excerpt: string; source?: string };
+            // Older displayText projections may end mid-grapheme. Only shorten
+            // an existing excerpt, never substitute the unfitted source.
+            const fitted = row === reservedSummary ? data : fitSummaryProjection(data, row.sourceText, row.size - 1) as typeof data | undefined;
+            if (!fitted || !data.excerpt.startsWith(fitted.excerpt) || !fitted.excerpt.trim()) continue;
+            excerpts.push(fitted.excerpt);
+            otherSession ||= data.source === "other session history";
+          }
+          if (excerpts.length) result.recap = { excerpts, otherSession };
+        } catch { /* Optional projection only. */ }
+      }
     }
   } catch { result = unavailable(); }
   finally {

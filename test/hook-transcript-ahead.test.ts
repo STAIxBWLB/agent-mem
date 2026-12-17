@@ -157,6 +157,25 @@ test("#931 compact selects the late current Recap once without advancing the cur
   expect(f.rows().filter(row => row.excerpt === "latest current recap")).toHaveLength(1);
 });
 
+test("#1001 compact shows the late current recap or labels a fallback from another session", () => {
+  const f = fixture();
+  writeFileSync(f.file, f.compact);
+  f.hook("Stop");
+  const before = readFileSync(f.cursor);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  const start = () => JSON.parse(f.runFunctional("SessionStart", { ...f.payload, source: "compact" }).stdout.toString());
+  expect(start().systemMessage).toBeUndefined();
+  writeFileSync(join(f.root, "other.jsonl"), f.recap("different session", { sessionId: "other" }));
+  expect(start().systemMessage).toBe("Other session history\n- different session");
+  appendFileSync(f.file, f.recap("current\r\ntext <private>hidden</private>"));
+  const output = start();
+  expect(output.systemMessage).toBe("Current session recap\n- current  text");
+  expect(output.hookSpecificOutput.additionalContext).not.toContain("different session");
+  expect(JSON.stringify(output)).not.toContain("hidden");
+  expect(readFileSync(f.cursor).equals(before)).toBe(true);
+  expect(f.rows().some(row => row.event === "Recap")).toBe(false);
+});
+
 test("#931 compact never substitutes cached history when the current transcript is unsafe or absent", () => {
   const f = fixture();
   writeFileSync(f.file, f.recap("old cached history"));

@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Added
+
+- Claude Code can show recent session summaries at startup and after compaction. Set `"showSessionRecap": true` in the memory home's `amem.config.json` to opt in. The hook stays silent by default and adds no second copy to model context. Refs #1001.
+
 ## 0.62.6
 
 ### Changed

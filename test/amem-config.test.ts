@@ -39,6 +39,20 @@ test("the configuration loads from the memory home, and a missing file is no pol
   expect(source.machine).toBe(join(r.base, CONFIG_FILE));
 });
 
+test("#1001 showSessionRecap requires an explicit machine boolean", () => {
+  expect(loadAmemConfig(rig().base).config.showSessionRecap).toBeUndefined();
+  for (const value of [true, false]) {
+    const r = rig({ showSessionRecap: value });
+    expect(loadAmemConfig(r.base, r.cwd).config.showSessionRecap).toBe(value);
+    r.repoConfig({ showSessionRecap: !value });
+    expect(() => loadAmemConfig(r.base, r.cwd)).toThrow('unknown key "showSessionRecap"');
+  }
+  for (const value of [null, "true", 1]) {
+    const r = rig({ showSessionRecap: value });
+    expect(() => loadAmemConfig(r.base)).toThrow("showSessionRecap is not a boolean");
+  }
+});
+
 test("a malformed configuration is an error that names the file, never a silent default", () => {
   const bad: unknown[] = ["[]", { denyPaths: "x" }, { piiPatterns: [1] }, { denyPaths: ["a\nb"] }, { denyPaths: Array.from({ length: 65 }, (_, i) => `p${i}`) }, { briefBytes: 0 },
     { briefBytes: 1.5 }, { excerptBytes: -1 }, { surprise: true }, { capture: { capMb: 0 } }, { capture: { unknown: 1 } }, { home: "relative/path" }];

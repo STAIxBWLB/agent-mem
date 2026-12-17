@@ -1,12 +1,16 @@
 import { test, expect } from "bun:test";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { styleText } from "node:util";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { RECORD_INSTRUCTION, recordContextData } from "../src/hook-record.ts";
 import { appendMetrics, readMetrics } from "../src/memory/metrics.ts";
 import { hookFixture, recapDeadlineProbe } from "./fakes/hooks-fixture.ts";
+import { HOOK_OUTPUT_BYTES } from "../src/hook-contract.ts";
+import { repoConfigPath } from "../src/memory/config.ts";
+import { withSessionRecap } from "../src/session-recap.ts";
 
 function hasSystemMessage(value: unknown): boolean {
   if (!value || typeof value !== "object") return false;
@@ -25,6 +29,67 @@ test("normal SessionStart hook emits only additionalContext and stays silent on 
     expect(typeof output.hookSpecificOutput?.additionalContext).toBe("string");
     expect(output.hookSpecificOutput.additionalContext.length).toBeGreaterThan(0);
     expect(hasSystemMessage(output)).toBe(false);
+  } finally { f.close(); }
+});
+
+test("#1001 the optional display is bounded, plain text and safe to discard", async () => {
+  const context = "model context", policy = { screen: async () => true };
+  const plain = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } as const;
+  const render = (excerpts: string[], deadline = Infinity, allow = async () => true, model = context) =>
+    withSessionRecap({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: model } },
+      { rows: { excerpts, otherSession: false }, source: "startup", policy }, deadline, allow);
+  const red = styleText("red", "example", { validateStream: false });
+  expect(red).not.toBe("example");
+  expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
+  for (const rows of [[], ["  "], ["one", "two", "three", "four"], ["한".repeat(161)], Array(3).fill("a".repeat(400))])
+    expect(await render(rows)).toEqual(plain);
+  expect(await render(["valid"], 0)).toEqual(plain);
+  expect(await render(["valid"], Infinity, async () => { throw Error("screen unavailable"); })).toEqual(plain);
+  const nearLimit = "a".repeat(HOOK_OUTPUT_BYTES - 100);
+  expect(await render(["b".repeat(200)], Infinity, undefined, nearLimit))
+    .toEqual({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: nearLimit } });
+});
+
+test("#1001 the only opt-in change is a screened user message with the fitted excerpt", () => {
+  const f = hookFixture();
+  try {
+    const cfg = join(f.base, "amem.config.json"), current = join(f.root, "new.jsonl");
+    const text = "안녕👍🏿".repeat(90);
+    writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
+      type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: text,
+    }) + "\n");
+    const start = (source = "startup") => f.runFunctional("SessionStart", { source, session_id: "new", transcript_path: current });
+    const plain = start().stdout.toString();
+    const baseline = JSON.parse(plain);
+    expect(hasSystemMessage(baseline)).toBe(false);
+    const context = baseline.hookSpecificOutput.additionalContext as string;
+    const excerpt = JSON.parse(context.split("\n").at(-1)!).data.excerpt as string;
+    expect(excerpt.length).toBeGreaterThan(0);
+    expect(excerpt.length).toBeLessThan(text.length);
+    expect(text.startsWith(excerpt)).toBe(true);
+    expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
+    mkdirSync(join(f.cwd, ".amem"), { recursive: true });
+    writeFileSync(repoConfigPath(f.cwd), JSON.stringify({ showSessionRecap: true }));
+    expect(start().stdout.length).toBe(0); // invalid repository policy fails closed
+    unlinkSync(repoConfigPath(f.cwd));
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true }));
+    const enabled = start();
+    expect(enabled.exitCode).toBe(0);
+    expect(enabled.stderr.length).toBe(0);
+    expect(enabled.stdout.length).toBeLessThanOrEqual(HOOK_OUTPUT_BYTES);
+    const { systemMessage, ...rest } = JSON.parse(enabled.stdout.toString());
+    expect(rest).toEqual(baseline);
+    expect(systemMessage).toBe("Recent session recaps\n- " + excerpt);
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true, briefBytes: 680 }));
+    const limited = JSON.parse(start().stdout.toString());
+    expect(limited.hookSpecificOutput.additionalContext).not.toContain('"event":"Recap"');
+    expect(limited.systemMessage).toBeUndefined();
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true }));
+    for (const source of ["resume", "clear", "other"]) expect(JSON.parse(start(source).stdout.toString()).systemMessage).toBeUndefined();
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true, piiPatterns: ["Recent session recaps"] }));
+    expect(start().stdout.toString()).toBe(plain);
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: false }));
+    expect(start().stdout.toString()).toBe(plain);
   } finally { f.close(); }
 });
 
