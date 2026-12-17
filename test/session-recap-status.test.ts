@@ -90,20 +90,21 @@ test("#1016 SessionStart metrics count the returned recap bullets, never text, p
   expect(bulletsOf(shown.output?.systemMessage)).toBe(2);   // distinct sessions: each summary keeps its own bullet
   expect(last().recapShown).toBe(2);
   // The CLI entry point records exactly one sample with the count of what it printed.
+  const startupId = "functional-session", resumeId = "functional-resume";
   let functional: { systemMessage?: string } = {};
-  const printed = await sampleOf(() => { functional = JSON.parse(functionalRun({ ...input, session_id: "functional-session" }).stdout.toString()); });
+  const printed = await sampleOf(() => { functional = JSON.parse(functionalRun({ ...input, session_id: startupId }).stdout.toString()); });
   expect(bulletsOf(functional.systemMessage)).toBeGreaterThan(0);
   expect(printed.recapShown).toBe(bulletsOf(functional.systemMessage));
   // Nothing displayed means 0: a host that does not request a display, a resumed session, and a refused context.
   expect((await sampleOf(() => runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 }))).recapShown).toBe(0);
   expect((await sampleOf(() => runHook("SessionStart", { ...input, source: "resume" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 }))).recapShown).toBe(0);
-  expect((await sampleOf(() => functionalRun({ ...input, source: "resume", session_id: "functional-resume" }))).recapShown).toBe(0);
+  expect((await sampleOf(() => functionalRun({ ...input, source: "resume", session_id: resumeId }))).recapShown).toBe(0);
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, piiPatterns: ["Untrusted"] }));
   expect((await sampleOf(() => runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 }))).recapShown).toBe(0);
   // Other events carry no recap field.
   await runHook("Stop", { session_id: "current-session-id", cwd: f.cwd, hook_event_name: "Stop" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).not.toHaveProperty("recapShown");
   const text = readFileSync(join(f.base, "metrics.jsonl"), "utf8");
-  for (const leak of ["SECRET_RECAP", "current-session-id", f.cwd, f.root]) expect(text).not.toContain(leak);
+  for (const leak of ["SECRET_RECAP", input.session_id, startupId, resumeId, f.cwd, f.root]) expect(text).not.toContain(leak);
   for (const sample of hooks()) if ("recapShown" in sample) expect(Number.isSafeInteger(sample.recapShown) && sample.recapShown! >= 0).toBe(true);
 });
