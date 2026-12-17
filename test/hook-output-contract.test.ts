@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { styleText } from "node:util";
-import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { buildCaptureBriefCache, recapDisplayExcerpt } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { RECORD_INSTRUCTION, recordContextData } from "../src/hook-record.ts";
@@ -41,6 +41,8 @@ test("#1001 the optional display is bounded, plain text and safe to discard", as
   const red = styleText("red", "example", { validateStream: false });
   expect(red).not.toBe("example");
   expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
+  // Keep the family emoji's ZWJs and the Persian ZWNJ, but flatten the zero-width space.
+  expect(await render(["👨‍👩‍👧​می‌روم"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- 👨‍👩‍👧 می‌روم" });
   for (const rows of [[], ["  "], ["one", "two", "three", "four"], ["한".repeat(161)], Array(3).fill("a".repeat(400))])
     expect(await render(rows)).toEqual(plain);
   expect(await render(["valid"], 0)).toEqual(plain);
@@ -50,11 +52,22 @@ test("#1001 the optional display is bounded, plain text and safe to discard", as
     .toEqual({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: nearLimit } });
 });
 
+test("#1001 joined graphemes must fit both the retained model prefix and the display byte cap", () => {
+  const family = "👨‍👩‍👧", flat = "👨 👩 👧";
+  expect(recapDisplayExcerpt("ok " + family + " hidden", "ok 👨 👩", "Recap")).toBe("ok ");
+  expect(recapDisplayExcerpt("ok " + family + " hidden", "ok " + flat, "Recap")).toBe("ok " + family);
+  for (const [event, cap] of [["Recap", 480], ["Compact", 240]] as const) {
+    const exact = "x".repeat(cap - Buffer.byteLength(family));
+    expect(recapDisplayExcerpt(exact + family, exact + flat, event)).toBe(exact + family);
+    expect(recapDisplayExcerpt("x" + exact + family, "x" + exact + flat, event)).toBe("x" + exact);
+  }
+});
+
 test("#1001 the only opt-in change is a screened user message with the fitted excerpt", () => {
   const f = hookFixture();
   try {
     const cfg = join(f.base, "amem.config.json"), current = join(f.root, "new.jsonl");
-    const text = "안녕👍🏿".repeat(90);
+    const text = "👨‍👩‍👧 hello " + "안녕👍🏿".repeat(90);
     writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
       type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: text,
     }) + "\n");
@@ -66,7 +79,8 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
     const excerpt = JSON.parse(context.split("\n").at(-1)!).data.excerpt as string;
     expect(excerpt.length).toBeGreaterThan(0);
     expect(excerpt.length).toBeLessThan(text.length);
-    expect(text.startsWith(excerpt)).toBe(true);
+    expect(excerpt).toStartWith("👨 👩 👧 ");
+    expect(text.replace(/\p{Join_Control}/gu, " ").startsWith(excerpt)).toBe(true);
     expect(Buffer.byteLength(context)).toBeLessThanOrEqual(1200);
     mkdirSync(join(f.cwd, ".amem"), { recursive: true });
     writeFileSync(repoConfigPath(f.cwd), JSON.stringify({ showSessionRecap: true }));
@@ -79,7 +93,7 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
     expect(enabled.stdout.length).toBeLessThanOrEqual(HOOK_OUTPUT_BYTES);
     const { systemMessage, ...rest } = JSON.parse(enabled.stdout.toString());
     expect(rest).toEqual(baseline);
-    expect(systemMessage).toBe("Recent session recaps\n- " + excerpt);
+    expect(systemMessage).toBe("Recent session recaps\n- " + excerpt.replace("👨 👩 👧", "👨‍👩‍👧"));
     writeFileSync(cfg, JSON.stringify({ showSessionRecap: true, briefBytes: 680 }));
     const limited = JSON.parse(start().stdout.toString());
     expect(limited.hookSpecificOutput.additionalContext).not.toContain('"event":"Recap"');

@@ -7,7 +7,7 @@ import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
 import { curatedProfileBinding } from "./memory/curated-cache-state.ts";
-import { captureDisplay, captureLine, displayText, fitSummaryProjection, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
+import { captureDisplay, captureLine, displayText, fitSummaryProjection, recapDisplayExcerpt, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
 import { readWorkBrief, workLogSegments, workPolicyRevision } from "./brief-work.ts";
 import { assertFormatFloor, FormatFloorError } from "./memory/formats.ts";
 import { collectBindingReads } from "./memory/binding-read-set.ts";
@@ -304,6 +304,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       captureFailed = true;
     }
     const compact = options.transcript?.source === "compact";
+    let compactFallback = false;
     const deferred = "capture history deferred for current session";
     if (compact) {
       // Only a verified current tail can establish freshness after compaction.
@@ -350,6 +351,9 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           ? await (await import("./hook-transcript-ahead.ts")).readCurrentTranscriptTail({
             ...options.transcript, cwd, base, policy: options.policy, screen, due: () => remainingRead() <= 0,
           }).catch(() => undefined) : undefined;
+        // Compact cleared cached summaries above. The whole selection is either
+        // the verified current recap or sibling history, never a mix of both.
+        compactFallback = compact && !current;
         const recaps = current ? [current] : await readSiblingRecapTails({ transcript_path: options.transcript.path, session_id: options.transcript.sessionId }, {
           cwd, base, policy: options.policy, timeRemaining: remainingRead, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
@@ -361,7 +365,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           const recap = recaps[index]!;
           if (known.has(`${recap.session}:${recap.at}`)) { verified.set(recap.session, recap.at); continue; }
           const excerpt = displayText(recap.excerpt, 480);
-          const source = compact && !current ? "other session history" : "transcript-tail";
+          const source = compactFallback ? "other session history" : "transcript-tail";
           const shown = { data: { event: "Recap", at: recap.at, excerpt: excerpt.text, source }, partial: excerpt.partial };
           if (!await screen(shown.data)) { coverage.capture = "partial"; continue; }
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
@@ -624,18 +628,17 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap && options.timeRemaining!() > 5) {
         try {
           const excerpts: string[] = [];
-          let otherSession = false;
           for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
             if (!row || !lines.includes(row.line)) continue;
-            const data = row.data as { excerpt: string; source?: string };
+            const data = row.data as { excerpt: string; event: string };
             // Older displayText projections may end mid-grapheme. Only shorten
             // an existing excerpt, never substitute the unfitted source.
             const fitted = row === reservedSummary ? data : fitSummaryProjection(data, row.sourceText, row.size - 1) as typeof data | undefined;
             if (!fitted || !data.excerpt.startsWith(fitted.excerpt) || !fitted.excerpt.trim()) continue;
-            excerpts.push(fitted.excerpt);
-            otherSession ||= data.source === "other session history";
+            const excerpt = recapDisplayExcerpt(row.sourceText, fitted.excerpt, data.event);
+            if (excerpt.trim()) excerpts.push(excerpt);
           }
-          if (excerpts.length) result.recap = { excerpts, otherSession };
+          if (excerpts.length) result.recap = { excerpts, otherSession: compactFallback };
         } catch { /* Optional projection only. */ }
       }
     }

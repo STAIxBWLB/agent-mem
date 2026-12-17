@@ -1,4 +1,5 @@
 import { stripVTControlCharacters } from "node:util";
+import { flattenRecapControls } from "./brief-capture.ts";
 import type { BriefResult } from "./brief-result.ts";
 import { HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
 import type { MemoryPolicy } from "./memory/policy.ts";
@@ -25,7 +26,7 @@ export async function withSessionRecap(
     const title = rows.otherSession ? "Other session history" : source === "compact" ? "Current session recap" : "Recent session recaps";
     const lines = [title];
     for (const excerpt of rows.excerpts) {
-      const text = stripVTControlCharacters(excerpt).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").trim();
+      const text = flattenRecapControls(stripVTControlCharacters(excerpt)).trim();
       if (!text || Buffer.byteLength(text) > 480) return output;
       lines.push("- " + text);
     }
