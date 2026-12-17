@@ -386,9 +386,10 @@ function claimOwned(base: string, name: string, file: OwnedFile): OwnedFile | un
   return owns(owned) ? owned : undefined;
 }
 /** `unknown`: a valid envelope (cwd, nonce, scope) under an unknown or newer schema. It stays pending until the TTL, never read as corrupt. */
-/** #1014: [receipt, ...pre-#1014 receipts]; a summary's receipt is its identity, not its envelope. */
-const receipts = ({ value, bytes }: { value: Record; bytes: string | Uint8Array }): [string, ...string[]] =>
-  TRANSCRIPT_CAPTURE_EVENTS.includes(value.capture.event) ? [hash(JSON.stringify([value.format, value.nonce])), hash(bytes)] : [hash(bytes)];
+/** #1014: one receipt for publish, drain and replay; a summary's is its identity, not its envelope. */
+function drainReceipt(record: { value: Record; bytes: string | Uint8Array }): string {
+  return TRANSCRIPT_CAPTURE_EVENTS.includes(record.value.capture.event) ? hash(JSON.stringify([record.value.format, record.value.nonce])) : hash(record.bytes);
+}
 
 function decoded(file: OwnedFile): { value: Record; bytes: Buffer; unknown?: true } | undefined {
   if (file.initial.size > RECORD_BYTES) return undefined; // Positively oversized: do not materialize its body.
@@ -814,7 +815,7 @@ function publishCapture(event: string, capture: NormalizedCaptureFields, options
           if (existing.initial.size !== incomingBytes) continue;
           const held = Buffer.alloc(incomingBytes);
           if (readSync(existing.fd, held, 0, held.length, 0) === held.length && owns(existing) && held.equals(Buffer.from(bytes))) {
-            return { name, cwd, receipt: receipts({ value: record, bytes })[0], backlog: true, duplicate: true, ...(capacity ? { deferred: true as const } : {}) };
+            return { name, cwd, receipt: drainReceipt({ value: record, bytes }), backlog: true, duplicate: true, ...(capacity ? { deferred: true as const } : {}) };
           }
         } catch { /* Changed or unavailable evidence is not acknowledgement. */ }
         finally { if (existing) closeSync(existing.fd); }
@@ -875,7 +876,7 @@ function publishCapture(event: string, capture: NormalizedCaptureFields, options
     try { if (created && ownsWriting(created)) rmSync(temporary); }
     finally { if (fd !== undefined) closeSync(fd); }
   }
-  return { name, cwd, receipt: receipts({ value: record, bytes })[0], ...(deferred ? { deferred: true as const } : {}), ...(backlog ? { backlog: true as const } : {}) };
+  return { name, cwd, receipt: drainReceipt({ value: record, bytes }), ...(deferred ? { deferred: true as const } : {}), ...(backlog ? { backlog: true as const } : {}) };
 }
 
 export function hookCapturePending(base: string, name: string): boolean {
@@ -889,7 +890,7 @@ export function hookCapturePending(base: string, name: string): boolean {
 
 /** `session` (a captureSessionKey) lets a repository cwd's hook attribute that session's non-project rows to its project (#385 route A). */
 export async function drainHookCaptures(options: Options & { project: string; expectedScope?: string; current?: string; timeRemaining?: () => number; replayBudget?: HookReplayBudget; session?: string },
-  append: (input: CaptureInput, ...receipts: [string, ...string[]]) => CaptureAppend): Promise<{ captured: string[]; blocked: number }> {
+  append: (input: CaptureInput, receipt: string) => CaptureAppend): Promise<{ captured: string[]; blocked: number }> {
   const budget = options.replayBudget ?? hookReplayBudget();
   if (!Number.isSafeInteger(budget.files) || budget.files < 0 || budget.files > HOOK_REPLAY_MAX_FILES
     || !Number.isSafeInteger(budget.bytes) || budget.bytes < 0 || budget.bytes > HOOK_REPLAY_MAX_BYTES
@@ -979,7 +980,7 @@ export async function drainHookCaptures(options: Options & { project: string; ex
       if (!await policy.screen(value) || !await policy.screen(input)) { retireClaim(base, claim, true); blocked++; continue; }
       if (!owns(claim) || hookCaptureScope(cwd, base) !== stamp || foreignCwd !== undefined && hookCaptureScope(foreignCwd, base) !== value.scope || value.scope === legacyStamp && captureScope(cwd, base, false, undefined, true) !== legacyStamp) { blocked++; continue; }
       try {
-        append(input, ...receipts(record));
+        append(input, drainReceipt(record));
       }
       catch (error) {
         if (!(error instanceof RecordNormalizationRefusal) || input.event !== "Record") throw error;
@@ -1002,7 +1003,7 @@ export const hookSpoolReplayInternals = {
   openOwned: (file: string) => openOwned(file),
   owns: (file: OwnedFile) => owns(file),
   decoded: (file: OwnedFile) => decoded(file),
-  receipts,
+  drainReceipt,
   belowFloor: (base: string) => belowFloor(base),
   retireRecordPolicy: (base: string, file: OwnedFile) => retireRecordPolicy(base, file),
   /** Claim under a caller-chosen deterministic suffix (#217 decision B: hash(plan digest, publication)), never a random one. */

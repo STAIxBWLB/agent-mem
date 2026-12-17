@@ -110,9 +110,9 @@ if (import.meta.main) {
       // #385 route A: attribute this session's non-project rows. ponytail: a non-project cwd's own hook still drains its own rows
       // under that directory's fallback key (memory@..., tmp@...), which files them in a junk project; known limit, upgrade: defer them to route A.
       let committed = false;
-      const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, receipt, ...priorReceipts) => {
+      const drained = await drainHookCaptures({ ...options, cwd, base, project, expectedScope, timeRemaining: remaining, replayBudget: budget, session }, (input, receipt) => {
         store ??= new CaptureStore({ memoryDir: base, project, busyTimeoutMs: 0, cwd });
-        const appended = store!.append(input, { receipt, priorReceipts });
+        const appended = store!.append(input, { receipt });
         committed ||= "id" in appended;
         drain({ drained: ++drainedCount }); // DB commit or durable capture-spool acknowledgement, as in the existing contract.
         return appended;

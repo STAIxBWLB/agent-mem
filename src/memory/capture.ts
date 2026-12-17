@@ -120,8 +120,6 @@ export interface CaptureOutsideCount {
 export interface CaptureAppendOptions {
   /** Opaque stable source receipt for deterministic transcript replay. Requires an explicit source timestamp. */
   receipt?: string;
-  /** #1014: receipts an earlier amem stored this same capture under; a row under any of them answers `already`. */
-  priorReceipts?: readonly string[];
 }
 export type CaptureAppend = { id: number; already?: true } | { spooled: true };
 
@@ -477,8 +475,8 @@ export class CaptureStore {
     const str = (v: unknown, max: number) => typeof v === "string" && v.length > 0 && v.length <= max;
     if (!str(input.project, 400) || !str(input.agent, 64) || !str(input.event, 64)) throw new Error("capture rows need a project, an agent and an event");
     if (input.at !== undefined && (typeof input.at !== "string" || !Number.isFinite(Date.parse(input.at)))) throw new Error("capture row time must be a parseable time string");
-    const receipt = options.receipt, priors = receipt === undefined ? [] : options.priorReceipts ?? [];
-    if ([receipt, ...priors].some(r => r !== undefined && (typeof r !== "string" || !/^[a-f0-9]{64}$/.test(r) || input.at === undefined))) throw new Error("capture receipt needs a stable time and a 64-hex digest");
+    const receipt = options.receipt;
+    if (receipt !== undefined && (typeof receipt !== "string" || !/^[a-f0-9]{64}$/.test(receipt) || input.at === undefined)) throw new Error("capture receipt needs a stable time and a 64-hex digest");
     const row = this.normalize(input);
     // Pending hook Records must stay whole when caps or screening change before replay.
     // Check before receipt derivation or any spool/DB write; drainers retire this policy refusal whole.
@@ -488,7 +486,6 @@ export class CaptureStore {
     // Reuse the immutable spool format and its existing unique index: a crash between capture and cursor
     // advance replays exactly the same screened line, whether first written directly or under contention.
     const spoolId = receipt === undefined ? null : createHash("sha256").update(this.spoolLine(row, receipt)).digest("hex");
-    // ponytail: a contended append spools under `receipt` only, so a prior-receipt row is not seen; upgrade is carrying priors in the spool line.
     if (this.contended) {
       this.spool(row, receipt);
       return { spooled: true };
@@ -497,10 +494,6 @@ export class CaptureStore {
       this.drain(); // replay earlier spooled rows first, so row ids stay in hook order
       // The row and its running byte count commit or roll back together: a lock after the INSERT cannot spool a duplicate.
       const result = this.db.transaction((): CaptureAppend => {
-        for (const r of priors) {
-          const found = this.db.query("SELECT id FROM rows WHERE spool_id = ?").get(createHash("sha256").update(this.spoolLine(row, r)).digest("hex")) as { id: number } | null;
-          if (found) return { id: found.id, already: true };
-        }
         const id = this.insertRow(row, spoolId);
         if (id !== undefined) return { id };
         const prior = this.db.query("SELECT id FROM rows WHERE spool_id = ?").get(spoolId) as { id: number } | null;

@@ -3,7 +3,9 @@ import { Database } from "bun:sqlite";
 import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
 import { HOOK_TRANSCRIPT_BYTES as cap, scanHookTranscriptTail } from "../src/hook-transcript.ts";
 import { isHookTranscriptProgress } from "../src/hook-contract.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
@@ -127,6 +129,36 @@ test("#1014 a lost ahead mark lets forward republish the same Recap and Compact 
   const rows = f.rows();
   expect(rows.filter(row => row.excerpt === "ahead then forward")).toHaveLength(1);
   expect(rows.filter(row => row.excerpt === "cached compact")).toHaveLength(1);
+});
+
+test("#1014 forward republishes both marked lines from another scope without adding rows", async () => {
+  const f = fixture(), sub = join(f.cwd, "sub");
+  mkdirSync(sub);
+  const data = pad(3 * cap) + f.compact + f.recap("same line, different scope");
+  writeFileSync(f.file, data);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const drain = (cwd: string) => drainHookCaptures({ base: f.base, project: f.project, cwd },
+    (input, receipt) => store.append(input, { receipt }));
+  try {
+    await f.scan();
+    expect((await drain(f.cwd)).captured).toHaveLength(2);
+    const ahead = store.rows();
+    expect(ahead.map(row => row.event).sort()).toEqual(["Compact", "Recap"]);
+    await f.scan({ finishSummaries: false });
+    expect((await f.scan({ finishSummaries: false }))?.offset).toBe(3 * cap);
+    expect(f.marks()).toHaveLength(2);
+    expect(hookCaptureScope(sub, f.base)).not.toBe(hookCaptureScope(f.cwd, f.base));
+    // Leave both marks intact. Only the forward pass can publish from this directory.
+    const published: string[] = [];
+    const progress = await scanHookTranscriptTail({ ...f.payload, cwd: sub }, {
+      base: f.base, cwd: sub, deadline: performance.now() + 2000,
+      onPublication: async pending => { published.push(pending.name); },
+    });
+    expect(progress?.offset).toBe(Buffer.byteLength(data));
+    expect(published).toHaveLength(2);
+    expect((await drain(sub)).captured.sort()).toEqual(published.sort());
+    expect(store.rows()).toEqual(ahead);
+  } finally { store.close(); }
 });
 
 test("#931 a full ledger, replay pressure and expired work defer only lookahead with numeric reasons", async () => {

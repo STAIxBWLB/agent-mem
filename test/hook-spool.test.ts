@@ -173,23 +173,6 @@ test("one transcript summary staged under two envelopes stores one row through d
   } finally { reader.close(); }
 });
 
-test("a summary a pre-#1014 amem stored is not stored again when the same publication drains after the upgrade (#1014)", async () => {
-  const f = fixture(), dir = join(f.base, "hook-spool"), session = captureSessionKey("recap-1014-upgrade");
-  const published = await stageTranscriptCapture({ agent: "claude", event: "Recap", at: new Date().toISOString(), session, excerpt: "stored before the upgrade" }, f.options);
-  const name = readdirSync(dir).find(entry => /^hook-.*\.json$/.test(entry))!, bytes = readFileSync(join(dir, name));
-  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
-  try {
-    // The 0.62.7 drainer appended under the whole-record byte hash and acknowledged the publication.
-    await drainHookCaptures({ ...f.options, project: f.project }, (input, receipt, ...prior) => { expect(prior).toHaveLength(1); expect(receipt).toBe(published!.receipt); return store.append(input, { receipt: prior[0]! }); });
-    expect(f.pending()).toEqual([]);
-    // A replaced transcript re-publishes the same bytes; the upgraded drainer must find the older row.
-    writeFileSync(join(dir, name), bytes);
-    await drainHookCaptures({ ...f.options, project: f.project }, (input, receipt, ...priorReceipts) => store.append(input, { receipt, priorReceipts }));
-    expect(f.pending()).toEqual([]);
-    expect(store.rows().filter(row => row.event === "Recap")).toHaveLength(1);
-  } finally { store.close(); }
-});
-
 test("foreign cwd and changed physical cwd cannot attach a retained event to a new project", async () => {
   const f = fixture(), foreign = join(f.root, "foreign"); mkdirSync(foreign);
   expect(await stageHookCapture("PostToolUse", { cwd: foreign, prompt: "foreign" }, f.options)).toBeUndefined();
