@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { drainHookCaptures, hookCapturePending, hookCaptureScope, quarantineHookScope, stageHookCapture, stageTranscriptCapture, validateHookContextInput } from "../src/hook-spool.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { normalizeCaptureFields, type NormalizedCaptureFields } from "../src/memory/capture-input.ts";
+import { captureSessionKey, normalizeCaptureFields, type NormalizedCaptureFields } from "../src/memory/capture-input.ts";
+import { applyHookSpoolReplay, planHookSpoolReplay } from "../src/hook-spool-replay.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { HOOK_INPUT_BYTES } from "../src/hook-contract.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
@@ -144,21 +145,32 @@ test("a committed capture with lost acknowledgement retries its stable receipt e
   } finally { store.close(); }
 });
 
-test("one transcript summary staged under two envelopes drains to one row; tool events keep per-envelope receipts (#1014)", async () => {
+test("one transcript summary staged under two envelopes stores one row through drain and replay; tool events keep per-envelope receipts (#1014)", async () => {
   const f = fixture(), sub = join(f.cwd, "sub"); mkdirSync(sub);
-  const recap = { agent: "claude", event: "Recap", at: "2026-12-01T00:00:00.000Z", session: "s".repeat(16), excerpt: "same recap from two envelopes" };
+  const session = captureSessionKey("recap-1014");
+  const recap = { agent: "claude", event: "Recap", at: new Date().toISOString(), session, excerpt: "same recap from two envelopes" };
   const outer = await stageTranscriptCapture(recap, f.options), inner = await stageTranscriptCapture(recap, { ...f.options, cwd: sub });
   expect(outer).toBeDefined(); expect(inner).toBeDefined(); expect(inner!.name).not.toBe(outer!.name);
+  // Publication returns the receipt drain and replay append with, so ingest can match its own staged rows.
+  expect(inner!.receipt).toBe(outer!.receipt);
   const tool = { cwd: f.cwd, prompt: "same tool event from two envelopes" };
-  expect(await stageHookCapture("PostToolUse", tool, f.options)).toBeDefined();
-  expect(await stageHookCapture("PostToolUse", { ...tool, cwd: sub }, { ...f.options, cwd: sub })).toBeDefined();
-  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const toolOuter = await stageHookCapture("PostToolUse", tool, f.options), toolInner = await stageHookCapture("PostToolUse", { ...tool, cwd: sub }, { ...f.options, cwd: sub });
+  expect(toolOuter!.receipt).not.toBe(toolInner!.receipt);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project }), appended: string[] = [];
   try {
-    for (const cwd of [f.cwd, sub]) await drainHookCaptures({ ...f.options, cwd, project: f.project }, (input, receipt) => store.append(input, { receipt }));
-    expect(f.pending()).toEqual([]);
-    expect(store.rows().filter(row => row.event === "Recap")).toHaveLength(1);
-    expect(store.rows().filter(row => row.event === "PostToolUse")).toHaveLength(2);
+    await drainHookCaptures({ ...f.options, project: f.project }, (input, receipt) => { appended.push(receipt); return store.append(input, { receipt }); });
+    expect(appended.sort()).toEqual([outer!.receipt, toolOuter!.receipt].sort());
   } finally { store.close(); }
+  // The other envelope goes through manual replay, which must reuse the same receipt.
+  const replayed = await applyHookSpoolReplay({ base: f.base, plan: await planHookSpoolReplay({ base: f.base }) });
+  expect(replayed.applied + replayed.spooled).toBe(2);
+  expect(f.pending()).toEqual([]);
+  const reader = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    const rows = reader.rows();
+    expect(rows.filter(row => row.event === "Recap").map(row => row.session)).toEqual([session]);
+    expect(rows.filter(row => row.event === "PostToolUse")).toHaveLength(2);
+  } finally { reader.close(); }
 });
 
 test("foreign cwd and changed physical cwd cannot attach a retained event to a new project", async () => {

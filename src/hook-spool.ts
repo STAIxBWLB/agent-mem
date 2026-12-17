@@ -386,8 +386,8 @@ function claimOwned(base: string, name: string, file: OwnedFile): OwnedFile | un
   return owns(owned) ? owned : undefined;
 }
 /** `unknown`: a valid envelope (cwd, nonce, scope) under an unknown or newer schema. It stays pending until the TTL, never read as corrupt. */
-/** #1014: a transcript summary's receipt is its publication identity, so one capture staged under two cwd/scope/root envelopes stores one row. */
-function drainReceipt(record: { value: Record; bytes: Buffer }): string {
+/** #1014: one receipt for publish, drain and replay; a summary's is its identity, not its envelope. */
+function drainReceipt(record: { value: Record; bytes: string | Uint8Array }): string {
   return TRANSCRIPT_CAPTURE_EVENTS.includes(record.value.capture.event) ? hash(JSON.stringify([record.value.format, record.value.nonce])) : hash(record.bytes);
 }
 
@@ -815,7 +815,7 @@ function publishCapture(event: string, capture: NormalizedCaptureFields, options
           if (existing.initial.size !== incomingBytes) continue;
           const held = Buffer.alloc(incomingBytes);
           if (readSync(existing.fd, held, 0, held.length, 0) === held.length && owns(existing) && held.equals(Buffer.from(bytes))) {
-            return { name, cwd, receipt: hash(bytes), backlog: true, duplicate: true, ...(capacity ? { deferred: true as const } : {}) };
+            return { name, cwd, receipt: drainReceipt({ value: record, bytes }), backlog: true, duplicate: true, ...(capacity ? { deferred: true as const } : {}) };
           }
         } catch { /* Changed or unavailable evidence is not acknowledgement. */ }
         finally { if (existing) closeSync(existing.fd); }
@@ -876,7 +876,7 @@ function publishCapture(event: string, capture: NormalizedCaptureFields, options
     try { if (created && ownsWriting(created)) rmSync(temporary); }
     finally { if (fd !== undefined) closeSync(fd); }
   }
-  return { name, cwd, receipt: hash(bytes), ...(deferred ? { deferred: true as const } : {}), ...(backlog ? { backlog: true as const } : {}) };
+  return { name, cwd, receipt: drainReceipt({ value: record, bytes }), ...(deferred ? { deferred: true as const } : {}), ...(backlog ? { backlog: true as const } : {}) };
 }
 
 export function hookCapturePending(base: string, name: string): boolean {
