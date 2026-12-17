@@ -136,22 +136,34 @@ test("#930 SessionStart ranks verified worktree recaps and deduplicates the capt
 
 // #995: SessionStart prefetches a sibling's rev-parse only when a local key can match the project.
 // Origin fails for the linked checkout, so rev-parse is reached only through the concurrent prefetch.
-for (const keyed of ["remote", "local", "remote with local alias"] as const) test("#995 SessionStart sibling rev-parse prefetch for a " + keyed + " project", () => {
-  const f = recapFixture(0.1, 0, keyed === "local" ? null : "https://example.test/owner/root.git"), now = Date.now(), linked = join(f.root, "linked");
+const prefetchCases = [
+  { name: "remote", local: false, aliases: [] as ("local" | "remote")[], prefetch: false },
+  { name: "local", local: true, aliases: [], prefetch: true },
+  { name: "remote with local alias", local: false, aliases: ["local"], prefetch: true },
+  { name: "remote with only a remote alias", local: false, aliases: ["remote"], prefetch: false },
+  { name: "remote with a remote then a local alias", local: false, aliases: ["remote", "local"], prefetch: true },
+] as const;
+for (const c of prefetchCases) test("#995 SessionStart sibling rev-parse prefetch for a " + c.name + " project", () => {
+  const f = recapFixture(0.1, 0, c.local ? null : "https://example.test/owner/root.git"), now = Date.now(), linked = join(f.root, "linked");
   try {
     f.git("-c", "user.name=fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
     f.git("worktree", "add", "--detach", "-q", linked);
-    expect(isLocalKey(f.project)).toBe(keyed === "local");
-    if (keyed === "remote with local alias") {
-      const alias = join(f.root, "old-local"); mkdirSync(alias);
-      const local = memoryProjectKey(alias); expect(isLocalKey(local)).toBe(true);
-      appendAlias(f.base, { alias: local, key: f.project, actor: "person", machine: "fixture" });
+    expect(isLocalKey(f.project)).toBe(c.local);
+    for (const [index, kind] of c.aliases.entries()) {
+      let alias = "example.test/owner/renamed-" + index;
+      if (kind === "local") {
+        // A separate no-origin repository keeps the key local even when TMPDIR sits inside an origin-backed checkout.
+        const dir = join(f.root, "old-local-" + index); f.git("init", "-q", dir);
+        alias = memoryProjectKey(dir);
+      }
+      expect(isLocalKey(alias)).toBe(kind === "local");
+      appendAlias(f.base, { alias, key: f.project, actor: "person", machine: "fixture" });
     }
     f.recap("linked-worktree", linked, "linked recap", now, 105);
     f.start({ AMEM_TEST_FAIL_ORIGIN: linked });
     const calls = readFileSync(f.marker + ".argv", "utf8").split("\n").filter(line => line.startsWith(linked + " "));
     expect(calls).toContain(linked + " remote get-url origin");
-    expect(calls.some(line => line.startsWith(linked + " rev-parse "))).toBe(keyed !== "remote");
+    expect(calls.some(line => line.startsWith(linked + " rev-parse "))).toBe(c.prefetch);
   } finally { f.close(); }
 });
 
