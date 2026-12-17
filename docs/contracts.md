@@ -699,10 +699,12 @@ When a file error and a discovery limit occur together, the receipt reports only
 
 | `unreachable` | `remaining` | What to do |
 | --- | --- | --- |
-| false | false | No continuation is pending. Check any reported errors. |
+| false | false | No continuation is pending. If `errors` is nonzero, check `reason` and any reported `version` before retrying. |
 | false | true | Repeat with the same cutoff to continue. |
 | true | false | Check `discoveryLimit`. For `rotation`, repeating the command on unchanged input cannot reach the rest, even within one wire. |
 | true | true | Repeat with the same cutoff to finish reachable work. Check `discoveryLimit` for sources outside that set. |
+
+When native Kimi discovery reads every wire to the end without a saved position, a record error alone leaves both flags false and `discoveryLimit` absent. Repeating the call would read the same records and report the same error. The receipt keeps `errors`, `reason` and any reported `version`. With a cursor directory or an explicit file list, the same record error still sets `remaining` to true.
 
 When Kimi capture is stale, `amem doctor` suggests opening a Kimi session in this project or running `amem ingest kimi --json` and checking `unreachable` and `remaining`. Doctor reads no Kimi ingestion receipts, index or rotation state. It writes nothing.
 
