@@ -2,7 +2,7 @@ import { shardKeyHash } from "../src/memory/shard.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync as realPathSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, realpathSync as realPathSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -96,6 +96,176 @@ test("Kimi native session index prioritizes the current project beyond the recur
     expect(rows(f).map(row => row.excerpt)).toEqual(["current indexed"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 }, 20000);
+
+async function kimiDiscoveryFixture(run: (context: {
+  f: ReturnType<typeof fixture>; sessions: string; index: string;
+  add: (n: number, cwd: string, parent?: string) => string;
+  ingest: () => ReturnType<typeof ingestTranscript>;
+}) => Promise<void>) {
+  const f = fixture(), native = join(realPath(f.root), "native"), sessions = join(native, "sessions");
+  const saved = process.env.KIMI_CODE_HOME;
+  mkdirSync(sessions, { recursive: true });
+  process.env.KIMI_CODE_HOME = native;
+  try {
+    const add = (n: number, cwd: string, parent = sessions) => {
+      const sessionId = "session_00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+      const { dir } = kimiIndexedSession(parent, sessionId, cwd, "answer " + n);
+      return line({ sessionId, sessionDir: dir, workDir: cwd });
+    };
+    const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, since: timeAt(0) });
+    await run({ f, sessions, index: join(native, "session_index.jsonl"), add, ingest });
+  } finally {
+    if (saved === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = saved;
+  }
+}
+
+test("#926: a complete index reaches the newest own wire beyond the walk limit on the first call", async () => {
+  await kimiDiscoveryFixture(async ({ f, sessions, index, add, ingest }) => {
+    // Use the same enumeration API as the fallback walker. Alphabetical order isn't guaranteed.
+    for (const name of ["a", "b"]) mkdirSync(join(sessions, name));
+    const dir = opendirSync(sessions);
+    let first: string;
+    try { first = dir.readSync()!.name; } finally { dir.closeSync(); }
+    for (let i = 0; i < 4096; i++) writeFileSync(join(sessions, first, String(i)), "");
+    const own = add(1, f.cwd, join(sessions, first === "a" ? "b" : "a"));
+    const outside = join(f.root, "outside"), link = join(sessions, first, "link");
+    mkdirSync(outside);
+    symlinkSync(outside, link, "dir");
+    const linked = add(2, f.cwd, link);
+    // Without the index the first walk exhausts its 4,096 entries before reaching the wire.
+    expect(await ingest()).toMatchObject({ files: 0, imported: 0, errors: 0, remaining: false, reason: "source_bound", unreachable: true, discoveryLimit: "tree" });
+    writeFileSync(index, linked + own);
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, errors: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+}, 20000);
+
+test("#926: an unavailable index falls back without following links", async () => {
+  await kimiDiscoveryFixture(async ({ f, sessions, index, add, ingest }) => {
+    const { sessionId } = JSON.parse(add(1, f.cwd));
+    const outside = join(f.root, "outside");
+    const externalIndex = join(f.root, "index.jsonl");
+    add(2, f.cwd, outside);
+    writeFileSync(externalIndex, line({ sessionId, deleted: true }));
+    symlinkSync(externalIndex, index);
+    symlinkSync(outside, join(sessions, "linked"), "dir");
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, errors: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
+
+test("#926: default 32-file limit resumes an indexed tour and finishes on call two", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    writeFileSync(index, Array.from({ length: 33 }, (_, i) => add(i, f.cwd)).join(""));
+    const first = await ingest();
+    expect(first).toMatchObject({ files: 32, imported: 32, remaining: true, unreachable: false, errors: 0 });
+    expect(first.reason).toBeUndefined();
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, remaining: false, unreachable: false, errors: 0 });
+    expect(new Set(rows(f).map(row => row.excerpt)).size).toBe(33);
+  });
+}, 20000);
+
+test("#926: an own session at the 4,096th index row from the end is captured on call one", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4095));
+    expect(await ingest()).toMatchObject({ files: 2, imported: 1, remaining: false, unreachable: false, errors: 0 });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
+
+test("#926: an older creation cannot override a tombstone in a newer index window", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4095) + line({ sessionId: JSON.parse(own).sessionId, deleted: true }));
+    for (let call = 0; call < 3; call++) {
+      expect(await ingest()).toMatchObject({ imported: 0, errors: 0 });
+    }
+  });
+});
+
+test("#926: the own session at row 4,097 stays outside discovery, not in the retry queue", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign.repeat(4096));
+    for (let call = 0; call < 2; call++) {
+      expect(await ingest()).toMatchObject({ files: 1, imported: 0, errors: 0,
+        remaining: false, reason: "source_bound", unreachable: true, discoveryLimit: "index" });
+    }
+  });
+});
+
+test("#926: indexed agent enumeration shares a bound and gives the current project priority", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    const agents = join(JSON.parse(own).sessionDir, "agents");
+    // The main agent plus 4,095 entries fit exactly. The next session has its own main.
+    for (let i = 0; i < 4095; i++) writeFileSync(join(agents, String(i)), "");
+    writeFileSync(index, own);
+    expect((await ingest()).discoveryLimit).toBeUndefined();
+    writeFileSync(index, own + foreign);
+    expect(await ingest()).toMatchObject({ files: 1, imported: 0, errors: 0, remaining: false,
+      reason: "source_bound", unreachable: true, discoveryLimit: "agents" });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+}, 20000);
+
+test("#926: a foreign-only first page with no durable position cannot advance by retrying", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    writeFileSync(index, Array.from({ length: 33 }, (_, n) => add(n, f.other)).join(""));
+    for (let i = 0; i < 2; i++) {
+      expect(await ingest()).toMatchObject({ files: 32, imported: 0, errors: 0, remaining: false,
+        reason: "source_bound", unreachable: true, discoveryLimit: "rotation" });
+    }
+    expect(existsSync(join(f.base, "ingest-pending"))).toBe(false);
+    expect(existsSync(join(f.base, "projects"))).toBe(false);
+  });
+});
+
+test("#926: linked main agents and linked wires are skipped before rotation", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const own = add(1, f.cwd), outside = add(2, f.cwd, f.root);
+    const agents = join(JSON.parse(own).sessionDir, "agents"), otherMain = join(JSON.parse(outside).sessionDir, "agents", "main");
+    renameSync(join(agents, "main"), join(agents, "safe"));
+    symlinkSync(otherMain, join(agents, "main"), "dir");
+    mkdirSync(join(agents, "linked"));
+    symlinkSync(join(otherMain, "wire.jsonl"), join(agents, "linked", "wire.jsonl"));
+    writeFileSync(index, own);
+    expect(await ingest()).toMatchObject({ files: 1, imported: 1, errors: 0, remaining: false });
+    expect(rows(f).map(row => row.excerpt)).toEqual(["answer 1"]);
+  });
+});
+
+test("#926: Kimi JSON and text distinguish a retry, a discovery limit and both together", async () => {
+  const { runCli } = await import("../src/cli.ts");
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    const command = (json: boolean, base: string, since?: string) => runCli(["ingest", "kimi", ...(since ? ["--since", since] : []), ...(json ? ["--json"] : [])],
+      { cwd: f.cwd, env: { AMEM_HOME: join(f.base, base) }, stdinTTY: false });
+    const sessions = Array.from({ length: 33 }, (_, n) => add(n, f.cwd));
+    const foreign = add(100, f.other);
+    writeFileSync(index, sessions.join(""));
+    const retry = JSON.parse(await command(true, "retry-json"));
+    expect(retry).toMatchObject({ files: 32, remaining: true, unreachable: false });
+    expect(retry.discoveryLimit).toBeUndefined();
+    const cutoff = timeAt(0), retryText = await command(false, "retry-text", cutoff);
+    expect(retryText).toContain("amem ingest kimi --since " + cutoff);
+    expect(retryText).toMatch(/Unreachable:\s+no/);
+    writeFileSync(index, sessions.join("") + foreign.repeat(4096));
+    expect(JSON.parse(await command(true, "limit-json"))).toMatchObject({
+      files: 1, imported: 0, remaining: false, reason: "source_bound", unreachable: true, discoveryLimit: "index" });
+    const text = await command(false, "limit-text");
+    expect(text).toMatch(/Unreachable:\s+yes/);
+    expect(text).toContain("session_index.jsonl");
+    expect(text).not.toContain("amem ingest kimi");
+    writeFileSync(index, foreign.repeat(4096) + sessions.join(""));
+    expect(JSON.parse(await command(true, "both-json"))).toMatchObject({
+      files: 32, remaining: true, unreachable: true, discoveryLimit: "index", reason: "source_bound" });
+    const mixed = await command(false, "both-text");
+    expect(mixed).toMatch(/Unreachable:\s+yes/);
+    expect(mixed).toContain("session_index.jsonl");
+    expect(mixed).toContain("amem ingest kimi");
+  });
+}, 30000);
 
 // The wire path includes a random fixture root. Assign projects and mtimes by the resulting ID rank.
 function kimiWiresById(sessions: string, count: number) {
@@ -212,7 +382,7 @@ test("#948: Kimi honors a tombstone past the index row bound", async () => {
     const record = line({ sessionId, sessionDir: gone.dir, workDir: f.cwd });
     writeFileSync(join(native, "session_index.jsonl"), "{}\n".repeat(4095) + record + line({ sessionId, deleted: true }));
     expect(await ingestTranscript("kimi", { cwd: f.cwd, base: f.base }))
-      .toMatchObject({ files: 0, imported: 0, remaining: true, reason: "source_bound" });
+      .toMatchObject({ files: 0, imported: 0, remaining: false, reason: "source_bound", unreachable: true, discoveryLimit: "index" });
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 });
 
@@ -230,7 +400,7 @@ test("#948: Kimi ignores a partial oldest line and honors deletions in the bound
     truncateSync(index, 16 * 1024 * 1024);
     appendFileSync(index, "\n" + line(live) + line({ sessionId: gone!.sessionId, deleted: true }));
     const result = await ingestTranscript("kimi", { cwd: f.cwd, base: f.base });
-    expect(result).toMatchObject({ files: 1, imported: 1, remaining: true, reason: "source_bound" });
+    expect(result).toMatchObject({ files: 1, imported: 1, remaining: false, reason: "source_bound", unreachable: true, discoveryLimit: "index" });
     expect(rows(f).map(row => row.excerpt)).toEqual(["latest"]);
   } finally { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; }
 });

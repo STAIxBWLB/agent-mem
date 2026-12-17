@@ -1,4 +1,4 @@
-import { writerFinding } from "../src/memory/doctor-text.ts";
+import { captureFinding, writerFinding } from "../src/memory/doctor-text.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { preparePublicPruneInput, persistPublicPruneInput } from "../src/memory/public-prune-inputs.ts";
@@ -13,7 +13,7 @@ import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { DOCTOR_GIT_TIMEOUT_MS, doctorReport, sweepStaleScratch } from "../src/memory/doctor.ts";
+import { DOCTOR_GIT_TIMEOUT_MS, captureHint, doctorReport, sweepStaleScratch } from "../src/memory/doctor.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { memoryGitSync, realPath } from "../src/memory/platform.ts";
@@ -902,8 +902,63 @@ test("#510 AC2: a registered CLI stale across every shard is flagged, with a mac
   const report = await doctor(r);
   expect(report.sections.capture.clis.kimi).toMatchObject({ capture: "stale", machineCapture: "stale", machineRows: 2 });
   expect(report.sections.capture.clis.kimi.hint).toContain("on this machine");
+  expect(report.sections.capture.clis.kimi.hint).toContain("amem ingest kimi --json");
   expect(report.sections.capture.status).toBe("attention");
 });
+
+test("#926: Kimi doctor keeps setup and unsafe root advice separate from the stale capture check", () => {
+  const unsafe = captureHint("kimi", true, "stale", "project", ["sessions"]);
+  expect(unsafe).toContain("unsafe symlink");
+  expect(captureFinding("kimi", unsafe).next).toEqual([]);
+  const setup = captureHint("kimi", false, "never", "setup");
+  expect(captureFinding("kimi", setup).next).toEqual(["amem setup kimi --apply"]);
+  const stale = captureHint("kimi", false, "stale", "project");
+  expect(captureFinding("kimi", stale).next).toEqual(["amem ingest kimi --json"]);
+});
+
+test("#926: stale Kimi advice in doctor JSON and text requires no ingest or index reads", async () => {
+  const r = rig(); r.note("n");
+  const previous = process.env.KIMI_CODE_HOME, native = join(r.root, "native"), index = join(native, "session_index.jsonl");
+  cleanup.push(() => { if (previous === undefined) delete process.env.KIMI_CODE_HOME; else process.env.KIMI_CODE_HOME = previous; });
+  process.env.KIMI_CODE_HOME = native;
+  r.capture("kimi", new Date(Date.now() - 30 * 86400_000).toISOString());
+  const rows = Array.from({ length: 33 }, (_, n) => {
+    const sessionId = "session_00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+    const sessionDir = join(native, "sessions", sessionId);
+    mkdirSync(join(sessionDir, "agents", "main"), { recursive: true });
+    writeFileSync(join(sessionDir, "state.json"), JSON.stringify({ cwd: r.cwd }));
+    writeFileSync(join(sessionDir, "agents", "main", "wire.jsonl"), "");
+    return JSON.stringify({ sessionId, sessionDir, workDir: r.cwd }) + "\n";
+  }).join("");
+  const ingest = () => doctor(r, ["ingest", "kimi", "--json"], { AMEM_HOME: r.memory });
+  const check = async () => {
+    const before = exact(r);
+    const open = spyOn(fs, "openSync"), read = spyOn(fs, "readFileSync");
+    try {
+      const hint = (await doctor(r)).sections.capture.clis.kimi.hint;
+      for (const text of [hint, await doctor(r, ["doctor"])]) {
+        expect(text.replace(/\s+/g, " ")).toContain("Open a Kimi session in this project");
+        expect(text).toContain("amem ingest kimi --json");
+        expect(text).not.toMatch(/amem ingest kimi(?! --json)/);
+        expect(text).toContain("unreachable");
+        expect(text).toContain("remaining");
+        expect(text).not.toContain(native);
+      }
+      const files = [...open.mock.calls, ...read.mock.calls].map(args => String(args[0]));
+      expect(files.filter(file => file === index || file.includes("/ingest/") || file.includes("/ingest-pending/"))).toEqual([]);
+      return hint;
+    } finally {
+      open.mockRestore(); read.mockRestore();
+      expect(exact(r)).toEqual(before);
+    }
+  };
+  writeFileSync(index, rows);
+  expect(await ingest()).toMatchObject({ files: 32, remaining: true, unreachable: false });
+  const retryHint = await check();
+  writeFileSync(index, rows + "{}\n".repeat(4096));
+  expect(await ingest()).toMatchObject({ files: 0, remaining: false, unreachable: true, reason: "source_bound" });
+  expect(await check()).toBe(retryHint);
+}, 30000);
 
 test("#510: an unreadable other-shard capture.db makes the machine-wide state unknown, not never, and is not an error", async () => {
   const r = rig(); r.note("n");

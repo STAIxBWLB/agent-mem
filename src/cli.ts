@@ -28,6 +28,7 @@ import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersio
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { vaultCandidates, vaultCandidatesText, vaultCandidatesAllText } from "./memory/vault.ts";
 import type { IngestKind, IngestReceipt } from "./ingest.ts";
+import { KIMI_DISCOVERY_HINTS, kimiRetry } from "./memory/kimi-ingest.ts";
 import { importClaudeMemCapture, importClaudeMemWorkState } from "./memory/import.ts";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { types } from "node:util";
@@ -665,7 +666,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
       cwd: context.cwd ?? process.cwd(), base: memoryHome(context.env ?? process.env),
       ...(typeof parsed.options["--since"] === "string" ? { since: parsed.options["--since"] as string } : {}),
     });
-    return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind as IngestKind, result, outputStyle(context, parsed.options), reportWidth(context));
+    return parsed.options["--json"] === true ? JSON.stringify(result, null, 2) : ingestText(kind as IngestKind, result, outputStyle(context, parsed.options), reportWidth(context),
+      typeof parsed.options["--since"] === "string" ? parsed.options["--since"] : undefined);
   }
   // Help and version carry no memory data.
   if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "version")) return `amem ${VERSION}`;
@@ -2423,8 +2425,9 @@ function reportWidth(context: CliContext): number | undefined {
 }
 
 /** Native ingest remains capture-only and agent-reachable; this formats only its returned receipt. */
-export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", result: IngestReceipt, s: Style = PLAIN, columns?: number): string {
-  const state = result.errors || result.remaining || result.spooled ? "attention" : result.files || result.read ? "complete" : "skipped";
+export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", result: IngestReceipt, s: Style = PLAIN, columns?: number, since?: string): string {
+  const limit = kind === "kimi" && result.discoveryLimit ? KIMI_DISCOVERY_HINTS[result.discoveryLimit] : undefined;
+  const state = limit || result.errors || result.remaining || result.spooled ? "attention" : result.files || result.read ? "complete" : "skipped";
   const reason: string | undefined = result.reason;
   const actions: Record<string, string> = {
     source_unavailable: "check that this client's native transcript root is available, then ingest again",
@@ -2435,7 +2438,8 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",
   };
   const version = "version" in result && typeof result.version === "string" ? result.version : undefined;
-  const action = reason ? actions[reason] ?? "review the receipt before retrying"
+  const action = limit ? limit + (result.remaining ? " Run the same ingest command again to finish reachable work." : " Repeating this command cannot extend discovery.")
+    : reason ? actions[reason] ?? "review the receipt before retrying"
     : result.errors ? "review the ingest errors and supported native source contract before retrying"
       : result.remaining ? "run the same ingest command again to continue"
       : result.spooled ? "the next capture write replays rows spooled while the store was busy"
@@ -2443,9 +2447,10 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
   const report = new Report(columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
   report.header("amem", `Ingest ${kind}`); report.section("Receipt");
   report.bullet(state === "complete" ? "ok" : state === "skipped" ? "absent" : "warn", state === "complete" ? "Ingest completed." : state === "skipped" ? "No transcript imported." : "Ingest needs attention.");
-  report.kv([["State", state], ["Files", String(result.files)], ["Read", String(result.read)], ["Imported", String(result.imported)], ["Skipped", String(result.skipped)], ["Spooled", String(result.spooled)], ["Errors", String(result.errors)], ["Remaining", result.remaining ? "yes" : "no"], ...(reason ? [["Reason", reason.replace(/_/g, " ") + (version ? ` (version ${version})` : "")] as [string, string]] : [])]);
+  report.kv([["State", state], ["Files", String(result.files)], ["Read", String(result.read)], ["Imported", String(result.imported)], ["Skipped", String(result.skipped)], ["Spooled", String(result.spooled)], ["Errors", String(result.errors)], ["Remaining", result.remaining ? "yes" : "no"],
+    ...(kind === "kimi" && result.unreachable !== undefined ? [["Unreachable", result.unreachable ? "yes" : "no"] as [string, string]] : []), ...(reason ? [["Reason", reason.replace(/_/g, " ") + (version ? ` (version ${version})` : "")] as [string, string]] : [])]);
   if (action) { report.section("Attention"); report.bullet(state === "attention" ? "warn" : "absent", action); }
-  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(`amem ingest ${kind}`);
+  if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(kind === "kimi" ? kimiRetry(since) : `amem ingest ${kind}`);
   report.line(""); report.line(`Summary: ${result.imported} imported, ${result.skipped} skipped, ${result.errors} errors`);
   return report.render(s.color).join("\n");
 }

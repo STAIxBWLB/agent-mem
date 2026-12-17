@@ -407,6 +407,13 @@ function stateOf(last: string | null, now: number): CaptureState {
  * (the fallback when another shard could not be read), or a missing setup for a CLI that has never captured anywhere.
  */
 export function captureHint(cli: Cli, registered: boolean, state: CaptureState, trigger: "machine" | "project" | "setup", unsafeRoots: readonly NativeRootKind[] = []): string {
+  if (cli === "kimi") {
+    if (unsafeRoots.length) return "The Kimi sessions root is an unsafe symlink. Use a directory inside HOME owned by this user without group or world write access, then open a Kimi session.";
+    if (trigger === "setup") return "Kimi capture is not set up. Run amem setup kimi --apply to register the hook.";
+    const where = trigger === "machine" ? "on this machine (all projects)" : "in this project";
+    const summary = state === "never" ? `Kimi has never captured a session ${where}.` : `Kimi capture is ${state} ${where}.`;
+    return `${summary} Open a Kimi session in this project, or run amem ingest kimi --json and check unreachable. If true, check discoveryLimit for the cause. Repeat only if remaining is true.`;
+  }
   if (unsafeRoots.length) return `the ${cli} ${unsafeRoots.join(" and ")} root is an unsafe symlink and was skipped: use a directory inside HOME owned by this user without group or world write access, then rerun amem ingest ${cli}`;
   if (trigger === "setup") return cli === "claude" ? "run amem setup claude --apply to register the capture hooks" : `run amem setup ${cli} --apply, or amem ingest ${cli} by hand`;
   const where = trigger === "machine" ? "on this machine (all projects)" : "in this project (other projects could not be read)";

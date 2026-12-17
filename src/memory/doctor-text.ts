@@ -59,6 +59,13 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
 };
 /** Capture hints name a CLI; each maps to a finding and the commands for that CLI. */
 export function captureFinding(cli: string, hint: string): Finding {
+  if (cli === "kimi") {
+    if (hint.includes("unsafe symlink")) return { text: "kimi: unsafe sessions symlink. Use a private directory inside HOME, then open a Kimi session.", next: [] };
+    if (hint.includes("amem setup kimi")) return { text: "kimi: capture is not set up", next: ["amem setup kimi --apply"] };
+    const state = hint.includes("capture is stale") ? "stale" : "not fresh";
+    const where = hint.includes("on this machine") ? "on this machine" : "in this project";
+    return { text: `kimi: capture is ${state} ${where}. Open a Kimi session in this project or check unreachable in the JSON receipt. If true, check discoveryLimit for the cause. Repeat only if remaining is true.`, next: ["amem ingest kimi --json"] };
+  }
   const known = new Set<string>(CLIS);
   const ingest = known.has(cli) && cli !== "claude" ? [`amem ingest ${cli}`] : [];
   if (hint.startsWith(`the ${cli} `) && hint.includes("unsafe symlink")) return { text: `${cli}: a native session root is an unsafe symlink and was skipped`, next: ingest };
