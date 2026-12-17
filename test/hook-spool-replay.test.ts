@@ -342,25 +342,52 @@ test("#1013 ordinary replay repairs publication interrupted between the two cach
   const f = fixture(); await f.seed();
   const store = new CaptureStore({ memoryDir: f.base, project: f.project });
   const binding = { directory: store.dir, project: f.project, section: "capture" as const };
-  const blocked = briefCacheFile(binding) + ".tmp", target = join(f.base, "unrelated");
+  const shared = briefCacheFile(binding), blocked = shared + ".tmp", target = join(f.base, "unrelated");
   try {
     store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "durable summary" });
-    writeFileSync(target, "keep", { mode: 0o600 });
-    symlinkSync(target, blocked);
+    mkdirSync(shared); // Force the second rename to fail after the selected file was published.
     expect(() => buildCaptureBriefCache(store, { ...f, builtThrough: store.briefCommitId })).toThrow();
   } finally { store.close(); }
+  rmSync(shared, { recursive: true });
   expect(readBriefCache(binding, 2)?.rows).toHaveLength(1);
   expect(readBriefCache(binding)).toBeUndefined();
+  writeFileSync(target, "keep", { mode: 0o600 });
+  symlinkSync(target, blocked);
   await f.stage("ordinary follow-up");
   const plan = await planHookSpoolReplay({ base: f.base });
-  await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow();
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
   expect(readFileSync(blocked, "utf8")).toBe("keep");
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
+});
+
+test("#1013 two blocked temps let ordinary replay retire but keep a new summary claim retryable", async () => {
+  const f = fixture(); await f.seed();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  try { store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "needs recovery" }); }
+  finally { store.close(); }
+  const selected = briefCacheFile(binding, 2) + ".tmp", shared = briefCacheFile(binding) + ".tmp";
+  mkdirSync(selected);
+  writeFileSync(shared, "keep");
+  chmodSync(shared, 0o644);
+  await f.stage("ordinary despite blocked temps");
+  const ordinary = await planHookSpoolReplay({ base: f.base });
+  expect(await applyHookSpoolReplay({ base: f.base, plan: ordinary })).toMatchObject({ applied: 1, retired: 1 });
+  expect(f.pending()).toEqual([]);
+  expect(readBriefCache(binding, 2)).toBeUndefined();
+  await stageTranscriptCapture({ agent: "claude", event: "Compact", at: new Date().toISOString(), excerpt: "new summary" }, { cwd: f.cwd, base: f.base });
+  const plan = await planHookSpoolReplay({ base: f.base });
+  await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow(/brief-capture-v2\.json\.tmp.*brief-capture\.json\.tmp.*inspect.*retry/i);
+  expect(readFileSync(shared, "utf8")).toBe("keep");
+  expect(readdirSync(selected)).toEqual([]);
   const committed = f.rows();
-  rmSync(blocked);
+  expect(committed.filter(row => row.event === "Compact")).toHaveLength(1);
+  rmSync(selected, { recursive: true });
   expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
   expect(f.rows()).toEqual(committed);
   expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
-  expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
+  expect(readFileSync(shared, "utf8")).toBe("keep");
 });
 
 for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a prebuilt ${event} section`, async () => {

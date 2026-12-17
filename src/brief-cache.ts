@@ -71,6 +71,21 @@ function removeCaptureTemp(file: string): void {
     unlinkSync(file);
 }
 
+export class CaptureTempBlockedError extends Error {}
+
+/** The snapshot lock covers both renames. Either name can safely stage either file, one at a time. */
+function openCaptureTemp(binding: BriefCacheBinding, selection?: 2): { temporary: string; fd: number } {
+  for (const slot of [selection, selection === 2 ? undefined : 2] as const) {
+    const temporary = briefCacheFile(binding, slot) + ".tmp";
+    removeCaptureTemp(temporary);
+    try { return { temporary, fd: openSync(temporary, "wx", 0o600) }; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+  }
+  throw new CaptureTempBlockedError("capture cache publication cannot safely reuse brief-capture-v2.json.tmp or brief-capture.json.tmp");
+}
+
 /** Only under the capture snapshot transaction, which excludes other publishers, including older writers. */
 export function cleanLegacyCaptureTemps(directory: string): void {
   // ponytail: inspect at most 32 entries per publication. A larger sweep belongs in off-hook maintenance.
@@ -96,10 +111,9 @@ export function writeBriefCache(binding: BriefCacheBinding, cache: BriefCache, s
   const text = JSON.stringify(cache) + "\n";
   if (Buffer.byteLength(text) > BRIEF_CACHE_BYTES) throw new Error("brief cache byte bound");
   const file = briefCacheFile(binding, selection);
-  // Capture publishers hold the SQLite writer lock. Reuse one slot per target so repeated kills cannot pile up files.
-  const temporary = binding.section === "capture" ? `${file}.tmp` : `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
-  if (binding.section === "capture") removeCaptureTemp(temporary);
-  const fd = openSync(temporary, "wx", 0o600);
+  const staged = binding.section === "capture" ? openCaptureTemp(binding, selection) : undefined;
+  const temporary = staged?.temporary ?? `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  const fd = staged?.fd ?? openSync(temporary, "wx", 0o600);
   try {
     try { writeFileSync(fd, text); } finally { closeSync(fd); }
     const prior = readBriefCache(binding, selection);

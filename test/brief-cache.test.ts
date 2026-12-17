@@ -250,8 +250,15 @@ test("#1013 the recovery probe finds a Record even without a Recap or Compact", 
     const binding = { directory: store.dir, project: f.project, section: "capture" as const };
     try { store.append({ project: f.project, agent: "claude", event: "Record", paths: [], excerpt: "amem: decision | - | recover this Record" }); }
     finally { store.close(); }
+    const blocked = briefCacheFile(binding, 2) + ".tmp", target = join(f.base, "other-file");
+    writeFileSync(target, "keep", { mode: 0o600 });
+    linkSync(target, blocked);
     expect(f.runFunctional("PostToolUse", { prompt: "ordinary" }).exitCode).toBe(0);
     expect(readBriefCache(binding, 2)?.rows[0]?.data).toMatchObject({ event: "Record", excerpt: "amem: decision | - | recover this Record" });
+    expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+    expect(readFileSync(blocked, "utf8")).toBe("keep");
+    expect(statSync(target).nlink).toBe(2);
+    expect(readdirSync(store.dir).filter(name => name.endsWith(".tmp"))).toEqual(["brief-capture-v2.json.tmp"]);
   } finally { f.close(); }
 });
 

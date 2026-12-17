@@ -20,7 +20,7 @@ import { isAbsolute, join } from "node:path";
 import { hookCaptureScope, hookLegacyCaptureScope, hookSpoolReplayInternals as spool, type HookSpoolOwnedFile } from "./hook-spool.ts";
 import { aliasedKeys, resolveAlias } from "./memory/aliases.ts";
 import { buildCaptureBriefCache } from "./brief-capture.ts";
-import { captureBriefNeedsRefresh } from "./brief-cache.ts";
+import { CaptureTempBlockedError, captureBriefNeedsRefresh } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { RecordNormalizationRefusal } from "./memory/capture-input.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
@@ -330,9 +330,16 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
           closeSync(claim.fd); held = undefined; continue;
         }
         if (captureBriefNeedsRefresh(store!, preparedThrough, "id" in result)) {
-          // Keep the claim on a cache failure: replay can retry its idempotent append and finish preparation.
-          await buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
-          preparedThrough = store!.briefCommitId;
+          try {
+            buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
+            preparedThrough = store!.briefCommitId;
+          } catch (error) {
+            if (!(error instanceof CaptureTempBlockedError)) throw error;
+            // Optional repair must not pin an ordinary claim. A new source change still needs its idempotent retry.
+            if (store!.briefCommitId > preparedThrough)
+              throw new ReplayError("replay_capture_temp_blocked", error.message,
+                "inspect the project's machine directory, move a blocking temporary entry aside and retry the same replay plan");
+          }
         }
         const spooled = "spooled" in result;
         if (spooled) receipt.spooled++; else receipt.applied++;
