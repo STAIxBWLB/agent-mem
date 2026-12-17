@@ -11,6 +11,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.
+- A SessionStart whose deadline expires after the metadata reads still reports its `spool_full` drop in the `runHook` receipt and the hook metric (`captureDrops`). Refs #1017.
 
 ### Changed
 
