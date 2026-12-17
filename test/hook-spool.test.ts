@@ -144,6 +144,23 @@ test("a committed capture with lost acknowledgement retries its stable receipt e
   } finally { store.close(); }
 });
 
+test("one transcript summary staged under two envelopes drains to one row; tool events keep per-envelope receipts (#1014)", async () => {
+  const f = fixture(), sub = join(f.cwd, "sub"); mkdirSync(sub);
+  const recap = { agent: "claude", event: "Recap", at: "2026-12-01T00:00:00.000Z", session: "s".repeat(16), excerpt: "same recap from two envelopes" };
+  const outer = await stageTranscriptCapture(recap, f.options), inner = await stageTranscriptCapture(recap, { ...f.options, cwd: sub });
+  expect(outer).toBeDefined(); expect(inner).toBeDefined(); expect(inner!.name).not.toBe(outer!.name);
+  const tool = { cwd: f.cwd, prompt: "same tool event from two envelopes" };
+  expect(await stageHookCapture("PostToolUse", tool, f.options)).toBeDefined();
+  expect(await stageHookCapture("PostToolUse", { ...tool, cwd: sub }, { ...f.options, cwd: sub })).toBeDefined();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  try {
+    for (const cwd of [f.cwd, sub]) await drainHookCaptures({ ...f.options, cwd, project: f.project }, (input, receipt) => store.append(input, { receipt }));
+    expect(f.pending()).toEqual([]);
+    expect(store.rows().filter(row => row.event === "Recap")).toHaveLength(1);
+    expect(store.rows().filter(row => row.event === "PostToolUse")).toHaveLength(2);
+  } finally { store.close(); }
+});
+
 test("foreign cwd and changed physical cwd cannot attach a retained event to a new project", async () => {
   const f = fixture(), foreign = join(f.root, "foreign"); mkdirSync(foreign);
   expect(await stageHookCapture("PostToolUse", { cwd: foreign, prompt: "foreign" }, f.options)).toBeUndefined();
