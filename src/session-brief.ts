@@ -113,20 +113,12 @@ export function approvedRecapRows(result: BriefResult): (() => RecapRows | undef
 }
 
 export async function sessionStartBrief(options: BriefOptions): Promise<BriefResult> {
-  const setting = { enabled: false }, result = await sessionStartBriefWith(options, setting);
-  // #1016: a requested recap that found no brief still records the setting, so metrics tell "off" from "unavailable".
-  if (options.nativeSession?.requestRecap && !nativeRecaps.has(result)) nativeRecaps.set(result, { enabled: setting.enabled, rows: () => undefined });
-  return result;
-}
-
-async function sessionStartBriefWith(options: BriefOptions, setting: { enabled: boolean }): Promise<BriefResult> {
   let result = unavailable();
   const closers: (() => void)[] = [];
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
     const cwdForConfig = options.cwd, baseForConfig = canonicalPath(options.base ?? memoryHome());
     const { briefBytes: configuredBrief, showSessionRecap } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
-    setting.enabled = showSessionRecap === true;
     // A caller's explicit budget wins over the default; the person's configured budget can only lower either.
     const maximum = Math.min(options.maxTokens ?? DEFAULT_TOKENS, configuredBrief ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(maximum) || maximum < 1) return result;

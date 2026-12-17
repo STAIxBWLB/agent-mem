@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
-- `amem status` reports whether the Claude session recap is on and the current project's capture brief cache state (`sessionRecap` in `--json`), without writing to the memory home. SessionStart hook metrics record the number of recap bullets emitted, or a fixed skip reason, with no text, paths or session IDs. Refs #1016.
+- `amem status` reports whether the Claude session recap is on (`sessionRecap.enabled` in `--json`). SessionStart hook metrics record `recapShown`, the number of recap bullets the hook returned, with no text, paths or session IDs. Refs #1016.
 
 ### Fixed
 

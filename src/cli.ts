@@ -1122,8 +1122,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
-      // #1016: read only (no machine identity, shard directory or cache file is created). The key is resolved like SessionStart (sessionRecapProject).
-      sessionRecap: await (async () => { const recap = await import("./session-recap-status.ts"); return recap.sessionRecapStatus(where.home, recap.sessionRecapProject(where.home, policyCwd), config.showSessionRecap === true); })() };
+      // #1016: the SessionStart recap setting, from the configuration already loaded (no file is read or written).
+      sessionRecap: { enabled: config.showSessionRecap === true } };
     return options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
