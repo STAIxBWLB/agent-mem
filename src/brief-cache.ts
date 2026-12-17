@@ -53,15 +53,22 @@ export function readBriefCache(binding: BriefCacheBinding, selection?: 2): Brief
 /** Invalidate under the source store's write transaction, before a summary can commit. */
 export function invalidateBriefCache(binding: BriefCacheBinding, selection?: 2): void { rmSync(briefCacheFile(binding, selection), { force: true }); }
 
+/** Evicting an older row can invalidate a snapshot without advancing its committed row id. */
+export const pendingBriefEvictions = new WeakSet<CaptureStore>();
+export function captureBriefRefreshRequired(store: CaptureStore, preparedThrough: number): boolean {
+  return store.briefCommitId > preparedThrough || pendingBriefEvictions.has(store);
+}
+
 /** Writer only. A missing file survives a worker interruption even when its in-memory commit id does not. */
 export function captureBriefNeedsRefresh(store: CaptureStore, preparedThrough: number, probeMissing: boolean): boolean {
-  const required = store.briefCommitId > preparedThrough;
+  const required = captureBriefRefreshRequired(store, preparedThrough);
   if (!required && !probeMissing) return false;
   const binding = { directory: store.dir, project: store.key, section: "capture" as const };
   const selectedFile = briefCacheFile(binding, 2), sharedFile = briefCacheFile(binding);
   const selected = !required && lstatSync(selectedFile, { throwIfNoEntry: false });
   const shared = !required && lstatSync(sharedFile, { throwIfNoEntry: false });
   if (selected && shared) return false;
+  if ((selected && !selected.isFile()) || (shared && !shared.isFile())) return false;
   // Read-only hint before any snapshot or screening. The locked writer still rechecks and opens exclusively.
   if (captureTempState(selectedFile + ".tmp") === "blocked" && captureTempState(sharedFile + ".tmp") === "blocked") {
     if (required) throw new CaptureTempBlockedError();

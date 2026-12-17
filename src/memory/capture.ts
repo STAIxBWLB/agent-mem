@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { invalidateBriefCache } from "../brief-cache.ts";
+import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { boundWal } from "./sqlite-wal.ts";
@@ -687,6 +687,7 @@ export class CaptureStore {
         if (removedBytes) this.addBytes(-removedBytes);
       }).immediate();
       // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
+      if (removedThrough) pendingBriefEvictions.add(this);
       this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
       rows += old.length;
       bytes += removedBytes;

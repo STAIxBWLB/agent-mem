@@ -1,6 +1,6 @@
 import type { BriefOptions } from "./session-brief.ts";
 import type { CaptureStore } from "./memory/capture.ts";
-import { captureBriefNeedsRefresh } from "./brief-cache.ts";
+import { captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
 import { acceptHookProjectReceipt } from "./hook-project.ts";
 import { writeSync } from "node:fs";
 import { hookRssReading, hookPeakRssKB } from "./hook-resources.ts";
@@ -120,7 +120,7 @@ if (import.meta.main) {
       try {
         if (store && captureBriefNeedsRefresh(store, preparedThrough, committed && remaining() >= 8)) {
           const { buildCaptureBriefCache } = await import("./brief-capture.ts");
-          if (store.briefCommitId > preparedThrough || remaining() >= 8) {
+          if (captureBriefRefreshRequired(store, preparedThrough) || remaining() >= 8) {
             buildCaptureBriefCache(store, { base, project, cwd, builtThrough: store.briefCommitId, policy: options.policy });
             preparedThrough = store.briefCommitId;
           }

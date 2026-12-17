@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIEF_CACHE_BYTES, briefCacheFile, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
+import { BRIEF_CACHE_BYTES, briefCacheFile, captureBriefNeedsRefresh, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { processSignature } from "../src/memory/platform.ts";
@@ -207,6 +207,32 @@ test("#1013 an ordinary hook rebuilds both caches after evicting the last summar
     for (const version of [2, undefined] as const)
       expect(readBriefCache(binding, version)).toMatchObject({ builtThrough: rows[0]!.id, rows: [] });
   } finally { f.close(); }
+});
+
+test("#1013 evicting an older summary requires publication even with the optional probe disabled", async () => {
+  const f = await fixture(false), day = 86400_000;
+  let now = Date.now();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project, now: () => now, retentionDays: 90 });
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Compact", excerpt: "old", at: new Date(now - 89 * day).toISOString() });
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "new" });
+    const prepared = store.briefCommitId;
+    const publish = () => buildCaptureBriefCache(store, { ...f.options, builtThrough: store.briefCommitId });
+    publish();
+    now += 2 * day;
+    store.append({ project: f.project, agent: "claude", event: "PostToolUse", excerpt: "advance retention" });
+    expect(store.rows().map(row => row.event)).toEqual(["Recap", "PostToolUse"]);
+    expect(store.briefCommitId).toBe(prepared);
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(true);
+    const shared = briefCacheFile(f.binding);
+    mkdirSync(shared);
+    expect(publish).toThrow();
+    rmSync(shared, { recursive: true });
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(true);
+    publish();
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(false);
+    expect(readBriefCache(f.binding, 2)?.rows).toHaveLength(1);
+  } finally { store.close(); }
 });
 
 test("#1013 a later tool hook recovers a committed summary and abandoned capture temps only", () => {

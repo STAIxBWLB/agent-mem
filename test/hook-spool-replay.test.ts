@@ -361,22 +361,27 @@ test("#1013 ordinary replay repairs publication interrupted between the two cach
   expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
 });
 
-test("#1013 optional repair can fail to publish without pinning a committed tool row", async () => {
+for (const blocked of [true, false]) test(`#1013 optional repair retires a tool row when the destination is blocked before probing: ${blocked}`, async () => {
   const f = fixture(); await f.seed();
   const store = new CaptureStore({ memoryDir: f.base, project: f.project });
   const binding = { directory: store.dir, project: f.project, section: "capture" as const };
   try { store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "needs recovery" }); }
   finally { store.close(); }
-  // Both temporary names are usable. A directory at the destination prevents the first rename.
+  // A known directory should skip the snapshot. A directory appearing mid-repair can still block rename.
   const destination = briefCacheFile(binding, 2);
-  mkdirSync(destination);
+  if (blocked) mkdirSync(destination);
   await f.stage("tool row before repair");
   const plan = await planHookSpoolReplay({ base: f.base });
+  const read = CaptureStore.prototype.readBriefSummaries;
+  const probe = spyOn(CaptureStore.prototype, "readBriefSummaries").mockImplementationOnce(function (this: CaptureStore, limit) {
+    if (!blocked) mkdirSync(destination);
+    return read.call(this, limit);
+  });
   const snapshot = spyOn(CaptureStore.prototype, "withBriefCaptureSnapshot");
   try {
     expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
-    expect(snapshot).toHaveBeenCalledTimes(1);
-  } finally { snapshot.mockRestore(); }
+    expect(snapshot).toHaveBeenCalledTimes(blocked ? 0 : 1);
+  } finally { snapshot.mockRestore(); probe.mockRestore(); }
   expect(readdirSync(destination)).toEqual([]);
   expect(f.pending()).toEqual([]);
   rmSync(destination, { recursive: true });

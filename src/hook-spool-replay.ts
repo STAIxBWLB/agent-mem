@@ -20,7 +20,7 @@ import { isAbsolute, join } from "node:path";
 import { hookCaptureScope, hookLegacyCaptureScope, hookSpoolReplayInternals as spool, type HookSpoolOwnedFile } from "./hook-spool.ts";
 import { aliasedKeys, resolveAlias } from "./memory/aliases.ts";
 import { buildCaptureBriefCache } from "./brief-capture.ts";
-import { CaptureTempBlockedError, captureBriefNeedsRefresh } from "./brief-cache.ts";
+import { CaptureTempBlockedError, captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { RecordNormalizationRefusal } from "./memory/capture-input.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
@@ -336,7 +336,7 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
           }
         } catch (error) {
           // Only a new source change requires publication before retirement. A later append can retry optional repair.
-          if (store!.briefCommitId > preparedThrough) {
+          if (captureBriefRefreshRequired(store!, preparedThrough)) {
             if (!(error instanceof CaptureTempBlockedError)) throw error;
             throw new ReplayError("replay_capture_temp_blocked", error.message,
               "inspect the project's machine directory, move a blocking temporary entry aside and retry the same replay plan");
