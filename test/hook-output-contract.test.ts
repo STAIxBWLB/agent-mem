@@ -160,9 +160,13 @@ for (const [stage, file, anchor, injected] of [
   const f = hookFixture();
   try {
     const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran");
-    writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
-      type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: "tight deadline recap",
-    }) + "\n");
+    // The recap comes from the capture brief cache, not a sibling transcript: SessionStart gives the sibling scan its
+    // own 30 ms window, which a slow runner can miss in only one of the two runs.
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    try {
+      store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey("previous"), at: new Date().toISOString(), paths: [], excerpt: "tight deadline recap" });
+      buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+    } finally { store.close(); }
     const source = readFileSync(resolve(import.meta.dir, "../src", file), "utf8");
     expect(source.split(anchor).length).toBe(2);
     // BUN_OPTIONS splits on spaces: name the preload relative to the hook's cwd (f.root/project).
@@ -173,7 +177,7 @@ let skew = 0; performance.now = () => now() + skew;
 Bun.plugin({ name: "display-clock", setup(b) {
   b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, injected ?? anchor + skew))} }));
 } });`);
-    const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
+    const payload = { source: "startup", session_id: "new" }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
     // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
     // A 2 s budget, as hookMain gets through its host port, keeps a slow runner from skipping approved(); the injected 60 s jump still exhausts it.
     const library = join(f.root, "library-hook.ts");
