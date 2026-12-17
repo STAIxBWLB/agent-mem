@@ -42,8 +42,8 @@ const snapshot = (dir: string): Record<string, string> => {
   }
   return out;
 };
-const status = async (cwd: string) => JSON.parse(await runCli(["status", "--json"], { cwd, env: {}, stdinTTY: false })) as Record<string, unknown>;
-const statusLine = async (cwd: string) => (await runCli(["status"], { cwd, env: {}, stdinTTY: false })).split("\n").find(line => line.includes("session recap"));
+const status = async (cwd: string) => JSON.parse(await runCli(["status", "--json"], { cwd, env: {}, stdinTTY: false, stdoutTTY: false })) as Record<string, unknown>;
+const statusLine = async (cwd: string) => (await runCli(["status"], { cwd, env: {}, stdinTTY: false, stdoutTTY: false })).split("\n").find(line => line.includes("session recap"));
 const bulletsOf = (message?: string) => message?.split("\n").filter(line => line.startsWith("- ")).length ?? 0;
 
 test("#1016 status reports the recap setting and leaves the home unchanged", async () => {
@@ -70,6 +70,15 @@ test("#1016 SessionStart metrics count the returned recap bullets, never text, p
   const input = { source: "startup", session_id: "current-session-id", cwd: f.cwd, hook_event_name: "SessionStart" };
   const hooks = () => readMetrics(f.base).filter(sample => sample.kind === "hook");
   const last = () => hooks().at(-1)!;
+  // Each call must add exactly its own sample, so a skipped one cannot pass on the previous call's value.
+  const sampleOf = async (call: () => unknown) => {
+    const before = hooks().length; await call();
+    expect(hooks().length).toBe(before + 1); return last();
+  };
+  const functionalRun = (payload: object) => {
+    const child = f.runFunctional("SessionStart", payload);
+    expect(child.exitCode, child.stderr.toString()).toBe(0); return child;
+  };
   // Off by default: nothing is shown, and the sample still says so.
   expect((await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 })).output?.systemMessage).toBeUndefined();
   expect(last().recapShown).toBe(0);
@@ -78,23 +87,16 @@ test("#1016 SessionStart metrics count the returned recap bullets, never text, p
   expect(bulletsOf(shown.output?.systemMessage)).toBe(2);   // distinct sessions: each summary keeps its own bullet
   expect(last().recapShown).toBe(2);
   // The CLI entry point records exactly one sample with the count of what it printed.
-  const before = hooks().length;
-  const functional = JSON.parse(f.runFunctional("SessionStart", { ...input, session_id: "functional-session" }).stdout.toString()) as { systemMessage?: string };
-  expect(hooks().length).toBe(before + 1);
+  let functional: { systemMessage?: string } = {};
+  const printed = await sampleOf(() => { functional = JSON.parse(functionalRun({ ...input, session_id: "functional-session" }).stdout.toString()); });
   expect(bulletsOf(functional.systemMessage)).toBeGreaterThan(0);
-  expect(last().recapShown).toBe(bulletsOf(functional.systemMessage));
+  expect(printed.recapShown).toBe(bulletsOf(functional.systemMessage));
   // Nothing displayed means 0: a host that does not request a display, a resumed session, and a refused context.
-  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 });
-  expect(last().recapShown).toBe(0);
-  await runHook("SessionStart", { ...input, source: "resume" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
-  expect(last().recapShown).toBe(0);
-  f.runFunctional("SessionStart", { ...input, source: "resume", session_id: "functional-resume" });
-  expect(last().recapShown).toBe(0);
+  expect((await sampleOf(() => runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 }))).recapShown).toBe(0);
+  expect((await sampleOf(() => runHook("SessionStart", { ...input, source: "resume" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 }))).recapShown).toBe(0);
+  expect((await sampleOf(() => functionalRun({ ...input, source: "resume", session_id: "functional-resume" }))).recapShown).toBe(0);
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, piiPatterns: ["Untrusted"] }));
-  const refused = hooks().length;
-  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
-  expect(hooks().length).toBe(refused + 1);
-  expect(last().recapShown).toBe(0);
+  expect((await sampleOf(() => runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 }))).recapShown).toBe(0);
   // Other events carry no recap field.
   await runHook("Stop", { session_id: "current-session-id", cwd: f.cwd, hook_event_name: "Stop" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).not.toHaveProperty("recapShown");
