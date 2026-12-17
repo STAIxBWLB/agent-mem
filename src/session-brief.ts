@@ -1,5 +1,5 @@
 import { briefHeader as header, unavailableBrief as unavailable, type BriefResult } from "./brief-result.ts";
-import type { NativeBriefResult } from "./session-recap.ts";
+import type { RecapCandidate, RecapRows } from "./session-recap.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
@@ -8,7 +8,7 @@ import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
 import { curatedProfileBinding } from "./memory/curated-cache-state.ts";
-import { captureDisplay, captureLine, displayText, fitSummaryProjection, recapDisplayExcerpt, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
+import { captureDisplay, captureLine, displayText, fitSummaryProjection, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
 import { readWorkBrief, workLogSegments, workPolicyRevision } from "./brief-work.ts";
 import { assertFormatFloor, FormatFloorError } from "./memory/formats.ts";
 import { collectBindingReads } from "./memory/binding-read-set.ts";
@@ -102,8 +102,18 @@ function repoDisplay(view: RepoView): { data: unknown; partial: boolean } {
     partial: body.partial || title?.partial === true };
 }
 /** A short-lived, model-free projection. The hook host supplies the hard process deadline; this function owns no timer or child. */
+/** Hook-private and never serialized with the public brief: the retained rows keep their unfitted source (#1005). */
+const nativeRecaps = new WeakMap<BriefResult, { enabled: boolean; rows: () => RecapRows | undefined }>();
+
+/** The brief snapshots the setting with the rest of its configuration but does no display work for it. The hook
+ * calls this only after the final screen of the context, so the setting cannot change that context. */
+export function approvedRecapRows(result: BriefResult): (() => RecapRows | undefined) | undefined {
+  const entry = nativeRecaps.get(result);
+  return entry?.enabled ? entry.rows : undefined;
+}
+
 export async function sessionStartBrief(options: BriefOptions): Promise<BriefResult> {
-  let result: NativeBriefResult = unavailable();
+  let result = unavailable();
   const closers: (() => void)[] = [];
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
@@ -624,23 +634,23 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };
-      // Only project final rows, after refitting and late removals. A failed display
-      // must not replace an already computed brief with the unavailable fallback.
-      if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap && options.timeRemaining!() > 5) {
-        try {
-          const excerpts: string[] = [];
-          for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
-            if (!row || !lines.includes(row.line)) continue;
-            const data = row.data as { excerpt: string; event: string };
-            // Older displayText projections may end mid-grapheme. Only shorten
-            // an existing excerpt, never substitute the unfitted source.
-            const fitted = row === reservedSummary ? data : fitSummaryProjection(data, row.sourceText, row.size - 1) as typeof data | undefined;
-            if (!fitted || !data.excerpt.startsWith(fitted.excerpt) || !fitted.excerpt.trim()) continue;
-            const excerpt = recapDisplayExcerpt(row.sourceText, fitted.excerpt, data.event);
-            if (excerpt.trim()) excerpts.push(excerpt);
+      // The same constant work with the display on or off: only the renderer, after the final screen of this
+      // context, collects the final rows (after refitting and late removals) and fits them for display.
+      if (result.context && nativeCache && options.nativeSession?.requestRecap) {
+        const reserved = reservedSummary, otherSession = compactFallback;
+        nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {
+          // Equal lines can come from different sessions: each retained line admits one row.
+          const retained = new Map<string, number>();
+          for (const line of lines) retained.set(line, (retained.get(line) ?? 0) + 1);
+          const candidates: RecapCandidate[] = [];
+          for (const row of [reserved, ...preparedSummaries.slice(1)]) {
+            const left = row ? retained.get(row.line) ?? 0 : 0;
+            if (!row || !left) continue;
+            retained.set(row.line, left - 1);
+            candidates.push({ data: row.data as RecapCandidate["data"], sourceText: row.sourceText, ...(row === reserved ? {} : { maxLineBytes: row.size - 1 }) });
           }
-          if (excerpts.length) result.recap = { excerpts, otherSession: compactFallback };
-        } catch { /* Optional projection only. */ }
+          return candidates.length ? { candidates, otherSession } : undefined;
+        } });
       }
     }
   } catch { result = unavailable(); }

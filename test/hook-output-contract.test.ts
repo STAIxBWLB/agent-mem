@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { styleText } from "node:util";
 import { buildCaptureBriefCache, recapDisplayExcerpt } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -35,14 +35,17 @@ test("normal SessionStart hook emits only additionalContext and stays silent on 
 test("#1001 the optional display is bounded, plain text and safe to discard", async () => {
   const context = "model context", policy = { screen: async () => true };
   const plain = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } as const;
-  const render = (excerpts: string[], deadline = Infinity, allow = async () => true, model = context) =>
+  // A reserved row: the model excerpt is final, and the renderer restores joiners from its source.
+  const row = (sourceText: string, excerpt = sourceText) => ({ data: { excerpt, event: "Recap" }, sourceText });
+  const render = (excerpts: (string | ReturnType<typeof row>)[], deadline = Infinity, allow = async () => true, model = context) =>
     withSessionRecap({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: model } },
-      { rows: { excerpts, otherSession: false }, source: "startup", policy }, deadline, allow);
+      { rows: () => ({ candidates: excerpts.map(text => typeof text === "string" ? row(text) : text), otherSession: false }), source: "startup", policy }, deadline, allow);
   const red = styleText("red", "example", { validateStream: false });
   expect(red).not.toBe("example");
   expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
   // Keep the family emoji's ZWJs and the Persian ZWNJ, but flatten the zero-width space.
-  expect(await render(["👨‍👩‍👧​می‌روم"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- 👨‍👩‍👧 می‌روم" });
+  const joined = "👨‍👩‍👧​می‌روم";
+  expect(await render([row(joined, joined.replace(/[\p{Cc}\p{Cf}]/gu, " "))])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- 👨‍👩‍👧 می‌روم" });
   for (const rows of [[], ["  "], ["one", "two", "three", "four"], ["한".repeat(161)], Array(3).fill("a".repeat(400))])
     expect(await render(rows)).toEqual(plain);
   expect(await render(["valid"], 0)).toEqual(plain);
@@ -104,6 +107,87 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
     expect(start().stdout.toString()).toBe(plain);
     writeFileSync(cfg, JSON.stringify({ showSessionRecap: false }));
     expect(start().stdout.toString()).toBe(plain);
+  } finally { f.close(); }
+});
+
+test("#1005 the recap accessor stays off the package root, and expired collection skips projection", async () => {
+  const root = await import("../src/index.ts");
+  expect("approvedRecapRows" in root).toBe(false);
+  expect(typeof root.sessionStartBrief).toBe("function");
+  const output = { hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext: "context" } };
+  const policy = { screen: async () => true } as unknown as Parameters<typeof withSessionRecap>[1]["policy"];
+  const deadline = performance.now() + 20;
+  let projected = 0, collected = false;
+  const data = { get excerpt() { projected++; return "text"; }, event: "Recap" };
+  const rows = () => { while (performance.now() <= deadline); collected = true; return { candidates: [{ data, sourceText: "text" }], otherSession: false }; };
+  expect(await withSessionRecap(output, { rows, source: "startup", policy }, deadline, async () => true)).toEqual(output);
+  expect(collected).toBe(true);
+  expect(projected).toBe(0);
+});
+
+test("#1005 equal summary lines from two sessions show one bullet per retained row", () => {
+  const f = hookFixture();
+  try {
+    const cfg = join(f.base, "amem.config.json"), at = new Date().toISOString();
+    for (const session of ["first", "second"]) writeFileSync(join(f.root, session + ".jsonl"), JSON.stringify({
+      type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "same recap text",
+    }) + "\n");
+    mkdirSync(f.base, { recursive: true });
+    let checked = 0;
+    for (let briefBytes = 400; briefBytes <= 900; briefBytes += 25) {
+      writeFileSync(cfg, JSON.stringify({ showSessionRecap: true, briefBytes }));
+      const run = f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") });
+      if (!run.stdout.length) continue;
+      const output = JSON.parse(run.stdout.toString()), context = output.hookSpecificOutput.additionalContext as string;
+      const rows = context.split("\n").filter(line => line.startsWith('{"section":"capture"')).length;
+      const bullets = typeof output.systemMessage === "string" ? output.systemMessage.split("\n").length - 1 : 0;
+      expect(bullets).toBe(rows);
+      if (rows === 1) checked++;
+    }
+    expect(checked).toBeGreaterThan(0); // some budget keeps only one of the two equal rows
+  } finally { f.close(); }
+});
+
+// The display work jumps the clock past every deadline, either while collecting the retained rows or while
+// projecting an excerpt. Both run only after the parent approved the context, so the context cannot change.
+for (const [stage, file, anchor] of [
+  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {"],
+  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {"],
+] as const) for (const entry of ["hookMain", "runHook"] as const) test("#1005 " + stage + " that exhausts the deadline leaves the " + entry + " model context unchanged", () => {
+  const f = hookFixture();
+  try {
+    const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran");
+    writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
+      type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: "tight deadline recap",
+    }) + "\n");
+    const source = readFileSync(resolve(import.meta.dir, "../src", file), "utf8");
+    expect(source.split(anchor).length).toBe(2);
+    // BUN_OPTIONS splits on spaces: name the preload relative to the hook's cwd (f.root/project).
+    writeFileSync(join(f.root, "display-clock.ts"), `import { writeFileSync } from "node:fs";
+const now = performance.now.bind(performance);
+globalThis.displaySkew = () => { writeFileSync(${JSON.stringify(marker)}, "ran"); skew += 60_000; };
+let skew = 0; performance.now = () => now() + skew;
+Bun.plugin({ name: "display-clock", setup(b) {
+  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
+} });`);
+    const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
+    // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
+    const library = join(f.root, "library-hook.ts");
+    writeFileSync(library, `import { runHook } from ${JSON.stringify(resolve(import.meta.dir, "../src/hooks.ts"))};
+const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() });
+if (receipt.output) console.log(JSON.stringify(receipt.output));`);
+    const start = () => entry === "hookMain" ? f.runFunctional("SessionStart", payload, env)
+      : Bun.spawnSync([process.execPath, "--smol", library], { cwd: f.cwd, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: 5000 });
+    const plain = start();
+    expect(plain.exitCode).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const context = JSON.parse(plain.stdout.toString()).hookSpecificOutput.additionalContext as string;
+    expect(context).toContain("tight deadline recap");
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true }));
+    const enabled = start();
+    expect(enabled.exitCode).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(enabled.stdout.toString()).toBe(plain.stdout.toString());
   } finally { f.close(); }
 });
 
