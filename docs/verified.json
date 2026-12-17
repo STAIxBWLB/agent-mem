@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "documents": {
     "README.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         "bin/",
@@ -64,7 +64,7 @@
       ]
     },
     "docs/jcode.md": {
-      "verifiedAgainst": "625300ed8c60c73f3d24a1f47e7f02082022e48a",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "src/hook-jcode.ts",
         "src/hooks.ts",
@@ -114,7 +114,7 @@
       ]
     },
     "docs/setup.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
@@ -142,7 +142,7 @@
       ]
     },
     "docs/sync.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
@@ -156,7 +156,7 @@
       ]
     },
     "docs/development.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
@@ -170,7 +170,7 @@
       ]
     },
     "docs/recall.md": {
-      "verifiedAgainst": "6f538ce7e4194ddf22e5598c0f781439916724ef",
+      "verifiedAgainst": "2232e0bc39f866b404c3c04fc625320d7fe97639",
       "paths": [
         "package.json",
         ".bun-version",
