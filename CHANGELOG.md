@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
-- Claude Code can show recent session summaries at startup and after compaction. Set `"showSessionRecap": true` in the memory home's `amem.config.json` to opt in. The hook stays silent by default and adds no second copy to model context. Refs #1001.
+- Claude Code can show recent session summaries at startup and after compaction. Set `"showSessionRecap": true` in the memory home's `amem.config.json` to opt in. The hook stays silent by default and adds no second copy to model context. Older amem versions reject the key even when it is false, so upgrade every installation that uses the same memory home before opting in, and remove the key before downgrading. Refs #1001.
 
 ## 0.62.6
 
