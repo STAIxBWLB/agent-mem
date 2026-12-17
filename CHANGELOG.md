@@ -11,6 +11,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- Claude SessionStart can find a recap behind eight newer transcripts with no eligible summary. It checks up to eight more short tails within the existing deadline. Cold sibling lookups in remote projects can also skip an unnecessary Git command. Refs #995.
 - `amem ingest kimi` now reports `unreachable: true` and `remaining: false` when it cannot resume an unfinished transcript because no position was saved. This covers transcripts from other projects and those whose project is unknown. Refs #985.
 - If another project takes the last directory slot after preview, `--from-remote --apply` now reports the limit before staging or installing the log. `--abandon --confirm` still succeeds. Refs #988.
 

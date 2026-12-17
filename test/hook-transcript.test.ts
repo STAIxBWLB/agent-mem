@@ -436,6 +436,86 @@ test("#846 follow-up: a live append preserves a complete recap, while replacemen
   expect(truncatedRows.some(row => row.session === captureSessionKey(truncatedId))).toBe(false);
 });
 
+function sparseSiblings() {
+  const f = fixture(), files = Array.from({ length: 17 }, (_, i) => join(f.root, "sparse-" + (i + 1) + ".jsonl"));
+  function put(rank: number, text: string) {
+    const file = files[rank - 1]!;
+    writeFileSync(file, text);
+    utimesSync(file, 100 - rank, 100 - rank);
+  }
+  files.forEach((_, i) => put(i + 1, "{}\n"));
+  const options = { cwd: f.cwd, base: f.base, timeRemaining: () => 1000, screen: async () => true, isCurrentProject: async (cwd: string) => cwd === f.cwd };
+  return { ...f, files, put, options };
+}
+
+test("#995 startup and compact fallback recover a ninth recap without widening the worker pass", async () => {
+  const f = sparseSiblings();
+  f.put(9, recapLine(f.cwd, "ninth recap") + "\n");
+  const start = (source: string) => {
+    const run = f.runFunctional("SessionStart", { source, session_id: f.id, transcript_path: f.transcript });
+    expect(run.exitCode).toBe(0);
+    const out = JSON.parse(run.stdout.toString());
+    expect(out.systemMessage).toBeUndefined();
+    return out.hookSpecificOutput.additionalContext as string;
+  };
+  expect(start("startup")).toContain("ninth recap");
+  const fallback = start("compact");
+  expect(fallback).toContain("ninth recap");
+  expect(fallback).toContain("other session history");
+  expect(start("resume")).not.toContain("ninth recap");
+  expect(existsSync(join(f.base, "hook-transcripts"))).toBe(false);
+  expect(readSiblingTranscriptInputs(f.input, { maxFiles: 16 }).map(s => s.transcript_path)).toEqual(f.files.slice(0, 8));
+  await scanSiblingTranscriptTails(f.input, { ...f.options, deadline: performance.now() + 2000 });
+  expect((await f.drain()).some(row => row.excerpt === "ninth recap")).toBe(false);
+});
+
+test("#995 a single listing bounds older tails by rank and bytes and skips them on a primary hit", async () => {
+  const f = sparseSiblings();
+  const line = recapLine(f.cwd, "just inside") + "\n";
+  f.put(9, recapLine(f.cwd, "too deep") + "\n" + " ".repeat(64 * 1024));
+  f.put(16, "{}\n" + line + " ".repeat(64 * 1024 - Buffer.byteLength(line)));
+  f.put(17, recapLine(f.cwd, "past the limit") + "\n");
+  let listings = 0;
+  const seen: string[] = [];
+  const read = () => readSiblingRecapTails(f.input, { ...f.options,
+    listing: dir => { listings++; return readdirSync(dir, { withFileTypes: true }); },
+    screen: async (value: unknown) => {
+      const file = (value as { transcript_path?: string }).transcript_path;
+      if (file) seen.push(file);
+      return true;
+    },
+  });
+  expect((await read()).map(row => row.excerpt)).toEqual(["just inside"]);
+  expect(listings).toBe(1);
+  expect(seen).toEqual(f.files.slice(0, 16));
+  f.put(8, recapLine(f.cwd, "primary") + "\n");
+  seen.length = 0;
+  expect((await read()).map(row => row.excerpt)).toEqual(["primary"]);
+  expect(seen).toEqual(f.files.slice(0, 8));
+});
+
+test("#995 older siblings retain project, row, policy, file and deadline checks", async () => {
+  const f = sparseSiblings(), foreign = join(f.root, "other");
+  mkdirSync(foreign);
+  f.put(9, recapLine(foreign, "foreign") + "\n");
+  f.put(10, JSON.stringify({ ...JSON.parse(recapLine(f.cwd, "sidechain")), isSidechain: true }) + "\n");
+  f.put(11, recapLine(f.cwd, "policy marker") + "\n");
+  f.put(12, recapLine(f.cwd, "changed") + "\n");
+  f.put(13, recapLine(f.cwd, "verified") + "\n");
+  f.put(14, recapLine(f.cwd, "timeout") + "\n");
+  let left = 1000, truncated = false;
+  const rows = await readSiblingRecapTails(f.input, { ...f.options, timeRemaining: () => left,
+    screen: async value => {
+      if ((value as { transcript_path?: string }).transcript_path === f.files[13]) left = 0;
+      return !JSON.stringify(value).includes("policy marker");
+    },
+    afterRead: () => truncateSync(f.files[11]!, 0),
+    onTruncated: () => { truncated = true; },
+  });
+  expect(rows.map(row => row.excerpt)).toEqual(["verified"]);
+  expect(truncated).toBe(true);
+});
+
 test("sibling listing clamps to eight files and SessionStart reads recaps within its 16 MiB window", async () => {
   const f = fixture(), directory = dirname(f.transcript);
   for (let index = 0; index < 10; index++) writeFileSync(join(directory, `bounded-sibling-${index}.jsonl`), "");
