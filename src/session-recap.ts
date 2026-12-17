@@ -35,29 +35,44 @@ function recapExcerpts(candidates: readonly RecapCandidate[], deadline: number):
   return excerpts;
 }
 
-/** The caller has already approved the model context. Display is strictly optional. */
+/** Content-free display outcome for hook metrics: a count or a fixed reason class, never text, paths or IDs (#1016). */
+export type RecapSkip = "off" | "deadline" | "no-rows" | "too-many-rows" | "line-bytes" | "output-bytes" | "policy" | "error";
+/** #1016 hook metric: `recapShown` counts bullets in the emitted systemMessage (a plain count); 0 carries `recapSkip`. */
+export interface RecapMetric { recapShown: number; recapSkip?: RecapSkip }
+export interface RecapOutcome { shown: number; skip?: RecapSkip }
+
+/** The caller has already approved the model context. Display is strictly optional. `shown` counts the bullets in
+ * the systemMessage actually returned; a display that was built and then dropped reports 0 with its reason. */
 export async function withSessionRecap(
   output: SessionOutput,
   display: RecapDisplay,
   deadline: number,
   publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean>,
-): Promise<SessionOutput & { systemMessage?: string }> {
-  if (performance.now() >= deadline) return output;
+): Promise<{ output: SessionOutput & { systemMessage?: string } } & RecapOutcome> {
+  const skipped = (skip: RecapSkip) => ({ output, shown: 0, skip });
+  if (performance.now() >= deadline) return skipped("deadline");
   try {
     const { source, policy } = display, rows = display.rows();
-    if (!rows || rows.candidates.length > 3 || performance.now() >= deadline) return output;
+    if (!rows) return skipped("no-rows");
+    if (rows.candidates.length > 3) return skipped("too-many-rows");
+    if (performance.now() >= deadline) return skipped("deadline");
     const excerpts = recapExcerpts(rows.candidates, deadline);
-    if (!excerpts?.length || performance.now() >= deadline) return output;
+    if (!excerpts) return skipped("deadline");
+    if (!excerpts.length) return skipped("no-rows");
+    if (performance.now() >= deadline) return skipped("deadline");
     const title = rows.otherSession ? "Other session history" : source === "compact" ? "Current session recap" : "Recent session recaps";
     const lines = [title];
     for (const excerpt of excerpts) {
       const text = flattenRecapControls(stripVTControlCharacters(excerpt)).trim();
-      if (!text || Buffer.byteLength(text) > 480) return output;
+      if (!text || Buffer.byteLength(text) > 480) return skipped("line-bytes");
       lines.push("- " + text);
     }
     const systemMessage = lines.join("\n"), visible = { ...output, systemMessage };
-    if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return output;
-    if (performance.now() < deadline && await publicBefore(policy, { systemMessage }, deadline) && performance.now() < deadline) return visible;
+    if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return skipped("output-bytes");
+    if (performance.now() >= deadline) return skipped("deadline");
+    const approved = await publicBefore(policy, { systemMessage }, deadline);
+    if (performance.now() >= deadline) return skipped("deadline");
+    return approved ? { output: visible, shown: lines.length - 1 } : skipped("policy");
   } catch { /* Keep the original context on renderer or policy failure. */ }
-  return output;
+  return skipped("error");
 }

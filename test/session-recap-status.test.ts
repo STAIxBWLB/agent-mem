@@ -1,0 +1,100 @@
+import { afterEach, expect, test } from "bun:test";
+import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { briefCacheFile } from "../src/brief-cache.ts";
+import { runCli } from "../src/cli.ts";
+import { runHook } from "../src/hooks.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
+
+// #1016: `amem status` reports the recap setting and the capture brief cache read-only; SessionStart metrics carry
+// only a bullet count or a fixed reason class.
+const clean: (() => void)[] = [];
+const oldHome = process.env.HOME, oldAmem = process.env.AMEM_HOME, oldPeer = process.env.AGENTHUB_PEER_ID;
+afterEach(() => {
+  process.env.HOME = oldHome;
+  if (oldAmem === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = oldAmem;
+  if (oldPeer === undefined) delete process.env.AGENTHUB_PEER_ID; else process.env.AGENTHUB_PEER_ID = oldPeer;
+  for (const close of clean.splice(0)) close();
+});
+
+function fixture() {
+  delete process.env.AGENTHUB_PEER_ID;
+  const f = hookFixture(); clean.push(f.close); process.env.HOME = f.env.HOME; process.env.AMEM_HOME = f.base;
+  return f;
+}
+function seed(f: ReturnType<typeof fixture>, excerpts: readonly string[]) {
+  const at = Date.now(), store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+  try {
+    excerpts.forEach((excerpt, index) => store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey("prior"), excerpt, at: new Date(at + index).toISOString(), paths: [] }));
+    buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+    return store.dir;
+  } finally { store.close(); }
+}
+const snapshot = (dir: string): Record<string, string> => {
+  const out: Record<string, string> = {};
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir, { recursive: true }) as string[]) {
+    const stat = lstatSync(join(dir, name));
+    out[name] = `${stat.isDirectory() ? "d" : stat.size}:${stat.mtimeMs}`;
+  }
+  return out;
+};
+const status = async (cwd: string) => JSON.parse(await runCli(["status", "--json"], { cwd, env: {}, stdinTTY: false })) as Record<string, unknown>;
+const statusLine = async (cwd: string) => (await runCli(["status"], { cwd, env: {}, stdinTTY: false })).split("\n").find(line => line.includes("session recap"));
+
+test("#1016 status reports recap off and a missing cache on a fresh home without creating anything", async () => {
+  const f = fixture(), before = snapshot(f.base);
+  expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: false, captureBriefCache: "missing" });
+  expect(await statusLine(f.cwd)).toContain("off, capture brief cache missing");
+  expect(snapshot(f.base)).toEqual(before);
+  expect(existsSync(join(f.base, "machine.json"))).toBe(false);
+});
+
+test("#1016 status reports recap on with a present, partial or invalid cache and leaves the home unchanged", async () => {
+  const f = fixture(), dir = seed(f, ["prior recap"]);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  const file = briefCacheFile({ directory: dir, project: f.project, section: "capture" }, 2), before = snapshot(f.base);
+  const json = await status(f.cwd);
+  expect(json.sessionRecap).toEqual({ enabled: true, captureBriefCache: "present" });
+  expect(await statusLine(f.cwd)).toContain("on, capture brief cache present");
+  expect(snapshot(f.base)).toEqual(before);
+  // Additive only: the existing keys keep their names.
+  for (const key of ["home", "config", "candidates", "active", "pending"]) expect(json).toHaveProperty(key);
+  const cache = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...cache, partial: true }), { mode: 0o600 });
+  expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: true, captureBriefCache: "partial" });
+  writeFileSync(file, "{", { mode: 0o600 });
+  expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: true, captureBriefCache: "invalid" });
+});
+
+test("#1016 SessionStart metrics count emitted recap bullets or name a fixed skip class, never text, paths or IDs", async () => {
+  const f = fixture();
+  seed(f, ["SECRET_RECAP_ONE", "SECRET_RECAP_TWO"]);
+  const input = { source: "startup", session_id: "current-session-id", cwd: f.cwd, hook_event_name: "SessionStart" };
+  const last = () => readMetrics(f.base).filter(sample => sample.kind === "hook").at(-1)!;
+  // Off by default: no display is built.
+  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  const shown = await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  const bullets = shown.output?.systemMessage?.split("\n").filter(line => line.startsWith("- ")).length;
+  expect(bullets).toBeGreaterThan(0);
+  expect(last().recapShown).toBe(bullets!);
+  expect(last()).not.toHaveProperty("recapSkip");
+  // Shown on the functional path too.
+  const functional = JSON.parse(f.runFunctional("SessionStart", input).stdout.toString());
+  expect(last().recapShown).toBe(functional.systemMessage.split("\n").filter((line: string) => line.startsWith("- ")).length);
+  // A non-Claude host does not request a display.
+  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 });
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
+  const text = readFileSync(join(f.base, "metrics.jsonl"), "utf8");
+  for (const leak of ["SECRET_RECAP", "current-session-id", f.cwd, f.root]) expect(text).not.toContain(leak);
+  for (const sample of readMetrics(f.base)) if ("recapShown" in sample) {
+    expect(Number.isSafeInteger(sample.recapShown) && sample.recapShown! >= 0).toBe(true);
+    if (sample.recapSkip !== undefined) expect(["off", "deadline", "no-rows", "too-many-rows", "line-bytes", "output-bytes", "policy", "error"]).toContain(sample.recapSkip);
+  }
+});

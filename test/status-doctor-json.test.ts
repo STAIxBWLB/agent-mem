@@ -6,6 +6,7 @@ import { runCli } from "../src/cli.ts";
 import { realPath } from "../src/memory/platform.ts";
 
 // #590: the human status/doctor reports changed; `--json` must stay byte-identical to main (78e411bb) for the same home.
+// #1016 added only the top-level `sessionRecap` key to the status golden.
 // The goldens were written from that main commit by running this file with AMEM_WRITE_JSON_GOLDEN=1 before the renderer change.
 const GOLDEN = join(import.meta.dir, "fixtures", "status-doctor-json");
 // A macOS tmpdir resolves through /private; both spellings of the scratch paths normalize to the same token.

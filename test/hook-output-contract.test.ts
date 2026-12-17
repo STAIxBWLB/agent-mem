@@ -37,9 +37,17 @@ test("#1001 the optional display is bounded, plain text and safe to discard", as
   const plain = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } as const;
   // A reserved row: the model excerpt is final, and the renderer restores joiners from its source.
   const row = (sourceText: string, excerpt = sourceText) => ({ data: { excerpt, event: "Recap" }, sourceText });
-  const render = (excerpts: (string | ReturnType<typeof row>)[], deadline = Infinity, allow = async () => true, model = context) =>
+  const outcome = (excerpts: (string | ReturnType<typeof row>)[], deadline = Infinity, allow = async () => true, model = context) =>
     withSessionRecap({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: model } },
       { rows: () => ({ candidates: excerpts.map(text => typeof text === "string" ? row(text) : text), otherSession: false }), source: "startup", policy }, deadline, allow);
+  const render = async (...args: Parameters<typeof outcome>) => (await outcome(...args)).output;
+  // #1016: the metric counts only bullets in the returned systemMessage, and a dropped display reports a fixed reason.
+  expect(await outcome(["one", "two"])).toMatchObject({ shown: 2 });
+  expect(await outcome(["one"])).not.toHaveProperty("skip");
+  for (const [rows, skip] of [[[], "no-rows"], [["  "], "no-rows"], [["one", "two", "three", "four"], "too-many-rows"], [["한".repeat(161)], "line-bytes"]] as const)
+    expect(await outcome([...rows])).toMatchObject({ shown: 0, skip });
+  expect(await outcome(["one"], Infinity, async () => false)).toMatchObject({ shown: 0, skip: "policy" });
+  expect(await outcome(["one"], 0)).toMatchObject({ shown: 0, skip: "deadline" });
   const red = styleText("red", "example", { validateStream: false });
   expect(red).not.toBe("example");
   expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
@@ -120,7 +128,7 @@ test("#1005 the recap accessor stays off the package root, and expired collectio
   let projected = 0, collected = false;
   const data = { get excerpt() { projected++; return "text"; }, event: "Recap" };
   const rows = () => { while (performance.now() <= deadline); collected = true; return { candidates: [{ data, sourceText: "text" }], otherSession: false }; };
-  expect(await withSessionRecap(output, { rows, source: "startup", policy }, deadline, async () => true)).toEqual(output);
+  expect(await withSessionRecap(output, { rows, source: "startup", policy }, deadline, async () => true)).toEqual({ output, shown: 0, skip: "deadline" });
   expect(collected).toBe(true);
   expect(projected).toBe(0);
 });
