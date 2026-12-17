@@ -48,11 +48,14 @@ const bulletsOf = (message?: string) => message?.split("\n").filter(line => line
 
 test("#1016 status reports the recap setting and leaves the home unchanged", async () => {
   const f = fixture(), before = snapshot(f.base);
+  expect(existsSync(f.base)).toBe(false);
   const off = await status(f.cwd);
   expect(off.sessionRecap).toEqual({ enabled: false });
   expect(await statusLine(f.cwd)).toMatch(/session recap:\s+off$/);
   expect(snapshot(f.base)).toEqual(before);
   expect(existsSync(join(f.base, "machine.json"))).toBe(false);
+  // An empty directory snapshots like a missing one, so check status did not create the home itself.
+  expect(existsSync(f.base)).toBe(false);
   mkdirSync(f.base, { recursive: true, mode: 0o700 });
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
   const configured = snapshot(f.base), on = await status(f.cwd);
