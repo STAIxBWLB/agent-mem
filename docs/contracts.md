@@ -495,7 +495,9 @@ The native hook parent screens the complete input and an unshared snapshot, then
 
 Only an explicit machine `showSessionRecap: true` enables a top-level `systemMessage` on Claude `SessionStart` with source `startup` or `compact`. The library and CLI share one response builder. The model receives the same `hookSpecificOutput.additionalContext` once. Resume, other sources, other hosts and other events keep their previous output.
 
-The display uses only screened Recap and fallback Compact excerpts that remain after final byte fitting and trimming, in brief order. It performs no second transcript scan or storage write. Work, instructions, Records, diagnostics, paths and curated notes stay out of the display. After compaction the hook selects the verified current recap alone. If that recap is unavailable, only sibling summaries can appear under "Other session history".
+The display uses only screened Recap and fallback Compact excerpts retained in the model's 1,200-byte `additionalContext`, in brief order. At startup, only one multibyte summary typically fits. A Korean summary line often takes 330-400 UTF-8 bytes. Work items, curated notes and Record lines share the budget. If no summary survives final trimming, the hook omits `systemMessage`.
+
+The display performs no second transcript scan or storage write. Work, instructions, Records, diagnostics, paths and curated notes stay out of the display. After compaction the hook selects the verified current recap alone. If that recap is unavailable, only sibling summaries can appear under "Other session history".
 
 The model context still replaces format controls with spaces. Within the retained prefix, the terminal display preserves zero-width joiners and non-joiners. It omits a whole grapheme if the prefix or byte cap would split it. The renderer neutralizes other format controls, including bidirectional controls, and screens the complete user message under the same policy.
 

@@ -173,7 +173,9 @@ With the Claude Code hooks installed, add `"showSessionRecap": true` to the JSON
 }
 ```
 
-At startup, Claude Code shows up to three recent session summaries. After compaction it shows the current recap when available and labels any fallback as "Other session history". Resuming a session does not print a new recap. Anyone who can see the terminal or a screen recording can read the text. A session's scrollback can still contain earlier messages.
+At startup, Claude Code shows at most three recent summaries, and only those that fit in the model's 1,200-byte `additionalContext`. For multibyte text such as Korean, Chinese or Japanese, usually only one summary fits. Work items, curated notes and Record lines share that space. If no summary fits, no recap appears.
+
+After compaction, Claude Code shows the current recap when available and labels any fallback as "Other session history". Resuming a session does not print a new recap. Anyone who can see the terminal or a screen recording can read the text. A session's scrollback can still contain earlier messages.
 
 The default is off. Remove the key or set it to `false` to stop new messages without reinstalling hooks. Older versions that do not recognize this key reject the configuration, so remove it before downgrading or sharing the home with those versions. The repository's `.amem/config` cannot set it. The console's Recap panel remains available on demand with either setting.
 
