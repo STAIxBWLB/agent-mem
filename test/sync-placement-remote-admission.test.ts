@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
@@ -11,7 +11,10 @@ import { ensureShardDescriptor, shardDir, shardKeyHash } from "../src/memory/sha
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
-import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { bareRemote, closeInventoryFixtures, installSyntheticRealm, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
+import { PLACEMENT_SOURCE_MAX_BYTES, PLACEMENT_SOURCE_MAX_ROWS } from "../src/memory/sync-placement-bound.ts";
+import { readActivePlacementBinding } from "../src/memory/sync-placement-active.ts";
+import { readPlacementRuntimeMarkers } from "../src/memory/sync-placement-guard.ts";
 import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
 import { PlacementSourceBoundError } from "../src/memory/sync-placement-capture.ts";
 import { PLACEMENT_PROJECT_ENTRY_LIMIT } from "../src/memory/sync-placement-project-directories.ts";
@@ -345,5 +348,44 @@ test("an orphan remote stage is retained and never reported as abandoned", async
     await expect(invoke(["--resume"])).rejects.toThrow("docs/purge.md");
     await expect(invoke(["--abandon", "--confirm"])).rejects.toThrow("docs/purge.md");
     expect(readFileSync(join(stage, "unattributed"), "utf8")).toBe("retain");
+  } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+}, 120_000);
+
+/** #989: inflate one read user segment past a capture read budget; returns a restore callback. */
+function exceedReadBudget(home: string, kind: "rows" | "bytes"): () => void {
+  const dir = join(home, "user", "legacy", "log"), file = join(dir, readdirSync(dir).find(name => name.endsWith(".jsonl"))!), original = readFileSync(file);
+  // A sparse file reaches the byte budget from its size alone; the reader refuses before reading it.
+  if (kind === "bytes") truncateSync(file, PLACEMENT_SOURCE_MAX_BYTES + 1); else appendFileSync(file, "{}\n".repeat(PLACEMENT_SOURCE_MAX_ROWS + 1));
+  return () => writeFileSync(file, original);
+}
+
+test("#989: rows and bytes read budgets emit only kind, limit and observed inside sourceBlocker.bound", async () => {
+  const shared = "example.test/adoption-budget/shared", target = "example.test/adoption-budget/target", local = "example.test/adoption-budget/local";
+  const a = await inventoryFixture(2, [shared, target], true), b = await inventoryFixture(1, [shared], true), remote = bareRemote();
+  expect((await sync(a.home, a.opts(remote))).ok).toBe(true);
+  expect((await sync(b.home, b.opts(remote))).ok).toBe(true);
+  const markers = readPlacementRuntimeMarkers(b.home);
+  installSyntheticRealm(b.home, readActivePlacementBinding(b.home, markers.profile, markers.shards)!.epoch.generation, local);
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = b.home;
+  try {
+    for (const kind of ["rows", "bytes"] as const) {
+      const limit = kind === "rows" ? PLACEMENT_SOURCE_MAX_ROWS : PLACEMENT_SOURCE_MAX_BYTES, restore = exceedReadBudget(b.home, kind);
+      try {
+        const before = inspectionFilesystemSnapshot(b.home);
+        for (const source of [[local], [target, "--from-remote"]]) for (const mode of ["--dry-run", "--apply"] as const) {
+          let exitCode = 0;
+          const output = await runCli(["migrate", "--sync-placement", "--admit", ...source, mode, "--json"],
+            { cwd: b.root, env: {}, visibility: privateVisibility, onExitCode: code => { exitCode = code; } });
+          expect(exitCode).toBe(1);
+          const { sourceBlocker } = JSON.parse(output);
+          expect(Object.keys(sourceBlocker).sort()).toEqual(["bound", "kind", "nextStep"]);
+          expect(sourceBlocker.kind).toBe("bound");
+          expect(sourceBlocker.bound).toEqual({ kind, limit, observed: expect.any(Number) });
+          expect(sourceBlocker.bound.observed).toBeGreaterThan(limit);
+          expect(sourceBlocker.nextStep).toContain("reviewed chunked placement capture");
+        }
+        expect(inspectionFilesystemSnapshot(b.home)).toEqual(before);
+      } finally { restore(); }
+    }
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 }, 120_000);
