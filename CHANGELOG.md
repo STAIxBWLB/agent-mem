@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
-- `docs/contracts.md`, `docs/cli.md` and `docs/setup.md` now match the code for Kimi discovery and admission. A discovery limit records `source_bound` before any file is read, so a later file error still counts in `errors` while its reason and version go unreported, and rotation advice is omitted when an earlier discovery limit, such as the index window, already applies. Admission bounds name `rows` (20,000) and `bytes` (64 MiB) beside `source-files` and `metadata-bytes`. Automatic capture needs the host to deliver its session-end event. The Qwen `unsupported_version` example is 0.28.0. Refs #987.
+- `docs/contracts.md`, `docs/cli.md` and `docs/setup.md` now match the code for Kimi discovery and admission. An index-window, agent-entry or walk limit records `source_bound` before any file is read, so a later file error still counts in `errors` while its reason and version go unreported, and rotation advice is omitted when an earlier discovery limit, such as the index window, already applies. Admission bounds name `rows` (20,000) and `bytes` (64 MiB) beside `source-files` and `metadata-bytes`. Automatic capture needs the host to deliver its session-end event. The Qwen `unsupported_version` example is 0.28.0. Refs #987.
 - The README states that `amem mcp` and the Claude plugin need Bun 1.4.4 or newer, the minimum of the pinned `@staix/mcp-stdio`. A CLI test now pins the exact `sourceBlocker.bound` fields for row and byte read budgets. Refs #989.
 
 ### Fixed
