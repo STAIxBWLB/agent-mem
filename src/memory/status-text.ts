@@ -12,6 +12,8 @@ export interface StatusView {
   deadLeasesRemoved?: { lease: string; at: string }[]; refusals?: string[];
   /** #581: present only while this working root last resolved to a different, unjoined key. */
   projectTransition?: { previousKey: string; key: string; previousCuratedNotes: number | null; aliasCommand: string; keepCommand: string };
+  /** #1016: whether SessionStart recaps are on. */
+  sessionRecap?: { enabled: boolean };
 }
 
 /** Human rendering options (#590): `--verbose` history lines, the wrap width and the version in the context line. */
@@ -91,6 +93,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
     ...(shadow ? [{ state: "ok" as const, name: "record kind shadow", fact: shadow.mode + (last
       ? `, last run ${last.sent} sent, ${last.abstained} abstained, ${last.failed} failed, ${last.skipped} skipped` : "") }] : []),
     { state: "ok", name: "policy", fact: `machine ${machine ?? "none (defaults)"}, repo ${repo ?? "none"}, ${plural(denyPaths, "deny path")}, ${plural(piiPatterns, "PII pattern")}${limitFacts.length ? `, ${limitFacts.join(", ")}` : ""}` },
+    ...(status.sessionRecap ? [{ state: "ok" as const, name: "session recap", fact: status.sessionRecap.enabled ? "on" : "off" }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);

@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- `amem status` reports whether the Claude session recap is on (`sessionRecap.enabled` in `--json`). SessionStart hook metrics record `recapShown`, the number of recap bullets the hook returned, with no text, paths or session IDs. Refs #1016.
+
 ### Fixed
 
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.

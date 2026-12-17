@@ -37,5 +37,8 @@
     "danglingIds": [],
     "legacyLocalRows": 0,
     "legacyMainRows": 0
+  },
+  "sessionRecap": {
+    "enabled": false
   }
 }
