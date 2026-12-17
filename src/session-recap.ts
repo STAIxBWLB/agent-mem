@@ -5,10 +5,13 @@ import { HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
 import type { MemoryPolicy } from "./memory/policy.ts";
 
 export interface RecapDisplay {
-  rows: NonNullable<BriefResult["recap"]>;
+  rows: { excerpts: string[]; otherSession: boolean };
   source: "startup" | "compact";
   policy: MemoryPolicy;
 }
+
+/** Only the native hook reads the retained excerpts. Public briefs keep the v1 shape. */
+export type NativeBriefResult = BriefResult & { recap?: RecapDisplay["rows"] };
 
 type SessionOutput = { hookSpecificOutput: { hookEventName: "SessionStart"; additionalContext: string } };
 

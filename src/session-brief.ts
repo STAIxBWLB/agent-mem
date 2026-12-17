@@ -1,4 +1,5 @@
 import { briefHeader as header, unavailableBrief as unavailable, type BriefResult } from "./brief-result.ts";
+import type { NativeBriefResult } from "./session-recap.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
@@ -102,7 +103,7 @@ function repoDisplay(view: RepoView): { data: unknown; partial: boolean } {
 }
 /** A short-lived, model-free projection. The hook host supplies the hard process deadline; this function owns no timer or child. */
 export async function sessionStartBrief(options: BriefOptions): Promise<BriefResult> {
-  let result = unavailable();
+  let result: NativeBriefResult = unavailable();
   const closers: (() => void)[] = [];
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;

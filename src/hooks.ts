@@ -13,7 +13,7 @@ import { HookWorkerRss } from "./hook-rss-wire.ts";
 import { appendMetrics, briefObservation, captureDropSummary, type BriefObservation, type RecordVariantMetric, type JcodeJournalTiming, type TranscriptTiming, type TranscriptTailPhase } from "./memory/metrics.ts";
 import { stageHookCapture, validateHookContextInput, drainHookCaptures, hookCaptureScope, quarantineHookScope, HookSpoolFull, type HookAgent, type PendingHookCapture } from "./hook-spool.ts";
 import type { SessionStartHost } from "./session-start-input.ts";
-import type { RecapDisplay } from "./session-recap.ts";
+import type { NativeBriefResult, RecapDisplay } from "./session-recap.ts";
 export type { NormalizedSessionStartInput, SessionStartHost } from "./session-start-input.ts";
 import { jcodeHookCapture, jcodeJournalTarget } from "./hook-jcode.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -441,7 +441,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== "qwen");
     const { source } = normalized;
     const requestRecap = host === "claude" && options.agent !== "jcode" && (source === "startup" || source === "compact");
-    const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature, requestRecap }, projectFromCwd: true, timeRemaining: remaining });
+    const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature, requestRecap }, projectFromCwd: true, timeRemaining: remaining }) as NativeBriefResult;
     result.pending = !!pending && !result.captured;
     result.dropped = currentDropped;
     if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope) return result;

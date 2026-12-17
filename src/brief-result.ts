@@ -1,8 +1,6 @@
 type Coverage = "complete" | "partial" | "unavailable";
 export interface BriefResult {
   context: string;
-  /** Opted-in native Claude hooks only. Contains only excerpts retained in context. */
-  recap?: { excerpts: string[]; otherSession: boolean };
   /** Conservative token upper bound: one token per serialized UTF-8 byte, including the coverage header. */
   tokens: number;
   partial: boolean;
