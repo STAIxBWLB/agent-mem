@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
-import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { styleText } from "node:util";
 import { buildCaptureBriefCache, recapDisplayExcerpt } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -35,14 +35,17 @@ test("normal SessionStart hook emits only additionalContext and stays silent on 
 test("#1001 the optional display is bounded, plain text and safe to discard", async () => {
   const context = "model context", policy = { screen: async () => true };
   const plain = { hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: context } } as const;
-  const render = (excerpts: string[], deadline = Infinity, allow = async () => true, model = context) =>
+  // A reserved row: the model excerpt is final, and the renderer restores joiners from its source.
+  const row = (sourceText: string, excerpt = sourceText) => ({ data: { excerpt, event: "Recap" }, sourceText });
+  const render = (excerpts: (string | ReturnType<typeof row>)[], deadline = Infinity, allow = async () => true, model = context) =>
     withSessionRecap({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: model } },
-      { rows: { excerpts, otherSession: false }, source: "startup", policy }, deadline, allow);
+      { rows: { candidates: excerpts.map(text => typeof text === "string" ? row(text) : text), otherSession: false }, source: "startup", policy }, deadline, allow);
   const red = styleText("red", "example", { validateStream: false });
   expect(red).not.toBe("example");
   expect(await render([red + "\ttext"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- example text" });
   // Keep the family emoji's ZWJs and the Persian ZWNJ, but flatten the zero-width space.
-  expect(await render(["👨‍👩‍👧​می‌روم"])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- 👨‍👩‍👧 می‌روم" });
+  const joined = "👨‍👩‍👧​می‌روم";
+  expect(await render([row(joined, joined.replace(/[\p{Cc}\p{Cf}]/gu, " "))])).toEqual({ ...plain, systemMessage: "Recent session recaps\n- 👨‍👩‍👧 می‌روم" });
   for (const rows of [[], ["  "], ["one", "two", "three", "four"], ["한".repeat(161)], Array(3).fill("a".repeat(400))])
     expect(await render(rows)).toEqual(plain);
   expect(await render(["valid"], 0)).toEqual(plain);
@@ -104,6 +107,38 @@ test("#1001 the only opt-in change is a screened user message with the fitted ex
     expect(start().stdout.toString()).toBe(plain);
     writeFileSync(cfg, JSON.stringify({ showSessionRecap: false }));
     expect(start().stdout.toString()).toBe(plain);
+  } finally { f.close(); }
+});
+
+test("#1005 display work that exhausts the deadline leaves the model context unchanged", () => {
+  const f = hookFixture();
+  try {
+    const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran"), preload = join(f.root, "display-clock.ts");
+    writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
+      type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: "tight deadline recap",
+    }) + "\n");
+    // The display projection jumps the clock past every deadline. It must run only after the parent approved the context.
+    const file = resolve(import.meta.dir, "../src/brief-capture.ts"), anchor = "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {";
+    const source = readFileSync(file, "utf8");
+    expect(source.split(anchor).length).toBe(2);
+    writeFileSync(preload, `import { writeFileSync } from "node:fs";
+const now = performance.now.bind(performance);
+globalThis.displaySkew = () => { writeFileSync(${JSON.stringify(marker)}, "ran"); skew += 60_000; };
+let skew = 0; performance.now = () => now() + skew;
+Bun.plugin({ name: "display-clock", setup(b) {
+  b.onLoad({ filter: /[/]brief-capture[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
+} });`);
+    const start = () => f.runFunctional("SessionStart", { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, { BUN_OPTIONS: `--preload=${preload}` });
+    const plain = start();
+    expect(plain.exitCode).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    const context = JSON.parse(plain.stdout.toString()).hookSpecificOutput.additionalContext as string;
+    expect(context).toContain("tight deadline recap");
+    writeFileSync(cfg, JSON.stringify({ showSessionRecap: true }));
+    const enabled = start();
+    expect(enabled.exitCode).toBe(0);
+    expect(existsSync(marker)).toBe(true);
+    expect(enabled.stdout.toString()).toBe(plain.stdout.toString());
   } finally { f.close(); }
 });
 

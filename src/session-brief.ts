@@ -1,5 +1,5 @@
 import { briefHeader as header, unavailableBrief as unavailable, type BriefResult } from "./brief-result.ts";
-import type { NativeBriefResult } from "./session-recap.ts";
+import type { NativeBriefResult, RecapCandidate } from "./session-recap.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
@@ -8,7 +8,7 @@ import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
 import { curatedProfileBinding } from "./memory/curated-cache-state.ts";
-import { captureDisplay, captureLine, displayText, fitSummaryProjection, recapDisplayExcerpt, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
+import { captureDisplay, captureLine, displayText, fitSummaryProjection, recordDisplay, selectBriefSummaries, validCachedCapture } from "./brief-capture.ts";
 import { readWorkBrief, workLogSegments, workPolicyRevision } from "./brief-work.ts";
 import { assertFormatFloor, FormatFloorError } from "./memory/formats.ts";
 import { collectBindingReads } from "./memory/binding-read-set.ts";
@@ -624,23 +624,15 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       if (Buffer.byteLength(context) > maximum) result = unavailable();
       else result = { context, tokens: Buffer.byteLength(context), partial: Object.values(coverage).some(value => value !== "complete"), coverage };
-      // Only project final rows, after refitting and late removals. A failed display
-      // must not replace an already computed brief with the unavailable fallback.
-      if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap && options.timeRemaining!() > 5) {
-        try {
-          const excerpts: string[] = [];
-          for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
-            if (!row || !lines.includes(row.line)) continue;
-            const data = row.data as { excerpt: string; event: string };
-            // Older displayText projections may end mid-grapheme. Only shorten
-            // an existing excerpt, never substitute the unfitted source.
-            const fitted = row === reservedSummary ? data : fitSummaryProjection(data, row.sourceText, row.size - 1) as typeof data | undefined;
-            if (!fitted || !data.excerpt.startsWith(fitted.excerpt) || !fitted.excerpt.trim()) continue;
-            const excerpt = recapDisplayExcerpt(row.sourceText, fitted.excerpt, data.event);
-            if (excerpt.trim()) excerpts.push(excerpt);
-          }
-          if (excerpts.length) result.recap = { excerpts, otherSession: compactFallback };
-        } catch { /* Optional projection only. */ }
+      // Only keep final rows, after refitting and late removals. Grapheme fitting for the
+      // display waits for the lazily loaded renderer, after the parent approves this context.
+      if (result.context && nativeCache && showSessionRecap && options.nativeSession?.requestRecap) {
+        const candidates: RecapCandidate[] = [];
+        for (const row of [reservedSummary, ...preparedSummaries.slice(1)]) {
+          if (!row || !lines.includes(row.line)) continue;
+          candidates.push({ data: row.data as RecapCandidate["data"], sourceText: row.sourceText, ...(row === reservedSummary ? {} : { maxLineBytes: row.size - 1 }) });
+        }
+        if (candidates.length) result.recap = { candidates, otherSession: compactFallback };
       }
     }
   } catch { result = unavailable(); }

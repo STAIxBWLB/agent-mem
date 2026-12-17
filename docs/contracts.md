@@ -499,7 +499,7 @@ The display uses only screened Recap and fallback Compact excerpts that remain a
 
 The model context still replaces format controls with spaces. Within the retained prefix, the terminal display preserves zero-width joiners and non-joiners. It omits a whole grapheme if the prefix or byte cap would split it. The renderer neutralizes other format controls, including bidirectional controls, and screens the complete user message under the same policy.
 
-The display allows up to three sessions, at most 480 UTF-8 bytes per Recap or 240 per Compact, and 1,200 bytes including headings and separators. The complete serialized response including the final newline must fit in 8,192 bytes. Missing summaries, refusal, overflow, rendering failure or insufficient time omit the optional message and preserve the original response. The hook keeps its existing deadline.
+The display allows up to three sessions, at most 480 UTF-8 bytes per Recap or 240 per Compact, and 1,200 bytes including headings and separators. The complete serialized response including the final newline must fit in 8,192 bytes. Missing summaries, refusal, overflow, rendering failure or insufficient time omit the optional message and preserve the original response. The hook keeps its existing deadline. The display excerpts are fitted and rendered only after the hook approves the model context, so the setting cannot change that context, even near the deadline (#1005).
 
 ### Native SessionStart deadline ceiling (Option A)
 
