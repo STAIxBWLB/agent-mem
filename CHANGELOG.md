@@ -11,6 +11,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- `amem ingest kimi` now reports `unreachable: true` and `remaining: false` when it cannot resume an unfinished transcript because no position was saved. This covers transcripts from other projects and those whose project is unknown. Refs #985.
 - If another project takes the last directory slot after preview, `--from-remote --apply` now reports the limit before staging or installing the log. `--abandon --confirm` still succeeds. Refs #988.
 
 ## 0.62.5

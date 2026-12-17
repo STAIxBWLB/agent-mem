@@ -628,6 +628,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
+    let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= MAX_RECORDS || attempted >= allowance) break;
       attempted++;
@@ -852,6 +853,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
         try { cursor?.close(); }
         finally {
           if (fd !== undefined) closeSync(fd);
+          hasUnreadInput ||= sourceRemaining;
           unfinished ||= sourceRemaining || result.errors > errorsBefore;
           tour.identity = sourceId; tour.offset++; tour.scope = unfinished ? "own" : "unknown";
           rotation.save(tour);
@@ -859,8 +861,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       }
     }
     const completeTour = tour.offset >= candidates.length;
-    if (kind === "kimi" && options.files === undefined && directory === undefined && !completeTour) {
-      // A foreign-only call persists no tour (#778). An identical retry starts at the same wire.
+    if (kind === "kimi" && options.files === undefined && directory === undefined && (!completeTour || hasUnreadInput)) {
+      // Attribution to this project creates a cursor directory even before the first import (#778).
+      // Without it, a retry reads the same prefix whether the wire is foreign or unbound (#985).
       limitDiscovery("rotation");
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
