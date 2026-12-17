@@ -31,7 +31,7 @@ function fixture() {
 function seed(f: ReturnType<typeof fixture>, excerpts: readonly string[]) {
   const at = Date.now(), store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
   try {
-    excerpts.forEach((excerpt, index) => store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey("prior"), excerpt, at: new Date(at + index).toISOString(), paths: [] }));
+    excerpts.forEach((excerpt, index) => store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey("prior-" + index), excerpt, at: new Date(at + index).toISOString(), paths: [] }));
     buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
     return store.dir;
   } finally { store.close(); }
@@ -95,6 +95,7 @@ test("#1016 SessionStart metrics count emitted recap bullets or name a fixed ski
   const f = fixture();
   seed(f, ["SECRET_RECAP_ONE", "SECRET_RECAP_TWO"]);
   const input = { source: "startup", session_id: "current-session-id", cwd: f.cwd, hook_event_name: "SessionStart" };
+  const hooks = () => readMetrics(f.base).filter(sample => sample.kind === "hook").length;
   const last = () => readMetrics(f.base).filter(sample => sample.kind === "hook").at(-1)! as RecapSample;
   // Off by default: no display is built.
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
@@ -105,8 +106,11 @@ test("#1016 SessionStart metrics count emitted recap bullets or name a fixed ski
   expect(bullets).toBeGreaterThan(0);
   expect(last().recapShown).toBe(bullets!);
   expect(last()).not.toHaveProperty("recapSkip");
-  // Shown on the functional path too.
-  const functional = JSON.parse(f.runFunctional("SessionStart", input).stdout.toString());
+  expect(bullets).toBe(2);   // distinct sessions: each summary keeps its own bullet
+  // Shown on the functional path too: exactly one new sample, not the runHook one left before it.
+  const before = hooks();
+  const functional = JSON.parse(f.runFunctional("SessionStart", { ...input, session_id: "functional-session" }).stdout.toString());
+  expect(hooks()).toBe(before + 1);
   expect(last().recapShown).toBe(functional.systemMessage.split("\n").filter((line: string) => line.startsWith("- ")).length);
   // A non-Claude host does not request a display.
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 });
@@ -115,7 +119,9 @@ test("#1016 SessionStart metrics count emitted recap bullets or name a fixed ski
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, briefBytes: 1 }));
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
-  JSON.parse(f.runFunctional("SessionStart", input).stdout.toString() || "{}");
+  const prior = hooks();
+  f.runFunctional("SessionStart", { ...input, session_id: "functional-budget" });
+  expect(hooks()).toBe(prior + 1);
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
   // A context refused by policy still records the zero count and a fixed cause.
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, piiPatterns: ["Untrusted"] }));
