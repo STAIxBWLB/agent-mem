@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BRIEF_CACHE_BYTES, briefCacheFile, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
+import { BRIEF_CACHE_BYTES, briefCacheFile, captureBriefNeedsRefresh, readBriefCache, writeBriefCache } from "../src/brief-cache.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { processSignature } from "../src/memory/platform.ts";
@@ -187,6 +187,116 @@ test("snapshot publication serializes against a competing summary writer and its
     buildCaptureBriefCache(first, { base: f.base, project: f.project, cwd: f.root, builtThrough: first.briefCommitId });
     expect(JSON.stringify(readBriefCache(f.binding)?.rows)).toContain("competing compact");
   } finally { first.close(); }
+});
+
+test("#1013 an ordinary hook rebuilds both caches after evicting the last summary", () => {
+  const f = hookFixture();
+  try {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, retentionDays: 365 });
+    const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+    try {
+      store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "old summary",
+        at: new Date(Date.now() - 180 * 86400_000).toISOString() });
+      buildCaptureBriefCache(store, { ...f, builtThrough: store.briefCommitId });
+      expect(readBriefCache(binding, 2)?.rows).toHaveLength(1);
+    } finally { store.close(); }
+    // The worker opens the store with the default 90-day retention.
+    expect(f.runFunctional("PostToolUse", { prompt: "ordinary append" }).exitCode).toBe(0);
+    const rows = f.rows();
+    expect(rows.map(row => row.event)).toEqual(["PostToolUse"]);
+    for (const version of [2, undefined] as const)
+      expect(readBriefCache(binding, version)).toMatchObject({ builtThrough: rows[0]!.id, rows: [] });
+  } finally { f.close(); }
+});
+
+test("#1013 evicting an older summary requires publication even with the optional probe disabled", async () => {
+  const f = await fixture(false), day = 86400_000;
+  let now = Date.now();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project, now: () => now, retentionDays: 90 });
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Compact", excerpt: "old", at: new Date(now - 89 * day).toISOString() });
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "new" });
+    const prepared = store.briefCommitId;
+    const publish = () => buildCaptureBriefCache(store, { ...f.options, builtThrough: store.briefCommitId });
+    publish();
+    now += 2 * day;
+    store.append({ project: f.project, agent: "claude", event: "PostToolUse", excerpt: "advance retention" });
+    expect(store.rows().map(row => row.event)).toEqual(["Recap", "PostToolUse"]);
+    expect(store.briefCommitId).toBe(prepared);
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(true);
+    const shared = briefCacheFile(f.binding);
+    mkdirSync(shared);
+    expect(publish).toThrow();
+    rmSync(shared, { recursive: true });
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(true);
+    publish();
+    expect(captureBriefNeedsRefresh(store, prepared, false)).toBe(false);
+    expect(readBriefCache(f.binding, 2)?.rows).toHaveLength(1);
+  } finally { store.close(); }
+});
+
+test("#1013 a later tool hook recovers a committed summary and abandoned capture temps only", () => {
+  const f = hookFixture();
+  try {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+    const selected = briefCacheFile(binding, 2), shared = briefCacheFile(binding);
+    try {
+      store.append({ project: f.project, agent: "claude", event: "Compact", excerpt: "previous" });
+      buildCaptureBriefCache(store, { ...f, builtThrough: store.briefCommitId });
+      store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "recover me" });
+    } finally { store.close(); }
+    expect(existsSync(selected) || existsSync(shared)).toBe(false);
+    // A worker died between exclusive creation and rename. Include the old writer's zero-byte form.
+    const abandoned = [selected + ".123.0123456789abcdef.tmp", shared + ".456.0123456789abcdef.tmp",
+      selected + ".tmp", shared + ".tmp"];
+    for (const file of abandoned) writeFileSync(file, "", { mode: 0o600 });
+    writeFileSync(shared + ".tmp", "partial");
+    const unrelated = join(store.dir, "brief-curated.json.123.0123456789abcdef.tmp");
+    writeFileSync(unrelated, "keep", { mode: 0o600 });
+    const link = shared + ".789.0123456789abcdef.tmp", hard = selected + ".789.0123456789abcdef.tmp";
+    symlinkSync(unrelated, link);
+    linkSync(unrelated, hard);
+    const ordinary = () => expect(f.runFunctional("PostToolUse", { prompt: "ordinary follow-up" }).exitCode).toBe(0);
+    ordinary();
+    for (const version of [2, undefined] as const) expect(JSON.stringify(readBriefCache(binding, version)?.rows)).toContain("recover me");
+    for (const file of abandoned) expect(existsSync(file)).toBe(false);
+    for (const file of [unrelated, link, hard]) expect(readFileSync(file, "utf8")).toBe("keep");
+    const published = readFileSync(selected, "utf8");
+    ordinary();
+    expect(f.rows().filter(row => row.event === "PostToolUse")).toHaveLength(2);
+    expect(readFileSync(selected, "utf8")).toBe(published);
+  } finally { f.close(); }
+});
+
+test("#1013 the recovery probe finds a Record even without a Recap or Compact", () => {
+  const f = hookFixture();
+  try {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+    try { store.append({ project: f.project, agent: "claude", event: "Record", paths: [], excerpt: "amem: decision | - | recover this Record" }); }
+    finally { store.close(); }
+    const blocked = briefCacheFile(binding, 2) + ".tmp", target = join(f.base, "other-file");
+    writeFileSync(target, "keep", { mode: 0o600 });
+    linkSync(target, blocked);
+    expect(f.runFunctional("PostToolUse", { prompt: "ordinary" }).exitCode).toBe(0);
+    expect(readBriefCache(binding, 2)?.rows[0]?.data).toMatchObject({ event: "Record", excerpt: "amem: decision | - | recover this Record" });
+    expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+    expect(readFileSync(blocked, "utf8")).toBe("keep");
+    expect(statSync(target).nlink).toBe(2);
+    expect(readdirSync(store.dir).filter(name => name.endsWith(".tmp"))).toEqual(["brief-capture-v2.json.tmp"]);
+  } finally { f.close(); }
+});
+
+test("#1013 a tool-only shard without a cache has nothing to recover", () => {
+  const f = hookFixture();
+  try {
+    expect(f.runFunctional("PostToolUse", { prompt: "ordinary" }).exitCode).toBe(0);
+    expect(f.rows().map(row => row.event)).toEqual(["PostToolUse"]);
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    try { expect(readdirSync(store.dir).filter(name => name.startsWith("brief-capture"))).toEqual([]); }
+    finally { store.close(); }
+  } finally { f.close(); }
 });
 
 test("retention eviction invalidates cached source rows without serving removed summaries", async () => {

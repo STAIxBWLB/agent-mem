@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { invalidateBriefCache } from "../brief-cache.ts";
+import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { boundWal } from "./sqlite-wal.ts";
@@ -208,7 +208,7 @@ export interface CaptureSearchWindow {
 
 export class CaptureStore {
   readonly dir: string;
-  /** Highest Record or summary row committed by this instance, including capture-spool replay; no cache I/O in the store. */
+  /** Highest Record or summary id inserted, replayed or evicted by a committed write on this instance. */
   briefCommitId = 0;
   /** The canonical project key of this shard (aliases resolved). */
   readonly key: string;
@@ -678,14 +678,17 @@ export class CaptureStore {
       const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
       if (!old.length) break;
       const removedBytes = old.reduce((sum, r) => sum + r.bytes, 0);
+      const removedThrough = old.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
+        ? Math.max(id, row.id) : id, 0);
       // Deleting rows and adjusting the running size is atomic too; a lock cannot leave a permanently stale counter.
       this.db.transaction(() => {
         for (const { id } of old) this.db.query("DELETE FROM rows WHERE id = ?").run(id);
-        if (old.some(row => row.event === "Record" || row.event === "Recap" || row.event === "Compact")) {
-          invalidateCaptureBriefCaches(this.dir, this.key);
-        }
+        if (removedThrough) invalidateCaptureBriefCaches(this.dir, this.key);
         if (removedBytes) this.addBytes(-removedBytes);
       }).immediate();
+      // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
+      if (removedThrough) pendingBriefEvictions.add(this);
+      this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
       rows += old.length;
       bytes += removedBytes;
       if (old.length < CAPTURE_EVICT_BATCH_ROWS) break;

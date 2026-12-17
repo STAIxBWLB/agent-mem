@@ -20,6 +20,7 @@ import { isAbsolute, join } from "node:path";
 import { hookCaptureScope, hookLegacyCaptureScope, hookSpoolReplayInternals as spool, type HookSpoolOwnedFile } from "./hook-spool.ts";
 import { aliasedKeys, resolveAlias } from "./memory/aliases.ts";
 import { buildCaptureBriefCache } from "./brief-capture.ts";
+import { CaptureTempBlockedError, captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { RecordNormalizationRefusal } from "./memory/capture-input.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
@@ -328,10 +329,18 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
           } else retain("claim changed before policy retirement; preview again before applying");
           closeSync(claim.fd); held = undefined; continue;
         }
-        if (store!.briefCommitId > preparedThrough) {
-          // Keep the claim on a cache failure: replay can retry its idempotent append and finish preparation.
-          await buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
-          preparedThrough = store!.briefCommitId;
+        try {
+          if (captureBriefNeedsRefresh(store!, preparedThrough, "id" in result)) {
+            buildCaptureBriefCache(store!, { base: home, project: record.project!, cwd: realPath(record.cwd), builtThrough: store!.briefCommitId });
+            preparedThrough = store!.briefCommitId;
+          }
+        } catch (error) {
+          // Only a new source change requires publication before retirement. A later append can retry optional repair.
+          if (captureBriefRefreshRequired(store!, preparedThrough)) {
+            if (!(error instanceof CaptureTempBlockedError)) throw error;
+            throw new ReplayError("replay_capture_temp_blocked", error.message,
+              "inspect the project's machine directory, move a blocking temporary entry aside and retry the same replay plan");
+          }
         }
         const spooled = "spooled" in result;
         if (spooled) receipt.spooled++; else receipt.applied++;

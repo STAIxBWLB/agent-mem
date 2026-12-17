@@ -1,8 +1,9 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
-import { readBriefCache } from "../src/brief-cache.ts";
+import { briefCacheFile, readBriefCache } from "../src/brief-cache.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
 import { applyHookSpoolReplay, claimFor, parseReplayPlan, planHookSpoolReplay, type HookSpoolReplayPlan } from "../src/hook-spool-replay.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -335,6 +336,119 @@ test("I3: an open failure other than a vanished file fails the preview with its 
     if (process.getuid?.() === 0) return; // root reads anyway
     await expect(planHookSpoolReplay({ base: f.base })).rejects.toThrow(/EACCES.*ulimit -n|EACCES/);
   } finally { chmodSync(join(f.spool, name), 0o600); }
+});
+
+test("#1013 ordinary replay repairs publication interrupted between the two cache files", async () => {
+  const f = fixture(); await f.seed();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  const shared = briefCacheFile(binding), blocked = shared + ".tmp", target = join(f.base, "unrelated");
+  try {
+    store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "durable summary" });
+    mkdirSync(shared); // Force the second rename to fail after the selected file was published.
+    expect(() => buildCaptureBriefCache(store, { ...f, builtThrough: store.briefCommitId })).toThrow();
+  } finally { store.close(); }
+  rmSync(shared, { recursive: true });
+  expect(readBriefCache(binding, 2)?.rows).toHaveLength(1);
+  expect(readBriefCache(binding)).toBeUndefined();
+  writeFileSync(target, "keep", { mode: 0o600 });
+  symlinkSync(target, blocked);
+  await f.stage("ordinary follow-up");
+  const plan = await planHookSpoolReplay({ base: f.base });
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+  expect(readFileSync(blocked, "utf8")).toBe("keep");
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(f.rows().filter(row => row.event === "Recap")).toHaveLength(1);
+});
+
+for (const blocked of [true, false]) test(`#1013 optional repair retires a tool row when the destination is blocked before probing: ${blocked}`, async () => {
+  const f = fixture(); await f.seed();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  try { store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "needs recovery" }); }
+  finally { store.close(); }
+  // A known directory should skip the snapshot. A directory appearing mid-repair can still block rename.
+  const destination = briefCacheFile(binding, 2);
+  if (blocked) mkdirSync(destination);
+  await f.stage("tool row before repair");
+  const plan = await planHookSpoolReplay({ base: f.base });
+  const read = CaptureStore.prototype.readBriefSummaries;
+  const probe = spyOn(CaptureStore.prototype, "readBriefSummaries").mockImplementationOnce(function (this: CaptureStore, limit) {
+    if (!blocked) mkdirSync(destination);
+    return read.call(this, limit);
+  });
+  const snapshot = spyOn(CaptureStore.prototype, "withBriefCaptureSnapshot");
+  try {
+    expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+    expect(snapshot).toHaveBeenCalledTimes(blocked ? 0 : 1);
+  } finally { snapshot.mockRestore(); probe.mockRestore(); }
+  expect(readdirSync(destination)).toEqual([]);
+  expect(f.pending()).toEqual([]);
+  rmSync(destination, { recursive: true });
+  await f.stage("tool row after repair");
+  expect(await applyHookSpoolReplay({ base: f.base, plan: await planHookSpoolReplay({ base: f.base }) })).toMatchObject({ applied: 1, retired: 1 });
+  expect(readBriefCache(binding, 2)?.rows).toHaveLength(1);
+  expect(f.rows().filter(row => row.excerpt.includes("tool row before repair"))).toHaveLength(1);
+});
+
+test("#1013 a failed optional source probe does not pin a committed ordinary row", async () => {
+  const f = fixture(); await f.seed();
+  await f.stage("ordinary tool during a failed probe");
+  const plan = await planHookSpoolReplay({ base: f.base });
+  const probe = spyOn(CaptureStore.prototype, "readBriefSummaries").mockImplementation(() => { throw new Error("probe unavailable"); });
+  try {
+    expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+    expect(probe).toHaveBeenCalledTimes(1);
+  } finally { probe.mockRestore(); }
+  expect(f.pending()).toEqual([]);
+  expect(f.rows().filter(row => row.excerpt.includes("ordinary tool during a failed probe"))).toHaveLength(1);
+});
+
+test("#1013 a required refresh still propagates non-temp failures and resumes its exact claim", async () => {
+  const f = fixture(); await f.seed();
+  await stageTranscriptCapture({ agent: "claude", event: "Recap", at: new Date().toISOString(), excerpt: "required refresh" }, { cwd: f.cwd, base: f.base });
+  const plan = await planHookSpoolReplay({ base: f.base });
+  const snapshot = spyOn(CaptureStore.prototype, "withBriefCaptureSnapshot").mockImplementation(() => { throw new Error("snapshot unavailable"); });
+  try { await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow("snapshot unavailable"); }
+  finally { snapshot.mockRestore(); }
+  expect(f.pending()[0]).toContain(".draining-");
+  const committed = f.rows();
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+  expect(f.rows()).toEqual(committed);
+  expect(f.pending()).toEqual([]);
+});
+
+test("#1013 two blocked temps let ordinary replay retire but keep a new summary claim retryable", async () => {
+  const f = fixture(); await f.seed();
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const binding = { directory: store.dir, project: f.project, section: "capture" as const };
+  try { store.append({ project: f.project, agent: "claude", event: "Recap", excerpt: "needs recovery" }); }
+  finally { store.close(); }
+  const selected = briefCacheFile(binding, 2) + ".tmp", shared = briefCacheFile(binding) + ".tmp";
+  mkdirSync(selected);
+  writeFileSync(shared, "keep");
+  chmodSync(shared, 0o644);
+  await f.stage("ordinary despite blocked temps");
+  const ordinary = await planHookSpoolReplay({ base: f.base });
+  const snapshot = spyOn(CaptureStore.prototype, "withBriefCaptureSnapshot");
+  try {
+    expect(await applyHookSpoolReplay({ base: f.base, plan: ordinary })).toMatchObject({ applied: 1, retired: 1 });
+    expect(snapshot).not.toHaveBeenCalled();
+  } finally { snapshot.mockRestore(); }
+  expect(f.pending()).toEqual([]);
+  expect(readBriefCache(binding, 2)).toBeUndefined();
+  await stageTranscriptCapture({ agent: "claude", event: "Compact", at: new Date().toISOString(), excerpt: "new summary" }, { cwd: f.cwd, base: f.base });
+  const plan = await planHookSpoolReplay({ base: f.base });
+  await expect(applyHookSpoolReplay({ base: f.base, plan })).rejects.toThrow(/brief-capture-v2\.json\.tmp.*brief-capture\.json\.tmp.*inspect.*retry/i);
+  expect(readFileSync(shared, "utf8")).toBe("keep");
+  expect(readdirSync(selected)).toEqual([]);
+  const committed = f.rows();
+  expect(committed.filter(row => row.event === "Compact")).toHaveLength(1);
+  rmSync(selected, { recursive: true });
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
+  expect(f.rows()).toEqual(committed);
+  expect(readBriefCache(binding)?.rows).toEqual(readBriefCache(binding, 2)!.rows);
+  expect(readFileSync(shared, "utf8")).toBe("keep");
 });
 
 for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a prebuilt ${event} section`, async () => {
