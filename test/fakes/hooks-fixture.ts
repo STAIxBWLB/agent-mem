@@ -51,7 +51,8 @@ export function hookFixture(remote?: string) {
     const configured = Bun.spawnSync(["git", "-C", cwd, "remote", "add", "origin", remote], { env, stdout: "pipe", stderr: "pipe", timeout: 3000 });
     if (configured.exitCode !== 0) throw new Error("fixture remote configuration failed");
   }
-  const project = memoryProjectKey(cwd);
+  // The fixture's own Git env cannot reach this lookup: drop inherited GIT_DIR-style routing.
+  const project = memoryProjectKey(cwd, { repositoryIsolation: true });
   let functionalEntry: string | undefined;
 
   return { root, cwd, base, env, project,
