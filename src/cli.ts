@@ -2438,7 +2438,8 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
     unsupported_version: "check the reported writer version against the supported ingest contract before retrying",
   };
   const version = "version" in result && typeof result.version === "string" ? result.version : undefined;
-  const action = limit ? limit + (result.remaining ? " Run the same ingest command again to finish reachable work." : " Repeating this command cannot extend discovery.")
+  // A late rotation limit can accompany an earlier file error. Only source_bound shares its remedy.
+  const action = limit && (!reason || reason === "source_bound") ? undefined
     : reason ? actions[reason] ?? "review the receipt before retrying"
     : result.errors ? "review the ingest errors and supported native source contract before retrying"
       : result.remaining ? "run the same ingest command again to continue"
@@ -2449,7 +2450,11 @@ export function ingestText(kind: IngestKind | "opencode" | "gemini" | "agy", res
   report.bullet(state === "complete" ? "ok" : state === "skipped" ? "absent" : "warn", state === "complete" ? "Ingest completed." : state === "skipped" ? "No transcript imported." : "Ingest needs attention.");
   report.kv([["State", state], ["Files", String(result.files)], ["Read", String(result.read)], ["Imported", String(result.imported)], ["Skipped", String(result.skipped)], ["Spooled", String(result.spooled)], ["Errors", String(result.errors)], ["Remaining", result.remaining ? "yes" : "no"],
     ...(kind === "kimi" && result.unreachable !== undefined ? [["Unreachable", result.unreachable ? "yes" : "no"] as [string, string]] : []), ...(reason ? [["Reason", reason.replace(/_/g, " ") + (version ? ` (version ${version})` : "")] as [string, string]] : [])]);
-  if (action) { report.section("Attention"); report.bullet(state === "attention" ? "warn" : "absent", action); }
+  if (action || limit) {
+    report.section("Attention");
+    if (action) report.bullet(state === "attention" ? "warn" : "absent", action);
+    if (limit) report.bullet("warn", limit + (result.remaining ? " Run the same ingest command again to finish reachable work." : " Repeating this command cannot extend discovery."));
+  }
   if (result.remaining || reason === "cursor_busy" || reason === "scope_changed") report.next(kind === "kimi" ? kimiRetry(since) : `amem ingest ${kind}`);
   report.line(""); report.line(`Summary: ${result.imported} imported, ${result.skipped} skipped, ${result.errors} errors`);
   return report.render(s.color).join("\n");

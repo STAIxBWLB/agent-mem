@@ -235,6 +235,7 @@ test("#926 hint: a project with no indexed Kimi sessions can start one before ch
     expect(text).toContain("Otherwise, check");
     expect(text).toContain("workDir");
     expect(text).toContain("cwd");
+    expect(text).not.toContain("review the native source size");
     expect(text).not.toContain("amem ingest kimi");
   });
 });
@@ -255,6 +256,7 @@ test("#926 hint: the writer version remedy survives a simultaneous Kimi rotation
     expect(text).toContain("unsupported version (version 1.6)");
     expect(text).toContain("check the reported writer version");
     expect(text).toContain("without a saved position");
+    expect(text.indexOf("check the reported writer version")).toBeLessThan(text.indexOf("without a saved position"));
     expect(text).not.toContain("amem ingest kimi");
   });
 });
