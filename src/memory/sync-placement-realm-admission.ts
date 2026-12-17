@@ -153,7 +153,7 @@ function inForce(home: string, realm: string): boolean {
 }
 
 /** Refuse a realm admission before any write when its prospective directory listing or realm count is over cap. */
-function assertAdmissionCapacity(home: string, project: string): void {
+export function assertAdmissionCapacity(home: string, project: string): void {
   const directoryError = (error: unknown): unknown => error instanceof ProjectDirectoryBoundError
     ? new PlacementSourceBoundError({ kind: error.kind, observed: error.observed, limit: error.limit }) : error;
   let snapshot: ReturnType<typeof projectDirectorySnapshot>;

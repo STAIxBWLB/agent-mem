@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
@@ -7,7 +7,7 @@ import { runCli } from "../src/cli.ts";
 import { SegmentReadBudgetError } from "../src/memory/bridge.ts";
 import { inspectionBoundReceipt } from "../src/memory/inspection-bound.ts";
 import { openShardStore } from "../src/memory/store.ts";
-import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
+import { ensureShardDescriptor, shardDir, shardKeyHash } from "../src/memory/shard.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
@@ -253,6 +253,65 @@ test("#896 AC1: remote admission names a local source bound in text and JSON wit
     expect(inspectionFilesystemSnapshot(b.home)).toEqual(before);
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 }, 120_000);
+
+test("#988: remote apply refuses before staging when another project takes the last slot after preview", async () => {
+  const shared = "example.test/capacity/shared", target = "example.test/capacity/target", other = "example.test/capacity/other";
+  const a = await inventoryFixture(3, [shared, target, other], true), b = await inventoryFixture(1, [shared], true), remote = bareRemote();
+  expect((await sync(a.home, a.opts(remote))).ok).toBe(true);
+  expect((await sync(b.home, b.opts(remote))).ok).toBe(true);
+  const projects = join(b.home, "projects"), limit = PLACEMENT_PROJECT_ENTRY_LIMIT;
+  for (let i = readdirSync(projects).length; i < limit - 1; i++) ensureShardDescriptor(b.home, `example.test/capacity/filler-${i}`);
+  expect(readdirSync(projects)).toHaveLength(limit - 1);
+  const prior = process.env.AMEM_HOME; process.env.AMEM_HOME = b.home;
+  try {
+    const invoke = async (key: string, ...flags: string[]) => {
+      let exitCode = 0;
+      const output = await runCli(["migrate", "--sync-placement", "--admit", key, "--from-remote", ...flags, "--json"],
+        { cwd: b.root, env: {}, visibility: privateVisibility, onExitCode: code => { exitCode = code; } });
+      return { exitCode, receipt: JSON.parse(output) };
+    };
+    expect(await invoke(target, "--dry-run")).toMatchObject({ exitCode: 0, receipt: { state: "preview" } });
+    const admission = await import("../src/memory/sync-placement-realm-admission.ts");
+    const changed = spyOn(admission, "assertAdmissionCapacity").mockImplementationOnce(() => { throw Error("project directory inventory changed"); });
+    try {
+      await expect(invoke(target, "--apply")).rejects.toMatchObject({
+        causeClass: "drift", message: expect.stringContaining("--from-remote --dry-run"),
+      });
+    } finally { changed.mockRestore(); }
+    const before = readdirSync(b.home).sort(), dir = shardDir(b.home, target);
+    const expectFull = async () => {
+      const { exitCode, receipt } = await invoke(target, "--apply");
+      expect(exitCode).toBe(1);
+      expect(receipt.state).toBe("unavailable");
+      expect(receipt.sourceBlocker).toEqual({ kind: "bound", bound: { kind: "source-files", limit, observed: limit + 1 },
+        nextStep: expect.stringContaining("amem gc --empty-shards") });
+      expect(existsSync(join(dir, "log"))).toBe(false);
+      expect(existsSync(dir)).toBe(false);
+      expect(readdirSync(b.home).sort()).toEqual(before);
+    };
+    // Take the last slot just after the post-network source snapshot passes.
+    const capture = await import("../src/memory/sync-placement-capture.ts"), preview = capture.previewOwnedSyncPlacementSources;
+    const recheck = spyOn(await import("../src/memory/sync-placement-transport.ts"), "assertRemoteAdoptionCurrent");
+    const race = spyOn(capture, "previewOwnedSyncPlacementSources").mockImplementationOnce((...args) => {
+      const source = preview(...args);
+      return { ...source, assertSourcesUnchanged() {
+        source.assertSourcesUnchanged();
+        if (recheck.mock.calls.length) ensureShardDescriptor(b.home, other);
+      } };
+    });
+    try {
+      await expectFull();
+      expect(readdirSync(projects)).toHaveLength(limit);
+      // A second attempt starts full and must refuse before another remote recheck.
+      await expectFull();
+      expect(recheck).toHaveBeenCalledTimes(1);
+    } finally { race.mockRestore(); recheck.mockRestore(); }
+    expect(await invoke(target, "--abandon", "--confirm")).toMatchObject({ exitCode: 0, receipt: { state: "abandoned" } });
+    // Completing a project whose directory already exists needs no additional slot.
+    expect(await invoke(other, "--apply")).toMatchObject({ exitCode: 0, receipt: { state: "admitted" } });
+    expect(readdirSync(projects)).toHaveLength(limit);
+  } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
+}, 180_000);
 
 test("#896 AC3: a remote metadata fault is not relabeled or exposed as a bound", async () => {
   const shared = "example.test/adoption-metadata/shared", target = "example.test/adoption-metadata/target";
