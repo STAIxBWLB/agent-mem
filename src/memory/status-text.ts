@@ -77,7 +77,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
   // #1016: an enabled recap whose capture cache the reader rejects needs a look; an absent cache on a fresh home does not.
   const recapInvalid = status.sessionRecap?.enabled === true && status.sessionRecap.captureBriefCache === "invalid";
-  if (recapInvalid) findings.push({ text: "the session recap's capture brief cache cannot be read; the next hook write rebuilds it", next: ["amem doctor"] });
+  if (recapInvalid) findings.push({ text: "the session recap's capture brief cache (brief-capture-v2.json) cannot be read: check that it is valid JSON you own with mode 0600; it is rebuilt when a Record, Recap or Compact changes", next: [] });
   const overall: State = candidateState === "unavailable" ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition || recapInvalid ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;
   const limitFacts = Object.entries(limits).filter(([, value]) => value !== undefined && value !== null)

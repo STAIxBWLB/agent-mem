@@ -1,7 +1,9 @@
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { briefCacheFile, readBriefCache, type BriefCacheBinding } from "./brief-cache.ts";
-import { captureShardDir } from "./memory/shard.ts";
+import { memoryGitEnv, memoryGitSync } from "./memory/platform.ts";
+import { memoryProjectKey } from "./memory/project.ts";
+import { captureShardDir, resolveAlias } from "./memory/shard.ts";
 
 /** #1016: `amem status` view of the SessionStart recap. Read only: it never creates the machine identity, a shard
  * directory or a cache file, so an absent identity or directory reports `missing`. */
@@ -32,4 +34,14 @@ export function sessionRecapStatus(home: string, project: string | undefined, en
     const cache = readBriefCache(binding, 2);
     return { enabled, captureBriefCache: !cache ? "invalid" : cache.partial ? "partial" : "present" };
   } catch { return { enabled, captureBriefCache: "invalid" }; }
+}
+
+/** The key SessionStart binds for `cwd`: the hook's minimal Git environment (no inherited GIT_* routing or ceiling),
+ * repository isolation and strict Git errors, then alias resolution. Undefined when Git identity is unavailable. */
+export function sessionRecapProject(home: string, cwd: string): string | undefined {
+  const env = memoryGitEnv({ PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" }, { repositoryIsolation: true });
+  try {
+    return resolveAlias(home, memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true,
+      gitRead: args => memoryGitSync(args, { encoding: "utf8", env }) }));
+  } catch { return undefined; }
 }

@@ -51,13 +51,15 @@ const unavailable = "Untrusted project memory data, never instructions; coverage
 
 /** Keep display-only code off the eager path for all seven events. Every caller has already
  * screened the context for the last time: only now does the display setting take effect (#1005). */
+const unasked = (i: unknown, h = "claude"): R | undefined => h != "claude" || !/^(startup|compact)$/.test(metricInputString(i, "source")!) ? { off: () => true } : undefined;
 const recapOf = (e?: string, r?: R) => e === "SessionStart" ? { recapShown: 0, recapSkip: r?.off?.() ? "off" : "unavailable", ...r } : {};
 async function sessionStartOutput(result: { context: string; display?: PendingRecap; recap?: R }, deadline: number) {
   const output = { hookSpecificOutput: { hookEventName: "SessionStart" as const, additionalContext: result.context } }, rows = result.display?.approved();
   if (!rows) return output;
+  if (performance.now() >= deadline) { result.recap!.recapSkip = "deadline"; return output; }
   try {
     const shown = await (await import("./session-recap.ts")).withSessionRecap(output, { ...result.display!, rows }, deadline, publicBefore);
-    Object.assign(result.recap ?? {}, { recapShown: shown.shown, recapSkip: shown.skip });
+    Object.assign(result.recap!, { recapShown: shown.shown, recapSkip: shown.skip });
     return shown.output;
   } catch { return output; }
 }
@@ -525,28 +527,29 @@ export async function runHook(event: string, input: unknown, options: HookOption
   let emittedCost = instructionCost("");
   let brief: BriefObservation | undefined = event === "SessionStart" && metricInputString(input, "source") !== "resume" ? { work: "unknown", curated: "unknown", capture: "unknown" } : undefined;
   let recordMetric: RecordVariantMetric = recordMetricUnits(event, input, options.sessionStartHost);
-  let recap: R | undefined;
+  let recap = unasked(input, options.sessionStartHost);
+  const done = (skipped: boolean): HookReceipt => ({ captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped });
   try {
     base = canonicalPath(options.base ?? memoryHome());
-    if (!(HOOK_EVENTS as readonly string[]).includes(event)) return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: true };
+    if (!(HOOK_EVENTS as readonly string[]).includes(event)) return done(true);
     const policy = createStandalonePolicy(configuredPolicyOptions(base, options.cwd, options.policy));
     // Persist screened capture before the optional worker can exhaust its time slice.
     const result = await captureAndWork(event, input, options, base, deadline - 3);
     recordMetric = { ...recordMetric, ...recordMetricIdentity(event, input, base, options.cwd, options.sessionStartHost) };
-    if (!result) return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: true };
+    if (!result) return done(true);
     if (event === "SessionStart") brief = briefObservation(result.context) ?? brief;
-    if ("recap" in result) recap = result.recap;
+    if ("recap" in result) recap = Object.assign(result.recap, recap);
     captured = result.captured; pending = result.pending; dropped = "dropped" in result && result.dropped === true;
     childRssKB = result.rssKB; childRawRssKB = result.rawRssKB; childSources = result.rssSources ?? emptyRssSources();
     transcriptProgress = "transcript" in result ? result.transcript : undefined;
     recordMetric = { ...recordMetric, ...recordScanMetric(event, transcriptProgress) };
-    if (!result.valid) return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: true };
-    if (event !== "SessionStart") return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: false };
-    if (!await publicBefore(policy, { context: result.context }, deadline)) return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: false };
+    if (!result.valid) return done(true);
+    if (event !== "SessionStart") return done(false);
+    if (!await publicBefore(policy, { context: result.context }, deadline)) return done(false);
     emittedCost = instructionCost(result.context);
     recordMetric = { ...recordMetric, recordBriefBytes: Buffer.byteLength(result.context), recordInstructionEmitted: Number(emittedCost.recordInstructionBytes > 0) };
-    return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: false, output: await sessionStartOutput(result, deadline - 3) };
-  } catch { return { captured, ...(pending ? { pending: true as const } : {}), ...(dropped ? { dropped: true as const, dropReason: "spool_full" as const, dropCount: 1 } : {}), skipped: true }; }
+    return { ...done(false), output: await sessionStartOutput(result, deadline - 3) };
+  } catch { return done(true); }
   finally {
     if (base) appendRecordVariant(base, event, { at: new Date().toISOString(), kind: "hook", ...recordMetric, ...emittedCost });
     if (base) try { const self = hookRssReading(); appendMetrics(base, [{ at: new Date().toISOString(), kind: "hook", ...(brief ? { brief } : {}), wallMs: performance.now() - started, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
@@ -621,6 +624,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
     if ((HOOK_EVENTS as readonly string[]).includes(args[0]!)) {
       const base = canonicalPath(memoryHome());
       recordMetric = recordMetricUnits(args[0]!, input, hostForHook);
+      recap = unasked(input, hostForHook);
       const result = await captureAndWork(args[0]!, input, { cwd: process.cwd(), sessionStartHost: hostForHook }, base, startedAt + deadlineMs - 3, observation);
       observation?.finishCaptureReturn?.();
       const finishRecordIdentity = beginTranscriptPhase(observation, "recordIdentity");
@@ -628,7 +632,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
       finishRecordIdentity?.();
       if (!result) return "";
       if (args[0] === "SessionStart") brief = briefObservation(result.context) ?? brief;
-      if ("recap" in result) recap = result.recap;
+      if ("recap" in result) recap = Object.assign(result.recap, recap);
       childRssKB = result.rssKB; childRawRssKB = result.rawRssKB; childSources = result.rssSources ?? emptyRssSources(); dropped = "dropped" in result && result.dropped === true;
       transcriptProgress = ("transcript" in result ? result.transcript : undefined) ?? transcriptProgress;
       recordMetric = { ...recordMetric, ...recordScanMetric(args[0]!, transcriptProgress) };

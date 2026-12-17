@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
@@ -74,21 +74,26 @@ test("#1016 status reports recap on with a present, partial or invalid cache and
   // An enabled recap with a rejected cache needs a look; the human report says so and names a next step.
   const text = await runCli(["status"], { cwd: f.cwd, env: {}, stdinTTY: false });
   expect(text.split("\n")[0]).toContain("warning");
-  expect(text).toContain("capture brief cache cannot be read");
-  expect(text).toContain("amem doctor");
+  expect(text).toContain("cannot be read");
+  expect(text).toContain("mode 0600");
 });
 
 test("#1016 status binds the cache like SessionStart, ignoring inherited GIT_DIR routing to another checkout", async () => {
   const f = fixture(); seed(f, ["prior recap"]);
   const other = join(f.root, "other");
   Bun.spawnSync(["git", "init", "-q", other], { env: f.env });
-  const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE };
+  const sub = join(f.cwd, "sub"); mkdirSync(sub);
+  const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE, ceiling: process.env.GIT_CEILING_DIRECTORIES };
   process.env.GIT_DIR = join(other, ".git"); process.env.GIT_WORK_TREE = other;
   try { expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: false, captureBriefCache: "present" }); }
   finally {
     if (saved.dir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved.dir;
     if (saved.tree === undefined) delete process.env.GIT_WORK_TREE; else process.env.GIT_WORK_TREE = saved.tree;
   }
+  // An inherited ceiling at the repository root must not turn a subdirectory into a separate key.
+  process.env.GIT_CEILING_DIRECTORIES = f.cwd;
+  try { expect((await status(sub)).sessionRecap).toEqual({ enabled: false, captureBriefCache: "present" }); }
+  finally { if (saved.ceiling === undefined) delete process.env.GIT_CEILING_DIRECTORIES; else process.env.GIT_CEILING_DIRECTORIES = saved.ceiling; }
 });
 
 test("#1016 SessionStart metrics count emitted recap bullets or name a fixed skip class, never text, paths or IDs", async () => {
@@ -125,8 +130,19 @@ test("#1016 SessionStart metrics count emitted recap bullets or name a fixed ski
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
   // A context refused by policy still records the zero count and a fixed cause.
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, piiPatterns: ["Untrusted"] }));
+  const refused = hooks();
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(hooks()).toBe(refused + 1);
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
+  // A resumed Claude session never requests a display: off, not unavailable, on both entry points.
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  const resumed = hooks();
+  await runHook("SessionStart", { ...input, source: "resume" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(hooks()).toBe(resumed + 1);
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
+  f.runFunctional("SessionStart", { ...input, source: "resume", session_id: "functional-resume" });
+  expect(hooks()).toBe(resumed + 2);
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
   // Other events carry no recap fields.
   await runHook("Stop", { session_id: "current-session-id", cwd: f.cwd, hook_event_name: "Stop" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).not.toHaveProperty("recapShown");
