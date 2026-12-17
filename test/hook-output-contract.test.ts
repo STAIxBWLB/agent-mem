@@ -148,11 +148,14 @@ test("#1005 equal summary lines from two sessions show one bullet per retained r
   } finally { f.close(); }
 });
 
-// The display work jumps the clock past every deadline, either while collecting the retained rows or while
-// projecting an excerpt. Both run only after the parent approved the context, so the context cannot change.
-for (const [stage, file, anchor] of [
-  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {"],
-  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {"],
+// The display work jumps the clock past every deadline: while deciding that the display is enabled, while
+// collecting the retained rows or while projecting an excerpt. All three run only after the parent approved
+// the context, so the context cannot change. The first stage probes the enabled-only decision itself (#1012).
+const skew = " globalThis.displaySkew();";
+for (const [stage, file, anchor, injected] of [
+  ["enabled decision", "session-brief.ts", "  return entry?.enabled ? entry.rows : undefined;", "  if (entry?.enabled)" + skew + "\n  return entry?.enabled ? entry.rows : undefined;"],
+  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {", undefined],
+  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {", undefined],
 ] as const) for (const entry of ["hookMain", "runHook"] as const) test("#1005 " + stage + " that exhausts the deadline leaves the " + entry + " model context unchanged", () => {
   const f = hookFixture();
   try {
@@ -168,7 +171,7 @@ const now = performance.now.bind(performance);
 globalThis.displaySkew = () => { writeFileSync(${JSON.stringify(marker)}, "ran"); skew += 60_000; };
 let skew = 0; performance.now = () => now() + skew;
 Bun.plugin({ name: "display-clock", setup(b) {
-  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
+  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, injected ?? anchor + skew))} }));
 } });`);
     const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
     // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
