@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.
 
+### Changed
+
+- The Claude Code setup guide and hook contract now explain why `showSessionRecap` typically shows one Korean summary within the shared 1,200-byte model context. Refs #1015.
+
 ## 0.62.7
 
 ### Added
