@@ -8,6 +8,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- When a local source exceeds a limit during `--from-remote` admission, `--apply --json` now returns the same `sourceBlocker` as `--dry-run --json`. The recovery step appears only in `sourceBlocker.nextStep`. Refs #896.
 - When Kimi reaches the file limit without a saved position, `amem ingest kimi` explains how to start a session in a new project and keeps the recovery step for any earlier file error. Refs #926.
 - `amem ingest kimi` distinguishes pending work from sessions outside discovery limits. It checks the current project's indexed sessions first and bounds agent enumeration across sessions. For stale Kimi capture, `amem doctor` explains how to check the receipt's `unreachable` and `remaining` flags. The index window still covers the newest 4,096 rows within 16 MiB. Refs #926.
 - `amem ingest kimi` discovers valid sessions through Kimi's native session index and prioritizes the current project, so a large unrelated session tree no longer hides its transcripts behind the recursive 4,096-entry discovery limit. Indexed paths stay confined to the canonical sessions root, and recursive discovery remains the fallback when no valid index exists. Refs #948.

@@ -70,8 +70,11 @@ function dirs(home: string, project: string): string[] {
 const nextSync = "amem sync";
 function fixedSourceBound(error: unknown): PlacementSourceBoundError | undefined {
   if (!(error instanceof PlacementSourceBoundError)) return undefined;
-  const bound = inspectionBoundReceipt(error), fixed = bound ? new PlacementSourceBoundError(bound) : undefined;
-  return fixed && error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed : undefined;
+  const receipt = inspectionBoundReceipt(error);
+  if (!receipt) return undefined;
+  const { kind, limit, observed } = receipt;
+  const fixed = new PlacementSourceBoundError({ kind, limit, observed });
+  return error.message === fixed.message && error.nextStep === fixed.nextStep ? fixed : undefined;
 }
 
 /** Returns identifiers/counts only. A callback is used only for the existing remote visibility check. */
