@@ -8,7 +8,7 @@ Version: 0.62.5. Requires Bun 1.4.2 or later; runtime dependencies: @staix/cli-o
 
 ## Quick start
 
-Choose one installation method. The standalone CLI requires Bun 1.4.2 or newer. Suite requires Bun 1.4.4 or newer for npm tools.
+Choose one installation method. The standalone CLI requires Bun 1.4.2 or newer. `amem mcp` and the Claude plugin require Bun 1.4.4 or newer. Suite requires Bun 1.4.4 or newer for npm tools.
 
 ### Standalone install
 
