@@ -222,6 +222,63 @@ test("#926: a foreign-only first page with no durable position cannot advance by
   });
 });
 
+for (const budget of ["byte", "record"]) {
+  test("#985: repeating a foreign Kimi wire past the " + budget + " limit cannot advance without a position", async () => {
+    const { runCli } = await import("../src/cli.ts");
+    await kimiDiscoveryFixture(async ({ f, index, add }) => {
+      const foreign = add(1, f.other);
+      writeFileSync(index, foreign);
+      const wire = join(JSON.parse(foreign).sessionDir, "agents", "main", "wire.jsonl");
+      // Fill exactly one default window with complete JSON lines, each below the record size limit.
+      const read = budget === "byte" ? 32 : 4096, width = budget === "byte" ? 128 * 1024 : 64;
+      const record = (value: unknown) => JSON.stringify(value).padEnd(width - 1) + "\n";
+      const step = record({ type: "step.begin" });
+      writeFileSync(wire, record({ type: "metadata", protocol_version: "1.5" }) + step.repeat(read - 1));
+      const context = { cwd: f.cwd, env: { AMEM_HOME: f.base }, stdinTTY: false };
+      const ingest = async () => JSON.parse(await runCli(["ingest", "kimi", "--json"], context));
+      expect(await ingest()).toMatchObject({ read, errors: 0, remaining: false, unreachable: false });
+      appendFileSync(wire, step);
+      const first = await ingest(), second = await ingest();
+      expect(second).toEqual(first);
+      expect(existsSync(join(f.base, "ingest-pending"))).toBe(false);
+      expect(existsSync(join(f.base, "projects"))).toBe(false);
+      expect(first).toMatchObject({ files: 1, read, skipped: read, imported: 0, spooled: 0, errors: 0,
+        remaining: false, unreachable: true, discoveryLimit: "rotation", reason: "source_bound" });
+      const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
+      expect(text).toContain("without a saved position");
+      expect(text).not.toContain("amem ingest kimi");
+    });
+  }, 20000);
+}
+
+test("#985: a position saved during the call lets Kimi finish a later foreign wire", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    const own = add(1, f.cwd), foreign = add(2, f.other);
+    writeFileSync(index, own + foreign);
+    const wire = (row: string) => join(JSON.parse(row).sessionDir, "agents", "main", "wire.jsonl");
+    const maxBytes = statSync(wire(own)).size + statSync(wire(foreign)).size;
+    appendFileSync(wire(foreign), line({ type: "step.begin" }));
+    const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxBytes });
+    expect(await ingest()).toMatchObject({ imported: 1, read: 4, errors: 0, remaining: true, unreachable: false });
+    expect(await ingest()).toMatchObject({ imported: 0, read: 1, errors: 0, remaining: false, unreachable: false });
+  });
+});
+
+test("#985: a foreign Kimi file error alone is not a rotation stall and keeps precedence on a stall", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add }) => {
+    const foreign = add(1, f.other);
+    writeFileSync(index, foreign);
+    const wire = join(JSON.parse(foreign).sessionDir, "agents", "main", "wire.jsonl");
+    writeFileSync(wire, readFileSync(wire, "utf8").replace('"protocol_version":"1.5"', '"protocol_version":"1.6"'));
+    const maxBytes = statSync(wire).size;
+    const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxBytes });
+    const error = { errors: 1, reason: "unsupported_version", version: "1.6" };
+    expect(await ingest()).toMatchObject({ ...error, unreachable: false });
+    appendFileSync(wire, line({ type: "step.begin" }));
+    expect(await ingest()).toMatchObject({ ...error, remaining: false, unreachable: true, discoveryLimit: "rotation" });
+  });
+});
+
 test("#926 hint: a project with no indexed Kimi sessions can start one before checking metadata", async () => {
   const { runCli } = await import("../src/cli.ts");
   await kimiDiscoveryFixture(async ({ f, index, add }) => {

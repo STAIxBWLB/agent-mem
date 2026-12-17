@@ -628,6 +628,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
     const allowance = Math.min(count, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
+    let unfinishedForeign = false;
     for (const { file, id: sourceId } of ordered) {
       if (budget <= 0 || records >= MAX_RECORDS || attempted >= allowance) break;
       attempted++;
@@ -847,6 +848,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           if (committed > position.offset) { position.offset = committed; position.anchor = anchor(fd, committed); cursor.save(position); }
         }
         if (position.offset < initial.size) sourceRemaining = true;
+        unfinishedForeign ||= sourceRemaining && position.scope === "foreign";
       } catch { fail("source_unavailable", true); }
       finally {
         try { cursor?.close(); }
@@ -859,8 +861,9 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       }
     }
     const completeTour = tour.offset >= candidates.length;
-    if (kind === "kimi" && options.files === undefined && directory === undefined && !completeTour) {
-      // A foreign-only call persists no tour (#778). An identical retry starts at the same wire.
+    if (kind === "kimi" && options.files === undefined && directory === undefined && (!completeTour || unfinishedForeign)) {
+      // Visiting the last wire can leave it unfinished. Without a saved position (#778),
+      // an identical retry reads the same prefix even after a complete tour (#985).
       limitDiscovery("rotation");
     } else result.remaining ||= !completeTour || unfinished;
     if (completeTour) { tour.offset = 0; tour.scope = "unknown"; rotation.save(tour); }
