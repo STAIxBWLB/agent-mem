@@ -16,7 +16,7 @@
       ]
     },
     "docs/contracts.md": {
-      "verifiedAgainst": "0b40b58fb5fdc7ad93590d464d53f1b168f85926",
+      "verifiedAgainst": "2b23deae6ace231bf8e24092bfbd8a055b985481",
       "paths": [
         "package.json",
         "bin/",
@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "0b40b58fb5fdc7ad93590d464d53f1b168f85926",
+      "verifiedAgainst": "2b23deae6ace231bf8e24092bfbd8a055b985481",
       "paths": [
         "package.json",
         ".bun-version",
