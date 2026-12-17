@@ -75,7 +75,10 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   if (status.pending.rows && !interrupted) findings.push({ text: `${plural(status.pending.rows, "old-layout row")} wait for the shard migration`, next: ["amem migrate --shards --dry-run", "amem migrate --shards --resume"] });
   const transition = status.projectTransition;
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
-  const overall: State = candidateState === "unavailable" ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition ? "attention" : "ok";
+  // #1016: an enabled recap whose capture cache the reader rejects needs a look; an absent cache on a fresh home does not.
+  const recapInvalid = status.sessionRecap?.enabled === true && status.sessionRecap.captureBriefCache === "invalid";
+  if (recapInvalid) findings.push({ text: "the session recap's capture brief cache cannot be read; the next hook write rebuilds it", next: ["amem doctor"] });
+  const overall: State = candidateState === "unavailable" ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition || recapInvalid ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;
   const limitFacts = Object.entries(limits).filter(([, value]) => value !== undefined && value !== null)
     .map(([key, value]) => typeof value === "number" && key.endsWith("Bytes") ? `${wordedKey(key)} ${humanBytes(value)}`
@@ -93,7 +96,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
     ...(shadow ? [{ state: "ok" as const, name: "record kind shadow", fact: shadow.mode + (last
       ? `, last run ${last.sent} sent, ${last.abstained} abstained, ${last.failed} failed, ${last.skipped} skipped` : "") }] : []),
     { state: "ok", name: "policy", fact: `machine ${machine ?? "none (defaults)"}, repo ${repo ?? "none"}, ${plural(denyPaths, "deny path")}, ${plural(piiPatterns, "PII pattern")}${limitFacts.length ? `, ${limitFacts.join(", ")}` : ""}` },
-    ...(status.sessionRecap ? [{ state: "ok" as const, name: "session recap", fact: `${status.sessionRecap.enabled ? "on" : "off"}, capture brief cache ${status.sessionRecap.captureBriefCache}` }] : []),
+    ...(status.sessionRecap ? [{ state: recapInvalid ? "attention" as const : "ok" as const, name: "session recap", fact: `${status.sessionRecap.enabled ? "on" : "off"}, capture brief cache ${status.sessionRecap.captureBriefCache}` }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);

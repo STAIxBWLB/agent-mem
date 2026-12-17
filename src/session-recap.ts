@@ -36,9 +36,9 @@ function recapExcerpts(candidates: readonly RecapCandidate[], deadline: number):
 }
 
 /** Content-free display outcome for hook metrics: a count or a fixed reason class, never text, paths or IDs (#1016). */
-export type RecapSkip = "off" | "deadline" | "no-rows" | "too-many-rows" | "line-bytes" | "output-bytes" | "policy" | "error";
+export type RecapSkip = "off" | "unavailable" | "deadline" | "no-rows" | "too-many-rows" | "line-bytes" | "output-bytes" | "policy" | "error";
 /** #1016 hook metric: `recapShown` counts bullets in the emitted systemMessage (a plain count); 0 carries `recapSkip`. */
-export interface RecapMetric { recapShown: number; recapSkip?: RecapSkip }
+export interface RecapMetric { recapShown?: number; recapSkip?: RecapSkip; /** Not serialized: resolves "off" after output. */ off?: () => boolean }
 export interface RecapOutcome { shown: number; skip?: RecapSkip }
 
 /** The caller has already approved the model context. Display is strictly optional. `shown` counts the bullets in

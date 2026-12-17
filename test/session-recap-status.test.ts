@@ -8,7 +8,9 @@ import { runCli } from "../src/cli.ts";
 import { runHook } from "../src/hooks.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
-import { readMetrics } from "../src/memory/metrics.ts";
+import { readMetrics, type MetricSample } from "../src/memory/metrics.ts";
+import type { RecapMetric } from "../src/session-recap.ts";
+type RecapSample = MetricSample & Partial<RecapMetric>;
 
 // #1016: `amem status` reports the recap setting and the capture brief cache read-only; SessionStart metrics carry
 // only a bullet count or a fixed reason class.
@@ -69,13 +71,31 @@ test("#1016 status reports recap on with a present, partial or invalid cache and
   expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: true, captureBriefCache: "partial" });
   writeFileSync(file, "{", { mode: 0o600 });
   expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: true, captureBriefCache: "invalid" });
+  // An enabled recap with a rejected cache needs a look; the human report says so and names a next step.
+  const text = await runCli(["status"], { cwd: f.cwd, env: {}, stdinTTY: false });
+  expect(text.split("\n")[0]).toContain("warning");
+  expect(text).toContain("capture brief cache cannot be read");
+  expect(text).toContain("amem doctor");
+});
+
+test("#1016 status binds the cache like SessionStart, ignoring inherited GIT_DIR routing to another checkout", async () => {
+  const f = fixture(); seed(f, ["prior recap"]);
+  const other = join(f.root, "other");
+  Bun.spawnSync(["git", "init", "-q", other], { env: f.env });
+  const saved = { dir: process.env.GIT_DIR, tree: process.env.GIT_WORK_TREE };
+  process.env.GIT_DIR = join(other, ".git"); process.env.GIT_WORK_TREE = other;
+  try { expect((await status(f.cwd)).sessionRecap).toEqual({ enabled: false, captureBriefCache: "present" }); }
+  finally {
+    if (saved.dir === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved.dir;
+    if (saved.tree === undefined) delete process.env.GIT_WORK_TREE; else process.env.GIT_WORK_TREE = saved.tree;
+  }
 });
 
 test("#1016 SessionStart metrics count emitted recap bullets or name a fixed skip class, never text, paths or IDs", async () => {
   const f = fixture();
   seed(f, ["SECRET_RECAP_ONE", "SECRET_RECAP_TWO"]);
   const input = { source: "startup", session_id: "current-session-id", cwd: f.cwd, hook_event_name: "SessionStart" };
-  const last = () => readMetrics(f.base).filter(sample => sample.kind === "hook").at(-1)!;
+  const last = () => readMetrics(f.base).filter(sample => sample.kind === "hook").at(-1)! as RecapSample;
   // Off by default: no display is built.
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
@@ -91,10 +111,23 @@ test("#1016 SessionStart metrics count emitted recap bullets or name a fixed ski
   // A non-Claude host does not request a display.
   await runHook("SessionStart", input, { cwd: f.cwd, base: f.base, sessionStartHost: "codex" }, { deadlineMs: 2000 });
   expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
+  // Requested and enabled, but only the unavailable header fits the byte budget: not "off".
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, briefBytes: 1 }));
+  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
+  JSON.parse(f.runFunctional("SessionStart", input).stdout.toString() || "{}");
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
+  // A context refused by policy still records the zero count and a fixed cause.
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true, piiPatterns: ["Untrusted"] }));
+  await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "unavailable" });
+  // Other events carry no recap fields.
+  await runHook("Stop", { session_id: "current-session-id", cwd: f.cwd, hook_event_name: "Stop" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+  expect(last()).not.toHaveProperty("recapShown");
   const text = readFileSync(join(f.base, "metrics.jsonl"), "utf8");
   for (const leak of ["SECRET_RECAP", "current-session-id", f.cwd, f.root]) expect(text).not.toContain(leak);
-  for (const sample of readMetrics(f.base)) if ("recapShown" in sample) {
+  for (const sample of readMetrics(f.base) as RecapSample[]) if ("recapShown" in sample) {
     expect(Number.isSafeInteger(sample.recapShown) && sample.recapShown! >= 0).toBe(true);
-    if (sample.recapSkip !== undefined) expect(["off", "deadline", "no-rows", "too-many-rows", "line-bytes", "output-bytes", "policy", "error"]).toContain(sample.recapSkip);
+    if (sample.recapSkip !== undefined) expect(["off", "unavailable", "deadline", "no-rows", "too-many-rows", "line-bytes", "output-bytes", "policy", "error"]).toContain(sample.recapSkip);
   }
 });

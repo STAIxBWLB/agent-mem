@@ -271,7 +271,7 @@ test("status and doctor: TTY colors, plain stays plain, --json never carries ANS
     const json = await run([command, "--json"], {}, true);
     expect(json).not.toMatch(ANSI); expect(() => JSON.parse(json)).not.toThrow();
   }
-  expect(Object.keys(JSON.parse(await run(["status", "--json"], {}, true)))).toEqual(["home", "config", "candidates", "active", "pending"]);
+  expect(Object.keys(JSON.parse(await run(["status", "--json"], {}, true)))).toEqual(["home", "config", "candidates", "active", "pending", "sessionRecap"]);
 }, 30_000);
 
 test("#431: status and doctor run for agent-marked sessions", async () => {
