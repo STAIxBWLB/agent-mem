@@ -245,7 +245,7 @@ for (const budget of ["byte", "record"]) {
       expect(first).toMatchObject({ files: 1, read, skipped: read, imported: 0, spooled: 0, errors: 0,
         remaining: false, unreachable: true, discoveryLimit: "rotation", reason: "source_bound" });
       const text = (await runCli(["ingest", "kimi"], context)).replace(/\s+/g, " ");
-      expect(text).toContain("without a saved position");
+      expect(text).toContain("Kimi cannot resume beyond the file, byte or record limit without a saved position.");
       expect(text).not.toContain("amem ingest kimi");
     });
   }, 20000);
