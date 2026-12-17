@@ -209,15 +209,16 @@ test("#896 AC1: remote admission names a local source bound in text and JSON wit
   }
   const before = inspectionFilesystemSnapshot(b.home), prior = process.env.AMEM_HOME; process.env.AMEM_HOME = b.home;
   try {
+    const blockers: Record<"--dry-run" | "--apply", unknown[]> = { "--dry-run": [], "--apply": [] };
     for (const env of [{}, { CLAUDECODE: "1" }]) for (const mode of ["--dry-run", "--apply"] as const) for (const jsonMode of [false, true]) {
       const args = ["migrate", "--sync-placement", "--admit", target, "--from-remote", mode, ...(jsonMode ? ["--json"] : [])];
       if (jsonMode) {
         let exitCode = 0;
         const output = await runCli(args, { cwd: b.root, env, visibility: privateVisibility, onExitCode: code => { exitCode = code; } });
         expect(exitCode).toBe(1);
-        expect(JSON.parse(output)).toMatchObject({ state: "unavailable", sourceBlocker: { kind: "bound",
-          bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
-          nextStep: expect.stringContaining("amem gc --empty-shards") } });
+        const receipt = JSON.parse(output);
+        expect(receipt.state).toBe("unavailable");
+        blockers[mode].push(receipt.sourceBlocker);
         expect(output).not.toContain(target); expect(output).not.toContain(b.root);
       } else {
         const error = await runCli(args, { cwd: b.root, env, visibility: privateVisibility }).then(() => undefined, caught => caught as Error);
@@ -226,6 +227,13 @@ test("#896 AC1: remote admission names a local source bound in text and JSON wit
         expect(error?.message).not.toContain(target); expect(error?.message).not.toContain(b.root);
       }
     }
+    expect(blockers["--dry-run"]).toHaveLength(2);
+    for (const blocker of blockers["--dry-run"]) {
+      expect(blocker).toEqual({ kind: "bound",
+        bound: { kind: "source-files", observed: PLACEMENT_PROJECT_ENTRY_LIMIT + 1, limit: PLACEMENT_PROJECT_ENTRY_LIMIT },
+        nextStep: expect.stringContaining("amem gc --empty-shards") });
+    }
+    expect(blockers["--apply"]).toEqual(blockers["--dry-run"]);
     expect(inspectionFilesystemSnapshot(b.home)).toEqual(before);
   } finally { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; }
 }, 120_000);
