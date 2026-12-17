@@ -148,18 +148,25 @@ test("#1005 equal summary lines from two sessions show one bullet per retained r
   } finally { f.close(); }
 });
 
-// The display work jumps the clock past every deadline, either while collecting the retained rows or while
-// projecting an excerpt. Both run only after the parent approved the context, so the context cannot change.
-for (const [stage, file, anchor] of [
-  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {"],
-  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {"],
+// The display work jumps the clock past every deadline: while deciding that the display is enabled, while
+// collecting the retained rows or while projecting an excerpt. All three run only after the parent approved
+// the context, so the context cannot change. The first stage probes the enabled-only decision itself (#1012).
+const skew = " globalThis.displaySkew();";
+for (const [stage, file, anchor, injected] of [
+  ["enabled decision", "session-brief.ts", "  return entry?.enabled ? entry.rows : undefined;", "  if (entry?.enabled)" + skew + "\n  return entry?.enabled ? entry.rows : undefined;"],
+  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {", undefined],
+  ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {", undefined],
 ] as const) for (const entry of ["hookMain", "runHook"] as const) test("#1005 " + stage + " that exhausts the deadline leaves the " + entry + " model context unchanged", () => {
   const f = hookFixture();
   try {
     const cfg = join(f.base, "amem.config.json"), marker = join(f.root, "display-ran");
-    writeFileSync(join(f.root, "previous.jsonl"), JSON.stringify({
-      type: "system", subtype: "away_summary", timestamp: new Date().toISOString(), cwd: f.cwd, content: "tight deadline recap",
-    }) + "\n");
+    // The recap comes from the capture brief cache, not a sibling transcript: SessionStart gives the sibling scan its
+    // own 30 ms window, which a slow runner can miss in only one of the two runs.
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    try {
+      store.append({ project: f.project, agent: "claude", event: "Recap", session: captureSessionKey("previous"), at: new Date().toISOString(), paths: [], excerpt: "tight deadline recap" });
+      buildCaptureBriefCache(store, { base: f.base, project: f.project, cwd: f.cwd, builtThrough: store.briefCommitId });
+    } finally { store.close(); }
     const source = readFileSync(resolve(import.meta.dir, "../src", file), "utf8");
     expect(source.split(anchor).length).toBe(2);
     // BUN_OPTIONS splits on spaces: name the preload relative to the hook's cwd (f.root/project).
@@ -168,13 +175,14 @@ const now = performance.now.bind(performance);
 globalThis.displaySkew = () => { writeFileSync(${JSON.stringify(marker)}, "ran"); skew += 60_000; };
 let skew = 0; performance.now = () => now() + skew;
 Bun.plugin({ name: "display-clock", setup(b) {
-  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, anchor + " globalThis.displaySkew();"))} }));
+  b.onLoad({ filter: /[/]${file.replace(".", "[.]")}$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, injected ?? anchor + skew))} }));
 } });`);
-    const payload = { source: "startup", session_id: "new", transcript_path: join(f.root, "new.jsonl") }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
+    const payload = { source: "startup", session_id: "new" }, env = { BUN_OPTIONS: "--preload=../display-clock.ts" };
     // runHook screens the assembled context once more before it returns: the display must wait for that screen too.
+    // A 2 s budget, as hookMain gets through its host port, keeps a slow runner from skipping approved(); the injected 60 s jump still exhausts it.
     const library = join(f.root, "library-hook.ts");
     writeFileSync(library, `import { runHook } from ${JSON.stringify(resolve(import.meta.dir, "../src/hooks.ts"))};
-const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() });
+const receipt = await runHook("SessionStart", { session_id: "p3-fixture", hook_event_name: "SessionStart", cwd: process.cwd(), ...${JSON.stringify(payload)} }, { cwd: process.cwd() }, { deadlineMs: 2000 });
 if (receipt.output) console.log(JSON.stringify(receipt.output));`);
     const start = () => entry === "hookMain" ? f.runFunctional("SessionStart", payload, env)
       : Bun.spawnSync([process.execPath, "--smol", library], { cwd: f.cwd, env: { ...f.env, ...env }, stdout: "pipe", stderr: "pipe", timeout: 5000 });
