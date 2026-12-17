@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { runCli } from "../src/cli.ts";
+import { SegmentReadBudgetError } from "../src/memory/bridge.ts";
+import { inspectionBoundReceipt } from "../src/memory/inspection-bound.ts";
 import { openShardStore } from "../src/memory/store.ts";
 import { shardDir, shardKeyHash } from "../src/memory/shard.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
@@ -11,6 +13,7 @@ import { syncMemory } from "../src/memory/sync.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { bareRemote, closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 import { inspectionFilesystemSnapshot } from "./fakes/sync-placement-inspection.ts";
+import { PlacementSourceBoundError } from "../src/memory/sync-placement-capture.ts";
 import { PLACEMENT_PROJECT_ENTRY_LIMIT } from "../src/memory/sync-placement-project-directories.ts";
 
 afterEach(closeInventoryFixtures);
@@ -195,6 +198,19 @@ test("remote staging refuses source or policy drift and remains abandonable", as
     expect(await remoteRealmAdmission(b.home, target, { mode: "abandon", confirm: true })).toMatchObject({ state: "abandoned" });
   }
 }, 120_000);
+
+test("#896: a segment read budget keeps recovery guidance outside the placement bound", () => {
+  for (const kind of ["rows", "bytes"] as const) {
+    const bound = { kind, limit: 1, observed: 2 };
+    const receipt = inspectionBoundReceipt(new SegmentReadBudgetError(bound));
+    expect(receipt).toHaveProperty("nextStep");
+    const error = new PlacementSourceBoundError(receipt);
+    expect(error.bound).toEqual(bound);
+    expect(error.bound).not.toHaveProperty("nextStep");
+    expect(error.nextStep).toContain("reviewed chunked placement capture");
+    expect(error.message).toContain(error.nextStep);
+  }
+});
 
 test("#896 AC1: remote admission names a local source bound in text and JSON without changing files", async () => {
   const shared = "example.test/adoption-bound/shared", target = "example.test/adoption-bound/target";
