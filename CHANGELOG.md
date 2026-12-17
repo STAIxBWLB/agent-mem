@@ -4,6 +4,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+## 0.62.5
+
 ### Fixed
 
 - When Kimi reaches the file limit without a saved position, `amem ingest kimi` explains how to start a session in a new project and keeps the recovery step for any earlier file error. Refs #926.
