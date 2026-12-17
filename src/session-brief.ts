@@ -428,8 +428,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (row.partial) coverage.capture = "partial";
       return true;
     };
+    // The reserved summary's position, recorded when it is emitted and kept current as lines are removed: a sibling's
+    // line can equal it byte for byte (same timestamp and excerpt), so its text cannot identify it (#1011).
+    let reservedAt = -1;
     const emitReserved = () => {
-      if (reservedSummary) { lines.push(reservedSummary.line); if (reservedSummary.partial) coverage.capture = "partial"; }
+      if (reservedSummary) { reservedAt = lines.length; lines.push(reservedSummary.line); if (reservedSummary.partial) coverage.capture = "partial"; }
     };
     const add = async (section: Section, shown: { data: unknown; partial: boolean }, evidence: boolean): Promise<boolean> => {
       if (!await screen(shown.data)) return false;
@@ -451,6 +454,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       catch (error) {
         if (error instanceof BindingChanged || drifted) throw new BindingChanged();
         lines.splice(firstLine); remaining = priorRemaining; coverage[section] = "unavailable";
+        if (reservedAt >= firstLine) reservedAt = -1;
         if (options.nativeSession) {
           const cause = briefFailureReason(error, options.timeRemaining);
           reasons[section] = `${cause}; ${section === "repo" ? "inspect repo log" : `use ${section === "work" ? "amem_work_state_read" : section === "curated" ? "amem_brief" : "amem_search"}`}`;
@@ -609,7 +613,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           await recent("capture", window => capture!.readPage(window), captureDisplay, selectedSummaries, summaryIds);
         });
         // A slow work section may defer optional database reads, but cannot discard the already-screened reservation.
-        if (reservedSummary && !lines.slice(firstCaptureLine).includes(reservedSummary.line)) {
+        if (reservedSummary && reservedAt < firstCaptureLine) {
           emitReserved(); coverage.capture = "partial";
         }
       }
@@ -617,16 +621,17 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       let context = buildContext();
       while (Buffer.byteLength(context) > maximum) {
         const repoIndex = lines.findLastIndex(line => line.startsWith('{"section":"repo",'));
-        const reservedIndex = reservedSummary ? lines.lastIndexOf(reservedSummary.line) : -1;
+        const reservedIndex = reservedAt;
         const otherIndex = lines.findLastIndex((_line, index) => index !== reservedIndex);
         const removeIndex = repoIndex >= 0 ? repoIndex : otherIndex;
         if (removeIndex >= 0) {
           const removed = JSON.parse(lines.splice(removeIndex, 1)[0]!) as { section?: Section };
+          if (removeIndex < reservedAt) reservedAt--;
           if (removed.section && coverage[removed.section] === "complete") coverage[removed.section] = "partial";
         } else if (candidateLine) candidateLine = undefined;
         else if (transitionLine) transitionLine = undefined;
         else if (reservedIndex >= 0) {
-          lines.splice(reservedIndex, 1);
+          lines.splice(reservedIndex, 1); reservedAt = -1;
           if (compact) reasons.capture = deferred;
           if (coverage.capture === "complete") coverage.capture = "partial";
         } else break;
