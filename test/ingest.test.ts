@@ -222,13 +222,16 @@ test("#926: a foreign-only first page with no durable position cannot advance by
   });
 });
 
-for (const budget of ["byte", "record"]) {
-  test("#985: repeating a foreign Kimi wire past the " + budget + " limit cannot advance without a position", async () => {
+for (const [scope, budget] of [["foreign", "byte"], ["foreign", "record"], ["unknown", "byte"], ["unknown", "record"]] as const) {
+  test("#985: Kimi cannot resume past the " + budget + " limit with " + scope + " scope and no position", async () => {
     const { runCli } = await import("../src/cli.ts");
     await kimiDiscoveryFixture(async ({ f, index, add }) => {
-      const foreign = add(1, f.other);
-      writeFileSync(index, foreign);
-      const wire = join(JSON.parse(foreign).sessionDir, "agents", "main", "wire.jsonl");
+      const row = add(1, scope === "foreign" ? f.other : f.cwd);
+      writeFileSync(index, row);
+      const { sessionDir } = JSON.parse(row);
+      // An index preference alone cannot bind a wire to this project.
+      if (scope === "unknown") rmSync(join(sessionDir, "state.json"));
+      const wire = join(sessionDir, "agents", "main", "wire.jsonl");
       // Fill exactly one default window with complete JSON lines, each below the record size limit.
       const read = budget === "byte" ? 32 : 4096, width = budget === "byte" ? 128 * 1024 : 64;
       const record = (value: unknown) => JSON.stringify(value).padEnd(width - 1) + "\n";
@@ -251,6 +254,22 @@ for (const budget of ["byte", "record"]) {
   }, 20000);
 }
 
+test("#985: an unfinished line in an earlier Kimi wire stalls an unchanged retry without a position", async () => {
+  await kimiDiscoveryFixture(async ({ f, index, add, ingest }) => {
+    const first = JSON.parse(add(1, f.other));
+    // Prefer the partial wire, but leave its actual state.json bound to another project.
+    writeFileSync(index, line({ ...first, workDir: f.cwd }) + add(2, f.other));
+    const wire = join(first.sessionDir, "agents", "main", "wire.jsonl");
+    appendFileSync(wire, JSON.stringify({ type: "step.begin" }));
+    const stalled = await ingest();
+    expect(stalled).toMatchObject({ files: 2, read: 4, errors: 0, remaining: false,
+      unreachable: true, discoveryLimit: "rotation", reason: "source_bound" });
+    expect(await ingest()).toEqual(stalled);
+    appendFileSync(wire, "\n");
+    expect(await ingest()).toMatchObject({ files: 2, read: 5, errors: 0, remaining: false, unreachable: false });
+  });
+});
+
 test("#985: a position saved during the call lets Kimi finish a later foreign wire", async () => {
   await kimiDiscoveryFixture(async ({ f, index, add }) => {
     const own = add(1, f.cwd), foreign = add(2, f.other);
@@ -258,9 +277,16 @@ test("#985: a position saved during the call lets Kimi finish a later foreign wi
     const wire = (row: string) => join(JSON.parse(row).sessionDir, "agents", "main", "wire.jsonl");
     const maxBytes = statSync(wire(own)).size + statSync(wire(foreign)).size;
     appendFileSync(wire(foreign), line({ type: "step.begin" }));
-    const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, maxBytes });
-    expect(await ingest()).toMatchObject({ imported: 1, read: 4, errors: 0, remaining: true, unreachable: false });
-    expect(await ingest()).toMatchObject({ imported: 0, read: 1, errors: 0, remaining: false, unreachable: false });
+    for (const since of [undefined, timeAt(2)]) {
+      const base = join(f.base, since ? "pending" : "captured");
+      const ingest = () => ingestTranscript("kimi", { cwd: f.cwd, base, maxBytes, since });
+      expect(await ingest()).toMatchObject({ imported: since ? 0 : 1, read: 4, errors: 0, remaining: true, unreachable: false });
+      if (since) {
+        expect(existsSync(join(base, "projects"))).toBe(false);
+        expect(existsSync(join(base, "ingest-pending"))).toBe(true);
+      }
+      expect(await ingest()).toMatchObject({ imported: 0, read: 1, errors: 0, remaining: false, unreachable: false });
+    }
   });
 });
 
