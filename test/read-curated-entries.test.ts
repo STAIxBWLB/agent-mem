@@ -718,23 +718,18 @@ onApfs("#921: a stale user proof drops only that source, and an attested torn ta
   await read(false);
 }, 60000);
 
-// #1048: the count is the catalog's. It removes exactly the rows the catalog's own refresh prunes (a short note past its
-// deadline, a long note demoted past its demotion deadline, a short note whose own `expires` passed, and the promotion
-// ancestry an expired copy takes with it) and keeps a settled task's short decision the promotion has not taken. A
-// generation index is never pruned, so there the count is the raw total the shard catalog reports. Every number in a
-// shared-v1 home is compared with the catalog's count for the same key, taken afterwards, and counting leaves every file
-// in the home as it was.
+// #1048: seed shared rows on an earlier clock, then read them before and after an ordinary refresh.
 const DAY_1048 = 24 * 3600_000;
 const live1048 = () => new Date(Date.now() + 7 * DAY_1048).toISOString();
 function short1048(store: MemoryStore, project: string, text: string, extra: { task?: string; expires?: string } = {}) {
   return store.note({ op: "note", project, scope: "project", tier: "short", kind: "contract", text, peer: "person", source: "person", about: [], ...extra });
 }
-async function expiryHome(build: (store: MemoryStore, project: string, at: number) => void, sharded = false) {
+async function expiryHome(build: (store: MemoryStore, project: string, at: number) => void, sharded = false, daysAgo = 30) {
   const root = mkdtempSync(join(tmpdir(), "amem-count-1048-")), base = join(root, "memory"), previous = process.env.AMEM_HOME;
   process.env.AMEM_HOME = base;
   cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; rmSync(root, { recursive: true, force: true }); });
   expect(memoryGitSync(["init", "--quiet", root], { encoding: "utf8" }).status).toBe(0);
-  const project = memoryProjectKey(root), at = Date.now() - 30 * DAY_1048;
+  const project = memoryProjectKey(root), at = Date.now() - daysAgo * DAY_1048;
   const store = new MemoryStore({ memoryDir: base, deferPromotions: true, now: () => at });
   try { build(store, project, at); } finally { store.close(); }
   if (sharded) await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
@@ -751,39 +746,62 @@ function catalogCount(base: string, project: string): number {
   try { return (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(project) as { n: number }).n; }
   finally { db.close(); }
 }
-function counted(base: string, project: string, expected: number): void {
-  const before = tree(base);
+function expectSharedCount(base: string, project: string, expected: number | "unavailable"): void {
+  const before = homeSnapshot(base, { hash: true });
   expect(countProjectCuratedNotes(base, project)).toBe(expected);
-  expect(tree(base)).toEqual(before);
-  expect(catalogCount(base, project)).toBe(expected);
-  expect(countProjectCuratedNotes(base, project)).toBe(expected);
+  expect(curatedCount(base, project)).toBe(expected === "unavailable" ? null : expected);
+  expect(homeSnapshot(base, { hash: true })).toEqual(before);
 }
 
-test("#1048: a short note past its deadline is not counted", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 short note past its deadline"); });
-  counted(f.base, f.project, 0);
+function afterCleanup(base: string, project: string, remaining: number): void {
+  expectSharedCount(base, project, "unavailable");
+  expect(catalogCount(base, project)).toBe(remaining);
+  expectSharedCount(base, project, remaining);
+}
+
+test("#1048: an expired short note withholds only its own key's count until refresh", async () => {
+  const f = await expiryHome((store, project) => {
+    short1048(store, project, "#1048 past its deadline");
+    short1048(store, project, "#1048 surviving note", { expires: live1048() });
+    short1048(store, "other", "#1048 unrelated key", { expires: live1048() });
+  });
+  expectSharedCount(f.base, "other", 1);
+  afterCleanup(f.base, f.project, 1);
+  expect(catalogCount(f.base, "other")).toBe(1);
 });
 
-test("#1048: a long note demoted past its demotion deadline is not counted", async () => {
-  const f = await expiryHome((store, project, at) => {
-    const id = store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", text: "#1048 long note demoted past its deadline", peer: "person", source: "person", about: [] });
-    store.demote(id, "person", project, new Date(at + 3600_000).toISOString());
+for (const expired of [false, true]) {
+  test(`#1048: a demoted note ${expired ? "withholds the count until refresh" : "still counts before its deadline"}`, async () => {
+    const f = await expiryHome((store, project, at) => {
+      const id = store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", text: "#1048 demotion", peer: "person", source: "person", about: [] });
+      expect(store.demote(id, "person", project, expired ? new Date(at + 3600_000).toISOString() : live1048())).toBeDefined();
+    }, false, 2);
+    if (expired) afterCleanup(f.base, f.project, 0);
+    else {
+      expectSharedCount(f.base, f.project, 1);
+      expect(catalogCount(f.base, f.project)).toBe(1);
+    }
   });
-  counted(f.base, f.project, 0);
+}
+
+test("#1048: superseded and forgotten catalog rows with no expired deadline still count", async () => {
+  const f = await expiryHome((store, project) => {
+    const note = (text: string) => store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", text, peer: "person", source: "person", about: [] });
+    expect(store.supersede(note("older"), note("newer"), "person", project)).toBe(true);
+    expect(store.forget(note("forgotten"), "person", project)).toBeDefined();
+  });
+  expectSharedCount(f.base, f.project, 3);
+  expect(catalogCount(f.base, f.project)).toBe(3);
 });
 
-test("#1048: an expired copy takes its promotion ancestry out of the count", async () => {
-  // An open task's short note promoted to a copy; the copy is demoted and its deadline passes. The prune deletes the copy and the
-  // original it was promoted from, or the original reappears, so the count drops by both and not by the copy alone.
-  let source = "";
-  const f = await expiryHome((store, project, at) => {
-    source = short1048(store, project, "#1048 open task's note whose copy expires", { expires: live1048() });
-    const copy = store.promote(source, "person", project);
-    expect(copy).toBeDefined();
-    expect(copy!.length > 0 && copy !== source).toBe(true);
-    store.demote(copy!, "person", project, new Date(at + 14 * DAY_1048).toISOString());
+test("#1048: an expired row retained by refresh keeps the count unavailable", async () => {
+  const f = await expiryHome((store, project) => {
+    const id = short1048(store, project, "#1048 forgotten short note");
+    expect(store.forget(id, "person", project)).toBeDefined();
   });
-  counted(f.base, f.project, 0);
+  expectSharedCount(f.base, f.project, "unavailable");
+  expect(catalogCount(f.base, f.project)).toBe(1);
+  expectSharedCount(f.base, f.project, "unavailable");
 });
 
 /** Rows appended to the log without the write path's side effects: the state a crash partway through leaves behind. */
@@ -808,17 +826,19 @@ test("#1048: a settled task's short decision the promotion has not taken is stil
       peer: "person", source: "person", text: "#1048 decision held for a settled task", about: [], task },
     { at: new Date(f.at).toISOString(), op: "settle", target: task, actor: "person", by: new Date(f.at + 14 * DAY_1048).toISOString() },
   ]);
-  counted(f.base, f.project, 1);
+  expectSharedCount(f.base, f.project, 1);
+  expect(catalogCount(f.base, f.project)).toBe(1);
 });
 
-test("#1048: a short note whose own expires passed is not counted", async () => {
+test("#1048: an explicit expiry withholds the count until refresh", async () => {
   const f = await expiryHome((store, project, at) => { short1048(store, project, "#1048 short note with a passed expires", { expires: new Date(at + 1000).toISOString() }); });
-  counted(f.base, f.project, 0);
+  afterCleanup(f.base, f.project, 0);
 });
 
 test("#1048: a short note inside its deadline is counted unchanged", async () => {
   const f = await expiryHome((store, project) => { short1048(store, project, "#1048 short note inside its deadline", { expires: live1048() }); });
-  counted(f.base, f.project, 1);
+  expectSharedCount(f.base, f.project, 1);
+  expect(catalogCount(f.base, f.project)).toBe(1);
 });
 
 /** The segment this home's entries land in: a short note is local, a promoted one is a log segment. */
@@ -858,7 +878,13 @@ for (const change of ["append", "new segment", "journal", "empty WAL", "index", 
     const hook = change === "append" || change === "new segment" ? setReadCuratedAfterReadHook : setReadCuratedFinalInventoryHook;
     changedDuringCount(f, hook, file => {
       switch (change) {
-        case "append": appendFileSync(segmentOf(f.base), "x"); break;
+        case "append": {
+          const file = segmentOf(f.base);
+          const { id, ...body } = JSON.parse(readFileSync(file, "utf8").trim());
+          body.text = "concurrent entry";
+          appendFileSync(file, canonicalJSON({ ...body, id: entryId(body) }) + "\n");
+          break;
+        }
         case "new segment": writeFileSync(join(f.base, "log", "segment-1048.jsonl"), ""); break;
         case "journal": writeFileSync(`${file}-journal`, ""); break;
         case "empty WAL": {
@@ -871,6 +897,7 @@ for (const change of ["append", "new segment", "journal", "empty WAL", "index", 
         default: writeFileSync(join(f.base, change), "not json");
       }
     });
+    if (change === "append") expect(catalogCount(f.base, f.project)).toBe(2);
   }, 30000);
 }
 
@@ -928,36 +955,6 @@ test("#1048: a generation home counts the raw rows its index holds", async () =>
   const store = new MemoryStore({ memoryDir: f.base, profile: { generation: profile.generation! }, deferPromotions: true });
   try { const { short, long } = store.counts(f.project); expect(short + long).toBe(1); } finally { store.close(); }
 }, 60000);
-
-test("#1048: an expired copy whose original never arrived does not subtract a row", async () => {
-  // A sync carried the copy and not its original, so `promoted_from` names an id this machine never held. The copy is a source its own live
-  // copy stands in for, which the prune keeps: subtracting its absent ancestry would take rows out of a count that never held them.
-  const f = await expiryHome(() => {});
-  const { id: machine } = JSON.parse(readFileSync(join(f.base, "machine.json"), "utf8")) as { id: string };
-  const body = { at: new Date().toISOString(), op: "note", project: f.project, scope: "project", tier: "short", kind: "contract",
-    peer: "person", source: "person", text: "#1048 copy without its original", about: [], promotedFrom: "f".repeat(32),
-    expires: new Date(Date.now() + 1500).toISOString() };
-  const line = { schema: MEMORY_SCHEMA, machine, ...body } as unknown as Omit<Entry, "id">;
-  const copyId = entryId(line);
-  appendFileSync(join(f.base, "local", `${machine}.jsonl`), `${JSON.stringify({ ...line, id: copyId })}\n`, { mode: 0o600 });
-  const index = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
-  try { index.refresh(); expect(index.promote(copyId, "person", f.project)).toBeDefined(); } finally { index.close(); }
-  Bun.sleepSync(1700);
-  counted(f.base, f.project, 2);
-}, 30000);
-
-test("#1048: a live copy keeps its expired source counted", async () => {
-  // The prune starts from the rows its reads show, and the copy hides the source: no delete ever reaches it, so the row the catalog counts
-  // stays a row the catalog counts.
-  const f = await expiryHome(() => {});
-  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
-  try {
-    const source = short1048(store, f.project, "#1048 live copy over an expired source", { expires: new Date(Date.now() + 1500).toISOString() });
-    expect(store.promote(source, "person", f.project)).toBeDefined();
-  } finally { store.close(); }
-  Bun.sleepSync(1700);
-  counted(f.base, f.project, 2);
-}, 30000);
 
 test("#1048: a generation home's selector replaced by a shared-v1 one omits the count", async () => {
   // Deactivation writes a shared-v1 selector over the same `profile.json`, so which marker exists reads the same before and after: only the

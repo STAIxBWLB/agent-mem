@@ -173,7 +173,9 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     try {
       segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
-      count = countLiveRows(db, source, key);
+      // A generation catalog retains raw rows. A shared index can need a prune even when every log hash matches.
+      if (!source.generation && hasExpiredSharedRow(db, key, Date.now())) return "unavailable";
+      count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
     } finally { db.close(); }
     afterRead?.(file);
     // The inventory can take thousands of stats. Check the journal, index, WAL and selectors after that walk.
@@ -184,50 +186,24 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   } catch { return "unavailable"; }
 }
 
-/**
- * #1048: the key's rows minus the ones the catalog's own refresh prunes, inside one deferred read transaction with one clock. Expiry never
- * touches a segment offset or hash, so a deadline passing leaves the index fresh and its rows counted; the store's own fold is the definition
- * of expiry, so this reads exactly what `expiry` needs: the rows that can expire (short-term now, or long-term demoted), the demote, settle
- * and forget ops that decide their fate, their promotion ancestry, and the settlements of their tasks. Every one of those sets needs the whole
- * store.
- */
-function countLiveRows(db: Database, source: Source, key: string): number {
-  const ofKey = `scope = 'project' AND project = ?${source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : ""}`;
-  const expirable = `${ofKey} AND (tier = 'short' OR id IN (SELECT target FROM ops WHERE op = 'demote'))`;
-  return db.transaction(() => {
-    const total = (db.query(`SELECT COUNT(*) AS n FROM entries WHERE ${ofKey}`).get(key) as { n: number }).n;
-    // A generation index is never pruned (`MemoryStore.prune` is a no-op there, its raw rows staying authoritative), so the catalog
-    // reports every row the shard holds and subtracting expiry here would name a number the catalog refuses.
-    if (source.generation) return total;
-    const now = Date.now();
-    const rows = db.query(`SELECT id, at, tier, kind, task, expires, promoted_from FROM entries WHERE ${expirable}`).all(key) as Record<string, string | null>[];
-    const ops = db.query(`SELECT id, op, at, target, by FROM ops
-      WHERE (op = 'demote' AND target IN (SELECT id FROM entries WHERE ${expirable}))
-         OR (op = 'settle' AND target IN (SELECT task FROM entries WHERE ${expirable} AND task IS NOT NULL))
-         OR (op = 'forget' AND target IN (SELECT id FROM entries WHERE ${ofKey}))
-      ORDER BY at, id`).all(key, key, key) as { id: string; op: string; at: string; target: string; by: string | null }[];
-    const state = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops });
-    const parentRows = db.query(`SELECT id, promoted_from FROM entries WHERE ${ofKey} AND promoted_from IS NOT NULL`).all(key) as { id: string; promoted_from: string }[];
-    const parents = new Map(parentRows.map(row => [row.id, row.promoted_from] as const));
-    // The source of a copy stays a row even once its own deadline passes: `prune` starts from the rows its reads show, and a copy
-    // standing in for it hides it. Those rows stay in the index the catalog counts, so only expiry the prune acts on can go.
-    const covered = new Set(parentRows.map(row => row.promoted_from));
-    const holds = db.query(`SELECT 1 AS yes FROM entries WHERE id = ? AND ${ofKey}`);
-    const gone = new Set<string>();
-    for (const row of rows) {
-      const id = row.id!;
-      const at = state.expiry(row);
-      if (at === null || Date.parse(at) > now) continue;
-      if (state.forgotten.has(id) || covered.has(id) || (row.promoted_from && state.forgotten.has(row.promoted_from))) continue;
-      // The prune deletes an expired copy's whole promotion ancestry with it, or the ancestor would reappear once its copy is gone.
-      // An ancestor this machine never received was never counted, so the walk stops at the last row the key holds.
-      for (let cursor: string | undefined = id; cursor && !gone.has(cursor); cursor = parents.get(cursor)) {
-        if (!holds.get(cursor, key)) break;
-        gone.add(cursor);
-      }
-    }
-    return total - gone.size;
-  }).deferred();
+/** Only the expiry result of this partial fold is meaningful. Visibility and promotion ancestry never adjust a catalog count. */
+function hasExpiredSharedRow(db: Database, key: string, now: number): boolean {
+  const expirable = `scope = 'project' AND project = ? AND (tier = 'short' OR id IN (SELECT target FROM ops WHERE op = 'demote'))`;
+  const rows = db.query(`SELECT id, at, tier, kind, task, expires FROM entries WHERE ${expirable} LIMIT ?`)
+    .all(key, PROJECT_EXPORT_METADATA_ROWS + 1) as EntryMetadata[];
+  if (!rows.length) return false;
+  if (rows.length > PROJECT_EXPORT_METADATA_ROWS) throw boundedExport;
+  const ops = db.query(`WITH candidates AS (SELECT id, task FROM entries WHERE ${expirable})
+    SELECT id, op, at, target, by FROM ops
+    WHERE (op = 'demote' AND target IN (SELECT id FROM candidates))
+       OR (op = 'settle' AND target IN (SELECT task FROM candidates WHERE task IS NOT NULL))
+    ORDER BY at, id LIMIT ?`).all(key, PROJECT_EXPORT_METADATA_ROWS + 1) as IndexedOp[];
+  if (ops.length > PROJECT_EXPORT_METADATA_ROWS) throw boundedExport;
+  const { expiry } = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops });
+  return rows.some(row => {
+    const deadline = expiry(row);
+    return deadline !== null && Date.parse(deadline) <= now;
+  });
 }
 
 export const CURATED_LOOKUP_NEAR_LIMIT = "the largest source is near the proof limit. Read-only ID lookups may become incomplete";
