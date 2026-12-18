@@ -64,7 +64,10 @@ function snapshot(root: string): string[] {
     out.push(`${shown || "."} dir ${own.mtimeNs} ${own.ctimeNs}`);
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name), stat = lstatSync(path, { bigint: true });
-      if (stat.isDirectory()) walk(path, path.slice(root.length));
+      // A read that meets an existing non-empty -shm may write WAL-index read marks into it, which the owner decision of 2026-12-18
+      // allows: its presence, mode, size and inode stay fixed, its times (and only its) may move. The live-store cases assert them.
+      if (name.endsWith("-shm")) out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.ino}`);
+      else if (stat.isDirectory()) walk(path, path.slice(root.length));
       else out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`);
     }
   };
@@ -134,9 +137,12 @@ test("#1026 a committed row in a live WAL is counted and the writer's files keep
   try {
     store.put({ project: "p", kind: "memory", text: "Public live WAL fixture" }, "public");
     expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
-    const before = snapshot(base);
+    const before = snapshot(base), shm = lstatSync(file + "-shm", { bigint: true });
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
-    expect(snapshot(base)).toEqual(before);   // the -shm included: read marks may move inside it, its size, inode and mtime may not
+    expect(snapshot(base)).toEqual(before);   // the live -shm included: presence, mode, size and inode are all left alone
+    // and its times too, which `snapshot` leaves out: a -shm a connection has attached needs no index recovery, so the marks it already holds are the ones read
+    const after = lstatSync(file + "-shm", { bigint: true });
+    expect(`${after.mtimeNs}/${after.ctimeNs}`).toBe(`${shm.mtimeNs}/${shm.ctimeNs}`);
   } finally { store.close(); }
 });
 
