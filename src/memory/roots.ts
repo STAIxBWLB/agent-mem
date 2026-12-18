@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Database } from "bun:sqlite";
+import { pathToFileURL } from "node:url";
+import { constants, Database } from "bun:sqlite";
 import { effectiveAliases } from "./aliases.ts";
 import { indexFileName } from "./index-file.ts";
 import { realPath } from "./platform.ts";
@@ -97,16 +98,35 @@ export function transitionNotice(t: ProjectTransition): string {
   return `amem: project key changed for this directory: was ${t.previousKey}${count}, now ${t.key}. Join: ${t.aliasCommand}  Keep apart: ${t.keepCommand}`;
 }
 
-/** Curated notes a key holds, from its derived index read-only (busy 0); null when the index is absent, locked or unreadable. A bounded local read. */
+// ponytail: the same lstat evidence shape as candidate-pending.ts sidecarEvidence, kept local while #1037 is unmerged. Ceiling:
+// two copies of one rule. Upgrade path: one shared helper once #1037 is on main (settled with the #728 owner).
+type Mark = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null | "other";
+const mark = (path: string): Mark => {
+  const s = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return !s ? null : s.isFile() ? { dev: s.dev, ino: s.ino, size: s.size, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs } : "other";
+};
+const sameMark = (a: Mark, b: Mark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
+  && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+
+/**
+ * Curated notes a key holds, from its derived index; null when the index is absent, unreadable or not checkpointed. A bounded local
+ * read that creates, removes, resizes or replaces no file in the memory home (#1039): it opens only a checkpointed index (no `-wal`
+ * bytes, no `-journal`) with `immutable=1`, which never touches `-wal` or `-shm`, and returns null if the database, `-wal` or
+ * `-journal` moved during the query. A wrong count is never shown; while a writer holds uncheckpointed frames the count is null.
+ */
 export function curatedCount(home: string, key: string, shardDir: (home: string, key: string) => string): number | null {
   // A curated shard's own index first, then a shared-v1 home's single index (which holds every project's rows).
   for (const file of [indexFileName(false), indexFileName(true)].flatMap(name => [join(shardDir(home, key), name), join(home, name)])) {
     let db: Database | undefined;
     try {
-      if (!lstatSync(file, { throwIfNoEntry: false })) continue;
-      db = new Database(file, { readonly: true });
-      db.run("PRAGMA busy_timeout = 0");
-      return (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(key) as { n: number }).n;
+      const evidence = () => [mark(file), mark(file + "-wal"), mark(file + "-journal")] as const;
+      const before = evidence(), [main, wal, journal] = before;
+      if (main === null) continue;
+      if (main === "other" || main.size === 0n || journal !== null || wal === "other" || wal !== null && wal.size > 0n) return null;
+      // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path.
+      db = new Database(pathToFileURL(file).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
+      const n = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(key) as { n: number }).n;
+      return evidence().every((after, i) => sameMark(after, before[i]!)) ? n : null;
     } catch { return null; } finally { db?.close(); }
   }
   return null;

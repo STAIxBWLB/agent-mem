@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
@@ -195,6 +195,17 @@ describe("#1039: curatedCount leaves the memory home as it found it", () => {
       if (kind === "dbOnly") expect(n).toBe(3);                            // a checkpointed index always counts
     });
   }
+  test("a -journal, a zero-size index or a non-regular -wal gives null and leaves every file as it was", () => {
+    for (const damage of ["journal", "empty", "walDir"] as const) {
+      const { home } = shape("dbOnly"), file = join(home, indexFileName(false));
+      if (damage === "journal") writeFileSync(file + "-journal", "");
+      if (damage === "empty") writeFileSync(file, "");
+      if (damage === "walDir") mkdirSync(file + "-wal");
+      const before = snap(home);
+      expect(curatedCount(home, "k", () => home)).toBeNull();
+      expect(snap(home)).toEqual(before);
+    }
+  });
 });
 
 // #1039: the same rule end to end. Each read gets its own fresh fixture and snapshot, so one open cannot mask the next.
