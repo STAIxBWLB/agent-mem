@@ -47,8 +47,6 @@ export const READ_CURATED_COPY_MAX_BYTES = 128 * 1024 * 1024;
 export const READ_CURATED_COPY_CALL_MAX_BYTES = 256 * 1024 * 1024;
 
 interface Source { profile?: BoundProfile; dir: string; key?: string; generation: boolean; foreign: boolean; /** Shared-v1 holds every project in one store: rows are filtered by their project's lifecycle. */ admits?: (project: string) => boolean }
-/** The home a store was read as, and the revision of what names it: two samples agreeing on it bound the read to one home. */
-interface Home { shape: string; revision: string }
 
 export async function readCuratedEntries(base: string, ids: readonly string[], options: ReadCuratedEntriesOptions): Promise<ReadCuratedEntriesResult> {
   if (!options || typeof options.policy?.screen !== "function") throw new Error(/* refusal-by-design: operator-knowledge a host programming error, fixed in the calling code */ "readCuratedEntries needs a policy");
@@ -132,140 +130,58 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
  * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
- * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps; `bounded` (#1048) when the
- * source holds more segments than the inventory bound, which is a per-source walk limit and not a byte budget, so no refresh
- * or retry raises it either and the caller names that bound rather than a wait. Writes nothing.
- * #1048: rows the catalog's own refresh prunes are not counted (their deadline passed, or they are the counted promotion ancestry of such
- * a copy), because its reads hide them. A row that refresh keeps stays counted: a source a live copy stands in for, and a forgotten one, are
- * rows no prune deletes. A generation index is never pruned, so there the count is the shard's raw total, as its catalog reports it. A
- * shared-v1 home the catalog refuses (its placement activation pending, its placement metadata invalid) is `unavailable`, never a number.
+ * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps. Writes nothing.
+ * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
-  options: { selector?: "any" | "shared" } = {}): number | "absent" | "unavailable" | "limited" | "bounded" {
-  const selector = options.selector ?? "any";
-  // Presence alone decides: neither file is parsed, and `existsSync` would follow a dangling link and read it as absent.
-  const isSplit = (): boolean => lstatSync(join(base, "profile.json"), { throwIfNoEntry: false }) !== undefined
-    || lstatSync(join(base, "shards.json"), { throwIfNoEntry: false }) !== undefined;
-  // A marker stamp tells a replacement that keeps the name: deactivating a generation writes a shared-v1 selector over `profile.json`, so
-  // its presence alone cannot tell the two homes apart and the ladder over which marker exists answers the same either way.
-  const stamp = (name: string): string => {
-    const stat = lstatSync(join(base, name), { throwIfNoEntry: false });
-    return stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}` : "absent";
-  };
-  const SHARED: Home = { shape: "shared", revision: "absent" };
-  /**
-   * What the catalog would resolve on its next read, as its shape and the revision of what names it. Every reader re-resolves the split
-   * markers and the selector, so one published, replaced or withdrawn during this read names a home whose rows the count no longer covers,
-   * and neither the index stamp nor the segment walk can see it. An unresolved public prune intent refuses every reader of a profile-less
-   * home, so it is reported rather than waited out.
-   */
-  const resolved = (): Home | "refused" => {
-    if (lstatSync(join(base, "shards.json"), { throwIfNoEntry: false })) return { shape: "split", revision: `split:${stamp("profile.json")}:${stamp("shards.json")}` };
-    if (!lstatSync(join(base, "profile.json"), { throwIfNoEntry: false })) {
-      return lstatSync(join(base, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }) ? "refused" : SHARED;
-    }
-    // `readSelector` proves the marker pair, the public prune view it names and the absence of an intent while it reads them.
-    const { selector: named, revision } = readSelector(base);
-    return named?.kind === "generation" && named.generation ? { shape: `generation:${named.generation}`, revision } : { shape: "shared", revision };
-  };
-  const unchanged = (sample: Home | "refused"): boolean => sample !== "refused" && sample.shape === expected.shape && sample.revision === expected.revision;
-  let source: Source, expected: Home;
+  options: { selector?: "any" | "shared" } = {}): number | "absent" | "unavailable" | "limited" {
   try {
-    if (selector === "shared") {
-      // #1048: a transition counts a shared-v1 home only, bound to this directory rather than to whatever a selector names now.
-      if (isSplit()) return "unavailable";
-      if (!existsSync(join(base, "log")) && !existsSync(join(base, "local"))) return "absent";
-      // The catalog refuses a home whose placement activation is pending or whose placement metadata is invalid, so its count would
-      // name rows no listing shows.
-      if (placementSelectorRefusal(base)) return "unavailable";
-      source = { dir: base, generation: false, foreign: false };
-      expected = SHARED;
-    } else if (!existsSync(join(base, "shards.json"))) {
-      const selected = readSelector(base);
-      if (selected.selector?.kind === "generation" && selected.selector.generation) {
-        // The profile proves the descriptor, seal and machine identity of the generation under that selector, so the bridge proof below
-        // reads a home whose own metadata names the generation this sample was taken over.
-        const profile = resolveProfile(base);
-        if (profile.kind !== "generation" || profile.generation !== selected.selector.generation) return "unavailable";
-        source = { dir: profile.dir, generation: true, foreign: !!profile.foreignPruneFormat, profile };
-        expected = { shape: `generation:${profile.generation}`, revision: selected.revision };
-      } else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) {
-        if (placementSelectorRefusal(base)) return "unavailable";
-        source = { dir: base, generation: false, foreign: false };
-        expected = { shape: "shared", revision: selected.revision };
-      } else return "absent";
-    } else {
+    // Bracket source selection itself. Even a replacement at the same path (e.g. deactivation) invalidates the read.
+    const profile = join(base, "profile.json"), shards = join(base, "shards.json");
+    const profileBefore = exportStamp(profile), shardsBefore = exportStamp(shards);
+    const sharedOnly = options.selector === "shared";
+    if (sharedOnly && (profileBefore !== "absent" || shardsBefore !== "absent")) return "unavailable";
+    const split = shardsBefore !== "absent";
+    const descriptor = split ? join(shardDir(base, key), "generation.json") : undefined;
+    const generationBefore = descriptor && exportStamp(descriptor);
+    const sameSelection = () => (!descriptor || exportStamp(descriptor) === generationBefore)
+      && exportStamp(profile) === profileBefore && exportStamp(shards) === shardsBefore;
+
+    let source: Source;
+    if (split) {
       const dir = shardDir(base, key);
-      if (!existsSync(join(dir, "generation.json"))) return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
-      const profile = resolveShardProfile(base, { project: key });
-      source = { dir, key, generation: true, foreign: !!profile.foreignPruneFormat, profile };
-      expected = { shape: "split", revision: `split:${stamp("profile.json")}:${stamp("shards.json")}` };
+      if (generationBefore === "absent") return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
+      source = { dir, key, generation: true, foreign: !!resolveShardProfile(base, { project: key }).foreignPruneFormat };
+    } else {
+      // Never follow a newly published selector for a transition. Keep the ordinary reader's activation and intent refusals.
+      if (sharedOnly && (placementSelectorRefusal(base) || lstatSync(join(base, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }))) return "unavailable";
+      const selected = sharedOnly ? undefined : readSelector(base).selector;
+      if (selected?.kind === "generation" && selected.generation) {
+        source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
+      } else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) {
+        source = { dir: base, generation: false, foreign: false };
+      } else return "absent";
     }
-  } catch { return "unavailable"; }
-  const file = join(source.dir, indexFileName(source.foreign));
-  // The byte budget is shared with the legacy proof below, so one flag names a byte exhaustion wherever it is thrown from, and the catch
-  // below reads it to tell a byte bound from a per-source file bound.
-  const budget = { bytes: freshnessBytes, limited: false };
-  try {
-    // The proof is bound to the source selection, not to which marker exists: a selector that published or replaced one between the
-    // choice and this sample was never the home the source was chosen over, and its rows are read differently.
+
+    const file = join(source.dir, indexFileName(source.foreign));
     preflight?.(file);
-    if (!unchanged(resolved())) return "unavailable";
-    const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    if (pending && pending.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";   // #1039: a hot journal
+    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
-    // ponytail: the inventory proof stops at PROJECT_EXPORT_MAX_FILES (4096) segments per source, so a home past that reports `bounded`
-    // rather than a short count. Upgrade: prove the directory listing itself, without the per-file reader bound.
-    const inventory = () => canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(name => [name, exportStamp(name)]));
+    const budget = { bytes: freshnessBytes, limited: false };
     let count: number, segments: string;
     try {
-      segments = inventory();
+      segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
-      if (source.profile?.kind === "generation") {
-        // #1048: the imported checkpoints are proven against the bytes they name, as `readProjectSnapshot` proves them. A legacy client that
-        // appends a complete line or completes a new segment after the migration leaves the index short of rows the catalog applies, and no
-        // offset the seal recorded ever moves to show it.
-        const pinned = new Map<string, string>();
-        verifyExportLegacy(db, source.profile, budget, path => {
-          const stat = exportStamp(path), prior = pinned.get(path);
-          if (prior !== undefined && prior !== stat) throw unprovableExport;
-          pinned.set(path, stat);
-        });
-        // A public prune advance republishes the view without touching a segment, so the stored mask is trusted only while the selected
-        // realm's input set is the one the stamp was written over: otherwise a newly masked row stays counted until a writable refresh.
-        const profile = source.profile;
-        if (profile.foreignPruneFormat) {
-          if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return "unavailable";
-          const view = readPublicPruneView(profile.home, profile.pruneInputSetHash, profile.generation);
-          const realm = view.realms[profile.shardUser ? "user" : `project:${profile.shardKey}`];
-          const applied = (db.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get() as { value: string } | null)?.value;
-          if (realm !== applied) return "unavailable";
-        }
-      }
       count = countLiveRows(db, source, key);
     } finally { db.close(); }
     afterRead?.(file);
-    // The closing inventory is taken first and every guard after it: publishing a selector or a journal changes neither `log/` nor
-    // `local/`, so the walk is blind to it and a guard read before the walk would settle a number over a home that already left it. Its
-    // comparison also precedes the sidecar, index and marker guards, so a change during the walk is caught by the sample that follows it.
+    // The inventory can take thousands of stats. Check the journal, index, WAL and selectors after that walk.
     finalInventory?.(file);
-    const after = inventory();
-    if (after !== segments) return "unavailable";
-    const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    // A segment appended or created, a hot journal or a checkpoint after the proof leaves a number the catalog no longer agrees with, and
-    // the index stamp alone cannot see them.
-    if (wal && wal.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
-    // A marker published, replaced or withdrawn during the walk is invisible to `log/` and `local/`, and a shared-v1 home must show both of
-    // its markers absent here however its first sample read.
-    if (!unchanged(resolved())) return "unavailable";
-    return count;
-  } catch (error) {
-    // #1048: a per-source file or row bound is permanent, so it names itself instead of the plain `unavailable` a caller reads as a maybe-
-    // transient index doubt; a byte exhaustion keeps the `limited` reason, wherever in the proof it was thrown from.
-    if (error === boundedExport) return budget.limited ? "limited" : "bounded";
-    return error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files" ? "bounded" : "unavailable";
-  }
+    if (segmentInventory(source) !== segments) return "unavailable";
+    if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    return sameSelection() ? count : "unavailable";
+  } catch { return "unavailable"; }
 }
 
 /**
@@ -541,13 +457,12 @@ const realHome = (base: string): string | undefined => { try { return realPath(b
 function lookupProof(source: Source, db: Database, deadline: number): CuratedProof | undefined {
   const proof = openCuratedProof(source.profile, db, deadline, false);
   if (!proof) return;
-  const inventory = () => canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(file => [file, exportStamp(file)]));
   try {
-    const initial = inventory();
+    const initial = segmentInventory(source);
     return {
       covers: proof.covers,
       current() {
-        try { return proof.current() && inventory() === initial; }
+        try { return proof.current() && segmentInventory(source) === initial; }
         catch { return false; }
       },
     };
@@ -687,8 +602,6 @@ type EntryMetadata = Record<string, string | null>;
 type IndexedOp = { id: string; op: string; at: string; target: string; by: string | null };
 type IndexedRealm = { id: string; own: number; legacy: number };
 const PROJECT_EXPORT_MAX_ROWS = 20_000, PROJECT_EXPORT_MAX_FILES = 4096;
-/** #1048: the per-source file and row ceiling the count reports as `bounded`, named so the advice says which limit it is. */
-export const CURATED_COUNT_MAX_FILES = PROJECT_EXPORT_MAX_FILES;
 // ponytail: full-history integrity proof and the lightweight lifecycle fold retain separate safety ceilings.
 // Verified append offsets and an indexed lifecycle projection are the upgrade before increasing these ceilings.
 const PROJECT_EXPORT_PROOF_BYTES = 1024 * 1024 * 1024, PROJECT_EXPORT_METADATA_ROWS = 1_000_000;
@@ -701,6 +614,10 @@ function exportStamp(file: string): string {
   if (!stat) return "absent";
   if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) throw unprovableExport;
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function segmentInventory(source: Source): string {
+  return canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(file => [file, exportStamp(file)]));
 }
 
 function exportOwnFiles(dir: string, allowMissing = false): string[] {

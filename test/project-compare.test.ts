@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -362,30 +362,6 @@ test("#889 logs over the freshness limit give their own reason and no futile reb
   expect(c.next.reason).not.toContain("amem search");
   expect(c.next.commands).toEqual([]);
 });
-
-// #1048 review: the freshness budget and the per-source segment walk are two permanent bounds, and one comparison can meet both. The walk
-// settles before any byte is read, so a shard holding too many segments is `bounded` whatever its size, and neither bound may be given the
-// wait-or-rebuild advice a transient index doubt gets.
-test("#1048 both curated bounds give their own reason and no futile rebuild", async () => {
-  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
-  const { CURATED_COUNT_MAX_FILES, countProjectCuratedNotes } = await import("../src/memory/read-curated-entries.ts");
-  expect(countProjectCuratedNotes(h.base, OLD, 1)).toBe("limited");
-  for (const folder of ["log", "local"]) mkdirSync(join(shardDir(h.base, NEW), folder), { recursive: true });
-  const crowded = join(shardDir(h.base, NEW), "log");
-  for (let i = 0; i <= CURATED_COUNT_MAX_FILES; i++) writeFileSync(join(crowded, `zz-1048-${i}.jsonl`), "");
-  expect(countProjectCuratedNotes(h.base, NEW, 1)).toBe("bounded");
-  const before = h.tree(), c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
-  expect(h.tree()).toBe(before);
-  expect(c.outcome).toBe("cannot-decide");
-  expect(c.old.curated).toBe("limited");
-  expect(c.new.curated).toBe("bounded");
-  expect(c.next.reason).toContain("freshness limit");
-  expect(c.next.reason).toContain(`${CURATED_COUNT_MAX_FILES}-file per-source limit`);
-  expect(c.next.reason).toContain("those keys");
-  expect(c.next.reason).not.toContain("amem search");
-  expect(c.next.reason).not.toContain("Wait for");
-  expect(c.next.commands).toEqual([]);
-}, 120_000);
 
 // #1048: a shard's index is a generation index, which the store never prunes, so its count is the raw rows its catalog reports:
 // the expired row stays counted here, and the comparison still writes nothing.

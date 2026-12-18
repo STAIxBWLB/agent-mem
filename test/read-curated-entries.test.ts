@@ -5,23 +5,22 @@ import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRevisionHelper, growCuratedSegment } from "./fakes/curated-revision.ts";
+import { homeSnapshot } from "./home-snapshot.ts";
 import { runCli } from "../src/cli.ts";
-import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { exportReadOnlyProjectJsonl } from "../src/memory/project-export.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
-import { publicPruneViewHash, readPublicPruneView } from "../src/memory/public-prune-view.ts";
 import { READ_CURATED_COPY_MAX_BYTES, countProjectCuratedNotes, estimateCuratedFreshness, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFinalInventoryHook, setReadCuratedFreshnessHook, setReadCuratedPreflightHook } from "../src/memory/read-curated-entries.ts";
 import { readCatalogFresh } from "../src/memory/catalog.ts";
 import { curatedCount } from "../src/memory/roots.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type Entry, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
-import { resolveShardProfile, shardKeyHash } from "../src/memory/shard.ts";
+import { shardKeyHash } from "../src/memory/shard.ts";
 
 // #680: a read-only curated lookup by id. Every test snapshots the whole home before and after, including -wal and -shm files.
 const cleanup: (() => void)[] = [];
@@ -832,58 +831,48 @@ function segmentOf(base: string): string {
   throw new Error("fixture has no segment");
 }
 
-test("#1048: a segment appended during the count omits it", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a segment grows", { expires: live1048() }); });
-  const file = segmentOf(f.base), original = readFileSync(file);
-  let seen = 0;
-  setReadCuratedAfterReadHook(() => { seen++; appendFileSync(file, "x"); });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); } finally { setReadCuratedAfterReadHook(undefined); writeFileSync(file, original); }
-  expect(seen).toBe(1);
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-}, 30000);
+// Run the synthetic writer at a known point. A refused read alone is insufficient evidence:
+// the callback must complete and the count must leave the writer's entire home intact.
+function changedDuringCount(f: { base: string; project: string }, hook: typeof setReadCuratedAfterReadHook, change: (file: string) => void) {
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  hook(file => {
+    change(file);
+    changed = homeSnapshot(f.base, { hash: true });
+  });
+  try {
+    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(changed).toBeDefined();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+  } finally { hook(undefined); }
+}
 
-test("#1048: a segment created during the count omits it", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a segment appears", { expires: live1048() }); });
-  const added = join(f.base, "log", "segment-1048.jsonl");
-  setReadCuratedAfterReadHook(() => { writeFileSync(added, ""); });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); } finally { setReadCuratedAfterReadHook(undefined); rmSync(added, { force: true }); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-}, 30000);
+for (const change of ["append", "new segment", "journal", "empty WAL", "index", "profile.json", "shards.json"] as const) {
+  test(`#1048: omit the transition count on a concurrent ${change}`, async () => {
+    const f = await expiryHome((store, project) => { short1048(store, project, "#1048 live count", { expires: live1048() }); });
+    const before = homeSnapshot(f.base, { hash: true });
+    expect(curatedCount(f.base, f.project)).toBe(1);
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
+    expect(catalogCount(f.base, f.project)).toBe(1);
 
-test("#1048: a -journal created during the count omits it", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a journal appears", { expires: live1048() }); });
-  const journal = `${join(f.base, indexFileName(false))}-journal`;
-  setReadCuratedAfterReadHook(() => { writeFileSync(journal, ""); });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); } finally { setReadCuratedAfterReadHook(undefined); rmSync(journal, { force: true }); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-}, 30000);
-
-test("#1048: a selector appearing during a transition's count omits it", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a selector appears", { expires: live1048() }); });
-  for (const name of ["profile.json", "shards.json"]) {
-    // Presence alone decides: the file is never parsed, and a transition counts only a shared-v1 home.
-    setReadCuratedAfterReadHook(() => { writeFileSync(join(f.base, name), "not json"); });
-    try { expect(curatedCount(f.base, f.project)).toBeNull(); } finally { setReadCuratedAfterReadHook(undefined); rmSync(join(f.base, name), { force: true }); }
-  }
-  expect(curatedCount(f.base, f.project)).toBe(1);
-}, 30000);
-
-test("#1048: a selector published during the closing inventory omits the count", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a late selector appears", { expires: live1048() }); });
-  for (const name of ["profile.json", "shards.json"]) {
-    setReadCuratedFinalInventoryHook(() => { writeFileSync(join(f.base, name), "not json"); });
-    try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); } finally { setReadCuratedFinalInventoryHook(undefined); rmSync(join(f.base, name), { force: true }); }
-  }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-}, 30000);
-
-test("#1048: a journal published during the closing inventory omits the count", async () => {
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a late journal appears", { expires: live1048() }); });
-  const journal = `${join(f.base, indexFileName(false))}-journal`;
-  setReadCuratedFinalInventoryHook(() => { writeFileSync(journal, ""); });
-  try { expect(curatedCount(f.base, f.project)).toBeNull(); } finally { setReadCuratedFinalInventoryHook(undefined); rmSync(journal, { force: true }); }
-  expect(curatedCount(f.base, f.project)).toBe(1);
-}, 30000);
+    // The last five changes land at the closing walk. They do not affect log membership.
+    const hook = change === "append" || change === "new segment" ? setReadCuratedAfterReadHook : setReadCuratedFinalInventoryHook;
+    changedDuringCount(f, hook, file => {
+      switch (change) {
+        case "append": appendFileSync(segmentOf(f.base), "x"); break;
+        case "new segment": writeFileSync(join(f.base, "log", "segment-1048.jsonl"), ""); break;
+        case "journal": writeFileSync(`${file}-journal`, ""); break;
+        case "empty WAL": {
+          const wal = `${file}-wal`;
+          if (existsSync(wal)) rmSync(wal);
+          else writeFileSync(wal, "");
+          break;
+        }
+        case "index": renameSync(file, `${file}.old`); break;
+        default: writeFileSync(join(f.base, change), "not json");
+      }
+    });
+  }, 30000);
+}
 
 test("#1048: a shared-v1 home whose placement activation is pending omits the count", async () => {
   const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a pending activation", { expires: live1048() }); });
@@ -900,9 +889,9 @@ test("#1048: a shared-v1 home whose placement activation is pending omits the co
 test("#1048: a split home asked for the shared-v1 count omits it", async () => {
   const f = await expiryHome((store, project) => { short1048(store, project, "#1048 a split home's live note", { expires: live1048() }); }, true);
   expect(existsSync(join(f.base, "shards.json"))).toBe(true);
-  const before = tree(f.base);
+  const before = homeSnapshot(f.base, { hash: true });
   expect(countProjectCuratedNotes(f.base, f.project, undefined, { selector: "shared" })).toBe("unavailable");
-  expect(tree(f.base)).toEqual(before);
+  expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
 }, 30000);
 
 /** The catalog's own figure for the key, from a fresh scan of the shards (`amem projects` reads the same rows). */
@@ -977,30 +966,53 @@ test("#1048: a generation home's selector replaced by a shared-v1 one omits the 
   await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
   const profile = join(f.base, "profile.json"), original = readFileSync(profile);
   expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-  setReadCuratedFinalInventoryHook(() => { writeFileSync(profile, JSON.stringify({ schema: "agent-mem.selector/v1", home: "shared-v1" })); });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-  finally { setReadCuratedFinalInventoryHook(undefined); writeFileSync(profile, original); }
+  const shared = { schema: "agent-mem.profile/v1", kind: "shared-v1" } as const;
+  setReadCuratedFinalInventoryHook(() => writeProfileJSON(profile, shared));
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    // A malformed profile would produce the same refusal without exercising the revision check.
+    expect(readSelector(f.base).selector).toEqual(shared);
+  } finally { setReadCuratedFinalInventoryHook(undefined); writeFileSync(profile, original); }
   expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
 }, 60000);
 
+test("#1048: replacing the split marker with the same content invalidates a count", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 split selector replacement", { expires: live1048() }); }, true);
+  const marker = join(f.base, "shards.json"), data = JSON.parse(readFileSync(marker, "utf8"));
+  const initial = lstatSync(marker, { bigint: true });
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  setReadCuratedFinalInventoryHook(() => writeProfileJSON(marker, data));
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(lstatSync(marker, { bigint: true }).ino).not.toBe(initial.ino);
+    expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual(data);
+  } finally { setReadCuratedFinalInventoryHook(undefined); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  expect(catalogEntries(f.base, f.project)).toBe(1);
+}, 30000);
+
 test("#1048: a marker published during preflight omits the count", async () => {
-  // The shared branch's end proof owes both markers absent however the read began, so a marker appearing after the source was chosen must
-  // refuse rather than sit under a baseline taken later. Withdrawn again before the closing sample it leaves that sample agreeing with the
-  // baseline, so the sample taken at preflight is the only one that sees it.
   const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a late activation", { expires: live1048() }); });
-  const profile = join(f.base, "profile.json"), activation = JSON.stringify({ schema: "agent-mem.profile/v1", kind: "generation", generation: "d".repeat(32) });
-  setReadCuratedPreflightHook(() => { writeFileSync(profile, activation); });
-  setReadCuratedFinalInventoryHook(() => { rmSync(profile, { force: true }); });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-  finally { setReadCuratedPreflightHook(undefined); setReadCuratedFinalInventoryHook(undefined); rmSync(profile, { force: true }); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-  // Left published, the same marker is refused by the closing sample, so that arm cannot tell the two samples apart on its own.
   for (const name of ["profile.json", "shards.json"]) {
-    setReadCuratedPreflightHook(() => { writeFileSync(join(f.base, name), "not json"); });
-    try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-    finally { setReadCuratedPreflightHook(undefined); rmSync(join(f.base, name), { force: true }); }
+    const marker = join(f.base, name);
+    // Withdraw the marker at the start of the closing walk. Only the post-selection check can see it.
+    let published = false, withdrawn = false;
+    setReadCuratedPreflightHook(() => {
+      writeProfileJSON(marker, { schema: "agent-mem.profile/v1", kind: "shared-v1" });
+      published = true;
+    });
+    setReadCuratedFinalInventoryHook(() => { rmSync(marker); withdrawn = true; });
+    try {
+      expect(curatedCount(f.base, f.project)).toBeNull();
+      expect(published).toBe(true);
+      expect(withdrawn).toBe(false);
+    } finally {
+      setReadCuratedPreflightHook(undefined);
+      setReadCuratedFinalInventoryHook(undefined);
+      rmSync(marker, { force: true });
+    }
   }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  expect(curatedCount(f.base, f.project)).toBe(1);
 }, 30000);
 
 test("#1048: an unresolved public prune intent in a shared-v1 home omits the count", async () => {
@@ -1015,52 +1027,6 @@ test("#1048: an unresolved public prune intent in a shared-v1 home omits the cou
   } finally { rmSync(intent, { force: true }); }
   expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
 }, 30000);
-
-test("#1048: a legacy append after the migration omits a generation home's count", async () => {
-  // The migration seals the shared segments' checkpoints and imports the rows it read. A legacy client keeps appending to those same files,
-  // and no recorded offset ever moves to show it, so without the bridge proof the index stays "fresh" over rows the catalog applies.
-  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over an appended legacy segment", { expires: live1048() }); });
-  const { profile } = await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-  const inputs = (JSON.parse(readFileSync(join(f.base, "generations", profile.generation!, "migration-sources.json"), "utf8")) as { sources: { path: string }[] }).sources;
-  expect(inputs.length > 0).toBe(true);
-  const file = join(f.base, inputs[0]!.path), original = readFileSync(file), lines = original.toString().trimEnd().split("\n");
-  appendFileSync(file, `${lines[lines.length - 1]}\n`);
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-  finally { writeFileSync(file, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-}, 60000);
-
-test("#1048: a public prune advance the shard index has not applied omits its count", async () => {
-  // The mask the catalog applies is the shard index's `generation_state`, written when that index was last refreshed. An advance republishes
-  // the input set and the selector naming it without touching a shard segment, so the index stays fresh while its stamp names the previous
-  // set, and a realm masked since then would be counted here until a writable refresh. The advance's three artifacts are written directly:
-  // `public-prune-advance` publishes them, and this is a test of the reader.
-  const root = mkdtempSync(join(tmpdir(), "amem-count-1048-v2-")), base = join(root, "memory"), previous = process.env.AMEM_HOME;
-  process.env.AMEM_HOME = base;
-  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; rmSync(root, { recursive: true, force: true }); });
-  expect(memoryGitSync(["init", "--quiet", root], { encoding: "utf8" }).status).toBe(0);
-  const project = memoryProjectKey(root), store = new MemoryStore({ home: root, deferPromotions: true });
-  try { store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1048 counted over an advanced public prune view", peer: "person", source: "person", about: [] }); }
-  finally { store.close(); }
-  await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
-  await activatePublicPruneView({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
-  const shard = resolveShardProfile(base, { project });
-  expect(shard.foreignPruneFormat).toBe("agent-mem.public-prune-witness/v1");
-  expect(countProjectCuratedNotes(base, project)).toBe(1);
-  const selector = JSON.parse(readFileSync(join(base, "profile.json"), "utf8")) as { generation: string; pruneInputSetHash: string };
-  const view = readPublicPruneView(base, selector.pruneInputSetHash, selector.generation), realmKey = `project:${shard.shardKey}`;
-  expect(Object.hasOwn(view.realms, realmKey)).toBe(false); // activation publishes no masked set: this realm first appears with the advance
-  const next = { ...view, realms: { ...view.realms, [realmKey]: "b".repeat(64) } }, hash = publicPruneViewHash(next), advance = { ...selector, pruneInputSetHash: hash };
-  const viewFile = join(base, "public-prune-input-sets", `${hash}.json`), profile = join(base, "profile.json"), shards = join(base, "shards.json");
-  const original = { profile: readFileSync(profile, "utf8"), shards: readFileSync(shards, "utf8") };
-  writeFileSync(viewFile, canonicalJSON(next), { mode: 0o600 });
-  writeFileSync(profile, `${canonicalJSON(advance)}\n`, { mode: 0o600 });
-  writeFileSync(shards, `${canonicalJSON({ ...JSON.parse(original.shards), selectorRevision: hashJSON(advance) })}\n`);
-  try { expect(countProjectCuratedNotes(base, project)).toBe("unavailable"); }
-  finally { rmSync(viewFile, { force: true }); writeFileSync(profile, original.profile); writeFileSync(shards, original.shards); }
-  expect(countProjectCuratedNotes(base, project)).toBe(1);
-}, 60000);
 
 test("#1048: a segment rewritten in place at the closing sample omits the count", async () => {
   // Same length, so the index stamp and the shape are unchanged and no journal appears: only the closing inventory can see the segment the
