@@ -41,7 +41,7 @@ const mark = (path: string): FileMark => {
 };
 const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-/** A `-shm` may take the WAL-index contents a read writes inside it, held by a connection or left behind by one (owner decision of 2026-12-18), and nothing else: its times move, its device, inode and size do not. */
+/** A `-shm`'s contents and times belong to whoever holds or left it: this read opens it read-only and writes nothing, while a live store's own read marks or a recovery it runs may change both. Its device, inode and size are the read's to compare. */
 const sameShmMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size;
 function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
@@ -61,14 +61,18 @@ function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: File
  *     connection to a log that holds no committed frame deletes that log (measured, #723 #1);
  *   - a non-empty `-shm`: a connection has attached, or one left it behind, and it may be this process's own store. Closing any
  *     descriptor for the database in this process drops that store's POSIX record locks on Linux (measured, #723 #2), so the read
- *     takes the default unix VFS, which defers that close, and reads through the `-shm`. SQLite may write WAL-index contents into
- *     the `-shm` it finds: read marks, and the header and hash tables when it recovers a stale index. The owner decision of
- *     2026-12-18 allows that in both the held and the left-behind state; measured, it changes no size, inode or file.
+ *     takes the default unix VFS, which defers that close, and reads through the `-shm` with `readonly_shm=1`: SQLite maps that
+ *     file read-only, takes no lock and writes no byte into it, so a leftover index of any size is read as it stands instead of
+ *     being rebuilt in place. Measured on a leftover `-shm` of 1, 16384, 32768 and 65536 bytes beside logs of one and two region
+ *     counts, and on a crash copy whose index was larger than the log needs: same bytes, size and inode, correct count (#723).
+ *     A `-shm` that vanishes between the lstat and the open makes that open fail (`SQLITE_CANTOPEN`: this hand creates no `-shm`),
+ *     which is unavailable, never a false zero.
  * The schema read is what keeps a log that a writer removes inside the read from being reopened: without it, the first WAL read
  * after the unlink recreates an empty `-wal` (and, through a `-shm`, a 32768-byte one), as measured on Linux (#723 #3).
  * Both forms take the evidence again after the query: a change to the database, `-wal` or `-journal` in dev, inode, size, mtime or
  * ctime, a change to the `-shm`'s dev, inode or size, or a sidecar that was absent and is now present, makes the read unavailable
- * instead of stale or torn. A `-shm`'s times may move: that is SQLite writing the WAL index inside it.
+ * instead of stale or torn. A `-shm`'s bytes and times may still move: another connection in this home (the live store's read
+ * marks, or a recovery a writer runs) owns that file, while this read writes nothing into it.
  * The directory is resolved through `realPath`, so a linked memory home reads like its target, and SQLITE_OPEN_NOFOLLOW guards
  * only the database name itself. Exported for the mid-read writer tests.
  */
@@ -84,7 +88,8 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
     const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
     // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
     const shared = before.shm !== null && before.shm.size > 0n;
-    const hand = shared ? "?mode=ro" : "?mode=ro&vfs=unix-none";
+    // readonly_shm: the index is mapped read-only, so no open in this home rebuilds a leftover -shm whatever region count it holds.
+    const hand = shared ? "?mode=ro&readonly_shm=1" : "?mode=ro&vfs=unix-none";
     db = new Database(pathToFileURL(file).href + (frames ? hand : "?immutable=1"), flags);
     if (frames && !shared) {
       db.run("PRAGMA locking_mode = EXCLUSIVE");

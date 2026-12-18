@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -64,10 +65,9 @@ function snapshot(root: string): string[] {
     out.push(`${shown || "."} dir ${own.mtimeNs} ${own.ctimeNs}`);
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name), stat = lstatSync(path, { bigint: true });
-      // A read that meets an existing non-empty -shm, held by a connection or left behind by one, may write WAL-index contents into
-      // it: read marks and, when SQLite recovers a stale index, its header and hash tables. The owner decision of 2026-12-18 allows
-      // it, and requires the presence, mode, size and inode to stay fixed while the times (and only its) may move. The live-store
-      // cases assert them.
+      // This read opens an existing -shm read-only and writes no byte into it (#1026): the quiescent cases compare its bytes too. A
+      // live store's own connection does take read marks there, so a home with a writer attached may move this file's times during the
+      // read, and the live-store cases keep its mode, size and inode fixed instead.
       if (name.endsWith("-shm")) out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.ino}`);
       else if (stat.isDirectory()) walk(path, path.slice(root.length));
       else out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`);
@@ -402,6 +402,89 @@ test("#723 #8: a home holding more than 64 MiB of WAL frames counts, with no cop
     expect(pendingSummary(base, undefined, now)?.count).toBe(rows + 1);
     expect(snapshot(base)).toEqual(before);
   } finally { writer.close(); }
+});
+
+const digest = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
+/** Size, inode and bytes of the database and its two sidecars: what a read must leave exactly as it found it. */
+function sidecarFacts(file: string): string[] {
+  return ["", "-wal", "-shm"].map(suffix => {
+    const stat = lstatSync(file + suffix, { bigint: true });
+    return `${suffix || "db"} ${stat.size} ${stat.ino} ${digest(file + suffix)}`;
+  });
+}
+const SHM_ONE = 32768, SHM_TWO = 65536;
+/**
+ * Two WAL-index regions and the leftovers a crash pairs with them. `CandidateStore.put` refuses past 500 unshown rows and
+ * checkpoints near 1000 pages, so the second region is grown on a raw connection with autocheckpoint off into its own table:
+ * measured, 65,536 bytes at the 4,097th frame (3,317 rows of 4,000 B), after which one restart checkpoint and one insert leave
+ * the log at 32,768 bytes - the crash copy #723 names. Both copies are taken while that writer is attached, because its close
+ * checkpoints the log away.
+ */
+function regionCopies(): { leftover: string; crash: string; shm: Buffer } {
+  const live = home(), file = join(live, "candidates.db"), now = Date.now(), writer = new Database(file);
+  try {
+    put(live, "p", "Public two-region first fixture", now);
+    put(live, "p", "Public two-region second fixture", now);
+    writer.run("PRAGMA wal_autocheckpoint = 0");
+    writer.exec("CREATE TABLE scratch (a INTEGER PRIMARY KEY, b BLOB)");
+    const insert = writer.prepare("INSERT INTO scratch (b) VALUES (?)"), blob = Buffer.alloc(4000, 0x42);
+    for (let grown = 0; grown < 20_000 && lstatSync(file + "-shm", { bigint: true }).size < BigInt(SHM_TWO); grown++) insert.run(blob);
+    expect(lstatSync(file + "-shm", { bigint: true }).size).toBe(BigInt(SHM_TWO));
+    const shm = readFileSync(file + "-shm"), leftover = home(), crash = home();
+    for (const suffix of ["", "-wal", "-shm"]) writeFileSync(join(leftover, "candidates.db" + suffix), readFileSync(file + suffix));
+    writer.query("PRAGMA wal_checkpoint(RESTART)").get();
+    insert.run(blob);
+    expect(lstatSync(file + "-wal").size).toBeLessThan(SHM_TWO);
+    for (const suffix of ["", "-wal", "-shm"]) writeFileSync(join(crash, "candidates.db" + suffix), readFileSync(file + suffix));
+    return { leftover, crash, shm };
+  } finally { writer.close(); }
+}
+
+// #1026 / #723 ruling (2026-12-18): a non-empty -shm is read with readonly_shm=1, so no read rebuilds the WAL index in place.
+// Every shape below was rewritten by the previous ?mode=ro hand: it grew a 1-byte or 16 KiB file to one region, grew a one-region
+// file to two beside a two-region log, and shrank a two-region file to one beside a one-region log.
+test("#723 / #1026: a leftover -shm is read as it stands at 1 B, 16 KiB, one region and two, and after a restart crash", () => {
+  const { leftover, crash, shm } = regionCopies(), now = Date.now(), file = join(leftover, "candidates.db");
+  expect(shm.length).toBe(SHM_TWO);
+  for (const cut of [1, 16384, SHM_ONE, SHM_TWO]) {
+    writeFileSync(file + "-shm", shm.subarray(0, cut));
+    const before = sidecarFacts(file);
+    expect(pendingSummary(leftover, ["p"], now, true)?.count, `a ${cut}-byte -shm beside a two-region log`).toBe(2);
+    expect(sidecarFacts(file), `the read rewrote a ${cut}-byte -shm`).toEqual(before);
+    expect(lstatSync(file + "-shm").size).toBe(cut);
+  }
+  const crashed = join(crash, "candidates.db");
+  expect(lstatSync(crashed + "-wal").size).toBeLessThan(SHM_TWO);   // the log needs one region while the index it left holds two
+  const crashBefore = sidecarFacts(crashed);
+  expect(pendingSummary(crash, ["p"], now, true)?.count).toBe(2);
+  expect(sidecarFacts(crashed), "the read rewrote the crash copy's -shm").toEqual(crashBefore);
+  // The index the two-region log left beside the log the restart left: regions outnumbering the log's frames, from two generations.
+  const split = home(), splitFile = join(split, "candidates.db");
+  for (const suffix of ["", "-wal"]) writeFileSync(splitFile + suffix, readFileSync(crashed + suffix));
+  writeFileSync(splitFile + "-shm", shm);
+  const splitBefore = sidecarFacts(splitFile);
+  expect(pendingSummary(split, ["p"], now, true)?.count).toBe(2);
+  expect(sidecarFacts(splitFile), "the read rewrote a stale oversized -shm").toEqual(splitBefore);
+});
+
+test("#723 / #1026: a -shm that vanishes under the read is unavailable, and the state it leaves reads without one", () => {
+  const r = statusRig(), now = Date.now(), file = join(r.base, "candidates.db");
+  quiescentWal(r, true);
+  expect(lstatSync(file + "-shm").size).toBeGreaterThan(0);
+  expect(readCandidates(file, () => { rmSync(file + "-shm"); return 1; })).toEqual({ ok: false });
+  expect(pendingSummary(r.base, [r.project], now, true)?.count).toBe(2);
+  expect(pendingSummary(r.base, [r.project], now)?.count).toBe(2);
+});
+
+test("#723 #3 / #1026: a writer's -wal removed under a read that has a -shm open is unavailable, and leaves no log to recreate", () => {
+  const r = statusRig(), now = Date.now(), file = join(r.base, "candidates.db"), wal = file + "-wal";
+  quiescentWal(r, true);
+  expect(lstatSync(wal).size).toBeGreaterThan(0);
+  expect(lstatSync(file + "-shm").size).toBeGreaterThan(0);   // the shared hand: a mapped -shm beside the log
+  const result = readCandidates(file, db => { rmSync(wal); return (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n; });
+  expect(result).toEqual({ ok: false });                       // the log the read selected was removed under it: unavailable, never a stale count
+  expect(lstatSync(wal, { throwIfNoEntry: false }), "the read recreated the log the writer removed").toBeUndefined();
+  expect(pendingSummary(r.base, [r.project], now, true)?.count).toBe(1);   // the log took its one committed frame with it: the database alone is the state
 });
 
 for (const json of [false, true]) test(`#1026 status${json ? " --json" : ""}: missing stays absent, garbage and a dangling link are unavailable`, async () => {
