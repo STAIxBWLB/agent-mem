@@ -472,17 +472,19 @@ An upgrade must quiesce old capture writers: a newer reader cannot repair an ino
 
 ### Transcript summary receipts across upgrades (#1027)
 
-Automatic hook drain and manual replay can reuse a Recap, Compact, Title or Record that an older version committed to the same capture shard. This covers a claim left unacknowledged after commit and a replaced transcript read again from its start, provided the verified hook bytes and screened row match the original.
+Automatic hook drain, manual replay and staged Record ingest can reuse a Recap, Compact, Title or Record that an older version committed to the same capture shard. This covers a claim left unacknowledged after commit and a replaced transcript read again from its start, provided the verified hook bytes and screened row match the original.
 
 Inside the append transaction, CaptureStore checks the unique `rows_spool` index first with the format-and-nonce receipt (#1014), then on a miss with the SHA-256 digest of the original hook bytes. Each index key hashes the screened capture line with that receipt as its nonce, excluding the newline. A hit returns the existing row ID without inserting or rewriting a row. A miss inserts only under the new receipt. Tool events continue to use the whole-record digest alone.
 
-Three upgrade-window limits apply only to summaries stored or queued before the receipt change. A second row can appear when any of these conditions holds.
+If the database is busy, the queued summary keeps the same screened JSONL line and primary nonce. Its filename adds `-01-` and the 64 lowercase hex digits of the old row's derived `spool_id` before `.jsonl`. Neither the filename nor the retry line contains the digest of the original hook bytes. The upgraded drainer checks the primary key first. On a miss it can use the filename hint only for an exact spool token and suffix, one complete newline-terminated summary at offset zero and a valid primary nonce. Every stored payload field must match the row under the old key. Other admitted segments drain with the primary key alone.
 
-- An old line is still in the capture spool after the bounded drain (at most 32 files per pass). The lookup cannot see it until it reaches the database.
-- The cwd, scope or root changes before a later replay. Even a previous match on the old key creates no link to the new key, and the changed envelope has a different digest.
-- A busy database forces the new append into the capture spool. That line carries only the new receipt, so a later drain cannot check the old key.
+A pre-upgrade summary can still appear twice in three cases.
 
-Existing duplicates stay. No receipt mapping is stored or migrated.
+- An old line is still in the capture spool after the bounded drain (at most 32 files per pass). The new append cannot see that row yet. The old line can insert another row when it drains later.
+- After a match on the old key, a scan from another directory or a change of scope or root produces a different envelope digest. The match created no link to the new key, so the later replay can insert another row.
+- A v0.62.7 or older drainer accepts the new filename but checks only the primary key. It can insert a second row beside an existing old-key row. A retry queued with only the primary receipt before this fix also lacks the fallback.
+
+Existing duplicates stay. The capture schema, format floors and stored receipts are unchanged.
 
 ## Complete work-list replay (#13, task #210)
 
