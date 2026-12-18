@@ -342,7 +342,6 @@
   {"file":"src/memory/doctor.ts","message":"recap curated snapshot unavailable"},
   {"file":"src/memory/doctor.ts","message":"recap snapshot unavailable; retry Recap."},
   {"file":"src/memory/doctor.ts","message":"recap snapshot exceeds the 64 MiB copy limit"},
-  {"file":"src/memory/doctor.ts","message":"the live index could not be snapshotted"},
   {"file":"src/memory/doctor.ts","message":""},
   {"file":"src/memory/doctor.ts","message":"the memory profile cannot be read: <dynamic:d8d753965dc68717>"},
   {"file":"src/memory/doctor.ts","message":"<dynamic:d2d6428113b7c9c9>"},
