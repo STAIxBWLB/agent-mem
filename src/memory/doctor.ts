@@ -15,7 +15,7 @@ import { Database } from "bun:sqlite";
 import { sessionStartBrief, type BriefOptions } from "../session-brief.ts";
 import { openCuratedForRead } from "./curated-read.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
-import { pendingSummary } from "./candidate-pending.ts";
+import { pendingSummary, readCandidates } from "./candidate-pending.ts";
 import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-roots.ts";
 import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
@@ -311,20 +311,23 @@ export async function withBriefSnapshot<T>(home: string, project: string, read: 
   }
 }
 
-/** A snapshot of the live shared-v1 index (a read-only connection, so no checkpoint, no lease), or false when there is none. */
-function snapshotIndex(live: string, to: string): boolean {
+/** Why the index section reads unavailable when the live index could not be snapshotted. The reader gives no cause, so none is named. */
+export const INDEX_SNAPSHOT_UNAVAILABLE = "the live index could not be read without changing the memory home, or it changed during the read: run amem doctor again when no amem process is writing";
+
+/**
+ * A snapshot of the live shared-v1 index, or "absent" when there is none (#1041). It is read through `readCandidates`, the
+ * file-evidence reader of candidate-pending.ts, used here on the index: an `immutable=1` open without WAL frames, a read-only open
+ * that never creates, truncates or resizes `-wal`/`-shm` with them (so a quiescent writer's committed frames are copied), and the
+ * same evidence of the database, `-wal`, `-shm` and `-journal` after the copy. "unavailable" when that read is refused or the files
+ * moved: the copy is removed and only the index section says so; never a torn or stale copy.
+ */
+function snapshotIndex(live: string, to: string): "snapshotted" | "absent" | "unavailable" {
   const file = join(live, indexFileName(false));
-  if (!regularFile(file)) return false;
-  const forms: (() => Database)[] = [
-    () => new Database(file, { readonly: true }),
-    () => new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, { readonly: true } as ConstructorParameters<typeof Database>[1]),
-  ];
-  for (const open of forms) {
-    let db: Database | undefined;
-    try { db = open(); db.run("PRAGMA busy_timeout = 1000"); db.run(`VACUUM INTO '${to.replaceAll("'", "''")}'`); return true; }
-    catch { /* the next form */ } finally { try { db?.close(); } catch { /* nothing to close */ } }
-  }
-  throw new Error("the live index could not be snapshotted");
+  if (!regularFile(file)) return "absent";
+  const read = readCandidates(file, db => db.run(`VACUUM INTO '${to.replaceAll("'", "''")}'`));
+  if (read.ok) return "snapshotted";
+  rmSync(to, { force: true });
+  return "unavailable";
 }
 
 function duplicatesAndStale(options: DoctorOptions, rows: View[], store: MemoryStore): { duplicates: Section; stale: Section } {
@@ -354,10 +357,12 @@ function duplicatesAndStale(options: DoctorOptions, rows: View[], store: MemoryS
 }
 
 /** The incremental index, as a reader would refresh it from the snapshot of the live one, against a full rebuild of the same logs. Both live in the scratch copy. */
-function indexSection(store: MemoryStore, layout: Layout, snapshotted: boolean): Section {
+function indexSection(store: MemoryStore, layout: Layout, snapshot: "snapshotted" | "absent" | "unavailable"): Section {
+  const snapshotted = snapshot === "snapshotted";
   if (layout !== "shared-v1") return skipped(store.profile.publicationFormat === "agent-mem.sync-placement/v1"
     ? "not applicable to the placement layout: its live index is rebuilt from the logs when it is opened, so there is no incremental index to compare"
     : "a curated split or generation home builds and seals its index when it is created; amem rebuild repeats it");
+  if (snapshot === "unavailable") return unavailable(INDEX_SNAPSHOT_UNAVAILABLE);
   try {
     store.list({ limit: 1 });                         // brings the snapshot level with the logs, as the next reader would
     const incremental = store.dump(); store.rebuild();
@@ -770,14 +775,14 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
       } else {
         const home = join(scratch, "home");
         copyCurated(options, layout, home, budget);
-        const snapshotted = layout === "shared-v1" && snapshotIndex(options.home, join(home, indexFileName(false)));
+        const snapshot = layout === "shared-v1" ? snapshotIndex(options.home, join(home, indexFileName(false))) : "absent";
         curated = options.openCurated(home);
         const rows = curated.list({ project: options.project, limit: LIST_ALL });
         await tick();
         ({ duplicates, stale } = duplicatesAndStale(options, rows, curated));
         await tick();
         // The brief is measured after this and before the index proof's rebuild only because the brief reads rows, not the index tables.
-        index = indexSection(curated, layout, snapshotted);
+        index = indexSection(curated, layout, snapshot);
       }
     } catch (error) {
       copyFailed = error instanceof TooBig ? "the logs are over 64 MiB: the brief and the checks that need a copy were not run" : message(error);
