@@ -325,11 +325,14 @@ if (r.output) console.log(JSON.stringify(r.output));`);
       const signature = "hookProcessSignature(nativeRemaining, signatureUsage).catch(rejectNative)";
       const expired = "hookProcessSignature(() => 0, signatureUsage).catch(rejectNative)";
       const native = "    const nativeRemaining = () => remaining() - 15;";
-      expect(check("deadline", replace(native, "    const nativeRemaining = () => 0;"))).toBeUndefined();
+      const noTimeLeft = replace(native, "    const nativeRemaining = () => 0;");
+      expect(check("deadline", noTimeLeft)).toBeUndefined();
       const signatureOnly = replace(signature, expired);
       expect(check("deadline", signatureOnly)).toBeUndefined();
       const eof = 'Promise.reject(Error("native metadata incomplete")).catch(rejectNative)';
       expect(check("unavailable", replace(signature, eof))).toBeUndefined();
+      // The watchdog can close the pipe at the native deadline before the JS timer fires.
+      expect(check("deadline", noTimeLeft.replace(signature, eof))).toBeUndefined();
       // Git is missing, and the signature ran out of time. The independent failure wins.
       expect(check("unavailable", signatureOnly, undefined, { PATH: f.env.HOME })).toBeUndefined();
       return;
