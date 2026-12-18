@@ -232,8 +232,8 @@ test("#723 #1: a log with a header and no committed frame keeps its inode when a
   const base = home(), now = Date.now(), file = join(base, "candidates.db"), wal = file + "-wal";
   put(base, "p", "Public header-only first fixture", now); dropEmptySidecars(base);
   writeFileSync(wal, walHeader());
-  const ino = lstatSync(wal, { bigint: true }).ino;
-  let writer: Database | undefined, committedIno = 0n, committedSize = 0n;
+  const mark0 = lstatSync(wal, { bigint: true }), ino = mark0.ino;
+  let writer: Database | undefined, committedDev = 0n, committedIno = 0n, committedSize = 0n;
   try {
     const result = readCandidates(file, db => {
       const before = (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n;   // the read establishes its snapshot on the header-only log
@@ -243,11 +243,13 @@ test("#723 #1: a log with a header and no committed frame keeps its inode when a
       writer.query("INSERT INTO candidates (id, project, kind, payload, at, status) VALUES (?, ?, 'memory', ?, ?, 'pending')")
         .run("header-commit", "p", "Public header commit fixture", now);
       const mark = lstatSync(wal, { bigint: true });               // the log the commit left, before the reader closes
-      committedIno = mark.ino; committedSize = mark.size;
+      committedDev = mark.dev; committedIno = mark.ino; committedSize = mark.size;
       return before;
     });
     expect(result).toEqual({ ok: false });                       // the log changed under the read: unavailable, never a stale count
     const after = lstatSync(wal, { bigint: true });
+    expect(after.dev, "the read replaced the writer's log").toBe(committedDev);
+    expect(after.dev).toBe(mark0.dev);
     expect(after.ino, "the read replaced the writer's log").toBe(ino);
     expect(after.ino, "the read replaced the log the commit left").toBe(committedIno);
     expect(after.size, "the read truncated the commit's frames").toBe(committedSize);
@@ -289,6 +291,7 @@ test("#723 #2: a read takes no POSIX lock on the main database, in either form, 
     // store's own lock; macOS keeps it. No status or SessionStart path holds a store, so no call site observes the difference.
     expect(lockProbe(file), "the read released the store's own lock on Linux and kept it on Darwin").toBe(process.platform === "darwin" ? idle : "free");
   } finally { store.close(); }
+  expect(lockProbe(file), "the store's close released the lock its connection held").toBe("free");
   const other = home(), second = join(other, "candidates.db");
   put(other, "q", "Public lock immutable fixture"); dropEmptySidecars(other);
   const closed = lockProbe(second);
