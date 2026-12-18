@@ -927,6 +927,26 @@ test("#1048: a split home asked for the shared-v1 count omits it", async () => {
 function catalogEntries(base: string, project: string): number | null {
   return readCatalogFresh(base).find(project_ => project_.key === project)?.curatedEntries ?? null;
 }
+/** The catalog's own figure for the key, refusing a home its scan lists no count for. */
+function catalogFigure(base: string, project: string): number {
+  const entries = catalogEntries(base, project);
+  if (entries === null) throw new Error(`the catalog lists no curated count for ${project}`);
+  return entries;
+}
+/**
+ * The catalog's own count for a key on a migrated (non-shard) generation home, taken afterwards: a writable open refreshes, and a generation
+ * index is never pruned, so the rows it leaves are the raw total the catalog reports for that key. `catalogEntries` cannot serve here: its
+ * scan opens a store only under `shards.json` or a `projects/<hash>` generation marker, and a migrated home writes neither.
+ */
+function generationCount(base: string, project: string): number {
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  try { store.refresh(); } finally { store.close(); }
+  const generation = readSelector(base).selector?.generation;
+  if (typeof generation !== "string") throw new Error("the fixture migrated to no generation");
+  const db = new Database(join(base, "generations", generation, indexFileName(false)), { readonly: true });
+  try { return (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(project) as { n: number }).n; }
+  finally { db.close(); }
+}
 
 test("#1048: a split home counts the raw rows its shard catalog reports", async () => {
   const f = await expiryHome((store, project) => {
@@ -1065,13 +1085,16 @@ test("#1058: a legacy append after the migration omits a generation home's count
   const f = await expiryHome((store, project) => { short1048(store, project, "#1058 counted over an appended legacy segment", { expires: live1048() }); });
   const { profile } = await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
   const { path, original, lastLine } = sealedInput(f.base, join(f.base, "generations", profile.generation!, "migration-sources.json"));
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  // Acceptance: the number is the catalog's own figure for the key, taken after the read, never a literal this fixture assumes.
+  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  expect(value).toBe(catalog);
+  expect(catalog).toBeGreaterThan(0);
   appendFileSync(path, `${lastLine}\n`);
   try {
     expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
     expect(curatedCount(f.base, f.project)).toBeNull();
   } finally { writeFileSync(path, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
 }, 60000);
 
 test("#1058: a legacy append after a shard migration omits a split home's count", async () => {
@@ -1082,14 +1105,14 @@ test("#1058: a legacy append after a shard migration omits a split home's count"
   });
   const shard = resolveShardProfile(f.base, { project: f.project });
   const { path, original, lastLine } = sealedInput(shard.legacyHome!, join(shard.dir, "migration-sources.json"));
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  const catalog = catalogFigure(f.base, f.project);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
   appendFileSync(path, `${lastLine}\n`);
   try {
     expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
     expect(curatedCount(f.base, f.project)).toBeNull();
   } finally { writeFileSync(path, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-  expect(catalogEntries(f.base, f.project)).toBe(1);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
 }, 60000);
 
 test("#1058: a public prune advance the shard index has not applied omits its count", async () => {
@@ -1104,10 +1127,18 @@ test("#1058: a public prune advance the shard index has not applied omits its co
   const selector = JSON.parse(readFileSync(join(f.base, "profile.json"), "utf8")) as { generation: string; pruneInputSetHash: string };
   const view = readPublicPruneView(f.base, selector.pruneInputSetHash, selector.generation), realm = `project:${shard.shardKey}`;
   expect(Object.hasOwn(view.realms, realm)).toBe(false);
+  // The catalog's figure comes first: its scan opens a curated store, which can refresh a shard index, so the unchanged-home control starts
+  // after it and covers the count under test alone.
+  const catalog = catalogFigure(f.base, f.project);
   const before = homeSnapshot(f.base, { hash: true });
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
   expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
   const next = { ...view, realms: { ...view.realms, [realm]: "b".repeat(64) } }, hash = publicPruneViewHash(next), advance = { ...selector, pruneInputSetHash: hash };
+  // The three writes below mirror `advancePublicPruneView` (src/memory/public-prune-advance.ts): it writes
+  // `public-prune-input-sets/<hash>.json` as `canonicalJSON(view)` plus a newline, then `profile.json` as `{...profile, pruneInputSetHash}`
+  // and `shards.json` with `selectorRevision: hashJSON(finalProfile)`, both canonical. The real writer is not used here because it proves
+  // every changed realm against a replayable input chain (`createPublicPruneReplayCache` commitments), which this fixture does not carry,
+  // while the count reads only the published hash and the applied stamp.
   const viewFile = join(f.base, "public-prune-input-sets", `${hash}.json`), profile = join(f.base, "profile.json"), shards = join(f.base, "shards.json");
   const original = { profile: readFileSync(profile, "utf8"), shards: readFileSync(shards, "utf8") };
   writeFileSync(viewFile, canonicalJSON(next), { mode: 0o600 });
@@ -1119,6 +1150,66 @@ test("#1058: a public prune advance the shard index has not applied omits its co
     expect(curatedCount(f.base, f.project)).toBeNull();
     expect(homeSnapshot(f.base, { hash: true })).toEqual(advanced);
   } finally { rmSync(viewFile, { force: true }); writeFileSync(profile, original.profile); writeFileSync(shards, original.shards); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
-  expect(catalogEntries(f.base, f.project)).toBe(1);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+}, 60000);
+
+test("#1058: a legacy append inside the count's closing walk omits its count", async () => {
+  // A proof taken once proves the sealed inputs at that instant only. This append lands after the legacy proof and before the return, and it
+  // moves no generation segment, no journal and no selector, so the walk the count already finished cannot see the rows the catalog holds.
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1058 counted over a legacy append inside the walk", { expires: live1048() }); });
+  const { profile } = await migrate({ memoryDir: f.base, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const generation = profile.generation!;
+  const { path, original, lastLine } = sealedInput(f.base, join(f.base, "generations", generation, "migration-sources.json"));
+  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  expect(value).toBe(catalog);
+  expect(catalog).toBeGreaterThan(0);
+  setReadCuratedAfterReadHook((file) => { if (file === join(f.base, "generations", generation, indexFileName(false))) appendFileSync(path, `${lastLine}\n`); });
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(curatedCount(f.base, f.project)).toBeNull();
+  } finally { setReadCuratedAfterReadHook(undefined); writeFileSync(path, original); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+}, 60000);
+
+test("#1058: a budget that proves a shard's own segments but not its sealed inputs reads limited", async () => {
+  // The walk charges each own segment twice, its complete length and its prefix hash, so `2 * own` bytes prove those logs. One byte short of
+  // the sealed inputs' two reads leaves the legacy prefix out of budget, and no refresh can prove more than the caller allowed, so the count
+  // reads `limited` rather than `unavailable`.
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1058 counted on a budget short of its legacy proof", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const sealed = (JSON.parse(readFileSync(join(shard.dir, "migration-sources.json"), "utf8")) as { sources: { path: string }[] }).sources
+    .map(input => join(shard.legacyHome!, input.path));
+  expect(sealed.length > 0).toBe(true);
+  const bytes = (files: string[]) => files.reduce((total, file) => total + lstatSync(file).size, 0);
+  const own = ["log", "local"].flatMap(folder => {
+    try { return readdirSync(join(shard.dir, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(shard.dir, folder, name)); }
+    catch { return []; }
+  });
+  const catalog = catalogFigure(f.base, f.project);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(countProjectCuratedNotes(f.base, f.project, 2 * bytes(own) + 2 * bytes(sealed) - 1)).toBe("limited");
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+}, 60000);
+
+test("#1058: a foreign shard profile publishing no input set omits its count", async () => {
+  // A witness index is provable only against the input set its profile published. Without that hash the profile cannot even be resolved, as
+  // `readProjectSnapshot` refuses a foreign profile missing one, so the count is unavailable rather than a number over an unpinned mask.
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1058 counted for a foreign profile without an input set", peer: "person", source: "person", about: [] });
+  }, true);
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  expect(shard.foreignPruneFormat).toBe("agent-mem.public-prune-witness/v1");
+  const profileFile = join(f.base, "profile.json"), shardsFile = join(f.base, "shards.json");
+  const original = { profile: readFileSync(profileFile, "utf8"), shards: readFileSync(shardsFile, "utf8") };
+  const { pruneInputSetHash: _published, ...unpublished } = JSON.parse(original.profile) as Record<string, unknown>;
+  const catalog = catalogFigure(f.base, f.project);
+  try {
+    writeFileSync(profileFile, `${canonicalJSON(unpublished)}\n`, { mode: 0o600 });
+    writeFileSync(shardsFile, `${canonicalJSON({ ...JSON.parse(original.shards), selectorRevision: hashJSON(unpublished) })}\n`);
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(curatedCount(f.base, f.project)).toBeNull();
+  } finally { writeFileSync(profileFile, original.profile); writeFileSync(shardsFile, original.shards); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
 }, 60000);
