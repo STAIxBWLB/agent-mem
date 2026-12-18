@@ -298,3 +298,24 @@ test("#1048: a marked keep-separate with no transition refuses exactly as the pe
   expect(agent.exitCode).toBe(2);
   expect(agent.message).toBe(person.message);
 });
+
+// #1048: the previous key a transition puts in the doctor's report is inside the screened payload, so an allowed marked read
+// keeps it in both presentations and a matched policy withholds each whole.
+test("#1048: a transition's previous key reads in an allowed marked doctor's text and JSON, and a matched policy withholds both", async () => {
+  const f = fixture(), before = f.project;
+  f.note(before, "#1048 curated note under the previous key");
+  await f.start();                                                       // the first sight records the pre-remote key
+  f.git("remote", "add", "origin", "https://github.com/fixture/moved-1048.git");
+  const marked = { cwd: f.cwd, env: { AMEM_HOME: f.base, HOME: f.env.HOME, CLAUDECODE: "1" }, stdinTTY: false, stdoutTTY: false };
+  const text = await f.cli("doctor"), json = await f.cli("doctor", "--json");
+  expect(text).toContain(`was ${before}`);                               // the section line and the Attention finding both name it
+  expect(json).toContain(`"previousKey": "${before}"`);
+  expect(await runCli(["doctor"], marked)).toBe(text);
+  expect(await runCli(["doctor", "--json"], marked)).toContain(`"previousKey": "${before}"`);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [before] }));
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const withheld = await runCli(args, marked).then(() => "", (error: unknown) => String(error));
+    expect(withheld).toContain("policy_withheld"); expect(withheld).not.toContain(before);
+  }
+  expect(await f.cli("doctor")).toContain(`was ${before}`);              // the policy screens a marked read only
+});
