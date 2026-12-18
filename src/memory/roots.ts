@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { Database } from "bun:sqlite";
 import { effectiveAliases } from "./aliases.ts";
-import { indexFileName } from "./index-file.ts";
+import { assertFormatFloor } from "./formats.ts";
+import { lazyModule } from "./lazy-module.ts";
 import { realPath } from "./platform.ts";
 import { memoryProjectKey } from "./project.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
 
 /**
  * #581: which project key each working directory resolved to last, on this machine. `roots.jsonl` in the memory home
@@ -97,20 +98,29 @@ export function transitionNotice(t: ProjectTransition): string {
   return `amem: project key changed for this directory: was ${t.previousKey}${count}, now ${t.key}. Join: ${t.aliasCommand}  Keep apart: ${t.keepCommand}`;
 }
 
-/** Curated notes a key holds, from its derived index read-only (busy 0); null when the index is absent, locked or unreadable. A bounded local read. */
-export function curatedCount(home: string, key: string, shardDir: (home: string, key: string) => string): number | null {
-  // A curated shard's own index first, then a shared-v1 home's single index (which holds every project's rows).
-  for (const file of [indexFileName(false), indexFileName(true)].flatMap(name => [join(shardDir(home, key), name), join(home, name)])) {
-    let db: Database | undefined;
-    try {
-      if (!lstatSync(file, { throwIfNoEntry: false })) continue;
-      db = new Database(file, { readonly: true });
-      db.run("PRAGMA busy_timeout = 0");
-      return (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(key) as { n: number }).n;
-    } catch { return null; } finally { db?.close(); }
-  }
-  return null;
+/**
+ * Curated notes a key holds, or null (#1039). Counted only where the whole answer can be proved: a shared-v1 home (no
+ * `profile.json`, no `shards.json`), whose single index has no prune masks and whose freshness is the plain log check. There it
+ * goes through the catalog's reader `countProjectCuratedNotes`, behind the purge and curated format-floor gates: the index is opened
+ * immutably, never through a sidecar, and must cover its complete logs within 32 MiB and stay unchanged across the read. A
+ * generation or split home, a hot `-journal`, pending WAL frames, a stale or changed index, an unreadable log directory or a log over
+ * the budget give null, so a home the proof cannot cover omits the count; no file in the memory home is created, resized or replaced.
+ */
+export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
+  try {
+    // ponytail: generation and split homes omit the count; their freshness needs bridge inputs, prune masks and the public-prune
+    // stamp proved together. Ceiling: no count there. Upgrade: a profile-bound counter shared with the catalog (follow-up issue).
+    if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
+    assertNoPendingPurge(home);
+    assertFormatFloor(home, "curated");
+    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
+    return typeof n === "number" ? n : null;
+  } catch { return null; }
 }
+/** ponytail: a transition notice proves at most 32 MiB of log per key; ceiling: larger logs omit the count. Upgrade: an attested log revision. */
+const TRANSITION_FRESHNESS_BYTES = 32 * 1024 * 1024;
+// Only the curated reader loads lazily, when a transition is counted; the purge gate and format floor are already in the hook's eager closure.
+const curatedReader = lazyModule(() => require("./read-curated-entries.ts") as typeof import("./read-curated-entries.ts"));
 
 function machineOf(home: string): string | undefined {
   try { const id = JSON.parse(readFileSync(join(home, "machine.json"), "utf8")).id; return typeof id === "string" ? id : undefined; } catch { return undefined; }

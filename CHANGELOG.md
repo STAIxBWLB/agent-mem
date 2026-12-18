@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- On a project key transition, `amem status`, `amem status --json` and `amem doctor` show the previous key's curated note count only in a shared-v1 home, through the catalog's reader, and omit it in a generation or split home and whenever it cannot be proved: the index holds WAL bytes or a journal, is behind its logs, changes during the read, has a log directory that cannot be listed or a log over the 32 MiB budget, or a purge or curated format floor is pending. The read creates, resizes and replaces no file in the memory home. The SessionStart notice gives no count in any home, because it now reads no log, index or gate for one: that proof reads up to 32 MiB of log synchronously, and the brief cannot bound it against the hook's remaining time. The line keeps the old and new keys and both commands. `amem doctor`'s other sections can still change index sidecars; that is tracked in #1041. Refs #1039.
+
 ## 0.62.8
 
 ### Added

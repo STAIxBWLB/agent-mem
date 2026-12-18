@@ -148,7 +148,7 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   const file = join(source.dir, indexFileName(source.foreign));
   try {
     const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    if (pending && pending.size > 0) return "unavailable";
+    if (pending && pending.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";   // #1039: a hot journal
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
     let count: number;
@@ -275,7 +275,9 @@ function openIndex(file: string): Database | undefined {
 }
 
 const segmentFiles = (dir: string): string[] => ["log", "local"].flatMap(folder => {
-  try { return readdirSync(join(dir, folder)).filter(name => name.endsWith(".jsonl")).sort().map(name => `${folder}/${name}`); } catch { return []; }
+  // #1039: only an absent folder reads as empty; any other listing failure throws, so freshness cannot be claimed over an unseen log.
+  try { return readdirSync(join(dir, folder)).filter(name => name.endsWith(".jsonl")).sort().map(name => `${folder}/${name}`); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
 });
 
 /** The sha256 of a file's first `length` bytes, read through one non-following descriptor; undefined when it cannot be proved within budget. */
