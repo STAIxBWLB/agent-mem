@@ -2,9 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
-import { assertFormatFloor } from "./formats.ts";
-import { assertNoPendingPurge } from "./purge-intent.ts";
-import { countProjectCuratedNotes } from "./read-curated-entries.ts";
+import { lazyModule } from "./lazy-module.ts";
 import { realPath } from "./platform.ts";
 import { memoryProjectKey } from "./project.ts";
 
@@ -111,6 +109,7 @@ export function curatedCount(home: string, key: string, _shardDir?: (home: strin
     // ponytail: generation and split homes omit the count; their freshness needs bridge inputs, prune masks and the public-prune
     // stamp proved together. Ceiling: no count there. Upgrade: a profile-bound counter shared with the catalog (follow-up issue).
     if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
+    const { assertNoPendingPurge, assertFormatFloor, countProjectCuratedNotes } = gates();
     assertNoPendingPurge(home);
     assertFormatFloor(home, "curated");
     const n = countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
@@ -119,6 +118,9 @@ export function curatedCount(home: string, key: string, _shardDir?: (home: strin
 }
 /** ponytail: a transition notice proves at most 32 MiB of log per key; ceiling: larger logs omit the count. Upgrade: an attested log revision. */
 const TRANSITION_FRESHNESS_BYTES = 32 * 1024 * 1024;
+// The curated reader, format floor and purge gate load only when a transition is counted, so an ordinary SessionStart keeps its closure.
+const gates = lazyModule(() => ({ ...(require("./formats.ts") as typeof import("./formats.ts")), ...(require("./purge-intent.ts") as typeof import("./purge-intent.ts")),
+  ...(require("./read-curated-entries.ts") as typeof import("./read-curated-entries.ts")) }));
 
 function machineOf(home: string): string | undefined {
   try { const id = JSON.parse(readFileSync(join(home, "machine.json"), "utf8")).id; return typeof id === "string" ? id : undefined; } catch { return undefined; }
