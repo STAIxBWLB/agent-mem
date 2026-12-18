@@ -35,8 +35,11 @@ const MAX_DEPTH = 16, MAX_NODES = 4096, MAX_BYTES = 256 * 1024, MAX_STRING_BYTES
 export const fold = (text: string) => text.normalize("NFKC").replace(/\p{Default_Ignorable_Code_Point}/gu, "").toLowerCase().replace(/\\/g, "/");
 const flags = new Set(["private", "pii", "privateturn", "isprivate", "ispii"]);
 
+/** A snapshot refusal: a size bound, or a privacy flag / shape the policy cannot copy whole. */
+type SnapshotFailure = { ok: false; cause: "bound" | "private-or-invalid" };
+
 /** Inspect descriptors, not getters/toJSON, and build the only value a host is allowed to see. */
-function snapshot(value: unknown): { value: unknown; texts: string[] } | undefined {
+function snapshot(value: unknown): { ok: true; value: unknown; texts: string[] } | SnapshotFailure {
   let nodes = 0, bytes = 0;
   const seen = new Set<object>(), texts: string[] = [];
   const add = (text: string) => {
@@ -58,7 +61,9 @@ function snapshot(value: unknown): { value: unknown; texts: string[] } | undefin
       const descriptors = Object.getOwnPropertyDescriptors(input);
       if (array) {
         const length = descriptors.length?.value;
-        if (!Number.isSafeInteger(length) || length > MAX_NODES || Object.keys(descriptors).length !== length + 1) throw new Error("policy shape");
+        if (!Number.isSafeInteger(length) || Object.keys(descriptors).length !== length + 1) throw new Error("policy shape");
+        // A long array is a size refusal, not a shape one: the node bound is hit while walking it.
+        if (length > MAX_NODES) throw new Error("policy bound");
         const output: unknown[] = [];
         for (let index = 0; index < length; index++) {
           const descriptor = descriptors[String(index)];
@@ -81,12 +86,12 @@ function snapshot(value: unknown): { value: unknown; texts: string[] } | undefin
       return output;
     } finally { seen.delete(input); }
   };
-  try { const copy = visit(value, 0); return bytes <= MAX_BYTES ? { value: copy, texts } : undefined; }
-  catch { return undefined; }
+  try { const copy = visit(value, 0); return bytes <= MAX_BYTES ? { ok: true, value: copy, texts } : { ok: false, cause: "bound" }; }
+  catch (error) { return { ok: false, cause: error instanceof Error && error.message === "policy bound" ? "bound" : "private-or-invalid" }; }
 }
 
 /** Safe structural data copy for optional readers, before any getters/toJSON can run. It is not a public verdict. */
-export function memoryPolicySnapshot<T>(value: T): T | undefined { return snapshot(value)?.value as T | undefined; }
+export function memoryPolicySnapshot<T>(value: T): T | undefined { const result = snapshot(value); return result.ok ? result.value as T : undefined; }
 
 function literals(value: unknown, label: string): string[] {
   if (value === undefined) return [];
@@ -158,8 +163,17 @@ function mayNeedPathCheck(text: string, probe: DefaultPathProbe | undefined, den
   return canonical !== text && containsPathLiteral(canonical, probe, deny);
 }
 
+/** One copy of the allow/deny logic: configured literals, the default-list refresh, the text screen and the structured snapshot. */
+interface StandaloneInternals {
+  refresh(): void;
+  textDecline(text: string): StandalonePolicyDecline | null;
+  standalone(value: unknown): { ok: true; value: unknown } | { ok: false; category: StandalonePolicyDecline };
+  personal(text: string): boolean;
+  host: MemoryPolicy | undefined;
+}
+
 /** No filesystem, model, network or storage work occurs while constructing or screening this policy. */
-export function createStandalonePolicy(options: StandalonePolicyOptions = {}): InspectableStandalonePolicy {
+function standaloneInternals(options: StandalonePolicyOptions): StandaloneInternals {
   if (!options || typeof options !== "object" || types.isProxy(options) || Object.getPrototypeOf(options) !== Object.prototype || Object.getOwnPropertySymbols(options).length) throw new Error("invalid standalone policy options");
   const descriptors = Object.getOwnPropertyDescriptors(options);
   for (const [key, descriptor] of Object.entries(descriptors)) if (!["denyPaths", "piiPatterns", "host"].includes(key) || !("value" in descriptor)) throw new Error("invalid standalone policy options");
@@ -175,6 +189,17 @@ export function createStandalonePolicy(options: StandalonePolicyOptions = {}): I
   // Everything else falls back; extend the grammar only with differential proof, never an approximate verdict.
   let pathProbe: DefaultPathProbe | undefined;
   let defaultsWerePlain = false;
+  // The exported default lists can be tightened by a host between calls.
+  // A getter can change behavior without changing its first serialized value: validate shape every time.
+  const refresh = (): void => {
+    const defaultsPlain = plainDefaultStrings(DENY_NAMES) && plainDefaultStrings(DENY_SEGMENTS);
+    const revision = JSON.stringify([DENY_NAMES, DENY_SEGMENTS]);
+    const changed = revision !== defaultDenyRevision;
+    if (changed) { textChecks.clear(); textBytes = 0; defaultDenyRevision = revision; }
+    if (!defaultsPlain) pathProbe = undefined;
+    else if (changed || !defaultsWerePlain) pathProbe = defaultPathProbe();
+    defaultsWerePlain = defaultsPlain;
+  };
   const textDecline = (text: string): StandalonePolicyDecline | null => {
     const cached = textChecks.get(text);
     if (cached !== undefined) return cached;
@@ -198,17 +223,9 @@ export function createStandalonePolicy(options: StandalonePolicyOptions = {}): I
   };
   const standalone = (value: unknown): { ok: true; value: unknown } | { ok: false; category: StandalonePolicyDecline } => {
     try {
-      // The exported default lists can be tightened by a host between calls.
-      // A getter can change behavior without changing its first serialized value: validate shape every time.
-      const defaultsPlain = plainDefaultStrings(DENY_NAMES) && plainDefaultStrings(DENY_SEGMENTS);
-      const revision = JSON.stringify([DENY_NAMES, DENY_SEGMENTS]);
-      const changed = revision !== defaultDenyRevision;
-      if (changed) { textChecks.clear(); textBytes = 0; defaultDenyRevision = revision; }
-      if (!defaultsPlain) pathProbe = undefined;
-      else if (changed || !defaultsWerePlain) pathProbe = defaultPathProbe();
-      defaultsWerePlain = defaultsPlain;
+      refresh();
       const complete = snapshot(value);
-      if (!complete) return { ok: false, category: "private-or-invalid" };
+      if (!complete.ok) return { ok: false, category: "private-or-invalid" };
       // Only pure text checks are reused. Shape/bounds/private flags and the host's detached
       // snapshot are fresh on every call; no row or host verdict is cached.
       for (const text of complete.texts) {
@@ -225,19 +242,68 @@ export function createStandalonePolicy(options: StandalonePolicyOptions = {}): I
     const paths = [normalized, nodePath(normalized), ...candidates, ...normalized.split(/[\s"'`(){}\[\],;:=<>]+/)];
     return paths.some(path => path && isDenied(posix.normalize(path), deny));
   };
+  return { refresh, textDecline, standalone, personal, host };
+}
+
+/** No filesystem, model, network or storage work occurs while constructing or screening this policy. */
+export function createStandalonePolicy(options: StandalonePolicyOptions = {}): InspectableStandalonePolicy {
+  const policy = standaloneInternals(options);
   return {
-    screenStandalone: value => standalone(value).ok,
+    screenStandalone: value => policy.standalone(value).ok,
     inspectStandalone: value => {
-      const result = standalone(value);
+      const result = policy.standalone(value);
       return result.ok ? { ok: true } : { ok: false, category: result.category };
     },
-    declinesPersonal: text => personal(text),
+    declinesPersonal: text => policy.personal(text),
     async screen(value: unknown): Promise<boolean> {
       try {
-        const own = standalone(value);
+        const own = policy.standalone(value);
         if (!own.ok) return false;
-        return host === undefined || await host.screen(own.value) === true;
+        return policy.host === undefined || await policy.host.screen(own.value) === true;
       } catch { return false; }
     },
   };
+}
+
+/** A marked doctor read's refusal: a size bound this module owns, or the policy's own content category. */
+export type DoctorScreenCause = "report_too_large" | StandalonePolicyDecline;
+
+/**
+ * Whether any privacy-flag key sits in the value, by the snapshot's own rule and without a node bound: a bound must never hide a flag.
+ * Descriptors only, so no getter runs; a value the snapshot would refuse as a shape reads here as no flag and keeps its own cause.
+ */
+function flagKeyOverrun(value: unknown, depth: number, seen: Set<object>): boolean {
+  if (!value || typeof value !== "object" || types.isProxy(value) || depth > MAX_DEPTH || seen.has(value)) return false;
+  const array = Array.isArray(value), prototype = Object.getPrototypeOf(value);
+  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return false;
+  seen.add(value);
+  try {
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+      if (!("value" in descriptor) || !descriptor.enumerable) continue;
+      if (!array && flags.has(fold(key).replace(/[_-]/g, "")) && descriptor.value !== false) return true;
+      if (flagKeyOverrun(descriptor.value, depth + 1, seen)) return true;
+    }
+    return false;
+  } finally { seen.delete(value); }
+}
+
+/**
+ * #1052: the marked doctor's whole-read screen, from the one module that owns the string check and both bounds. A privacy-flag key
+ * anywhere in the payload is a content refusal read before any size, so a flag after an overrun still withholds; then a payload past
+ * a bound is refused before its content is screened, and the rendered report is screened before its own cap. A size cause says the
+ * content was not screened. Null means the read stands.
+ */
+export function screenDoctorRead(payload: unknown, rendered: string, options: StandalonePolicyOptions): DoctorScreenCause | null {
+  const policy = standaloneInternals(options);
+  try {
+    policy.refresh();
+    if (flagKeyOverrun(payload, 0, new Set())) return "private-or-invalid";
+    const complete = snapshot(payload);
+    if (!complete.ok) return complete.cause === "bound" ? "report_too_large" : "private-or-invalid";
+    for (const text of complete.texts) {
+      const category = policy.textDecline(text);
+      if (category !== null) return category;
+    }
+    return Buffer.byteLength(rendered, "utf8") > MAX_BYTES ? "report_too_large" : policy.textDecline(rendered);
+  } catch { return "private-or-invalid"; }
 }
