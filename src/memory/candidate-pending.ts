@@ -62,17 +62,26 @@ function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: File
  *   - a non-empty `-shm`: a connection has attached, or one left it behind, and it may be this process's own store. Closing any
  *     descriptor for the database in this process drops that store's POSIX record locks on Linux (measured, #723 #2), so the read
  *     takes the default unix VFS, which defers that close, and reads through the `-shm` with `readonly_shm=1`: SQLite maps that
- *     file read-only, takes no lock and writes no byte into it, so a leftover index of any size is read as it stands instead of
- *     being rebuilt in place. Measured on a leftover `-shm` of 1, 16384, 32768 and 65536 bytes beside logs of one and two region
- *     counts, and on a crash copy whose index was larger than the log needs: same bytes, size and inode, correct count (#723).
+ *     file read-only where it creates the shared-memory node itself, so a leftover index of any size is read as it stands instead
+ *     of being rebuilt in place. Measured on a leftover `-shm` of 1, 16384, 32768 and 65536 bytes beside logs of one and two
+ *     region counts, and on a crash copy whose index was larger than the log needs: same bytes, size and inode, correct count
+ *     (#723). With no store of this process on that home the bytes come back unchanged too; a store of this process that already
+ *     mapped the `-shm` is the case SQLite exempts, `readonly_shm` applying only to a node the open creates, so this read writes
+ *     one read mark into the `-shm` header for a frame it has not read before (one byte, measured at offset 104), as any reader
+ *     there does, and the file keeps its size, inode and times with no index page rewritten. The read is not lock-free: a read
+ *     transaction holds SQLite's SHARED lock on one `-shm` byte, the first WAL read-lock slot, for the length of the query, and a
+ *     SHARED lock on the database until the connection closes, and never an exclusive one (measured on macOS with `F_GETLK` from a
+ *     second process, #723). It does not wait out a writer either: beside one committing 4,000 frames with passive checkpoints,
+ *     300 of these reads took at most 0.4 ms, and the ones a commit met came back unavailable on the post-read evidence; this
+ *     function sets no deadline of its own on SQLite's read-lock retry either.
  *     A `-shm` that vanishes between the lstat and the open makes that open fail (`SQLITE_CANTOPEN`: this hand creates no `-shm`),
  *     which is unavailable, never a false zero.
  * The schema read is what keeps a log that a writer removes inside the read from being reopened: without it, the first WAL read
  * after the unlink recreates an empty `-wal` (and, through a `-shm`, a 32768-byte one), as measured on Linux (#723 #3).
  * Both forms take the evidence again after the query: a change to the database, `-wal` or `-journal` in dev, inode, size, mtime or
  * ctime, a change to the `-shm`'s dev, inode or size, or a sidecar that was absent and is now present, makes the read unavailable
- * instead of stale or torn. A `-shm`'s bytes and times may still move: another connection in this home (the live store's read
- * marks, or a recovery a writer runs) owns that file, while this read writes nothing into it.
+ * instead of stale or torn. A `-shm`'s bytes and times may still move: another connection in this home (a reader's read marks, the
+ * one this read sets in the exempted case above included, or a recovery a writer runs) owns that file.
  * The directory is resolved through `realPath`, so a linked memory home reads like its target, and SQLITE_OPEN_NOFOLLOW guards
  * only the database name itself. Exported for the mid-read writer tests.
  */
