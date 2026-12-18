@@ -270,11 +270,13 @@ describe("#1039: status and doctor count the previous key's notes without changi
     expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
     expect(snap(f.base)).toEqual(was);
   });
-  test("an unreadable log directory omits the count instead of reading it as empty", async () => {
-    const t = await transitioned("dbOnly"), log = join(t.f.base, "log");
+  // The unlistable folder records no path in the index, so an empty listing of it would still prove the count: only the changed branch omits it.
+  test("an unlistable log directory the index records nothing for omits the count instead of reading it as empty", async () => {
+    const t = await transitioned("dbOnly"), local = join(t.f.base, "local");
+    if (!existsSync(local)) mkdirSync(local);
     const was = snap(t.f.base);
-    chmodSync(log, 0o000);
-    try { expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull(); } finally { chmodSync(log, 0o700); }
+    chmodSync(local, 0o000);
+    try { expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull(); } finally { chmodSync(local, 0o700); }
     expect(snap(t.f.base)).toEqual(was);
   });
   test("a -journal, an empty index or a non-regular -wal omits the count and leaves every file as it was", async () => {
