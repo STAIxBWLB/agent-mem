@@ -568,3 +568,16 @@ test("explicit color options override environment without coloring JSON", async 
     for (const line of report.split("\n")) expect(Bun.stringWidth(strip(line), { ambiguousIsNarrow: true })).toBeLessThanOrEqual(80);
   }
 });
+
+test("#1023 enabled unbound recap reports unknown without hiding existing warnings", () => {
+  for (const enabled of [true, false]) {
+    const sessionRecap = { enabled, captureBriefCache: "unbound" as const };
+    const text = statusText(status({ sessionRecap }));
+    expect(text.split("\n")[0]).toBe(" amem status  " + (enabled ? "unknown" : "ok"));
+    expect(text).toMatch(enabled ? /unknown\s+session recap:\s+on, capture cache unbound/ : /ok\s+session recap:\s+off, capture cache unbound/);
+    expect(text.includes("Check Git")).toBe(enabled);
+    const warning = statusText(status({ sessionRecap, candidates: { count: 1, dueWithin7Days: 1, unshown: 0, oldestExpiresInDays: 1 } }));
+    expect(warning).toContain("amem review walk");
+    expect(warning).toMatch(/warning\s+candidates:/);
+  }
+});

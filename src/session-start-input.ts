@@ -54,8 +54,8 @@ function mainSession(input: unknown, cwd: string): boolean {
 }
 
 /** Only Claude supplies the transcript parser input. */
-export function normalizeSessionStartInput(host: SessionStartHost, input: unknown, defaults: BriefOptions): NormalizedSessionStartInput | undefined {
-  const source = metricInputString(input, "source"), sessionId = metricInputString(input, "session_id");
+export function normalizeSessionStartInput(host: SessionStartHost, input: unknown, defaults: BriefOptions, metadata?: { source?: string }): NormalizedSessionStartInput | undefined {
+  const source = metadata ? metadata.source : metricInputString(input, "source"), sessionId = metricInputString(input, "session_id");
   if (host === "claude") {
     const path = metricInputString(input, "transcript_path");
     const transcriptSource: "startup" | "compact" | undefined = source === "startup" ? "startup" : source === "compact" ? "compact" : undefined;

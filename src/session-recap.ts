@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { fitSummaryProjection, flattenRecapControls, recapDisplayExcerpt } from "./brief-capture.ts";
 import { HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
+import type { RecapSkip } from "./memory/metrics.ts";
 import type { MemoryPolicy } from "./memory/policy.ts";
 
 /** A retained, screened summary row. Rows other than the reserved one carry their final line bound. */
@@ -13,6 +14,7 @@ export interface RecapDisplay {
   rows: () => RecapRows | undefined;
   source: "startup" | "compact";
   policy: MemoryPolicy;
+  skip?: (reason: RecapSkip) => void;
 }
 
 /** Set by the hook with the display on or off. Only after the final screen does it consult the setting. */
@@ -40,24 +42,31 @@ export async function withSessionRecap(
   output: SessionOutput,
   display: RecapDisplay,
   deadline: number,
-  publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean>,
+  publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean | undefined>,
 ): Promise<SessionOutput & { systemMessage?: string }> {
-  if (performance.now() >= deadline) return output;
+  const omit = (reason: RecapSkip) => { display.skip?.(reason); return output; };
+  if (performance.now() >= deadline) return omit("deadline");
   try {
     const { source, policy } = display, rows = display.rows();
-    if (!rows || rows.candidates.length > 3 || performance.now() >= deadline) return output;
+    if (performance.now() >= deadline) return omit("deadline");
+    if (!rows) return omit("no-rows");
+    if (rows.candidates.length > 3) return omit("too-many-rows");
     const excerpts = recapExcerpts(rows.candidates, deadline);
-    if (!excerpts?.length || performance.now() >= deadline) return output;
+    if (!excerpts || performance.now() >= deadline) return omit("deadline");
+    if (!excerpts.length) return omit("no-rows");
     const title = rows.otherSession ? "Other session history" : source === "compact" ? "Current session recap" : "Recent session recaps";
     const lines = [title];
     for (const excerpt of excerpts) {
       const text = flattenRecapControls(stripVTControlCharacters(excerpt)).trim();
-      if (!text || Buffer.byteLength(text) > 480) return output;
+      if (!text) return omit("no-rows");
+      if (Buffer.byteLength(text) > 480) return omit("line-bytes");
       lines.push("- " + text);
     }
     const systemMessage = lines.join("\n"), visible = { ...output, systemMessage };
-    if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return output;
-    if (performance.now() < deadline && await publicBefore(policy, { systemMessage }, deadline) && performance.now() < deadline) return visible;
-  } catch { /* Keep the original context on renderer or policy failure. */ }
-  return output;
+    if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return omit("output-bytes");
+    if (performance.now() >= deadline) return omit("deadline");
+    const approved = await publicBefore(policy, { systemMessage }, deadline);
+    if (!approved) return omit(approved === false ? "policy" : "deadline");
+    return performance.now() >= deadline ? omit("deadline") : visible;
+  } catch { return omit("error"); }
 }

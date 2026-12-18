@@ -158,7 +158,6 @@
   {"file":"src/hooks.ts","message":"worker output bound"},
   {"file":"src/hooks.ts","message":"worker transcript progress bound"},
   {"file":"src/hooks.ts","message":"worker transcript progress regressed"},
-  {"file":"src/hooks.ts","message":"hook metadata unavailable"},
   {"file":"src/ingest.ts","message":"source unavailable"},
   {"file":"src/ingest.ts","message":"cursor unavailable"},
   {"file":"src/ingest.ts","message":"cursor ownership changed"},

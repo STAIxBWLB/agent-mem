@@ -39,6 +39,7 @@
     "legacyMainRows": 0
   },
   "sessionRecap": {
-    "enabled": false
+    "enabled": false,
+    "captureBriefCache": "missing"
   }
 }

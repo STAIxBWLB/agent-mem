@@ -1,6 +1,11 @@
 import { MARKER_COLUMN, MARKERS, Report, markerCell, wrap } from "@staix/cli-output";
 import { humanBytes, singleLine, wordedKey, PLAIN, type Style } from "./style.ts";
 
+export interface SessionRecapStatus {
+  enabled: boolean;
+  captureBriefCache: "present" | "partial" | "missing" | "invalid" | "unbound";
+}
+
 /** The `amem status` object as the CLI builds it; `amem status --json` prints it unchanged. */
 export interface StatusView {
   home: { path: string; source: string };
@@ -12,8 +17,7 @@ export interface StatusView {
   deadLeasesRemoved?: { lease: string; at: string }[]; refusals?: string[];
   /** #581: present only while this working root last resolved to a different, unjoined key. */
   projectTransition?: { previousKey: string; key: string; previousCuratedNotes: number | null; aliasCommand: string; keepCommand: string };
-  /** #1016: whether SessionStart recaps are on. */
-  sessionRecap?: { enabled: boolean };
+  sessionRecap?: SessionRecapStatus;
 }
 
 /** Human rendering options (#590): `--verbose` history lines, the wrap width and the version in the context line. */
@@ -75,7 +79,8 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   if (status.pending.rows && !interrupted) findings.push({ text: `${plural(status.pending.rows, "old-layout row")} wait for the shard migration`, next: ["amem migrate --shards --dry-run", "amem migrate --shards --resume"] });
   const transition = status.projectTransition;
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
-  const overall: State = candidateState === "unavailable" ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition ? "attention" : "ok";
+  const recap = status.sessionRecap, unbound = recap?.enabled && recap.captureBriefCache === "unbound";
+  const overall: State = candidateState === "unavailable" || unbound ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;
   const limitFacts = Object.entries(limits).filter(([, value]) => value !== undefined && value !== null)
     .map(([key, value]) => typeof value === "number" && key.endsWith("Bytes") ? `${wordedKey(key)} ${humanBytes(value)}`
@@ -93,7 +98,8 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
     ...(shadow ? [{ state: "ok" as const, name: "record kind shadow", fact: shadow.mode + (last
       ? `, last run ${last.sent} sent, ${last.abstained} abstained, ${last.failed} failed, ${last.skipped} skipped` : "") }] : []),
     { state: "ok", name: "policy", fact: `machine ${machine ?? "none (defaults)"}, repo ${repo ?? "none"}, ${plural(denyPaths, "deny path")}, ${plural(piiPatterns, "PII pattern")}${limitFacts.length ? `, ${limitFacts.join(", ")}` : ""}` },
-    ...(status.sessionRecap ? [{ state: "ok" as const, name: "session recap", fact: status.sessionRecap.enabled ? "on" : "off" }] : []),
+    ...(recap ? [{ state: unbound ? "unavailable" as const : "ok" as const, name: "session recap",
+      fact: (recap.enabled ? "on" : "off") + ", capture cache " + recap.captureBriefCache + (unbound ? ". Check Git and the project directory." : "") }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);

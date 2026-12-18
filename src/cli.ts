@@ -1109,6 +1109,9 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
     const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
+    const { resolveStatusProject } = await import("./session-start-input.ts");
+    const { sessionRecapStatus } = await import("./session-recap-status.ts");
+    const recapProject = await resolveStatusProject(policyCwd, where.home, performance.now() + 1000);
     const status = { home: { path: where.home, source: where.source },
       ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
@@ -1122,8 +1125,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
-      // #1016: the SessionStart recap setting, from the configuration already loaded (no file is read or written).
-      sessionRecap: { enabled: config.showSessionRecap === true } };
+      sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true) };
     const human = { ...status, recordKindShadow } as unknown as StatusView;
     const rendered = options["--json"] ? JSON.stringify(status, null, 2) : statusText(human, outputStyle(context, options), reportOptions(context, options));
     // #1022: the report is administrative metadata, so a marked session is screened twice over the built report, never field by field.
