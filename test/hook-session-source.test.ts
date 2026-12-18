@@ -371,7 +371,7 @@ test("#1017 a full reserve keeps the spool_full drop when the deadline expires a
   await f.seed();
   await seedHookBacklog({ cwd: foreign.cwd, base: f.base }, { active: 256, reserve: 32, futureSchema: true, label: "protected future deadline" });
   const hooks = resolve(import.meta.dir, "../src/hooks.ts"), source = readFileSync(hooks, "utf8");
-  const anchor = "    observeRoot(base, cwd, identity.value);\n    const signature = owner.value;";
+  const anchor = "    observeRoot(base, cwd, raw);\n    const signature = owner.value;";
   expect(source.split(anchor).length).toBe(2);
   writeFileSync(join(f.root, "deadline-clock.ts"), `const now = performance.now.bind(performance);
 let skew = 0; performance.now = () => now() + skew;

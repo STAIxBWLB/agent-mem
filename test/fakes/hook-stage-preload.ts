@@ -9,7 +9,7 @@ export const hookStageAnchors = {
     ["parent-scope-start", "  const currentDropped = !contextOnly && !pending;\n  const scope = hookCaptureScope(cwd, base);"],
     ["parent-scope-done", "  const remaining = () => deadline"],
     ["parent-project-start", "    const metadata = await Promise.allSettled("],
-    ["parent-project-done", "    const project = resolveAlias(base, identity.value);\n    // #581: the one writer of roots.jsonl lines: first sight of this working root, or a re-bind once an alias joined"],
+    ["parent-project-done", "    const { raw, project } = identity.value;"],
     ["parent-recovery-deferred", "    const { dropNotice, contextLimit, instruction } = sessionNoticeAndLimit(base, cwd, options, currentDropped, unavailable, rawSessionId, host !== \"qwen\");"],
     ["parent-brief-start", "    const brief = await sessionStartBrief"],
     ["parent-brief-done", "    result.pending = !!pending && !result.captured;"],

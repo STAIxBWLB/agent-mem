@@ -4,6 +4,9 @@ import { join, resolve } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { hookCaptureScope } from "../src/hook-spool.ts";
 import { resolveHookProject, resolveHookProjectAsync } from "../src/hook-project.ts";
+import { resolveSessionProject, resolveStatusProject } from "../src/session-start-input.ts";
+import { runHook } from "../src/hooks.ts";
+import { readRootBindings, rootHash } from "../src/memory/roots.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { memoryGitEnv, memoryGitSync } from "../src/memory/platform.ts";
 
@@ -23,10 +26,41 @@ test("async native identity keeps shared resolver parity for remote, nested and 
     git("remote", "add", "origin", "https://example.invalid/async/fixture.git");
     git("worktree", "add", "-qb", "async-linked", linked);
     for (const cwd of [f.cwd, nested, linked]) {
+      const expected = memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true });
+      expect(await resolveStatusProject(cwd, f.base, performance.now() + 2000)).toBe(expected);
+      await runHook("SessionStart", { cwd, source: "startup" }, { cwd, base: f.base }, { deadlineMs: 2000 });
+      expect(readRootBindings(f.base).get(rootHash(cwd))?.key).toBe(expected);
       const actual = await resolveHookProjectAsync(binding(cwd, f.base), { rssKB: 0, rawRssKB: 0 });
-      expect(actual).toBe(memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true }));
+      expect(actual).toBe(expected);
     }
   } finally { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; f.close(); }
+});
+
+test("#1023 a failed native Git spawn or expired deadline leaves both session readers unbound", async () => {
+  const f = hookFixture(), home = process.env.HOME, spawn = Bun.spawn;
+  let attempts = 0;
+  try {
+    process.env.HOME = f.env.HOME;
+    Object.assign(Bun, { spawn(argv: string[], options: unknown) {
+      if (argv[3] === "amem-hook-native" && argv.includes("remote")) {
+        attempts++;
+        throw new Error("synthetic Git spawn failure");
+      }
+      return Reflect.apply(spawn, Bun, [argv, options]);
+    } });
+    const options = binding(f.cwd, f.base), usage = { rssKB: 0, rawRssKB: 0 };
+    await expect(resolveSessionProject({ ...options, timeRemaining: () => 0 }, usage)).rejects.toThrow("project deadline");
+    expect(await resolveStatusProject(f.cwd, f.base, performance.now() - 1)).toBeUndefined();
+    expect(attempts).toBe(0);
+    expect(await resolveStatusProject(f.cwd, f.base, performance.now() + 2000)).toBeUndefined();
+    expect(attempts).toBe(1);
+    expect(existsSync(f.base)).toBe(false);
+    const result = await runHook("SessionStart", { cwd: f.cwd, source: "startup" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
+    expect(attempts).toBe(2);
+    expect(result.output).toBeUndefined();
+    expect(readRootBindings(f.base).size).toBe(0);
+    expect(existsSync(join(f.base, "hook-project"))).toBe(false);
+  } finally { Bun.spawn = spawn; if (home === undefined) delete process.env.HOME; else process.env.HOME = home; f.close(); }
 });
 
 test("a scope change after an async native read refuses identity and publishes no cache", async () => {
