@@ -1124,7 +1124,13 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
       // #1016: the SessionStart recap setting, from the configuration already loaded (no file is read or written).
       sessionRecap: { enabled: config.showSessionRecap === true } };
-    return options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
+    const rendered = options["--json"] ? JSON.stringify(status, null, 2) : statusText({ ...status, recordKindShadow } as unknown as StatusView, outputStyle(context, options), reportOptions(context, options));
+    // #1022: the report is administrative metadata, so a marked session is screened twice over the built report, never field by field.
+    if (actor === "agent") {
+      const screen = createStandalonePolicy({ denyPaths: config.denyPaths, piiPatterns: config.piiPatterns });
+      assertAgentAdministrative(status, screen); assertAgentAdministrative(rendered, screen);
+    }
+    return rendered;
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
     const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots } = await import("./memory/formats-raise.ts");

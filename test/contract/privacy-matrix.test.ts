@@ -69,7 +69,7 @@ const MARKED_READ_INVENTORY: readonly MarkedReadInventoryRow[] = [
 
   { path: "projects", mode: "default/--all", outcome: "refused", detail: "cross-project administrative metadata" },
   { path: "usage", mode: "default/--all", outcome: "refused", detail: "cross-project storage totals" },
-  { path: "status", mode: "migration, policy, and candidate status", outcome: "refused", detail: "administrative status outside MCP" },
+  { path: "status", mode: "migration, policy, recap, and candidate status", outcome: "admin-screened", detail: "person handler; the complete report object and its exact rendered text are each screened by a standalone policy built from the loaded denyPaths and piiPatterns, so a human-only label is screened too; a report over the 16 KiB per-string bound is withheld for the agent while the person's report is unchanged" },
   { path: "doctor", mode: "health and policy report", outcome: "refused", detail: "administrative diagnostics outside MCP" },
   { path: "eval", mode: "local evaluation and ranking report", outcome: "refused", detail: "project read outside MCP" },
   { path: "eval audit sample", mode: "seeded stratified sheet with note text and anchor status", outcome: "admin-screened", detail: "the complete view of every frame member is screened against the configured standalone policy before the sheet's first write, and the rendered summary is screened after it; a denied note is withheld and no field of it reaches the file" },
