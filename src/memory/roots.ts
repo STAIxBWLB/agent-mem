@@ -98,8 +98,8 @@ export function transitionNotice(t: ProjectTransition): string {
   return `amem: project key changed for this directory: was ${t.previousKey}${count}, now ${t.key}. Join: ${t.aliasCommand}  Keep apart: ${t.keepCommand}`;
 }
 
-// ponytail: the same lstat evidence shape as candidate-pending.ts sidecarEvidence, kept local while #1037 is unmerged. Ceiling:
-// two copies of one rule. Upgrade path: one shared helper once #1037 is on main (settled with the #728 owner).
+// ponytail: the same lstat evidence shape as candidate-pending.ts sidecarEvidence, kept local by the #1039 scope. Ceiling:
+// two copies of one rule. Upgrade path: one shared helper now that #1037 is on main (settled with the #728 owner).
 type Mark = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null | "other";
 const mark = (path: string): Mark => {
   const s = lstatSync(path, { bigint: true, throwIfNoEntry: false });
