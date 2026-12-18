@@ -514,9 +514,25 @@ The display performs no second transcript scan or storage write. Work, instructi
 
 The model context still replaces format controls with spaces. Within the retained prefix, the terminal display preserves zero-width joiners and non-joiners. It omits a whole grapheme if the prefix or byte cap would split it. The renderer neutralizes other format controls, including bidirectional controls, and screens the complete user message under the same policy.
 
-The display allows up to three sessions, at most 480 UTF-8 bytes per Recap or 240 per Compact, and 1,200 bytes including headings and separators. The complete serialized response including the final newline must fit in 8,192 bytes. Missing summaries, refusal, overflow, rendering failure or insufficient time omit the optional message and preserve the original response. The hook keeps its existing deadline. The brief reads the setting with the rest of its configuration, but before the final screen of the model context the brief and the hook do the same work with the setting on or off. Only after that screen, in the CLI hook and in `runHook`, does the hook consult the setting and collect, fit and render the display rows, so the setting cannot change that context, even near the deadline. The retained rows stay in a hook-private table, never in the returned brief, and each retained model line admits one display row (#1005).
+The display allows up to three sessions, at most 480 UTF-8 bytes per Recap or 240 per Compact, and 1,200 bytes including headings and separators. The complete serialized response including the final newline must fit in 8,192 bytes. Missing summaries, refusal, overflow, rendering failure or insufficient time omit the optional message and preserve the original response. The hook keeps its existing deadline. The hook snapshots the display request before screening the input. It builds and screens the same model context for either setting. Only after final approval, including the last context screen in `runHook`, does it use the setting to collect, fit and render rows. The rows stay in a hook-private table. Each retained model line admits one display row (#1005).
 
-Each SessionStart hook metric sample records `recapShown`, the number of summary bullets in the `systemMessage` the hook returned (0 when it returned none, whatever the reason). Other events carry no such field. It is a count and never carries recap text, paths or session IDs. `amem status` reports `sessionRecap: { enabled }` from the configuration it already loads, and reads or writes no other file (#1016).
+Each SessionStart invocation sample records `recapShown`, the number of summary bullets returned in `systemMessage`. Exactly when this is zero, `recapSkip` records one of the following values. Other events and separate capture-loss observations carry neither field. Both hook entry points keep the first applicable reason. A known `off` decision takes priority over all later failures (#1016, #1023).
+
+| `recapSkip` | When the hook omits the display |
+| --- | --- |
+| `off` | The host is non-Claude or the agent is Jcode, the parsed source is neither startup nor compact, or the merged setting is absent or false. Host and agent are known before intake, even on malformed, oversized or timed-out stdin. |
+| `unavailable` | Claude stdin is malformed or oversized, configuration or binding is unavailable, the capture scope changed, or staging or the brief returned no valid context or the unavailable header. |
+| `deadline` | Claude stdin timed out or a budget check expired during context preparation, collection, projection, screening or rendering. |
+| `policy` | A policy screen refused the input, normalized capture, working directory, model context or display. |
+| `no-rows` | No retained row yielded a usable excerpt. |
+| `too-many-rows` | The renderer received more than three candidates. |
+| `line-bytes` | A display line exceeded 480 UTF-8 bytes. |
+| `output-bytes` | The message exceeded 1,200 bytes or the serialized response including its newline exceeded 8,192 bytes. |
+| `error` | An unexpected exception interrupted the hook or renderer. |
+
+`amem status --json` reports `sessionRecap.enabled` and `sessionRecap.captureBriefCache`. The human report shows both on the session recap row. Status uses the same Git and alias resolution as SessionStart with a one-second lookup budget. It checks the capture format floor and reads only the existing machine identity and that project's selection-v2 capture cache. The recap check opens no database, creates no files and performs no cache maintenance.
+
+A valid cache reports `present` or `partial` from its own partial flag. An absent identity or cache reports `missing`. A refused format, unsafe or unreadable file, invalid identity or rejected cache reports `invalid`. If the project cannot be resolved, the state is `unbound`. With recaps enabled this makes the row and report show `unknown` and suggests checking Git and the project directory. With recaps disabled the row stays `ok`. Existing findings and the command's exit code are unchanged. These recap fields expose no row content, paths, keys, session IDs or error text.
 
 ### Native SessionStart deadline ceiling (Option A)
 

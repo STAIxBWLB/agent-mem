@@ -52,7 +52,7 @@ export class HookSpoolFull extends Error { constructor() { super("hook storage f
 /** #203: the agent a staged record belongs to. Claude hooks and jcode lifecycle observers share this spool, budget and replay. */
 export const HOOK_AGENTS = ["claude", "jcode"] as const;
 export type HookAgent = typeof HOOK_AGENTS[number];
-interface Options { cwd: string; base: string; policy?: StandalonePolicyOptions; deferAtCapacity?: true; agent?: HookAgent }
+interface Options { cwd: string; base: string; policy?: StandalonePolicyOptions; deferAtCapacity?: true; agent?: HookAgent; onPolicyRefusal?: () => void }
 const directory = (base: string) => join(base, "hook-spool");
 /** A hook below the home's hook-spool floor (#199 AC5) stages, drains and maintains nothing; it still never denies a native action. */
 function belowFloor(base: string): boolean {
@@ -705,18 +705,25 @@ export function quarantineHookScope(options: { cwd: string; base: string; scope:
   return { retired };
 }
 
+function refusedByPolicy(options: Options): undefined {
+  try { options.onPolicyRefusal?.(); } catch { /* Observation cannot change intake. */ }
+  return undefined;
+}
+
 /** Validate a hook envelope without publishing it, for host context-only consumers. */
 export async function validateHookContextInput(event: string, input: unknown, options: Options): Promise<{[key: string]: unknown} | undefined> {
-  if (!(HOOK_EVENTS as readonly string[]).includes(event) || options.policy?.host || belowFloor(options.base)) return undefined;
+  if (!(HOOK_EVENTS as readonly string[]).includes(event)) return undefined;
+  if (options.policy?.host) return refusedByPolicy(options);
+  if (belowFloor(options.base)) return undefined;
   try {
     const policy = createStandalonePolicy(configuredPolicyOptions(options.base, options.cwd, options.policy));
-    if (!await policy.screen(input)) return undefined;
+    if (!await policy.screen(input)) return refusedByPolicy(options);
     const clone: unknown = structuredClone(input);
     if (!clone || typeof clone !== "object" || Array.isArray(clone) ||
       (Object.getPrototypeOf(clone) !== Object.prototype && Object.getPrototypeOf(clone) !== null) ||
       Buffer.byteLength(JSON.stringify(clone)) > HOOK_INPUT_BYTES) return undefined;
     const value = clone as {[key: string]: unknown};
-    if (!await policy.screen(value)) return undefined;
+    if (!await policy.screen(value)) return refusedByPolicy(options);
     if (value.hook_event_name !== undefined && value.hook_event_name !== event) return undefined;
     if (value.cwd !== undefined && (typeof value.cwd !== "string" || realPath(value.cwd) !== realPath(options.cwd))) return undefined;
     return value;
@@ -757,7 +764,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   // Enriched tool rows are refused rather than persisting the normalizer's redaction marker.
   if (toolEvent && capture.excerpt === "[secret-screened]") return undefined;
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
-  if (!await policy.screen({ cwd, capture })) return undefined;
+  if (!await policy.screen({ cwd, capture })) return refusedByPolicy(options);
   return publishCapture(event, capture, { ...options, cwd, base });
 }
 

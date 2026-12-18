@@ -17,7 +17,7 @@ export const callAnchors: Record<string, [string, string, string?][]> = {
     ["worker-store-import-start", '  const captureModule = import("./memory/capture.ts");'],
     ["worker-store-import-done", "captureReady = true;"],
     ["worker-drain-start", "      const drained = await drainHookCaptures("],
-    ["worker-drain-done", "      if (summaryThrough > preparedThrough && store) {"],
+    ["worker-drain-done", "      try {\n        if (store && captureBriefNeedsRefresh(store, preparedThrough, committed && remaining() >= 8)) {"],
     ["worker-reply-start", '    await Bun.stdout.write(body.slice(0, -1)'],
     ["worker-reply-done", "    stop();\n  };"],
     ["worker-exit", '    if (owned) try { process.kill(-process.pid, "SIGKILL"); }'],
@@ -41,7 +41,7 @@ export const callAnchors: Record<string, [string, string, string?][]> = {
     ["identity-reaped", "    usage.rssSources = combineRssSources(...[...pending.values()].map(child => child.usage.rssSources));"],
   ],
   "src/hook-spool.ts": [
-    ["screen-start", "    if (!await policy.screen(input)) return undefined;\n    const clone: unknown = structuredClone(input)"],
+    ["screen-start", "    if (!await policy.screen(input)) return refusedByPolicy(options);\n    const clone: unknown = structuredClone(input)"],
     ["screen-done", "  return publishCapture(event, capture, { ...options, cwd, base });"],
   ],
 };

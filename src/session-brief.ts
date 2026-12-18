@@ -103,13 +103,11 @@ function repoDisplay(view: RepoView): { data: unknown; partial: boolean } {
 }
 /** A short-lived, model-free projection. The hook host supplies the hard process deadline; this function owns no timer or child. */
 /** Hook-private and never serialized with the public brief: the retained rows keep their unfitted source (#1005). */
-const nativeRecaps = new WeakMap<BriefResult, { enabled: boolean; rows: () => RecapRows | undefined }>();
+const nativeRecaps = new WeakMap<BriefResult, () => RecapRows | undefined>();
 
-/** The brief snapshots the setting with the rest of its configuration but does no display work for it. The hook
- * calls this only after the final screen of the context, so the setting cannot change that context. */
-export function approvedRecapRows(result: BriefResult): (() => RecapRows | undefined) | undefined {
-  const entry = nativeRecaps.get(result);
-  return entry?.enabled ? entry.rows : undefined;
+/** Consult the hook's original decision only after the final context screen. */
+export function approvedRecapRows(result: BriefResult, enabled: boolean): (() => RecapRows | undefined) | undefined {
+  return enabled ? nativeRecaps.get(result) : undefined;
 }
 
 export async function sessionStartBrief(options: BriefOptions): Promise<BriefResult> {
@@ -118,7 +116,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
   try {
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
     const cwdForConfig = options.cwd, baseForConfig = canonicalPath(options.base ?? memoryHome());
-    const { briefBytes: configuredBrief, showSessionRecap } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
+    const { briefBytes: configuredBrief } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
     // A caller's explicit budget wins over the default; the person's configured budget can only lower either.
     const maximum = Math.min(options.maxTokens ?? DEFAULT_TOKENS, configuredBrief ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(maximum) || maximum < 1) return result;
@@ -643,7 +641,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       // context, collects the final rows (after refitting and late removals) and fits them for display.
       if (result.context && nativeCache && options.nativeSession?.requestRecap) {
         const reserved = reservedSummary, otherSession = compactFallback;
-        nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {
+        nativeRecaps.set(result, () => {
           // Equal lines can come from different sessions: each retained line admits one row.
           const retained = new Map<string, number>();
           for (const line of lines) retained.set(line, (retained.get(line) ?? 0) + 1);
@@ -655,7 +653,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             candidates.push({ data: row.data as RecapCandidate["data"], sourceText: row.sourceText, ...(row === reserved ? {} : { maxLineBytes: row.size - 1 }) });
           }
           return candidates.length ? { candidates, otherSession } : undefined;
-        } });
+        });
       }
     }
   } catch { result = unavailable(); }

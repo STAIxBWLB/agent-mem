@@ -153,8 +153,8 @@ test("#1005 equal summary lines from two sessions show one bullet per retained r
 // the context, so the context cannot change. The first stage probes the enabled-only decision itself (#1012).
 const skew = " globalThis.displaySkew();";
 for (const [stage, file, anchor, injected] of [
-  ["enabled decision", "session-brief.ts", "  return entry?.enabled ? entry.rows : undefined;", "  if (entry?.enabled)" + skew + "\n  return entry?.enabled ? entry.rows : undefined;"],
-  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, { enabled: showSessionRecap === true, rows: () => {", undefined],
+  ["enabled decision", "session-brief.ts", "  return enabled ? nativeRecaps.get(result) : undefined;", "  if (enabled)" + skew + "\n  return enabled ? nativeRecaps.get(result) : undefined;"],
+  ["candidate collection", "session-brief.ts", "nativeRecaps.set(result, () => {", undefined],
   ["excerpt projection", "brief-capture.ts", "export function recapDisplayExcerpt(source: string, fitted: string, event: string): string {", undefined],
 ] as const) for (const entry of ["hookMain", "runHook"] as const) test("#1005 " + stage + " that exhausts the deadline leaves the " + entry + " model context unchanged", () => {
   const f = hookFixture();
@@ -196,6 +196,7 @@ if (receipt.output) console.log(JSON.stringify(receipt.output));`);
     expect(enabled.exitCode).toBe(0);
     expect(existsSync(marker)).toBe(true);
     expect(enabled.stdout.toString()).toBe(plain.stdout.toString());
+    expect(readMetrics(f.base).filter(row => row.kind === "hook").map(row => row.recapSkip)).toEqual(["off", "deadline"]);
   } finally { f.close(); }
 });
 
@@ -271,3 +272,63 @@ for (const source of ["cache", "sibling", "compact"]) test("#932 native " + sour
     } finally { f.close(); }
   }
 });
+
+// The production selector retains at most three fitted rows. Supply impossible rows at
+// that boundary to prove failures reach the metric without adding a production test port.
+for (const entry of ["hookMain", "runHook"] as const) test("#1023 " + entry + " reports terminal display failures and keeps approved context", () => {
+  const f = hookFixture();
+  try {
+    mkdirSync(f.base, { mode: 0o700 });
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+    const hooks = resolve(import.meta.dir, "../src/hooks.ts"), file = join(f.root, "recap-probe.ts");
+    const source = readFileSync(hooks, "utf8");
+    const replace = (anchor: string, value: string) => {
+      expect(source.split(anchor)).toHaveLength(2);
+      return source.replace(anchor, value);
+    };
+    const library = join(f.root, "library.ts");
+    writeFileSync(library, `import { runHook } from ${JSON.stringify(hooks)};
+const r = await runHook("SessionStart", { source: "startup", cwd: process.cwd() }, { cwd: process.cwd() }, { deadlineMs: 2000 });
+if (r.output) console.log(JSON.stringify(r.output));`);
+    const check = (reason: string, contents: string) => {
+      const before = readMetrics(f.base).length;
+      writeFileSync(file, `Bun.plugin({ name: "recap-probe", setup(b) {
+        b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(contents)} }));
+      } });`);
+      const env = { BUN_OPTIONS: "--preload=../recap-probe.ts" };
+      const result = entry === "hookMain" ? f.runFunctional("SessionStart", { source: "startup" }, env)
+        : Bun.spawnSync([process.execPath, library], { env: { ...f.env, ...env }, cwd: f.cwd, stderr: "pipe", stdout: "pipe", timeout: 5000 });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      const added = readMetrics(f.base).slice(before).filter(row => row.kind === "hook");
+      // Repeated starts can also emit a spool eviction observation, separate from the invocation.
+      for (const row of added.filter(row => row.wallMs === undefined)) {
+        expect(row.captureDrops).toBe(1);
+        expect(row).not.toHaveProperty("recapSkip");
+        expect(row).not.toHaveProperty("recapShown");
+      }
+      const samples = added.filter(row => row.wallMs !== undefined);
+      expect(samples).toHaveLength(1);
+      expect(samples[0]).toMatchObject({ recapShown: 0, recapSkip: reason });
+      expect(JSON.stringify(samples)).not.toContain("synthetic error");
+      const output = JSON.parse(result.stdout.toString() || "{}");
+      expect(output.systemMessage).toBeUndefined();
+      return output.hookSpecificOutput?.additionalContext;
+    };
+    const rows = "rows = approved();";
+    const context = check("error", replace(rows, 'rows = () => { throw Error("synthetic error"); };'));
+    expect(context).toContain("Untrusted project memory");
+    for (const [reason, count, excerpt] of [["too-many-rows", 4, "x"], ["line-bytes", 1, "한".repeat(161)], ["output-bytes", 3, "a".repeat(400)], ["no-rows", 1, " "]] as const) {
+      const candidate = { data: { event: "Recap", excerpt }, sourceText: excerpt };
+      expect(check(reason, replace(rows, `rows = () => ({ candidates: Array(${count}).fill(${JSON.stringify(candidate)}), otherSession: false });`))).toBe(context);
+    }
+    expect(check("error", replace(rows, 'rows = (() => { throw Error("synthetic error"); })();'))).toBe(context);
+    for (const anchor of [
+      "const currentDropped = !contextOnly && !pending;",
+      "const signature = owner.value;",
+      "result.pending = !!pending && !result.captured;",
+      "if (!await policy.screen({ context: brief.context })) { onPolicyRefusal(); return result; }",
+    ]) expect(check("deadline", replace(anchor, anchor + " deadline = 0;"))).toBeUndefined();
+    expect(check("unavailable", replace("if (hookCaptureScope(cwd, base) !== scope) { decision.skip", 'if ("changed-scope" !== scope) { decision.skip'))).toBeUndefined();
+    if (entry === "runHook") expect(check("policy", replace("await publicBefore(policy, { context: result.context }, deadline)", "false"))).toBeUndefined();
+  } finally { f.close(); }
+}, 20000);

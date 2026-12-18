@@ -3,6 +3,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readBriefCache } from "../src/brief-cache.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
 import type { HookReceipt } from "../src/hooks.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -34,6 +35,11 @@ test("#1015 Claude startup shows only the Korean recap retained in model context
     };
     const off = start(false), on = start(true);
     expect(off.systemMessage).toBeUndefined();
+    const samples = readMetrics(base).filter(row => row.kind === "hook");
+    expect(samples).toHaveLength(2);
+    expect(samples[0]).toMatchObject({ recapShown: 0, recapSkip: "off" });
+    expect(samples[1]?.recapShown).toBe(1);
+    expect(samples[1]).not.toHaveProperty("recapSkip");
     const context = on.hookSpecificOutput.additionalContext;
     expect(Buffer.from(context)).toEqual(Buffer.from(off.hookSpecificOutput.additionalContext));
     const retained = context.split("\n").filter(line => line.startsWith("{"))

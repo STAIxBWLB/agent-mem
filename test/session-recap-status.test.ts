@@ -1,9 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { briefCacheFile, writeBriefCache } from "../src/brief-cache.ts";
+import { machineId } from "../src/memory/machine.ts";
+import { captureShardDir } from "../src/memory/shard.ts";
 import { runCli } from "../src/cli.ts";
+import { validateHookContextInput } from "../src/hook-spool.ts";
 import { runHook } from "../src/hooks.ts";
 import { resolveStatusProject } from "../src/session-start-input.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
@@ -12,10 +16,9 @@ import { readRootBindings, rootHash } from "../src/memory/roots.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
-import { readMetrics } from "../src/memory/metrics.ts";
+import { appendMetrics, readMetrics } from "../src/memory/metrics.ts";
 
-// #1016: `amem status` reports the recap setting without touching the home; SessionStart metrics carry only the
-// number of summary bullets the hook returned.
+// Recap diagnostics expose fixed classes and counts only.
 const clean: (() => void)[] = [];
 const oldHome = process.env.HOME, oldAmem = process.env.AMEM_HOME, oldPeer = process.env.AGENTHUB_PEER_ID;
 afterEach(() => {
@@ -42,8 +45,8 @@ const snapshot = (dir: string): Record<string, string> => {
   const out: Record<string, string> = {};
   if (!existsSync(dir)) return out;
   for (const name of readdirSync(dir, { recursive: true }) as string[]) {
-    const stat = lstatSync(join(dir, name));
-    out[name] = `${stat.isDirectory() ? "d" : stat.size}:${stat.mtimeMs}`;
+    const stat = lstatSync(join(dir, name), { bigint: true });
+    out[name] = [stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
   }
   return out;
 };
@@ -51,10 +54,22 @@ const status = async (cwd: string) => JSON.parse(await runCli(["status", "--json
 const statusLine = async (cwd: string) => (await runCli(["status"], { cwd, env: {}, stdinTTY: false, stdoutTTY: false })).split("\n").find(line => line.includes("session recap"));
 const bulletsOf = (message?: string) => message?.split("\n").filter(line => line.startsWith("- ")).length ?? 0;
 
-async function statusBinding(cwd: string, base: string) {
+// No capture.db in this fixture. Only the bound project's cache has the expected state.
+function cacheAt(base: string, project: string, partial = false) {
+  const directory = captureShardDir(base, project, machineId(base).id), section = "capture" as const;
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const binding = { directory, project, section };
+  writeBriefCache(binding, { schema: "agent-mem.brief-cache/v1", project, section, builtThrough: 1, captureSelection: 2, partial,
+    rows: [{ source: "private-cache-source", data: "private-cache-value", partial: !partial }] }, 2);
+  return briefCacheFile(binding, 2);
+}
+
+async function statusBinding(cwd: string, base: string, expectedCache: string) {
   const reports = () => Promise.all([["status"], ["status", "--json"]].map(args =>
     runCli(args, { cwd, env: {}, stdinTTY: false, stdoutTTY: false })));
   const existed = existsSync(base), before = snapshot(base), original = await reports();
+  expect(JSON.parse(original[1]!).sessionRecap.captureBriefCache).toBe(expectedCache);
+  expect(original[0]).toContain("capture cache " + expectedCache);
   const key = await resolveStatusProject(cwd, base, performance.now() + 2000);
   expect(await reports()).toEqual(original);
   expect(existsSync(base)).toBe(existed);
@@ -71,7 +86,8 @@ test("#1023 status and SessionStart isolate Git routing, bind the physical cwd a
   try {
     Object.assign(process.env, routing);
     const start = (source: string) => runHook("SessionStart", { cwd: link, source }, { cwd: link, base: f.base }, { deadlineMs: 2000 });
-    expect(await statusBinding(link, f.base)).toBe(f.project);
+    cacheAt(f.base, f.project, true);
+    expect(await statusBinding(link, f.base, "partial")).toBe(f.project);
     await start("compact");
     expect(existsSync(cache)).toBe(false);
     expect(readRootBindings(f.base).get(rootHash(link))?.key).toBe(f.project);
@@ -79,7 +95,10 @@ test("#1023 status and SessionStart isolate Git routing, bind the physical cwd a
       appendAlias(f.base, { alias: f.project, key, actor: "fixture", machine: "fixture" });
       const canonical = new WorkListStore({ base: f.base, project: key, policy: () => true });
       try { await canonical.write("identity", { task: key, status: "doing" }); } finally { canonical.close(); }
-      expect(await statusBinding(link, f.base)).toBe(key);
+      const file = cacheAt(f.base, key);
+      expect(await statusBinding(link, f.base, "present")).toBe(key);
+      unlinkSync(file);
+      expect(await statusBinding(link, f.base, "missing")).toBe(key);
       const output = (await start("startup")).output;
       expect(output?.hookSpecificOutput.additionalContext).toContain(key);
       expect(readRootBindings(f.base).get(rootHash(link))?.key).toBe(f.project);
@@ -100,7 +119,8 @@ for (const mode of ["outside", "no Git outside", "no Git inside"] as const) test
       if (mode === "no Git outside") expect(memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true })).toBe(local);
     }
     const expected = mode === "outside" ? local : undefined;
-    expect(await statusBinding(cwd, f.base)).toBe(expected);
+    cacheAt(f.base, local);
+    expect(await statusBinding(cwd, f.base, expected ? "present" : "unbound")).toBe(expected);
     const hook = await runHook("SessionStart", { cwd, source: "startup" }, { cwd, base: f.base }, { deadlineMs: 2000 });
     expect(hook.pending).toBe(true);
     expect(readRootBindings(f.base).get(rootHash(cwd))?.key).toBe(expected);
@@ -112,8 +132,8 @@ test("#1016 status reports the recap setting and leaves the home unchanged", asy
   const f = fixture(), before = snapshot(f.base);
   expect(existsSync(f.base)).toBe(false);
   const off = await status(f.cwd);
-  expect(off.sessionRecap).toEqual({ enabled: false });
-  expect(await statusLine(f.cwd)).toMatch(/session recap:\s+off$/);
+  expect(off.sessionRecap).toEqual({ enabled: false, captureBriefCache: "missing" });
+  expect(await statusLine(f.cwd)).toMatch(/session recap:\s+off, capture cache missing$/);
   expect(snapshot(f.base)).toEqual(before);
   expect(existsSync(join(f.base, "machine.json"))).toBe(false);
   // An empty directory snapshots like a missing one, so check status did not create the home itself.
@@ -121,8 +141,8 @@ test("#1016 status reports the recap setting and leaves the home unchanged", asy
   mkdirSync(f.base, { recursive: true, mode: 0o700 });
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
   const configured = snapshot(f.base), on = await status(f.cwd);
-  expect(on.sessionRecap).toEqual({ enabled: true });
-  expect(await statusLine(f.cwd)).toMatch(/session recap:\s+on$/);
+  expect(on.sessionRecap).toEqual({ enabled: true, captureBriefCache: "missing" });
+  expect(await statusLine(f.cwd)).toMatch(/session recap:\s+on, capture cache missing$/);
   expect(snapshot(f.base)).toEqual(configured);
   // Additive only: the existing keys keep their names and order, and the new key comes last.
   expect(Object.keys(on)).toEqual([...Object.keys(on).filter(key => key !== "sessionRecap"), "sessionRecap"]);
@@ -146,11 +166,12 @@ test("#1016 SessionStart metrics count the returned recap bullets, never text, p
   };
   // Off by default: nothing is shown, and the sample still says so.
   expect((await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 })).output?.systemMessage).toBeUndefined();
-  expect(last().recapShown).toBe(0);
+  expect(last()).toMatchObject({ recapShown: 0, recapSkip: "off" });
   writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
   const shown = await runHook("SessionStart", input, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(bulletsOf(shown.output?.systemMessage)).toBe(2);   // distinct sessions: each summary keeps its own bullet
   expect(last().recapShown).toBe(2);
+  expect(last()).not.toHaveProperty("recapSkip");
   // The CLI entry point records exactly one sample with the count of what it printed.
   const startupId = "functional-session", resumeId = "functional-resume";
   let functional: { systemMessage?: string } = {};
@@ -166,7 +187,195 @@ test("#1016 SessionStart metrics count the returned recap bullets, never text, p
   // Other events carry no recap field.
   await runHook("Stop", { session_id: "current-session-id", cwd: f.cwd, hook_event_name: "Stop" }, { cwd: f.cwd, base: f.base }, { deadlineMs: 2000 });
   expect(last()).not.toHaveProperty("recapShown");
+  expect(last()).not.toHaveProperty("recapSkip");
   const text = readFileSync(join(f.base, "metrics.jsonl"), "utf8");
   for (const leak of ["SECRET_RECAP", input.session_id, startupId, resumeId, f.cwd, f.root]) expect(text).not.toContain(leak);
-  for (const sample of hooks()) if ("recapShown" in sample) expect(Number.isSafeInteger(sample.recapShown) && sample.recapShown! >= 0).toBe(true);
+  for (const sample of hooks()) if ("recapShown" in sample) {
+    expect(Number.isSafeInteger(sample.recapShown) && sample.recapShown! >= 0).toBe(true);
+    expect("recapSkip" in sample).toBe(sample.recapShown === 0);
+  }
+});
+
+test("#1023 off takes precedence over a policy refusal before staging", async () => {
+  const { base, cwd } = fixture(), input = { source: "startup", private: true };
+  await runHook("SessionStart", input, { base, cwd });
+  expect(readMetrics(base).at(-1)).toMatchObject({ recapShown: 0, recapSkip: "off" });
+  let count = 0;
+  const options = { base, cwd, onPolicyRefusal() { count++; throw Error("signal only"); } };
+  expect(await validateHookContextInput("SessionStart", input, options)).toBeUndefined();
+  expect(count).toBe(1);
+  expect(await validateHookContextInput("SessionStart", { cwd }, options)).toEqual({ cwd });
+  expect(count).toBe(1);
+});
+
+test("#1023 the host is known before the first byte, even when stdin never parses", () => {
+  const f = fixture();
+  // Expire the intake guard before before() races the first read, without a real pipe or sleep.
+  const source = readFileSync(join(import.meta.dir, "../src/hooks.ts"), "utf8");
+  const anchor = "const intakeDeadline = performance.now() + 50;";
+  expect(source.split(anchor)).toHaveLength(2);
+  writeFileSync(join(f.root, "intake.ts"), `Bun.plugin({ name: "intake", setup(b) {
+    b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, "const intakeDeadline = 0;"))} }));
+  } });`);
+  for (const host of [undefined, "codex", "qwen", "kimi"] as const) {
+    for (const [input, timeout] of [["{", false], [" ".repeat(65537), false], ['{"source":"startup"}', true]] as const) {
+      const before = readMetrics(f.base).length;
+      const child = f.runFunctional("SessionStart", input, timeout ? { BUN_OPTIONS: "--preload=../intake.ts" } : {}, 2000, host);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(child.stdout.toString()).toBe("");
+      expect(readMetrics(f.base).slice(before)).toMatchObject([{ recapShown: 0, recapSkip: host ? "off" : timeout ? "deadline" : "unavailable" }]);
+    }
+  }
+});
+
+for (const entry of ["runHook", "hookMain"] as const) test("#1023 " + entry + " classifies the first failed SessionStart step", async () => {
+  const f = fixture(), { base, cwd } = f;
+  mkdirSync(base, { mode: 0o700 });
+  const config = (showSessionRecap: boolean, ...piiPatterns: string[]) =>
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ showSessionRecap, piiPatterns }));
+  const check = async (reason: string, extra = {}, host?: "codex" | "kimi" | "qwen") => {
+    const before = readMetrics(base).length;
+    const deadlineMs = 2000;
+    const input = { cwd, session_id: "secret-session-id", source: "startup", ...extra };
+    if (entry === "runHook") {
+      const result = await runHook("SessionStart", input, { cwd, base, sessionStartHost: host }, { deadlineMs });
+      expect(result.output?.systemMessage).toBeUndefined();
+    } else {
+      const result = f.runFunctional("SessionStart", input, {}, deadlineMs, host);
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(JSON.parse(result.stdout.toString() || "{}").systemMessage).toBeUndefined();
+    }
+    const samples = readMetrics(base).slice(before);
+    expect(samples).toHaveLength(1);
+    expect(samples[0]).toMatchObject({ recapShown: 0, recapSkip: reason });
+    for (const secret of [cwd, "secret-session-id", "secret-row", f.project]) expect(JSON.stringify(samples)).not.toContain(secret);
+  };
+  config(false);
+  await check("off", { private: true });
+  config(true);
+  for (const host of ["codex", "qwen", "kimi"] as const) await check("off", { private: true }, host);
+  if (entry === "runHook") {
+    await runHook("SessionStart", { cwd, source: "startup" }, { cwd, base, agent: "jcode" });
+    expect(readMetrics(base).at(-1)?.recapSkip).toBe("off");
+  }
+  await check("off", { source: "resume" });
+  await check("off", { source: "clear" });
+  await check("policy", { private: true });
+  await check("unavailable", { hook_event_name: "Stop" });
+  await check("no-rows");
+  // Only the final normalized capture includes the host name.
+  config(true, "claude");
+  await check("policy");
+  config(true);
+  seed(f, ["secret-row"]);
+  config(true, "Untrusted");
+  await check("policy");
+  config(true, "Recent session recaps");
+  await check("policy");
+  config(true);
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = f.env.HOME;
+    const before = readMetrics(base).length;
+    if (entry === "runHook") await runHook("SessionStart", { cwd, source: "startup" }, { cwd, base }, { deadlineMs: 2000 });
+    else expect(f.runFunctional("SessionStart", { source: "startup" }, { PATH: f.env.HOME }).exitCode).toBe(0);
+    expect(readMetrics(base).slice(before)).toMatchObject([{ recapSkip: "unavailable" }]);
+  } finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
+  writeFileSync(join(base, "amem.config.json"), "{");
+  await check("unavailable");
+}, 15000);
+
+test("#1023 the hook trim keeps the newest samples that fit both existing limits", async () => {
+  const { base, cwd } = fixture();
+  await runHook("SessionStart", { source: "startup", private: true }, { base, cwd });
+  // Pin the clock/RSS widths and omit unrelated worker-drain fields from earlier tests.
+  const { at, kind, brief, recordInstructionBytes, recordInstructionEstimatedTokens, rssSources, rssScope, recapShown } = readMetrics(base).at(-1)!;
+  const sample = { at, kind, brief, recordInstructionBytes, recordInstructionEstimatedTokens, rssSources, rssScope,
+    wallMs: 120.125, rssMB: 92.125, rawRssMB: 94.875, recapShown, recapSkip: "too-many-rows" as const };
+  const bytes = Buffer.byteLength(JSON.stringify(sample)) + 1;
+  const count = Math.min(200, Math.floor(74 * 1024 / bytes));
+  expect({ bytes, count }).toEqual({ bytes: 390, count: 194 });
+  const rows = Array.from({ length: 500 }, (_, i) => ({ ...sample, at: new Date(i).toISOString() }));
+  appendMetrics(base, rows);
+  expect(readMetrics(base, 500)).toEqual(rows.slice(-count));
+  expect(lstatSync(join(base, "metrics.jsonl")).size).toBe(count * bytes);
+});
+
+for (const enabled of [false, true]) test("#1023 both status modes read only this machine's capture v2 cache, enabled=" + enabled, async () => {
+  const { base, project, cwd, root } = fixture();
+  mkdirSync(base, { mode: 0o700 });
+  writeFileSync(join(base, "amem.config.json"), JSON.stringify({ showSessionRecap: enabled }));
+  const check = async (captureBriefCache: string) => {
+    const before = snapshot(base);
+    const json = await status(cwd), human = await runCli(["status"], { cwd, env: {}, stdinTTY: false, stdoutTTY: false });
+    expect(snapshot(base)).toEqual(before);
+    expect(json.sessionRecap).toEqual({ enabled, captureBriefCache });
+    expect(human).toContain((enabled ? "on" : "off") + ", capture cache " + captureBriefCache);
+    for (const secret of [project, "private-cache-source", "private-cache-value", "brief-capture-v2.json", "machine.json", "SyntaxError"])
+      expect(JSON.stringify(json) + human).not.toContain(secret);
+    for (const key of ["home", "config", "candidates", "active", "pending"]) expect(json).toHaveProperty(key);
+  };
+  await check("missing");
+  cacheAt(base, "another-project");
+  await check("missing");
+  const file = cacheAt(base, project);
+  await check("present");
+  cacheAt(base, project, true);
+  await check("partial");
+  chmodSync(file, 0o644);
+  await check("invalid");
+  chmodSync(file, 0o600);
+  const cache = JSON.parse(readFileSync(file, "utf8"));
+  for (const value of ["{", JSON.stringify({ ...cache, project: "wrong" }), JSON.stringify({ ...cache, captureSelection: 1 })]) {
+    writeFileSync(file, value);
+    await check("invalid");
+  }
+  writeFileSync(file, JSON.stringify(cache));
+  const moved = join(root, "moved");
+  renameSync(file, moved);
+  symlinkSync(moved, file);
+  await check("invalid");
+  unlinkSync(file);
+  await check("missing");
+  renameSync(moved, file);
+  const machine = join(base, "machine.json");
+  renameSync(machine, moved);
+  await check("missing");
+  symlinkSync(moved, machine);
+  await check("invalid");
+  unlinkSync(machine);
+  writeFileSync(machine, '{"id":"invalid"}', { mode: 0o600 });
+  await check("invalid");
+  renameSync(moved, machine);
+  const floors = join(base, "formats.json");
+  writeFileSync(floors, JSON.stringify([{ surface: "capture", minReader: "999.0.0", since: "2026-01-01" }]));
+  await check("invalid");
+  unlinkSync(floors);
+  const previous = process.env.PATH;
+  try {
+    process.env.PATH = join(root, "home");
+    await check("unbound");
+    for (const args of [["status"], ["status", "--json"]]) {
+      const before = snapshot(base);
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../bin/amem.js"), ...args],
+        { cwd, env: { AMEM_HOME: base, HOME: process.env.HOME, PATH: process.env.PATH }, stdout: "pipe", stderr: "pipe", timeout: 4000 });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      expect(result.stdout.toString()).toContain("unbound");
+      expect(snapshot(base)).toEqual(before);
+    }
+  } finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
+}, 20000);
+
+test("#1023 linked worktree uses the SessionStart cache through the actual CLI", async () => {
+  const f = fixture(), linked = join(f.root, "linked");
+  const git = (...args: string[]) => {
+    const result = Bun.spawnSync(["git", "-C", f.cwd, ...args], { env: f.env, stderr: "pipe", timeout: 5000 });
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+  };
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+  git("worktree", "add", "-qb", "linked", linked);
+  await runHook("SessionStart", { cwd: linked, source: "startup" }, { cwd: linked, base: f.base }, { deadlineMs: 2000 });
+  const project = readRootBindings(f.base).get(rootHash(linked))!.key;
+  cacheAt(f.base, project, true);
+  expect(await statusBinding(linked, f.base, "partial")).toBe(project);
 });

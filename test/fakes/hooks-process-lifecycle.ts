@@ -68,8 +68,8 @@ const original=Bun.spawn.bind(Bun);`);
 }
 
 const sessionDeadlineHooks = [
-  ["  if (remaining() <= 0) return result;\n  const reusedHeader",
-    "  const observedSessionRemaining = remaining(); if (observedSessionRemaining <= 0) { globalThis.__hookSessionNativeSkip(observedSessionRemaining); return result; }\n  const reusedHeader"],
+  ["  if (remaining() <= 0) { decision.skip(\"deadline\"); return result; }\n  const reusedHeader",
+    "  const observedSessionRemaining = remaining(); if (observedSessionRemaining <= 0) { globalThis.__hookSessionNativeSkip(observedSessionRemaining); decision.skip(\"deadline\"); return result; }\n  const reusedHeader"],
   ["    const nativeRemaining = () => remaining() - 15;",
     "    const nativeRemaining = () => remaining() - 15; globalThis.__hookSessionNativeCallbacks.add(nativeRemaining);"],
 ];
