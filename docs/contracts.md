@@ -520,15 +520,15 @@ Each SessionStart invocation sample records `recapShown`, the number of summary 
 
 | `recapSkip` | When the hook omits the display |
 | --- | --- |
-| `off` | The host is non-Claude or the agent is Jcode, the parsed source is neither startup nor compact, or the merged setting is absent or false. Host and agent are known before intake, even on malformed, oversized or timed-out stdin. |
-| `unavailable` | Claude stdin is malformed or oversized, configuration or binding is unavailable, the capture scope changed, or staging or the brief returned no valid context or the unavailable header. |
-| `deadline` | Claude stdin timed out or a budget check expired during context preparation, collection, projection, screening or rendering. |
+| `off` | The host is non-Claude, the agent is Jcode, the parsed source is neither startup nor compact, or the merged setting is absent or false. The hook checks the setting before the 50 ms stdin window, so a disabled recap stays off even if intake fails. |
+| `unavailable` | Claude stdin was malformed or oversized with the setting enabled or unreadable, a startup or compact request had unreadable configuration, a native lookup failed for a reason other than timeout (including missing Git), the capture scope changed, or staging or the brief returned no valid context or the unavailable header. |
+| `deadline` | Claude stdin timed out with the setting enabled or unreadable, all failed metadata lookups exhausted their native budget, or a budget expired during context preparation, collection, projection, screening or rendering. |
 | `policy` | A policy screen refused the input, normalized capture, working directory, model context or display. |
 | `no-rows` | No retained row yielded a usable excerpt. |
 | `too-many-rows` | The renderer received more than three candidates. |
 | `line-bytes` | A display line exceeded 480 UTF-8 bytes. |
 | `output-bytes` | The message exceeded 1,200 bytes or the serialized response including its newline exceeded 8,192 bytes. |
-| `error` | An unexpected exception interrupted the hook or renderer. |
+| `error` | A context or display screen threw or rejected its promise, or another unexpected exception interrupted the hook or renderer. |
 
 `amem status --json` reports `sessionRecap.enabled` and `sessionRecap.captureBriefCache`. The human report shows both on the session recap row. Status uses the same Git and alias resolution as SessionStart with a one-second lookup budget. It checks the capture format floor and reads only the existing machine identity and that project's selection-v2 capture cache. The recap check opens no database, creates no files and performs no cache maintenance.
 

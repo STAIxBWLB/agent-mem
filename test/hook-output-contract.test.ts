@@ -275,7 +275,8 @@ for (const source of ["cache", "sibling", "compact"]) test("#932 native " + sour
 
 // The production selector retains at most three fitted rows. Supply impossible rows at
 // that boundary to prove failures reach the metric without adding a production test port.
-for (const entry of ["hookMain", "runHook"] as const) test("#1023 " + entry + " reports terminal display failures and keeps approved context", () => {
+// Give each group a fresh home so unrelated reserve evictions cannot change the context.
+for (const entry of ["hookMain", "runHook"] as const) test.each(["screen rejection", "native failures", "display bounds"] as const)("#1023 " + entry + " reports %s and keeps approved context", group => {
   const f = hookFixture();
   try {
     mkdirSync(f.base, { mode: 0o700 });
@@ -289,16 +290,21 @@ for (const entry of ["hookMain", "runHook"] as const) test("#1023 " + entry + " 
     const library = join(f.root, "library.ts");
     writeFileSync(library, `import { runHook } from ${JSON.stringify(hooks)};
 const r = await runHook("SessionStart", { source: "startup", cwd: process.cwd() }, { cwd: process.cwd() }, { deadlineMs: 2000 });
+if (process.env.CHECK_FINAL_SCREEN && (r.skipped || r.output)) throw Error("unexpected final screen receipt");
 if (r.output) console.log(JSON.stringify(r.output));`);
-    const check = (reason: string, contents: string) => {
+    const check = (reason: string, contents: string, rejectedScreen?: string, extra: NodeJS.ProcessEnv = {}) => {
       const before = readMetrics(f.base).length;
       writeFileSync(file, `Bun.plugin({ name: "recap-probe", setup(b) {
         b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(contents)} }));
       } });`);
-      const env = { BUN_OPTIONS: "--preload=../recap-probe.ts" };
+      const env = { BUN_OPTIONS: "--preload=../recap-probe.ts", ...(rejectedScreen === "context" ? { CHECK_FINAL_SCREEN: "1" } : {}), ...extra };
       const result = entry === "hookMain" ? f.runFunctional("SessionStart", { source: "startup" }, env)
         : Bun.spawnSync([process.execPath, library], { env: { ...f.env, ...env }, cwd: f.cwd, stderr: "pipe", stdout: "pipe", timeout: 5000 });
       expect(result.exitCode, result.stderr.toString()).toBe(0);
+      if (rejectedScreen) {
+        expect(result.stderr.toString().trim()).toBe(rejectedScreen);
+        expect(result.stdout.toString()).not.toContain("synthetic error");
+      }
       const added = readMetrics(f.base).slice(before).filter(row => row.kind === "hook");
       // Repeated starts can also emit a spool eviction observation, separate from the invocation.
       for (const row of added.filter(row => row.wallMs === undefined)) {
@@ -314,9 +320,35 @@ if (r.output) console.log(JSON.stringify(r.output));`);
       expect(output.systemMessage).toBeUndefined();
       return output.hookSpecificOutput?.additionalContext;
     };
+    if (group === "native failures") {
+      // Trigger the actual project and process deadline guards with time left in the parent.
+      const signature = "hookProcessSignature(nativeRemaining, signatureUsage).catch(rejectNative)";
+      const expired = "hookProcessSignature(() => 0, signatureUsage).catch(rejectNative)";
+      const native = "    const nativeRemaining = () => remaining() - 15;";
+      const noTimeLeft = replace(native, "    const nativeRemaining = () => 0;");
+      expect(check("deadline", noTimeLeft)).toBeUndefined();
+      const signatureOnly = replace(signature, expired);
+      expect(check("deadline", signatureOnly)).toBeUndefined();
+      const eof = 'Promise.reject(Error("native metadata incomplete")).catch(rejectNative)';
+      expect(check("unavailable", replace(signature, eof))).toBeUndefined();
+      // The watchdog can close the pipe at the native deadline before the JS timer fires.
+      expect(check("deadline", noTimeLeft.replace(signature, eof))).toBeUndefined();
+      // Git is missing, and the signature ran out of time. The independent failure wins.
+      expect(check("unavailable", signatureOnly, undefined, { PATH: f.env.HOME })).toBeUndefined();
+      return;
+    }
     const rows = "rows = approved();";
     const context = check("error", replace(rows, 'rows = () => { throw Error("synthetic error"); };'));
     expect(context).toContain("Untrusted project memory");
+    if (group === "screen rejection") {
+      const reject = 'policy.screen = async value => { console.error(Object.keys(value)[0]); throw Error("synthetic error"); };';
+      const contextScreen = entry === "runHook" ? "const approved = await publicBefore(policy, { context: result.context }, deadline);"
+        : "if (!await policy.screen({ context: brief.context })) { onPolicyRefusal(); return result; }";
+      expect(check("error", replace(contextScreen, reject + contextScreen), "context")).toBeUndefined();
+      const display = 'rows = () => ({ candidates: [{ data: { event: "Recap", excerpt: "visible" }, sourceText: "visible" }], otherSession: false });';
+      expect(check("error", replace(rows, display + reject), "systemMessage")).toBe(context);
+      return;
+    }
     for (const [reason, count, excerpt] of [["too-many-rows", 4, "x"], ["line-bytes", 1, "한".repeat(161)], ["output-bytes", 3, "a".repeat(400)], ["no-rows", 1, " "]] as const) {
       const candidate = { data: { event: "Recap", excerpt }, sourceText: excerpt };
       expect(check(reason, replace(rows, `rows = () => ({ candidates: Array(${count}).fill(${JSON.stringify(candidate)}), otherSession: false });`))).toBe(context);
