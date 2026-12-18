@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { formatCliError, main, runCli } from "../src/cli.ts";
 import { READ_FAILURE } from "../src/cli-agent-reads.ts";
 import * as configModule from "../src/memory/config.ts";
+import * as doctorModule from "../src/memory/doctor.ts";
+import * as doctorTextModule from "../src/memory/doctor-text.ts";
+import type { DoctorReport } from "../src/memory/doctor.ts";
+import { createStandalonePolicy } from "../src/memory/policy.ts";
 import * as mcpMemory from "../src/mcp-memory.ts";
 import { PURGE_PUBLICATION_BLOCK_FILE } from "../src/memory/purge-intent.ts";
 import { writePurgeState } from "../src/memory/purge-generation.ts";
@@ -538,3 +542,58 @@ test("#735: above the bound a marked doctor is screened as the whole rendered re
     expect(clockFree(await runCli(["doctor", "--json"], context))).toBe(clockFree(await runCli(["doctor", "--json"], person)));
   }
 }, 120_000);
+
+/**
+ * #735: the cap and the rendered-only tails are pinned through the two exports `doctor` already calls, `doctorReport` and
+ * `doctorText`, so no source seam is added. `doctorText` supplies the rendering and `doctorReport` a payload that stays
+ * inside the policy's own bounds, so each refusal can only come from the rendered string.
+ */
+test("#735: a rendered report is screened up to the policy's 256 KiB cap and withheld past it", async () => {
+  const { context, person } = statusHome();
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => ({ schema: "amem.doctor/v1" }) as unknown as DoctorReport);
+  const atCap = "가 ".repeat(65_536);
+  expect(Buffer.byteLength(atCap, "utf8")).toBe(256 * 1024);
+  const textSpy = spyOn(doctorTextModule, "doctorText").mockImplementation(() => atCap);
+  try {
+    expect(await runCli(["doctor"], context)).toBe(atCap);              // exactly at the cap reaches a marked session unchanged
+    const overCap = `${atCap}x`;
+    expect(Buffer.byteLength(overCap, "utf8")).toBe(256 * 1024 + 1);
+    textSpy.mockImplementation(() => overCap);
+    expect(await runCli(["doctor"], person)).toBe(overCap);             // the person's read is never screened or trimmed
+    expect(await message(["doctor"], context)).toContain("policy_withheld");
+  } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
+});
+
+test("#735: past the per-string bound a rendered-only secret or deny tail withholds the marked doctor", async () => {
+  const { home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ denyPaths: ["synthetic-denied-tree"] }));
+  const base = "quiet local copy. ".repeat(1_200);                      // 21,600 bytes: past the 16 KiB arm, inside the cap
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => ({ schema: "amem.doctor/v1" }) as unknown as DoctorReport);
+  const textSpy = spyOn(doctorTextModule, "doctorText").mockImplementation(() => base);
+  try {
+    expect(await runCli(["doctor"], context)).toBe(base);              // the clean rendering is not refused for its size alone
+    // The payload is `{schema}` and each tail appears only in the rendering; the quote-split token fails `looksSecret` whole
+    // and matches once both quote characters are removed.
+    for (const tail of [`sk-${"a".repeat(24)}`, `sk-"${"a".repeat(26)}`, "synthetic-denied-tree"]) {
+      textSpy.mockImplementation(() => `${base}${tail}`);
+      expect(await runCli(["doctor"], person)).toContain(tail);
+      const result = await message(["doctor"], context);
+      expect(result).toContain("policy_withheld"); expect(result).not.toContain(tail);
+    }
+  } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
+});
+
+test("#735: a payload inside the policy's bounds whose pretty-printed form passes the cap is withheld", async () => {
+  const { context, person } = statusHome();
+  // 256 strings of 1,020 bytes stay inside MAX_BYTES 256 KiB and MAX_NODES 4096, while the indented JSON they print to is
+  // larger than the cap, so the size that refuses belongs to the rendering and not to the payload.
+  const report = { schema: "amem.doctor/v1", items: Array.from({ length: 256 }, () => "x".repeat(1_020)) } as unknown as DoctorReport;
+  expect(Buffer.byteLength(JSON.stringify(report, null, 2), "utf8")).toBeGreaterThan(256 * 1024);
+  expect(createStandalonePolicy().screenStandalone(report)).toBe(true);
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
+  try {
+    expect(JSON.parse(await runCli(["doctor", "--json"], person))).toEqual(report);
+    expect(await message(["doctor", "--json"], context)).toContain("policy_withheld");
+  } finally { reportSpy.mockRestore(); }
+});
