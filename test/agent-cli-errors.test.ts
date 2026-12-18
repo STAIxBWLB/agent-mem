@@ -198,6 +198,55 @@ test("#1022: the human-only recap label is screened by the rendered-text pass wh
   expect(await runCli(["status", "--json"], context)).toContain('"enabled": true');
 });
 
+test("#1022: the recap JSON key alone is withheld from a marked status in both presentations while the person reads it", async () => {
+  const { home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  // The object's key is camelCase and no rendering spells it, so only the whole-object pass can match this term.
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: ["sessionRecap"], showSessionRecap: true }));
+  expect(await runCli(["status"], person)).toMatch(/session recap:\s+on/);
+  expect(await runCli(["status"], person)).not.toContain("sessionRecap");
+  expect(await runCli(["status", "--json"], person)).toContain('"sessionRecap"');
+  const human = await message(["status"], context);
+  expect(human).toContain("policy_withheld"); expect(human).not.toContain("session recap");
+  const json = await message(["status", "--json"], context);
+  expect(json).toContain("policy_withheld"); expect(json).not.toContain('"enabled": true');
+});
+
+test("#1022: the human report's merged view is the object screened, and its extra key never narrows the JSON report", async () => {
+  const { home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  // The default fixture leaves recordKindShadow out of the status object, but the readable rendering always merges it in.
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: ["recordKindShadow"] }));
+  expect(await runCli(["status"], person)).toContain("record kind shadow");
+  expect(await runCli(["status", "--json"], person)).not.toContain("recordKindShadow");
+  const human = await message(["status"], context);
+  expect(human).toContain("policy_withheld"); expect(human).not.toContain("record kind shadow");
+  // The JSON report never carries the key, so the same pattern leaves it readable and byte-identical to the person's.
+  expect(await runCli(["status", "--json"], context)).toBe(await runCli(["status", "--json"], person));
+});
+
+test("#1022: each marker on its own marks the session, so a denial holds in both presentations", async () => {
+  const markers: Record<string, string>[] = [{ CLAUDECODE: "1" }, { CODEX_THREAD_ID: "x" }, { AGENTHUB_PEER_ID: "kimi" }, { PI_SESSION_ID: "p" }, { CLAUDE_CODE_SESSION_ID: "s" }];
+  const denied = statusHome({ homeSegments: ["synthetic-private-tree", "memory"] });
+  mkdirSync(denied.home, { recursive: true });
+  writeFileSync(join(denied.home, "amem.config.json"), JSON.stringify({ denyPaths: ["synthetic-private-tree"] }));
+  const clean = statusHome();
+  mkdirSync(clean.home, { recursive: true });
+  writeFileSync(join(clean.home, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  for (const marker of markers) {
+    // Each case starts from the person's own environment plus exactly one marker, so nothing is inherited from another.
+    process.env.AMEM_HOME = denied.home;
+    const marked = { ...denied.person, env: { ...denied.person.env, ...marker } };
+    for (const args of [["status"], ["status", "--json"]]) {
+      const result = await message(args, marked);
+      expect(result).toContain("policy_withheld"); expect(result).not.toContain("synthetic-private-tree");
+    }
+    process.env.AMEM_HOME = clean.home;
+    const cleanMarked = { ...clean.person, env: { ...clean.person.env, ...marker } };
+    for (const args of [["status"], ["status", "--json"]]) expect(await runCli(args, cleanMarked)).toBe(await runCli(args, clean.person));
+  }
+});
+
 test("#1022: clean status output is byte-identical for a marked and an unmarked session in every presentation", async () => {
   const { home, context, person } = statusHome();
   mkdirSync(home, { recursive: true });
@@ -208,7 +257,8 @@ test("#1022: clean status output is byte-identical for a marked and an unmarked 
   const narrow = { ...person, env: { ...person.env, COLUMNS: "40" } }, narrowMarked = { ...context, env: { ...context.env, COLUMNS: "40" } };
   expect(await runCli(["status"], narrowMarked)).toBe(await runCli(["status"], narrow));
   for (const marker of <Record<string, string>[]>[{ CLAUDECODE: "1" }, { CODEX_THREAD_ID: "x" }, { AGENTHUB_PEER_ID: "kimi" }, { PI_SESSION_ID: "p" }, { CLAUDE_CODE_SESSION_ID: "s" }]) {
-    expect(await runCli(["status", "--json"], { ...context, env: { ...context.env, ...marker } })).toBe(await runCli(["status", "--json"], person));
+    // The person's environment holds no marker, so the marker under test is the only one set here.
+    expect(await runCli(["status", "--json"], { ...person, env: { ...person.env, ...marker } })).toBe(await runCli(["status", "--json"], person));
   }
   expect(await runCli(["status"], person)).toMatch(/session recap:\s+on/);
 });
