@@ -481,7 +481,7 @@ test("#1048: a marked keep-separate with no transition keeps the person's exit c
 });
 
 /**
- * #735: a home whose one duplicate group joins `count` ids, so the rendered report passes the standalone policy's 16 KiB
+ * #1048: a home whose one duplicate group joins `count` ids, so the rendered report passes the standalone policy's 16 KiB
  * per-string bound while its payload stays inside the policy's 4096-node bound. The log lines are written by hand because
  * 1,700 stored notes cost seconds to append and reach only 16,000 rendered bytes.
  */
@@ -509,7 +509,7 @@ async function largeDoctorHome(count: number, config?: unknown) {
   return { root, cwd, home, context, person };
 }
 
-test("#735: a clean report past the 16 KiB per-string bound reaches a marked doctor in both presentations", async () => {
+test("#1048: a clean report past the 16 KiB per-string bound reaches a marked doctor in both presentations", async () => {
   const { context, person } = await largeDoctorHome(1_700, { piiPatterns: ["absent-from-this-home"] });
   const text = await runCli(["doctor"], person);
   expect(Buffer.byteLength(text, "utf8")).toBeGreaterThan(16 * 1024);    // the size the whole-string policy snapshot refuses
@@ -519,7 +519,7 @@ test("#735: a clean report past the 16 KiB per-string bound reaches a marked doc
   expect(clockFree(agent)).toBe(clockFree(mine));
 }, 120_000);
 
-test("#735: above the bound a marked doctor is screened as the whole rendered report, at and past the per-string bound", async () => {
+test("#1048: above the bound a marked doctor is screened as the whole rendered report, at and past the per-string bound", async () => {
   const { home, context, person } = await largeDoctorHome(1_700, { piiPatterns: ["absent-from-this-home"] });
   const clean = await runCli(["doctor"], person), payload = await runCli(["doctor", "--json"], person);
   // The duplicates row spells one 1,700-id group as `abcdef12 = 3456789a = ...`, so the text carries a run the JSON payload
@@ -544,11 +544,11 @@ test("#735: above the bound a marked doctor is screened as the whole rendered re
 }, 120_000);
 
 /**
- * #735: the cap and the rendered-only tails are pinned through the two exports `doctor` already calls, `doctorReport` and
+ * #1048: the cap and the rendered-only tails are pinned through the two exports `doctor` already calls, `doctorReport` and
  * `doctorText`, so no source seam is added. `doctorText` supplies the rendering and `doctorReport` a payload that stays
  * inside the policy's own bounds, so each refusal can only come from the rendered string.
  */
-test("#735: a rendered report is screened up to the policy's 256 KiB cap and withheld past it", async () => {
+test("#1048: a rendered report is screened up to the policy's 256 KiB cap and withheld past it", async () => {
   const { context, person } = statusHome();
   const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => ({ schema: "amem.doctor/v1" }) as unknown as DoctorReport);
   const atCap = "가 ".repeat(65_536);
@@ -564,7 +564,7 @@ test("#735: a rendered report is screened up to the policy's 256 KiB cap and wit
   } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
 });
 
-test("#735: past the per-string bound a rendered-only secret or deny tail withholds the marked doctor", async () => {
+test("#1048: past the per-string bound a rendered-only secret or deny tail withholds the marked doctor", async () => {
   const { home, context, person } = statusHome();
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, "amem.config.json"), JSON.stringify({ denyPaths: ["synthetic-denied-tree"] }));
@@ -584,7 +584,7 @@ test("#735: past the per-string bound a rendered-only secret or deny tail withho
   } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
 });
 
-test("#735: a payload inside the policy's bounds whose pretty-printed form passes the cap is withheld", async () => {
+test("#1048: a payload inside the policy's bounds whose pretty-printed form passes the cap is withheld", async () => {
   const { context, person } = statusHome();
   // 256 strings of 1,020 bytes stay inside MAX_BYTES 256 KiB and MAX_NODES 4096, while the indented JSON they print to is
   // larger than the cap, so the size that refuses belongs to the rendering and not to the payload.
@@ -596,4 +596,25 @@ test("#735: a payload inside the policy's bounds whose pretty-printed form passe
     expect(JSON.parse(await runCli(["doctor", "--json"], person))).toEqual(report);
     expect(await message(["doctor", "--json"], context)).toContain("policy_withheld");
   } finally { reportSpy.mockRestore(); }
+});
+
+test("#1048: a run only the rendered JSON carries withholds a marked doctor's JSON while its text presentation passes", async () => {
+  const { home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  // Quoted key and value: `"status": "ok"` occurs in the rendered JSON and nowhere else. The payload walk sees the same pair
+  // unquoted as `status: ok`, and the short text presentation never carries either form.
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: ['"status": "ok"'] }));
+  const report = { schema: "amem.doctor/v1", status: "ok", items: Array.from({ length: 4 }, () => "x".repeat(5_200)) } as unknown as DoctorReport;
+  expect(createStandalonePolicy({ piiPatterns: ['"status": "ok"'] }).screenStandalone(report)).toBe(true);  // the payload passes
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
+  const textSpy = spyOn(doctorTextModule, "doctorText").mockImplementation(() => "quiet local report");
+  try {
+    const json = await runCli(["doctor", "--json"], person);            // the person reads the run the marked JSON refuses
+    expect(JSON.parse(json).status).toBe("ok");
+    expect(Buffer.byteLength(json, "utf8")).toBeGreaterThan(16 * 1024);  // so this JSON string is screened above the per-string bound
+    expect(json).toContain('"status": "ok"');
+    expect(await runCli(["doctor"], context)).toBe("quiet local report"); // the short text arm is the ordinary one and stays clean
+    const result = await message(["doctor", "--json"], context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain('"status": "ok"');
+  } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
 });
