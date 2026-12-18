@@ -41,23 +41,51 @@ const mark = (path: string): FileMark => {
 };
 const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+/** A `-shm`'s contents and times belong to whoever holds or left it: a recovery it runs may change both, and so may the read marks - this read maps the index read-only only where the open creates the shared-memory node, so a store of this process that already mapped the file is shared writable and its read marks move as any WAL reader's do, size and inode unchanged either way. Its device, inode and size are the read's to compare. */
+const sameShmMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
+  && a.dev === b.dev && a.ino === b.ino && a.size === b.size;
 function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
   return { db: mark(file), wal: mark(file + "-wal"), shm: mark(file + "-shm"), journal: mark(file + "-journal") };
 }
 
 /**
- * #1026: read the sidecar without creating, deleting, truncating or attaching to any file in the memory home, and without temporary files. Decided from lstat evidence:
- * - a `-journal` (hot rollback journal) or a non-regular database or sidecar: unavailable;
- * - no `-wal` frames (checkpointed): an `immutable=1` open, which creates nothing and takes no lock;
- * - a `-wal` with frames, with or without `-shm`, live writer or not: a `mode=ro` open on SQLite's lock-free `unix-none` VFS in
- *   exclusive locking mode. SQLite then builds the WAL index in heap memory from the `-wal` and never opens, truncates or rebuilds
- *   `-shm`. A plain read-only open is never used: it attaches to `-shm` (truncating a quiescent one) and, if the last writer closes
- *   first, recreates `-wal`/`-shm`. The file descriptors stay inside SQLite's unix VFS, which defers their close while this process
- *   holds POSIX locks through another connection, so an open `CandidateStore` in the same process keeps its locks.
- * Both forms take the evidence (dev, inode, size, mtime, ctime) again after the query: any change to the database, `-wal` or
- * `-journal` makes the read unavailable instead of stale or torn. The immutable form also requires `-shm` unchanged; the WAL form
- * does not, because a live writer's own readers update it. The directory is resolved through `realPath`, so a linked memory home
- * reads like its target, and SQLITE_OPEN_NOFOLLOW guards only the database name itself. Exported for the mid-read writer tests.
+ * #1026 / #723: read the sidecar without creating, deleting, truncating or resizing any file in the memory home, and without
+ * temporary files. Decided from lstat evidence:
+ * - a `-journal` (hot rollback journal), a non-regular database or sidecar, or a zero-byte database beside a `-wal`: unavailable
+ *   before any open, because a zero-page open deletes that log (measured on both platforms);
+ * - no `-wal` frames (checkpointed, or an empty log left behind): an `immutable=1` open, which creates nothing and takes no lock;
+ * - a `-wal` with frames: one `mode=ro` open, plus one schema read at once (see below), in one of two hands:
+ *   - no `-shm` (or an empty one): no connection can be attached to this home, so the read takes SQLite's lock-free `unix-none`
+ *     VFS in exclusive locking mode and builds the WAL index in heap memory, never opening, growing or truncating a `-shm`. It
+ *     marks the log persistent (`SQLITE_FCNTL_PERSIST_WAL`, a nonzero result is unavailable), because on Linux closing the only
+ *     connection to a log that holds no committed frame deletes that log (measured, #723 #1);
+ *   - a non-empty `-shm`: a connection has attached, or one left it behind, and it may be this process's own store. Closing any
+ *     descriptor for the database in this process drops that store's POSIX record locks on Linux (measured, #723 #2), so the read
+ *     takes the default unix VFS, which defers that close, and reads through the `-shm` with `readonly_shm=1`: SQLite maps that
+ *     file read-only where it creates the shared-memory node itself, so a leftover index of any size is read as it stands instead
+ *     of being rebuilt in place. Measured on a leftover `-shm` of 1, 16384, 32768 and 65536 bytes beside logs of one and two
+ *     region counts, and on a crash copy whose index was larger than the log needs: same bytes, size and inode, correct count
+ *     (#723). With no store of this process on that home the bytes come back unchanged too; a store of this process that already
+ *     mapped the `-shm` is the case SQLite exempts, `readonly_shm` applying only to a node the open creates, so the reader maps
+ *     the index read-only and writes nothing into it unless a connection in the same process already holds the index open, and
+ *     then SQLite shares that connection's writable mapping and updates read marks as any WAL reader does, size and inode
+ *     unchanged (measured on macOS: `aReadMark[1]` at offset 104 took the values 2, 3, 4 and 5 over three commit-and-read
+ *     rounds; not measured on Linux). The read is not lock-free: a read transaction holds SQLite's SHARED lock on one `-shm` byte,
+ *     the first WAL read-lock slot, for the length of the query, and a
+ *     SHARED lock on the database until the connection closes, and never an exclusive one (measured on macOS with `F_GETLK` from a
+ *     second process, #723). It does not wait out a writer either: beside one committing 4,000 frames with passive checkpoints,
+ *     300 of these reads took at most 0.4 ms, and the ones a commit met came back unavailable on the post-read evidence; this
+ *     function sets no deadline of its own on SQLite's read-lock retry either.
+ *     A `-shm` that vanishes between the lstat and the open makes that open fail (`SQLITE_CANTOPEN`: this hand creates no `-shm`),
+ *     which is unavailable, never a false zero.
+ * The schema read is what keeps a log that a writer removes inside the read from being reopened: without it, the first WAL read
+ * after the unlink recreates an empty `-wal` (and, through a `-shm`, a 32768-byte one), as measured on Linux (#723 #3).
+ * Both forms take the evidence again after the query: a change to the database, `-wal` or `-journal` in dev, inode, size, mtime or
+ * ctime, a change to the `-shm`'s dev, inode or size, or a sidecar that was absent and is now present, makes the read unavailable
+ * instead of stale or torn. A `-shm`'s bytes and times may still move: another connection in this home (a reader's read marks, those
+ * this read updates in the exempted case above included, or a recovery a writer runs) owns that file.
+ * The directory is resolved through `realPath`, so a linked memory home reads like its target, and SQLITE_OPEN_NOFOLLOW guards
+ * only the database name itself. Exported for the mid-read writer tests.
  */
 export function readCandidates<T>(path: string, read: (db: Database) => T): { ok: true; value: T } | { ok: false } {
   let db: Database | undefined;
@@ -66,14 +94,24 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
     const before = sidecarEvidence(file);
     if (before.db === null || before.db === "other" || before.journal !== null || before.wal === "other" || before.shm === "other") return { ok: false };
     const frames = before.wal !== null && before.wal.size > 0n;
+    // A zero-page database beside a log is the one state no open survives: SQLite deletes the -wal while it recovers.
+    if (before.db.size === 0n && before.wal !== null) return { ok: false };
     const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
     // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
-    db = new Database(pathToFileURL(file).href + (frames ? "?mode=ro&vfs=unix-none" : "?immutable=1"), flags);
-    if (frames) db.run("PRAGMA locking_mode = EXCLUSIVE");
+    const shared = before.shm !== null && before.shm.size > 0n;
+    // readonly_shm: the index is mapped read-only where the open creates the shared-memory node, so no open in this home rebuilds a leftover -shm whatever region count it holds; a node a store of this process already mapped stays shared writable, and its read marks move as any WAL reader's do.
+    const hand = shared ? "?mode=ro&readonly_shm=1" : "?mode=ro&vfs=unix-none";
+    db = new Database(pathToFileURL(file).href + (frames ? hand : "?immutable=1"), flags);
+    if (frames && !shared) {
+      db.run("PRAGMA locking_mode = EXCLUSIVE");
+      // Closing the only connection to a log with no committed frame deletes that log on Linux (#723 #1, measured): PERSIST_WAL is what keeps it.
+      if (db.fileControl(constants.SQLITE_FCNTL_PERSIST_WAL, 1) !== 0) return { ok: false };
+    }
+    if (frames) db.query("SELECT count(*) AS n FROM sqlite_master").get();
     const value = read(db);
     db.close(); db = undefined;
     const after = sidecarEvidence(file);
-    if (!sameMark(before.db, after.db) || !sameMark(before.wal, after.wal) || !sameMark(before.journal, after.journal) || !frames && !sameMark(before.shm, after.shm)) return { ok: false };
+    if (!sameMark(before.db, after.db) || !sameMark(before.wal, after.wal) || !sameShmMark(before.shm, after.shm) || !sameMark(before.journal, after.journal)) return { ok: false };
     return { ok: true, value };
   } catch { return { ok: false }; }
   finally { try { db?.close(); } catch { /* nothing to close */ } }
