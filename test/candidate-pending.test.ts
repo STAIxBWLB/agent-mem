@@ -59,12 +59,16 @@ test("empty and unavailable candidate sidecars publish no false day boundary", (
 // rows stay visible, and a writer that changes the files mid-read makes the read unavailable rather than stale.
 function snapshot(root: string): string[] {
   const out: string[] = [];
-  const walk = (dir: string) => { for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name), stat = lstatSync(path, { bigint: true });
-    out.push(`${path.slice(root.length)} ${stat.isDirectory() ? "dir" : `${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`}`);
-    if (stat.isDirectory()) walk(path);
-  } };
-  walk(root); return out;
+  const walk = (dir: string, shown: string) => {
+    const own = lstatSync(dir, { bigint: true });   // a create and unlink inside a directory leaves the files identical and moves these
+    out.push(`${shown || "."} dir ${own.mtimeNs} ${own.ctimeNs}`);
+    for (const name of readdirSync(dir).sort()) {
+      const path = join(dir, name), stat = lstatSync(path, { bigint: true });
+      if (stat.isDirectory()) walk(path, path.slice(root.length));
+      else out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`);
+    }
+  };
+  walk(root, ""); return out;
 }
 function statusRig() {
   const root = realPath(home()), base = join(root, "memory"), cwd = join(root, "repo");
@@ -211,7 +215,7 @@ const darwin = process.platform === "darwin", name = darwin ? "__fcntl" : "fcntl
 const lib = dlopen(darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6", { [name]: { args: [FFIType.i32, FFIType.i32, FFIType.ptr], returns: FFIType.i32 } });
 const lock = lib.symbols[name];
 const F_GETLK = darwin ? 7 : 5, F_WRLCK = darwin ? 3 : 1, F_UNLCK = 2;
-const buffer = new ArrayBuffer(24), view = new DataView(buffer);
+const buffer = new ArrayBuffer(darwin ? 24 : 32), view = new DataView(buffer);   // struct flock is 24 bytes on Darwin and 32 on Linux x86_64
 if (darwin) { view.setBigInt64(0, 0x40000002n, true); view.setBigInt64(8, 510n, true); view.setInt32(16, 0, true); view.setInt16(20, F_WRLCK, true); view.setInt16(22, 0, true); }
 else { view.setInt16(0, F_WRLCK, true); view.setInt16(2, 0, true); view.setBigInt64(8, 0x40000002n, true); view.setBigInt64(16, 510n, true); view.setInt32(24, 0, true); }
 const fd = openSync(${JSON.stringify(file)}, "r");
@@ -229,7 +233,7 @@ test("#723 #1: a log with a header and no committed frame keeps its inode when a
   put(base, "p", "Public header-only first fixture", now); dropEmptySidecars(base);
   writeFileSync(wal, walHeader());
   const ino = lstatSync(wal, { bigint: true }).ino;
-  let writer: Database | undefined;
+  let writer: Database | undefined, committedIno = 0n, committedSize = 0n;
   try {
     const result = readCandidates(file, db => {
       const before = (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n;   // the read establishes its snapshot on the header-only log
@@ -238,11 +242,15 @@ test("#723 #1: a log with a header and no committed frame keeps its inode when a
       writer.run("PRAGMA journal_mode = WAL");
       writer.query("INSERT INTO candidates (id, project, kind, payload, at, status) VALUES (?, ?, 'memory', ?, ?, 'pending')")
         .run("header-commit", "p", "Public header commit fixture", now);
+      const mark = lstatSync(wal, { bigint: true });               // the log the commit left, before the reader closes
+      committedIno = mark.ino; committedSize = mark.size;
       return before;
     });
     expect(result).toEqual({ ok: false });                       // the log changed under the read: unavailable, never a stale count
     const after = lstatSync(wal, { bigint: true });
     expect(after.ino, "the read replaced the writer's log").toBe(ino);
+    expect(after.ino, "the read replaced the log the commit left").toBe(committedIno);
+    expect(after.size, "the read truncated the commit's frames").toBe(committedSize);
     expect(after.size).toBeGreaterThan(32n);                     // the commit's frame is still on disk
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);   // and the commit is visible to the next read
   } finally { writer?.close(); }
@@ -271,11 +279,15 @@ test("#723 #2: a read takes no POSIX lock on the main database, in either form, 
     store.put({ project: "p", kind: "memory", text: "Public lock WAL fixture" }, "public");
     expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
     const idle = lockProbe(file), open: string[] = [];
+    expect(idle, "the store's connection holds this process's read lock on the database").toMatch(/^held \d+ \d+$/);
+    expect(idle.split(" ")[2], "that lock is this process's own").toBe(String(process.pid));
     expect(readCandidates(file, db => { open.push(lockProbe(file)); return (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n; }))
       .toEqual({ ok: true, value: 2 });
     expect(open, "the open read added a lock to the host database").toEqual([idle]);
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
-    expect(lockProbe(file), "the read released a lock it did not take").toBe(idle);
+    // POSIX drops every lock a process holds on a file when any descriptor for it closes, so on Linux the read's close frees the
+    // store's own lock; macOS keeps it. No status or SessionStart path holds a store, so no call site observes the difference.
+    expect(lockProbe(file), "the read released the store's own lock on Linux and kept it on Darwin").toBe(process.platform === "darwin" ? idle : "free");
   } finally { store.close(); }
   const other = home(), second = join(other, "candidates.db");
   put(other, "q", "Public lock immutable fixture"); dropEmptySidecars(other);
