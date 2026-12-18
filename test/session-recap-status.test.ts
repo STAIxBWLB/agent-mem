@@ -379,3 +379,28 @@ test("#1023 linked worktree uses the SessionStart cache through the actual CLI",
   cacheAt(f.base, project, true);
   expect(await statusBinding(linked, f.base, "partial")).toBe(project);
 });
+
+test("#1023 both marked status modes screen the cache state and never include its rows", async () => {
+  const { base, cwd, project } = fixture(), file = cacheAt(base, project);
+  const cache = JSON.parse(readFileSync(file, "utf8"));
+  cache.rows[0].data = "private-cache-value".repeat(1000);
+  writeFileSync(file, JSON.stringify(cache));
+  const person = { cwd, env: {}, stdinTTY: false, stdoutTTY: false };
+  const marked = { ...person, env: { CODEX_THREAD_ID: "fixture" } };
+  const configure = (pattern: string) => writeFileSync(join(base, "amem.config.json"),
+    JSON.stringify({ showSessionRecap: true, piiPatterns: [pattern] }));
+  for (const args of [["status"], ["status", "--json"]]) {
+    // A private row larger than the screen's string limit never reaches either report.
+    configure("private-cache-value");
+    const plain = await runCli(args, person);
+    expect(plain).toContain("present");
+    expect(plain).not.toContain("private-cache-value");
+    expect(await runCli(args, marked)).toBe(plain);
+    // The camelCase key is absent from the human rendering. The object pass still sees it.
+    configure("captureBriefCache");
+    const before = snapshot(base);
+    expect(await runCli(args, person)).toBe(plain);
+    await expect(runCli(args, marked)).rejects.toThrow("policy_withheld");
+    expect(snapshot(base)).toEqual(before);
+  }
+});
