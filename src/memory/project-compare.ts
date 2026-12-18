@@ -59,7 +59,7 @@ const fullKeyHash = (key: string) => createHash("sha256").update(key).digest("he
 /**
  * One count from an SQLite file without writing anything. A `-wal` with frames or a hot `-journal` means a writer is mid-change,
  * so the count is unavailable rather than possibly stale. Otherwise the file is opened `immutable=1`, which creates no `-wal`
- * or `-shm` and takes no lock (the pattern of candidate-pending.ts openReadOnly).
+ * or `-shm` and takes no lock (as candidate-pending.ts readCandidates does for a checkpointed file).
  */
 function countIn(file: string, sql: string, ...params: string[]): CompareCount {
   try {

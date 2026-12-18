@@ -1,6 +1,7 @@
-import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { constants, Database } from "bun:sqlite";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * F7 (agent-mem#40): pending-review visibility. This leaf imports only `bun:sqlite` and node built-ins, so the SessionStart hook can read it without loading the
@@ -31,23 +32,48 @@ export interface PendingSummary {
 }
 export const EMPTY_PENDING: PendingSummary = { count: 0, oldestExpiresInDays: null, dueWithin7Days: 0, unshown: 0 };
 
+type FileMark = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null | "other";
+const mark = (path: string): FileMark => {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  return stat.isFile() ? { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs } : "other";
+};
+const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
+  && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
+  return { db: mark(file), wal: mark(file + "-wal"), shm: mark(file + "-shm"), journal: mark(file + "-journal") };
+}
+
 /**
- * Open the sidecar read-only. A WAL database whose `-wal` and `-shm` files are gone (a truncating checkpoint, a copy) cannot be opened read-only, so the fallback is an immutable
- * open: it writes nothing and creates nothing, at the price of not seeing a write another process has not checkpointed yet, which a count line can live with. Undefined when
- * neither opens (a missing or unreadable file).
+ * #1026: read the sidecar without creating, deleting or truncating any file. Four cases, decided from lstat evidence only:
+ * - a `-journal` (hot rollback journal) or a non-regular database or sidecar: unavailable;
+ * - a `-wal` with frames and its `-shm`: a live writer, so an ordinary read-only connection sees its committed rows (the
+ *   sidecars already exist, so it creates nothing). A failure is unavailable, never an immutable fallback that would undercount;
+ * - a `-wal` with frames but no `-shm`: unavailable, because only an immutable open avoids creating `-shm` and it would undercount;
+ * - no `-wal` frames (checkpointed): an `immutable=1` open, which creates nothing. The evidence is taken again after the read,
+ *   and any change (a writer opened or checkpointed mid-read) makes the read unavailable instead of possibly stale.
+ * Exported for the mid-read writer test.
  */
-function openReadOnly(file: string): Database | undefined {
-  // A construction that succeeds can still fail at its first read (no -wal or -shm to attach to), so each form is proven with a real query before it is returned.
-  const forms: (() => Database)[] = [
-    () => new Database(file, { readonly: true }),
-    () => new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, { readonly: true } as ConstructorParameters<typeof Database>[1]),
-  ];
-  for (const open of forms) {
-    let db: Database | undefined;
-    try { db = open(); db.query("SELECT 1 FROM sqlite_master LIMIT 1").get(); return db; }
-    catch { try { db?.close(); } catch { /* nothing to close */ } }
-  }
-  return undefined;
+export function readCandidates<T>(file: string, read: (db: Database) => T): { ok: true; value: T } | { ok: false } {
+  let db: Database | undefined;
+  try {
+    const before = sidecarEvidence(file);
+    if (before.db === null || before.db === "other" || before.journal !== null || before.wal === "other" || before.shm === "other") return { ok: false };
+    if (before.wal !== null && before.wal.size > 0n) {
+      if (before.shm === null) return { ok: false };
+      db = new Database(file, { readonly: true });
+      db.run("PRAGMA busy_timeout = 0");
+      return { ok: true, value: read(db) };
+    }
+    // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
+    db = new Database(pathToFileURL(file).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
+    const value = read(db);
+    db.close(); db = undefined;
+    const after = sidecarEvidence(file);
+    if (!sameMark(before.db, after.db) || !sameMark(before.wal, after.wal) || !sameMark(before.shm, after.shm) || !sameMark(before.journal, after.journal)) return { ok: false };
+    return { ok: true, value };
+  } catch { return { ok: false }; }
+  finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
 /** The first-shown column, added in place: an old database gets it when a `CandidateStore` opens, a reader treats its absence as "never shown". */
@@ -72,16 +98,13 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
   const file = join(base, "candidates.db");
   if (!existsSync(file)) return EMPTY_PENDING;
   const unreadable = strict ? null : EMPTY_PENDING;
-  let db: Database | undefined;
-  try {
-    db = openReadOnly(file);
-    if (!db) return unreadable;
-    db.run("PRAGMA busy_timeout = 0");
+  type Read = { summary: PendingSummary; bound?: number };
+  const result = readCandidates(file, (db): Read => {
     const shown = hasShownColumn(db);
     const where = projects === undefined ? "" : " AND project IN (SELECT value FROM json_each(?))";
     const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"} FROM candidates WHERE status IN ('pending', 'accepting')${where}`)
       .all(...(projects === undefined ? [] : [JSON.stringify(projects)])) as { at: number; shown_at: number | null }[];
-    if (!rows.length) return EMPTY_PENDING;
+    if (!rows.length) return { summary: EMPTY_PENDING };
     let soonest = Infinity, due = 0, unshown = 0;
     for (const row of rows) {
       const at = expiresAt(row.at, row.shown_at, now);
@@ -90,10 +113,13 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
       if (row.shown_at === null) unshown++;
     }
     const oldestExpiresInDays = Math.max(0, Math.ceil((soonest - now) / DAY_MS));
-    if (oldestExpiresInDays > 0) onExpiry?.(soonest - (oldestExpiresInDays - 1) * DAY_MS);
-    return { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown };
-  } catch { return unreadable; }   // fail open: a locked or unreadable sidecar costs the brief this line, never the brief
-  finally { try { db?.close(); } catch { /* nothing to close */ } }
+    return { summary: { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown }, ...(oldestExpiresInDays > 0 ? { bound: soonest - (oldestExpiresInDays - 1) * DAY_MS } : {}) };
+  });
+  // fail open: a locked or unreadable sidecar costs the brief this line, never the brief
+  if (!result.ok) return unreadable;
+  // Only a read whose file evidence held reaches the expiry cache (#1026).
+  if (result.value.bound !== undefined) { try { onExpiry?.(result.value.bound); } catch { return unreadable; } }
+  return result.value.summary;
 }
 
 /** The one brief line. Numbers only, so it can carry no private text. */
