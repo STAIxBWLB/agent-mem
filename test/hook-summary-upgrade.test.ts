@@ -55,7 +55,10 @@ function fixture() {
     try {
       mkdirSync(segments, { recursive: true, mode: 0o700 });
       for (const line of lines) writeFileSync(join(segments, `spool-${hash(line)}.jsonl`), line + "\n", { mode: 0o600 });
-      expect(writer.drain()).toEqual({ drained: lines.length, skipped: 0 });
+      // #1046: one drain stops taking files after its 25 ms budget, so drain until a call takes nothing (bounded by the file count).
+      let drained = 0, skipped = 0;
+      for (let call = 0; call < lines.length; call++) { const result = writer.drain(); drained += result.drained; skipped += result.skipped; if (!result.drained && !result.skipped) break; }
+      expect({ drained, skipped }).toEqual({ drained: lines.length, skipped: 0 });
     } finally { writer.close(); }
     const before = rows();
     expect(before.map(row => row.spool_id).sort()).toEqual(lines.map(hash).sort());
