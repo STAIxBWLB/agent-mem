@@ -393,7 +393,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     if (!screened || !await createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy)).screen({ cwd })) return undefined;
     briefInput = screened;
   }
-  const { normalizeSessionStartInput, reusedSessionStartHeader } = await import("./session-start-input.ts");
+  const { normalizeSessionStartInput, reusedSessionStartHeader, resolveSessionProject } = await import("./session-start-input.ts");
   const normalized = normalizeSessionStartInput(host, briefInput, { ...options, cwd, base });
   if (!normalized) return undefined;
   let pending: PendingHookCapture | undefined, full = false;
@@ -424,7 +424,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // Reaping native groups and serializing the fail-open result stay inside the handler deadline.
     const nativeRemaining = () => remaining() - 15;
     const metadata = await Promise.allSettled([
-      resolveHookProjectAsync({ cwd, base, scope, timeRemaining: nativeRemaining, prefetch: true, publishCache: normalized.briefOptions.transcript?.source !== "compact" }, projectUsage),
+      resolveSessionProject({ cwd, base, scope, timeRemaining: nativeRemaining, publishCache: normalized.briefOptions.transcript?.source !== "compact" }, projectUsage),
       hookProcessSignature(nativeRemaining, signatureUsage),
       import("./session-brief.ts"),
     ] as const);
@@ -433,10 +433,10 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     usage.rssSources = combineRssSources(projectUsage.rssSources, signatureUsage.rssSources);
     const [identity, owner, briefModule] = metadata;
     if (identity.status !== "fulfilled" || owner.status !== "fulfilled" || briefModule.status !== "fulfilled") throw new Error("hook metadata unavailable");
-    const project = resolveAlias(base, identity.value);
+    const { raw, project } = identity.value;
     // #581: the one writer of roots.jsonl lines: first sight of this working root, or a re-bind once an alias joined
     // its recorded key. One bounded read and at most one 0600 append; observeRoot never throws, so it cannot fail the hook.
-    observeRoot(base, cwd, identity.value);
+    observeRoot(base, cwd, raw);
     const signature = owner.value;
     const { approvedRecapRows, sessionStartBrief } = briefModule.value;
     if (remaining() <= 0) return result;

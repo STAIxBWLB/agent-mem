@@ -16,6 +16,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Changed
 
+- SessionStart and the internal recap status reader now share project resolution. Existing `amem status` fields and output are unchanged. Refs #1023.
 - The Claude Code setup guide and hook contract now explain why `showSessionRecap` typically shows one Korean summary within the shared 1,200-byte model context. Refs #1015.
 
 ## 0.62.7

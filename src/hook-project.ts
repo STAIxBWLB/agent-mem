@@ -99,32 +99,37 @@ function prepareHookProject(options: ResolverOptions) {
       verify(); return receipt.project;
     },
     resolve(gitRead: ProjectGitRead, assertComplete?: () => void): string {
-    checkDeadline();
-    if (hit && cached) {
-      assertComplete?.(); verify();
-      return cached.project;
-    }
-    const project = memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true, gitRead });
-    // The synchronous resolver can catch an unknown native read internally. Fence that
-    // suspended pass before any completion checks, cache publication or returned key.
-    assertComplete?.(); verify();
-    if (options.publishCache !== false && scope !== undefined && validity && cacheableLocal(cwd, project)) {
       checkDeadline();
-      const text = JSON.stringify({ schema: SCHEMA, cwd, scope, validity, binary: binary.revision, project });
-      if (Buffer.byteLength(text) <= CACHE_BYTES && options.timeRemaining() > 5) {
-        try { cachePublisher().publish(dir, file, text, options.maintainCache === true, options.timeRemaining); }
-        catch { /* An unavailable cache cannot invalidate a resolved identity. */ }
+      if (hit && cached) {
+        assertComplete?.(); verify();
+        return cached.project;
       }
-    }
-    checkDeadline();
-    return project;
-  } };
+      const project = memoryProjectKey(cwd, { repositoryIsolation: true, strictGitErrors: true, gitRead });
+      // A suspended native read can be caught inside the synchronous resolver.
+      assertComplete?.(); verify();
+      return project;
+    },
+    publish(project: string): void {
+      if (hit) return;
+      if (options.publishCache !== false && scope !== undefined && validity && cacheableLocal(cwd, project)) {
+        checkDeadline();
+        const text = JSON.stringify({ schema: SCHEMA, cwd, scope, validity, binary: binary.revision, project });
+        if (Buffer.byteLength(text) <= CACHE_BYTES && options.timeRemaining() > 5) {
+          try { cachePublisher().publish(dir, file, text, options.maintainCache === true, options.timeRemaining); }
+          catch { /* An unavailable cache cannot invalidate a resolved identity. */ }
+        }
+      }
+      checkDeadline();
+    },
+  };
 }
 
 /** Cache only a successful shared native resolver result, before alias resolution. */
 export function resolveHookProject(options: ResolverOptions): string {
   const prepared = prepareHookProject(options);
-  return prepared.resolve(options.gitRead ?? hookGit(options.timeRemaining, prepared.binary.file), options.assertComplete);
+  const project = prepared.resolve(options.gitRead ?? hookGit(options.timeRemaining, prepared.binary.file), options.assertComplete);
+  prepared.publish(project);
+  return project;
 }
 
 /** Revalidate a fresh result delivered by our parent, without launching a native child. */
@@ -182,7 +187,12 @@ export async function resolveHookProjectAsync(options: { cwd: string; base: stri
           needed ??= { key, args }; throw suspended;
         }, () => { if (needed) throw suspended; });
       } catch (error) { failure = error; }
-      if (!needed) { if (failure) throw failure; if (result !== undefined) { options.onResolved?.(prepared.receipt(result)); return result; } throw suspended; }
+      if (!needed) {
+        if (failure) throw failure;
+        if (result === undefined) throw suspended;
+        prepared.publish(result);
+        options.onResolved?.(prepared.receipt(result)); return result;
+      }
       const request = needed as { key: string; args: string[] };
       const demanded = query(request.args);
       // A native read is requested only on a real cache miss. Prefetch the portable

@@ -1,9 +1,36 @@
 import { types } from "node:util";
-import { realPath } from "./memory/platform.ts";
+import { resolveHookProjectAsync } from "./hook-project.ts";
+import type { HookNativeUsage } from "./hook-native.ts";
+import { hookCaptureScope } from "./hook-spool.ts";
+import { resolveAlias } from "./memory/aliases.ts";
+import { canonicalPath, realPath } from "./memory/platform.ts";
 import type { BriefOptions } from "./session-brief.ts";
 
 export type SessionStartHost = "claude" | "codex" | "qwen" | "kimi";
 export interface NormalizedSessionStartInput { briefOptions: BriefOptions; source?: string; sessionId?: string }
+
+interface SessionProjectOptions {
+  cwd: string; base: string; scope?: string; timeRemaining: () => number;
+  publishCache?: boolean;
+}
+
+/** Only a noncompact SessionStart opts into publishing a verified miss. Always apply current aliases to the raw key. */
+export async function resolveSessionProject(options: SessionProjectOptions, usage: HookNativeUsage) {
+  const { cwd, base, scope, timeRemaining } = options;
+  const raw = await resolveHookProjectAsync({ cwd, base, scope, timeRemaining, prefetch: true, publishCache: options.publishCache === true }, usage);
+  return { raw, project: resolveAlias(base, raw) };
+}
+
+/** Read-only binding for the status recap cache. Its absence says nothing about the CLI's candidate project. */
+export async function resolveStatusProject(cwd: string, home: string, deadline: number): Promise<string | undefined> {
+  try {
+    const physical = realPath(cwd), base = canonicalPath(home);
+    const binding = await resolveSessionProject({
+      cwd: physical, base, scope: hookCaptureScope(physical, base), timeRemaining: () => deadline - performance.now(),
+    }, { rssKB: 0, rawRssKB: 0 });
+    return binding.project;
+  } catch { return undefined; }
+}
 
 /** Metadata inspection never invokes payload getters or Proxy traps. */
 function metricInputString(input: unknown, key: "source" | "session_id" | "transcript_path" | "cwd"): string | undefined {
