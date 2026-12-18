@@ -208,8 +208,9 @@ test("#1023 off takes precedence over a policy refusal before staging", async ()
   expect(count).toBe(1);
 });
 
-test("#1023 the host is known before the first byte, even when stdin never parses", () => {
+test("#1023 host and setting are known before the first byte, even when stdin never parses", () => {
   const f = fixture();
+  mkdirSync(f.base, { mode: 0o700 });
   // Expire the intake guard before before() races the first read, without a real pipe or sleep.
   const source = readFileSync(join(import.meta.dir, "../src/hooks.ts"), "utf8");
   const anchor = "const intakeDeadline = performance.now() + 50;";
@@ -217,15 +218,63 @@ test("#1023 the host is known before the first byte, even when stdin never parse
   writeFileSync(join(f.root, "intake.ts"), `Bun.plugin({ name: "intake", setup(b) {
     b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(source.replace(anchor, "const intakeDeadline = 0;"))} }));
   } });`);
-  for (const host of [undefined, "codex", "qwen", "kimi"] as const) {
+  for (const [host, setting] of [
+    [undefined, undefined], [undefined, false], [undefined, true], [undefined, "invalid"],
+    ["codex", true], ["qwen", true], ["kimi", true],
+  ] as const) {
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: setting }));
     for (const [input, timeout] of [["{", false], [" ".repeat(65537), false], ['{"source":"startup"}', true]] as const) {
       const before = readMetrics(f.base).length;
       const child = f.runFunctional("SessionStart", input, timeout ? { BUN_OPTIONS: "--preload=../intake.ts" } : {}, 2000, host);
       expect(child.exitCode, child.stderr.toString()).toBe(0);
       expect(child.stdout.toString()).toBe("");
-      expect(readMetrics(f.base).slice(before)).toMatchObject([{ recapShown: 0, recapSkip: host ? "off" : timeout ? "deadline" : "unavailable" }]);
+      const recapSkip = host || setting === undefined || setting === false ? "off" : setting === true && timeout ? "deadline" : "unavailable";
+      expect(readMetrics(f.base).slice(before)).toMatchObject([{ recapShown: 0, recapSkip }]);
     }
   }
+}, 15000);
+
+test("#1023 disabling the display preserves the Claude request used for context", () => {
+  const f = fixture();
+  mkdirSync(f.base, { mode: 0o700 });
+  const hooks = readFileSync(join(import.meta.dir, "../src/hooks.ts"), "utf8");
+  const anchor = "const source = decision.requested, requestRecap = source !== undefined;";
+  expect(hooks.split(anchor)).toHaveLength(2);
+  const observed = hooks.replace(anchor, anchor + ' console.error(JSON.stringify({ source, requestRecap, reason: decision.reason }));');
+  writeFileSync(join(f.root, "request.ts"), `Bun.plugin({ name: "request", setup(b) {
+    b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(observed)} }));
+  } });`);
+  for (const [host, source, setting] of [
+    [undefined, "startup", undefined], [undefined, "compact", false], ["codex", "startup", true],
+  ] as const) {
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ showSessionRecap: setting }));
+    const child = f.runFunctional("SessionStart", { source }, { BUN_OPTIONS: "--preload=../request.ts" }, 2000, host);
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(JSON.parse(child.stderr.toString())).toEqual(host
+      ? { requestRecap: false, reason: "off" } : { source, requestRecap: true, reason: "off" });
+    expect(JSON.parse(child.stdout.toString()).systemMessage).toBeUndefined();
+  }
+});
+
+for (const entry of ["runHook", "hookMain"] as const) test("#1023 " + entry + " records deadline when Git stalls in the native budget", async () => {
+  const f = fixture(), { base, cwd } = f, previous = process.env.PATH;
+  mkdirSync(base, { mode: 0o700 });
+  writeFileSync(join(base, "amem.config.json"), JSON.stringify({ showSessionRecap: true }));
+  writeFileSync(join(f.env.HOME!, "git"), '#!/bin/sh\n: > "$HOME/git-started"\nexec /bin/sleep 10\n', { mode: 0o700 });
+  try {
+    const deadlineMs = 500;
+    if (entry === "runHook") {
+      process.env.PATH = f.env.HOME;
+      const result = await runHook("SessionStart", { cwd, source: "startup" }, { cwd, base }, { deadlineMs });
+      expect(result.output).toBeUndefined();
+    } else {
+      const child = f.runFunctional("SessionStart", { source: "startup" }, { PATH: f.env.HOME }, deadlineMs);
+      expect(child.exitCode, child.stderr.toString()).toBe(0);
+      expect(child.stdout.toString()).toBe("");
+    }
+    expect(existsSync(join(f.env.HOME!, "git-started"))).toBe(true);
+    expect(readMetrics(base)).toMatchObject([{ recapShown: 0, recapSkip: "deadline" }]);
+  } finally { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; }
 });
 
 for (const entry of ["runHook", "hookMain"] as const) test("#1023 " + entry + " classifies the first failed SessionStart step", async () => {

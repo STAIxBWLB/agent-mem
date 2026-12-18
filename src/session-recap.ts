@@ -42,7 +42,7 @@ export async function withSessionRecap(
   output: SessionOutput,
   display: RecapDisplay,
   deadline: number,
-  publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean | undefined>,
+  publicBefore: (policy: MemoryPolicy, value: unknown, deadline: number) => Promise<boolean | null | undefined>,
 ): Promise<SessionOutput & { systemMessage?: string }> {
   const omit = (reason: RecapSkip) => { display.skip?.(reason); return output; };
   if (performance.now() >= deadline) return omit("deadline");
@@ -66,7 +66,7 @@ export async function withSessionRecap(
     if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return omit("output-bytes");
     if (performance.now() >= deadline) return omit("deadline");
     const approved = await publicBefore(policy, { systemMessage }, deadline);
-    if (!approved) return omit(approved === false ? "policy" : "deadline");
+    if (!approved) return omit(approved === null ? "error" : approved === false ? "policy" : "deadline");
     return performance.now() >= deadline ? omit("deadline") : visible;
   } catch { return omit("error"); }
 }
