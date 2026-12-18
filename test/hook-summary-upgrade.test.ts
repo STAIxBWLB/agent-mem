@@ -146,6 +146,29 @@ test("#1027 tool publication and replay still use the whole-record receipt", asy
   expect(f.rows().map(row => row.spool_id)).toEqual([hash(oldLine(f.project, envelope))]);
 });
 
+test("#1027 a contended tool retry keeps its plain name and ignores even a matching summary hint", async () => {
+  const f = fixture();
+  const options = { memoryDir: f.base, project: f.project, busyTimeoutMs: 0 };
+  const staged = (await stageHookCapture("PostToolUse", { session_id: sessionId, tool_name: "Read", tool_response: "result" }, f))!;
+  const line = oldLine(f.project, readFileSync(join(f.spool, staged.name), "utf8"));
+  const writer = new CaptureStore(options), holder = new Database(join(f.dir, "capture.db"));
+  try {
+    holder.run("BEGIN IMMEDIATE");
+    try {
+      const result = await drainHookCaptures(f, (input, _, opts) => writer.append(input, opts));
+      expect(result.captured).toEqual([staged.name]);
+    } finally { holder.run("ROLLBACK"); }
+    const file = readdirSync(f.segments).find(n => n.startsWith("spool-"))!;
+    expect(file).toMatch(/^spool-[0-9a-f]{13}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{24}\.jsonl$/);
+    expect(readFileSync(join(f.segments, file), "utf8")).toBe(line + "\n");
+    expect(writer.drain()).toEqual({ drained: 1, skipped: 0 });
+    const other = JSON.stringify({ ...JSON.parse(line), nonce: hash("another tool call") });
+    writeFileSync(join(f.segments, file.replace(".jsonl", "-01-" + hash(line) + ".jsonl")), other + "\n");
+    expect(writer.drain()).toEqual({ drained: 1, skipped: 0 });
+    expect(f.rows().map(row => row.spool_id)).toEqual([hash(line), hash(other)]);
+  } finally { holder.close(); writer.close(); }
+});
+
 test.each(["open", "append"])("#1027 contention during %s queues a summary that drains to the original row", async phase => {
   const f = fixture(), { name, envelope, line } = summaries(f).records[1]!;
   const before = f.seedOld([line]);

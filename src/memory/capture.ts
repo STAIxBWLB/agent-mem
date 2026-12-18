@@ -68,6 +68,8 @@ const SPOOL_MAX_FILES = 32;
 const SPOOL_MAX_BYTES = 256 * 1024;
 const SPOOL_MAX_MS = 25;
 const segmentName = /^spool-[0-9a-f-]+\.jsonl(?:\.offset-(\d+)(-skip)?)?(?:\.draining-[0-9a-f]+)?$/;
+const summarySegment = /^spool-[0-9a-f]{13}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{24}-01-([0-9a-f]{64})\.jsonl$/;
+const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 let spoolSequence = 0;
 const spoolToken = () => `${Date.now().toString(16).padStart(13, "0")}-${process.pid.toString(16).padStart(8, "0")}-${(spoolSequence++).toString(16).padStart(8, "0")}-${randomBytes(12).toString("hex")}`;
 
@@ -404,11 +406,12 @@ export class CaptureStore {
     return moved;
   }
 
-  /** A line moved from the legacy spool, byte for byte: the shard's drain normalizes whatever format it holds. */
-  private spoolRaw(line: string): void {
+  /** Keep line bytes and their primary hash readable by old drainers, including across a claim rename. */
+  private spoolRaw(line: string, legacyKey?: string): void {
     const directory = join(this.dir, SPOOL_DIR), writing = join(directory, ".writing");
     mkdirSync(writing, { recursive: true, mode: 0o700 });
-    const name = `spool-${spoolToken()}.jsonl`, temporary = join(writing, name);
+    const suffix = legacyKey === undefined ? "" : `-01-${legacyKey}`;
+    const name = `spool-${spoolToken()}${suffix}.jsonl`, temporary = join(writing, name);
     try {
       writeFileSync(temporary, line + "\n", { mode: 0o600, flag: "wx" }); // closes before readers can see it
       renameSync(temporary, join(directory, name));
@@ -477,9 +480,15 @@ export class CaptureStore {
     if (input.at !== undefined && (typeof input.at !== "string" || !Number.isFinite(Date.parse(input.at)))) throw new Error("capture row time must be a parseable time string");
     const receipt = options.receipt;
     const legacy = legacySummaryReceipt in options ? options[legacySummaryReceipt] : undefined;
-    const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-    if (receipt !== undefined && (!isDigest(receipt) || input.at === undefined)
-      || legacy !== undefined && (!isDigest(legacy) || receipt === undefined || !TRANSCRIPT_CAPTURE_EVENTS.includes(input.event))) {
+    if (legacy !== undefined && receipt === undefined) {
+      // refusal-by-design: operator-knowledge only the library caller can supply the paired receipts.
+      throw new Error("legacy summary receipt requires a primary receipt. Supply both receipts or omit the legacy receipt.");
+    }
+    if (legacy !== undefined && !TRANSCRIPT_CAPTURE_EVENTS.includes(input.event)) {
+      // refusal-by-design: operator-knowledge the caller chooses the event and receipt pair.
+      throw new Error("legacy receipts are only for transcript summaries. Omit the legacy receipt for this event.");
+    }
+    if (receipt !== undefined && (!isDigest(receipt) || input.at === undefined) || legacy !== undefined && !isDigest(legacy)) {
       throw new Error("capture receipt needs a stable time and a 64-hex digest");
     }
     const row = this.normalize(input);
@@ -490,21 +499,21 @@ export class CaptureStore {
     }
     // Reuse the immutable spool format and its existing unique index: a crash between capture and cursor
     // advance replays exactly the same screened line, whether first written directly or under contention.
+    const spoolKey = (nonce: string) => createHash("sha256").update(this.spoolLine(row, nonce)).digest("hex");
+    // #1027: never persist the hook digest on a retry. Only its screened row key can travel with the segment.
+    const legacySpoolId = legacy === undefined ? undefined : spoolKey(legacy);
     if (this.contended) {
-      this.spool(row, receipt);
+      this.spool(row, receipt, legacySpoolId);
       return { spooled: true };
     }
-    const spoolKey = (nonce: string) => createHash("sha256").update(this.spoolLine(row, nonce)).digest("hex");
     const spoolId = receipt === undefined ? null : spoolKey(receipt);
-    // #1027: only a verified hook envelope supplies the old receipt. Never persist it on a retry.
-    const legacySpoolId = legacy === undefined ? undefined : spoolKey(legacy);
     try {
       this.drain(); // replay earlier spooled rows first, so row ids stay in hook order
       // The row and its running byte count commit or roll back together: a lock after the INSERT cannot spool a duplicate.
       const result = this.db.transaction((): CaptureAppend => {
         const id = this.insertRow(row, spoolId, legacySpoolId);
         if (id !== undefined) return { id };
-        const prior = spoolId === null ? undefined : this.findSpoolRow(spoolId, legacySpoolId);
+        const prior = spoolId === null ? undefined : this.findSpoolRow(row, spoolId, legacySpoolId);
         if (prior === undefined) throw new Error("capture receipt lookup failed");
         return { id: prior, already: true };
       }).immediate();
@@ -515,7 +524,7 @@ export class CaptureStore {
       return result;
     } catch (error) {
       if (!lockError(error)) throw error;
-      this.spool(row, receipt);
+      this.spool(row, receipt, legacySpoolId);
       return { spooled: true };
     }
   }
@@ -530,8 +539,8 @@ export class CaptureStore {
     return JSON.stringify({ ...row, nonce });
   }
 
-  private spool(row: NormalizedCapture, nonce?: string): void {
-    this.spoolRaw(this.spoolLine(row, nonce));
+  private spool(row: NormalizedCapture, nonce?: string, legacyKey?: string): void {
+    this.spoolRaw(this.spoolLine(row, nonce), legacyKey);
   }
 
   /**
@@ -606,6 +615,10 @@ export class CaptureStore {
         if (skipping) { skipped++; skipping = false; }
         else if (line) batch.push(line);
       }
+      // The suffix describes one complete, LF-terminated line, never a batch or a resumed tail.
+      const hint = summarySegment.exec(source.name)?.[1];
+      const legacyKey = hint && source.offset === 0 && !source.skip && bytes.length === size && bytes.indexOf(10) === size - 1
+        ? hint : undefined;
       try {
         let summaryThrough = 0;
         this.db.transaction(() => {
@@ -619,7 +632,9 @@ export class CaptureStore {
               candidate = typeof raw.bytes === "number" && typeof raw.excerpt === "string" ? raw as NormalizedCapture : this.normalize(raw as CaptureInput);
             } catch { skipped++; continue; }
             if (!validRow(candidate)) { skipped++; continue; }
-            const id = this.insertRow(candidate, createHash("sha256").update(line).digest("hex"));
+            const fallback = legacyKey && isDigest(candidate.nonce) && TRANSCRIPT_CAPTURE_EVENTS.includes(candidate.event)
+              ? legacyKey : undefined;
+            const id = this.insertRow(candidate, createHash("sha256").update(line).digest("hex"), fallback);
             if (id !== undefined) {
               drained++;
               if (candidate.event === "Record" || candidate.event === "Recap" || candidate.event === "Compact") summaryThrough = Math.max(summaryThrough, id);
@@ -642,16 +657,23 @@ export class CaptureStore {
     return { drained, skipped };
   }
 
-  private findSpoolRow(primary: string, legacy?: string): number | undefined {
+  private findSpoolRow(row: NormalizedCapture, primary: string, legacy?: string): number | undefined {
     const lookup = this.db.query<{ id: number }, [string]>("SELECT id FROM rows WHERE spool_id = ?");
-    return lookup.get(primary)?.id ?? (legacy === undefined ? undefined : lookup.get(legacy)?.id);
+    const id = lookup.get(primary)?.id;
+    if (id !== undefined || legacy === undefined) return id;
+    // A filename is only a hint. Check the entire stored payload before retiring the queued line.
+    const match = this.db.query(`SELECT id FROM rows WHERE spool_id = ? AND at = ? AND project = ? AND agent = ?
+      AND event = ? AND tool IS ? AND paths = ? AND status IS ? AND excerpt = ? AND bytes = ? AND session IS ? AND subagent IS ?`)
+      .get(legacy, row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status,
+        row.excerpt, row.bytes, row.session ?? null, row.subagent ? 1 : null) as { id: number } | null;
+    return match?.id;
   }
 
   /** The row insert shared by append, drain and the legacy migration; with a spool id the insert is idempotent. */
   private insertRow(row: NormalizedCapture, spoolId: string | null, legacySpoolId?: string): number | undefined {
     // bun:sqlite's run().changes is not reliable for an ignored insert inside a transaction (FTS triggers confuse
     // it), so the replay check is a plain indexed lookup, never the statement's change count.
-    if (spoolId !== null && this.findSpoolRow(spoolId, legacySpoolId) !== undefined) return undefined;
+    if (spoolId !== null && this.findSpoolRow(row, spoolId, legacySpoolId) !== undefined) return undefined;
     try {
       const id = Number(this.db.query("INSERT INTO rows (at, project, agent, event, tool, paths, status, excerpt, bytes, spool_id, session, subagent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status, row.excerpt, row.bytes, spoolId, row.session ?? null, row.subagent ? 1 : null).lastInsertRowid);
