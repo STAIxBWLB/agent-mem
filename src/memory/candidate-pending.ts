@@ -41,7 +41,7 @@ const mark = (path: string): FileMark => {
 };
 const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-/** A `-shm` may take the read marks a recovered WAL index writes (owner decision of 2026-12-18) and nothing else: its times move, its device, inode and size do not. */
+/** A `-shm` may take the WAL-index contents a read writes inside it, held by a connection or left behind by one (owner decision of 2026-12-18), and nothing else: its times move, its device, inode and size do not. */
 const sameShmMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size;
 function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
@@ -59,15 +59,16 @@ function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: File
  *     VFS in exclusive locking mode and builds the WAL index in heap memory, never opening, growing or truncating a `-shm`. It
  *     marks the log persistent (`SQLITE_FCNTL_PERSIST_WAL`, a nonzero result is unavailable), because on Linux closing the only
  *     connection to a log that holds no committed frame deletes that log (measured, #723 #1);
- *   - a non-empty `-shm`: a connection has attached, and it may be this process's own store. Closing any descriptor for the
- *     database in this process drops that store's POSIX record locks on Linux (measured, #723 #2), so the read takes the
- *     default unix VFS, which defers that close, and reads through the `-shm`. SQLite may rewrite WAL-index read marks inside
- *     the `-shm` it found: the owner decision of 2026-12-18 allows that, and measured, they change no size, inode or file.
+ *   - a non-empty `-shm`: a connection has attached, or one left it behind, and it may be this process's own store. Closing any
+ *     descriptor for the database in this process drops that store's POSIX record locks on Linux (measured, #723 #2), so the read
+ *     takes the default unix VFS, which defers that close, and reads through the `-shm`. SQLite may write WAL-index contents into
+ *     the `-shm` it finds: read marks, and the header and hash tables when it recovers a stale index. The owner decision of
+ *     2026-12-18 allows that in both the held and the left-behind state; measured, it changes no size, inode or file.
  * The schema read is what keeps a log that a writer removes inside the read from being reopened: without it, the first WAL read
  * after the unlink recreates an empty `-wal` (and, through a `-shm`, a 32768-byte one), as measured on Linux (#723 #3).
  * Both forms take the evidence again after the query: a change to the database, `-wal` or `-journal` in dev, inode, size, mtime or
  * ctime, a change to the `-shm`'s dev, inode or size, or a sidecar that was absent and is now present, makes the read unavailable
- * instead of stale or torn. A `-shm`'s times may move: that is a recovered WAL index writing its read marks.
+ * instead of stale or torn. A `-shm`'s times may move: that is SQLite writing the WAL index inside it.
  * The directory is resolved through `realPath`, so a linked memory home reads like its target, and SQLITE_OPEN_NOFOLLOW guards
  * only the database name itself. Exported for the mid-read writer tests.
  */

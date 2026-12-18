@@ -64,8 +64,10 @@ function snapshot(root: string): string[] {
     out.push(`${shown || "."} dir ${own.mtimeNs} ${own.ctimeNs}`);
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name), stat = lstatSync(path, { bigint: true });
-      // A read that meets an existing non-empty -shm may write WAL-index read marks into it, which the owner decision of 2026-12-18
-      // allows: its presence, mode, size and inode stay fixed, its times (and only its) may move. The live-store cases assert them.
+      // A read that meets an existing non-empty -shm, held by a connection or left behind by one, may write WAL-index contents into
+      // it: read marks and, when SQLite recovers a stale index, its header and hash tables. The owner decision of 2026-12-18 allows
+      // it, and requires the presence, mode, size and inode to stay fixed while the times (and only its) may move. The live-store
+      // cases assert them.
       if (name.endsWith("-shm")) out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.ino}`);
       else if (stat.isDirectory()) walk(path, path.slice(root.length));
       else out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`);
