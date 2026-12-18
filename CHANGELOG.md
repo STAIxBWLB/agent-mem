@@ -13,6 +13,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - A Recap, Compact, Title or Record staged under different cwd, scope or root envelopes now stores one capture row, so duplicates no longer crowd the SessionStart summary scan. Replaying an unacknowledged claim or rereading a replaced transcript also reuses a matching pre-upgrade row. A summary stored or queued before the upgrade can still appear twice if its old spool line drains late, its cwd, scope or root changes, or a busy database queues a replay with only the new receipt. Tool-event receipts and existing duplicates are unchanged. Refs #1014, #1027.
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.
 - A SessionStart whose deadline expires after the metadata reads still reports its `spool_full` drop in the `runHook` receipt and the hook metric (`captureDrops`). Refs #1017.
+- `amem status` and `amem status --json` no longer create, truncate or rebuild `candidates.db-wal` or `candidates.db-shm`, and they write no temporary copies. A store without WAL frames is read immutably. A store with WAL frames, live or left behind, is read without attaching to `-shm`, so committed rows still count. Status reports pending as unavailable for a hot journal, a dangling `candidates.db` link, a failed lookup or a store that changes during the read. The SessionStart brief omits the line in those cases. Refs #1026.
 
 ### Changed
 

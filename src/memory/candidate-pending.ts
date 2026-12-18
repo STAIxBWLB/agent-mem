@@ -1,9 +1,11 @@
-import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { constants, Database } from "bun:sqlite";
+import { existsSync, lstatSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { realPath } from "./platform.ts";
 
 /**
- * F7 (agent-mem#40): pending-review visibility. This leaf imports only `bun:sqlite` and node built-ins, so the SessionStart hook can read it without loading the
+ * F7 (agent-mem#40): pending-review visibility. This leaf imports only `bun:sqlite`, node built-ins and the built-in-only `platform.ts`, so the SessionStart hook can read it without loading the
  * candidate store (no create, no prune, no schema change on that path).
  *
  * AC4, "no candidate expires without having been shown": a candidate's age expiry (30 days from creation) only deletes it once it was SHOWN, and not before a grace period after
@@ -31,23 +33,50 @@ export interface PendingSummary {
 }
 export const EMPTY_PENDING: PendingSummary = { count: 0, oldestExpiresInDays: null, dueWithin7Days: 0, unshown: 0 };
 
+type FileMark = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null | "other";
+const mark = (path: string): FileMark => {
+  const stat = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (!stat) return null;
+  return stat.isFile() ? { dev: stat.dev, ino: stat.ino, size: stat.size, mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs } : "other";
+};
+const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
+  && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
+  return { db: mark(file), wal: mark(file + "-wal"), shm: mark(file + "-shm"), journal: mark(file + "-journal") };
+}
+
 /**
- * Open the sidecar read-only. A WAL database whose `-wal` and `-shm` files are gone (a truncating checkpoint, a copy) cannot be opened read-only, so the fallback is an immutable
- * open: it writes nothing and creates nothing, at the price of not seeing a write another process has not checkpointed yet, which a count line can live with. Undefined when
- * neither opens (a missing or unreadable file).
+ * #1026: read the sidecar without creating, deleting, truncating or attaching to any file in the memory home, and without temporary files. Decided from lstat evidence:
+ * - a `-journal` (hot rollback journal) or a non-regular database or sidecar: unavailable;
+ * - no `-wal` frames (checkpointed): an `immutable=1` open, which creates nothing and takes no lock;
+ * - a `-wal` with frames, with or without `-shm`, live writer or not: a `mode=ro` open on SQLite's lock-free `unix-none` VFS in
+ *   exclusive locking mode. SQLite then builds the WAL index in heap memory from the `-wal` and never opens, truncates or rebuilds
+ *   `-shm`. A plain read-only open is never used: it attaches to `-shm` (truncating a quiescent one) and, if the last writer closes
+ *   first, recreates `-wal`/`-shm`. The file descriptors stay inside SQLite's unix VFS, which defers their close while this process
+ *   holds POSIX locks through another connection, so an open `CandidateStore` in the same process keeps its locks.
+ * Both forms take the evidence (dev, inode, size, mtime, ctime) again after the query: any change to the database, `-wal` or
+ * `-journal` makes the read unavailable instead of stale or torn. The immutable form also requires `-shm` unchanged; the WAL form
+ * does not, because a live writer's own readers update it. The directory is resolved through `realPath`, so a linked memory home
+ * reads like its target, and SQLITE_OPEN_NOFOLLOW guards only the database name itself. Exported for the mid-read writer tests.
  */
-function openReadOnly(file: string): Database | undefined {
-  // A construction that succeeds can still fail at its first read (no -wal or -shm to attach to), so each form is proven with a real query before it is returned.
-  const forms: (() => Database)[] = [
-    () => new Database(file, { readonly: true }),
-    () => new Database(`file:${encodeURI(file).replace(/\?/g, "%3F").replace(/#/g, "%23")}?immutable=1`, { readonly: true } as ConstructorParameters<typeof Database>[1]),
-  ];
-  for (const open of forms) {
-    let db: Database | undefined;
-    try { db = open(); db.query("SELECT 1 FROM sqlite_master LIMIT 1").get(); return db; }
-    catch { try { db?.close(); } catch { /* nothing to close */ } }
-  }
-  return undefined;
+export function readCandidates<T>(path: string, read: (db: Database) => T): { ok: true; value: T } | { ok: false } {
+  let db: Database | undefined;
+  try {
+    const file = join(realPath(dirname(path)), basename(path));
+    const before = sidecarEvidence(file);
+    if (before.db === null || before.db === "other" || before.journal !== null || before.wal === "other" || before.shm === "other") return { ok: false };
+    const frames = before.wal !== null && before.wal.size > 0n;
+    const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
+    // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
+    db = new Database(pathToFileURL(file).href + (frames ? "?mode=ro&vfs=unix-none" : "?immutable=1"), flags);
+    if (frames) db.run("PRAGMA locking_mode = EXCLUSIVE");
+    const value = read(db);
+    db.close(); db = undefined;
+    const after = sidecarEvidence(file);
+    if (!sameMark(before.db, after.db) || !sameMark(before.wal, after.wal) || !sameMark(before.journal, after.journal) || !frames && !sameMark(before.shm, after.shm)) return { ok: false };
+    return { ok: true, value };
+  } catch { return { ok: false }; }
+  finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
 /** The first-shown column, added in place: an old database gets it when a `CandidateStore` opens, a reader treats its absence as "never shown". */
@@ -70,18 +99,17 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
 export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict: true, onExpiry: (at: number) => void): PendingSummary | null;
 export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict?: true, onExpiry?: (at: number) => void): PendingSummary | null {
   const file = join(base, "candidates.db");
-  if (!existsSync(file)) return EMPTY_PENDING;
   const unreadable = strict ? null : EMPTY_PENDING;
-  let db: Database | undefined;
-  try {
-    db = openReadOnly(file);
-    if (!db) return unreadable;
-    db.run("PRAGMA busy_timeout = 0");
+  // lstat, not existsSync: a dangling link is an entry that cannot be read, not an absent store. Only true absence is zero;
+  // any other lookup failure (EACCES, EIO) is the unavailable fallback, never a thrown status.
+  try { if (!lstatSync(file, { throwIfNoEntry: false })) return EMPTY_PENDING; } catch { return unreadable; }
+  type Read = { summary: PendingSummary; bound?: number };
+  const result = readCandidates(file, (db): Read => {
     const shown = hasShownColumn(db);
     const where = projects === undefined ? "" : " AND project IN (SELECT value FROM json_each(?))";
     const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"} FROM candidates WHERE status IN ('pending', 'accepting')${where}`)
       .all(...(projects === undefined ? [] : [JSON.stringify(projects)])) as { at: number; shown_at: number | null }[];
-    if (!rows.length) return EMPTY_PENDING;
+    if (!rows.length) return { summary: EMPTY_PENDING };
     let soonest = Infinity, due = 0, unshown = 0;
     for (const row of rows) {
       const at = expiresAt(row.at, row.shown_at, now);
@@ -90,10 +118,13 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
       if (row.shown_at === null) unshown++;
     }
     const oldestExpiresInDays = Math.max(0, Math.ceil((soonest - now) / DAY_MS));
-    if (oldestExpiresInDays > 0) onExpiry?.(soonest - (oldestExpiresInDays - 1) * DAY_MS);
-    return { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown };
-  } catch { return unreadable; }   // fail open: a locked or unreadable sidecar costs the brief this line, never the brief
-  finally { try { db?.close(); } catch { /* nothing to close */ } }
+    return { summary: { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown }, ...(oldestExpiresInDays > 0 ? { bound: soonest - (oldestExpiresInDays - 1) * DAY_MS } : {}) };
+  });
+  // fail open: a locked or unreadable sidecar costs the brief this line, never the brief
+  if (!result.ok) return unreadable;
+  // Only a read whose file evidence held reaches the expiry cache (#1026).
+  if (result.value.bound !== undefined) { try { onExpiry?.(result.value.bound); } catch { return unreadable; } }
+  return result.value.summary;
 }
 
 /** The one brief line. Numbers only, so it can carry no private text. */
