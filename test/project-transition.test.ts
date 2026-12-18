@@ -319,3 +319,14 @@ test("#1048: a transition's previous key reads in an allowed marked doctor's tex
   }
   expect(await f.cli("doctor")).toContain(`was ${before}`);              // the policy screens a marked read only
 });
+
+// #1048: the previous key's count is the catalog's, so a note whose deadline passed is not counted: a key holding only
+// that one reads 0 rather than 1.
+test("#1048: a previous key whose only note expired counts 0, not 1", async () => {
+  const f = fixture(), before = f.project, at = Date.now() - 30 * 24 * 3600_000;
+  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true, now: () => at });
+  try { store.note({ op: "note", project: before, scope: "project", tier: "short", kind: "contract", text: "#1048 expired before the transition", peer: "person", source: "person", about: [] }); } finally { store.close(); }
+  await f.start();                                                       // the first sight records the pre-remote key
+  f.git("remote", "add", "origin", "https://github.com/fixture/expired-1048.git");
+  expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBe(0);
+});
