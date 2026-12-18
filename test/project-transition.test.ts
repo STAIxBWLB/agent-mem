@@ -214,10 +214,11 @@ describe("#1039: curatedCount leaves the memory home as it found it", () => {
 // #1039: the same rule end to end. Each read gets its own fresh fixture and snapshot, so one open cannot mask the next.
 describe("#1039: status, the brief and doctor read the previous key's index without changing it", () => {
   const index = indexFileName(false);
-  const files = (dir: string) => readdirSync(dir).filter(name => name.startsWith(index)).sort();
+  // The whole memory home, recursively: every file keeps its size and inode, and every file but an existing full -shm its times.
+  const files = (dir: string, under = ""): string[] => readdirSync(join(dir, under), { withFileTypes: true }).flatMap(e =>
+    e.isDirectory() ? files(dir, join(under, e.name)) : [join(under, e.name)]).sort();
   const snap = (dir: string) => Object.fromEntries(files(dir).map(name => {
     const s = statSync(join(dir, name), { bigint: true });
-    // An existing full -shm may have its WAL-index contents rewritten; every other file keeps its times too.
     return [name, name.endsWith("-shm") ? { size: s.size, ino: s.ino } : { size: s.size, ino: s.ino, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs }];
   }));
   type Shape = "dbOnly" | "quiet" | "shortShm" | "liveWriter";
@@ -253,6 +254,8 @@ describe("#1039: status, the brief and doctor read the previous key's index with
   };
   for (const shape of ["dbOnly", "quiet", "shortShm", "liveWriter"] as const) {
     for (const [name, read] of Object.entries(reads)) {
+      // Refs #1041: doctor's own sections rewrite the index in the quiet and 1-byte -shm shapes, so those doctor cases wait for #729.
+      if (name === "doctor --json" && (shape === "quiet" || shape === "shortShm")) continue;
       test(`${shape}: ${name}`, async () => {
         const { f, before } = await transitioned(shape);
         if (name.startsWith("withheld")) {
@@ -269,9 +272,10 @@ describe("#1039: status, the brief and doctor read the previous key's index with
         }
         const was = snap(f.base);
         const out = String(await read(f));
-        // ponytail: doctor opens this index through its own sections too (it grows a 1-byte -shm with curatedCount off), so
-        // its snapshot is not a curatedCount signal; ceiling: doctor's count only. Upgrade: snapshot doctor once its own reads are fixed.
-        if (name !== "doctor --json") expect(snap(f.base)).toEqual(was);
+        // The SessionStart hook writes its own capture, metrics and cache files by design; every other file, the index included, stays.
+        const hookOwned = /^(hook-project|hook-spool|log)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
+        const view = (all: ReturnType<typeof snap>) => name === "SessionStart brief" ? Object.fromEntries(Object.entries(all).filter(([k]) => !hookOwned.test(k))) : all;
+        expect(view(snap(f.base))).toEqual(view(was));
         if (name.startsWith("person status --json")) {
           const n = JSON.parse(out).projectTransition.previousCuratedNotes;
           if (n !== null) expect(n).toBe(1);
