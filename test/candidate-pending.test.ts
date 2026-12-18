@@ -136,7 +136,7 @@ test("#1026 a committed row in a live WAL is counted and the writer's files keep
     expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
     const before = snapshot(base);
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
-    expect(snapshot(base)).toEqual(before);   // the -shm included: the read never attaches to it
+    expect(snapshot(base)).toEqual(before);   // the -shm included: read marks may move inside it, its size, inode and mtime may not
   } finally { store.close(); }
 });
 
@@ -323,7 +323,9 @@ test("#723 #2: the store's own read lock survives both read paths and is release
   const store = new CandidateStore({ memoryDir: base, now: () => now });
   try {
     store.put({ project: "p", kind: "memory", text: "Public lock WAL fixture" }, "public");
-    expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
+    const wal0 = lstatSync(file + "-wal", { bigint: true }), shm0 = lstatSync(file + "-shm", { bigint: true }), files0 = snapshot(base);
+    expect(wal0.size).toBeGreaterThan(0n);
+    expect(shm0.size, "the live store's -shm is non-empty, so the reads meet the shared hand").toBeGreaterThan(0n);
     const idle = lockProbe(file), open: string[] = [];
     expect(idle, "the store's connection holds this process's lock on the database").toMatch(/^held \d+ \d+$/);
     expect(idle.split(" ")[2], "that lock is this process's own").toBe(String(process.pid));
@@ -333,6 +335,10 @@ test("#723 #2: the store's own read lock survives both read paths and is release
     expect(lockProbe(file), "the read's close released the store's own lock").toBe(idle);
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
     expect(lockProbe(file), "the status read's close released the store's own lock").toBe(idle);
+    const wal1 = lstatSync(file + "-wal", { bigint: true }), shm1 = lstatSync(file + "-shm", { bigint: true });
+    expect(`${shm1.dev}/${shm1.ino}/${shm1.size}`, "a read replaced or resized the shared -shm").toBe(`${shm0.dev}/${shm0.ino}/${shm0.size}`);
+    expect(`${wal1.dev}/${wal1.ino}/${wal1.size}`, "a read touched the writer's -wal").toBe(`${wal0.dev}/${wal0.ino}/${wal0.size}`);
+    expect(snapshot(base), "a read created, deleted or replaced a file in the memory home").toEqual(files0);
   } finally { store.close(); }
   expect(lockProbe(file), "the store's close released the lock its connection held").toBe("free");
   const other = home(), second = join(other, "candidates.db");
