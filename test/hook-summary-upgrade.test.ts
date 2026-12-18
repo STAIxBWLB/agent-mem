@@ -3,10 +3,12 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { hookCaptureScope, stageHookCapture } from "../src/hook-spool.ts";
+import { drainHookCaptures, hookCaptureScope, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
 import { applyHookSpoolReplay, claimFor, planHookSpoolReplay } from "../src/hook-spool-replay.ts";
 import { scanHookTranscriptTail } from "../src/hook-transcript.ts";
+import { ingestTranscript } from "../src/ingest.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { legacySummaryReceipt } from "../src/memory/capture-input.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 const home = process.env.HOME;
@@ -39,7 +41,7 @@ function fixture() {
       const counts = db.query("SELECT sum(bytes) AS total, (SELECT value FROM meta WHERE key = 'bytes') AS tracked FROM rows").get() as { total: number; tracked: string };
       expect(Number(counts.tracked)).toBe(counts.total);
       // A real automatic drain also captures its triggering Stop.
-      return db.query("SELECT * FROM rows WHERE event <> 'Stop' ORDER BY id").all() as { id: number; spool_id: string }[];
+      return db.query("SELECT * FROM rows WHERE event <> 'Stop' ORDER BY id").all() as { id: number; spool_id: string; event: string }[];
     } finally { db.close(); }
   }
   function automatic() {
@@ -47,7 +49,19 @@ function fixture() {
     expect(result.exitCode, result.stderr.toString()).toBe(0);
     expect(pending()).toEqual([]);
   }
-  return { ...f, dir, spool, pending, rows, automatic };
+  const segments = join(dir, "spool");
+  function seedOld(lines: string[]) {
+    const writer = new CaptureStore({ memoryDir: base, project });
+    try {
+      mkdirSync(segments, { recursive: true, mode: 0o700 });
+      for (const line of lines) writeFileSync(join(segments, `spool-${hash(line)}.jsonl`), line + "\n", { mode: 0o600 });
+      expect(writer.drain()).toEqual({ drained: lines.length, skipped: 0 });
+    } finally { writer.close(); }
+    const before = rows();
+    expect(before.map(row => row.spool_id).sort()).toEqual(lines.map(hash).sort());
+    return before;
+  }
+  return { ...f, dir, spool, pending, rows, automatic, segments, seedOld };
 }
 
 function summaries(f: ReturnType<typeof fixture>, replacement = false) {
@@ -73,18 +87,7 @@ function summaries(f: ReturnType<typeof fixture>, replacement = false) {
   add("Record", content, { type: "assistant", message: { id: "turn", role: "assistant", content } });
   // The cursor remembers the last title across replacement. Force both titles to publish again.
   if (replacement) add("Title", "final title", { type: "ai-title", aiTitle: "final title" });
-  function seed() {
-    const store = new CaptureStore({ memoryDir: base, project });
-    try {
-      const spool = join(f.dir, "spool");
-      mkdirSync(spool, { recursive: true, mode: 0o700 });
-      for (const { line } of records) writeFileSync(join(spool, `spool-${hash(line)}.jsonl`), line + "\n", { mode: 0o600 });
-      expect(store.drain()).toEqual({ drained: records.length, skipped: 0 });
-    } finally { store.close(); }
-    const before = f.rows();
-    expect(before.map(row => row.spool_id).sort()).toEqual(records.map(r => hash(r.line)).sort());
-    return before;
-  }
+  const seed = () => f.seedOld(records.map(r => r.line));
   return { records, transcript, seed };
 }
 
@@ -141,4 +144,108 @@ test("#1027 tool publication and replay still use the whole-record receipt", asy
   const plan = await planHookSpoolReplay({ base: f.base });
   expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 1, retired: 1 });
   expect(f.rows().map(row => row.spool_id)).toEqual([hash(oldLine(f.project, envelope))]);
+});
+
+test.each(["open", "append"])("#1027 contention during %s queues a summary that drains to the original row", async phase => {
+  const f = fixture(), { name, envelope, line } = summaries(f).records[1]!;
+  const before = f.seedOld([line]);
+  writeFileSync(join(f.spool, name), envelope, { mode: 0o600 });
+  const options = { memoryDir: f.base, project: f.project, busyTimeoutMs: 0 };
+  const holder = new Database(join(f.dir, "capture.db"));
+  try {
+    // Make the constructor need a schema write even on this already populated fixture.
+    if (phase === "open") holder.run("DROP INDEX rows_at");
+    holder.run("BEGIN IMMEDIATE");
+    const writer = new CaptureStore(options);
+    const drain = spyOn(writer, "drain");
+    try {
+      const result = await drainHookCaptures(f, (input, _, opts) => writer.append(input, opts));
+      expect(result.captured).toEqual([name]);
+      expect(drain).toHaveBeenCalledTimes(phase === "open" ? 0 : 1);
+      expect(f.pending()).toEqual([]);
+    } finally { drain.mockRestore(); writer.close(); }
+  } finally { if (holder.inTransaction) holder.run("ROLLBACK"); holder.close(); }
+
+  const files = readdirSync(f.segments).filter(n => n.startsWith("spool-"));
+  expect(files).toHaveLength(1);
+  const queued = files[0]!, file = join(f.segments, queued);
+  const body = readFileSync(file, "utf8");
+  const { format, nonce } = JSON.parse(envelope);
+  expect(body).toBe(JSON.stringify({ ...JSON.parse(line), nonce: hash(JSON.stringify([format, nonce])) }) + "\n");
+  expect(queued + body).not.toContain(hash(envelope));
+  if (phase === "open") renameSync(file, file + ".offset-0.draining-abcdef");
+  const reader = new CaptureStore(options);
+  try {
+    const result = reader.drain();
+    expect(f.rows()).toEqual(before);
+    expect(result).toEqual({ drained: 0, skipped: 0 });
+    expect(readdirSync(f.segments).filter(n => n.startsWith("spool-"))).toEqual([]);
+    expect(queued).toMatch(/^spool-[0-9a-f]{13}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{24}-01-[0-9a-f]{64}\.jsonl$/);
+    expect(queued.endsWith("-01-" + before[0]!.spool_id + ".jsonl")).toBe(true);
+  } finally { reader.close(); }
+});
+
+test("#1027 a legacy filename hint applies only to an exact single-line segment and an identical stored row", () => {
+  const f = fixture(), { line } = summaries(f).records[1]!;
+  const before = f.seedOld([line]);
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const token = "0000000000001-00000002-00000003-" + "4".repeat(24);
+  const stem = token + "-01-" + hash(line);
+  const original = JSON.parse(line);
+  const keys = [hash(line)];
+  // Give each negative control a distinct primary receipt. A misapplied fallback loses that row.
+  function primary(name: string, changes: object = {}, prefix = "", suffix = "", claim = "") {
+    const body = JSON.stringify({ ...original, ...changes, nonce: hash(String(keys.length)) });
+    const segment = join(f.segments, "spool-" + name + ".jsonl" + claim);
+    writeFileSync(segment, prefix + body + "\n" + suffix, { mode: 0o600 });
+    expect(store.drain()).toEqual({ drained: 1, skipped: 0 });
+    keys.push(hash(body));
+  }
+  try {
+    primary(stem.slice(1));
+    primary(token + "-02-" + hash(line));
+    primary(token + "-01-" + hash(line).slice(1));
+    primary(stem, {}, "", "\n");
+    primary(stem, {}, line + "\n");
+    primary(stem, {}, line + "\n", "", ".offset-" + Buffer.byteLength(line + "\n"));
+    primary(token + "-01-" + hash("missing row"));
+    for (const change of [
+      { at: "2025-01-01T00:00:00.000Z" }, { project: "different" }, { agent: "other" },
+      { event: "Title" }, { tool: "Read" }, { paths: ["different.ts"] }, { status: "ok" },
+      { excerpt: "other recap" }, { bytes: original.bytes + 1 }, { session: "f".repeat(16) }, { subagent: true },
+    ]) primary(stem, change);
+    const rows = f.rows();
+    expect(rows[0]).toEqual(before[0]);
+    expect(rows.map(row => row.spool_id)).toEqual(keys);
+  } finally { store.close(); }
+});
+
+test("#1027 ingestTranscript stages a format-4 Record and counts the old row as a duplicate", async () => {
+  const f = fixture(), at = new Date().toISOString(), file = join(f.root, "native.jsonl");
+  const text = "amem: finding | src/a.ts | saved record", id = "turn-1";
+  const key = hash("amem-session\0codex:" + sessionId).slice(0, 16);
+  const turn = hash(["codex", key, id].join("\n"));
+  const staged = await stageTranscriptCapture({ agent: "codex", event: "Record", at, session: key, paths: ["src/a.ts"], excerpt: text }, f, turn);
+  expect(staged!.name).toStartWith("hook-v4-");
+  const claim = join(f.spool, staged!.name);
+  const before = f.seedOld([oldLine(f.project, readFileSync(claim, "utf8"))]);
+  unlinkSync(claim); // A fresh publication must discover the duplicate in capture.db.
+  const header = { type: "session_meta", timestamp: at, payload: { id: sessionId, cwd: f.cwd, source: "cli" } };
+  const message = { type: "response_item", timestamp: at, payload: { type: "message", id, role: "assistant", phase: "final_answer", content: [{ type: "output_text", text }] } };
+  writeFileSync(file, JSON.stringify(header) + "\n" + JSON.stringify(message) + "\n");
+  const receipt = await ingestTranscript("codex", { cwd: f.cwd, base: f.base, files: [file] });
+  expect(receipt).toMatchObject({ errors: 0, records: { found: 1, staged: 0, duplicatesSkipped: 1 } });
+  expect(f.pending()).toEqual([]);
+  expect(f.rows().filter(row => row.event === "Record")).toEqual(before);
+});
+
+test("#1027 invalid legacy receipt combinations name the cause before writing", () => {
+  const f = fixture(), store = new CaptureStore({ memoryDir: f.base, project: f.project });
+  const input = { at: new Date().toISOString(), project: f.project, agent: "claude", event: "Recap" };
+  const legacy = { [legacySummaryReceipt]: hash("legacy"), receipt: undefined };
+  try {
+    expect(() => store.append(input, legacy)).toThrow("legacy summary receipt requires a primary receipt");
+    expect(() => store.append({ ...input, event: "PostToolUse" }, { ...legacy, receipt: hash("primary") })).toThrow("only for transcript summaries");
+    expect(store.rows()).toEqual([]);
+  } finally { store.close(); }
 });
