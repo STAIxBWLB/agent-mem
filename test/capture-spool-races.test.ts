@@ -80,7 +80,8 @@ test("two contended subprocess writers and two drainers retain identical events 
     f.lock.run("ROLLBACK");
     const drainers = [child(f.root, "recover", "one"), child(f.root, "recover", "two")];
     expect(await Promise.all(drainers.map(proc => proc.exited))).toEqual([0, 0]);
-    f.store.drain();
+    // #1046: two published segments may need a second call once the first passes drain's 25 ms budget.
+    for (let call = 0; call < 4 && f.store.rows().length < 2; call++) f.store.drain();
     expect(f.store.rows().map(row => row.excerpt)).toEqual(["open writer row", "open writer row"]);
     expect(f.store.drain()).toEqual({ drained: 0, skipped: 0 });
   } finally { if (f.lock.inTransaction) f.lock.run("ROLLBACK"); f.lock.close(); f.store.close(); }
