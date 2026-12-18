@@ -1,5 +1,7 @@
-import { afterEach, expect, test } from "bun:test";
-import { chmodSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { recordContextData } from "../src/hook-record.ts";
@@ -8,7 +10,8 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { observeRoot, projectTransition, readRootBindings, rootHash, rootsLogPath, ROOTS_FILE } from "../src/memory/roots.ts";
+import { indexFileName } from "../src/memory/index-file.ts";
+import { curatedCount, observeRoot, projectTransition, readRootBindings, rootHash, rootsLogPath, ROOTS_FILE } from "../src/memory/roots.ts";
 
 // #581: a working root that resolves to a different project key gets a notice, never a stop.
 const clean: (() => void)[] = [];
@@ -155,4 +158,41 @@ test("an inherited GIT_DIR never yields a false transition, and keep-separate re
     expect(readRootBindings(f.base).get(rootHash(f.cwd))).toMatchObject({ op: "keep", key: "github.com/fixture/isolated" });
   } finally { if (saved === undefined) delete process.env.GIT_DIR; else process.env.GIT_DIR = saved; }
   expect(await f.brief()).not.toContain("project key changed");
+});
+
+// #1039: counting the previous key's curated notes is a read of the memory home. It never creates, deletes or resizes
+// a file there; WAL-index contents inside an existing full -shm may change. The count is right or null, never stale.
+describe("#1039: curatedCount leaves the memory home as it found it", () => {
+  const snap = (dir: string) => Object.fromEntries(readdirSync(dir).sort().map(name => {
+    const s = statSync(join(dir, name), { bigint: true });
+    return [name, { size: s.size, ino: s.ino }];
+  }));
+  function shape(kind: "dbOnly" | "walFrames" | "walAndShm" | "shortShm") {
+    const src = mkdtempSync(join(tmpdir(), "amem-1039-src-")), home = mkdtempSync(join(tmpdir(), "amem-1039-home-"));
+    clean.push(() => { rmSync(src, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
+    const name = indexFileName(false), file = join(src, name);
+    const db = new Database(file);
+    db.run("PRAGMA journal_mode = WAL");
+    db.run("CREATE TABLE entries(scope TEXT, project TEXT)");
+    for (let i = 0; i < 3; i++) db.run("INSERT INTO entries VALUES ('project', 'k')");
+    if (kind === "dbOnly") { db.close(); for (const s of ["-wal", "-shm"]) rmSync(file + s, { force: true }); copyFileSync(file, join(home, name)); return { home, committed: 3 }; }
+    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.run("PRAGMA wal_autocheckpoint = 0");
+    db.run("INSERT INTO entries VALUES ('project', 'k')");                  // a committed frame left in the WAL
+    copyFileSync(file, join(home, name)); copyFileSync(file + "-wal", join(home, name + "-wal"));
+    if (kind === "walAndShm") copyFileSync(file + "-shm", join(home, name + "-shm"));
+    if (kind === "shortShm") writeFileSync(join(home, name + "-shm"), readFileSync(file + "-shm").subarray(0, 1));
+    db.close();
+    return { home, committed: 4 };
+  }
+  for (const kind of ["dbOnly", "walFrames", "walAndShm", "shortShm"] as const) {
+    test(`${kind}: no file is created, removed, resized or replaced, and the count is right or null`, () => {
+      const { home, committed } = shape(kind);
+      const before = snap(home);
+      const n = curatedCount(home, "k", () => home);
+      expect(snap(home)).toEqual(before);
+      if (n !== null) expect(n).toBe(committed);
+      if (kind === "dbOnly") expect(n).toBe(3);                            // a checkpointed index always counts
+    });
+  }
 });
