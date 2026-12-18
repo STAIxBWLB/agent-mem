@@ -148,7 +148,7 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   const file = join(source.dir, indexFileName(source.foreign));
   try {
     const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    if (pending && pending.size > 0) return "unavailable";
+    if (pending && pending.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";   // #1039: a hot journal
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
     let count: number;

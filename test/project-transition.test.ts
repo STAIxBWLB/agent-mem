@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { recordContextData } from "../src/hook-record.ts";
@@ -9,9 +7,10 @@ import { runHook } from "../src/hooks.ts";
 import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import { migrate } from "../src/memory/migrate.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
-import { curatedCount, observeRoot, projectTransition, readRootBindings, rootHash, rootsLogPath, ROOTS_FILE } from "../src/memory/roots.ts";
+import { observeRoot, projectTransition, readRootBindings, rootHash, rootsLogPath, ROOTS_FILE } from "../src/memory/roots.ts";
 
 // #581: a working root that resolves to a different project key gets a notice, never a stop.
 const clean: (() => void)[] = [];
@@ -160,60 +159,9 @@ test("an inherited GIT_DIR never yields a false transition, and keep-separate re
   expect(await f.brief()).not.toContain("project key changed");
 });
 
-// #1039: counting the previous key's curated notes is a read of the memory home. It never creates, deletes or resizes
-// a file there; WAL-index contents inside an existing full -shm may change. The count is right or null, never stale.
-describe("#1039: curatedCount leaves the memory home as it found it", () => {
-  const snap = (dir: string) => Object.fromEntries(readdirSync(dir).sort().map(name => {
-    const s = statSync(join(dir, name), { bigint: true });
-    return [name, { size: s.size, ino: s.ino }];
-  }));
-  function shape(kind: "dbOnly" | "walFrames" | "walAndShm" | "shortShm") {
-    const src = mkdtempSync(join(tmpdir(), "amem-1039-src-")), home = mkdtempSync(join(tmpdir(), "amem-1039-home-"));
-    clean.push(() => { rmSync(src, { recursive: true, force: true }); rmSync(home, { recursive: true, force: true }); });
-    const name = indexFileName(false), file = join(src, name);
-    const db = new Database(file);
-    db.run("PRAGMA journal_mode = WAL");
-    db.run("CREATE TABLE entries(scope TEXT, project TEXT)");
-    for (let i = 0; i < 3; i++) db.run("INSERT INTO entries VALUES ('project', 'k')");
-    if (kind === "dbOnly") { db.close(); for (const s of ["-wal", "-shm"]) rmSync(file + s, { force: true }); copyFileSync(file, join(home, name)); return { home, committed: 3 }; }
-    db.run("PRAGMA wal_checkpoint(TRUNCATE)");
-    db.run("PRAGMA wal_autocheckpoint = 0");
-    db.run("INSERT INTO entries VALUES ('project', 'k')");                  // a committed frame left in the WAL
-    copyFileSync(file, join(home, name)); copyFileSync(file + "-wal", join(home, name + "-wal"));
-    if (kind === "walAndShm") copyFileSync(file + "-shm", join(home, name + "-shm"));
-    if (kind === "shortShm") writeFileSync(join(home, name + "-shm"), readFileSync(file + "-shm").subarray(0, 1));
-    db.close();
-    return { home, committed: 4 };
-  }
-  for (const kind of ["dbOnly", "walFrames", "walAndShm", "shortShm"] as const) {
-    test(`${kind}: no file is created, removed, resized or replaced, and the count is right or null`, () => {
-      const { home, committed } = shape(kind);
-      const before = snap(home);
-      const n = curatedCount(home, "k", () => home);
-      expect(snap(home)).toEqual(before);
-      if (n !== null) expect(n).toBe(committed);
-      // The control: an ordinary read of a separate, equivalent home, so it cannot create sidecars in the measured one.
-      const control = shape(kind).home, db = new Database(join(control, indexFileName(false)));   // read-only fails on macOS without -shm
-      try { if (n !== null) expect(n).toBe((db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = 'k'").get() as { n: number }).n); } finally { db.close(); }
-      if (kind === "dbOnly") expect(n).toBe(3);                            // a checkpointed index always counts
-    });
-  }
-  test("a -journal, a zero-size index or a non-regular -wal gives null and leaves every file as it was", () => {
-    for (const damage of ["journal", "empty", "walDir"] as const) {
-      const { home } = shape("dbOnly"), file = join(home, indexFileName(false));
-      if (damage === "journal") writeFileSync(file + "-journal", "");
-      if (damage === "empty") writeFileSync(file, "");
-      if (damage === "walDir") mkdirSync(file + "-wal");
-      const before = snap(home);
-      expect(curatedCount(home, "k", () => home)).toBeNull();
-      expect(snap(home)).toEqual(before);
-    }
-  });
-});
-
-// #1039: the same rule end to end. Each read gets its own fresh fixture and snapshot, so one open cannot mask the next.
-describe("#1039: status, the brief and doctor read the previous key's index without changing it", () => {
-  const index = indexFileName(false);
+// #1039: the previous key's note count is read without creating, removing, resizing or replacing any file in the memory home,
+// counted as the catalog counts it, or omitted (null); never wrong. Each read gets its own fresh fixture and snapshot.
+describe("#1039: status, the brief and doctor count the previous key's notes without changing the memory home", () => {
   // The whole memory home, recursively: every file keeps its size and inode, and every file but an existing full -shm its times.
   const files = (dir: string, under = ""): string[] => readdirSync(join(dir, under), { withFileTypes: true }).flatMap(e =>
     e.isDirectory() ? files(dir, join(under, e.name)) : [join(under, e.name)]).sort();
@@ -228,61 +176,88 @@ describe("#1039: status, the brief and doctor read the previous key's index with
     f.note(before, "#1039 curated note under the previous key");
     await f.start();
     f.git("remote", "add", "origin", "https://github.com/fixture/moved-1039.git");
-    const file = join(f.base, index);
-    let writer: Database | undefined;
+    const after = memoryProjectKey(f.cwd), file = join(f.base, indexFileName(false));
     if (shape === "dbOnly") for (const s of ["-wal", "-shm"]) rmSync(file + s, { force: true });
     if (shape === "shortShm") { rmSync(file + "-shm", { force: true }); writeFileSync(file + "-shm", "\0"); }
-    if (shape === "liveWriter") {                                         // attached, quiescent, one committed row left in the WAL
-      writer = new Database(file);
-      writer.run("PRAGMA wal_autocheckpoint = 0");
-      writer.run("CREATE TABLE IF NOT EXISTS t1039(x)"); writer.run("INSERT INTO t1039 VALUES (1)");
-      clean.push(() => writer?.close());
+    if (shape === "liveWriter") {                     // a store stays attached, quiescent, with a second curated note in its WAL
+      const writer = new MemoryStore({ memoryDir: f.base, deferPromotions: true }); clean.push(() => writer.close());
+      writer.note({ op: "note", project: before, scope: "project", tier: "long", kind: "contract", text: "#1039 second note, still in the WAL", peer: "person", source: "person", about: [] });
       expect(statSync(file + "-wal").size).toBeGreaterThan(0);
     }
-    return { f, before, writer };
+    // Checkpointed shapes count the one committed note; with frames pending the count is omitted, never stale.
+    return { f, before, after, count: shape === "liveWriter" ? null : 1 };
   }
   const marked = (f: ReturnType<typeof fixture>) => ({ cwd: f.cwd, env: { AMEM_HOME: f.base, HOME: f.env.HOME, CLAUDECODE: "1" }, stdinTTY: false, stdoutTTY: false });
-  const reads: Record<string, (f: ReturnType<typeof fixture>) => Promise<unknown>> = {
-    "person status": f => f.cli("status"),
-    "person status --json": f => f.cli("status", "--json"),
-    "marked status": f => runCli(["status"], marked(f)).catch(e => String(e)),
-    "marked status --json": f => runCli(["status", "--json"], marked(f)).catch(e => String(e)),
-    "withheld marked status": f => runCli(["status"], marked(f)).catch(e => String(e)),
-    "withheld marked status --json": f => runCli(["status", "--json"], marked(f)).catch(e => String(e)),
-    "SessionStart brief": f => f.brief(),
-    "doctor --json": f => f.cli("doctor", "--json"),
+  type T = Awaited<ReturnType<typeof transitioned>>;
+  const jsonCheck = (t: T, out: string) => expect(JSON.parse(out).projectTransition).toMatchObject({ previousKey: t.before, key: t.after, previousCuratedNotes: t.count });
+  const textCheck = (t: T, out: string) => { expect(out).toContain(`amem alias add ${t.before} ${t.after}`); };
+  const reads: Record<string, { run: (f: T["f"]) => Promise<string>; check: (t: T, out: string) => void }> = {
+    "person status": { run: f => f.cli("status"), check: textCheck },
+    "person status --json": { run: f => f.cli("status", "--json"), check: jsonCheck },
+    "marked status": { run: f => runCli(["status"], marked(f)), check: textCheck },
+    "marked status --json": { run: f => runCli(["status", "--json"], marked(f)), check: jsonCheck },
+    "withheld marked status": { run: f => runCli(["status"], marked(f)).then(() => "", e => String(e)), check: (_, out) => expect(out).toContain("policy_withheld") },
+    "withheld marked status --json": { run: f => runCli(["status", "--json"], marked(f)).then(() => "", e => String(e)), check: (_, out) => expect(out).toContain("policy_withheld") },
+    "SessionStart brief": { run: f => f.brief(), check: (t, out) => expect(out).toContain(`was ${t.before}${t.count === null ? "" : ` (${t.count} curated notes)`}, now ${t.after}.`) },
+    "doctor --json": { run: f => f.cli("doctor", "--json"), check: (t, out) => expect(JSON.parse(out).sections.transition).toMatchObject({ previousKey: t.before, key: t.after }) },
   };
   for (const shape of ["dbOnly", "quiet", "shortShm", "liveWriter"] as const) {
     for (const [name, read] of Object.entries(reads)) {
       // Refs #1041: doctor's own sections rewrite the index in the quiet and 1-byte -shm shapes, and on Linux in the db-only shape
-      // (they create -wal and -shm), so those doctor cases wait for #729.
+      // (they create -wal and -shm), so those doctor cases wait for #729. Only the transition count is covered by #1039.
       if (name === "doctor --json" && shape !== "liveWriter") continue;
       test(`${shape}: ${name}`, async () => {
-        const { f, before } = await transitioned(shape);
+        const t = await transitioned(shape);
         if (name.startsWith("withheld")) {
-          writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [before] }));
+          writeFileSync(join(t.f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [t.before] }));
           // The unmarked control on the same home reaches the transition, so the marked read reaches it too before withholding.
-          expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousKey).toBe(before);
-          expect(String(await read(f))).toContain("policy_withheld");
+          jsonCheck(t, await t.f.cli("status", "--json"));
           const again = await transitioned(shape);                         // a fresh home for the measured read
           writeFileSync(join(again.f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [again.before] }));
           const was = snap(again.f.base);
-          expect(String(await read(again.f))).toContain("policy_withheld");
+          read.check(again, await read.run(again.f));
           expect(snap(again.f.base)).toEqual(was);
           return;
         }
-        const was = snap(f.base);
-        const out = String(await read(f));
+        const was = snap(t.f.base);
+        const out = await read.run(t.f);
         // The SessionStart hook writes its own capture, metrics and cache files by design; every other file, the index included, stays.
-        const hookOwned = /^(hook-project|hook-spool|log)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
+        const hookOwned = /^(hook-project|hook-spool)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
         const view = (all: ReturnType<typeof snap>) => name === "SessionStart brief" ? Object.fromEntries(Object.entries(all).filter(([k]) => !hookOwned.test(k))) : all;
-        expect(view(snap(f.base))).toEqual(view(was));
-        if (name.startsWith("person status --json")) {
-          const n = JSON.parse(out).projectTransition.previousCuratedNotes;
-          if (n !== null) expect(n).toBe(1);
-          if (shape === "dbOnly" || shape === "quiet") expect(n).toBe(1);
-        }
+        expect(view(snap(t.f.base))).toEqual(view(was));
+        read.check(t, out);
       });
     }
   }
+  test("an index behind its log omits the count instead of showing the older number", async () => {
+    const t = await transitioned("dbOnly"), file = join(t.f.base, indexFileName(false)), kept = join(t.f.root, "behind-1039.db");
+    copyFileSync(file, kept);
+    t.f.note(t.before, "#1039 a second note the kept index has not seen");
+    copyFileSync(kept, file); for (const s of ["-wal", "-shm"]) rmSync(file + s, { force: true });
+    const was = snap(t.f.base);
+    expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
+    expect(snap(t.f.base)).toEqual(was);
+  });
+  test("a generation home counts from the selected generation, not the retained home index", async () => {
+    const f = fixture(), before = f.project;
+    f.note(before, "#1039 note before the migration");
+    await migrate({ memoryDir: f.base, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+    f.note(before, "#1039 note only the generation holds");
+    await f.start();
+    f.git("remote", "add", "origin", "https://github.com/fixture/generation-1039.git");
+    const was = snap(f.base);
+    expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBe(2);
+    expect(snap(f.base)).toEqual(was);
+  });
+  test("a -journal, an empty index or a non-regular -wal omits the count and leaves every file as it was", async () => {
+    for (const damage of ["journal", "empty", "walDir"] as const) {
+      const t = await transitioned("dbOnly"), file = join(t.f.base, indexFileName(false));
+      if (damage === "journal") writeFileSync(file + "-journal", "");
+      if (damage === "empty") { rmSync(file); writeFileSync(file, ""); }
+      if (damage === "walDir") mkdirSync(file + "-wal");
+      const was = snap(t.f.base);
+      expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
+      expect(snap(t.f.base)).toEqual(was);
+    }
+  });
 });

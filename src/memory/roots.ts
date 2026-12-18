@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { constants, Database } from "bun:sqlite";
 import { effectiveAliases } from "./aliases.ts";
-import { indexFileName } from "./index-file.ts";
+import { assertFormatFloor } from "./formats.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
+import { countProjectCuratedNotes } from "./read-curated-entries.ts";
 import { realPath } from "./platform.ts";
 import { memoryProjectKey } from "./project.ts";
 
@@ -98,39 +98,24 @@ export function transitionNotice(t: ProjectTransition): string {
   return `amem: project key changed for this directory: was ${t.previousKey}${count}, now ${t.key}. Join: ${t.aliasCommand}  Keep apart: ${t.keepCommand}`;
 }
 
-// ponytail: the same lstat evidence shape as candidate-pending.ts sidecarEvidence, kept local by the #1039 scope. Ceiling:
-// two copies of one rule. Upgrade path: one shared helper now that #1037 is on main (settled with the #728 owner).
-type Mark = { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint } | null | "other";
-const mark = (path: string): Mark => {
-  const s = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  return !s ? null : s.isFile() ? { dev: s.dev, ino: s.ino, size: s.size, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs } : "other";
-};
-const sameMark = (a: Mark, b: Mark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
-  && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-
 /**
- * Curated notes a key holds, from its derived index; null when the index is absent, unreadable or not checkpointed. A bounded local
- * read that creates, removes, resizes or replaces no file in the memory home (#1039): it opens only a checkpointed index (no `-wal`
- * bytes, no `-journal`) with `immutable=1`, which never touches `-wal` or `-shm`, and returns null if the database, `-wal` or
- * `-journal` moved during the query. A wrong count is never shown; while a writer holds uncheckpointed frames the count is null.
+ * Curated notes a key holds, counted as the catalog counts them (#1039): through `countProjectCuratedNotes`, which binds the selected
+ * profile (shared-v1, a generation, or the key's shard with its prune format), opens only that index with `immutable=1` and never a
+ * sidecar, proves the index covers its complete logs within a bounded read, excludes masked rows, and rechecks the index and `-wal`
+ * after the query. A pending purge, a curated format floor above this release, a hot `-journal`, pending WAL frames, a stale or
+ * changed index or a log over the freshness budget give null: the count is omitted, never wrong, and no file in the memory home is
+ * created, resized or replaced.
  */
-export function curatedCount(home: string, key: string, shardDir: (home: string, key: string) => string): number | null {
-  // A curated shard's own index first, then a shared-v1 home's single index (which holds every project's rows).
-  for (const file of [indexFileName(false), indexFileName(true)].flatMap(name => [join(shardDir(home, key), name), join(home, name)])) {
-    let db: Database | undefined;
-    try {
-      const evidence = () => [mark(file), mark(file + "-wal"), mark(file + "-journal")] as const;
-      const before = evidence(), [main, wal, journal] = before;
-      if (main === null) continue;
-      if (main === "other" || main.size === 0n || journal !== null || wal === "other" || wal !== null && wal.size > 0n) return null;
-      // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path.
-      db = new Database(pathToFileURL(file).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
-      const n = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(key) as { n: number }).n;
-      return evidence().every((after, i) => sameMark(after, before[i]!)) ? n : null;
-    } catch { return null; } finally { db?.close(); }
-  }
-  return null;
+export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
+  try {
+    assertNoPendingPurge(home);
+    assertFormatFloor(home, "curated");
+    const n = countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
+    return typeof n === "number" ? n : null;
+  } catch { return null; }
 }
+/** ponytail: a transition notice proves at most 32 MiB of log per key; ceiling: larger logs omit the count. Upgrade: an attested log revision. */
+const TRANSITION_FRESHNESS_BYTES = 32 * 1024 * 1024;
 
 function machineOf(home: string): string | undefined {
   try { const id = JSON.parse(readFileSync(join(home, "machine.json"), "utf8")).id; return typeof id === "string" ? id : undefined; } catch { return undefined; }
