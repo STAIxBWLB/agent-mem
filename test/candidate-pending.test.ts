@@ -202,6 +202,30 @@ function walHeader(): Buffer {
   } finally { store.close(); }
 }
 /**
+ * A log with frames but no commit frame, cut where a crash between the frames and the commit frame leaves it: the last frame the
+ * writer committed is dropped, so every remaining frame carries no database size. The database file is the copy taken before the
+ * transaction, so the rows a reader may see are the pre-transaction ones however large the log is.
+ */
+function logWithoutCommit(): { base: string; file: string; wal: string } {
+  const live = home(), file = join(live, "candidates.db"), now = Date.now();
+  put(live, "p", "Public no-commit first fixture", now);
+  dropEmptySidecars(live);
+  const dbBefore = readFileSync(file), writer = new Database(file);
+  try {
+    writer.run("PRAGMA journal_mode = WAL");
+    writer.run("PRAGMA wal_autocheckpoint = 0");
+    const insert = writer.query("INSERT INTO candidates (id, project, kind, payload, at, status) VALUES (?, ?, 'memory', ?, ?, 'pending')");
+    writer.transaction(() => { for (let i = 0; i < 12; i++) insert.run(`no-commit-${i}`, "p", `Public no-commit row ${i}`, now); })();
+    const bytes = readFileSync(file + "-wal"), pageSize = bytes.readUInt32BE(8) || 4096, step = 24 + pageSize;
+    const frames = Math.floor((bytes.length - 32) / step);
+    expect(frames).toBeGreaterThan(1);
+    const base = home(), target = join(base, "candidates.db");
+    writeFileSync(target, dbBefore);
+    writeFileSync(target + "-wal", bytes.subarray(0, 32 + (frames - 1) * step));   // every remaining frame is a non-commit frame
+    return { base, file: target, wal: target + "-wal" };
+  } finally { writer.close(); }
+}
+/**
  * F_GETLK over SQLite's shared lock range (PENDING_BYTE + 2, 510 bytes) on the main database, in another process: `free`, or
  * `held <type> <pid>`. A SQLite transaction cannot answer this - it can report busy on WAL coordination without any POSIX lock
  * on the database being held. The two platforms order `struct flock` differently.
@@ -258,6 +282,26 @@ test("#723 #1: a log with a header and no committed frame keeps its inode when a
   } finally { writer?.close(); }
 });
 
+test("#723 #1: a log with frames but no commit frame is left alone, and the read reports the state before it", () => {
+  const { base, file, wal } = logWithoutCommit(), now = Date.now();
+  const mark0 = lstatSync(wal, { bigint: true });
+  expect(mark0.size).toBeGreaterThan(32n);                       // frames, so this is not the header-only case
+  expect(pendingSummary(base, ["p"], now, true)?.count).toBe(1);   // every frame is uncommitted: the pre-transaction row is the truth
+  const after = lstatSync(wal, { throwIfNoEntry: false, bigint: true });
+  expect(after ? `${after.dev}/${after.ino}/${after.size}` : "absent", "the read deleted the writer's uncommitted frames").toBe(`${mark0.dev}/${mark0.ino}/${mark0.size}`);
+  expect(readCandidates(file, () => 1)).toEqual({ ok: true, value: 1 });
+});
+
+test("#723 #1: a log with only its header is left alone by a read", () => {
+  const base = home(), now = Date.now(), file = join(base, "candidates.db"), wal = file + "-wal";
+  put(base, "p", "Public header-only left-alone fixture", now); dropEmptySidecars(base);
+  writeFileSync(wal, walHeader());
+  const mark0 = lstatSync(wal, { bigint: true });
+  expect(pendingSummary(base, ["p"], now, true)?.count).toBe(1);
+  const after = lstatSync(wal, { throwIfNoEntry: false, bigint: true });
+  expect(after ? `${after.dev}/${after.ino}/${after.size}` : "absent", "the read deleted the idle log").toBe(`${mark0.dev}/${mark0.ino}/${mark0.size}`);
+});
+
 test("#723 #2: the probe detects a held main-database lock and its release, in an isolated fixture", () => {
   const file = join(home(), "control.db"), db = new Database(file);
   try {
@@ -273,7 +317,7 @@ test("#723 #2: the probe detects a held main-database lock and its release, in a
   } finally { db.close(); }
 });
 
-test("#723 #2: a read takes no POSIX lock on the main database, in either form, and releases none", () => {
+test("#723 #2: the store's own read lock survives both read paths and is released only by the store's close", () => {
   const base = home(), now = Date.now(), file = join(base, "candidates.db");
   put(base, "p", "Public lock first fixture", now);
   const store = new CandidateStore({ memoryDir: base, now: () => now });
@@ -281,15 +325,14 @@ test("#723 #2: a read takes no POSIX lock on the main database, in either form, 
     store.put({ project: "p", kind: "memory", text: "Public lock WAL fixture" }, "public");
     expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
     const idle = lockProbe(file), open: string[] = [];
-    expect(idle, "the store's connection holds this process's read lock on the database").toMatch(/^held \d+ \d+$/);
+    expect(idle, "the store's connection holds this process's lock on the database").toMatch(/^held \d+ \d+$/);
     expect(idle.split(" ")[2], "that lock is this process's own").toBe(String(process.pid));
     expect(readCandidates(file, db => { open.push(lockProbe(file)); return (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n; }))
       .toEqual({ ok: true, value: 2 });
-    expect(open, "the open read added a lock to the host database").toEqual([idle]);
+    expect(open, "the open read added or changed a lock").toEqual([idle]);
+    expect(lockProbe(file), "the read's close released the store's own lock").toBe(idle);
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
-    // POSIX drops every lock a process holds on a file when any descriptor for it closes, so on Linux the read's close frees the
-    // store's own lock; macOS keeps it. No status or SessionStart path holds a store, so no call site observes the difference.
-    expect(lockProbe(file), "the read released the store's own lock on Linux and kept it on Darwin").toBe(process.platform === "darwin" ? idle : "free");
+    expect(lockProbe(file), "the status read's close released the store's own lock").toBe(idle);
   } finally { store.close(); }
   expect(lockProbe(file), "the store's close released the lock its connection held").toBe("free");
   const other = home(), second = join(other, "candidates.db");
