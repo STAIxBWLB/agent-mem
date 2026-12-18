@@ -208,7 +208,7 @@ test("#1023 off takes precedence over a policy refusal before staging", async ()
   expect(count).toBe(1);
 });
 
-test("#1023 host and setting are known before the first byte, even when stdin never parses", () => {
+test("#1023 only a known off decision overrides intake failure before the first byte", () => {
   const f = fixture();
   mkdirSync(f.base, { mode: 0o700 });
   // Expire the intake guard before before() races the first read, without a real pipe or sleep.
@@ -228,8 +228,32 @@ test("#1023 host and setting are known before the first byte, even when stdin ne
       const child = f.runFunctional("SessionStart", input, timeout ? { BUN_OPTIONS: "--preload=../intake.ts" } : {}, 2000, host);
       expect(child.exitCode, child.stderr.toString()).toBe(0);
       expect(child.stdout.toString()).toBe("");
-      const recapSkip = host || setting === undefined || setting === false ? "off" : setting === true && timeout ? "deadline" : "unavailable";
+      const recapSkip = host || setting === undefined || setting === false ? "off" : timeout ? "deadline" : "unavailable";
       expect(readMetrics(f.base).slice(before)).toMatchObject([{ recapShown: 0, recapSkip }]);
+    }
+  }
+}, 15000);
+
+for (const entry of ["runHook", "hookMain"] as const) test("#1023 " + entry + " binds the source before classifying an unreadable setting", async () => {
+  for (const [setting, requested] of [
+    [undefined, "off"], [false, "off"], [true, "no-rows"], ["invalid", "unavailable"],
+  ] as const) {
+    const f = fixture(), { base, cwd } = f;
+    mkdirSync(base, { mode: 0o700 });
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ showSessionRecap: setting }));
+    for (const source of ["resume", "startup", "compact"]) {
+      const before = readMetrics(base).length;
+      if (entry === "runHook") {
+        const result = await runHook("SessionStart", { cwd, source }, { cwd, base }, { deadlineMs: 2000 });
+        expect(result.output?.systemMessage).toBeUndefined();
+      } else {
+        const child = f.runFunctional("SessionStart", { source });
+        expect(child.exitCode, child.stderr.toString()).toBe(0);
+        expect(JSON.parse(child.stdout.toString() || "{}").systemMessage).toBeUndefined();
+      }
+      expect(readMetrics(base).slice(before), `${setting} / ${source}`).toMatchObject([
+        { recapShown: 0, recapSkip: source === "resume" ? "off" : requested },
+      ]);
     }
   }
 }, 15000);

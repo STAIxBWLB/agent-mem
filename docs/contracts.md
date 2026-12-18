@@ -521,8 +521,8 @@ Each SessionStart invocation sample records `recapShown`, the number of summary 
 | `recapSkip` | When the hook omits the display |
 | --- | --- |
 | `off` | The host is non-Claude, the agent is Jcode, the parsed source is neither startup nor compact, or the merged setting is absent or false. The hook checks the setting before the 50 ms stdin window, so a disabled recap stays off even if intake fails. |
-| `unavailable` | Configuration could not be loaded, Claude stdin was malformed or oversized with the recap enabled, a native lookup failed for a reason other than timeout (including missing Git), the capture scope changed, or staging or the brief returned no valid context or the unavailable header. |
-| `deadline` | Claude stdin timed out with the recap enabled, all failed metadata lookups exhausted their native budget, or a budget expired during context preparation, collection, projection, screening or rendering. |
+| `unavailable` | Claude stdin was malformed or oversized with the setting enabled or unreadable, a startup or compact request had unreadable configuration, a native lookup failed for a reason other than timeout (including missing Git), the capture scope changed, or staging or the brief returned no valid context or the unavailable header. |
+| `deadline` | Claude stdin timed out with the setting enabled or unreadable, all failed metadata lookups exhausted their native budget, or a budget expired during context preparation, collection, projection, screening or rendering. |
 | `policy` | A policy screen refused the input, normalized capture, working directory, model context or display. |
 | `no-rows` | No retained row yielded a usable excerpt. |
 | `too-many-rows` | The renderer received more than three candidates. |
