@@ -315,7 +315,7 @@ export async function withBriefSnapshot<T>(home: string, project: string, read: 
 export const INDEX_SNAPSHOT_UNAVAILABLE = "the live index could not be read without changing the memory home, or it changed during the read: run amem doctor again when no amem process is writing";
 
 /**
- * A snapshot of the live shared-v1 index, or "absent" when there is none (#1041). It is read through `readCandidates`, the
+ * A snapshot of the live shared-v1 index, or "absent" only when no entry exists at its path (#1041). It is read through `readCandidates`, the
  * file-evidence reader of candidate-pending.ts, used here on the index: an `immutable=1` open without WAL frames, a read-only open
  * that never creates, truncates or resizes `-wal`/`-shm` with them (so a quiescent writer's committed frames are copied), and the
  * same evidence of the database, `-wal`, `-shm` and `-journal` after the copy. "unavailable" when that read is refused or the files
@@ -323,7 +323,11 @@ export const INDEX_SNAPSHOT_UNAVAILABLE = "the live index could not be read with
  */
 function snapshotIndex(live: string, to: string): "snapshotted" | "absent" | "unavailable" {
   const file = join(live, indexFileName(false));
-  if (!regularFile(file)) return "absent";
+  // Only a missing index is absent. A symlink (never followed), another non-regular entry or a failed lookup is unavailable.
+  let entry: ReturnType<typeof lstatSync> | undefined;
+  try { entry = lstatSync(file, { throwIfNoEntry: false }); } catch { return "unavailable"; }
+  if (!entry) return "absent";
+  if (!entry.isFile()) return "unavailable";
   const read = readCandidates(file, db => db.run(`VACUUM INTO '${to.replaceAll("'", "''")}'`));
   if (read.ok) return "snapshotted";
   rmSync(to, { force: true });
