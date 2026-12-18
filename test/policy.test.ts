@@ -169,11 +169,21 @@ test("#1052: the marked doctor's report screen agrees with the policy's own stri
 
 test("#1052: a payload's flag keys, its size and its content are classified without letting a bound hide a flag", () => {
   const overNodes = () => ({ schema: "amem.doctor/v1", groups: [0, 1].map(g => Array.from({ length: 2100 }, (_, i) => `${g}${String(i).padStart(7, "0")}`)) });
+  const wrap = (inner: unknown, layers: number) => { let value = inner; for (let i = 0; i < layers; i++) value = { context: value }; return value; };
+  const nest = (inner: unknown, layers: number) => { let value = inner; for (let i = 0; i < layers; i++) value = [value]; return value; };
   const payloads: { name: string; payload: unknown; doctor: string }[] = [
     { name: "clean payload", payload: { status: "ok", groups: ["pending"] }, doctor: "ok" },
     { name: "explicit false flag", payload: { private: false, pii: false, status: "ok" }, doctor: "ok" },
     { name: "secret in the payload", payload: { note: `sk-${"a".repeat(24)}` }, doctor: "secret" },
     { name: "flag alone", payload: { private: true }, doctor: "private-or-invalid" },
+    // A flag past the depth bound is still a content refusal: that bound is the snapshot's way to give up copying, never a licence to hide a key.
+    { name: "flag below the depth bound", payload: wrap({ private: true }, 17), doctor: "private-or-invalid" },
+    { name: "flag far below the depth bound", payload: wrap({ private: true }, 40), doctor: "private-or-invalid" },
+    { name: "flag inside nested arrays", payload: nest({ private: true }, 17), doctor: "private-or-invalid" },
+    { name: "no flag below the depth bound", payload: wrap({ status: "ok" }, 17), doctor: "report_too_large" },
+    { name: "no flag far below the depth bound", payload: wrap({ status: "ok" }, 40), doctor: "report_too_large" },
+    { name: "no flag inside nested arrays", payload: nest({ status: "ok" }, 17), doctor: "report_too_large" },
+    { name: "explicit false flag below the depth bound", payload: wrap({ private: false }, 17), doctor: "report_too_large" },
     // The #1048 CLI case puts the flag after the node overrun, so a first-error-only answer would misclassify it.
     { name: "flag after a node overrun", payload: { ...overNodes(), private: true }, doctor: "private-or-invalid" },
     { name: "false flag with a size-only overrun", payload: { ...overNodes(), private: false, status: "ok" }, doctor: "report_too_large" },

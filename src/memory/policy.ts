@@ -269,22 +269,25 @@ export function createStandalonePolicy(options: StandalonePolicyOptions = {}): I
 export type DoctorScreenCause = "report_too_large" | StandalonePolicyDecline;
 
 /**
- * Whether any privacy-flag key sits in the value, by the snapshot's own rule and without a node bound: a bound must never hide a flag.
- * Descriptors only, so no getter runs; a value the snapshot would refuse as a shape reads here as no flag and keeps its own cause.
+ * Whether any privacy-flag key sits in the value, by the snapshot's own rule and without a depth or node bound: a bound must never hide a
+ * flag. An explicit stack keeps a deep value from overflowing the call stack, and descriptors only, so no getter runs; a value the
+ * snapshot would refuse as a shape reads here as no flag and keeps its own cause.
  */
-function flagKeyOverrun(value: unknown, depth: number, seen: Set<object>): boolean {
-  if (!value || typeof value !== "object" || types.isProxy(value) || depth > MAX_DEPTH || seen.has(value)) return false;
-  const array = Array.isArray(value), prototype = Object.getPrototypeOf(value);
-  if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) return false;
-  seen.add(value);
-  try {
-    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(value))) {
+function flagKeyOverrun(value: unknown): boolean {
+  const stack: unknown[] = [value], seen = new Set<object>();
+  while (stack.length) {
+    const input = stack.pop();
+    if (!input || typeof input !== "object" || types.isProxy(input) || seen.has(input)) continue;
+    const array = Array.isArray(input), prototype = Object.getPrototypeOf(input);
+    if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) continue;
+    seen.add(input);
+    for (const [key, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(input))) {
       if (!("value" in descriptor) || !descriptor.enumerable) continue;
       if (!array && flags.has(fold(key).replace(/[_-]/g, "")) && descriptor.value !== false) return true;
-      if (flagKeyOverrun(descriptor.value, depth + 1, seen)) return true;
+      if (descriptor.value && typeof descriptor.value === "object") stack.push(descriptor.value);
     }
-    return false;
-  } finally { seen.delete(value); }
+  }
+  return false;
 }
 
 /**
@@ -297,7 +300,7 @@ export function screenDoctorRead(payload: unknown, rendered: string, options: St
   const policy = standaloneInternals(options);
   try {
     policy.refresh();
-    if (flagKeyOverrun(payload, 0, new Set())) return "private-or-invalid";
+    if (flagKeyOverrun(payload)) return "private-or-invalid";
     const complete = snapshot(payload);
     if (!complete.ok) return complete.cause === "bound" ? "report_too_large" : "private-or-invalid";
     for (const text of complete.texts) {
