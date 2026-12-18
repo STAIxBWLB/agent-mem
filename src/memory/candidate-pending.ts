@@ -1,6 +1,5 @@
 import { constants, Database } from "bun:sqlite";
-import { constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { realPath } from "./platform.ts";
@@ -46,52 +45,38 @@ function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: File
   return { db: mark(file), wal: mark(file + "-wal"), shm: mark(file + "-shm"), journal: mark(file + "-journal") };
 }
 
-/** A private copy above this many bytes (database plus WAL) is not made: the count is unavailable instead. */
-const COPY_LIMIT_BYTES = 64n * 1024n * 1024n;
-
 /**
- * #1026: read the sidecar without creating, deleting, truncating or attaching to any file in the memory home. Decided from lstat evidence:
+ * #1026: read the sidecar without creating, deleting, truncating or attaching to any file in the memory home, and without temporary files. Decided from lstat evidence:
  * - a `-journal` (hot rollback journal) or a non-regular database or sidecar: unavailable;
  * - no `-wal` frames (checkpointed): an `immutable=1` open, which creates nothing and takes no lock;
- * - a `-wal` with frames, with or without `-shm`, live writer or not: the database and WAL are copied byte for byte into a private
- *   temporary directory and the copy is read. A read-only open in place is never used: SQLite truncates and rebuilds a quiescent
- *   `-shm` on first attachment, and recreates `-wal`/`-shm` when the last writer closes between this probe and the attachment.
- * In both read forms the evidence (dev, inode, size, mtime, ctime of the database, `-wal`, `-shm` and `-journal`) is taken again
- * afterwards, and any change makes the read unavailable instead of possibly stale or torn. The directory is resolved through
- * `realPath`, so a linked memory home reads like its target; SQLITE_OPEN_NOFOLLOW then guards only the database name itself.
- * Exported for the mid-read writer tests.
+ * - a `-wal` with frames, with or without `-shm`, live writer or not: a `mode=ro` open on SQLite's lock-free `unix-none` VFS in
+ *   exclusive locking mode. SQLite then builds the WAL index in heap memory from the `-wal` and never opens, truncates or rebuilds
+ *   `-shm`. A plain read-only open is never used: it attaches to `-shm` (truncating a quiescent one) and, if the last writer closes
+ *   first, recreates `-wal`/`-shm`. The file descriptors stay inside SQLite's unix VFS, which defers their close while this process
+ *   holds POSIX locks through another connection, so an open `CandidateStore` in the same process keeps its locks.
+ * Both forms take the evidence (dev, inode, size, mtime, ctime) again after the query: any change to the database, `-wal` or
+ * `-journal` makes the read unavailable instead of stale or torn. The immutable form also requires `-shm` unchanged; the WAL form
+ * does not, because a live writer's own readers update it. The directory is resolved through `realPath`, so a linked memory home
+ * reads like its target, and SQLITE_OPEN_NOFOLLOW guards only the database name itself. Exported for the mid-read writer tests.
  */
 export function readCandidates<T>(path: string, read: (db: Database) => T): { ok: true; value: T } | { ok: false } {
-  let db: Database | undefined, scratch: string | undefined;
+  let db: Database | undefined;
   try {
     const file = join(realPath(dirname(path)), basename(path));
     const before = sidecarEvidence(file);
     if (before.db === null || before.db === "other" || before.journal !== null || before.wal === "other" || before.shm === "other") return { ok: false };
-    const unchanged = (now: ReturnType<typeof sidecarEvidence>, shm: boolean) => sameMark(before.db, now.db) && sameMark(before.wal, now.wal)
-      && sameMark(before.journal, now.journal) && (!shm || sameMark(before.shm, now.shm));
-    let value: T;
-    if (before.wal !== null && before.wal.size > 0n) {
-      if (before.db.size + before.wal.size > COPY_LIMIT_BYTES) return { ok: false };
-      scratch = mkdtempSync(join(tmpdir(), "amem-candidates-"));
-      const copy = join(scratch, "candidates.db");
-      copyFileSync(file, copy, fsConstants.COPYFILE_EXCL); copyFileSync(file + "-wal", copy + "-wal", fsConstants.COPYFILE_EXCL);
-      // A live writer's readers may touch -shm at any time; only the copied database and WAL must hold still.
-      if (!unchanged(sidecarEvidence(file), false)) return { ok: false };
-      db = new Database(copy, { readwrite: true, create: false });
-      value = read(db);
-    } else {
-      // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
-      db = new Database(pathToFileURL(file).href + "?immutable=1", constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW);
-      value = read(db);
-      db.close(); db = undefined;
-      if (!unchanged(sidecarEvidence(file), true)) return { ok: false };
-    }
+    const frames = before.wal !== null && before.wal.size > 0n;
+    const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
+    // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
+    db = new Database(pathToFileURL(file).href + (frames ? "?mode=ro&vfs=unix-none" : "?immutable=1"), flags);
+    if (frames) db.run("PRAGMA locking_mode = EXCLUSIVE");
+    const value = read(db);
+    db.close(); db = undefined;
+    const after = sidecarEvidence(file);
+    if (!sameMark(before.db, after.db) || !sameMark(before.wal, after.wal) || !sameMark(before.journal, after.journal) || !frames && !sameMark(before.shm, after.shm)) return { ok: false };
     return { ok: true, value };
   } catch { return { ok: false }; }
-  finally {
-    try { db?.close(); } catch { /* nothing to close */ }
-    if (scratch) try { rmSync(scratch, { recursive: true, force: true }); } catch { /* a private temporary copy only */ }
-  }
+  finally { try { db?.close(); } catch { /* nothing to close */ } }
 }
 
 /** The first-shown column, added in place: an old database gets it when a `CandidateStore` opens, a reader treats its absence as "never shown". */
@@ -114,9 +99,10 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
 export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict: true, onExpiry: (at: number) => void): PendingSummary | null;
 export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict?: true, onExpiry?: (at: number) => void): PendingSummary | null {
   const file = join(base, "candidates.db");
-  // lstat, not existsSync: a dangling link is an entry that cannot be read, not an absent store.
-  if (!lstatSync(file, { throwIfNoEntry: false })) return EMPTY_PENDING;
   const unreadable = strict ? null : EMPTY_PENDING;
+  // lstat, not existsSync: a dangling link is an entry that cannot be read, not an absent store. Only true absence is zero;
+  // any other lookup failure (EACCES, EIO) is the unavailable fallback, never a thrown status.
+  try { if (!lstatSync(file, { throwIfNoEntry: false })) return EMPTY_PENDING; } catch { return unreadable; }
   type Read = { summary: PendingSummary; bound?: number };
   const result = readCandidates(file, (db): Read => {
     const shown = hasShownColumn(db);

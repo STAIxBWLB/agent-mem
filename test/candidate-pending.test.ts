@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
-import { markShown, pendingSummary, readCandidates } from "../src/memory/candidate-pending.ts";
+import { EMPTY_PENDING, markShown, pendingSummary, readCandidates } from "../src/memory/candidate-pending.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { runCli } from "../src/cli.ts";
@@ -135,21 +135,29 @@ test("#1026 a committed row in a live WAL is counted and the writer's files keep
   } finally { store.close(); }
 });
 
-test("#1026 the last writer closing mid-read never makes the reader recreate sidecars", () => {
+test("#1026 the last writer closing mid-read never makes the reader recreate sidecars and is unavailable", () => {
   const base = home(), file = join(base, "candidates.db");
   put(base, "p", "Public race first fixture");
   const store = new CandidateStore({ memoryDir: base });
   store.put({ project: "p", kind: "memory", text: "Public race second fixture" }, "public");
-  let readFrom = "";
-  const result = readCandidates(file, db => { readFrom = db.filename; store.close(); return 1; });
-  expect(readFrom.startsWith(realPath(base)) || readFrom.startsWith(base)).toBe(false);   // a private copy, never the home's database
-  expect(readFrom).not.toBe("");
-  // The copy was taken and verified before the close, so its count stands; the close checkpointed without the reader attached.
-  expect(result).toEqual({ ok: true, value: 1 });
+  expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
+  const result = readCandidates(file, db => { const n = (db.query("SELECT count(*) AS n FROM candidates").get() as { n: number }).n; store.close(); return n; });
+  expect(result).toEqual({ ok: false });   // the writer's checkpoint changed the evidence during the read
   expect(lstatSync(file + "-wal", { throwIfNoEntry: false })?.size ?? 0).toBe(0);
   const after = snapshot(base);
   expect(readCandidates(file, () => 1)).toEqual({ ok: true, value: 1 });
   expect(snapshot(base)).toEqual(after);
+});
+
+test("#1026 a failing candidates.db lookup is the unavailable fallback, never a thrown status", async () => {
+  if (process.getuid?.() === 0) return;   // root ignores directory permissions
+  const r = statusRig(), now = Date.now();
+  put(r.base, r.project, "Public lookup fixture");
+  chmodSync(r.base, 0o000);
+  try {
+    expect(pendingSummary(r.base, [r.project], now, true)).toBeNull();
+    expect(pendingSummary(r.base, [r.project], now)).toEqual(EMPTY_PENDING);
+  } finally { chmodSync(r.base, 0o700); }
 });
 
 test("#1026 a writer that appears mid-read makes the immutable read unavailable", () => {
