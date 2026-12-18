@@ -405,8 +405,8 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
   const currentDropped = !contextOnly && !pending;
   const scope = hookCaptureScope(cwd, base);
   const remaining = () => deadline - performance.now(), usage: HookNativeUsage = { rssKB: 0, rawRssKB: 0, rssSources: emptyRssSources() };
-  const result = { context: unavailable, captured: false, valid: false, pending: !!pending, dropped: false, ...usage, display: undefined as PendingRecap | undefined };
-  if (remaining() <= 0) { result.dropped = currentDropped; return result; }
+  const result = { context: unavailable, captured: false, valid: false, pending: !!pending, dropped: currentDropped, ...usage, display: undefined as PendingRecap | undefined };
+  if (remaining() <= 0) return result;
   const reusedHeader = reusedSessionStartHeader(options.sessionStartHost ?? "claude", normalized.source);
   if (reusedHeader) {
     try {
@@ -415,7 +415,6 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
       result.context = context ? instruction + context : "";
       result.valid = result.context.length > 0;
     } catch { /* fail open: no context */ }
-    result.dropped = currentDropped;
     return result;
   }
   try {
@@ -449,7 +448,6 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     const requestRecap = host === "claude" && options.agent !== "jcode" && (source === "startup" || source === "compact");
     const brief = await sessionStartBrief({ ...normalized.briefOptions, maxTokens: Math.max(1, contextLimit - Buffer.byteLength(dropNotice) - (dropNotice ? 1 : 0)), cwd, base, project, nativeSession: { signature, requestRecap }, projectFromCwd: true, timeRemaining: remaining });
     result.pending = !!pending && !result.captured;
-    result.dropped = currentDropped;
     if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope) return result;
     const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
     if (remaining() <= 0 || !await policy.screen({ context: brief.context })) return result;
@@ -460,7 +458,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     // The same object with the display on or off; sessionStartOutput consults the setting (#1005).
     if (requestRecap && context && !context.startsWith(unavailable)) result.display = { approved: () => approvedRecapRows(brief), source, policy };
     return result;
-  } catch { result.dropped = currentDropped; return result; }
+  } catch { return result; }
   finally { result.rssKB = usage.rssKB; result.rawRssKB = usage.rawRssKB; result.rssSources = usage.rssSources; }
 }
 
