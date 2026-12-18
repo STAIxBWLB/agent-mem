@@ -23,7 +23,7 @@ import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { PLACEMENT_CHECKPOINT_PENDING_MESSAGE } from "./memory/sync-placement-journal-format.ts";
 import { MCP_TOOLS, serveMcp, writeConfirmed } from "./mcp.ts";
 import { MCP_SESSION_ENV, mcpSessionOptions, stdioMcpSessionOptions } from "./mcp-session.ts";
-import { createStandalonePolicy } from "./memory/policy.ts";
+import { createStandalonePolicy, memoryPolicySnapshot } from "./memory/policy.ts";
 import { configuredPolicy, configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
 import { deterministicRowScreen } from "./memory/sync-screen.ts";
 import { vaultCandidates, vaultCandidatesText, vaultCandidatesAllText } from "./memory/vault.ts";
@@ -255,6 +255,25 @@ function assertAgentAdministrative(value: unknown, policy: ReturnType<typeof con
   try { plain = JSON.parse(JSON.stringify(value)); } catch { throw Error("Memory operation unavailable or refused; no partial result is shown."); }
   if (!policy.screenStandalone(plain)) throw new ReadPolicyWithheld();
 }
+/**
+ * #1051: whether the policy snapshot refuses `value` for a size bound rather than for its content. The snapshot (memoryPolicySnapshot)
+ * refuses a bound overrun and a privacy-flag key (private, pii and their variants, valued other than false) alike, and a JSON round trip
+ * leaves no other refusal. The flag case is told apart by the policy itself: every key of the value, each valued 0, in one flat object.
+ * When that probe is refused a flag key is present (or the keys alone pass a bound), and the caller's policy refusal stands.
+ */
+function payloadOverBound(value: unknown): boolean {
+  let plain: unknown;
+  try { plain = JSON.parse(JSON.stringify(value)); } catch { return false; }
+  if (memoryPolicySnapshot(plain) !== undefined) return false;
+  const keys: Record<string, number> = Object.create(null);
+  const visit = (node: unknown): void => {
+    if (Array.isArray(node)) { for (const item of node) visit(item); return; }
+    if (node === null || typeof node !== "object") return;
+    for (const [key, item] of Object.entries(node)) { keys[key] = 0; visit(item); }
+  };
+  visit(plain);
+  return memoryPolicySnapshot(keys) !== undefined;
+}
 function shardStatePresent(): boolean {
   try { lstatSync(join(memoryHome(), "shards.json")); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
@@ -422,7 +441,15 @@ function openDisplayRead(open: () => MemoryStore): { store: MemoryStore; closeRe
 
 class ReadOnlyShowRefusal extends Error {}
 class ReadPolicyWithheld extends Error {
-  constructor() { super("Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy."); }
+  constructor(message = "Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy.") { super(message); }
+}
+/**
+ * #1051: a marked doctor report past a size bound of the standalone policy (nodes, depth, bytes, or the 256 KiB rendering cap) is
+ * withheld whole like a policy match, but says so: no configured path or pattern matched and no policy edit clears it. A subclass, so
+ * every place that passes a policy refusal on passes this one with the same stream and exit code.
+ */
+class ReadReportTooLarge extends ReadPolicyWithheld {
+  constructor() { super("Doctor report withheld from this agent session [cause: report_too_large]; no partial result is shown. Ask the person to run amem doctor."); }
 }
 /** #1048: the keep-separate refusal is the command's own outcome, decided from a state lookup, so its exit code 2 is part of the answer. */
 class NoTransitionRefusal extends Error { readonly exitCode = 2; }
@@ -1205,11 +1232,13 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const perStringBound = 16 * 1024, reportBound = 256 * 1024;
     const doctorOut = (payload: unknown, rendered: string): string => {
       if (actor !== "agent") return rendered;
-      const policy = policyOf(); assertAgentAdministrative(payload, policy);
+      const policy = policyOf();
+      if (payloadOverBound(payload)) throw new ReadReportTooLarge();
+      assertAgentAdministrative(payload, policy);
       const bytes = Buffer.byteLength(rendered, "utf8");
       if (bytes <= perStringBound) { assertAgentAdministrative(rendered, policy); return rendered; }
       // The cap is read before the dequoted copy exists, so an oversized report costs one length read and no second allocation.
-      if (bytes > reportBound) throw new ReadPolicyWithheld();
+      if (bytes > reportBound) throw new ReadReportTooLarge();
       const unquoted = rendered.replace(/["']/g, "");
       if (looksSecret(rendered) || (unquoted !== rendered && looksSecret(unquoted)) || policy.declinesPersonal(rendered)) throw new ReadPolicyWithheld();
       return rendered;

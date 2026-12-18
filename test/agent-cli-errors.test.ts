@@ -560,7 +560,7 @@ test("#1048: a rendered report is screened up to the policy's 256 KiB cap and wi
     expect(Buffer.byteLength(overCap, "utf8")).toBe(256 * 1024 + 1);
     textSpy.mockImplementation(() => overCap);
     expect(await runCli(["doctor"], person)).toBe(overCap);             // the person's read is never screened or trimmed
-    expect(await message(["doctor"], context)).toContain("policy_withheld");
+    expect(await message(["doctor"], context)).toBe(TOO_LARGE);          // #1051: withheld for its size, which no policy edit clears
   } finally { textSpy.mockRestore(); reportSpy.mockRestore(); }
 });
 
@@ -594,9 +594,96 @@ test("#1048: a payload inside the policy's bounds whose pretty-printed form pass
   const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
   try {
     expect(JSON.parse(await runCli(["doctor", "--json"], person))).toEqual(report);
-    expect(await message(["doctor", "--json"], context)).toContain("policy_withheld");
+    expect(await message(["doctor", "--json"], context)).toBe(TOO_LARGE);   // #1051: the rendering's size, not a policy match
   } finally { reportSpy.mockRestore(); }
 });
+
+const POLICY_WITHHELD = "Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy.";
+const TOO_LARGE = "Doctor report withheld from this agent session [cause: report_too_large]; no partial result is shown. Ask the person to run amem doctor.";
+/** Two lists of 2,100 short ids: past the policy snapshot's 4,096-node bound, far inside every byte bound. */
+/** doctorText reads the real report's fields, so a spied report renders as this fixed line; doctorOut screens the payload first. */
+const withText = <T>(rendered: string, body: () => Promise<T>) => {
+  const textSpy = spyOn(doctorTextModule, "doctorText").mockImplementation(() => rendered);
+  return body().finally(() => textSpy.mockRestore());
+};
+const overNodes = () => ({ schema: "amem.doctor/v1", groups: [0, 1].map(g => Array.from({ length: 2_100 }, (_, i) => `${g}${String(i).padStart(7, "0")}`)) }) as unknown as DoctorReport;
+
+test("#1051: a clean report past the policy's node bound reads report_too_large in a marked doctor, never policy_withheld", async () => {
+  const { context, person } = statusHome();
+  const report = overNodes();
+  expect(createStandalonePolicy().screenStandalone(report)).toBe(false);   // the size alone refuses it: no pattern is configured
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
+  try {
+    await withText("rendered 00002099", async () => { for (const args of [["doctor"], ["doctor", "--json"]]) {
+      expect(await runCli(args, person)).toContain("00002099");          // the person reads the whole report
+      const result = await message(args, context);
+      expect(result).toBe(TOO_LARGE); expect(result).not.toContain("policy_withheld"); expect(result).not.toContain("0000");
+    } });
+  } finally { reportSpy.mockRestore(); }
+});
+
+test("#1051: a small report with a privacy-flag key stays policy_withheld, never report_too_large", async () => {
+  const { context } = statusHome();
+  for (const flag of ["private", "pii", "isPrivate", "is_pii", "privateTurn"]) {
+    const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => ({ schema: "amem.doctor/v1", [flag]: true }) as unknown as DoctorReport);
+    try { await withText("rendered", async () => { for (const args of [["doctor"], ["doctor", "--json"]]) expect(await message(args, context)).toBe(POLICY_WITHHELD); }); }
+    finally { reportSpy.mockRestore(); }
+  }
+  // Past the node bound as well: the flag is a content refusal, and it keeps the policy cause.
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => ({ ...overNodes(), private: true }) as unknown as DoctorReport);
+  try { expect(await message(["doctor", "--json"], context)).toBe(POLICY_WITHHELD); } finally { reportSpy.mockRestore(); }
+});
+
+test("#1051: a large report that also carries a configured pattern shows neither the pattern nor report text, whichever cause it reads", async () => {
+  const { home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: ["synthetic-pattern-1051"] }));
+  const report = overNodes() as unknown as { groups: string[][] };
+  report.groups[1]!.push("synthetic-pattern-1051");
+  const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report as unknown as DoctorReport);
+  try {
+    await withText("rendered synthetic-pattern-1051 00002099", async () => { for (const args of [["doctor"], ["doctor", "--json"]]) {
+      expect(await runCli(args, person)).toContain("synthetic-pattern-1051");
+      const result = await message(args, context);
+      expect([TOO_LARGE, POLICY_WITHHELD]).toContain(result);
+      expect(result).not.toContain("synthetic-pattern-1051"); expect(result).not.toContain("0000"); expect(result).not.toContain("amem.doctor");
+    } });
+  } finally { reportSpy.mockRestore(); }
+});
+
+test("#1051: report_too_large leaves main() with the stream and exit code of policy_withheld", async () => {
+  const run = async (report: DoctorReport) => {
+    statusHome();
+    const logged: string[] = [], output: string[] = [];
+    const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
+    const stderr = spyOn(console, "error").mockImplementation((...args: unknown[]) => { logged.push(args.join(" ")); });
+    const stdout = spyOn(process.stdout, "write").mockImplementation(((chunk: unknown, encoding: unknown, callback?: () => void) => {
+      output.push(String(chunk));
+      if (typeof encoding === "function") (encoding as () => void)(); else callback?.();
+      return true;
+    }) as typeof process.stdout.write);
+    const oldExit = process.exitCode, oldMarker = process.env.CLAUDECODE;
+    process.env.CLAUDECODE = "1"; process.exitCode = 0;
+    try { await main(["doctor", "--json"]); return { logged: logged.join("\n"), output, exit: process.exitCode }; }
+    finally {
+      reportSpy.mockRestore(); stderr.mockRestore(); stdout.mockRestore(); process.exitCode = oldExit ?? 0;
+      if (oldMarker === undefined) delete process.env.CLAUDECODE; else process.env.CLAUDECODE = oldMarker;
+    }
+  };
+  const size = await run(overNodes()), policy = await run({ schema: "amem.doctor/v1", private: true } as unknown as DoctorReport);
+  expect(size.logged).toBe(policy.logged.replace(POLICY_WITHHELD, TOO_LARGE));
+  expect(size.logged).toContain(TOO_LARGE); expect(policy.logged).toContain(POLICY_WITHHELD);
+  expect(size.output).toEqual([]); expect(policy.output).toEqual([]);
+  expect(size.exit).toBe(policy.exit); expect(size.exit).toBe(1);
+});
+
+test("#1051: a real home past the node bound reads report_too_large in a marked doctor while the person reads it all", async () => {
+  const { context, person } = await largeDoctorHome(4_200, { piiPatterns: ["absent-from-this-home"] });
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    expect(Buffer.byteLength(await runCli(args, person), "utf8")).toBeGreaterThan(16 * 1024);
+    expect(await message(args, context)).toBe(TOO_LARGE);
+  }
+}, 300_000);
 
 test("#1048: a run only the rendered JSON carries withholds a marked doctor's JSON while its text presentation passes", async () => {
   const { home, context, person } = statusHome();
