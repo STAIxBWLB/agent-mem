@@ -1,10 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CandidateStore } from "../src/memory/candidates.ts";
-import * as pending from "../src/memory/candidate-pending.ts";
-import { markShown, pendingSummary } from "../src/memory/candidate-pending.ts";
+import { markShown, pendingSummary, readCandidates } from "../src/memory/candidate-pending.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { runCli } from "../src/cli.ts";
@@ -55,13 +54,13 @@ test("empty and unavailable candidate sidecars publish no false day boundary", (
   expect(bounds).toEqual([]);
 });
 
-// #1026: status is a read. A closed (checkpointed) store keeps its full home byte-identical, a live WAL's committed rows stay
-// visible, a WAL without its -shm or a writer mid-read is unavailable rather than an undercount.
+// #1026: status is a read. Every candidate-store state keeps the full home byte-identical from the very first call, committed WAL
+// rows stay visible, and a writer that changes the files mid-read makes the read unavailable rather than stale.
 function snapshot(root: string): string[] {
   const out: string[] = [];
   const walk = (dir: string) => { for (const name of readdirSync(dir).sort()) {
     const path = join(dir, name), stat = lstatSync(path, { bigint: true });
-    out.push(`${path.slice(root.length)} ${stat.isDirectory() ? "dir" : `${stat.size} ${stat.mtimeNs} ${stat.ino}`}`);
+    out.push(`${path.slice(root.length)} ${stat.isDirectory() ? "dir" : `${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`}`);
     if (stat.isDirectory()) walk(path);
   } };
   walk(root); return out;
@@ -76,80 +75,110 @@ async function status(r: { base: string; cwd: string }, json: boolean): Promise<
   try { return await runCli(json ? ["status", "--json"] : ["status"], { cwd: r.cwd, env: {}, stdinTTY: false }); }
   finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }
+const candidatesOf = (out: string) => (JSON.parse(out) as { candidates: unknown }).candidates;
+const UNAVAILABLE = "candidates.db exists but cannot be read";
+function expectCount(out: string, json: boolean, count: number) {
+  if (json) expect(candidatesOf(out)).toMatchObject({ count });
+  else expect(out).toContain(count ? `candidates:          ${count} pending` : "candidates:          none pending");
+}
+function expectUnavailable(out: string, json: boolean) {
+  if (json) expect(candidatesOf(out)).toEqual({ unavailable: UNAVAILABLE });
+  else expect(out).toContain(UNAVAILABLE);
+}
+function put(base: string, project: string, text: string, at = Date.now()) {
+  const store = new CandidateStore({ memoryDir: base, now: () => at });
+  try { store.put({ project, kind: "memory", text }, "public"); } finally { store.close(); }
+}
 // A closed store may keep an empty -wal and its -shm (or SQLite may already have removed them); a copied or truncation-checkpointed home has neither.
 function dropEmptySidecars(base: string) {
   const file = join(base, "candidates.db");
   expect(lstatSync(file + "-wal", { throwIfNoEntry: false })?.size ?? 0).toBe(0);
   rmSync(file + "-wal", { force: true }); rmSync(file + "-shm", { force: true });
 }
-const candidatesOf = (out: string) => (JSON.parse(out) as { candidates: unknown }).candidates;
+/** A quiescent store whose last connection skipped the truncating checkpoint: db, a -wal with frames and, optionally, its -shm, with no process attached. */
+function quiescentWal(r: { base: string; project: string }, shm: boolean) {
+  const live = home(), file = join(live, "candidates.db");
+  put(live, r.project, "Public quiescent first fixture");
+  const store = new CandidateStore({ memoryDir: live });
+  try {
+    store.put({ project: r.project, kind: "memory", text: "Public quiescent second fixture" }, "public");
+    expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
+    for (const suffix of ["", "-wal", ...(shm ? ["-shm"] : [])]) writeFileSync(join(r.base, "candidates.db" + suffix), readFileSync(file + suffix));
+  } finally { store.close(); }
+}
 
-for (const json of [false, true]) test(`#1026 amem status${json ? " --json" : ""} leaves a closed candidate store's home untouched`, async () => {
-  const r = statusRig(), now = Date.now();
-  seed(r.base, r.project, now);
-  const second = new CandidateStore({ memoryDir: r.base, now: () => now - DAY });
-  try { second.put({ project: r.project, kind: "memory", text: "Public second status fixture" }, "public"); } finally { second.close(); }
-  const db = join(r.base, "candidates.db");
-  // The closed writer's empty -wal and -shm are left as they are and read immutably.
-  await status(r, json);
-  let before = snapshot(r.root); await status(r, json); expect(snapshot(r.root)).toEqual(before);
-  dropEmptySidecars(r.base);
-  await status(r, json);   // the first status may create its own home files; the candidate sidecars must stay absent
-  expect(existsSync(db + "-wal")).toBe(false); expect(existsSync(db + "-shm")).toBe(false);
-  before = snapshot(r.root); const out = await status(r, json);
-  expect(snapshot(r.root)).toEqual(before);
-  if (json) expect(candidatesOf(out)).toMatchObject({ count: 2 });
-  else expect(out).toContain("candidates:          2 pending");
+const states = [
+  ["a checkpointed store with no sidecars", (r: ReturnType<typeof statusRig>) => { put(r.base, r.project, "Public first status fixture"); put(r.base, r.project, "Public second status fixture", Date.now() - DAY); dropEmptySidecars(r.base); }],
+  ["a closed store that kept its empty -wal and -shm", (r: ReturnType<typeof statusRig>) => { put(r.base, r.project, "Public first status fixture"); put(r.base, r.project, "Public second status fixture", Date.now() - DAY); }],
+  ["a quiescent -wal with frames and its -shm", (r: ReturnType<typeof statusRig>) => quiescentWal(r, true)],
+  ["a quiescent -wal with frames and no -shm", (r: ReturnType<typeof statusRig>) => quiescentWal(r, false)],
+] as const;
+for (const [name, make] of states) for (const json of [false, true]) test(`#1026 amem status${json ? " --json" : ""} counts ${name} and leaves the home untouched from the first call`, async () => {
+  const r = statusRig(); make(r);
+  for (let call = 0; call < 2; call++) {
+    const before = snapshot(r.root), out = await status(r, json);
+    expect(snapshot(r.root)).toEqual(before);
+    expectCount(out, json, 2);
+  }
 });
 
-test("#1026 a committed row in a live WAL is counted and the writer's files are untouched", () => {
+test("#1026 a committed row in a live WAL is counted and the writer's files keep their identity and size", () => {
   const base = home(), now = Date.now(), file = join(base, "candidates.db");
-  seed(base, "p", now);
+  put(base, "p", "Public live first fixture", now);
   const store = new CandidateStore({ memoryDir: base, now: () => now });
   try {
     store.put({ project: "p", kind: "memory", text: "Public live WAL fixture" }, "public");
-    expect(lstatSync(file + "-wal").size).toBeGreaterThan(0); expect(existsSync(file + "-shm")).toBe(true);
+    expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
     const before = snapshot(base);
     expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
-    expect(snapshot(base).filter(line => !line.startsWith("/candidates.db-shm"))).toEqual(before.filter(line => !line.startsWith("/candidates.db-shm")));
+    expect(snapshot(base)).toEqual(before);   // the -shm included: the read never attaches to it
   } finally { store.close(); }
 });
 
-test("#1026 a WAL with frames but no -shm is unavailable, never an immutable undercount", async () => {
-  const r = statusRig(), now = Date.now(), file = join(r.base, "candidates.db");
-  seed(r.base, r.project, now);
-  const store = new CandidateStore({ memoryDir: r.base, now: () => now });
-  let wal: Buffer;
-  try { store.put({ project: r.project, kind: "memory", text: "Public orphan WAL fixture" }, "public"); wal = readFileSync(file + "-wal"); }
-  finally { store.close(); }
-  dropEmptySidecars(r.base);
-  writeFileSync(file + "-wal", wal);
-  expect(existsSync(file + "-shm")).toBe(false);
-  expect(pendingSummary(r.base, [r.project], now, true)).toBeNull();
-  const before = snapshot(r.root);
-  expect(candidatesOf(await status(r, true))).toEqual({ unavailable: "candidates.db exists but cannot be read" });
-  expect(snapshot(r.root)).toEqual(before);
+test("#1026 the last writer closing mid-read never makes the reader recreate sidecars", () => {
+  const base = home(), file = join(base, "candidates.db");
+  put(base, "p", "Public race first fixture");
+  const store = new CandidateStore({ memoryDir: base });
+  store.put({ project: "p", kind: "memory", text: "Public race second fixture" }, "public");
+  let readFrom = "";
+  const result = readCandidates(file, db => { readFrom = db.filename; store.close(); return 1; });
+  expect(readFrom.startsWith(realPath(base)) || readFrom.startsWith(base)).toBe(false);   // a private copy, never the home's database
+  expect(readFrom).not.toBe("");
+  // The copy was taken and verified before the close, so its count stands; the close checkpointed without the reader attached.
+  expect(result).toEqual({ ok: true, value: 1 });
+  expect(lstatSync(file + "-wal", { throwIfNoEntry: false })?.size ?? 0).toBe(0);
+  const after = snapshot(base);
+  expect(readCandidates(file, () => 1)).toEqual({ ok: true, value: 1 });
+  expect(snapshot(base)).toEqual(after);
 });
 
 test("#1026 a writer that appears mid-read makes the immutable read unavailable", () => {
-  // Namespace access so the rest of this file still runs against a base without readCandidates (Linux before/after).
-  const { readCandidates } = pending as unknown as { readCandidates: typeof import("../src/memory/candidate-pending.ts").readCandidates };
-  expect(typeof readCandidates).toBe("function");
-  const base = home(), now = Date.now(), file = join(base, "candidates.db");
-  seed(base, "p", now);
+  const base = home(), file = join(base, "candidates.db");
+  put(base, "p", "Public mid-read fixture"); dropEmptySidecars(base);
   expect(readCandidates(file, () => 1)).toEqual({ ok: true, value: 1 });
   expect(readCandidates(file, () => { writeFileSync(file + "-wal", ""); return 1; })).toEqual({ ok: false });
 });
 
-for (const json of [false, true]) test(`#1026 status${json ? " --json" : ""}: a missing store stays absent and a garbage one is unavailable`, async () => {
+test("#1026 a linked memory home reads like its target, checkpointed and with WAL frames", () => {
+  const target = home(), link = join(home(), "linked-memory"), now = Date.now();
+  symlinkSync(target, link);
+  put(target, "p", "Public linked first fixture", now); dropEmptySidecars(target);
+  expect(pendingSummary(link, ["p"], now, true)?.count).toBe(1);
+  const store = new CandidateStore({ memoryDir: target, now: () => now });
+  try {
+    store.put({ project: "p", kind: "memory", text: "Public linked WAL fixture" }, "public");
+    expect(pendingSummary(link, ["p"], now, true)?.count).toBe(2);
+  } finally { store.close(); }
+});
+
+for (const json of [false, true]) test(`#1026 status${json ? " --json" : ""}: missing stays absent, garbage and a dangling link are unavailable`, async () => {
   const r = statusRig(), file = join(r.base, "candidates.db");
-  const missing = await status(r, json);
-  expect(existsSync(file)).toBe(false);
-  if (json) expect(candidatesOf(missing)).toMatchObject({ count: 0 });
-  writeFileSync(file, "not a database");
-  await status(r, json);
-  const before = snapshot(r.root), out = await status(r, json);
-  expect(snapshot(r.root)).toEqual(before);
-  if (json) expect(candidatesOf(out)).toEqual({ unavailable: "candidates.db exists but cannot be read" });
-  else expect(out).toContain("candidates.db exists but cannot be read");
+  expectCount(await status(r, json), json, 0);
+  expect(lstatSync(file, { throwIfNoEntry: false })).toBeUndefined();
+  for (const make of [() => writeFileSync(file, "not a database"), () => { rmSync(file); symlinkSync(join(r.root, "missing.db"), file); }]) {
+    make();
+    const before = snapshot(r.root), out = await status(r, json);
+    expect(snapshot(r.root)).toEqual(before);
+    expectUnavailable(out, json);
+  }
 });
