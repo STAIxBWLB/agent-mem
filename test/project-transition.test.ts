@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { homeSnapshot } from "./home-snapshot.ts";
 import { recordContextData } from "../src/hook-record.ts";
 import { runHook } from "../src/hooks.ts";
 import { runCli } from "../src/cli.ts";
@@ -164,13 +165,7 @@ test("an inherited GIT_DIR never yields a false transition, and keep-separate re
 // counted as the catalog counts it, or omitted (null). The SessionStart brief reads no log, index or gate for one, so it shows the
 // transition with no count in every home. Each read gets its own fresh fixture and snapshot.
 describe("#1039: status and doctor count the previous key's notes without changing the memory home, and the brief shows no count", () => {
-  // The whole memory home, recursively: every file keeps its size and inode, and every file but an existing full -shm its times.
-  const files = (dir: string, under = ""): string[] => readdirSync(join(dir, under), { withFileTypes: true }).flatMap(e =>
-    e.isDirectory() ? files(dir, join(under, e.name)) : [join(under, e.name)]).sort();
-  const snap = (dir: string) => Object.fromEntries(files(dir).map(name => {
-    const s = statSync(join(dir, name), { bigint: true });
-    return [name, name.endsWith("-shm") ? { size: s.size, ino: s.ino } : { size: s.size, ino: s.ino, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs }];
-  }));
+  const snap = (dir: string) => homeSnapshot(dir);
   type Shape = "dbOnly" | "quiet" | "shortShm" | "liveWriter";
   // The SessionStart hook writes its own capture, metrics and cache files by design; every other file, the index included, stays.
   const hookOwned = /^(hook-project|hook-spool)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
@@ -208,9 +203,6 @@ describe("#1039: status and doctor count the previous key's notes without changi
   };
   for (const shape of ["dbOnly", "quiet", "shortShm", "liveWriter"] as const) {
     for (const [name, read] of Object.entries(reads)) {
-      // Refs #1041: doctor's own sections rewrite the index in the quiet and 1-byte -shm shapes, and on Linux in the db-only shape
-      // (they create -wal and -shm), so those doctor cases wait for #729. Only the transition count is covered by #1039.
-      if (name === "doctor --json" && shape !== "liveWriter") continue;
       test(`${shape}: ${name}`, async () => {
         const t = await transitioned(shape);
         if (name.startsWith("withheld")) {
