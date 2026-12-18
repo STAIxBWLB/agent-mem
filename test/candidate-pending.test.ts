@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -177,6 +178,69 @@ test("#1026 a linked memory home reads like its target, checkpointed and with WA
     store.put({ project: "p", kind: "memory", text: "Public linked WAL fixture" }, "public");
     expect(pendingSummary(link, ["p"], now, true)?.count).toBe(2);
   } finally { store.close(); }
+});
+
+// #723 step 1: one case per #1030 review finding. A case passes on main exactly when that finding is refuted; the crash and the
+// lock holder are separate processes because both claims are about another process's file and lock state.
+function crashWriter(base: string, project: string) {
+  const store = new URL("../src/memory/candidates.ts", import.meta.url).href;
+  const code = `const {CandidateStore}=await import(${JSON.stringify(store)});const s=new CandidateStore({memoryDir:${JSON.stringify(base)}});s.put({project:${JSON.stringify(project)},kind:"memory",text:"Public crashed writer fixture"},"public");process.kill(process.pid,"SIGKILL");`;
+  const result = Bun.spawnSync([process.execPath, "--smol", "-e", code], { stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+  expect(result.signalCode, result.stderr.toString()).toBe("SIGKILL");
+}
+function lockProbe(file: string): string {
+  const code = `const {Database}=await import("bun:sqlite");const db=new Database(${JSON.stringify(file)});try{db.run("PRAGMA busy_timeout = 0");db.run("BEGIN EXCLUSIVE");console.log("acquired");}catch(error){console.log(/locked|busy/i.test(String(error?.message ?? error))?"busy":"error "+String(error?.message ?? error));}finally{try{db.close();}catch{}}`;
+  return Bun.spawnSync([process.execPath, "--smol", "-e", code], { stdout: "pipe", stderr: "pipe", timeout: 10_000 }).stdout.toString().trim();
+}
+
+test("#723 #1: a crashed writer's committed WAL frames are counted and its log is kept, not unlinked", () => {
+  const base = home(), now = Date.now(), file = join(base, "candidates.db");
+  put(base, "p", "Public crashed first fixture", now);
+  crashWriter(base, "p");
+  expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
+  const before = snapshot(base);
+  expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
+  expect(pendingSummary(base, ["p"], now)?.count).toBe(2);
+  expect(snapshot(base)).toEqual(before);
+  put(base, "p", "Public after the read fixture", now);
+  expect(pendingSummary(base, ["p"], now)?.count).toBe(3);
+});
+
+test("#723 #2: a write lock held over an uncheckpointed candidates.db is still held after the read", () => {
+  const base = home(), now = Date.now(), file = join(base, "candidates.db");
+  put(base, "p", "Public lock fixture", now);
+  crashWriter(base, "p");
+  const db = new Database(file);
+  try {
+    db.run("PRAGMA busy_timeout = 3000"); db.run("BEGIN IMMEDIATE");
+    expect(lstatSync(file + "-wal").size).toBeGreaterThan(0);
+    expect(lockProbe(file)).toBe("busy");
+    expect(pendingSummary(base, ["p"], now, true)?.count).toBe(2);
+    expect(lockProbe(file)).toBe("busy");
+  } finally { db.close(); }
+});
+
+test("#723 #3: a WAL-mode database whose sidecars were removed is read without creating any", () => {
+  const r = statusRig();
+  quiescentWal(r, true);
+  const file = join(r.base, "candidates.db");
+  rmSync(file + "-wal"); rmSync(file + "-shm");
+  const before = snapshot(r.root);
+  expect(pendingSummary(r.base, [r.project])?.count).toBe(1);   // the checkpointed row; the deleted frames are not invented back
+  expect(pendingSummary(r.base, [r.project], Date.now(), true)?.count).toBe(1);
+  expect(snapshot(r.root)).toEqual(before);
+});
+
+test("#723 #4: an empty candidates.db beside a residual -wal is unavailable and the log survives both modes", () => {
+  const r = statusRig(), file = join(r.base, "candidates.db"), wal = file + "-wal";
+  quiescentWal(r, true);
+  expect(lstatSync(wal).size).toBeGreaterThan(0);
+  writeFileSync(file, "");
+  const before = snapshot(r.root);
+  expect(pendingSummary(r.base, [r.project], Date.now(), true)).toBeNull();
+  expect(pendingSummary(r.base, [r.project])).toEqual(EMPTY_PENDING);
+  expect(lstatSync(wal, { throwIfNoEntry: false }), "the read removed the residual -wal").toBeDefined();
+  expect(snapshot(r.root)).toEqual(before);
 });
 
 for (const json of [false, true]) test(`#1026 status${json ? " --json" : ""}: missing stays absent, garbage and a dangling link are unavailable`, async () => {
