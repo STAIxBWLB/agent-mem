@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatCliError, main, runCli } from "../src/cli.ts";
@@ -8,6 +8,9 @@ import * as configModule from "../src/memory/config.ts";
 import * as mcpMemory from "../src/mcp-memory.ts";
 import { PURGE_PUBLICATION_BLOCK_FILE } from "../src/memory/purge-intent.ts";
 import { writePurgeState } from "../src/memory/purge-generation.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type NoteEntry } from "../src/memory/store.ts";
 import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
 import { hookBin } from "./fakes/hooks-fixture.ts";
 
@@ -472,3 +475,66 @@ test("#1048: a marked keep-separate with no transition keeps the person's exit c
   expect(agent.stderr.toString()).toContain("Usage: amem project keep-separate [options]");
   expect(agent.stdout.toString()).toBe("");
 });
+
+/**
+ * #735: a home whose one duplicate group joins `count` ids, so the rendered report passes the standalone policy's 16 KiB
+ * per-string bound while its payload stays inside the policy's 4096-node bound. The log lines are written by hand because
+ * 1,700 stored notes cost seconds to append and reach only 16,000 rendered bytes.
+ */
+async function largeDoctorHome(count: number, config?: unknown) {
+  const { root, cwd, home, context, person } = statusHome();
+  mkdirSync(home, { recursive: true });
+  chmodSync(home, 0o700);                                                // purge preparation refuses a home other users can reach
+  if (config !== undefined) writeFileSync(join(home, "amem.config.json"), JSON.stringify(config));
+  new MemoryStore({ memoryDir: home, deferPromotions: true }).close();
+  await migrateShards({ memoryDir: home, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const project = memoryProjectKey(cwd);
+  openShardStore({ memoryDir: home, project, now: () => Date.parse("2026-12-01T00:00:00.000Z"), deferPromotions: true, screen: () => "promote" }).close();
+  const shard = readdirSync(join(home, "projects"), { withFileTypes: true }).find(row => row.isDirectory())?.name;
+  if (shard === undefined) throw new Error("the migration left no project shard");
+  const machine = (JSON.parse(readFileSync(join(home, "projects", shard, "machine.json"), "utf8")) as { id: string }).id;
+  const lines: string[] = [];
+  let at = Date.parse("2026-12-01T00:00:00.000Z");
+  for (let index = 0; index < count; index++) {
+    at += 1000;
+    const body = { schema: MEMORY_SCHEMA, at: new Date(at).toISOString(), machine, op: "note", project, scope: "project", tier: "long",
+      kind: "decision", peer: "person", source: "person", text: "identical fixture body", about: ["path:public.ts"] };
+    lines.push(JSON.stringify({ ...body, id: entryId(body as unknown as Omit<NoteEntry, "id">) }));
+  }
+  writeFileSync(join(home, "projects", shard, "log", `${machine}.jsonl`), `${lines.join("\n")}\n`);
+  return { root, cwd, home, context, person };
+}
+
+test("#735: a clean report past the 16 KiB per-string bound reaches a marked doctor in both presentations", async () => {
+  const { context, person } = await largeDoctorHome(1_700, { piiPatterns: ["absent-from-this-home"] });
+  const text = await runCli(["doctor"], person);
+  expect(Buffer.byteLength(text, "utf8")).toBeGreaterThan(16 * 1024);    // the size the whole-string policy snapshot refuses
+  expect(await runCli(["doctor"], context)).toBe(text);
+  const mine = await runCli(["doctor", "--json"], person), agent = await runCli(["doctor", "--json"], context);
+  expect(Buffer.byteLength(mine, "utf8")).toBeGreaterThan(16 * 1024);    // the payload alone passes, so the text arm is the sized one
+  expect(clockFree(agent)).toBe(clockFree(mine));
+}, 120_000);
+
+test("#735: above the bound a marked doctor is screened as the whole rendered report, at and past the per-string bound", async () => {
+  const { home, context, person } = await largeDoctorHome(1_700, { piiPatterns: ["absent-from-this-home"] });
+  const clean = await runCli(["doctor"], person), payload = await runCli(["doctor", "--json"], person);
+  // The duplicates row spells one 1,700-id group as `abcdef12 = 3456789a = ...`, so the text carries a run the JSON payload
+  // never joins. A pattern taken from that run is rendered-only: the payload pass screens each id string alone, so only the
+  // whole rendered string can refuse it.
+  const bound = 16 * 1024, bytes = Buffer.from(clean, "utf8");
+  const atBound = bytes.subarray(bound - 4, bound + 8).toString("utf8"), pastBound = bytes.subarray(bound + 1024, bound + 1036).toString("utf8");
+  // Hex ids, spaces and the join's `=` only: a window from the joined run, never from a row's prose.
+  expect(atBound).toMatch(/^[0-9a-f =]+$/); expect(pastBound).toMatch(/^[0-9a-f =]+$/);
+  for (const pattern of [atBound, pastBound]) {
+    expect(clean.split(pattern)).toHaveLength(2);                        // one occurrence, inside the joined run
+    expect(payload).not.toContain(pattern);                              // none anywhere in the payload
+  }
+  for (const pattern of [atBound, pastBound]) {
+    writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: [pattern] }));
+    expect(await runCli(["doctor"], person)).toContain(pattern);         // the person still reads the whole report
+    const result = await message(["doctor"], context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain(pattern);
+    // The same report's payload passes the object pass, so the refusal above is the rendered string's alone.
+    expect(clockFree(await runCli(["doctor", "--json"], context))).toBe(clockFree(await runCli(["doctor", "--json"], person)));
+  }
+}, 120_000);
