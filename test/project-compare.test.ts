@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { aliasLogPath, appendAlias } from "../src/memory/aliases.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { readCatalogFresh } from "../src/memory/catalog.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { appendLifecycle, lifecyclePath } from "../src/memory/lifecycle.ts";
 import { compareProjectKeys, type ProjectKeyComparison } from "../src/memory/project-compare.ts";
@@ -360,4 +361,18 @@ test("#889 logs over the freshness limit give their own reason and no futile reb
   expect(c.next.reason).toContain("freshness limit");
   expect(c.next.reason).not.toContain("amem search");
   expect(c.next.commands).toEqual([]);
+});
+
+// #1048: a shard's index is a generation index, which the store never prunes, so its count is the raw rows its catalog reports:
+// the expired row stays counted here, and the comparison still writes nothing.
+test("#1048 a shard's expired note stays in the curated count its catalog reports", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const store = openShardStore({ memoryDir: h.base, project: OLD, deferPromotions: true });
+  try {
+    store.note({ op: "note", project: OLD, scope: "project", tier: "short", kind: "contract", peer: "person", source: "person",
+      text: `${BODY} expired`, about: [], expires: new Date(Date.now() - 60_000).toISOString() });
+  } finally { store.close(); }
+  const c = h.compare(OLD, NEW);
+  expect(c.old.curated).toBe(3);
+  expect(readCatalogFresh(h.base).find(project => project.key === OLD)?.curatedEntries).toBe(3);
 });

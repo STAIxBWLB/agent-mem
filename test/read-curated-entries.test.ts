@@ -5,17 +5,20 @@ import { appendFileSync, chmodSync, closeSync, existsSync, linkSync, lstatSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildRevisionHelper, growCuratedSegment } from "./fakes/curated-revision.ts";
+import { homeSnapshot } from "./home-snapshot.ts";
 import { runCli } from "../src/cli.ts";
-import { canonicalJSON } from "../src/memory/generation.ts";
+import { canonicalJSON, readSelector, writeProfileJSON } from "../src/memory/generation.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { migrate } from "../src/memory/migrate.ts";
 import { memoryGitSync } from "../src/memory/platform.ts";
 import { exportReadOnlyProjectJsonl } from "../src/memory/project-export.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
-import { READ_CURATED_COPY_MAX_BYTES, estimateCuratedFreshness, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFreshnessHook } from "../src/memory/read-curated-entries.ts";
+import { READ_CURATED_COPY_MAX_BYTES, countProjectCuratedNotes, estimateCuratedFreshness, readCuratedEntries, setReadCuratedAfterCopyHook, setReadCuratedAfterReadHook, setReadCuratedFinalInventoryHook, setReadCuratedFreshnessHook, setReadCuratedPreflightHook } from "../src/memory/read-curated-entries.ts";
+import { readCatalogFresh } from "../src/memory/catalog.ts";
+import { curatedCount } from "../src/memory/roots.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
-import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type View } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type Entry, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { shardKeyHash } from "../src/memory/shard.ts";
 
@@ -714,3 +717,322 @@ onApfs("#921: a stale user proof drops only that source, and an attested torn ta
   expect(readFileSync(receipt)).not.toEqual(old); // A new proof cannot waive the tail scan.
   await read(false);
 }, 60000);
+
+// #1048: seed shared rows on an earlier clock, then read them before and after an ordinary refresh.
+const DAY_1048 = 24 * 3600_000;
+const live1048 = () => new Date(Date.now() + 7 * DAY_1048).toISOString();
+function short1048(store: MemoryStore, project: string, text: string, extra: { task?: string; expires?: string } = {}) {
+  return store.note({ op: "note", project, scope: "project", tier: "short", kind: "contract", text, peer: "person", source: "person", about: [], ...extra });
+}
+async function expiryHome(build: (store: MemoryStore, project: string, at: number) => void, sharded = false, daysAgo = 30) {
+  const root = mkdtempSync(join(tmpdir(), "amem-count-1048-")), base = join(root, "memory"), previous = process.env.AMEM_HOME;
+  process.env.AMEM_HOME = base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; rmSync(root, { recursive: true, force: true }); });
+  expect(memoryGitSync(["init", "--quiet", root], { encoding: "utf8" }).status).toBe(0);
+  const project = memoryProjectKey(root), at = Date.now() - daysAgo * DAY_1048;
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true, now: () => at });
+  try { build(store, project, at); } finally { store.close(); }
+  if (sharded) await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
+  return { root, base, project, at };
+}
+/**
+ * The catalog's own count for the key, taken afterwards: a writable open refreshes and prunes, and the rows it leaves are what the catalog's
+ * query counts. Rows, never views: `MemoryStore.counts` is the store's read view, and the catalog opens the index and runs `COUNT(*)`.
+ */
+function catalogCount(base: string, project: string): number {
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  try { store.refresh(); } finally { store.close(); }
+  const db = new Database(join(base, indexFileName(false)));
+  try { return (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(project) as { n: number }).n; }
+  finally { db.close(); }
+}
+function expectSharedCount(base: string, project: string, expected: number | "unavailable"): void {
+  const before = homeSnapshot(base, { hash: true });
+  expect(countProjectCuratedNotes(base, project)).toBe(expected);
+  expect(curatedCount(base, project)).toBe(expected === "unavailable" ? null : expected);
+  expect(homeSnapshot(base, { hash: true })).toEqual(before);
+}
+
+function afterCleanup(base: string, project: string, remaining: number): void {
+  expectSharedCount(base, project, "unavailable");
+  expect(catalogCount(base, project)).toBe(remaining);
+  expectSharedCount(base, project, remaining);
+}
+
+test("#1048: an expired short note withholds only its own key's count until refresh", async () => {
+  const f = await expiryHome((store, project) => {
+    short1048(store, project, "#1048 past its deadline");
+    short1048(store, project, "#1048 surviving note", { expires: live1048() });
+    short1048(store, "other", "#1048 unrelated key", { expires: live1048() });
+  });
+  expectSharedCount(f.base, "other", 1);
+  afterCleanup(f.base, f.project, 1);
+  expect(catalogCount(f.base, "other")).toBe(1);
+});
+
+for (const expired of [false, true]) {
+  test(`#1048: a demoted note ${expired ? "withholds the count until refresh" : "still counts before its deadline"}`, async () => {
+    const f = await expiryHome((store, project, at) => {
+      const id = store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", text: "#1048 demotion", peer: "person", source: "person", about: [] });
+      expect(store.demote(id, "person", project, expired ? new Date(at + 3600_000).toISOString() : live1048())).toBeDefined();
+    }, false, 2);
+    if (expired) afterCleanup(f.base, f.project, 0);
+    else {
+      expectSharedCount(f.base, f.project, 1);
+      expect(catalogCount(f.base, f.project)).toBe(1);
+    }
+  });
+}
+
+test("#1048: superseded and forgotten catalog rows with no expired deadline still count", async () => {
+  const f = await expiryHome((store, project) => {
+    const note = (text: string) => store.note({ op: "note", project, scope: "project", tier: "long", kind: "contract", text, peer: "person", source: "person", about: [] });
+    expect(store.supersede(note("older"), note("newer"), "person", project)).toBe(true);
+    expect(store.forget(note("forgotten"), "person", project)).toBeDefined();
+  });
+  expectSharedCount(f.base, f.project, 3);
+  expect(catalogCount(f.base, f.project)).toBe(3);
+});
+
+test("#1048: an expired row retained by refresh keeps the count unavailable", async () => {
+  const f = await expiryHome((store, project) => {
+    const id = short1048(store, project, "#1048 forgotten short note");
+    expect(store.forget(id, "person", project)).toBeDefined();
+  });
+  expectSharedCount(f.base, f.project, "unavailable");
+  expect(catalogCount(f.base, f.project)).toBe(1);
+  expectSharedCount(f.base, f.project, "unavailable");
+});
+
+/** Rows appended to the log without the write path's side effects: the state a crash partway through leaves behind. */
+function appendWithoutPromotion(base: string, bodies: Record<string, unknown>[]): void {
+  const { id: machine } = JSON.parse(readFileSync(join(base, "machine.json"), "utf8")) as { id: string };
+  const segment = join(base, "local", `${machine}.jsonl`);
+  for (const body of bodies) {
+    const line = { schema: MEMORY_SCHEMA, machine, ...body } as unknown as Omit<Entry, "id">;
+    appendFileSync(segment, `${JSON.stringify({ ...line, id: entryId(line) })}\n`, { mode: 0o600 });
+  }
+  // One refresh after every row: an expired row alone would be pruned on open, before its settlement could hold it.
+  const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
+  try { store.refresh(); } finally { store.close(); }
+}
+test("#1048: a settled task's short decision the promotion has not taken is still counted", async () => {
+  // The note's own unsettled horizon (90 days from its write) passed 100 days ago: only the settlement holds it, so a count that
+  // misses the settle row reads 0 here.
+  const task = `expiry-1048@held-${Date.now()}`;
+  const f = await expiryHome(() => {});
+  appendWithoutPromotion(f.base, [
+    { at: new Date(f.at - 160 * DAY_1048).toISOString(), op: "note", project: f.project, scope: "project", tier: "short", kind: "contract",
+      peer: "person", source: "person", text: "#1048 decision held for a settled task", about: [], task },
+    { at: new Date(f.at).toISOString(), op: "settle", target: task, actor: "person", by: new Date(f.at + 14 * DAY_1048).toISOString() },
+  ]);
+  expectSharedCount(f.base, f.project, 1);
+  expect(catalogCount(f.base, f.project)).toBe(1);
+});
+
+test("#1048: an explicit expiry withholds the count until refresh", async () => {
+  const f = await expiryHome((store, project, at) => { short1048(store, project, "#1048 short note with a passed expires", { expires: new Date(at + 1000).toISOString() }); });
+  afterCleanup(f.base, f.project, 0);
+});
+
+test("#1048: a short note inside its deadline is counted unchanged", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 short note inside its deadline", { expires: live1048() }); });
+  expectSharedCount(f.base, f.project, 1);
+  expect(catalogCount(f.base, f.project)).toBe(1);
+});
+
+/** The segment this home's entries land in: a short note is local, a promoted one is a log segment. */
+function segmentOf(base: string): string {
+  const { id: machine } = JSON.parse(readFileSync(join(base, "machine.json"), "utf8")) as { id: string };
+  for (const dir of ["local", "log"]) {
+    const file = join(base, dir, `${machine}.jsonl`);
+    if (existsSync(file)) return file;
+  }
+  throw new Error("fixture has no segment");
+}
+
+// Run the synthetic writer at a known point. A refused read alone is insufficient evidence:
+// the callback must complete and the count must leave the writer's entire home intact.
+function changedDuringCount(f: { base: string; project: string }, hook: typeof setReadCuratedAfterReadHook, change: (file: string) => void) {
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  hook(file => {
+    change(file);
+    changed = homeSnapshot(f.base, { hash: true });
+  });
+  try {
+    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(changed).toBeDefined();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+  } finally { hook(undefined); }
+}
+
+for (const change of ["append", "new segment", "journal", "empty WAL", "index", "profile.json", "shards.json"] as const) {
+  test(`#1048: omit the transition count on a concurrent ${change}`, async () => {
+    const f = await expiryHome((store, project) => { short1048(store, project, "#1048 live count", { expires: live1048() }); });
+    const before = homeSnapshot(f.base, { hash: true });
+    expect(curatedCount(f.base, f.project)).toBe(1);
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
+    expect(catalogCount(f.base, f.project)).toBe(1);
+
+    // The last five changes land at the closing walk. They do not affect log membership.
+    const hook = change === "append" || change === "new segment" ? setReadCuratedAfterReadHook : setReadCuratedFinalInventoryHook;
+    changedDuringCount(f, hook, file => {
+      switch (change) {
+        case "append": {
+          const file = segmentOf(f.base);
+          const { id, ...body } = JSON.parse(readFileSync(file, "utf8").trim());
+          body.text = "concurrent entry";
+          appendFileSync(file, canonicalJSON({ ...body, id: entryId(body) }) + "\n");
+          break;
+        }
+        case "new segment": writeFileSync(join(f.base, "log", "segment-1048.jsonl"), ""); break;
+        case "journal": writeFileSync(`${file}-journal`, ""); break;
+        case "empty WAL": {
+          const wal = `${file}-wal`;
+          if (existsSync(wal)) rmSync(wal);
+          else writeFileSync(wal, "");
+          break;
+        }
+        case "index": renameSync(file, `${file}.old`); break;
+        default: writeFileSync(join(f.base, change), "not json");
+      }
+    });
+    if (change === "append") expect(catalogCount(f.base, f.project)).toBe(2);
+  }, 30000);
+}
+
+test("#1048: a shared-v1 home whose placement activation is pending omits the count", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a pending activation", { expires: live1048() }); });
+  // The catalog refuses this home (`placementSelectorRefusal`), so a number here would name rows no listing shows.
+  const intent = join(f.base, "sync-placement-activation.json");
+  writeFileSync(intent, "{}");
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(curatedCount(f.base, f.project)).toBeNull();
+  } finally { rmSync(intent, { force: true }); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+}, 30000);
+
+test("#1048: a split home asked for the shared-v1 count omits it", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 a split home's live note", { expires: live1048() }); }, true);
+  expect(existsSync(join(f.base, "shards.json"))).toBe(true);
+  const before = homeSnapshot(f.base, { hash: true });
+  expect(countProjectCuratedNotes(f.base, f.project, undefined, { selector: "shared" })).toBe("unavailable");
+  expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
+}, 30000);
+
+/** The catalog's own figure for the key, from a fresh scan of the shards (`amem projects` reads the same rows). */
+function catalogEntries(base: string, project: string): number | null {
+  return readCatalogFresh(base).find(project_ => project_.key === project)?.curatedEntries ?? null;
+}
+
+test("#1048: a split home counts the raw rows its shard catalog reports", async () => {
+  const f = await expiryHome((store, project) => {
+    short1048(store, project, "#1048 split home's expired note");
+    short1048(store, project, "#1048 split home's live note", { expires: live1048() });
+  }, true);
+  const before = tree(f.base);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(2);
+  expect(tree(f.base)).toEqual(before);
+  // The shard's index is a generation index, which `MemoryStore.prune` never prunes: the catalog counts both rows, expired included.
+  expect(catalogEntries(f.base, f.project)).toBe(2);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(2);
+}, 30000);
+
+test("#1048: a generation home counts the raw rows its index holds", async () => {
+  const f = await expiryHome((store, project) => {
+    short1048(store, project, "#1048 generation home's expired note");
+    short1048(store, project, "#1048 generation home's live note", { expires: live1048() });
+  });
+  const { profile } = await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const before = tree(f.base);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(2);
+  expect(tree(f.base)).toEqual(before);
+  // The catalog's own query over the generation index, unmasked: both rows. The store serves one, because its reads hide the expired one.
+  const db = new Database(join(f.base, "generations", profile.generation!, indexFileName(false)));
+  try { expect((db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?").get(f.project) as { n: number }).n).toBe(2); }
+  finally { db.close(); }
+  const store = new MemoryStore({ memoryDir: f.base, profile: { generation: profile.generation! }, deferPromotions: true });
+  try { const { short, long } = store.counts(f.project); expect(short + long).toBe(1); } finally { store.close(); }
+}, 60000);
+
+test("#1048: a generation home's selector replaced by a shared-v1 one omits the count", async () => {
+  // Deactivation writes a shared-v1 selector over the same `profile.json`, so which marker exists reads the same before and after: only the
+  // revision of what names the home tells the two apart.
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a deactivating home", { expires: live1048() }); });
+  await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const profile = join(f.base, "profile.json"), original = readFileSync(profile);
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  const shared = { schema: "agent-mem.profile/v1", kind: "shared-v1" } as const;
+  setReadCuratedFinalInventoryHook(() => writeProfileJSON(profile, shared));
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    // A malformed profile would produce the same refusal without exercising the revision check.
+    expect(readSelector(f.base).selector).toEqual(shared);
+  } finally { setReadCuratedFinalInventoryHook(undefined); writeFileSync(profile, original); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+}, 60000);
+
+test("#1048: replacing the split marker with the same content invalidates a count", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 split selector replacement", { expires: live1048() }); }, true);
+  const marker = join(f.base, "shards.json"), data = JSON.parse(readFileSync(marker, "utf8"));
+  const initial = lstatSync(marker, { bigint: true });
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  setReadCuratedFinalInventoryHook(() => writeProfileJSON(marker, data));
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(lstatSync(marker, { bigint: true }).ino).not.toBe(initial.ino);
+    expect(JSON.parse(readFileSync(marker, "utf8"))).toEqual(data);
+  } finally { setReadCuratedFinalInventoryHook(undefined); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+  expect(catalogEntries(f.base, f.project)).toBe(1);
+}, 30000);
+
+test("#1048: a marker published during preflight omits the count", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a late activation", { expires: live1048() }); });
+  for (const name of ["profile.json", "shards.json"]) {
+    const marker = join(f.base, name);
+    // Withdraw the marker at the start of the closing walk. Only the post-selection check can see it.
+    let published = false, withdrawn = false;
+    setReadCuratedPreflightHook(() => {
+      writeProfileJSON(marker, { schema: "agent-mem.profile/v1", kind: "shared-v1" });
+      published = true;
+    });
+    setReadCuratedFinalInventoryHook(() => { rmSync(marker); withdrawn = true; });
+    try {
+      expect(curatedCount(f.base, f.project)).toBeNull();
+      expect(published).toBe(true);
+      expect(withdrawn).toBe(false);
+    } finally {
+      setReadCuratedPreflightHook(undefined);
+      setReadCuratedFinalInventoryHook(undefined);
+      rmSync(marker, { force: true });
+    }
+  }
+  expect(curatedCount(f.base, f.project)).toBe(1);
+}, 30000);
+
+test("#1048: an unresolved public prune intent in a shared-v1 home omits the count", async () => {
+  // Every reader of a profile-less home refuses while the intent exists, so a number here would name rows the default reader denies.
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted over a public prune intent", { expires: live1048() }); });
+  const intent = join(f.base, "public-prune-view.intent.json");
+  writeFileSync(intent, "{}\n");
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(countProjectCuratedNotes(f.base, f.project, undefined, { selector: "shared" })).toBe("unavailable");
+    expect(curatedCount(f.base, f.project)).toBeNull();
+  } finally { rmSync(intent, { force: true }); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+}, 30000);
+
+test("#1048: a segment rewritten in place at the closing sample omits the count", async () => {
+  // Same length, so the index stamp and the shape are unchanged and no journal appears: only the closing inventory can see the segment the
+  // first walk already stamped.
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1048 counted before a segment is rewritten", { expires: live1048() }); });
+  const file = segmentOf(f.base), original = readFileSync(file), text = original.toString();
+  expect(text.includes("rewritten")).toBe(true);
+  setReadCuratedFinalInventoryHook(() => { writeFileSync(file, text.replace("rewritten", "rewritteN")); });
+  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
+  finally { setReadCuratedFinalInventoryHook(undefined); writeFileSync(file, original); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(1);
+}, 30000);

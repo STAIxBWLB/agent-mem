@@ -99,12 +99,9 @@ export function transitionNotice(t: ProjectTransition): string {
 }
 
 /**
- * Curated notes a key holds, or null (#1039). Counted only where the whole answer can be proved: a shared-v1 home (no
- * `profile.json`, no `shards.json`), whose single index has no prune masks and whose freshness is the plain log check. There it
- * goes through the catalog's reader `countProjectCuratedNotes`, behind the purge and curated format-floor gates: the index is opened
- * immutably, never through a sidecar, and must cover its complete logs within 32 MiB and stay unchanged across the read. A
- * generation or split home, a hot `-journal`, pending WAL frames, a stale or changed index, an unreadable log directory or a log over
- * the budget give null, so a home the proof cannot cover omits the count; no file in the memory home is created, resized or replaced.
+ * Only a shared-v1 home can prove a transition count within 32 MiB of logs. The reader checks the selector again
+ * after the segment inventory, along with the immutable index and its sidecars. Expired rows and incomplete or
+ * changing evidence omit the number. This path never refreshes the store or writes to the home.
  */
 export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
   try {
@@ -113,7 +110,7 @@ export function curatedCount(home: string, key: string, _shardDir?: (home: strin
     if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
     assertNoPendingPurge(home);
     assertFormatFloor(home, "curated");
-    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
+    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES, { selector: "shared" });
     return typeof n === "number" ? n : null;
   } catch { return null; }
 }

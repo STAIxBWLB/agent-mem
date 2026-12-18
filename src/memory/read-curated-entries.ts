@@ -12,8 +12,9 @@ import { aliasLogPath, aliasedKeys, resolveAlias } from "./aliases.ts";
 import { lifecyclePath } from "./lifecycle-log.ts";
 import { activeLegacyArchive, checkedEntry, inspectLegacySnapshot, legacyHead, SegmentReadBudgetError, SegmentReader, type LegacyCheckpoint, type LegacySegmentInspector } from "./bridge.ts";
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
-import { readPublicPruneView } from "./public-prune-view.ts";
+import { PUBLIC_PRUNE_INTENT, readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { placementSelectorRefusal } from "./sync-placement-guard.ts";
 import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
@@ -130,36 +131,79 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
  * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
  * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps. Writes nothing.
+ * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
-export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): number | "absent" | "unavailable" | "limited" {
-  let source: Source;
+export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
+  options: { selector?: "any" | "shared" } = {}): number | "absent" | "unavailable" | "limited" {
   try {
-    if (!existsSync(join(base, "shards.json"))) {
-      const selected = readSelector(base).selector;
-      if (selected?.kind === "generation" && selected.generation) source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
-      else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) source = { dir: base, generation: false, foreign: false };
-      else return "absent";
-    } else {
+    // Bracket source selection itself. Even a replacement at the same path (e.g. deactivation) invalidates the read.
+    const profile = join(base, "profile.json"), shards = join(base, "shards.json");
+    const profileBefore = exportStamp(profile), shardsBefore = exportStamp(shards);
+    const sharedOnly = options.selector === "shared";
+    if (sharedOnly && (profileBefore !== "absent" || shardsBefore !== "absent")) return "unavailable";
+    const split = shardsBefore !== "absent";
+    const descriptor = split ? join(shardDir(base, key), "generation.json") : undefined;
+    const generationBefore = descriptor && exportStamp(descriptor);
+    const sameSelection = () => (!descriptor || exportStamp(descriptor) === generationBefore)
+      && exportStamp(profile) === profileBefore && exportStamp(shards) === shardsBefore;
+
+    let source: Source;
+    if (split) {
       const dir = shardDir(base, key);
-      if (!existsSync(join(dir, "generation.json"))) return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
+      if (generationBefore === "absent") return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
       source = { dir, key, generation: true, foreign: !!resolveShardProfile(base, { project: key }).foreignPruneFormat };
+    } else {
+      // Never follow a newly published selector for a transition. Keep the ordinary reader's activation and intent refusals.
+      if (sharedOnly && (placementSelectorRefusal(base) || lstatSync(join(base, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }))) return "unavailable";
+      const selected = sharedOnly ? undefined : readSelector(base).selector;
+      if (selected?.kind === "generation" && selected.generation) {
+        source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
+      } else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) {
+        source = { dir: base, generation: false, foreign: false };
+      } else return "absent";
     }
-  } catch { return "unavailable"; }
-  const file = join(source.dir, indexFileName(source.foreign));
-  try {
-    const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    if (pending && pending.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";   // #1039: a hot journal
+
+    const file = join(source.dir, indexFileName(source.foreign));
+    preflight?.(file);
+    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
-    let count: number;
+    const budget = { bytes: freshnessBytes, limited: false };
+    let count: number, segments: string;
     try {
-      const budget = { bytes: freshnessBytes, limited: false };
+      segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
+      // A generation catalog retains raw rows. A shared index can need a prune even when every log hash matches.
+      if (!source.generation && hasExpiredSharedRow(db, key, Date.now())) return "unavailable";
       count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
     } finally { db.close(); }
-    const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    return wal && wal.size > 0 || indexStamp(file) !== before ? "unavailable" : count;
+    afterRead?.(file);
+    // The inventory can take thousands of stats. Check the journal, index, WAL and selectors after that walk.
+    finalInventory?.(file);
+    if (segmentInventory(source) !== segments) return "unavailable";
+    if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    return sameSelection() ? count : "unavailable";
   } catch { return "unavailable"; }
+}
+
+/** Only the expiry result of this partial fold is meaningful. Visibility and promotion ancestry never adjust a catalog count. */
+function hasExpiredSharedRow(db: Database, key: string, now: number): boolean {
+  const expirable = `scope = 'project' AND project = ? AND (tier = 'short' OR id IN (SELECT target FROM ops WHERE op = 'demote'))`;
+  const rows = db.query(`SELECT id, at, tier, kind, task, expires FROM entries WHERE ${expirable} LIMIT ?`)
+    .all(key, PROJECT_EXPORT_METADATA_ROWS + 1) as EntryMetadata[];
+  if (!rows.length) return false;
+  if (rows.length > PROJECT_EXPORT_METADATA_ROWS) throw boundedExport;
+  const ops = db.query(`WITH candidates AS (SELECT id, task FROM entries WHERE ${expirable})
+    SELECT id, op, at, target, by FROM ops
+    WHERE (op = 'demote' AND target IN (SELECT id FROM candidates))
+       OR (op = 'settle' AND target IN (SELECT task FROM candidates WHERE task IS NOT NULL))
+    ORDER BY at, id LIMIT ?`).all(key, PROJECT_EXPORT_METADATA_ROWS + 1) as IndexedOp[];
+  if (ops.length > PROJECT_EXPORT_METADATA_ROWS) throw boundedExport;
+  const { expiry } = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops });
+  return rows.some(row => {
+    const deadline = expiry(row);
+    return deadline !== null && Date.parse(deadline) <= now;
+  });
 }
 
 export const CURATED_LOOKUP_NEAR_LIMIT = "the largest source is near the proof limit. Read-only ID lookups may become incomplete";
@@ -374,6 +418,12 @@ function indexStamp(file: string): string {
 /** Test seam (#680 review): runs between the read and its recheck, so a test can write in the gap. */
 let afterRead: ((file: string) => void) | undefined;
 export function setReadCuratedAfterReadHook(hook: ((file: string) => void) | undefined): void { afterRead = hook; }
+/** Test seam (#1048 review): runs just before the closing inventory walk, so a test can publish a selector or a journal where only the guards after that walk can see it. */
+let finalInventory: ((file: string) => void) | undefined;
+export function setReadCuratedFinalInventoryHook(hook: ((file: string) => void) | undefined): void { finalInventory = hook; }
+/** Test seam (#1048): the sample a count is bound to, taken once its source is chosen and before its first read. */
+let preflight: ((file: string) => void) | undefined;
+export function setReadCuratedPreflightHook(hook: ((file: string) => void) | undefined): void { preflight = hook; }
 
 interface Budget { deadline: number; bytes: number; copyBytes: number; home: string | undefined }
 const realHome = (base: string): string | undefined => { try { return realPath(base); } catch { return undefined; } };
@@ -383,13 +433,12 @@ const realHome = (base: string): string | undefined => { try { return realPath(b
 function lookupProof(source: Source, db: Database, deadline: number): CuratedProof | undefined {
   const proof = openCuratedProof(source.profile, db, deadline, false);
   if (!proof) return;
-  const inventory = () => canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(file => [file, exportStamp(file)]));
   try {
-    const initial = inventory();
+    const initial = segmentInventory(source);
     return {
       covers: proof.covers,
       current() {
-        try { return proof.current() && inventory() === initial; }
+        try { return proof.current() && segmentInventory(source) === initial; }
         catch { return false; }
       },
     };
@@ -541,6 +590,10 @@ function exportStamp(file: string): string {
   if (!stat) return "absent";
   if (stat.isSymbolicLink() || (!stat.isFile() && !stat.isDirectory())) throw unprovableExport;
   return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+function segmentInventory(source: Source): string {
+  return canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(file => [file, exportStamp(file)]));
 }
 
 function exportOwnFiles(dir: string, allowMissing = false): string[] {
