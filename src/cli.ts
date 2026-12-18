@@ -1198,7 +1198,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // #1048: a marked session reads the person's report, screened the way a marked `amem status` read is. The object each
     // presentation is built from and the exact string returned are screened whole, so a purge payload, a wrapped report or a
     // rendered one-liner is withheld rather than trimmed field by field. The person's read opens no policy.
-    // #735: a clean report can render past the standalone policy's 16 KiB per-string bound (src/memory/policy.ts), where the
+    // #1048: a clean report can render past the standalone policy's 16 KiB per-string bound (src/memory/policy.ts), where the
     // whole-string snapshot would refuse it for its size alone. Above that bound the exact rendered report is screened once,
     // within the policy's own 256 KiB whole-value bound: the same secret and personal-data checks a marked read applies. Over
     // the cap is withheld, never chunked (a match could straddle a split), truncated or retried.
