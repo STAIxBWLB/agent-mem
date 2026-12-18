@@ -120,18 +120,20 @@ test("a bounded sibling scan starts at its own cursor and advances only through 
 
 /**
  * #1055: scanSiblingTranscriptTails caps its own run at 30 ms of wall clock whatever deadline it is given, so a slow runner can stop
- * before a sibling. Each scanned or skipped sibling is counted, so a run that accounts for every listed sibling completed. A run
- * that did not must have used the whole 30 ms (not an early exit): it is reported as a budget stop, never retried, and the
- * caller asserts nothing about recovery for it.
+ * before a sibling or in the middle of one. Siblings are scanned in listing order and each scanned or skipped one is counted.
+ * The sibling at `position` (0-based) was scanned to its end when a later sibling was attempted after it (time remained), or when
+ * every listed sibling was attempted and the whole run stayed under the 30 ms cap. Otherwise the run is a budget stop: it must
+ * have used the 30 ms (not an early exit), it is reported as such, never retried, and the caller asserts no recovery for it.
  */
-async function siblingScan(input: Parameters<typeof scanSiblingTranscriptTails>[0], options: Parameters<typeof scanSiblingTranscriptTails>[1], expected: number) {
+async function siblingScan(input: Parameters<typeof scanSiblingTranscriptTails>[0], options: Parameters<typeof scanSiblingTranscriptTails>[1], expected: number, position = 0) {
   let truncated = false;
   const started = performance.now();
   const result = await scanSiblingTranscriptTails(input, { ...options, onTruncated: () => { truncated = true; options.onTruncated?.(); } });
-  const completed = !truncated && result.scanned + result.skipped === expected;
+  const elapsed = performance.now() - started, attempted = result.scanned + result.skipped;
+  const completed = !truncated && (attempted > position + 1 || (attempted === expected && elapsed < 30));
   if (!completed) {
-    expect(performance.now() - started).toBeGreaterThanOrEqual(30);
-    console.warn(`#1055: sibling scan stopped on its 30 ms budget (${result.scanned + result.skipped}/${expected} siblings); recovery not asserted`);
+    expect(elapsed).toBeGreaterThanOrEqual(30);
+    console.warn(`#1055: sibling scan stopped on its 30 ms budget (${attempted}/${expected} siblings); recovery not asserted`);
   }
   return { result, completed };
 }
