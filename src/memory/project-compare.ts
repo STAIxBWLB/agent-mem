@@ -11,7 +11,7 @@ import { closeSync, lstatSync, openSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { aliasedKeys, aliasLogPath, effectiveAliases } from "./aliases.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES } from "./read-curated-entries.ts";
+import { countProjectCuratedNotes, CURATED_COUNT_FRESHNESS_BYTES, CURATED_COUNT_MAX_FILES } from "./read-curated-entries.ts";
 import { lifecyclePath, lifecycleStates, type LifecycleState } from "./lifecycle-log.ts";
 import { aliasCommandFor, shellWord } from "./roots.ts";
 import { shardDir } from "./shard.ts";
@@ -19,9 +19,9 @@ import { readActivePlacementBinding } from "./sync-placement-active.ts";
 import { placementMarkerState, readPlacementRuntimeMarkers } from "./sync-placement-guard.ts";
 import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts";
 
-/** A count that was read, a source that does not exist, one that exists but could not be read now, or (#889, curated only)
- * one whose logs exceed the freshness limit, so no refresh can prove it. */
-export type CompareCount = number | "absent" | "unavailable" | "limited";
+/** A count that was read, a source that does not exist, one that exists but could not be read now, or (#889, curated only) one whose logs
+ * exceed the freshness limit, or (#1048) hold more segments than the per-source file bound: neither bound is raised by a refresh. */
+export type CompareCount = number | "absent" | "unavailable" | "limited" | "bounded";
 export type ComparePlacement = "admitted" | "not-admitted" | "not-active" | "unavailable";
 export interface ProjectKeySide {
   key: string;
@@ -92,7 +92,9 @@ function captureOf(home: string, key: string): CompareCount {
   let total = 0, any = false;
   for (const name of names) {
     const count = countIn(join(machines, name, "capture.db"), "SELECT COUNT(*) AS n FROM rows");
-    if (count === "unavailable" || count === "limited") return "unavailable";
+    // `countIn` reads one SQLite file, so the curated reader's own `limited` and `bounded` reasons cannot arise here; they are named only
+    // so a count that is not a number is never added to the total.
+    if (count === "unavailable" || count === "limited" || count === "bounded") return "unavailable";
     if (count !== "absent") { total += count; any = true; }
   }
   return any ? total : "absent";
@@ -139,6 +141,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     if (result.placement === "unavailable") unreadable.push(`${label} placement`);
     if (result.curated === "unavailable") unreadable.push(`${label} curated index`);
     if (result.curated === "limited") unreadable.push(`${label} curated index (over the freshness limit)`);
+    if (result.curated === "bounded") unreadable.push(`${label} curated index (over the file-count limit)`);
     return result;
   };
   const a = side(oldKey, "old"), b = side(newKey, "new"), joined = a.canonical === b.canonical;
@@ -159,10 +162,15 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
     "No join is possible; keep the keys apart.");
   if (unreadable.length) {
-    const limited = [a, b].filter(s => s.curated === "limited").map(s => s === a ? "old" : "new");
-    if (limited.length && unreadable.every(item => item.endsWith("(over the freshness limit)")))
+    // #889, #1048: the two curated bounds are permanent, so they get one reason that offers no refresh, rebuild or wait; every other
+    // unreadable item is a doubt a later read can settle, and keeps the advice that names a command.
+    const bounded = unreadable.every(item => item.endsWith("(over the freshness limit)") || item.endsWith("(over the file-count limit)"));
+    const limits = [a, b].flatMap(s => s.curated === "limited"
+      ? [`the ${s === a ? "old" : "new"} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit`]
+      : s.curated === "bounded" ? [`the ${s === a ? "old" : "new"} key holds more curated segments than the ${CURATED_COUNT_MAX_FILES}-file per-source limit`] : []);
+    if (limits.length && bounded)
       return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
-        `The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
+        `No refresh or rebuild can prove the count here, because ${limits.join(" and ")}; none is offered. Recall of ${limits.length > 1 ? "those keys" : "that key"} is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
     const index = unreadable.some(item => item.endsWith("curated index")), archived = [a, b].some(s => s.state === "archived");
     return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
       index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
