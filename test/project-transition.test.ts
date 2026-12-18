@@ -283,3 +283,39 @@ describe("#1039: status and doctor count the previous key's notes without changi
     }
   });
 });
+
+// #1048: this refusal is the command's own outcome, not a read, so a marked session gets the person's message and exit code.
+test("#1048: a marked keep-separate with no transition refuses exactly as the person does, exit code included", async () => {
+  const f = fixture();
+  const attempt = async (env: Record<string, string | undefined>) => {
+    try { await runCli(["project", "keep-separate"], { cwd: f.cwd, env, stdinTTY: false, stdoutTTY: false }); } catch (error) { return error as Error & { exitCode?: number }; }
+    throw new Error("expected the no-transition refusal");
+  };
+  const person = await attempt({ HOME: f.env.HOME, AMEM_HOME: f.base });
+  const agent = await attempt({ HOME: f.env.HOME, AMEM_HOME: f.base, CLAUDECODE: "1" });
+  expect(person.message).toContain("no project key transition for this directory: nothing to keep apart.");
+  expect(person.exitCode).toBe(2);
+  expect(agent.exitCode).toBe(2);
+  expect(agent.message).toBe(person.message);
+});
+
+// #1048: the previous key a transition puts in the doctor's report is inside the screened payload, so an allowed marked read
+// keeps it in both presentations and a matched policy withholds each whole.
+test("#1048: a transition's previous key reads in an allowed marked doctor's text and JSON, and a matched policy withholds both", async () => {
+  const f = fixture(), before = f.project;
+  f.note(before, "#1048 curated note under the previous key");
+  await f.start();                                                       // the first sight records the pre-remote key
+  f.git("remote", "add", "origin", "https://github.com/fixture/moved-1048.git");
+  const marked = { cwd: f.cwd, env: { AMEM_HOME: f.base, HOME: f.env.HOME, CLAUDECODE: "1" }, stdinTTY: false, stdoutTTY: false };
+  const text = await f.cli("doctor"), json = await f.cli("doctor", "--json");
+  expect(text).toContain(`was ${before}`);                               // the section line and the Attention finding both name it
+  expect(json).toContain(`"previousKey": "${before}"`);
+  expect(await runCli(["doctor"], marked)).toBe(text);
+  expect(await runCli(["doctor", "--json"], marked)).toContain(`"previousKey": "${before}"`);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [before] }));
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const withheld = await runCli(args, marked).then(() => "", (error: unknown) => String(error));
+    expect(withheld).toContain("policy_withheld"); expect(withheld).not.toContain(before);
+  }
+  expect(await f.cli("doctor")).toContain(`was ${before}`);              // the policy screens a marked read only
+});

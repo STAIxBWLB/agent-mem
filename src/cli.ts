@@ -424,6 +424,8 @@ class ReadOnlyShowRefusal extends Error {}
 class ReadPolicyWithheld extends Error {
   constructor() { super("Memory read withheld [cause: policy_withheld]; no partial result is shown. Ask the person to check the configured policy."); }
 }
+/** #1048: the keep-separate refusal is the command's own outcome, decided from a state lookup, so its exit code 2 is part of the answer. */
+class NoTransitionRefusal extends Error { readonly exitCode = 2; }
 
 /** Human-only receipts; host handlers and every JSON response retain their existing bytes. */
 function receiptText(output: string, parsed: ReturnType<typeof parseCommand>, context: CliContext): string {
@@ -534,6 +536,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // Data-free errors (decided before any store or file is opened) keep their own message.
     // #590 H7: a CommandUsageError is decided from argv words before any store access, so it stays a usage error.
     if (marked && (error instanceof AgentUsageError || error instanceof CommandUsageError || error instanceof AgentReadFailure || error instanceof AgentReadAmbiguous || error instanceof ReadOnlyShowRefusal)) throw error;
+    // #1048: a NoTransitionRefusal follows a state lookup in projectTransition, unlike the argv-word usage errors above; it names no
+    // path, key or row, and its exit code is the command's documented outcome, so a marked session keeps both.
+    if (marked && error instanceof NoTransitionRefusal) throw error;
     if (marked && error instanceof RemoteRealmRefusal) throw error;
     // #866/#887: the one CLI contention decision, for a marked or a person read alike: the fixed, content-free retryable
     // read_busy message, never read_failed or a raw lock error. A marked session keeps an existing RecallBusyError on every
@@ -1190,13 +1195,33 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "doctor") {
     // F15: one read-only report; see src/memory/doctor.ts for exactly what "read-only" covers.
     const where = resolveMemoryHome();
+    // #1048: a marked session reads the person's report, screened the way a marked `amem status` read is. The object each
+    // presentation is built from and the exact string returned are screened whole, so a purge payload, a wrapped report or a
+    // rendered one-liner is withheld rather than trimmed field by field. The person's read opens no policy.
+    // #1048: a clean report can render past the standalone policy's 16 KiB per-string bound (src/memory/policy.ts), where the
+    // whole-string snapshot would refuse it for its size alone. Above that bound the exact rendered report is screened once,
+    // within the policy's own 256 KiB whole-value bound: the same secret and personal-data checks a marked read applies. Over
+    // the cap is withheld, never chunked (a match could straddle a split), truncated or retried.
+    const perStringBound = 16 * 1024, reportBound = 256 * 1024;
+    const doctorOut = (payload: unknown, rendered: string): string => {
+      if (actor !== "agent") return rendered;
+      const policy = policyOf(); assertAgentAdministrative(payload, policy);
+      const bytes = Buffer.byteLength(rendered, "utf8");
+      if (bytes <= perStringBound) { assertAgentAdministrative(rendered, policy); return rendered; }
+      // The cap is read before the dequoted copy exists, so an oversized report costs one length read and no second allocation.
+      if (bytes > reportBound) throw new ReadPolicyWithheld();
+      const unquoted = rendered.replace(/["']/g, "");
+      if (looksSecret(rendered) || (unquoted !== rendered && looksSecret(unquoted)) || policy.declinesPersonal(rendered)) throw new ReadPolicyWithheld();
+      return rendered;
+    };
     if (purgePending(where.home)) {
       const { readPurgeState } = await import("./memory/purge-generation.ts");
       let phase: "prepared" | undefined;
       try { phase = readPurgeState(where.home)?.phase; } catch { /* Unreadable evidence still blocks admission. */ }
       const purge = { status: "pending", file: PURGE_INTENT_FILE, ...(phase ? { phase } : {}),
         next: "Keep this home closed and retain the barrier for recovery. See docs/purge-design.md, Placement cut and recovery." };
-      return options["--json"] ? JSON.stringify({ purge }, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`;
+      const payload = { purge };
+      return doctorOut(payload, options["--json"] ? JSON.stringify(payload, null, 2) : `Local purge pending (${purge.file}). ${purge.next}`);
     }
     const remoteMove = !currentSuccessorBinding(where.home) && purgePublicationRefusal(where.home)
       ? { status: "remote-move-required", remote: "unreached", next: PURGE_REMOTE_MOVE } as const
@@ -1204,9 +1229,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
       openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
-    if (options["--json"]) return JSON.stringify(remoteMove ? { ...report, purge: remoteMove } : report, null, 2);
+    const payload = remoteMove ? { ...report, purge: remoteMove } : report;
+    if (options["--json"]) return doctorOut(payload, JSON.stringify(payload, null, 2));
     const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
-    return remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText;
+    return doctorOut(payload, remoteMove ? `${reportText}\n\nLocal purge publication block. ${remoteMove.next}` : reportText);
   }
   if (parsed.path.join(" ") === "purge remote") {
     if (options["--delete"] || options["--app-descriptor"] !== undefined) {
@@ -1956,7 +1982,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // #581: end a project-key transition for this directory without joining the keys. Preview without --confirm.
     const home = memoryHome(), key = transitionKey(policyCwd);
     const transition = projectTransition(home, policyCwd, key, previous => curatedCount(home, previous, shardDir));
-    if (!transition) throw Object.assign(new Error("no project key transition for this directory: nothing to keep apart. Run amem status to see the bound project."), { exitCode: 2 });
+    if (!transition) throw new NoTransitionRefusal("no project key transition for this directory: nothing to keep apart. Run amem status to see the bound project.");
     if (options["--confirm"] !== true) {
       const preview = { preview: true, previousKey: transition.previousKey, key: transition.key, previousCuratedNotes: transition.previousCuratedNotes, file: rootsLogPath(home), confirmCommand: "amem project keep-separate --confirm" };
       return options["--json"] ? JSON.stringify(preview, null, 2)
