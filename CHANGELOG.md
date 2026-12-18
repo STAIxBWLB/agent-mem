@@ -14,6 +14,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.
 - A SessionStart whose deadline expires after the metadata reads still reports its `spool_full` drop in the `runHook` receipt and the hook metric (`captureDrops`). Refs #1017.
 - `amem status` and `amem status --json` no longer create, truncate or rebuild `candidates.db-wal` or `candidates.db-shm`, and they write no temporary copies. A store without WAL frames is read immutably. A store with WAL frames, live or left behind, is read without attaching to `-shm`, so committed rows still count. Status reports pending as unavailable for a hot journal, a dangling `candidates.db` link, a failed lookup or a store that changes during the read. The SessionStart brief omits the line in those cases. Refs #1026.
+- An agent-marked `amem status` now screens its complete report against the configured `denyPaths` and `piiPatterns`, in `--json` and in the readable output alike, before anything is printed. A named path or pattern withholds the whole report as `policy_withheld` with no partial output, and a report over the policy's 16 KiB per-string bound is withheld for the marked session only; the person's report is unchanged. Refs #1022.
 
 ### Changed
 
