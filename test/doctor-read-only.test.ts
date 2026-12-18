@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { rmSync, statSync, writeFileSync } from "node:fs";
+import { renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { homeSnapshot } from "./home-snapshot.ts";
@@ -72,6 +72,27 @@ describe("#1041: amem doctor leaves the memory home as it found it", () => {
       }
     });
   }
+  test("a divergence held only in WAL frames of a quiescent writer is still found", async () => {
+    const { f, file } = await shaped("shared-v1", "closed");
+    const { Database } = await import("bun:sqlite");
+    const writer = new Database(file); clean.push(() => writer.close());
+    writer.run("PRAGMA wal_autocheckpoint = 0");
+    writer.run("DELETE FROM entries WHERE rowid = (SELECT MIN(rowid) FROM entries)");    // committed, left in the WAL only
+    expect(statSync(file + "-wal").size).toBeGreaterThan(0);
+    const was = homeSnapshot(f.base, { hash: true });
+    const sections = JSON.parse(await reads["amem doctor --json"]!(f)).sections;
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(was);
+    expect(sections.index).toMatchObject({ status: "attention", liveIndex: "snapshotted", hint: expect.stringContaining("amem rebuild") });
+  });
+  test("a live index that is not a regular file is not snapshotted and nothing in the home changes", async () => {
+    const { f, file } = await shaped("shared-v1", "closed");
+    const elsewhere = join(f.root, "elsewhere-index.db");
+    renameSync(file, elsewhere); symlinkSync(elsewhere, file);
+    const was = homeSnapshot(f.base, { hash: true });
+    const sections = JSON.parse(await reads["amem doctor --json"]!(f)).sections;
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(was);
+    expect(sections.index).toEqual({ status: "ok", liveIndex: "absent" });
+  });
   test("an index that cannot be read without change reads unavailable in the index section only", async () => {
     const { f, file } = await shaped("shared-v1", "closed");
     writeFileSync(file + "-journal", "");                   // a rollback journal: the file-evidence reader refuses
