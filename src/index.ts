@@ -67,7 +67,9 @@ export { shardMigrationText } from "./memory/shard-migration-text.ts";
 export { MCP_TOOLS, serveMcp, writeConfirmed } from "./mcp.ts";
 export type { McpHandlers, McpOptions, McpToolName } from "./mcp.ts";
 export * from "./mcp-memory.ts";
-export * from "./memory/policy.ts";
+// The host surface is this named list; screenDoctorRead stays CLI-private (#1052).
+export { createStandalonePolicy, fold, memoryPolicySnapshot } from "./memory/policy.ts";
+export type { InspectableStandalonePolicy, MemoryPolicy, StandalonePolicy, StandalonePolicyDecline, StandalonePolicyOptions } from "./memory/policy.ts";
 export { configuredPolicy, recordsEnabled } from "./memory/config.ts";
 export { WorkListStore, type WorkListFields, type WorkListPolicy, type WorkListSource, type WorkListView } from "./memory/work-lists.ts";
 export * from "./memory/vault.ts";

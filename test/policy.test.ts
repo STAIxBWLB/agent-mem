@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
-import { createStandalonePolicy } from "../src/memory/policy.ts";
+import { createStandalonePolicy, screenDoctorRead, type StandalonePolicyOptions } from "../src/memory/policy.ts";
 import { DENY_NAMES, DENY_SEGMENTS } from "../src/memory/platform.ts";
+import { looksSecret } from "../src/memory/screen.ts";
 
 test("repeated prose tokens retain full path screening and fresh host decisions", async () => {
   let calls = 0;
@@ -130,4 +131,82 @@ test("cached text observes host changes to the exported default deny lists", asy
   try { expect(policy.screenStandalone(input)).toBe(false); }
   finally { DENY_SEGMENTS.pop(); }
   expect(policy.screenStandalone(input)).toBe(true);
+});
+
+// #1052: the marked doctor's report screen and the policy's own string check must give the same verdict for the same input, so the
+// table runs each row through both. `policy` is the policy path's verdict, with a per-string overrun in its own class because the
+// snapshot refuses that text for its size and never for its content; `doctor` is the cause the marked doctor reports.
+const DOCTOR_TEXT = 16 * 1024, DOCTOR_CAP = 256 * 1024;
+const padded = (bytes: number, tail = "") => "a".repeat(Math.max(0, bytes - Buffer.byteLength(tail))) + tail;
+const pattern = { piiPatterns: ["synthetic-pattern-1052"] }, denial = { denyPaths: ["synthetic-denied-tree"] };
+const CLEAN_PAYLOAD = { schema: "amem.doctor/v1", status: "ok" } as const;
+const ROWS: { name: string; text: string; options?: StandalonePolicyOptions; policy: string; doctor: string }[] = [
+  { name: "clean short", text: "ordinary local note", policy: "ok", doctor: "ok" },
+  { name: "secret", text: `token sk-${"a".repeat(24)}`, policy: "secret", doctor: "secret" },
+  { name: "quote-split secret", text: `sk-"${"a".repeat(26)}`, policy: "secret", doctor: "secret" },
+  { name: "default pattern", text: "contact person@example.invalid", policy: "personal-data", doctor: "personal-data" },
+  { name: "configured pattern", text: "value synthetic-pattern-1052 here", options: pattern, policy: "personal-data", doctor: "personal-data" },
+  { name: "default deny path", text: "read .agenthub/state/hub.db", policy: "deny-path", doctor: "deny-path" },
+  { name: "configured deny path", text: "read synthetic-denied-tree/x", options: denial, policy: "deny-path", doctor: "deny-path" },
+  { name: "clean at the per-string bound", text: padded(DOCTOR_TEXT), policy: "ok", doctor: "ok" },
+  { name: "clean past the per-string bound", text: padded(DOCTOR_TEXT + 1), policy: "bound", doctor: "ok" },
+  { name: "clean at the cap", text: padded(DOCTOR_CAP), policy: "bound", doctor: "ok" },
+  { name: "clean past the cap", text: padded(DOCTOR_CAP + 1), policy: "bound", doctor: "report_too_large" },
+  { name: "secret past the per-string bound", text: padded(DOCTOR_TEXT + 1, ` sk-${"b".repeat(24)}`), policy: "bound", doctor: "secret" },
+  { name: "configured pattern past the per-string bound", text: padded(DOCTOR_TEXT + 1, " synthetic-pattern-1052"), options: pattern, policy: "bound", doctor: "personal-data" },
+  { name: "deny path past the per-string bound", text: padded(DOCTOR_TEXT + 1, " .agenthub/state/hub.db"), policy: "bound", doctor: "deny-path" },
+];
+
+test("#1052: the marked doctor's report screen agrees with the policy's own string check", () => {
+  for (const row of ROWS) {
+    const result = createStandalonePolicy(row.options).inspectStandalone(row.text);
+    const policy = result.ok ? "ok" : Buffer.byteLength(row.text) > DOCTOR_TEXT ? "bound" : result.category;
+    expect([row.name, policy]).toEqual([row.name, row.policy]);
+    // The doctor hands a small clean payload and the exact rendering to one screen, so the row's text is the report, not the payload.
+    expect([row.name, screenDoctorRead(CLEAN_PAYLOAD, row.text, row.options ?? {}) ?? "ok"]).toEqual([row.name, row.doctor]);
+  }
+});
+
+test("#1052: a payload's flag keys, its size and its content are classified without letting a bound hide a flag", () => {
+  const overNodes = () => ({ schema: "amem.doctor/v1", groups: [0, 1].map(g => Array.from({ length: 2100 }, (_, i) => `${g}${String(i).padStart(7, "0")}`)) });
+  const wrap = (inner: unknown, layers: number) => { let value = inner; for (let i = 0; i < layers; i++) value = { context: value }; return value; };
+  const nest = (inner: unknown, layers: number) => { let value = inner; for (let i = 0; i < layers; i++) value = [value]; return value; };
+  const payloads: { name: string; payload: unknown; doctor: string }[] = [
+    { name: "clean payload", payload: { status: "ok", groups: ["pending"] }, doctor: "ok" },
+    { name: "explicit false flag", payload: { private: false, pii: false, status: "ok" }, doctor: "ok" },
+    { name: "secret in the payload", payload: { note: `sk-${"a".repeat(24)}` }, doctor: "secret" },
+    { name: "flag alone", payload: { private: true }, doctor: "private-or-invalid" },
+    // A flag past the depth bound is still a content refusal: that bound is the snapshot's way to give up copying, never a licence to hide a key.
+    { name: "flag below the depth bound", payload: wrap({ private: true }, 17), doctor: "private-or-invalid" },
+    { name: "flag far below the depth bound", payload: wrap({ private: true }, 40), doctor: "private-or-invalid" },
+    { name: "flag inside nested arrays", payload: nest({ private: true }, 17), doctor: "private-or-invalid" },
+    { name: "no flag below the depth bound", payload: wrap({ status: "ok" }, 17), doctor: "report_too_large" },
+    { name: "no flag far below the depth bound", payload: wrap({ status: "ok" }, 40), doctor: "report_too_large" },
+    { name: "no flag inside nested arrays", payload: nest({ status: "ok" }, 17), doctor: "report_too_large" },
+    { name: "explicit false flag below the depth bound", payload: wrap({ private: false }, 17), doctor: "report_too_large" },
+    // The #1048 CLI case puts the flag after the node overrun, so a first-error-only answer would misclassify it.
+    { name: "flag after a node overrun", payload: { ...overNodes(), private: true }, doctor: "private-or-invalid" },
+    { name: "false flag with a size-only overrun", payload: { ...overNodes(), private: false, status: "ok" }, doctor: "report_too_large" },
+    // The real report overflows one long `examples` array, so a long array is a size refusal and not a shape one.
+    { name: "array past the node bound", payload: { schema: "amem.doctor/v1", examples: Array.from({ length: 4100 }, (_, i) => String(i).padStart(8, "0")) }, doctor: "report_too_large" },
+    { name: "flag after an array overrun", payload: { schema: "amem.doctor/v1", examples: Array.from({ length: 4100 }, (_, i) => String(i).padStart(8, "0")), private: true }, doctor: "private-or-invalid" },
+    { name: "key-only overflow past the node bound", payload: Object.fromEntries(Array.from({ length: 4100 }, (_, i) => [`k${i}`, 0])), doctor: "report_too_large" },
+    { name: "a key past the string bound", payload: { ["k".repeat(DOCTOR_TEXT + 1)]: 0 }, doctor: "report_too_large" },
+    { name: "keys past the byte bound", payload: Object.fromEntries(Array.from({ length: 64 }, (_, i) => [`k${i}`.padEnd(5000, "k"), 0])), doctor: "report_too_large" },
+  ];
+  for (const row of payloads) expect([row.name, screenDoctorRead(row.payload, "Doctor report.", {}) ?? "ok"]).toEqual([row.name, row.doctor]);
+});
+
+test("#1052: the screen this replaced reached the same content verdict for every row", () => {
+  // The #1048 composition in src/cli.ts, kept as the oracle the table was first run against. It classified a large report's content
+  // as withheld without naming the class (declinesPersonal answers a boolean), and refused a flag key through the policy snapshot.
+  const base = (row: (typeof ROWS)[number]): string => {
+    const policy = createStandalonePolicy(row.options), bytes = Buffer.byteLength(row.text, "utf8");
+    if (bytes <= DOCTOR_TEXT) { const result = policy.inspectStandalone(row.text); return result.ok ? "ok" : result.category; }
+    if (bytes > DOCTOR_CAP) return "report_too_large";
+    const unquoted = row.text.replace(/["']/g, "");
+    if (looksSecret(row.text) || (unquoted !== row.text && looksSecret(unquoted))) return "secret";
+    return policy.declinesPersonal(row.text) ? "withheld" : "ok";
+  }, coarse = (verdict: string) => verdict === "ok" || verdict === "report_too_large" ? verdict : "withheld";
+  for (const row of ROWS) expect([row.name, coarse(base(row))]).toEqual([row.name, coarse(row.doctor)]);
 });

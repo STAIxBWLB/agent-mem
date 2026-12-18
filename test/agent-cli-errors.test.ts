@@ -634,6 +634,32 @@ test("#1051: a small report with a privacy-flag key stays policy_withheld, never
   try { expect(await message(["doctor", "--json"], context)).toBe(POLICY_WITHHELD); } finally { reportSpy.mockRestore(); }
 });
 
+test("#1052: a false flag never hides a size-only overrun, and a key-only overflow reads report_too_large", async () => {
+  const { context, person } = statusHome();
+  const sparseKeys = { schema: "amem.doctor/v1", ...Object.fromEntries(Array.from({ length: 4_100 }, (_, i) => [`k${i}`, 0])) };
+  const cases: [string, DoctorReport, string][] = [
+    // A false flag anywhere is valid, so the report reads exactly as the person reads it.
+    ["explicit false flags alone", { schema: "amem.doctor/v1", private: false, pii: false, status: "ok" } as unknown as DoctorReport, "amem.doctor/v1"],
+    // A false flag after a size-only overrun is no content refusal, so the size cause stands on its own.
+    ["false flag with a size-only overrun", { ...overNodes(), private: false, status: "ok" } as unknown as DoctorReport, TOO_LARGE],
+    // Keys alone overflow the node bound without any flag or secret: the size cause, not the policy cause.
+    ["key-only overflow past the node bound", sparseKeys as unknown as DoctorReport, TOO_LARGE],
+  ];
+  for (const [name, report, expected] of cases) {
+    const reportSpy = spyOn(doctorModule, "doctorReport").mockImplementation(async () => report);
+    try {
+      await withText("rendered", async () => {
+        expect(await runCli(["doctor"], person)).toBe("rendered");             // the person is never screened
+        const allowed = expected === "amem.doctor/v1";
+        const text = allowed ? await runCli(["doctor"], context) : await message(["doctor"], context);
+        expect([name, text]).toEqual([name, allowed ? "rendered" : expected]);
+        const json = allowed ? (JSON.parse(await runCli(["doctor", "--json"], context)) as { schema: string }).schema : await message(["doctor", "--json"], context);
+        expect([name, json]).toEqual([name, expected]);
+      });
+    } finally { reportSpy.mockRestore(); }
+  }
+});
+
 test("#1051: a large report that also carries a configured pattern shows neither the pattern nor report text, whichever cause it reads", async () => {
   const { home, context, person } = statusHome();
   mkdirSync(home, { recursive: true });
