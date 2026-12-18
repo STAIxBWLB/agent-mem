@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- `amem alias compare` reports a key whose store passes a fixed read ceiling (more than 4,096 directory entries across its `log` and `local` folders, or more than 1,000,000 expiring rows) as `bounded` instead of `unavailable`, and no longer advises a wait, rebuild or repeat compare that cannot help; when the other key has an ordinary failure, that advice applies to it only (#1057).
+- `amem alias compare` reports a key whose store holds more than 4,096 directory entries across its `log` and `local` folders as `bounded` instead of `unavailable`, and no longer advises a wait, rebuild or repeat compare that cannot help; when a `bounded` or `limited` key sits beside a key with an ordinary failure, that advice applies to the other key only (#1057).
 - `amem status`, `amem doctor` and `amem alias compare` omit a project's curated note count while an expired row for that key awaits cleanup in the shared index. Refs #1048.
 - The same commands omit the count if a segment is added or changed, the index changes or a journal appears during the read. Refs #1048.
 - A project key transition can no longer pick up a count from a different store during migration. `amem alias compare` also omits the count if the active selector changes during the read. Refs #1048.

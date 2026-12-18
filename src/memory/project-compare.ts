@@ -116,8 +116,8 @@ function placementReader(home: string): (key: string) => ComparePlacement {
 
 const removeCommand = (key: string) => `amem alias remove ${shellWord(key)}`;
 const compareCommand = (a: string, b: string) => `amem alias compare ${shellWord(a)} ${shellWord(b)}`;
-/** #1057: the reader's fixed ceilings as the advice states them. */
-const PROJECT_EXPORT_MAX_FILES_TEXT = "4,096", PROJECT_EXPORT_METADATA_ROWS_TEXT = "1,000,000";
+/** #1057: the reader's directory-entry ceiling as the advice states it. */
+const PROJECT_EXPORT_MAX_FILES_TEXT = "4,096";
 const has = (count: CompareCount) => typeof count === "number" && count > 0;
 
 /** A log the decision depends on: absent is fine (no ops), present but unreadable is not. */
@@ -169,17 +169,18 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     if (limited.length && unreadable.every(item => item.endsWith("(over the freshness limit)")))
       return result("cannot-decide", effect,
         `The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
-    // #1057: a fixed read ceiling is permanent too. Its sentence is true for both of its causes, and a side with an ordinary
-    // failure keeps its own wait-or-rebuild advice, scoped to that side, so nothing offered is futile.
+    // #1057: the directory-entry ceiling is permanent too. A side with an ordinary failure keeps its own wait-or-rebuild advice,
+    // scoped to that side (beside a limited or a bounded key alike), so nothing offered is futile.
     const bounded = [a, b].filter(s => s.curated === "bounded").map(sideName);
     const permanent = [
       ...(limited.length ? [`The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit.`] : []),
-      ...(bounded.length ? [`The ${bounded.join(" and ")} key's curated store is over a fixed read ceiling of this reader (more than ${PROJECT_EXPORT_MAX_FILES_TEXT} directory entries across its log and local folders, or more than ${PROJECT_EXPORT_METADATA_ROWS_TEXT} expiring rows), so a byte limit may also apply.`] : []),
+      ...(bounded.length ? [`The ${bounded.join(" and ")} key's curated store holds more than ${PROJECT_EXPORT_MAX_FILES_TEXT} directory entries across its log and local folders, the reader's fixed ceiling; that stopped the read before its byte limit was checked.`] : []),
     ];
     const ordinary = unreadable.filter(item => !item.endsWith("(over the freshness limit)") && !item.endsWith("(over a read ceiling)"));
     const archived = [a, b].some(s => s.state === "archived");
     if (permanent.length) {
-      const fixed = `${permanent.join(" ")} No refresh, rebuild or wait can prove that count here and none is offered for it; recall of that key is unaffected.`;
+      const many = limited.length + bounded.length > 1;
+      const fixed = `${permanent.join(" ")} No refresh, rebuild or wait can prove ${many ? "those counts" : "that count"} here and none is offered for ${many ? "them" : "it"}; recall of ${many ? "those keys" : "that key"} is unaffected.`;
       if (!ordinary.length) return result("cannot-decide", effect, `${fixed} Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
       const index = ordinary.filter(item => item.endsWith("curated index"));
       const rest = index.length && index.length === ordinary.length

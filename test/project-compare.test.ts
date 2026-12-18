@@ -406,7 +406,9 @@ test("#1057 a key over the file ceiling gets no refresh, rebuild or wait and no 
   expect(c.outcome).toBe("cannot-decide");
   expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe(1);
   expect(c.effect).toContain("old curated index (over a read ceiling)");
-  expect(c.next.reason).toContain("4,096 directory entries across its log and local folders");
+  expect(c.next.reason).toContain("more than 4,096 directory entries across its log and local folders");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
+  expect(c.next.reason).not.toContain("expiring rows");
   expect(c.next.reason).not.toContain("segment");
   expect(c.next.reason).not.toMatch(FUTILE);
   expect(c.next.commands).toEqual([]);
@@ -418,7 +420,8 @@ test("#1057 a key over both limits reads bounded and is offered nothing", async 
   const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
   expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe("limited");
   expect(c.next.reason).toContain("freshness limit");
-  expect(c.next.reason).toContain("a byte limit may also apply");
+  expect(c.next.reason).toContain("stopped the read before its byte limit was checked");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove those counts here and none is offered for them");
   expect(c.next.reason).not.toMatch(FUTILE);
   expect(c.next.commands).toEqual([]);
 });
@@ -441,4 +444,16 @@ test("#1057 the byte limit alone keeps its #889 output exactly", async () => {
   expect(c.old.curated).toBe("limited");
   expect(c.effect).toBe("Evidence could not be read: old curated index (over the freshness limit), new curated index (over the freshness limit). No join advice is given until it can.");
   expect(c.next).toEqual({ commands: [], reason: "The old and new key's curated logs exceed the 256 MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists." });
+});
+
+test("#1057 a limited key beside an ordinary index failure gets advice scoped to the recoverable key", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  rmSync(join(shardDir(h.base, NEW), indexFileName(false)), { force: true });
+  const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
+  expect(c.old.curated).toBe("limited"); expect(c.new.curated).toBe("unavailable");
+  expect(c.next.reason).toContain("The old key's curated logs exceed the 256 MiB freshness limit.");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
+  expect(c.next.reason).toContain("The new key's curated index could not be proved current");
+  expect(c.next.reason).not.toContain("The old key's curated index could not");
+  expect(c.next.commands).toHaveLength(1);
 });

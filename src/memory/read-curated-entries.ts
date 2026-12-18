@@ -130,10 +130,9 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
  * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
- * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps; `bounded` (#1057) when a fixed
- * ceiling of this reader is met (more than PROJECT_EXPORT_MAX_FILES directory entries across the source's `log` and `local`,
- * counted before name filtering, or more than PROJECT_EXPORT_METADATA_ROWS expiring shared rows), which no refresh lifts either.
- * Writes nothing.
+ * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps; `bounded` (#1057) when the
+ * source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and `local` (one reader counts both, before
+ * name filtering), a ceiling no refresh lifts either. Writes nothing.
  * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
@@ -187,8 +186,9 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
     return sameSelection() ? count : "unavailable";
   } catch (error) {
-    // #1057: only the two fixed ceilings are permanent; every other failure may pass on a later read.
-    if (error === boundedExport || (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files")) return "bounded";
+    // #1057: only the directory-entry ceiling is permanent. The expiring-row cap is not (a prune can bring the rows under it),
+    // so it stays unavailable with every other failure that may pass on a later read.
+    if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return "bounded";
     return "unavailable";
   }
 }
