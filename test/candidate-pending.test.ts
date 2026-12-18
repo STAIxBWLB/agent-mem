@@ -11,8 +11,8 @@ import { realPath } from "../src/memory/platform.ts";
 import { runCli } from "../src/cli.ts";
 
 const roots: string[] = [], DAY = 86400_000;
-/** A WAL-index file is a 128-byte header (index header, checkpoint info with its read marks and locks) followed by index pages. */
-const SHM_HEADER = 128;
+/** A WAL-index file is a 128-byte header (index header, checkpoint info whose five read-mark words sit at offsets 100-119, then locks) followed by index pages. */
+const SHM_READ_MARKS = 100, SHM_READ_MARK_BYTES = 20;
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 const home = () => { const root = mkdtempSync(join(tmpdir(), "amem-pending-day-")); roots.push(root); return root; };
 function seed(base: string, project: string, at: number) {
@@ -68,9 +68,9 @@ function snapshot(root: string): string[] {
     for (const name of readdirSync(dir).sort()) {
       const path = join(dir, name), stat = lstatSync(path, { bigint: true });
       // A read of a home with no store of this process attached leaves an existing -shm byte-identical (the leftover cases digest it). Where
-      // this process's own store already mapped that -shm, SQLite exempts it from readonly_shm and the read sets one read mark in the file's
-      // 128-byte WAL-index header, so a home with a store attached may move this file's bytes and times during the read, and the live-store
-      // cases keep its presence, mode, size and inode fixed instead, and pin that no index page past the header is rewritten.
+      // this process's own store already mapped that -shm, readonly_shm does not apply and the read updates read marks there as any WAL reader
+      // does, so a home with a store attached may move this file's bytes and times during the read, and the live-store cases keep its presence,
+      // mode, size and inode fixed instead, and pin that no index page past the header is rewritten.
       if (name.endsWith("-shm")) out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.ino}`);
       else if (stat.isDirectory()) walk(path, path.slice(root.length));
       else out.push(`${path.slice(root.length)} ${stat.mode} ${stat.size} ${stat.mtimeNs} ${stat.ino}`);
@@ -148,11 +148,14 @@ test("#1026 a committed row in a live WAL is counted and the writer's files keep
     // and its times too, which `snapshot` leaves out: a -shm a connection has attached needs no index recovery, so the marks it already holds are the ones read
     const after = lstatSync(file + "-shm", { bigint: true });
     expect(`${after.mtimeNs}/${after.ctimeNs}`).toBe(`${shm.mtimeNs}/${shm.ctimeNs}`);
-    // #723: this store already mapped the -shm, so SQLite applies readonly_shm only to a node an open creates and the read sets one read
-    // mark in the 128-byte WAL-index header (measured: one byte at offset 104). The index pages past that header are not rewritten.
+    // #723: this store already mapped the -shm, and readonly_shm applies only to a node an open creates, so the read shares that connection's
+    // writable mapping and updates read marks as any WAL reader does (measured on macOS: aReadMark[1] at offset 104 took the values 2, 3, 4 and
+    // 5 over three commit-and-read rounds). Only the five read-mark words at offsets 100-119 may move, and no index page past the header is rewritten; a
+    // difference anywhere else would be a rewrite this hand must not do.
     const shmAfter = readFileSync(file + "-shm");
     expect(shmAfter.length).toBe(shmBytes.length);
-    expect(shmAfter.subarray(SHM_HEADER).equals(shmBytes.subarray(SHM_HEADER)), "a read on the store's own -shm rewrote its index").toBe(true);
+    expect(shmAfter.subarray(0, SHM_READ_MARKS).equals(shmBytes.subarray(0, SHM_READ_MARKS)), "a read on the store's own -shm rewrote the header before its read marks").toBe(true);
+    expect(shmAfter.subarray(SHM_READ_MARKS + SHM_READ_MARK_BYTES).equals(shmBytes.subarray(SHM_READ_MARKS + SHM_READ_MARK_BYTES)), "a read on the store's own -shm rewrote its index or the header past its read marks").toBe(true);
   } finally { store.close(); }
 });
 
