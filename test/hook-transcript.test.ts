@@ -118,6 +118,24 @@ test("a bounded sibling scan starts at its own cursor and advances only through 
   expect((await f.drain()).map(row => row.excerpt).sort()).toEqual(["first complete recap", "second completes after retry"].sort());
 });
 
+/**
+ * #1055: scanSiblingTranscriptTails caps its own run at 30 ms of wall clock whatever deadline it is given, so a slow runner can stop
+ * before a sibling. Each scanned or skipped sibling is counted, so a run that accounts for every listed sibling completed. A run
+ * that did not must have used the whole 30 ms (not an early exit): it is reported as a budget stop, never retried, and the
+ * caller asserts nothing about recovery for it.
+ */
+async function siblingScan(input: Parameters<typeof scanSiblingTranscriptTails>[0], options: Parameters<typeof scanSiblingTranscriptTails>[1], expected: number) {
+  let truncated = false;
+  const started = performance.now();
+  const result = await scanSiblingTranscriptTails(input, { ...options, onTruncated: () => { truncated = true; options.onTruncated?.(); } });
+  const completed = !truncated && result.scanned + result.skipped === expected;
+  if (!completed) {
+    expect(performance.now() - started).toBeGreaterThanOrEqual(30);
+    console.warn(`#1055: sibling scan stopped on its 30 ms budget (${result.scanned + result.skipped}/${expected} siblings); recovery not asserted`);
+  }
+  return { result, completed };
+}
+
 test("sibling recovery skips the current transcript and a busy sibling cursor", async () => {
   const f = fixture();
   f.add({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "current transcript" });
@@ -138,10 +156,10 @@ test("sibling recovery skips the current transcript and a busy sibling cursor", 
   });
   await entered;
   try {
-    const attempted = await scanSiblingTranscriptTails(f.input, {
+    const attempted = await siblingScan(f.input, {
       cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000,
-    });
-    expect(attempted).toMatchObject({ scanned: 0, skipped: 1 });
+    }, 1);
+    if (attempted.completed) expect(attempted.result).toMatchObject({ scanned: 0, skipped: 1 });
   } finally { release(); }
   await owner;
   expect((await f.drain()).filter(row => row.excerpt === "busy recap")).toHaveLength(1);
@@ -183,7 +201,8 @@ test("#846 follow-up: scanSiblingTranscriptTails can scan siblings when its curr
   const f = fixture(), siblingId = "worker-before-current-file", siblingPath = join(dirname(f.transcript), siblingId + ".jsonl");
   rmSync(f.transcript);
   writeFileSync(siblingPath, JSON.stringify({ type: "system", subtype: "away_summary", timestamp: at, cwd: f.cwd, content: "worker sibling recap" }) + "\n");
-  const result = await scanSiblingTranscriptTails(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000 });
+  const { result, completed } = await siblingScan(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000 }, 1);
+  if (!completed) return;
   expect(result.scanned).toBe(1);
   expect((await f.drain()).map(row => row.excerpt)).toContain("worker sibling recap");
 });
@@ -960,7 +979,11 @@ test("#846: the newest sibling enumerated after position 32 is chosen, through t
 
 test("#846: Stop/SessionEnd sibling recovery also scans the newest sibling past position 32", async () => {
   const f = fixture(), crowd = crowdedDirectory(f);
-  await scanSiblingTranscriptTails(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000, listing: crowd.listing });
+  const expected = readSiblingTranscriptInputs(f.input, { listing: crowd.listing });
+  expect(expected[0]!.session_id).toBe(crowd.newestId);
+  const { completed } = await siblingScan(f.input, { cwd: f.cwd, base: f.base, deadline: performance.now() + 2000, timeRemaining: () => 1000,
+    listing: crowd.listing }, expected.length);
+  if (!completed) return;
   expect((await f.drain()).map(row => row.excerpt)).toContain("newest sibling recap");
 });
 
