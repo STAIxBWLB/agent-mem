@@ -212,6 +212,21 @@ test("#1022: the recap JSON key alone is withheld from a marked status in both p
   expect(json).toContain("policy_withheld"); expect(json).not.toContain('"enabled": true');
 });
 
+test("#1022: a pattern spanning a quoted path segment is withheld from the JSON report by the object pass alone", async () => {
+  const { home, context, person } = statusHome({ homeSegments: ['quoted"segment', "memory"] });
+  mkdirSync(home, { recursive: true });
+  // JSON escapes the quote, so the serialized report never spells the configured term; the parsed object does.
+  writeFileSync(join(home, "amem.config.json"), JSON.stringify({ piiPatterns: ['quoted"segment'] }));
+  const personJson = await runCli(["status", "--json"], person);
+  expect(personJson).toContain('quoted\\"segment');
+  expect(JSON.parse(personJson).home.path).toContain('quoted"segment');
+  expect(await runCli(["status"], person)).toContain('quoted"segment');
+  for (const args of [["status"], ["status", "--json"]]) {
+    const result = await message(args, context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain("quoted");
+  }
+});
+
 test("#1022: the human report's merged view is the object screened, and its extra key never narrows the JSON report", async () => {
   const { home, context, person } = statusHome();
   mkdirSync(home, { recursive: true });
