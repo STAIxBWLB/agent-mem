@@ -321,7 +321,7 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
         // One CaptureStore at a time: close the previous project's store before opening the next one.
         if (storeProject !== record.project) { store?.close(); store = new CaptureStore({ memoryDir: home, project: record.project!, cwd: realPath(record.cwd) }); storeProject = record.project!; preparedThrough = 0; }
         let result: ReturnType<CaptureStore["append"]>;
-        try { result = store!.append(captureInput(decoded.value.capture as never, record.project!), { receipt: spool.drainReceipt(decoded) }); }
+        try { result = store!.append(captureInput(decoded.value.capture as never, record.project!), spool.hookAppendOptions(decoded)); }
         catch (error) {
           if (!(error instanceof RecordNormalizationRefusal) || decoded.value.capture.event !== "Record") throw error;
           if (spool.retireRecordPolicy(home, claim)) {

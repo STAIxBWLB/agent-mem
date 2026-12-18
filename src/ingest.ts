@@ -731,10 +731,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
               if (!stagedReceipts.has(pending.receipt)) stagedReceipts.set(pending.receipt, { fresh: !pending.duplicate, checked: false, current });
               if (!pending.duplicate) freshThisCall.add(pending.receipt);
             }
-            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt) => {
+            if (stagedReceipts.size) await drainHookCaptures({ cwd, base, project, policy: options.policy }, (input, receipt, appendOptions) => {
               const staged = stagedReceipts.get(receipt);
               staged?.current();
-              const appended = store().append(input, { receipt });
+              const appended = store().append(input, appendOptions);
               const already = "already" in appended && appended.already;
               if (staged && !staged.checked && staged.fresh && already) {
                 recordCounts.staged--; recordCounts.duplicatesSkipped++;

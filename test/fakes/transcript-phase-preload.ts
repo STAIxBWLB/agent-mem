@@ -59,7 +59,7 @@ export const transcriptPhaseAnchors: Record<string, readonly PhaseAnchor[]> = {
   "src/memory/capture.ts": [
     after("capture-open-start", "  constructor(opts: CaptureOptions) {", mark(18) + "try {"),
     { name: "capture-open-end", anchor: "\n  }\n\n  private existingMachine(): string", at: "first-brace", code: `}finally{if(this.db)globalThis.__amemWatchPhaseDb(this.db,24,25);${mark(19)}}` },
-    ...wrap("capture-drain", "  drain(): { drained: number; skipped: number } {", "\n  }\n\n  /** The row insert shared", 22, 23),
+    ...wrap("capture-drain", "  drain(): { drained: number; skipped: number } {", "\n    return { drained, skipped };\n  }", 22, 23, true),
     before("capture-close-start", "this.db.close(); }\n}", mark(26)),
     after("capture-close-end", "this.db.close();", mark(27)),
   ],

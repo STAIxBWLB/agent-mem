@@ -7,6 +7,7 @@ export const CAPTURE_MAX_EXCERPT = 2000;
 export const CAPTURE_MAX_PATHS = 32;
 /** Claude transcript-only events use the existing format-3 transport, never native hook argv. */
 export const TRANSCRIPT_CAPTURE_EVENTS: readonly string[] = ["Title", "Recap", "Compact", "Record"];
+export const legacySummaryReceipt = Symbol("legacySummaryReceipt");
 /** A whole-Record policy refusal, distinct from transient storage failures. No receipt or row was written. */
 export class RecordNormalizationRefusal extends Error {
   constructor() {
