@@ -10,7 +10,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- A Recap, Compact, Title or Record staged twice under different cwd, scope or root envelopes now stores one capture row instead of two, so duplicates no longer crowd the SessionStart summary scan. Tool-event receipts are unchanged and existing duplicates stay. After an upgrade, replaying an unacknowledged claim or rereading a transcript can store a summary from an older amem once more (see #1027). Refs #1014.
+- A Recap, Compact, Title or Record staged under different cwd, scope or root envelopes now stores one capture row, so duplicates no longer crowd the SessionStart summary scan. Replaying an unacknowledged claim or rereading a replaced transcript also reuses a matching pre-upgrade row. A summary stored or queued before the upgrade can still appear twice if its old spool line drains late, its cwd, scope or root changes, or a busy database queues a replay with only the new receipt. Tool-event receipts and existing duplicates are unchanged. Refs #1014, #1027.
 - Ordinary hook writes and hook-spool replay can restore missing SessionStart capture caches after an interrupted refresh or eviction of a Record, Recap or Compact. Refs #1013.
 
 ### Changed

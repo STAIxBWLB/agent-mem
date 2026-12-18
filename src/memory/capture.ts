@@ -8,7 +8,7 @@ import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, opend
 import { join } from "node:path";
 import { looksSecret } from "./screen.ts";
 import { outsideCountPlanIsBounded } from "./capture-plan.ts";
-import { captureAttribution, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, type CaptureFields } from "./capture-input.ts";
+import { captureAttribution, legacySummaryReceipt, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, TRANSCRIPT_CAPTURE_EVENTS, type CaptureFields } from "./capture-input.ts";
 export { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
 import { memoryBase } from "./home.ts";
 import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
@@ -476,7 +476,12 @@ export class CaptureStore {
     if (!str(input.project, 400) || !str(input.agent, 64) || !str(input.event, 64)) throw new Error("capture rows need a project, an agent and an event");
     if (input.at !== undefined && (typeof input.at !== "string" || !Number.isFinite(Date.parse(input.at)))) throw new Error("capture row time must be a parseable time string");
     const receipt = options.receipt;
-    if (receipt !== undefined && (typeof receipt !== "string" || !/^[a-f0-9]{64}$/.test(receipt) || input.at === undefined)) throw new Error("capture receipt needs a stable time and a 64-hex digest");
+    const legacy = legacySummaryReceipt in options ? options[legacySummaryReceipt] : undefined;
+    const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+    if (receipt !== undefined && (!isDigest(receipt) || input.at === undefined)
+      || legacy !== undefined && (!isDigest(legacy) || receipt === undefined || !TRANSCRIPT_CAPTURE_EVENTS.includes(input.event))) {
+      throw new Error("capture receipt needs a stable time and a 64-hex digest");
+    }
     const row = this.normalize(input);
     // Pending hook Records must stay whole when caps or screening change before replay.
     // Check before receipt derivation or any spool/DB write; drainers retire this policy refusal whole.
@@ -485,20 +490,23 @@ export class CaptureStore {
     }
     // Reuse the immutable spool format and its existing unique index: a crash between capture and cursor
     // advance replays exactly the same screened line, whether first written directly or under contention.
-    const spoolId = receipt === undefined ? null : createHash("sha256").update(this.spoolLine(row, receipt)).digest("hex");
     if (this.contended) {
       this.spool(row, receipt);
       return { spooled: true };
     }
+    const spoolKey = (nonce: string) => createHash("sha256").update(this.spoolLine(row, nonce)).digest("hex");
+    const spoolId = receipt === undefined ? null : spoolKey(receipt);
+    // #1027: only a verified hook envelope supplies the old receipt. Never persist it on a retry.
+    const legacySpoolId = legacy === undefined ? undefined : spoolKey(legacy);
     try {
       this.drain(); // replay earlier spooled rows first, so row ids stay in hook order
       // The row and its running byte count commit or roll back together: a lock after the INSERT cannot spool a duplicate.
       const result = this.db.transaction((): CaptureAppend => {
-        const id = this.insertRow(row, spoolId);
+        const id = this.insertRow(row, spoolId, legacySpoolId);
         if (id !== undefined) return { id };
-        const prior = this.db.query("SELECT id FROM rows WHERE spool_id = ?").get(spoolId) as { id: number } | null;
-        if (!prior) throw new Error("capture receipt lookup failed");
-        return { id: prior.id, already: true };
+        const prior = spoolId === null ? undefined : this.findSpoolRow(spoolId, legacySpoolId);
+        if (prior === undefined) throw new Error("capture receipt lookup failed");
+        return { id: prior, already: true };
       }).immediate();
       if ("id" in result && (row.event === "Record" || row.event === "Recap" || row.event === "Compact")) this.briefCommitId = Math.max(this.briefCommitId, result.id);
       try { this.evict(); } catch (error) {
@@ -634,11 +642,16 @@ export class CaptureStore {
     return { drained, skipped };
   }
 
+  private findSpoolRow(primary: string, legacy?: string): number | undefined {
+    const lookup = this.db.query<{ id: number }, [string]>("SELECT id FROM rows WHERE spool_id = ?");
+    return lookup.get(primary)?.id ?? (legacy === undefined ? undefined : lookup.get(legacy)?.id);
+  }
+
   /** The row insert shared by append, drain and the legacy migration; with a spool id the insert is idempotent. */
-  private insertRow(row: NormalizedCapture, spoolId: string | null): number | undefined {
+  private insertRow(row: NormalizedCapture, spoolId: string | null, legacySpoolId?: string): number | undefined {
     // bun:sqlite's run().changes is not reliable for an ignored insert inside a transaction (FTS triggers confuse
     // it), so the replay check is a plain indexed lookup, never the statement's change count.
-    if (spoolId !== null && this.db.query("SELECT 1 FROM rows WHERE spool_id = ?").get(spoolId)) return undefined;
+    if (spoolId !== null && this.findSpoolRow(spoolId, legacySpoolId) !== undefined) return undefined;
     try {
       const id = Number(this.db.query("INSERT INTO rows (at, project, agent, event, tool, paths, status, excerpt, bytes, spool_id, session, subagent) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status, row.excerpt, row.bytes, spoolId, row.session ?? null, row.subagent ? 1 : null).lastInsertRowid);
