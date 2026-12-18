@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { effectiveAliases } from "./aliases.ts";
+import { assertFormatFloor } from "./formats.ts";
 import { lazyModule } from "./lazy-module.ts";
 import { realPath } from "./platform.ts";
 import { memoryProjectKey } from "./project.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
 
 /**
  * #581: which project key each working directory resolved to last, on this machine. `roots.jsonl` in the memory home
@@ -102,25 +104,23 @@ export function transitionNotice(t: ProjectTransition): string {
  * goes through the catalog's reader `countProjectCuratedNotes`, behind the purge and curated format-floor gates: the index is opened
  * immutably, never through a sidecar, and must cover its complete logs within 32 MiB and stay unchanged across the read. A
  * generation or split home, a hot `-journal`, pending WAL frames, a stale or changed index, an unreadable log directory or a log over
- * the budget give null. The count is omitted, never wrong, and no file in the memory home is created, resized or replaced.
+ * the budget give null, so a home the proof cannot cover omits the count; no file in the memory home is created, resized or replaced.
  */
 export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
   try {
     // ponytail: generation and split homes omit the count; their freshness needs bridge inputs, prune masks and the public-prune
     // stamp proved together. Ceiling: no count there. Upgrade: a profile-bound counter shared with the catalog (follow-up issue).
     if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
-    const { assertNoPendingPurge, assertFormatFloor, countProjectCuratedNotes } = gates();
     assertNoPendingPurge(home);
     assertFormatFloor(home, "curated");
-    const n = countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
+    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
     return typeof n === "number" ? n : null;
   } catch { return null; }
 }
 /** ponytail: a transition notice proves at most 32 MiB of log per key; ceiling: larger logs omit the count. Upgrade: an attested log revision. */
 const TRANSITION_FRESHNESS_BYTES = 32 * 1024 * 1024;
-// The curated reader, format floor and purge gate load only when a transition is counted, so an ordinary SessionStart keeps its closure.
-const gates = lazyModule(() => ({ ...(require("./formats.ts") as typeof import("./formats.ts")), ...(require("./purge-intent.ts") as typeof import("./purge-intent.ts")),
-  ...(require("./read-curated-entries.ts") as typeof import("./read-curated-entries.ts")) }));
+// Only the curated reader loads lazily, when a transition is counted; the purge gate and format floor are already in the hook's eager closure.
+const curatedReader = lazyModule(() => require("./read-curated-entries.ts") as typeof import("./read-curated-entries.ts"));
 
 function machineOf(home: string): string | undefined {
   try { const id = JSON.parse(readFileSync(join(home, "machine.json"), "utf8")).id; return typeof id === "string" ? id : undefined; } catch { return undefined; }
