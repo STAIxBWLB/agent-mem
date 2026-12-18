@@ -452,9 +452,11 @@ Writers, exhaustively:
 
 `amem status`, `amem doctor`, the brief builder and MCP only read the file.
 
-A root is in `project_transition` when its latest line names a key other than the resolved one, and no alias joins the two through `effectiveAliases` (one hop, either direction, or both onto one canonical key). The state is a notice, never a stop. Capture, reads and curated writes continue under the resolved (new) key. The session brief gets one line, reserved ahead of the pending-candidate line and dropped last:
+A root is in `project_transition` when its latest line names a key other than the resolved one, and no alias joins the two through `effectiveAliases` (one hop, either direction, or both onto one canonical key). The state is a notice, never a stop. Capture, reads and curated writes continue under the resolved (new) key. The session brief gets one line, reserved ahead of the pending-candidate line and dropped last, and it carries no count in any home: the brief reads no log, index or gate for one, because that proof reads up to 32 MiB of log synchronously and the brief cannot bound it against the hook's remaining time.
 
-`amem: project key changed for this directory: was <old> (<n> curated notes), now <new>. Join: amem alias add <old> <new>  Keep apart: amem project keep-separate`
+`amem: project key changed for this directory: was <old>, now <new>. Join: amem alias add <old> <new>  Keep apart: amem project keep-separate`
+
+`amem status` adds the count as ` (<n> curated notes)` after the old key in its attention item, and `amem doctor` in its `transition` section detail, when it can be proved.
 
 The count is omitted when the old key's index cannot be read without waiting. The count is given only for a shared-v1 home (no `profile.json` or `shards.json`), through the catalog's reader (`countProjectCuratedNotes`) after the purge and curated format-floor gates: its index is opened immutably. It is omitted in a generation or split home, and when the index has `-wal` bytes or a `-journal`, is behind its logs, a log directory cannot be listed, it cannot be proved fresh within 32 MiB of log, or it changes during the read. Counting creates, resizes or replaces no file in the memory home (#1039). `amem status --json` carries `projectTransition: {previousKey, key, previousCuratedNotes, aliasCommand, keepCommand}` only during a transition (absent otherwise, so the default output is unchanged), and `amem doctor` adds an attention section `transition` with the same fields. Nothing joins keys automatically. Joining stays the person's `amem alias add`. Not covered: a directory moved to a new path has a new root hash and is not recognised, and a second machine keeps its own record.
 

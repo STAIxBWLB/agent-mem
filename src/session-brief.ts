@@ -20,7 +20,7 @@ import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/p
 import { configuredPolicyOptions, loadAmemConfig, repoConfigRoot } from "./memory/config.ts";
 import { pendingLine, pendingSummary } from "./memory/candidate-pending.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { curatedCount, projectTransition, transitionNotice } from "./memory/roots.ts";
+import { projectTransition, transitionNotice } from "./memory/roots.ts";
 import { registerReaderLease } from "./memory/reader-lease.ts";
 import { type ReadRef, type ReadWindow } from "./memory/search-fts.ts";
 import { briefFailureReason } from "./memory/metrics.ts";
@@ -200,10 +200,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     // read-only (no database is created, pruned or altered here, and neither the brief nor the hook ever stamps a candidate as shown: only `amem review walk` does) and reserved out of the
     // same byte budget as everything else; when it does not fit it is left out.
     // #581: one notice line when this working root last resolved to a different, unjoined key. A bounded local read
-    // (roots.jsonl tail, aliases.jsonl, one read-only index count); any failure yields no line. Reserved first.
+    // (roots.jsonl tail, aliases.jsonl), and any failure yields no line. Reserved first. #1039: no curated count here, because
+    // proving one reads up to 32 MiB of log synchronously and the brief cannot bound that against the hook's remaining time.
     let transitionLine: string | undefined;
     if (!options.measureOnly) {
-      const transition = projectTransition(base, cwd, requested, key => curatedCount(base, key, shardDir));
+      const transition = projectTransition(base, cwd, requested);
       const notice = transition ? transitionNotice(transition) : undefined;
       if (notice !== undefined && Buffer.byteLength(notice) + 1 <= remaining) { remaining -= Buffer.byteLength(notice) + 1; transitionLine = notice; }
     }

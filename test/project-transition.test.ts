@@ -8,6 +8,7 @@ import { runCli } from "../src/cli.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { migrate } from "../src/memory/migrate.ts";
+import { migrateShards } from "../src/memory/shard-migration.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { observeRoot, projectTransition, readRootBindings, rootHash, rootsLogPath, ROOTS_FILE } from "../src/memory/roots.ts";
@@ -47,7 +48,7 @@ test("AC1: after a remote is added, the brief and amem status name both keys and
   const after = memoryProjectKey(f.cwd);
   expect(after).toBe("github.com/fixture/moved");
   const text = await f.brief();
-  expect(text).toContain(`amem: project key changed for this directory: was ${before} (1 curated notes), now ${after}. Join: amem alias add ${before} ${after}  Keep apart: amem project keep-separate`);
+  expect(text).toContain(`amem: project key changed for this directory: was ${before}, now ${after}. Join: amem alias add ${before} ${after}  Keep apart: amem project keep-separate`);
   const t = await status(f);
   expect(t).toEqual({ previousKey: before, key: after, previousCuratedNotes: 1, aliasCommand: `amem alias add ${before} ${after}`, keepCommand: "amem project keep-separate" });
   expect(await f.cli("status")).toContain(`amem alias add ${before} ${after}`);
@@ -160,8 +161,9 @@ test("an inherited GIT_DIR never yields a false transition, and keep-separate re
 });
 
 // #1039: the previous key's note count is read without creating, removing, resizing or replacing any file in the memory home,
-// counted as the catalog counts it, or omitted (null); never wrong. Each read gets its own fresh fixture and snapshot.
-describe("#1039: status, the brief and doctor count the previous key's notes without changing the memory home", () => {
+// counted as the catalog counts it, or omitted (null). The SessionStart brief reads no log, index or gate for one, so it shows the
+// transition with no count in every home. Each read gets its own fresh fixture and snapshot.
+describe("#1039: status and doctor count the previous key's notes without changing the memory home, and the brief shows no count", () => {
   // The whole memory home, recursively: every file keeps its size and inode, and every file but an existing full -shm its times.
   const files = (dir: string, under = ""): string[] => readdirSync(join(dir, under), { withFileTypes: true }).flatMap(e =>
     e.isDirectory() ? files(dir, join(under, e.name)) : [join(under, e.name)]).sort();
@@ -170,6 +172,9 @@ describe("#1039: status, the brief and doctor count the previous key's notes wit
     return [name, name.endsWith("-shm") ? { size: s.size, ino: s.ino } : { size: s.size, ino: s.ino, mtimeNs: s.mtimeNs, ctimeNs: s.ctimeNs }];
   }));
   type Shape = "dbOnly" | "quiet" | "shortShm" | "liveWriter";
+  // The SessionStart hook writes its own capture, metrics and cache files by design; every other file, the index included, stays.
+  const hookOwned = /^(hook-project|hook-spool)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
+  const view = (all: ReturnType<typeof snap>) => Object.fromEntries(Object.entries(all).filter(([k]) => !hookOwned.test(k)));
   async function transitioned(shape: Shape) {
     const f = fixture();
     const before = f.project;
@@ -198,7 +203,7 @@ describe("#1039: status, the brief and doctor count the previous key's notes wit
     "marked status --json": { run: f => runCli(["status", "--json"], marked(f)), check: jsonCheck },
     "withheld marked status": { run: f => runCli(["status"], marked(f)).then(() => "", e => String(e)), check: (_, out) => expect(out).toContain("policy_withheld") },
     "withheld marked status --json": { run: f => runCli(["status", "--json"], marked(f)).then(() => "", e => String(e)), check: (_, out) => expect(out).toContain("policy_withheld") },
-    "SessionStart brief": { run: f => f.brief(), check: (t, out) => expect(out).toContain(`was ${t.before}${t.count === null ? "" : ` (${t.count} curated notes)`}, now ${t.after}.`) },
+    "SessionStart brief": { run: f => f.brief(), check: (t, out) => { expect(out).toContain(`was ${t.before}, now ${t.after}.`); expect(out).not.toContain("curated notes"); } },
     "doctor --json": { run: f => f.cli("doctor", "--json"), check: (t, out) => expect(JSON.parse(out).sections.transition).toMatchObject({ previousKey: t.before, key: t.after }) },
   };
   for (const shape of ["dbOnly", "quiet", "shortShm", "liveWriter"] as const) {
@@ -221,14 +226,30 @@ describe("#1039: status, the brief and doctor count the previous key's notes wit
         }
         const was = snap(t.f.base);
         const out = await read.run(t.f);
-        // The SessionStart hook writes its own capture, metrics and cache files by design; every other file, the index included, stays.
-        const hookOwned = /^(hook-project|hook-spool)\/|^(metrics\.jsonl|record-variants\.jsonl|reader-admission\.db|roots\.jsonl)$/;
-        const view = (all: ReturnType<typeof snap>) => name === "SessionStart brief" ? Object.fromEntries(Object.entries(all).filter(([k]) => !hookOwned.test(k))) : all;
-        expect(view(snap(t.f.base))).toEqual(view(was));
+        const seen = (all: ReturnType<typeof snap>) => name === "SessionStart brief" ? view(all) : all;
+        expect(seen(snap(t.f.base))).toEqual(seen(was));
         read.check(t, out);
       });
     }
   }
+  test("a split home omits the count instead of reading a shard, and leaves the home as it was", async () => {
+    const t = await transitioned("quiet");
+    await migrateShards({ memoryDir: t.f.base, mode: "apply", authorizedPerson: true, tty: true });
+    expect(existsSync(join(t.f.base, "shards.json"))).toBe(true);
+    const was = snap(t.f.base);
+    expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
+    const text = await t.f.brief();
+    expect(text).toContain(`was ${t.before}, now ${t.after}.`);
+    expect(text).not.toContain("curated notes");
+    expect(view(snap(t.f.base))).toEqual(view(was));
+  });
+  test("the brief shows the transition without the count on a home where status still reports one", async () => {
+    const t = await transitioned("quiet");
+    expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBe(1);
+    const text = await t.f.brief();
+    expect(text).toContain(`was ${t.before}, now ${t.after}.`);
+    expect(text).not.toContain("curated notes");
+  });
   test("an index behind its log omits the count instead of showing the older number", async () => {
     const t = await transitioned("dbOnly"), file = join(t.f.base, indexFileName(false)), kept = join(t.f.root, "behind-1039.db");
     copyFileSync(file, kept);
