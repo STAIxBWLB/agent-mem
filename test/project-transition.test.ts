@@ -238,7 +238,7 @@ describe("#1039: status, the brief and doctor count the previous key's notes wit
     expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
     expect(snap(t.f.base)).toEqual(was);
   });
-  test("a generation home counts from the selected generation, not the retained home index", async () => {
+  test("a generation home omits the count instead of reading the retained home index", async () => {
     const f = fixture(), before = f.project;
     f.note(before, "#1039 note before the migration");
     await migrate({ memoryDir: f.base, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
@@ -246,8 +246,15 @@ describe("#1039: status, the brief and doctor count the previous key's notes wit
     await f.start();
     f.git("remote", "add", "origin", "https://github.com/fixture/generation-1039.git");
     const was = snap(f.base);
-    expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBe(2);
+    expect(JSON.parse(await f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull();
     expect(snap(f.base)).toEqual(was);
+  });
+  test("an unreadable log directory omits the count instead of reading it as empty", async () => {
+    const t = await transitioned("dbOnly"), log = join(t.f.base, "log");
+    const was = snap(t.f.base);
+    chmodSync(log, 0o000);
+    try { expect(JSON.parse(await t.f.cli("status", "--json")).projectTransition.previousCuratedNotes).toBeNull(); } finally { chmodSync(log, 0o700); }
+    expect(snap(t.f.base)).toEqual(was);
   });
   test("a -journal, an empty index or a non-regular -wal omits the count and leaves every file as it was", async () => {
     for (const damage of ["journal", "empty", "walDir"] as const) {

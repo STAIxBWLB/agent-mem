@@ -99,15 +99,18 @@ export function transitionNotice(t: ProjectTransition): string {
 }
 
 /**
- * Curated notes a key holds, counted as the catalog counts them (#1039): through `countProjectCuratedNotes`, which binds the selected
- * profile (shared-v1, a generation, or the key's shard with its prune format), opens only that index with `immutable=1` and never a
- * sidecar, proves the index covers its complete logs within a bounded read, excludes masked rows, and rechecks the index and `-wal`
- * after the query. A pending purge, a curated format floor above this release, a hot `-journal`, pending WAL frames, a stale or
- * changed index or a log over the freshness budget give null: the count is omitted, never wrong, and no file in the memory home is
- * created, resized or replaced.
+ * Curated notes a key holds, or null (#1039). Counted only where the whole answer can be proved: a shared-v1 home (no
+ * `profile.json`, no `shards.json`), whose single index has no prune masks and whose freshness is the plain log check. There it
+ * goes through the catalog's reader `countProjectCuratedNotes`, behind the purge and curated format-floor gates: the index is opened
+ * immutably, never through a sidecar, and must cover its complete logs within 32 MiB and stay unchanged across the read. A
+ * generation or split home, a hot `-journal`, pending WAL frames, a stale or changed index, an unreadable log directory or a log over
+ * the budget give null. The count is omitted, never wrong, and no file in the memory home is created, resized or replaced.
  */
 export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
   try {
+    // ponytail: generation and split homes omit the count; their freshness needs bridge inputs, prune masks and the public-prune
+    // stamp proved together. Ceiling: no count there. Upgrade: a profile-bound counter shared with the catalog (follow-up issue).
+    if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
     assertNoPendingPurge(home);
     assertFormatFloor(home, "curated");
     const n = countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
