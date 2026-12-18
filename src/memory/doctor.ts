@@ -10,7 +10,7 @@ import { indexFileName } from "./index-file.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { sessionStartBrief, type BriefOptions } from "../session-brief.ts";
 import { openCuratedForRead } from "./curated-read.ts";
@@ -23,7 +23,7 @@ import { walkShards } from "./catalog.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
-import { processLiveness, withGitTimeout } from "./platform.ts";
+import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
 import { endLikeSignal, STOP_SIGNALS } from "./sync-cadence.ts";
 import { boundRepoRoot } from "./repo-scope.ts";
 import { aliasedKeys, shardDir } from "./shard.ts";
@@ -328,7 +328,9 @@ function snapshotIndex(live: string, to: string): "snapshotted" | "absent" | "un
   try { entry = lstatSync(file, { throwIfNoEntry: false }); } catch { return "unavailable"; }
   if (!entry) return "absent";
   if (!entry.isFile()) return "unavailable";
-  const read = readCandidates(file, db => db.run(`VACUUM INTO '${to.replaceAll("'", "''")}'`));
+  // The reader opens with SQLITE_OPEN_NOFOLLOW, which VACUUM INTO inherits: a scratch path through an alias (macOS /var, /tmp) is refused.
+  const target = join(realPath(dirname(to)), basename(to));
+  const read = readCandidates(file, db => db.run(`VACUUM INTO '${target.replaceAll("'", "''")}'`));
   if (read.ok) return "snapshotted";
   rmSync(to, { force: true });
   return "unavailable";

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { lstatSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { homeSnapshot } from "./home-snapshot.ts";
@@ -108,6 +108,18 @@ describe("#1041: amem doctor leaves the memory home as it found it", () => {
     expect(lstatSync(file).isSymbolicLink()).toBe(true);
     expect(homeSnapshot(f.root, { hash: true })["elsewhere-index.db"]).toEqual(target);
     expect(sections.index).toEqual({ status: "unavailable", reason: INDEX_SNAPSHOT_UNAVAILABLE });
+  });
+  test("a scratch directory reached through a symlinked TMPDIR (macOS /var, /tmp) still snapshots the live index", async () => {
+    const { f } = await shaped("shared-v1", "closed");
+    const real = join(f.root, "real-tmp"), alias = join(f.root, "alias-tmp");
+    mkdirSync(real); symlinkSync(real, alias);
+    const was = homeSnapshot(f.base, { hash: true }), tmp = process.env.TMPDIR;
+    process.env.TMPDIR = alias;
+    try {
+      const sections = JSON.parse(await reads["amem doctor --json"]!(f)).sections;
+      expect(sections.index).toEqual({ status: "ok", liveIndex: "snapshotted" });
+    } finally { if (tmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = tmp; }
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(was);
   });
   test("a genuinely absent live index is reported absent and proved from the logs", async () => {
     const { f, file } = await shaped("shared-v1", "closed");
