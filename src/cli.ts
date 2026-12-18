@@ -1208,8 +1208,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const policy = policyOf(); assertAgentAdministrative(payload, policy);
       const bytes = Buffer.byteLength(rendered, "utf8");
       if (bytes <= perStringBound) { assertAgentAdministrative(rendered, policy); return rendered; }
+      // The cap is read before the dequoted copy exists, so an oversized report costs one length read and no second allocation.
+      if (bytes > reportBound) throw new ReadPolicyWithheld();
       const unquoted = rendered.replace(/["']/g, "");
-      if (bytes > reportBound || looksSecret(rendered) || (unquoted !== rendered && looksSecret(unquoted)) || policy.declinesPersonal(rendered)) throw new ReadPolicyWithheld();
+      if (looksSecret(rendered) || (unquoted !== rendered && looksSecret(unquoted)) || policy.declinesPersonal(rendered)) throw new ReadPolicyWithheld();
       return rendered;
     };
     if (purgePending(where.home)) {
