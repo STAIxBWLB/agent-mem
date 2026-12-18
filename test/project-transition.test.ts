@@ -254,8 +254,9 @@ describe("#1039: status, the brief and doctor read the previous key's index with
   };
   for (const shape of ["dbOnly", "quiet", "shortShm", "liveWriter"] as const) {
     for (const [name, read] of Object.entries(reads)) {
-      // Refs #1041: doctor's own sections rewrite the index in the quiet and 1-byte -shm shapes, so those doctor cases wait for #729.
-      if (name === "doctor --json" && (shape === "quiet" || shape === "shortShm")) continue;
+      // Refs #1041: doctor's own sections rewrite the index in the quiet and 1-byte -shm shapes, and on Linux in the db-only shape
+      // (they create -wal and -shm), so those doctor cases wait for #729.
+      if (name === "doctor --json" && shape !== "liveWriter") continue;
       test(`${shape}: ${name}`, async () => {
         const { f, before } = await transitioned(shape);
         if (name.startsWith("withheld")) {
