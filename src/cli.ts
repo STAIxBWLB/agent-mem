@@ -426,9 +426,9 @@ class ReadPolicyWithheld extends Error {
 }
 /**
  * #1051: a marked doctor report past a size bound of the standalone policy (nodes, depth, bytes, a key, or the 256 KiB rendering cap)
- * is withheld whole like a policy match, but says so. Its size is read before its content is screened, so no configured path or
- * pattern was matched against it and no policy edit clears it. A subclass, so every place that passes a policy refusal on passes this
- * one with the same stream and exit code.
+ * is withheld whole like a policy match, but says so: the representation over a size limit is refused before its own content is
+ * screened, and no policy edit clears a size refusal. A subclass, so every place that passes a policy refusal on passes this one
+ * with the same stream and exit code.
  */
 class ReadReportTooLarge extends ReadPolicyWithheld {
   constructor() { super("Doctor report withheld from this agent session [cause: report_too_large]; no partial result is shown. Ask the person to run amem doctor."); }
