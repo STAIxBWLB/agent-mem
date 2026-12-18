@@ -192,6 +192,9 @@ describe("#1039: curatedCount leaves the memory home as it found it", () => {
       const n = curatedCount(home, "k", () => home);
       expect(snap(home)).toEqual(before);
       if (n !== null) expect(n).toBe(committed);
+      // The control: an ordinary read of a separate, equivalent home, so it cannot create sidecars in the measured one.
+      const control = shape(kind).home, db = new Database(join(control, indexFileName(false)));   // read-only fails on macOS without -shm
+      try { if (n !== null) expect(n).toBe((db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = 'k'").get() as { n: number }).n); } finally { db.close(); }
       if (kind === "dbOnly") expect(n).toBe(3);                            // a checkpointed index always counts
     });
   }
