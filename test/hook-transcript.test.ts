@@ -120,10 +120,14 @@ test("a bounded sibling scan starts at its own cursor and advances only through 
 
 /**
  * #1055: scanSiblingTranscriptTails caps its own run at 30 ms of wall clock whatever deadline it is given, so a slow runner can stop
- * before a sibling or in the middle of one. Siblings are scanned in listing order and each scanned or skipped one is counted.
- * The sibling at `position` (0-based) was scanned to its end when a later sibling was attempted after it (time remained), or when
- * every listed sibling was attempted and the whole run stayed under the 30 ms cap. Otherwise the run is a budget stop: it must
- * have used the 30 ms (not an early exit), it is reported as such, never retried, and the caller asserts no recovery for it.
+ * before a sibling or in the middle of one. Two stops are budget stops, reported and never retried, and the caller asserts no
+ * recovery for them:
+ * - a truncated listing: the listing gets a share of that budget and past entry 32 stops after about half of it, so it can drop a
+ *   sibling listed late while the scans that follow end well under 30 ms. No elapsed bound applies; onTruncated is the evidence.
+ * - a cap stop: the listing was complete, the sibling at `position` (0-based) was not followed by another attempt and not every
+ *   sibling was attempted under 30 ms. It must have used the 30 ms; an earlier exit fails.
+ * Otherwise the sibling at `position` was scanned to its end: a later sibling was attempted after it, or every listed sibling was
+ * attempted and the run stayed under the cap.
  */
 async function siblingScan(input: Parameters<typeof scanSiblingTranscriptTails>[0], options: Parameters<typeof scanSiblingTranscriptTails>[1], expected: number, position = 0) {
   let truncated = false;
@@ -132,8 +136,10 @@ async function siblingScan(input: Parameters<typeof scanSiblingTranscriptTails>[
   const elapsed = performance.now() - started, attempted = result.scanned + result.skipped;
   const completed = !truncated && (attempted > position + 1 || (attempted === expected && elapsed < 30));
   if (!completed) {
-    expect(elapsed).toBeGreaterThanOrEqual(30);
-    console.warn(`#1055: sibling scan stopped on its 30 ms budget (${attempted}/${expected} siblings); recovery not asserted`);
+    const stop = { truncated, attempted, expected, budgetUsed: elapsed >= 30 };
+    console.warn(`#1055: sibling scan stopped on its 30 ms budget (${truncated ? "listing truncated" : "scan cap"}; ${attempted}/${expected} siblings, ${elapsed.toFixed(1)} ms); recovery not asserted`);
+    // A cap stop with a complete listing must have used the budget; the failure names the counts, not just the elapsed time.
+    if (!truncated) expect(stop).toEqual({ truncated: false, attempted, expected, budgetUsed: true });
   }
   return { result, completed };
 }
