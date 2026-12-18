@@ -41,7 +41,7 @@ const mark = (path: string): FileMark => {
 };
 const sameMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-/** A `-shm`'s contents and times belong to whoever holds or left it: this read opens it read-only and writes nothing, while a live store's own read marks or a recovery it runs may change both. Its device, inode and size are the read's to compare. */
+/** A `-shm`'s contents and times belong to whoever holds or left it: a recovery it runs may change both, and so may the read marks - this read maps the index read-only only where the open creates the shared-memory node, so a store of this process that already mapped the file is shared writable and its read marks move as any WAL reader's do, size and inode unchanged either way. Its device, inode and size are the read's to compare. */
 const sameShmMark = (a: FileMark, b: FileMark) => a === b || typeof a === "object" && typeof b === "object" && a !== null && b !== null
   && a.dev === b.dev && a.ino === b.ino && a.size === b.size;
 function sidecarEvidence(file: string): { db: FileMark; wal: FileMark; shm: FileMark; journal: FileMark } {
@@ -99,7 +99,7 @@ export function readCandidates<T>(path: string, read: (db: Database) => T): { ok
     const flags = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
     // SQLITE_OPEN_URI is required: without it Linux treats the URI as a path (SQLITE_CANTOPEN), which is how main fell back to the creating open.
     const shared = before.shm !== null && before.shm.size > 0n;
-    // readonly_shm: the index is mapped read-only, so no open in this home rebuilds a leftover -shm whatever region count it holds.
+    // readonly_shm: the index is mapped read-only where the open creates the shared-memory node, so no open in this home rebuilds a leftover -shm whatever region count it holds; a node a store of this process already mapped stays shared writable, and its read marks move as any WAL reader's do.
     const hand = shared ? "?mode=ro&readonly_shm=1" : "?mode=ro&vfs=unix-none";
     db = new Database(pathToFileURL(file).href + (frames ? hand : "?immutable=1"), flags);
     if (frames && !shared) {
