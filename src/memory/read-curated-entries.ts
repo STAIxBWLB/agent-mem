@@ -14,6 +14,7 @@ import { activeLegacyArchive, checkedEntry, inspectLegacySnapshot, legacyHead, S
 import { readShardLegacySnapshot } from "./shard-bridge.ts";
 import { readPublicPruneView } from "./public-prune-view.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { placementSelectorRefusal } from "./sync-placement-guard.ts";
 import { bindHostPolicyFloor } from "./host-policy-floor.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
@@ -130,15 +131,34 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
  * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
  * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps. Writes nothing.
+ * #1048: rows the catalog's own refresh prunes are not counted (their deadline passed, or they are the promotion ancestry of such
+ * a copy), because its reads hide them. A generation index is never pruned, so there the count is the shard's raw total, as its
+ * catalog reports it. A shared-v1 home the catalog refuses (its placement activation pending, its placement metadata invalid) is
+ * `unavailable`, never a number.
  */
-export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES): number | "absent" | "unavailable" | "limited" {
+export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
+  options: { selector?: "any" | "shared" } = {}): number | "absent" | "unavailable" | "limited" {
+  const selector = options.selector ?? "any";
+  // Presence alone decides: neither file is parsed, and `existsSync` would follow a dangling link and read it as absent.
+  const isSplit = (): boolean => lstatSync(join(base, "profile.json"), { throwIfNoEntry: false }) !== undefined
+    || lstatSync(join(base, "shards.json"), { throwIfNoEntry: false }) !== undefined;
   let source: Source;
   try {
-    if (!existsSync(join(base, "shards.json"))) {
+    if (selector === "shared") {
+      // #1048: a transition counts a shared-v1 home only, bound to this directory rather than to whatever a selector names now.
+      if (isSplit()) return "unavailable";
+      if (!existsSync(join(base, "log")) && !existsSync(join(base, "local"))) return "absent";
+      // The catalog refuses a home whose placement activation is pending or whose placement metadata is invalid, so its count would
+      // name rows no listing shows.
+      if (placementSelectorRefusal(base)) return "unavailable";
+      source = { dir: base, generation: false, foreign: false };
+    } else if (!existsSync(join(base, "shards.json"))) {
       const selected = readSelector(base).selector;
       if (selected?.kind === "generation" && selected.generation) source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
-      else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) source = { dir: base, generation: false, foreign: false };
-      else return "absent";
+      else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) {
+        if (placementSelectorRefusal(base)) return "unavailable";
+        source = { dir: base, generation: false, foreign: false };
+      } else return "absent";
     } else {
       const dir = shardDir(base, key);
       if (!existsSync(join(dir, "generation.json"))) return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
@@ -147,19 +167,78 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
   } catch { return "unavailable"; }
   const file = join(source.dir, indexFileName(source.foreign));
   try {
+    // What the catalog would resolve on its next read. It re-reads the split markers and the selector every time, so one published or
+    // changed during this read puts the count over a home that no longer reads the same way; neither the index stamp nor the segment
+    // walk can see it.
+    const shape = (): string => {
+      if (lstatSync(join(base, "shards.json"), { throwIfNoEntry: false })) return "split";
+      if (lstatSync(join(base, "profile.json"), { throwIfNoEntry: false })) return "profile";
+      if (selector === "shared") return "shared";
+      const selected = readSelector(base).selector;
+      return selected?.kind === "generation" && selected.generation ? `generation:${selected.generation}` : "shared";
+    };
+    const shapeBefore = shape();
     const pending = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
     if (pending && pending.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";   // #1039: a hot journal
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
-    let count: number;
+    // ponytail: the inventory proof stops at PROJECT_EXPORT_MAX_FILES (4096) segments per source, so a home past that omits its
+    // count rather than report a short one. Upgrade: prove the directory listing itself, without the per-file reader bound.
+    const inventory = () => canonicalJSON(exportOwnFiles(source.dir, !source.generation).map(name => [name, exportStamp(name)]));
+    let count: number, segments: string;
     try {
+      segments = inventory();
       const budget = { bytes: freshnessBytes, limited: false };
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
-      count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
+      count = countLiveRows(db, source, key);
     } finally { db.close(); }
+    afterRead?.(file);
+    // The closing inventory is taken first and every guard after it: publishing a selector or a journal changes neither `log/` nor
+    // `local/`, so the walk is blind to it and a guard read before the walk would settle a number over a home that already left it.
+    finalInventory?.(file);
+    const after = inventory();
     const wal = lstatSync(`${file}-wal`, { throwIfNoEntry: false });
-    return wal && wal.size > 0 || indexStamp(file) !== before ? "unavailable" : count;
+    // A segment appended or created, a hot journal, a checkpoint or a selector appearing after the proof all leave a number the
+    // catalog no longer agrees with, and the index stamp alone cannot see the first, the journal or the selector.
+    if (wal && wal.size > 0 || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    if (shape() !== shapeBefore) return "unavailable";
+    return after === segments ? count : "unavailable";
   } catch { return "unavailable"; }
+}
+
+/**
+ * #1048: the key's rows minus the ones the catalog's own refresh prunes, inside one deferred read transaction with one clock. Expiry never
+ * touches a segment offset or hash, so a deadline passing leaves the index fresh and its rows counted; the store's own fold is the definition
+ * of expiry, so this reads exactly what `expiry` needs: the rows that can expire (short-term now, or long-term demoted), the demote ops that
+ * target them, their promotion ancestry, and the settlements of their tasks. Superseded, forgotten and promoted sources stay counted, and
+ * every one of those sets needs the whole store.
+ */
+function countLiveRows(db: Database, source: Source, key: string): number {
+  const ofKey = `scope = 'project' AND project = ?${source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : ""}`;
+  const expirable = `${ofKey} AND (tier = 'short' OR id IN (SELECT target FROM ops WHERE op = 'demote'))`;
+  return db.transaction(() => {
+    const total = (db.query(`SELECT COUNT(*) AS n FROM entries WHERE ${ofKey}`).get(key) as { n: number }).n;
+    // A generation index is never pruned (`MemoryStore.prune` is a no-op there, its raw rows staying authoritative), so the catalog
+    // reports every row the shard holds and subtracting expiry here would name a number the catalog refuses.
+    if (source.generation) return total;
+    const now = Date.now();
+    const rows = db.query(`SELECT id, at, tier, kind, task, expires FROM entries WHERE ${expirable}`).all(key) as Record<string, string | null>[];
+    const ops = db.query(`SELECT id, op, at, target, by FROM ops
+      WHERE (op = 'demote' AND target IN (SELECT id FROM entries WHERE ${expirable}))
+         OR (op = 'settle' AND target IN (SELECT task FROM entries WHERE ${expirable} AND task IS NOT NULL))
+      ORDER BY at, id`).all(key, key) as { id: string; op: string; at: string; target: string; by: string | null }[];
+    const state = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops });
+    const parentRows = db.query(`SELECT id, promoted_from FROM entries WHERE ${ofKey} AND promoted_from IS NOT NULL`).all(key) as { id: string; promoted_from: string }[];
+    const parents = new Map(parentRows.map(row => [row.id, row.promoted_from] as const));
+    const gone = new Set<string>();
+    for (const row of rows) {
+      const at = state.expiry(row);
+      if (at === null || Date.parse(at) > now) continue;
+      // The prune deletes an expired copy's whole promotion ancestry with it, or the ancestor would reappear once its copy is gone.
+      for (let id: string | undefined = row.id!; id && !gone.has(id); id = parents.get(id)) gone.add(id);
+    }
+    return total - gone.size;
+  }).deferred();
 }
 
 export const CURATED_LOOKUP_NEAR_LIMIT = "the largest source is near the proof limit. Read-only ID lookups may become incomplete";
@@ -374,6 +453,9 @@ function indexStamp(file: string): string {
 /** Test seam (#680 review): runs between the read and its recheck, so a test can write in the gap. */
 let afterRead: ((file: string) => void) | undefined;
 export function setReadCuratedAfterReadHook(hook: ((file: string) => void) | undefined): void { afterRead = hook; }
+/** Test seam (#1048 review): runs just before the closing inventory walk, so a test can publish a selector or a journal where only the guards after that walk can see it. */
+let finalInventory: ((file: string) => void) | undefined;
+export function setReadCuratedFinalInventoryHook(hook: ((file: string) => void) | undefined): void { finalInventory = hook; }
 
 interface Budget { deadline: number; bytes: number; copyBytes: number; home: string | undefined }
 const realHome = (base: string): string | undefined => { try { return realPath(base); } catch { return undefined; } };

@@ -101,10 +101,13 @@ export function transitionNotice(t: ProjectTransition): string {
 /**
  * Curated notes a key holds, or null (#1039). Counted only where the whole answer can be proved: a shared-v1 home (no
  * `profile.json`, no `shards.json`), whose single index has no prune masks and whose freshness is the plain log check. There it
- * goes through the catalog's reader `countProjectCuratedNotes`, behind the purge and curated format-floor gates: the index is opened
- * immutably, never through a sidecar, and must cover its complete logs within 32 MiB and stay unchanged across the read. A
- * generation or split home, a hot `-journal`, pending WAL frames, a stale or changed index, an unreadable log directory or a log over
- * the budget give null, so a home the proof cannot cover omits the count; no file in the memory home is created, resized or replaced.
+ * goes through the catalog's reader `countProjectCuratedNotes`, bound to this home and not to a selector, behind the purge and
+ * curated format-floor gates: the index is opened immutably, never through a sidecar, and must cover its complete logs within
+ * 32 MiB and stay unchanged across the read. A generation or split home, a selector appearing during the read, a pending
+ * placement activation or refused placement metadata, a hot `-journal`, pending WAL frames, a stale or changed index, a segment
+ * added or changed during the read, an unreadable log directory or a log over the budget give null, so a home the proof cannot
+ * cover omits the count; no file in the memory home is created, resized or replaced. A note past its deadline is not counted
+ * (#1048): the number is the rows the catalog's own refresh keeps.
  */
 export function curatedCount(home: string, key: string, _shardDir?: (home: string, key: string) => string): number | null {
   try {
@@ -113,7 +116,7 @@ export function curatedCount(home: string, key: string, _shardDir?: (home: strin
     if (lstatSync(join(home, "profile.json"), { throwIfNoEntry: false }) || lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) return null;
     assertNoPendingPurge(home);
     assertFormatFloor(home, "curated");
-    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES);
+    const n = curatedReader().countProjectCuratedNotes(home, key, TRANSITION_FRESHNESS_BYTES, { selector: "shared" });
     return typeof n === "number" ? n : null;
   } catch { return null; }
 }
