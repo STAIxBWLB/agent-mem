@@ -283,3 +283,18 @@ describe("#1039: status and doctor count the previous key's notes without changi
     }
   });
 });
+
+// #1048: this refusal is the command's own outcome, not a read, so a marked session gets the person's message and exit code.
+test("#1048: a marked keep-separate with no transition refuses exactly as the person does, exit code included", async () => {
+  const f = fixture();
+  const attempt = async (env: Record<string, string | undefined>) => {
+    try { await runCli(["project", "keep-separate"], { cwd: f.cwd, env, stdinTTY: false, stdoutTTY: false }); } catch (error) { return error as Error & { exitCode?: number }; }
+    throw new Error("expected the no-transition refusal");
+  };
+  const person = await attempt({ HOME: f.env.HOME, AMEM_HOME: f.base });
+  const agent = await attempt({ HOME: f.env.HOME, AMEM_HOME: f.base, CLAUDECODE: "1" });
+  expect(person.message).toContain("no project key transition for this directory: nothing to keep apart.");
+  expect(person.exitCode).toBe(2);
+  expect(agent.exitCode).toBe(2);
+  expect(agent.message).toBe(person.message);
+});

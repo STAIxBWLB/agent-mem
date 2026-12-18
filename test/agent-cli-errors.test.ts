@@ -1,11 +1,15 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatCliError, main, runCli } from "../src/cli.ts";
 import { READ_FAILURE } from "../src/cli-agent-reads.ts";
 import * as configModule from "../src/memory/config.ts";
 import * as mcpMemory from "../src/mcp-memory.ts";
+import { PURGE_PUBLICATION_BLOCK_FILE } from "../src/memory/purge-intent.ts";
+import { writePurgeState } from "../src/memory/purge-generation.ts";
+import { withPlacementActivationFences } from "../src/memory/sync-placement-activation-locks.ts";
+import { hookBin } from "./fakes/hooks-fixture.ts";
 
 const UNAVAILABLE = "Memory operation unavailable or refused; no partial result is shown.";
 const MARKERS = /AGENTHUB_PEER_ID|CLAUDECODE|CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID|PI_SESSION_ID/;
@@ -335,4 +339,136 @@ test("#1022: a marked report over the 16 KiB standalone bound is withheld while 
   expect(result).toContain("policy_withheld"); expect(result).not.toContain("deadLeasesRemoved");
   // The human rendering of the same home stays under the bound, so the bound withholds the JSON alone.
   expect(await runCli(["status"], context)).toBe(await runCli(["status"], person));
+});
+
+/** #1048: the marked doctor is screened the way a marked status is, on the payload it returns and on the string it prints. */
+function doctorHome({ homeSegments = ["memory"], config }: { homeSegments?: string[]; config?: unknown } = {}) {
+  const { root, cwd, home, context, person } = statusHome({ homeSegments });
+  mkdirSync(home, { recursive: true });
+  chmodSync(home, 0o700);                                                // purge preparation refuses a home other users can reach
+  if (config !== undefined) writeFileSync(join(home, "amem.config.json"), JSON.stringify(config));
+  return { root, cwd, home, context, person };
+}
+/** The coverage window's start is the report's own clock, so the JSON copies are compared with that one value pinned. */
+const clockFree = (json: string) => json.replace(/"since": "[^"]*"/g, '"since": "<clock>"');
+/** The five markers are stripped from the inherited environment so a spawn from any session starts as the person. */
+function plainEnv(): Record<string, string> {
+  const env = { ...process.env } as Record<string, string>;
+  for (const name of ["AGENTHUB_PEER_ID", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "PI_SESSION_ID"]) delete env[name];
+  return env;
+}
+
+test("#1048: a clean home's marked doctor is byte-identical to the person's in every presentation", async () => {
+  const { context, person } = doctorHome();
+  await runCli(["doctor"], person);                                      // the person's first report warms the home
+  expect(await runCli(["doctor"], context)).toBe(await runCli(["doctor"], person));
+  expect(await runCli(["doctor", "--ascii"], context)).toBe(await runCli(["doctor", "--ascii"], person));
+  const mine = await runCli(["doctor", "--json"], person), agent = await runCli(["doctor", "--json"], context);
+  expect(clockFree(mine)).not.toBe(mine);                                // the pin covers a value both reports carry
+  expect(clockFree(agent)).toBe(clockFree(mine));
+});
+
+test("#1048: a report key alone is withheld from a marked doctor in both presentations while the person reads it", async () => {
+  const { context, person } = doctorHome({ config: { piiPatterns: ["sections"] } });
+  // Every report carries this top-level key and no rendering spells it, so only the whole-object pass can match.
+  expect(await runCli(["doctor", "--json"], person)).toContain('"sections"');
+  expect(await runCli(["doctor"], person)).not.toContain("sections");
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const result = await message(args, context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain("curatedLookup");
+  }
+});
+
+test("#1048: a rendered-only term is withheld from a marked doctor's text while the same report's JSON stays readable", async () => {
+  const { context, person } = doctorHome({ config: { piiPatterns: ["machine-wide unknown"] } });
+  // The capture row renders this phrase for an unknown machine-wide state; the JSON carries the section's numbers only.
+  expect(await runCli(["doctor"], person)).toContain("machine-wide unknown");
+  expect(await runCli(["doctor", "--json"], person)).not.toContain("machine-wide unknown");
+  const result = await message(["doctor"], context);
+  expect(result).toContain("policy_withheld"); expect(result).not.toContain("machine-wide");
+  expect(clockFree(await runCli(["doctor", "--json"], context))).toBe(clockFree(await runCli(["doctor", "--json"], person)));
+});
+
+test("#1048: a machine-only deny literal in the home path is withheld from a marked doctor and kept for the person", async () => {
+  const { context, person } = doctorHome({ homeSegments: ["synthetic-private-tree", "memory"], config: { denyPaths: ["synthetic-private-tree"] } });
+  expect(await runCli(["doctor"], person)).toContain("synthetic-private-tree");
+  expect(JSON.parse(await runCli(["doctor", "--json"], person)).home.path).toContain("synthetic-private-tree");
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const result = await message(args, context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain("synthetic-private-tree");
+  }
+});
+
+test("#1048: a pending purge's one-liner is withheld from a marked doctor while the person reads it", async () => {
+  const { home, context, person } = doctorHome({ config: { piiPatterns: ["Local purge pending"] } });
+  writeFileSync(join(home, "purge-intent.json"), "{}");                  // malformed evidence still blocks, with no phase
+  expect(await runCli(["doctor"], person)).toContain("Local purge pending (purge-intent.json)");
+  expect(JSON.parse(await runCli(["doctor", "--json"], person)).purge).toMatchObject({ status: "pending", file: "purge-intent.json" });
+  // "Local purge pending" is the rendered sentence alone; the payload spells `"status": "pending"` and never this prefix.
+  const result = await message(["doctor"], context);
+  expect(result).toContain("policy_withheld"); expect(result).not.toContain("Local purge");
+  expect(await runCli(["doctor", "--json"], context)).toBe(await runCli(["doctor", "--json"], person));
+});
+
+test("#1048: a pending purge's optional phase is inside the screened payload", async () => {
+  const { home, context, person } = doctorHome({ config: { piiPatterns: ["prepared"] } });
+  const input = {
+    source: { generation: "a".repeat(32), epoch: "b".repeat(64), binding: "c".repeat(64), writerRevision: "d".repeat(64), journal: "e".repeat(64) },
+    successor: { generation: "f".repeat(32) }, planSeal: "1".repeat(64), replaySeal: "2".repeat(64),
+  };
+  await withPlacementActivationFences(home, [], async (_mutation, owner) => { writePurgeState(home, input, owner); });
+  expect(JSON.parse(await runCli(["doctor", "--json"], person)).purge).toMatchObject({ status: "pending", phase: "prepared" });
+  expect(await runCli(["doctor"], person)).not.toContain("prepared");    // the phase is a payload field, never rendered
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const result = await message(args, context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain("retain the barrier");
+  }
+});
+
+test("#1048: the remote-move payload wrapping the whole report is withheld from a marked doctor in both presentations", async () => {
+  const { home, context, person } = doctorHome({ config: { piiPatterns: ["remote-move-required"] } });
+  writeFileSync(join(home, PURGE_PUBLICATION_BLOCK_FILE), "{}");         // no successor binding, so the report is wrapped
+  expect(JSON.parse(await runCli(["doctor", "--json"], person)).purge).toMatchObject({ status: "remote-move-required", remote: "unreached" });
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const result = await message(args, context);
+    expect(result).toContain("policy_withheld"); expect(result).not.toContain("remote-move-required");
+  }
+});
+
+test("#1048: the remote-move tail alone is withheld from a marked doctor's text while the report's JSON stays readable", async () => {
+  const { home, context, person } = doctorHome({ config: { piiPatterns: ["Local purge publication block"] } });
+  writeFileSync(join(home, PURGE_PUBLICATION_BLOCK_FILE), "{}");
+  expect(await runCli(["doctor"], person)).toContain("Local purge publication block.");
+  expect(await runCli(["doctor", "--json"], person)).not.toContain("publication block");
+  const result = await message(["doctor"], context);
+  expect(result).toContain("policy_withheld"); expect(result).not.toContain("publication block");
+  expect(clockFree(await runCli(["doctor", "--json"], context))).toBe(clockFree(await runCli(["doctor", "--json"], person)));
+});
+
+test("#1048: the real CLI screens a marked doctor in both presentations and leaves the person's report untouched", () => {
+  const { root, cwd, home } = doctorHome({ homeSegments: ["synthetic-private-tree", "memory"], config: { denyPaths: ["synthetic-private-tree"] } });
+  const base = plainEnv(), person = { ...base, AMEM_HOME: home, HOME: root }, marked = { ...person, CLAUDECODE: "1" };
+  const run = (args: string[], env: Record<string, string>) => Bun.spawnSync([process.execPath, hookBin, ...args],
+    { cwd, env, stdout: "pipe", stderr: "pipe", timeout: 60_000, killSignal: "SIGKILL" });
+  for (const args of [["doctor"], ["doctor", "--json"]]) {
+    const plain = run(args, person), agent = run(args, marked);
+    expect(plain.exitCode).toBe(0); expect(plain.stdout.toString()).toContain("synthetic-private-tree");
+    expect(agent.exitCode).toBe(1); expect(agent.stdout.toString()).toBe("");
+    expect(agent.stderr.toString()).toContain("policy_withheld");
+    expect(agent.stderr.toString()).not.toContain("synthetic-private-tree");
+  }
+});
+
+test("#1048: a marked keep-separate with no transition keeps the person's exit code, message and page", () => {
+  const { root, cwd, home } = doctorHome();
+  const base = plainEnv(), person = { ...base, AMEM_HOME: home, HOME: root }, marked = { ...person, CLAUDECODE: "1" };
+  const run = (env: Record<string, string>) => Bun.spawnSync([process.execPath, hookBin, "project", "keep-separate"],
+    { cwd, env, stdout: "pipe", stderr: "pipe", timeout: 60_000, killSignal: "SIGKILL" });
+  const plain = run(person), agent = run(marked);
+  expect(plain.exitCode).toBe(2); expect(agent.exitCode).toBe(2);
+  // A plain error would have been replaced by the uniform line and exit 1; this refusal is its own typed exit 2.
+  expect(agent.stderr.toString()).toBe(plain.stderr.toString());
+  expect(agent.stderr.toString()).toContain("no project key transition for this directory: nothing to keep apart.");
+  expect(agent.stderr.toString()).toContain("Usage: amem project keep-separate [options]");
+  expect(agent.stdout.toString()).toBe("");
 });
