@@ -416,9 +416,11 @@ const SHM_ONE = 32768, SHM_TWO = 65536;
 /**
  * Two WAL-index regions and the leftovers a crash pairs with them. `CandidateStore.put` refuses past 500 unshown rows and
  * checkpoints near 1000 pages, so the second region is grown on a raw connection with autocheckpoint off into its own table:
- * measured, 65,536 bytes at the 4,097th frame (3,317 rows of 4,000 B), after which one restart checkpoint and one insert leave
- * the log at 32,768 bytes - the crash copy #723 names. Both copies are taken while that writer is attached, because its close
- * checkpoints the log away.
+ * measured, 65,536 bytes once the log passes 4,062 frames (1,346 rows of 4,000 B here). One restart checkpoint and one insert
+ * then leave two regions of index over a log holding one row's frames - the crash copy #723 names. macOS truncates that log to
+ * 32,768 bytes at the insert and Linux does not truncate a restarted log at all, leaving the grown file with the same restarted
+ * content, so the copy is defined by the index outnumbering the log's frames and each platform keeps its own log size. Both
+ * copies are taken while that writer is attached, because its close checkpoints the log away.
  */
 function regionCopies(): { leftover: string; crash: string; shm: Buffer } {
   const live = home(), file = join(live, "candidates.db"), now = Date.now(), writer = new Database(file);
@@ -432,9 +434,9 @@ function regionCopies(): { leftover: string; crash: string; shm: Buffer } {
     expect(lstatSync(file + "-shm", { bigint: true }).size).toBe(BigInt(SHM_TWO));
     const shm = readFileSync(file + "-shm"), leftover = home(), crash = home();
     for (const suffix of ["", "-wal", "-shm"]) writeFileSync(join(leftover, "candidates.db" + suffix), readFileSync(file + suffix));
-    writer.query("PRAGMA wal_checkpoint(RESTART)").get();
+    expect(writer.query("PRAGMA wal_checkpoint(RESTART)").get(), "the restart this copy is named for").toMatchObject({ busy: 0 });
     insert.run(blob);
-    expect(lstatSync(file + "-wal").size).toBeLessThan(SHM_TWO);
+    expect(lstatSync(file + "-shm", { bigint: true }).size, "the crash pairs the restarted log with index regions it no longer needs").toBe(BigInt(SHM_TWO));
     for (const suffix of ["", "-wal", "-shm"]) writeFileSync(join(crash, "candidates.db" + suffix), readFileSync(file + suffix));
     return { leftover, crash, shm };
   } finally { writer.close(); }
@@ -442,7 +444,7 @@ function regionCopies(): { leftover: string; crash: string; shm: Buffer } {
 
 // #1026 / #723 ruling (2026-12-18): a non-empty -shm is read with readonly_shm=1, so no read rebuilds the WAL index in place.
 // Every shape below was rewritten by the previous ?mode=ro hand: it grew a 1-byte or 16 KiB file to one region, grew a one-region
-// file to two beside a two-region log, and shrank a two-region file to one beside a one-region log.
+// file to two beside a two-region log, and shrank the two-region crash copy to one.
 test("#723 / #1026: a leftover -shm is read as it stands at 1 B, 16 KiB, one region and two, and after a restart crash", () => {
   const { leftover, crash, shm } = regionCopies(), now = Date.now(), file = join(leftover, "candidates.db");
   expect(shm.length).toBe(SHM_TWO);
@@ -454,7 +456,7 @@ test("#723 / #1026: a leftover -shm is read as it stands at 1 B, 16 KiB, one reg
     expect(lstatSync(file + "-shm").size).toBe(cut);
   }
   const crashed = join(crash, "candidates.db");
-  expect(lstatSync(crashed + "-wal").size).toBeLessThan(SHM_TWO);   // the log needs one region while the index it left holds two
+  expect(lstatSync(crashed + "-shm").size).toBe(SHM_TWO);   // two index regions over a log that holds one row's frames
   const crashBefore = sidecarFacts(crashed);
   expect(pendingSummary(crash, ["p"], now, true)?.count).toBe(2);
   expect(sidecarFacts(crashed), "the read rewrote the crash copy's -shm").toEqual(crashBefore);
