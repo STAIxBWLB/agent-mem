@@ -291,10 +291,11 @@ function flagKeyOverrun(value: unknown): boolean {
 }
 
 /**
- * #1052: the marked doctor's whole-read screen, from the one module that owns the string check and both bounds. A privacy-flag key
- * anywhere in the payload is a content refusal read before any size, so a flag after an overrun still withholds; then a payload past
- * a bound is refused before its content is screened, and the rendered report is screened before its own cap. A size cause says the
- * content was not screened. Null means the read stands.
+ * #1052: the marked doctor's whole-read screen, from the one module that owns the string check and both bounds. Causes are read in one
+ * order: a privacy-flag key anywhere in the payload, which is a content refusal read before any size, so a flag after an overrun still
+ * withholds; then the payload's bounds, refused before its content is screened; then the payload's strings; then the rendered report's
+ * 256 KiB cap, read before its text is screened; then the rendered report's text. A size cause says the content was not screened. Null
+ * means the read stands.
  */
 export function screenDoctorRead(payload: unknown, rendered: string, options: StandalonePolicyOptions): DoctorScreenCause | null {
   const policy = standaloneInternals(options);
