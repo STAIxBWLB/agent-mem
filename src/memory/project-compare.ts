@@ -21,7 +21,7 @@ import { readEffectiveRealmInventory } from "./sync-placement-realm-effective.ts
 
 /** A count that was read, a source that does not exist, one that exists but could not be read now, or (#889, curated only)
  * one whose logs exceed the freshness limit, so no refresh can prove it. */
-export type CompareCount = number | "absent" | "unavailable" | "limited";
+export type CompareCount = number | "absent" | "unavailable" | "limited" | "bounded";
 export type ComparePlacement = "admitted" | "not-admitted" | "not-active" | "unavailable";
 export interface ProjectKeySide {
   key: string;
@@ -92,7 +92,7 @@ function captureOf(home: string, key: string): CompareCount {
   let total = 0, any = false;
   for (const name of names) {
     const count = countIn(join(machines, name, "capture.db"), "SELECT COUNT(*) AS n FROM rows");
-    if (count === "unavailable" || count === "limited") return "unavailable";
+    if (count === "unavailable" || count === "limited" || count === "bounded") return "unavailable";
     if (count !== "absent") { total += count; any = true; }
   }
   return any ? total : "absent";
@@ -116,6 +116,8 @@ function placementReader(home: string): (key: string) => ComparePlacement {
 
 const removeCommand = (key: string) => `amem alias remove ${shellWord(key)}`;
 const compareCommand = (a: string, b: string) => `amem alias compare ${shellWord(a)} ${shellWord(b)}`;
+/** #1057: the reader's directory-entry ceiling as the advice states it. */
+const PROJECT_EXPORT_MAX_FILES_TEXT = "4,096";
 const has = (count: CompareCount) => typeof count === "number" && count > 0;
 
 /** A log the decision depends on: absent is fine (no ops), present but unreadable is not. */
@@ -139,6 +141,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     if (result.placement === "unavailable") unreadable.push(`${label} placement`);
     if (result.curated === "unavailable") unreadable.push(`${label} curated index`);
     if (result.curated === "limited") unreadable.push(`${label} curated index (over the freshness limit)`);
+    if (result.curated === "bounded") unreadable.push(`${label} curated index (over a read ceiling)`);
     return result;
   };
   const a = side(oldKey, "old"), b = side(newKey, "new"), joined = a.canonical === b.canonical;
@@ -159,12 +162,34 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
   if (a.state === "forgotten" || b.state === "forgotten") return result("forgotten", "A forgotten project stays out of recall for good; an alias to or from it would bring it back, so amem alias add refuses it.",
     "No join is possible; keep the keys apart.");
   if (unreadable.length) {
-    const limited = [a, b].filter(s => s.curated === "limited").map(s => s === a ? "old" : "new");
+    const effect = `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`;
+    const sideName = (s: ProjectKeySide) => s === a ? "old" : "new";
+    const limited = [a, b].filter(s => s.curated === "limited").map(sideName);
+    // #889: byte-only output is kept exactly as it was.
     if (limited.length && unreadable.every(item => item.endsWith("(over the freshness limit)")))
-      return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
+      return result("cannot-decide", effect,
         `The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
-    const index = unreadable.some(item => item.endsWith("curated index")), archived = [a, b].some(s => s.state === "archived");
-    return result("cannot-decide", `Evidence could not be read: ${unreadable.join(", ")}. No join advice is given until it can.`,
+    // #1057: the directory-entry ceiling is permanent too. A side with an ordinary failure keeps its own wait-or-rebuild advice,
+    // scoped to that side (beside a limited or a bounded key alike), so nothing offered is futile.
+    const bounded = [a, b].filter(s => s.curated === "bounded").map(sideName);
+    const permanent = [
+      ...(limited.length ? [`The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit.`] : []),
+      ...(bounded.length ? [`The ${bounded.join(" and ")} key's curated store holds more than ${PROJECT_EXPORT_MAX_FILES_TEXT} directory entries across its log and local folders, the reader's fixed ceiling; that stopped the read before its byte limit was checked.`] : []),
+    ];
+    const ordinary = unreadable.filter(item => !item.endsWith("(over the freshness limit)") && !item.endsWith("(over a read ceiling)"));
+    const archived = [a, b].some(s => s.state === "archived");
+    if (permanent.length) {
+      const many = limited.length + bounded.length > 1;
+      const fixed = `${permanent.join(" ")} No refresh, rebuild or wait can prove ${many ? "those counts" : "that count"} here and none is offered for ${many ? "them" : "it"}; recall of ${many ? "those keys" : "that key"} is unaffected.`;
+      if (!ordinary.length) return result("cannot-decide", effect, `${fixed} Decide from the other evidence shown; amem alias add refuses only the conflicts it lists.`);
+      const index = ordinary.filter(item => item.endsWith("curated index"));
+      const rest = index.length && index.length === ordinary.length
+        ? `The ${index.map(item => item.split(" ")[0]).join(" and ")} key's curated index could not be proved current: wait for running syncs and writers, or rebuild it with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
+        : `For the ${ordinary.join(", ")}: fix access or wait for running writers to finish, then compare again; amem doctor reports home health.`;
+      return result("cannot-decide", effect, `${fixed} ${rest}`, [retry]);
+    }
+    const index = unreadable.some(item => item.endsWith("curated index"));
+    return result("cannot-decide", effect,
       index ? `A curated index could not be proved current: it may be missing or behind its logs, or a writer may be mid-change. Wait for running syncs and writers, or rebuild the index by key with an ordinary cross-project read (amem search --all-projects${archived ? " --include-archived" : ""} <words>), then compare again.`
         : "Fix access to the named evidence or wait for running writers to finish, then compare again; amem doctor reports home health.", [retry]);
   }

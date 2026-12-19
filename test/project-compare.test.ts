@@ -376,3 +376,84 @@ test("#1048 a shard's expired note stays in the curated count its catalog report
   expect(c.old.curated).toBe(3);
   expect(readCatalogFresh(h.base).find(project => project.key === OLD)?.curatedEntries).toBe(3);
 });
+
+/** #1057: pads a key's shard so its log and local folders hold `total` directory entries together, counted before name filtering. */
+function padEntries(base: string, key: string, total: number) {
+  const dir = shardDir(base, key), log = join(dir, "log"), local = join(dir, "local");
+  const { mkdirSync, writeFileSync } = require("node:fs") as typeof import("node:fs");
+  mkdirSync(log, { recursive: true }); mkdirSync(local, { recursive: true });
+  const present = readdirSync(log).length + readdirSync(local).length;
+  // Split across both folders: the ceiling is one reader shared by log and local, not one per folder.
+  for (let i = 0; i < total - present; i++) writeFileSync(join(i % 2 ? local : log, `pad-${total}-${i}.txt`), "");
+  expect(readdirSync(log).length + readdirSync(local).length).toBe(total);
+}
+const FUTILE = /refresh or rebuild can prove|amem search|wait for running|rebuild it/i;
+
+test("#1057 the 4,096 directory-entry ceiling is shared by log and local: 4,096 entries count, 4,097 read bounded", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const { countProjectCuratedNotes } = await import("../src/memory/read-curated-entries.ts");
+  padEntries(h.base, OLD, 4096);
+  expect(countProjectCuratedNotes(h.base, OLD)).toBe(2);
+  padEntries(h.base, OLD, 4097);
+  expect(countProjectCuratedNotes(h.base, OLD)).toBe("bounded");
+});
+
+test("#1057 a key over the file ceiling gets no refresh, rebuild or wait and no command", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  padEntries(h.base, OLD, 4097);
+  const before = h.tree(), c = compareProjectKeys(h.base, OLD, NEW);
+  expect(h.tree()).toBe(before);
+  expect(c.outcome).toBe("cannot-decide");
+  expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe(1);
+  expect(c.effect).toContain("old curated index (over a read ceiling)");
+  expect(c.next.reason).toContain("more than 4,096 directory entries across its log and local folders");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
+  expect(c.next.reason).not.toContain("expiring rows");
+  expect(c.next.reason).not.toContain("segment");
+  expect(c.next.reason).not.toMatch(FUTILE);
+  expect(c.next.commands).toEqual([]);
+});
+
+test("#1057 a key over both limits reads bounded and is offered nothing", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  padEntries(h.base, OLD, 4097);
+  const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
+  expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe("limited");
+  expect(c.next.reason).toContain("freshness limit");
+  expect(c.next.reason).toContain("stopped the read before its byte limit was checked");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove those counts here and none is offered for them");
+  expect(c.next.reason).not.toMatch(FUTILE);
+  expect(c.next.commands).toEqual([]);
+});
+
+test("#1057 one key over the ceiling and the other with an ordinary index failure: advice is scoped to the recoverable key", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  padEntries(h.base, OLD, 4097);
+  rmSync(join(shardDir(h.base, NEW), indexFileName(false)), { force: true });
+  const c = compareProjectKeys(h.base, OLD, NEW);
+  expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe("unavailable");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
+  expect(c.next.reason).toContain("The new key's curated index could not be proved current");
+  expect(c.next.reason).not.toContain("The old key's curated index could not");
+  expect(c.next.commands).toHaveLength(1);
+});
+
+test("#1057 the byte limit alone keeps its #889 output exactly", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
+  expect(c.old.curated).toBe("limited");
+  expect(c.effect).toBe("Evidence could not be read: old curated index (over the freshness limit), new curated index (over the freshness limit). No join advice is given until it can.");
+  expect(c.next).toEqual({ commands: [], reason: "The old and new key's curated logs exceed the 256 MiB freshness limit, so no refresh or rebuild can prove the count here and none is offered. Recall of that key is unaffected. Decide from the other evidence shown; amem alias add refuses only the conflicts it lists." });
+});
+
+test("#1057 a limited key beside an ordinary index failure gets advice scoped to the recoverable key", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  rmSync(join(shardDir(h.base, NEW), indexFileName(false)), { force: true });
+  const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
+  expect(c.old.curated).toBe("limited"); expect(c.new.curated).toBe("unavailable");
+  expect(c.next.reason).toContain("The old key's curated logs exceed the 256 MiB freshness limit.");
+  expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
+  expect(c.next.reason).toContain("The new key's curated index could not be proved current");
+  expect(c.next.reason).not.toContain("The old key's curated index could not");
+  expect(c.next.commands).toHaveLength(1);
+});
