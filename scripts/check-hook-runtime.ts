@@ -202,6 +202,12 @@ async function checkInstalled(): Promise<void> {
   const lab = realPath(mkdtempSync(join(tmpdir(), "amem-installed-")));
   const initial = process.env.TMPDIR;
   try {
+    // Nested repositories deliberately bypass the project cache. Reject this layout
+    // before paying for a build or making a single reference or candidate call.
+    for (let dir = lab; ; dir = dirname(dir)) {
+      ok(!existsSync(join(dir, ".git")), "Set TMPDIR outside any Git checkout for the hit cells");
+      if (dir === dirname(dir)) break;
+    }
     const home = join(lab, "native"), jitHome = join(lab, "jit"), tmp = join(lab, "tmp");
     for (const dir of [home, jitHome, tmp]) mkdirSync(dir, { mode: 0o700 });
     process.env.TMPDIR = tmp;
