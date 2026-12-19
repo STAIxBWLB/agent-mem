@@ -129,10 +129,12 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
 /**
  * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
- * missing, of another version, behind its logs, holds pending WAL frames or changes during the read; `limited` (#889) when
- * its logs exceed `freshnessBytes`, so freshness cannot be proved at all and no refresh helps; `bounded` (#1057) when the
- * source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and `local` (one reader counts both, before
- * name filtering), a ceiling no refresh lifts either. Writes nothing.
+ * missing, of another version, behind its logs, holds pending WAL frames or changes during the read, when a generation
+ * source's sealed legacy inputs, its active bridge snapshot or a foreign-prune profile's realm stamp no longer agree with
+ * what the index records (#1058), or when a foreign profile names no input set; `limited` (#889) when its logs exceed
+ * `freshnessBytes`, or that budget runs out inside the legacy proof, so freshness cannot be proved at all and no refresh
+ * helps; `bounded` (#1057) when the source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and
+ * `local` (one reader counts both, before name filtering), a ceiling no refresh lifts either. Writes nothing.
  * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
@@ -153,13 +155,17 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     if (split) {
       const dir = shardDir(base, key);
       if (generationBefore === "absent") return existsSync(join(dir, "generation-seal.json")) || segmentFiles(dir).length ? "unavailable" : "absent";
-      source = { dir, key, generation: true, foreign: !!resolveShardProfile(base, { project: key }).foreignPruneFormat };
+      const profile = resolveShardProfile(base, { project: key });
+      source = { profile, dir, key, generation: true, foreign: !!profile.foreignPruneFormat };
     } else {
       // Never follow a newly published selector for a transition. Keep the ordinary reader's activation and intent refusals.
       if (sharedOnly && (placementSelectorRefusal(base) || lstatSync(join(base, PUBLIC_PRUNE_INTENT), { throwIfNoEntry: false }))) return "unavailable";
       const selected = sharedOnly ? undefined : readSelector(base).selector;
       if (selected?.kind === "generation" && selected.generation) {
-        source = { dir: join(base, "generations", selected.generation), generation: true, foreign: false };
+        // #1058: the same bound profile the export and show paths prove, so the count can prove this generation's legacy inputs too.
+        const profile = resolveProfile(base);
+        if (profile.kind !== "generation" || profile.generation !== selected.generation) return "unavailable";
+        source = { profile, dir: join(base, "generations", selected.generation), generation: true, foreign: false };
       } else if (existsSync(join(base, "log")) || existsSync(join(base, "local"))) {
         source = { dir: base, generation: false, foreign: false };
       } else return "absent";
@@ -171,10 +177,35 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     const before = indexStamp(file), db = openIndex(file);
     if (!db) return "unavailable";
     const budget = { bytes: freshnessBytes, limited: false };
+    // #1058: a legacy append moves no checkpoint, so the sealed inputs are proved here and every pinned stamp is read again before a number returns.
+    const guards = new Map<string, string>();
+    const pin = (path: string) => {
+      const stamp = exportStamp(path), previous = guards.get(path);
+      if (previous !== undefined && previous !== stamp) throw unprovableExport;
+      guards.set(path, stamp);
+    };
     let count: number, segments: string;
     try {
       segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
+      const profile = source.profile;
+      if (profile?.kind === "generation") {
+        try { verifyExportLegacy(db, profile, budget, pin); }
+        catch (error) {
+          // #1058: a sealed input the shared byte budget could not prove may pass a larger budget, so it reads limited. Every other
+          // failure of the legacy proof stays unavailable, including its own directory-entry ceiling (the #1057 ruling).
+          const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
+          return error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes" ? "limited" : "unavailable";
+        }
+      }
+      if (profile?.foreignPruneFormat) {
+        // #1058: a public prune advance republishes this key's realm while the index still records the stamp it applied, so the two disagree.
+        if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return "unavailable";
+        const view = readPublicPruneView(profile.home, profile.pruneInputSetHash, profile.generation);
+        const expected = view.realms[profile.shardUser ? "user" : `project:${profile.shardKey}`];
+        const applied = (db.query("SELECT value FROM generation_state WHERE key='foreignStamp'").get() as { value: string } | null)?.value;
+        if (expected !== applied) return "unavailable";
+      }
       // A generation catalog retains raw rows. A shared index can need a prune even when every log hash matches.
       if (!source.generation && hasExpiredSharedRow(db, key, Date.now())) return "unavailable";
       count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
@@ -184,6 +215,8 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     finalInventory?.(file);
     if (segmentInventory(source) !== segments) return "unavailable";
     if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    // The legacy proof sealed its inputs at one instant; the closing inventory walk above can outlast that, so every pinned stamp is re-read.
+    if ([...guards].some(([path, stamp]) => exportStamp(path) !== stamp)) return "unavailable";
     return sameSelection() ? count : "unavailable";
   } catch (error) {
     // #1057: only the directory-entry ceiling is permanent. The expiring-row cap is not (a prune can bring the rows under it),
@@ -636,6 +669,9 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
   const options = { checkpoints: rows.map(({ commit, ...row }) => ({ ...row, ...(commit ? { commit } : {}) })), reader: new SegmentReader(Infinity, { maxSourceBytes: budget.bytes, maxRows: PROJECT_EXPORT_MAX_FILES }) };
   if (profile.sharded) readShardLegacySnapshot(profile, options, inspect);
   else {
+    // #1058: a generation sync publishes the immutable archive and then this marker, last, so a stamp taken before the read is
+    // what a later publication must move: pinning only the archive would return a number the new frontier already contradicts.
+    pin(join(profile.home, "generations", profile.generation!, "bridge-snapshot.json"));
     const commit = legacyHead(profile.home, profile.generation!, budget.bytes, PROJECT_EXPORT_MAX_FILES);
     const recorded = (db.query("SELECT value FROM generation_state WHERE key='legacyCommit'").get() as { value: string } | null)?.value;
     if (commit !== recorded) throw staleExport;
