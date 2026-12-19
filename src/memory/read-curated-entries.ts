@@ -185,7 +185,8 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     let segments: string;
     try { segments = segmentInventory(source); }
     catch (error) {
-      if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return sameSelection() ? "bounded" : "unavailable";
+      // Bounded only over an unchanged selection, index and WAL: a stable missing, journaled or WAL-holding index still permits it.
+      if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return sameSelection() && indexStamp(file) === before ? "bounded" : "unavailable";
       throw error;
     }
     if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
@@ -213,7 +214,10 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
           // unavailable, and bounded needs the selection unchanged.
           const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
           if (error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes") return "limited";
-          return (error === boundedExport || bound === "source-files") && sameSelection() ? "bounded" : "unavailable";
+          // A ceiling met over a legacy input that moved during the proof (a newly published archive, an appended folder) is a
+          // change, not a permanent limit: every stamp pinned so far is re-read before bounded is given.
+          const unmoved = () => [...guards].every(([path, stamp]) => exportStamp(path) === stamp);
+          return (error === boundedExport || bound === "source-files") && sameSelection() && unmoved() ? "bounded" : "unavailable";
         }
       }
       if (profile?.foreignPruneFormat) {

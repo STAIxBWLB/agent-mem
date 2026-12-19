@@ -1330,18 +1330,69 @@ test("#1063: a selector replaced during the legacy listing reads unavailable, no
   expect(countProjectCuratedNotes(f.base, f.project)).toBe("bounded");
 }, 60000);
 
+/** #1063: the identity of a file as the count's stamps read it, or "absent". */
+const stamp1063 = (path: string) => { const st = lstatSync(path, { bigint: true, throwIfNoEntry: false }); return st ? [st.ino, st.size, st.mtimeNs, st.ctimeNs].join(":") : "absent"; };
+
 test("#1063: an index or WAL changed during the opening walk withholds the count", async () => {
   const f = await expiryHome((store, project) => { short1048(store, project, "#1063 counted over an opening-walk change", { expires: live1048() }); });
-  const index = join(f.base, indexFileName(false));
-  for (const [change, undo] of [
-    [() => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); }, () => {}],
-    [() => writeFileSync(`${index}-wal`, ""), () => rmSync(`${index}-wal`, { force: true })],
-  ] as const) {
-    setReadCuratedPreflightHook(() => change());
-    try {
-      expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
-      expect(curatedCount(f.base, f.project)).toBeNull();
-    } finally { setReadCuratedPreflightHook(undefined); undo(); }
+  const index = join(f.base, indexFileName(false)), wal = `${index}-wal`;
+  const cases = [
+    { name: "index replaced", path: index, change: () => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); }, undo: () => {} },
+    { name: "empty WAL created", path: wal, change: () => writeFileSync(wal, ""), undo: () => rmSync(wal, { force: true }) },
+  ];
+  for (const { name, path, change, undo } of cases) {
+    for (const [read, expected] of [[() => countProjectCuratedNotes(f.base, f.project), "unavailable"], [() => curatedCount(f.base, f.project), null]] as const) {
+      // Each read starts from the restored fixture, and the writer's effect is checked outside the reader, which swallows errors.
+      undo();
+      const was = stamp1063(path);
+      let ran = false;
+      setReadCuratedPreflightHook(() => { change(); ran = true; });
+      let value: unknown;
+      try { value = read(); } finally { setReadCuratedPreflightHook(undefined); }
+      expect([name, ran, stamp1063(path) !== was]).toEqual([name, true, true]);
+      expect([name, value]).toEqual([name, expected]);
+      undo();
+    }
   }
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(1);
+}, 60000);
+
+test("#1063: an index replaced during the opening walk of a key past its own ceiling reads unavailable, not bounded", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 own ceiling with an index change", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  pad1063([join(shard.dir, "log")], 4097, "own-index");
+  const index = join(shard.dir, indexFileName(false)), was = stamp1063(index);
+  let ran = false;
+  setReadCuratedPreflightHook(() => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); ran = true; });
+  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
+  finally { setReadCuratedPreflightHook(undefined); }
+  expect(ran).toBe(true); expect(stamp1063(index)).not.toBe(was);
+  // A stable missing index still permits bounded.
+  rmSync(index);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+}, 60000);
+
+test("#1063: a legacy input that moves as the proof meets its ceiling reads unavailable, not bounded", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 legacy input moving at the ceiling", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const log = join(shard.legacyHome!, "log");
+  pad1063([log], 4096, "moving");
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
+  const bridge = await import("../src/memory/shard-bridge.ts"), original = bridge.readShardLegacySnapshot;
+  const was = stamp1063(log);
+  let ran = false;
+  // The 4,097th entry lands after the proof pinned the folder and before it lists it, as a publication during the read would.
+  const spy = spyOn(bridge, "readShardLegacySnapshot").mockImplementation((...args: Parameters<typeof original>) => {
+    writeFileSync(join(log, "pad-moving-late.txt"), ""); ran = true;
+    return original(...args);
+  });
+  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
+  finally { spy.mockRestore(); }
+  expect(ran).toBe(true); expect(stamp1063(log)).not.toBe(was);
+  // Once the folder holds still past the ceiling, the answer is bounded.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
 }, 60000);
