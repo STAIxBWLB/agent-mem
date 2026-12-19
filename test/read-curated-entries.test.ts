@@ -1171,6 +1171,44 @@ test("#1058: a legacy append inside the count's closing walk omits its count", a
   expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
 }, 60000);
 
+/**
+ * The last two writes `captureLegacyMain` makes: the immutable archive, then the active marker that names it. An empty frontier is a
+ * legitimate legacy main with no `log` segments, and it keeps the case about the marker rather than about imported rows.
+ */
+function publishLegacyMain(base: string, generation: string, commit: string): void {
+  const archive = join(base, "generations", generation, "bridge-snapshots", commit);
+  mkdirSync(join(archive, "log"), { recursive: true });
+  writeFileSync(join(archive, "snapshot.json"), `${canonicalJSON({ schema: "agent-mem.legacy-snapshot/v1", generation, commit, segments: [] })}\n`, { mode: 0o600 });
+  writeProfileJSON(join(base, "generations", generation, "bridge-snapshot.json"), { schema: "agent-mem.legacy-head/v1", generation, commit });
+}
+
+test("#1058: an active bridge snapshot advancing inside the count's closing walk omits its count", async () => {
+  // A generation sync publishes `bridge-snapshots/<commit>/` and then the active marker, last. The proof reads that marker once; a later
+  // publication moves no served segment, no journal and no selector, so only a re-read of the marker can see the frontier the catalog's
+  // next refresh would import from.
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1058 counted over an advancing bridge snapshot", { expires: live1048() }); });
+  const { profile } = await migrate({ memoryDir: f.base, generation: "c".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const generation = profile.generation!;
+  const active = "a".repeat(40), next = "b".repeat(40);
+  publishLegacyMain(f.base, generation, active);
+  // A writable open records the frontier it captured, as every refresh does.
+  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  try { store.refresh(); } finally { store.close(); }
+  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  expect(value).toBe(catalog);
+  expect(catalog).toBeGreaterThan(0);
+  setReadCuratedAfterReadHook((file) => { if (file === join(f.base, "generations", generation, indexFileName(false))) publishLegacyMain(f.base, generation, next); });
+  try {
+    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(curatedCount(f.base, f.project)).toBeNull();
+  } finally {
+    setReadCuratedAfterReadHook(undefined);
+    writeProfileJSON(join(f.base, "generations", generation, "bridge-snapshot.json"), { schema: "agent-mem.legacy-head/v1", generation, commit: active });
+    rmSync(join(f.base, "generations", generation, "bridge-snapshots", next), { recursive: true, force: true });
+  }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+}, 60000);
+
 test("#1058: a budget that proves a shard's own segments but not its sealed inputs reads limited", async () => {
   // The walk charges each own segment twice, its complete length and its prefix hash, so `2 * own` bytes prove those logs. One byte short of
   // the sealed inputs' two reads leaves the legacy prefix out of budget, and no refresh can prove more than the caller allowed, so the count

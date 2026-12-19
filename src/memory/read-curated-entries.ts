@@ -130,11 +130,11 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * #871: the project note count of one key, resolved directly (no lifecycle or 64-shard filter, which would read as absent),
  * counted as the catalog does. `absent` when that key's store has no curated source; `unavailable` when the index is
  * missing, of another version, behind its logs, holds pending WAL frames or changes during the read, when a generation
- * source's sealed legacy inputs or a foreign-prune profile's realm stamp no longer agree with what the index records
- * (#1058), or when a foreign profile names no input set; `limited` (#889) when its logs exceed `freshnessBytes`, or that
- * budget runs out inside the legacy proof, so freshness cannot be proved at all and no refresh helps; `bounded` (#1057) when
- * the source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and `local` (one reader counts both,
- * before name filtering), a ceiling no refresh lifts either. Writes nothing.
+ * source's sealed legacy inputs, its active bridge snapshot or a foreign-prune profile's realm stamp no longer agree with
+ * what the index records (#1058), or when a foreign profile names no input set; `limited` (#889) when its logs exceed
+ * `freshnessBytes`, or that budget runs out inside the legacy proof, so freshness cannot be proved at all and no refresh
+ * helps; `bounded` (#1057) when the source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and
+ * `local` (one reader counts both, before name filtering), a ceiling no refresh lifts either. Writes nothing.
  * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
@@ -669,6 +669,9 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
   const options = { checkpoints: rows.map(({ commit, ...row }) => ({ ...row, ...(commit ? { commit } : {}) })), reader: new SegmentReader(Infinity, { maxSourceBytes: budget.bytes, maxRows: PROJECT_EXPORT_MAX_FILES }) };
   if (profile.sharded) readShardLegacySnapshot(profile, options, inspect);
   else {
+    // #1058: a generation sync publishes the immutable archive and then this marker, last, so a stamp taken before the read is
+    // what a later publication must move: pinning only the archive would return a number the new frontier already contradicts.
+    pin(join(profile.home, "generations", profile.generation!, "bridge-snapshot.json"));
     const commit = legacyHead(profile.home, profile.generation!, budget.bytes, PROJECT_EXPORT_MAX_FILES);
     const recorded = (db.query("SELECT value FROM generation_state WHERE key='legacyCommit'").get() as { value: string } | null)?.value;
     if (commit !== recorded) throw staleExport;
