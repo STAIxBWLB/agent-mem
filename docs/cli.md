@@ -115,6 +115,10 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 `amem review targets` prioritizes stale notes, frequently rendered notes without a recent review, and old decisions and contracts. `amem decay --propose` queues unused-injection demotion candidates for explicit review; it does not demote notes. Machine `amem.config.json` accepts `review.recheck_days` (default 30), `review.unused_rendered` (20), and `review.unused_days` (30, maximum 90). Older amem versions reject unknown configuration keys, so upgrade every host sharing the home before setting `review`. Recent review uses a decided candidate's creation time as a proxy: an older candidate decided recently can be listed again, and decisions older than the 30-day candidate retention are unknown and treated as absent.
 
+## Compiled hook setup
+
+`amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. It returns a `hookRuntime` status in JSON. Hook-host setup includes that status when preparing its own installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
+
 ## Console (acon)
 
 `@staix/agent-mem/ui-plugin` is a plugin for the local agent console `acon` (`@staix/agent-console` (pinned version in the [README](../README.md#commands)), contract api 1). It adds a Memory area with the panels Review, Recap, Search, Timeline, Work lists, Goals and Capacity, puts pending candidates (group `candidate`) and a capture capacity proposal (group `alert`) in the console inbox, and answers the console palette with memory search hits.

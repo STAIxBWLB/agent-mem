@@ -54,6 +54,24 @@ Codex setup also registers a `SessionStart` hook that prints the existing brief 
 
 Qwen 0.27.1 and Kimi Code 2.9.0 receive a `SessionStart` hook that uses the same screened brief and `hookSpecificOutput.additionalContext`. Qwen's `startup`, `clear`, `compact` and `branch` sources get the full brief; `resume` gets only the untrusted-data header. Its hook runs again after compact. Kimi gets the full brief on `startup` and the header on `resume`; one matcher covers both documented sources. Gemini CLI 0.67.0 or later receives a `BeforeAgent` hook. It probes the effective transcript and emits the brief only on the first prompt in a fresh session. Each call is bounded to a 256 KiB transcript; invalid, unreadable and oversized transcripts are silent, and the hook drops the `prompt` field before policy screening. Gemini's SessionStart additionalContext is unsafe in headless mode because it is saved with the prompt and dropped on resume, so amem does not install a SessionStart hook. Gemini appends BeforeAgent context as a separate trailing prompt part; ingest removes that part before capturing user text, and also removes a leading `<hook_context>` wrapper such as one a foreign SessionStart hook adds; a message holding only that wrapper produces no capture row. Gemini Record lines are refused by ingest, so its brief does not include the Record instruction. Codex, Qwen, Kimi and Gemini require payload `cwd` to resolve to the hook's current working directory. The context remains capped at 1,200 UTF-8 bytes, and a hook error or policy refusal prints nothing so the session continues. When `AGENTHUB_PEER_ID` is set, the hook emits nothing because agent-hub already supplies the peer preface. Qwen Record intake remains unsupported; adding SessionStart does not change Record handling or Qwen's separate capture-version check and does not establish additional SessionEnd capture support.
 
+## Local compiled hooks (#1076)
+
+On macOS arm64 and Linux x64, applying setup for a hook host also prepares a local executable for this installation. Claude, Codex, Qwen, Kimi, Jcode and hook-capable Gemini use it. `setup all` builds once. Pi shutdown still runs ingest. OpenCode and Antigravity still register MCP only. Windows and other platforms keep the Bun source hook.
+
+For a Claude plugin installation, run the installed plugin's entry from its own directory. This command changes no hook registration, MCP server, permissions or skills.
+
+```sh
+bun --smol bin/amem.js setup hook-runtime
+bun --smol bin/amem.js setup hook-runtime --apply
+bun --smol bin/amem.js setup hook-runtime --undo
+```
+
+Preview writes nothing. Apply uses the current Bun to build one executable for both processes, roughly 65-95 MB plus temporary build space. The package can be read-only. No extra binary is downloaded. Setup checks the first capture in a temporary project before activating the image under `$HOME/.amem-hooks/`. The hook command in the host stays the same.
+
+If setup cannot verify a build, the source hook remains available. A missing, outdated or altered image also falls back to source. Run apply again after changing Bun or upgrading the package. When registering a different installation with `--root`, run the build-only command from that installation. A Suite switch to another installation uses that installation's own verified image, if present.
+
+Undo removes the requesting target's registration from this cache. It removes the executable only when no target still needs it and its identity and digest match. A plugin-only registration is independent of direct host setup. Interrupted builds and modified files may leave unused files in the private directory.
+
 ## MCP session attribution
 
 Direct Claude setup supplies `AMEM_ORIGIN_HOST=claude` to its stdio server.

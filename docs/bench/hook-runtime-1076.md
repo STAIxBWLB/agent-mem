@@ -58,3 +58,42 @@ if (calls.length !== 6 || calls.some(r => r.outcome !== "complete" ||
 ```
 
 For the startup-only control, build a new worker before its first invocation. Start it with piped stdin and stdout and wait for the first complete `{"rss":[0]}` line. End stdin and await exit. Running this on the executable that the seeded control just used would measure a repeat launch.
+
+## Installed candidate on 2026-12-19
+
+**Release blocked.** All 12 medians cleared 25%. Linux failed two compiled captures and the 150 ms group p95. The [per-call observations](hook-runtime-1076.json) retain the failed calls, partial experiments and reference exceptions. Each group name identifies the phase, arm, event and project-cache state. A null runtime on a reference denotes source execution.
+
+The failing test at `e7cf826d`, before product edits, observed three misses at 815.61, 122.94 and 122.63 ms on a new separate pair. Run 0 and the following calls completed. At the diagnostic single-image entry, the first real invocation took 757.59 ms and completed, as did the five subsequent invocations. Setup therefore qualifies the actual file on a synthetic project outside the handler path before publishing it. Qualification itself requires the original seed, one new row, both spool inventories empty and a worker in the new image.
+
+The long delay was observed on new executables. It did not recur on every launch. A separate development-tree check of an already qualified file after about three minutes in a nested Git fixture returned in 117.64 ms with no new row and no worker start recorded. The next call took 78.96 ms and completed. This was before overlapping worker startup with metadata lookup. Neither this observation nor the short installed sequence establishes behavior after eviction or reboot. No caches were dropped.
+
+### Installed command and budgets
+
+At `cd60f52b`, run `bun scripts/check-hook-runtime.ts` with the pinned Bun 1.5.0, installed dependencies and a system temporary directory outside any Git checkout. It extracts the npm tarball, links the dependency directory outside the package and makes the package directory read-only. The same `bun --smol bin/amem.js hook` command runs with a prepared or unprepared private HOME. The 0.63.0 development tree produced a single 66,365,026-byte image on macOS arm64 and 83,205,072 bytes on Linux x64. The build is local, outside the tarball.
+
+Each measured cell uses 15 fresh project/memory fixtures with one entry in the working directory. A separate read checks the requested project-cache state under the same HOME before each call. The stable transpiler file counts were 54 for JIT and 4 for installed dispatch. They include the worker's Linux cache. The timing includes the Bun launcher, validation, process replacement and return to the caller. P95 is nearest rank. RSS is the hook's combined reading in MB.
+
+| OS | Event | Cache | JIT p50 ms | Compiled p50 ms | Reduction | Compiled p95 ms | RSS p95 MB |
+|---|---|---|---:|---:|---:|---:|---:|
+| macOS | PreToolUse | miss | 99.11 | 71.06 | 28.30% | 86.76 | 44.23 |
+| macOS | PreToolUse | hit | 74.38 | 54.00 | 27.40% | 85.04 | 34.27 |
+| macOS | PostToolUse | miss | 95.28 | 71.14 | 25.34% | 76.33 | 44.22 |
+| macOS | PostToolUse | hit | 75.22 | 56.33 | 25.11% | 59.40 | 34.19 |
+| macOS | UserPromptSubmit | miss | 100.63 | 70.76 | 29.69% | 74.20 | 44.22 |
+| macOS | UserPromptSubmit | hit | 77.27 | 54.50 | 29.47% | 57.39 | 34.23 |
+| Linux | PreToolUse | miss | 100.36 | 62.18 | 38.05% | 102.49 | 66.04 |
+| Linux | PreToolUse | hit | 85.43 | 56.43 | 33.94% | 62.70 | 61.57 |
+| Linux | PostToolUse | miss | 102.08 | 61.71 | 39.55% | 63.37 | 65.95 |
+| Linux | PostToolUse | hit | 85.65 | 57.40 | 32.98% | 61.58 | 61.45 |
+| Linux | UserPromptSubmit | miss | 96.71 | 62.77 | 35.09% | **187.06** | 65.91 |
+| Linux | UserPromptSubmit | hit | 85.69 | 59.57 | 30.49% | 62.42 | 61.62 |
+
+### Capture and recovery
+
+- All 24 seeded candidate calls and their references agreed on each platform. The six macOS PreToolUse calls took 74.00, 84.10, 73.85, 75.03, 74.65 and 70.89 ms. The Linux calls took 42.19, 42.49, 42.51, 39.21, 41.24 and 42.60 ms. Each had one seed, one matching new row and no pending file. SessionStart returned the work marker and deferred capture. Eleven additional host and input comparisons agreed per OS. BeforeAgent intentionally has no hook metric.
+- With the compiled worker stopped during Stop, the parent observed exit within 0.55 ms of the kill on macOS and 0.44 ms on Linux. Neither left a survivor. Four backlog rows and the stopped event were each recovered once, with zero files pending.
+- Timed calls matched 90/90 on macOS and 88/90 on Linux. Linux UserPromptSubmit misses 0 and 3 returned in 124.48 and 187.06 ms with one pending item each. Both reported a compiled worker, zero drains and one abandoned child. Both had reached the capture database and one still had a rollback journal. No retry or reference exception was applied.
+- An independent Linux overlay filesystem control opened 120 fresh scratch SQLite databases at 150 ms intervals, selected WAL, created two tables and two indexes and inserted one row. The median was 12.08 ms and p95 was 13.82 ms. One iteration took 698.00 ms, including 148.49 ms switching to WAL. This demonstrates a possible storage delay beyond the work budget. It cannot attribute either hook miss to a specific syscall.
+- Earlier checks are retained separately. On Linux at `849977f9`, compiled PostToolUse misses 0 and 1 left work pending, and JIT miss 13 hit its own deadline. The harness then expected a metric on Gemini and stopped. On macOS at `4233c6d8`, the temporary directory was inside another repository. The hit probe detected a miss and stopped before collecting timing cells. The current harness checks for nested repositories before building.
+
+The Mac and Linux checks verify reapply, a held setup lock, stale same-version inputs, rebuild and undo. Both native jobs must pass against the release tree. These observations do not authorize release.

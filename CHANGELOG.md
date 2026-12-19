@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Added
+
+- Hook setup on macOS arm64 and Linux x64 builds and verifies a local executable shared by the hook and its worker. Plugin users can run `amem setup hook-runtime --apply` from the plugin installation. Existing hook commands keep working from source when the build is missing or stale. Refs #1076, Refs #1068.
+
 ## 0.63.0
 
 ### Changed
