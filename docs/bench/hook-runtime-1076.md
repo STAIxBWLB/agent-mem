@@ -31,7 +31,7 @@ For the diagnostic control I bundled the existing stage hook and worker together
 | 1 | 73.45 | 64.84 | 42 | 1 | 0 |
 | 2 | 58.81 | 50.20 | 41 | 1 | 0 |
 
-All six attempts preserved the seed and returned immediately readable rows with the expected event and marker. Both output streams were empty. The first outer time exceeds the 300 ms limit for an installed hook. This stage cannot establish the installed timing gate. Setup must verify the actual capture before activation. Each installed invocation must account for the entire dispatcher cost, including any later cold start.
+All six attempts preserved the seed and returned immediately readable rows with the expected event and marker. Both output streams were empty. The first outer time exceeds the installed hook check's 300 ms outer wall target. This stage cannot establish the installed timing gate. Setup must verify the actual capture before activation. Each installed invocation must account for the entire dispatcher cost, including any later cold start.
 
 ## Linux x64 control
 
@@ -65,7 +65,7 @@ For the startup-only control, build a new worker before its first invocation. St
 
 **The macOS check failed.** On 2026-12-20 the release owner accepted two limitations at `46e009bd`. The first compiled PreToolUse warmup with a cold project cache left its capture queued for later replay. The UserPromptSubmit hit median improved by 24.28%, below 25%. The acceptance leaves both observations and the failing verdict intact. Linux passed the same check. These are one-pass results from the packed install on macOS arm64 and Linux x64 with Bun 1.5.0, before a hosted check of this revision.
 
-On 2026-12-20 the release owner chose option A. Pull requests, main checks and the tag workflow now run the same installed check. It warns with the measured p50 and p95 when either target is missed. A queued capture is a warning only after replay on the same fixture verifies the exact expected rows and an empty spool. Loss, duplicates, unfinished recovery, crashes, nonzero exit, failed deadline kills and surviving workers fail the check. The benchmark retains the original attempt and excludes recovery time from that attempt. The table below is the earlier measurement on the original harness.
+On 2026-12-20 the release owner chose option A for correctness and timing, then option B for the 300 ms outer wall maximum. Pull requests, main checks and the tag workflow run the same installed check. It reports p50, p95 and per-call outer wall shortfalls as numeric warnings. A 378.69 ms compiled cold PostToolUse call on hosted macOS still saved its queued capture by replay. That call is a timing warning under option B. A queued capture is a warning only after replay on the same fixture verifies the exact expected rows and an empty spool. Loss, duplicates, unfinished recovery, crashes, nonzero exit, failed deadline kills, unconfirmed worker exits and surviving workers fail the check. The benchmark retains the original attempt and excludes recovery time from that attempt. The table below is the earlier measurement on the original harness.
 
 Both runs used `bun --smol bin/amem.js hook <event>` and `scripts/check-hook-runtime.ts`, with a small temporary directory outside any checkout. Each timed call had a single working-directory entry, an empty hook spool and no capture database. The harness verified the project cache separately. The [receipt](hook-runtime-1076.json) keeps all observations, including the first attempts. It contains no rerun in place of a failure.
 

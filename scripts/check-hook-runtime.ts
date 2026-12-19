@@ -52,7 +52,7 @@ export function referenceDeadline(row: Call): boolean {
   const output = "masked" in row ? row.masked : row;
   return row.event !== "SessionStart" && row.outcome === "unfinished" && row.hookRuntime === undefined &&
     row.exit === 0 && row.signal === null && pendingDeadline(row.handlerMs, row.spoolAfter) &&
-    output.stdout === "" && output.stderr === "" && row.wallMs < R2_WALL_MAX_MS &&
+    output.stdout === "" && output.stderr === "" && Number.isFinite(row.wallMs) && row.wallMs >= 0 &&
     (row.ownRow === "none" || row.ownRow === "exactly-one" ||
       ("cache" in row && row.ownRow === undefined && !!row.captureUnreadable?.length));
 }
@@ -100,6 +100,9 @@ export function speedWarnings(cell: string, reduction: number, p95: number): str
 }
 
 const warnings: string[] = [];
+function warnSlowCall(label: string, wallMs: number, notices = warnings) {
+  if (wallMs > R2_WALL_MAX_MS) notices.push(`${label}: call took ${wallMs.toFixed(2)} ms, target at most ${R2_WALL_MAX_MS} ms`);
+}
 function cleanMetric(metric: string | undefined) {
   return !!metric && metric !== "none" && !metric.includes('"abandonedChildren"') && !metric.includes('"captureDrops"');
 }
@@ -189,7 +192,7 @@ function validNative(row: Call) {
   const timed = "cache" in row, deferred = row.event === "SessionStart", output = timed ? row : row.masked;
   return !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"') &&
     (row.hookRuntime === (deferred ? "parent" : "pair") || recovered.has(row) && row.hookRuntime === "parent") && row.outcome === "complete" &&
-    callOutcome(row, timed ? 0 : 1) === "complete" && row.wallMs <= R2_WALL_MAX_MS && row.rssMB! < R2_RSS_CEILING_MB &&
+    callOutcome(row, timed ? 0 : 1) === "complete" && Number.isFinite(row.wallMs) && row.wallMs >= 0 && row.rssMB! < R2_RSS_CEILING_MB &&
     (timed ? row.captureRowsAfter === row.rows?.length && row.cache === row.projectCache : row.rows.includes(seedRow)) &&
     output.stderr === "" && (deferred ? output.stdout?.includes("p3-work-marker") : output.stdout === "" && row.rows?.includes(expectedCapture(row)));
 }
@@ -210,10 +213,11 @@ function pendingMatch(ref: Call, native: Call) {
   return stable(ref.metric, true) === stable(native.metric, false);
 }
 
-export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }) {
+export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }, notices = warnings) {
   ref = effective.get(ref) ?? ref;
   native = effective.get(native) ?? native;
   const valid = validNative(native) && (!("cache" in native) || !("run" in verdict) || native.run === verdict.run);
+  if (valid) warnSlowCall(`compiled ${native.event} ${"cache" in native ? native.cache : "seeded"} ${native.run}`, native.wallMs, notices);
   if (comparableAfterRecovery(ref, native, valid === true)) return { side: "recovered", reason: "queued-capture-verified", excepted: true };
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
@@ -267,8 +271,11 @@ async function timed(root: string, home: string): Promise<string[]> {
       console.log(JSON.stringify({ ...row, label }));
     }, async (sample, fixture) => {
       await recoverCall(sample, fixture, !!preparedHome);
-      if (preparedHome && sample.run! < 0 && !validNative(effective.get(sample) ?? sample))
-        errors.push([label, "warmup", sample.event, sample.cache, sample.run].join(" "));
+      if (preparedHome && sample.run! < 0) {
+        const warmup = [label, "warmup", sample.event, sample.cache, sample.run].join(" ");
+        if (validNative(effective.get(sample) ?? sample)) warnSlowCall(warmup, sample.wallMs);
+        else errors.push(warmup);
+      }
     });
   const jit = await take("jit"), compiled = await take("compiled", home);
   strictEqual(compiled.cells.length, 6);
@@ -347,10 +354,12 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const env = { ...f.env, HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
           ...(jcode ? { JCODE_HOOK_EVENT: name, JCODE_HOOK_STATUS: "ok", JCODE_HOOK_CWD: f.cwd, JCODE_HOOK_SESSION_ID: session,
             JCODE_HOOK_TOOL_NAME: "Bash", JCODE_HOOK_TOOL_INPUT: JSON.stringify(input.tool_input), JCODE_HOOK_LAST_ASSISTANT_TEXT: marker } : {}) };
+        const started = performance.now();
         const result = Bun.spawnSync([...command(root), "hook", event, ...(managed ? ["--host", name] : [])], {
           cwd: f.cwd, env, stdin: jcode ? "ignore" : Buffer.from(name === "malformed" ? "{" : JSON.stringify(input)),
           stdout: "pipe", stderr: "pipe", timeout: 3000,
         });
+        const wallMs = performance.now() - started;
         const spool = readHookSpoolStatus(f.base);
         // BeforeAgent is deliberately metric-free. Check the absence on both paths.
         const metrics = join(f.base, "metrics.jsonl");
@@ -368,7 +377,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
           !metric.abandonedChildren && !metric.captureDrops && view.rows?.every(row => row === seedRow || row === own) &&
           new Set(view.rows).size === view.rows.length;
         const saved = queued ? await replayQueued(f, [seedRow, own], name, metric.wallMs, home) : undefined;
-        return { view: saved ? { ...view, rows: saved, paths: homePaths(f.base), spool: 0 } : view, metric, saved: !!saved };
+        return { view: saved ? { ...view, rows: saved, paths: homePaths(f.base), spool: 0 } : view, metric, saved: !!saved, wallMs };
       } finally { f.close(); }
     };
     const candidate = await take(home), reference = await take(jitHome), view = candidate.view;
@@ -377,6 +386,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
       view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
       view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
       (!capture || view.rows.includes(own));
+    if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
     if (valid && !reference.metric.abandonedChildren && !reference.metric.captureDrops && !reference.metric.hookRuntime && JSON.stringify(view) === JSON.stringify(ref)) continue;
     difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
     problems.push(name);
@@ -409,9 +419,10 @@ async function checkInstalled(): Promise<void> {
     const errors = await seeded(root, jitHome, home);
     const installed = { ...arm(root, "compiled"), env: { HOME: home, TMPDIR: tmp } };
     const deadline = await observeDeadline(installed, image + " --capture-worker", installed, "Stop");
-    const verdict = deadlineVerdict(deadline);
+    const verdict = deadlineVerdict(deadline, { warnOnOuterWall: true });
     log("recovery", { ...deadline, command: undefined, workerPattern: undefined, ...verdict });
     if (!verdict.ok || deadline.metric?.hookRuntime !== "pair") errors.push("deadline or recovery");
+    else warnSlowCall("compiled forced Stop deadline", deadline.wallMs);
     errors.push(...await timed(root, home));
     errors.push(...await hostMatrix(root, home, jitHome));
     log("attribution", { counts: Object.fromEntries(totals) });

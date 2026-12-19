@@ -633,7 +633,7 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
 }
 
 /** The receipt's plain statements, derived here so the numbers in prose come from the run. */
-export function deadlineVerdict(observation: DeadlineObservation): { killed: boolean; stoppedWorker: boolean; reaped: boolean; reapMs?: number; deadlineRecorded: boolean; drainSkipped: boolean; captureRetained: boolean; captureRecovered: boolean; ok: boolean; notes: string[] } {
+export function deadlineVerdict(observation: DeadlineObservation, { warnOnOuterWall = false } = {}): { killed: boolean; stoppedWorker: boolean; reaped: boolean; reapMs?: number; deadlineRecorded: boolean; drainSkipped: boolean; captureRetained: boolean; captureRecovered: boolean; ok: boolean; notes: string[] } {
   const metric = observation.metric ?? {};
   const notes: string[] = [];
   if (observation.stopped.length === 0) notes.push("no worker was caught to stop, so this run exercised the ordinary path, not the deadline");
@@ -648,7 +648,7 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   const reapMs = killAtMs === undefined || boundedWaitReturnAtMs === undefined ? undefined : boundedWaitReturnAtMs - killAtMs;
   const onTime = killAtMs !== undefined && killAtMs >= 0 && killAtMs <= WORK_MS
     && typeof metric.wallMs === "number" && metric.wallMs >= 0 && metric.wallMs <= HANDLER_MS
-    && observation.wallMs >= 0 && observation.wallMs <= R2_WALL_MAX_MS;
+    && Number.isFinite(observation.wallMs) && observation.wallMs >= 0 && (warnOnOuterWall || observation.wallMs <= R2_WALL_MAX_MS);
   if (!onTime) notes.push(`Check worker kill (${killAtMs} ms), handler (${metric.wallMs} ms) and outer wall (${observation.wallMs} ms) against ${WORK_MS}/${HANDLER_MS}/${R2_WALL_MAX_MS} ms.`);
   if (reapMs === undefined) notes.push("the hook metric records no kill or bounded-wait clock, so the bounded reap has no timing that names this run");
   else if (!(reapMs >= 0)) notes.push("the bounded wait must end after the kill");
@@ -868,6 +868,10 @@ export function selfCheck(): void {
     metric: { wallMs: 115, transcriptStopReason: "deadline", drainSkipped: 1 }, spoolAfter: 5, recoveryCalls: 1, recoveredRows: 7, recoveredBacklog: 4,
     recovered: { spoolComplete: true, backlogRows: 4, backlogOnce: true, stopRows: 1 }, spoolAfterRecovery: 0 };
   if (deadlineVerdict(bounded).ok !== true) throw new Error(`self-check: a bounded reap and complete recovery did not pass: ${deadlineVerdict(bounded).notes.join("; ")}`);
+  const slow = { ...bounded, wallMs: R2_WALL_MAX_MS + 1 };
+  if (!deadlineVerdict(slow, { warnOnOuterWall: true }).ok ||
+      deadlineVerdict({ ...slow, survivorsAfterExit: 1 }, { warnOnOuterWall: true }).ok)
+    throw new Error("self-check: advisory outer wall must keep the worker-liveness gate");
   for (const broken of [
     { patch: { timing: { killAtMs: 116, boundedWaitReturnAtMs: 117, workerExitObserved: 1 } }, note: "a late kill" },
     { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 112, workerExitObserved: 1 } }, note: "a reversed interval" },

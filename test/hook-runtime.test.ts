@@ -33,7 +33,7 @@ test("#1076 a pending JIT deadline cannot excuse a native miss or a different fa
   const row = { event: "PreToolUse", outcome: "unfinished", exit: 0, signal: null, ownRow: "none", spoolAfter: 1,
     masked: { stdout: "", stderr: "" }, handlerMs: 111, wallMs: 119 } as CallResult;
   expect(referenceDeadline(row)).toBeTrue();
-  for (const change of [{ hookRuntime: "pair" }, { hookRuntime: "fallback" }, { handlerMs: 60 }, { wallMs: 350 },
+  for (const change of [{ hookRuntime: "pair" }, { hookRuntime: "fallback" }, { handlerMs: 60 }, { wallMs: NaN },
     { signal: "SIGTERM" }, { exit: 1 }, { event: "SessionStart" }, { spoolAfter: 0 }, { masked: { stdout: "", stderr: "error" } }])
     expect(referenceDeadline({ ...row, ...change })).toBeFalse();
 });
@@ -60,7 +60,7 @@ test("#1076 attribute the two pending queues without accepting a compiled miss",
   expect(judge(missing, { ...missing, hookRuntime: "pair" })).toMatchObject({ side: "both", excepted: false });
   for (const change of [{ captureRowsAfter: 0 }, { rows: [own.replace("call 0", "call 1")] }, { rows: [] },
     { home: [...ok.home!, "unexpected"] }, { hookRuntime: "fallback" }, { exit: 1 }, { signal: "SIGKILL" },
-    { stderr: "error" }, { spoolAfter: 1 }, { rssMB: 150 }, { wallMs: 301 }, { metric: '[["abandonedChildren",1]]' }])
+    { stderr: "error" }, { spoolAfter: 1 }, { rssMB: 150 }, { wallMs: NaN }, { metric: '[["abandonedChildren",1]]' }])
     expect(judge(missing, { ...ok, ...change }).excepted).toBeFalse();
   for (const change of [{ handlerMs: 60 }, { captureUnreadable: undefined }, { signal: "SIGKILL" }, { stderr: "error" },
     { ownRow: "mismatch" }, { run: 1 }, { hookRuntime: "parent" }, { home: ["other"] }, { metric: "none" }])
@@ -116,7 +116,7 @@ test("#1076 recovery saves the queued fixture once and rejects a missing expecte
 });
 
 
-test("#1076 AC2 under option A warns only after a seeded attempt saves its queued capture", async () => {
+test("#1076 AC2 under option B warns for a slow seeded call only after it saves its queued capture", async () => {
   const f = hookFixture();
   try {
     await f.seed();
@@ -127,7 +127,7 @@ test("#1076 AC2 under option A warns only after a seeded attempt saves its queue
     const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo -1\naot -1" });
     const native: CallResult = {
-      arm: "compiled", event: "PreToolUse", run: -1, exit: 0, signal: null, wallMs: 120.8, rssMB: 70,
+      arm: "compiled", event: "PreToolUse", run: -1, exit: 0, signal: null, wallMs: 378.69, rssMB: 70,
       hookRuntime: "pair", stdoutBytes: 0, home: homePaths(f.base), rows: seed, ownRow: "none", spoolAfter: 1,
       metric: '[["drained",0]]', outcome: "unfinished", transpilerFiles: 0, masked: { stdout: "", stderr: "" },
     };
@@ -138,15 +138,22 @@ test("#1076 AC2 under option A warns only after a seeded attempt saves its queue
     const verdict = compareCalls([reference], [native]);
     const warnings: string[] = [];
     const judge = (call: CallResult) => {
-      const result = attributeComparison(reference, call, verdict);
+      const result = attributeComparison(reference, call, verdict, warnings);
       installedVerdict(result.excepted ? [] : [result.reason], warnings, () => {});
     };
+    const lost = { ...native, spoolAfter: 0 };
+    await recoverCall(lost, f, true, process.env.HOME, warnings);
+    expect(() => judge(lost)).toThrow("Compiled hook correctness failed");
+    expect(warnings).toEqual([]);
     expect(() => judge(native)).toThrow("Compiled hook correctness failed");
     await recoverCall(native, f, true, process.env.HOME, warnings);
     const recoveredPaths = homePaths(f.base);
     reference.home = [...recoveredPaths, "hook-project", "hook-project/<hex64>.json"].sort();
     expect(() => judge(native)).not.toThrow();
-    expect(warnings).toEqual(["compiled PreToolUse seeded -1: 1 queued capture recovered exactly once after a 120.80 ms call"]);
+    expect(warnings).toEqual([
+      "compiled PreToolUse seeded -1: 1 queued capture recovered exactly once after a 378.69 ms call",
+      "compiled PreToolUse seeded -1: call took 378.69 ms, target at most 300 ms",
+    ]);
     reference.home = [...reference.home, "hook-project/unrelated.json"].sort();
     expect(() => judge(native)).toThrow("Compiled hook correctness failed");
     reference.home = recoveredPaths;
