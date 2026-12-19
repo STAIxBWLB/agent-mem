@@ -60,6 +60,17 @@ test("a live writer's temp file stays until the age bound answers for a reused p
   expect(existsSync(active)).toBe(false);                                   // 25 h is past the 24 h bound
 });
 
+test("a temp file whose writer cannot be asked stays, because unknown liveness is never gone", async () => {
+  const base = join(scratch(), "memory"), identity = machineId(base), file = join(base, "machine.json");
+  const canonical = readFileSync(file, "utf8");
+  // Pid 1 is a writer this user may not probe, the sandbox and EPERM case: the default probe answers "unknown" for it.
+  const unclear = residue(file, 1); writeFileSync(unclear, "{}\n");
+  writer(base);
+  expect(machineId(base)).toEqual(identity);
+  expect(readFileSync(file, "utf8")).toBe(canonical);
+  expect(existsSync(unclear)).toBe(true);
+});
+
 test("a fresh home retires the machine.json temp file of a writer that died before linking it", async () => {
   const base = join(scratch(), "memory"), file = join(base, "machine.json");
   mkdirSync(base);                                                          // the home exists, but no writer ever published an identity

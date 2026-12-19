@@ -23,8 +23,9 @@ export interface RetireTempFilesOptions {
  * shard's `project.json` publish by linking a private temp file into place and unlinking it, so a writer that dies in
  * between leaves that file, and the next writer that finds the canonical file never looked at it. Only the exact
  * pattern beside an existing canonical `file` is removed: the canonical file, a live writer's temp file and every
- * other name stay. A pid that no longer runs is gone; a live one can be a reused pid, and the age bound answers for
- * that. Returns how many files it retired.
+ * other name stay. Only a pid that is gone decides, as in the scratch sweep beside it: a pid whose liveness cannot be
+ * told keeps its file, and a live one can be a reused pid whose file the age bound answers for. Returns how many files
+ * it retired.
  *
  * The one caller is the work-list writer open (`src/memory/work-lists.ts`), which runs no earlier than the first
  * work-list write and never on the hook path: `capture.ts` reads `machineId` and `ensureShardDescriptor` on every
@@ -35,7 +36,7 @@ export function retireAbandonedTempFiles(file: string, options: RetireTempFilesO
   if (limit <= 0) return 0;
   try { if (!lstatSync(file).isFile()) return 0; } catch { return 0; }
   const dir = dirname(file), now = options.now ?? Date.now(), maxAgeMs = options.maxAgeMs ?? TEMP_MAX_AGE_MS;
-  const isLive = options.isLive ?? ((pid: number) => processLiveness(pid) === "live");
+  const isLive = options.isLive ?? ((pid: number) => processLiveness(pid) !== "gone");
   const owned = (stat: Stats): boolean => {
     const uid = process.getuid?.();
     return !stat.isSymbolicLink() && stat.isFile() && (uid === undefined || stat.uid === uid);
