@@ -278,6 +278,9 @@ export function comparableRow(row: Record<string, unknown>): string {
 export function hookProgress(metric?: Metric) {
   const ms = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
   return {
+    dispatchMs: ms(metric?.dispatchMs),
+    intakeMs: ms(metric?.intakeMs),
+    stageEndMs: ms(metric?.stageEndMs),
     projectStartMs: ms(metric?.projectStartMs),
     projectEndMs: ms(metric?.projectEndMs),
     projectReceipt: typeof metric?.projectReceipt === "boolean" ? metric.projectReceipt : undefined,

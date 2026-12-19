@@ -7,7 +7,7 @@ import { assertSeededCapture, attributeComparison, referenceDeadline } from "../
 import { comparableRow, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
-  const lookup = { projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
+  const lookup = { dispatchMs: 4, intakeMs: 6, stageEndMs: 10, projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
   expect(JSON.parse(JSON.stringify(hookProgress({ ...lookup, drainStartMs: -1, cwd: "private" })))).toEqual(lookup);
   const drain = { ...lookup, projectReceipt: true, drainStartMs: 111 };
   expect(hookProgress(drain)).toEqual(drain);

@@ -301,10 +301,11 @@ function beginTranscriptPhase(observation: TranscriptObservation | undefined, ph
 declare const AMEM_JIT_WORKER: string[];
 const compiled = typeof AMEM_JIT_WORKER !== "undefined";
 let hookRuntime = "parent";
-let projectStartMs: number | undefined, projectEndMs: number | undefined, projectReceipt: boolean | undefined;
+let stageEndMs: number | undefined, projectStartMs: number | undefined, projectEndMs: number | undefined, projectReceipt: boolean | undefined;
 
 // Read the optional scan before the receipt. Kill the group at the deadline.
 async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
+  if (compiled) stageEndMs = performance.now() - hookStartedAt;
   const workDeadline = deadline - WORKER_CLEANUP_MS;
   if (options.policy?.host || workDeadline - performance.now() < 5) return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
   const early = transcript !== undefined;
@@ -547,9 +548,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
 async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number, observation?: TranscriptObservation, decision?: RecapDecision) {
   if (decision) return sessionInParent(input, options, base, deadline, decision);
   const transcript = (event === "Stop" || event === "SessionEnd") && input !== null && typeof input === "object" && "transcript_path" in input && typeof input.transcript_path === "string" ? input : undefined;
-  // #221: a transcript-bearing hook that ends without worker progress reports `deadline` only on positive evidence:
-  // the remaining time, measured at that exit, is below the worker's own start threshold. Policy, floor or invalid-input
-  // exits keep reporting nothing, so they cannot pass for bounded progress.
+  // #221: only a measured lack of start time proves a deadline. Policy and invalid input report no progress.
   const deadlineEvidence = () => transcript !== undefined && deadline - WORKER_CLEANUP_MS - performance.now() < 5;
   const withDeadline = <T extends { transcript?: HookTranscriptProgress }>(value: T): T => value.transcript === undefined && deadlineEvidence() ? { ...value, transcript: { stopReason: "deadline" } } : value;
   // #385: the hashed session key lets a repository cwd's drain attribute this session's non-project rows.
@@ -656,6 +655,8 @@ export async function hookMain(args: readonly string[], startedAt = performance.
   // agent-hub already supplies its preface to hub-run non-Claude peers. Keep this hook entirely quiet for them.
   if ((managedSessionStart && process.env.AGENTHUB_PEER_ID !== undefined) || (geminiBeforeAgent && process.env.AGENTHUB_PEER_ID !== undefined)) return "";
   hookStartedAt = startedAt;
+  const dispatchMs = performance.now() - startedAt;
+  let intakeMs: number | undefined;
   const observation: TranscriptObservation | undefined = args[0] === "Stop" || args[0] === "SessionEnd"
     ? { timing: { metricSampleAtMs: 0 } } : undefined;
   activeJcodeTiming = args[0] === "jcode" && process.env.JCODE_HOOK_EVENT === "turn_end" ? {} : undefined;
@@ -697,6 +698,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
       if (length + next.value.byteLength > HOOK_INPUT_BYTES) return "";
       chunks.push(next.value); length += next.value.byteLength;
     }
+    if (compiled) intakeMs = performance.now() - startedAt;
     let input: unknown;
     try { input = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks))); }
     catch { return ""; }
@@ -747,7 +749,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (activeJcodeTiming) activeJcodeTiming.metricSampleAtMs = performance.now();
         const transcriptTiming = observation?.timing;
         if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
-        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(compiled ? { hookRuntime, projectStartMs, projectEndMs, projectReceipt } : {}), ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
+        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(compiled ? { hookRuntime, dispatchMs, intakeMs, stageEndMs, projectStartMs, projectEndMs, projectReceipt } : {}), ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
           rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
           ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]);
       } catch { /* Invalid input and unavailable homes still fail open. */ }

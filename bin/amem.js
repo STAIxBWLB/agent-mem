@@ -25,7 +25,7 @@ if (args[0] === "hook") {
     const started = (Number.isFinite(inheritedStart) && inheritedStart > 0 && inheritedStart <= now ? Math.min(absoluteStart, inheritedStart) : absoluteStart) - performance.timeOrigin;
     // One replacement before stdin. A failed exec leaves the same unconsumed pipe for JIT.
     try {
-      const { resolveHookRuntime } = await import("../src/hook-runtime.ts");
+      const { resolveHookRuntime } = require("../src/hook-runtime.ts");
       const image = resolveHookRuntime();
       if (image) {
         try {

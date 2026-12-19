@@ -1,5 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as runtime from "../src/hook-runtime.ts";
@@ -46,6 +47,23 @@ test("#1076 the runtime is optional and native only on the two qualified OS/arch
   expect(supportedRuntime("linux", "arm64")).toBeFalse();
   expect(supportedRuntime("darwin", "x64")).toBeFalse();
   expect(supportedRuntime("win32", "x64")).toBeFalse();
+});
+
+native("#1076 dispatch preserves the setup fingerprint for every file, directory and Bun", () => {
+  const f = fixture(), inputs = readRuntime(f.dir)!.inputs;
+  const expected = createHash("sha256");
+  const add = (name: string, file: string) => {
+    const s = lstatSync(file, { bigint: true });
+    expected.update(name).update([s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs, s.mode].join(":"));
+  };
+  for (const name of inputs) add(name, join(f.root, name));
+  const bun = realPath(process.execPath);
+  add(bun, bun);
+  expect(fingerprint(f.root, inputs)).toBe(expected.digest("hex"));
+  for (const name of ["src/../package.json", "src//hook-entry.ts", "/bin/amem.js", "src/link"]) {
+    if (name === "src/link") symlinkSync(join(f.root, "package.json"), join(f.root, name));
+    expect(() => fingerprint(f.root, [name])).toThrow();
+  }
 });
 
 native("#1076 stale, mixed, interrupted or redirected generations never dispatch", () => {

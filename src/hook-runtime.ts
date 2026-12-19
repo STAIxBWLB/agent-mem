@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 import { ownedUnwritableDirectory, realPath } from "./memory/platform.ts";
@@ -13,8 +12,8 @@ export const runtimeError = (reason: string) => new RuntimeError(reason);
 export const protocol = 2;
 export const supportedRuntime = (os = process.platform, arch = process.arch) =>
   os === "darwin" && arch === "arm64" || os === "linux" && arch === "x64";
-export const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-export const fileStamp = (s: BigIntStats) => [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs, s.mode].join(":");
+export const hash = (bytes: string | Uint8Array) => Bun.SHA256.hash(bytes, "hex");
+export const fileStamp = (s: BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}:${s.mode}`;
 export const privateDir = (dir: string) => ownedUnwritableDirectory(dir) && !(lstatSync(dir).mode & 0o077);
 export const runtimeDirectory = (home: string, root: string) => join(home, ".amem-hooks", hash(root));
 export interface RuntimeReceipt {
@@ -61,15 +60,17 @@ export function imageStamp(file: string): string {
 /** Stat the bounded input list, including directories so added files invalidate the generation.
  * Setup hashes the binary itself. Re-reading the executable on each tool call would exceed R2. */
 export function fingerprint(root: string, inputs: string[]): string {
-  const digest = createHash("sha256");
+  // One hash over the same ordered receipt bytes. Inputs are bounded and validated
+  // relative POSIX paths, so there is no path normalization in the per-file loop.
+  let stamps = "";
   for (const name of inputs) {
     if (!/^(?:src|bin)(?:\/[\w.-]+)*$|^package\.json$/.test(name) || name.includes("..")) throw runtimeError("invalid runtime input");
-    const s = lstatSync(join(root, name), { bigint: true });
+    const s = lstatSync(root + "/" + name, { bigint: true });
     if (!s.isFile() && !s.isDirectory()) throw runtimeError("linked runtime input");
-    digest.update(name).update(fileStamp(s));
+    stamps += name + fileStamp(s);
   }
   const bun = realPath(process.execPath);
-  return digest.update(bun).update(fileStamp(lstatSync(bun, { bigint: true }))).digest("hex");
+  return hash(stamps + bun + fileStamp(lstatSync(bun, { bigint: true })));
 }
 
 export function resolveHookRuntime(root = dirname(import.meta.dir), home = process.env.HOME): string | undefined {
