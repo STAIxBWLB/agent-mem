@@ -134,7 +134,8 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * what the index records (#1058), or when a foreign profile names no input set; `limited` (#889) when its logs exceed
  * `freshnessBytes`, or that budget runs out inside the legacy proof, so freshness cannot be proved at all and no refresh
  * helps; `bounded` (#1057) when the source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and
- * `local` (one reader counts both, before name filtering), or the open index's legacy proof hits that ceiling. Writes nothing.
+ * `local` (one reader counts both, before name filtering), or the open index's legacy proof hits that ceiling; a store that
+ * crosses that ceiling after the opening walk proved it under reads `unavailable` (#1067), a changed inventory. Writes nothing.
  * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
@@ -238,9 +239,9 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     // The legacy proof sealed its inputs at one instant; the closing inventory walk above can outlast that, so every pinned stamp is re-read.
     if ([...guards].some(([path, stamp]) => exportStamp(path) !== stamp)) return "unavailable";
     return sameSelection() ? pending : "unavailable";
-  } catch (error) {
-    // A closing overflow invalidates a pending legacy limit. #1067 tracks the existing numeric case separately.
-    if (typeof pending === "number" && error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return "bounded";
+  } catch {
+    // #1067: only the opening walk and the legacy proof answer for the entry ceiling, and both return above, before this point.
+    // A ceiling met from here on is the closing inventory crossing it, a changed inventory, so nothing reaching it reads bounded.
     return "unavailable";
   }
 }
