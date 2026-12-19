@@ -1272,6 +1272,14 @@ test("#1058: a foreign shard profile publishing no input set omits its count", a
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
 
+/** #1063: pads `dirs` (round robin) until they hold `total` directory entries together. */
+function pad1063(dirs: string[], total: number, tag: string): string[] {
+  for (const dir of dirs) mkdirSync(dir, { recursive: true });
+  const present = dirs.reduce((n, dir) => n + readdirSync(dir).length, 0), pads: string[] = [];
+  for (let i = 0; i < total - present; i++) { const pad = join(dirs[i % dirs.length]!, `pad-${tag}-${i}.txt`); writeFileSync(pad, ""); pads.push(pad); }
+  return pads;
+}
+
 test("#1063: a shard whose sealed legacy inputs pass the 4,096-entry ceiling reads bounded, a byte overrun alone still reads limited, and 4,096 count", async () => {
   const f = await shardHome((store, project) => {
     store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 counted under a legacy ceiling", peer: "person", source: "person", about: [] });
@@ -1288,4 +1296,70 @@ test("#1063: a shard whose sealed legacy inputs pass the 4,096-entry ceiling rea
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project, 1))).toBe("bounded");
   for (const pad of pads.slice(0, 1)) rmSync(pad);
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
+}, 60000);
+
+test("#1063: a shard past the legacy ceiling reads bounded whatever its index state, across legacy folders and over both limits", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 legacy ceiling under a spoiled index", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const roots = [shard.legacyHome!, ...(shard.legacyMainHome ? [shard.legacyMainHome] : [])];
+  // Spread over every legacy folder the proof lists, so no folder order can hide the shared ceiling behind a byte overrun.
+  const pads = pad1063(roots.flatMap(root => [join(root, "log"), join(root, "local")]), 4097, "legacy");
+  const index = join(shard.dir, indexFileName(false)), saved = readFileSync(index);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project, 1))).toBe("bounded");
+  for (const [state, spoil, undo] of [
+    ["missing", () => rmSync(index), () => writeFileSync(index, saved)],
+    ["beside a -journal", () => writeFileSync(`${index}-journal`, ""), () => rmSync(`${index}-journal`)],
+    ["holding WAL frames", () => writeFileSync(`${index}-wal`, "x".repeat(4096)), () => rmSync(`${index}-wal`)],
+  ] as const) {
+    spoil();
+    try { expect([state, readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))]).toEqual([state, "bounded"]); }
+    finally { undo(); }
+  }
+  rmSync(pads[0]!);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
+}, 60000);
+
+test("#1063: a changed selection during the opening walk past the ceiling reads unavailable, not bounded", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 selection change over the ceiling", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  pad1063([join(shard.legacyHome!, "log")], 4097, "selection");
+  const marker = join(f.base, "shards.json"), bytes = readFileSync(marker);
+  // The hook runs after the index is stamped and before the walk; replacing the selector there moves its stamp.
+  setReadCuratedPreflightHook(() => { rmSync(marker); writeFileSync(marker, bytes); });
+  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
+  finally { setReadCuratedPreflightHook(undefined); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe("bounded");
+}, 60000);
+
+test("#1063: an index or WAL changed during the opening walk withholds the count", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1063 counted over an opening-walk change", { expires: live1048() }); });
+  const index = join(f.base, indexFileName(false));
+  for (const [change, undo] of [
+    [() => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); }, () => {}],
+    [() => writeFileSync(`${index}-wal`, ""), () => rmSync(`${index}-wal`, { force: true })],
+  ] as const) {
+    setReadCuratedPreflightHook(() => change());
+    try {
+      expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+      expect(curatedCount(f.base, f.project)).toBeNull();
+    } finally { setReadCuratedPreflightHook(undefined); undo(); }
+  }
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(1);
+}, 60000);
+
+test("#1063: a closing walk that meets the ceiling reads unavailable, since the opening walk did not", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 ceiling reached during the read", peer: "person", source: "person", about: [] });
+  });
+  const log = join(resolveShardProfile(f.base, { project: f.project }).dir, "log");
+  const pads = pad1063([log], 4096, "closing");
+  setReadCuratedFinalInventoryHook(() => { writeFileSync(join(log, "pad-closing-extra.txt"), ""); });
+  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
+  finally { setReadCuratedFinalInventoryHook(undefined); }
+  expect(countProjectCuratedNotes(f.base, f.project)).toBe("bounded");
+  expect(pads.length).toBeGreaterThan(0);
 }, 60000);

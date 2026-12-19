@@ -172,14 +172,22 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     }
 
     const file = join(source.dir, indexFileName(source.foreign));
-    // #1063: the entry ceiling is read before the index, so a store past it reads bounded whatever state its index is in (missing,
-    // beside a -journal, holding WAL frames). A changed selection is checked first and still reads unavailable. Cost: this one
-    // bounded listing is now also taken by a read that then stops at the index; a read that reaches the index took it already.
+    // #1063: the entry ceilings are read before the index, so a store past one reads bounded whatever state its index is in
+    // (missing, beside a -journal, holding WAL frames): the source's own log and local, and for a generation profile the legacy
+    // folders and archive its proof will list. The index and WAL are stamped before that walk and compared after it, so a change
+    // during the walk still reads unavailable, and a bounded answer is given only while the selection is unchanged. Cost: one
+    // bounded listing (and, for a generation profile, the legacy listing) on a read that then stops at the index.
     if (!sameSelection()) return "unavailable";
-    const segments = segmentInventory(source);
+    const before = indexStamp(file);
     preflight?.(file);
-    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";
-    const before = indexStamp(file), db = openIndex(file);
+    let segments: string;
+    try { segments = segmentInventory(source); legacyCeiling(source.profile); }
+    catch (error) {
+      if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return sameSelection() ? "bounded" : "unavailable";
+      throw error;
+    }
+    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    const db = openIndex(file);
     if (!db) return "unavailable";
     const budget = { bytes: freshnessBytes, limited: false };
     // #1058: a legacy append moves no checkpoint, so the sealed inputs are proved here and every pinned stamp is read again before a number returns.
@@ -202,7 +210,7 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
           // A byte cause sets budget.limited or a bytes bound first, so it never reads bounded. Every other failure stays unavailable.
           const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
           if (error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes") return "limited";
-          return error === boundedExport || bound === "source-files" ? "bounded" : "unavailable";
+          return (error === boundedExport || bound === "source-files") && sameSelection() ? "bounded" : "unavailable";
         }
       }
       if (profile?.foreignPruneFormat) {
@@ -220,7 +228,8 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     afterRead?.(file);
     // The inventory can take thousands of stats. Check the journal, index, WAL and selectors after that walk.
     finalInventory?.(file);
-    if (segmentInventory(source) !== segments) return "unavailable";
+    // A closing walk that meets the ceiling saw a change since the opening one, which did not: that is unavailable, not bounded.
+    try { if (segmentInventory(source) !== segments) return "unavailable"; } catch { return "unavailable"; }
     if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
     // The legacy proof sealed its inputs at one instant; the closing inventory walk above can outlast that, so every pinned stamp is re-read.
     if ([...guards].some(([path, stamp]) => exportStamp(path) !== stamp)) return "unavailable";
@@ -230,6 +239,27 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     // so it stays unavailable with every other failure that may pass on a later read.
     if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return "bounded";
     return "unavailable";
+  }
+}
+
+/**
+ * #1063: the legacy proof's directory-entry ceiling, read before the index. The proof (verifyExportLegacy) charges one reader with
+ * every entry of the legacy roots' log and local and the active archive's segments; this charges the same entries in the same
+ * order without reading a byte, so a store the proof would stop at its ceiling throws the same source-files bound here.
+ */
+function legacyCeiling(profile: BoundProfile | undefined): void {
+  if (profile?.kind !== "generation") return;
+  const reader = new SegmentReader(Infinity, { maxRows: PROJECT_EXPORT_MAX_FILES });
+  for (const root of [profile.legacyHome ?? profile.home, profile.legacyMainHome]) {
+    if (!root) continue;
+    for (const folder of ["log", "local"]) {
+      const dir = join(root, folder);
+      if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) reader.listFiles(dir);
+    }
+  }
+  if (!profile.sharded) {
+    const archive = activeLegacyArchive(profile.home, profile.generation!, undefined, PROJECT_EXPORT_MAX_FILES);
+    if (archive) reader.reserveSourceFiles(archive.segments.length);
   }
 }
 
