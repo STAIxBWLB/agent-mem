@@ -100,10 +100,11 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { hookRuntime?: string; handlerMs?: number; run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
-export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
+// preparedHome is private to the packed-install test. The CLI cannot supply a fixture HOME.
+export interface HookLaunch { preparedHome?: string; argv: readonly string[]; env?: Record<string, string>; label?: string }
 
 /** Rows this fixture's capture files hold; a file the reader cannot see rows in is named instead of failing the run. */
 function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
@@ -208,10 +209,12 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
     sample.metric = comparableMetric(hookRow);
+    if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
+    if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
     Object.assign(sample, { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
   // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
-  if (run >= 0) {
+  if (run >= 0 || launch?.preparedHome) {
     const after = readHookSpoolStatus(f.base);
     if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
     const capture = captureRowsInFixture(f.base);
@@ -591,8 +594,8 @@ export async function measureCalls(root: string, runs: number, events: readonly 
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
-  const cacheHome = join(dir, "cache-home"), workerHome = join(dir, "worker-home");
-  mkdirSync(cacheHome);
+  const cacheHome = launch?.preparedHome ?? join(dir, "cache-home"), workerHome = join(dir, "worker-home");
+  if (!launch?.preparedHome) mkdirSync(cacheHome);
   if (workerStages) mkdirSync(workerHome);
   // One HOME for the whole series. The product starts the worker with PATH, HOME and AMEM_HOME only, so a cache variable
   // passed to the hook can never reach it; HOME (with XDG_CACHE_HOME under it) is the one input both starts keep, and it
@@ -610,6 +613,7 @@ export async function measureCalls(root: string, runs: number, events: readonly 
         const projectCache = checkProjectCache(root, fixture, cache, launch);
         const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
         result.projectCache = projectCache;
+        if (run < 0 && launch?.preparedHome) onRow?.({ kind: "warmup", ...result });
         return result;
       } finally { fixture.close(); }
     };
@@ -631,7 +635,9 @@ export async function measureCalls(root: string, runs: number, events: readonly 
     }
     // An arm with no TypeScript start writes no cache and reports 0. Any other arm leaving it empty means the measured
     // processes are not writing the cache this count reads, and the series would report an empty figure it cannot stand.
-    if (events.some(event => hasJitStart(launch, event)) && expectedCacheFiles === 0) {
+    // For installed AOT only the dispatch stub uses Bun. It can be smaller than the
+    // cache threshold. The caller verifies the actual runtime on every observation.
+    if (!launch?.preparedHome && events.some(event => hasJitStart(launch, event)) && expectedCacheFiles === 0) {
       throw new Error(`the counted transpiler cache under ${countedHome} is empty after the warmup sweep, but this arm starts TypeScript through Bun; it was read at Library/Caches/bun, .cache/bun and .bun/install/cache, so check that HOME reaches that start, then rerun.`);
     }
     const out = [];
@@ -650,7 +656,7 @@ export async function measureCalls(root: string, runs: number, events: readonly 
       if (worker) onRow?.({ kind: "worker-summary", ...worker });
       out.push({ summary, samples, ...(worker ? { worker, control } : {}) });
     }
-    return { cells: out, attribution: attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
+    return { cells: out, attribution: launch?.preparedHome ? [] : attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
