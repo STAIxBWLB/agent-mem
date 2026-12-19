@@ -207,10 +207,12 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
       guards.set(path, stamp);
     };
     try {
-      if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
       const profile = source.profile;
+      // #1069: a generation count reads the imported checkpoints once, bounded, and proves both its sealed inputs and its row ceiling from them.
+      const checkpoints = profile?.kind === "generation" ? legacyCheckpoints(db) : undefined;
+      if (!indexFresh(db, source, budget, undefined, checkpoints)) return budget.limited ? "limited" : "unavailable";
       if (profile?.kind === "generation") {
-        try { verifyExportLegacy(db, profile, budget, pin); }
+        try { verifyExportLegacy(db, profile, budget, pin, undefined, checkpoints); }
         catch (error) {
           // #1063: keep the first limit the legacy proof hit. Both limits need the same closing checks as a count.
           const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
@@ -436,7 +438,7 @@ function completeLength(file: string, budget: { bytes: number; limited?: boolean
  * Proves the index holds every complete line of the store's own segments, without reading the segments into it: the version, each segment's
  * recorded offset equal to its complete length, and the recorded prefix hash equal to the bytes on disk. Any doubt means stale.
  */
-function indexFresh(db: Database, source: Source, budget: { bytes: number; limited?: boolean }, proof?: CuratedProof): boolean {
+function indexFresh(db: Database, source: Source, budget: { bytes: number; limited?: boolean }, proof?: CuratedProof, checkpoints?: LegacyCheckpoint[]): boolean {
   try {
     if ((db.query("PRAGMA user_version").get() as { user_version: number }).user_version !== INDEX_VERSION) return false;
     const files = segmentFiles(source.dir);
@@ -457,9 +459,11 @@ function indexFresh(db: Database, source: Source, budget: { bytes: number; limit
       }
     }
     // Imported (legacy) sources of a generation shard: their checkpoints must still cover the sealed migration inputs.
-    if (source.generation) {
+    // #1069: a full window leaves the check out, because the row ceiling its caller meets next answers for the store and any
+    // sealed input an unbounded read could have missed sits past that ceiling.
+    if (source.generation && !(checkpoints && checkpoints.length > PROJECT_EXPORT_MAX_FILES)) {
       const sealed = readProfileJSON(join(source.dir, "migration-sources.json")) as { sources?: { source?: string; path?: string; offset?: number; hash?: string }[] } | undefined;
-      const imported = new Map((db.query("SELECT source, path, offset, hash FROM generation_segments WHERE source != 'generation'").all() as { source: string; path: string; offset: number; hash: string }[])
+      const imported = new Map((checkpoints ?? db.query("SELECT source, path, offset, hash FROM generation_segments WHERE source != 'generation'").all() as LegacyCheckpoint[])
         .map(row => [`${row.source}:${row.path}`, row]));
       for (const input of sealed?.sources ?? []) {
         const row = imported.get(`${input.source}:${input.path}`);
@@ -667,11 +671,19 @@ function exportOwnFiles(dir: string, allowMissing = false): string[] {
   });
 }
 
-function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes: number; limited?: boolean }, pin: (file: string) => void, proof?: CuratedProof): void {
-  const rows = db.query("SELECT source,path,offset,hash,commit_id AS `commit` FROM generation_segments WHERE source != 'generation' LIMIT ?")
+/**
+ * #1069: the imported (legacy) checkpoints, read once and bounded one row past the ceiling, so a count proves its sealed inputs and
+ * its row ceiling from the same select instead of loading the table twice.
+ */
+function legacyCheckpoints(db: Database): LegacyCheckpoint[] {
+  return db.query("SELECT source,path,offset,hash,commit_id AS `commit` FROM generation_segments WHERE source != 'generation' LIMIT ?")
     .all(PROJECT_EXPORT_MAX_FILES + 1) as LegacyCheckpoint[];
-  if (rows.length > PROJECT_EXPORT_MAX_FILES) throw boundedExport;
-  const indexed = new Set(rows.map(row => row.source + ":" + row.path));
+}
+
+function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes: number; limited?: boolean }, pin: (file: string) => void, proof?: CuratedProof, rows?: LegacyCheckpoint[]): void {
+  const checkpoints = rows ?? legacyCheckpoints(db);
+  if (checkpoints.length > PROJECT_EXPORT_MAX_FILES) throw boundedExport;
+  const indexed = new Set(checkpoints.map(row => row.source + ":" + row.path));
   for (const folder of [profile.legacyHome ?? profile.home, profile.legacyMainHome]) {
     if (folder) for (const name of ["log", "local", "machine.json"]) pin(join(folder, name));
   }
@@ -686,7 +698,7 @@ function verifyExportLegacy(db: Database, profile: BoundProfile, budget: { bytes
     indexed.delete(context.source + ":" + context.path);
     return { ...context, offset, hash, tailBytes: 0, bytes: Buffer.alloc(0) };
   };
-  const options = { checkpoints: rows.map(({ commit, ...row }) => ({ ...row, ...(commit ? { commit } : {}) })), reader: new SegmentReader(Infinity, { maxSourceBytes: budget.bytes, maxRows: PROJECT_EXPORT_MAX_FILES }) };
+  const options = { checkpoints: checkpoints.map(({ commit, ...row }) => ({ ...row, ...(commit ? { commit } : {}) })), reader: new SegmentReader(Infinity, { maxSourceBytes: budget.bytes, maxRows: PROJECT_EXPORT_MAX_FILES }) };
   if (profile.sharded) readShardLegacySnapshot(profile, options, inspect);
   else {
     // #1058: a generation sync publishes the immutable archive and then this marker, last, so a stamp taken before the read is
