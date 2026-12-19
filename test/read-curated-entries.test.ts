@@ -1553,3 +1553,40 @@ test("#1063: an archive published past the ceiling between the marker's pin and 
   }
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
 }, 60000);
+
+test("#1067: an entry that lands before the closing walk crosses the ceiling and the count reads unavailable", async () => {
+  const f = await fixture(false);
+  const log = join(f.base, "log"), local = join(f.base, "local");
+  pad1063([log, local], 4096, "closing-1067");
+  const count = () => countProjectCuratedNotes(f.base, f.project);
+  const value = readUnchanged(f.base, count);
+  expect(typeof value).toBe("number");
+  // The 4,097th entry lands after the count's own read and before its closing inventory walk, as a writer's append would. The
+  // opening walk proved the store under the ceiling, so this is a changed inventory, not the ceiling that bounded answer names.
+  const index = join(f.base, indexFileName(false)), pad = join(log, "pad-closing-1067-late.txt");
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedFinalInventoryHook(file => {
+    if (file !== index) return;
+    writeFileSync(pad, "");
+    changed = homeSnapshot(f.base, { hash: true });
+  });
+  try {
+    expect(count()).toBe("unavailable");
+    expect(changed).toBeDefined();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+    // The same store is over its ceiling from the opening walk on, which reads bounded and so omits the count.
+    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+  } finally {
+    setReadCuratedFinalInventoryHook(undefined);
+    rmSync(pad, { force: true });
+  }
+  expect(readUnchanged(f.base, count)).toBe(value);
+}, 60000);
+
+test("#1067: a store past the ceiling when the read starts keeps reading bounded, the opening arm unchanged", async () => {
+  const f = await fixture(false);
+  pad1063([join(f.base, "log"), join(f.base, "local")], 4097, "opening-1067");
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+  expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
+}, 60000);
