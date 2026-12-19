@@ -1,3 +1,4 @@
+import { prepareHookRuntime } from "./setup-hook-runtime.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
@@ -918,7 +919,11 @@ function undoUnlocked(plan: SetupPlan, options: SetupContext = {}): { restored: 
 function withSetupLock<T>(options: SetupContext, run: () => T): T {
   const c = context(options); names(c.state); mkdirSync(c.state, { recursive: true, mode: 0o700 });
   if (lstatSync(c.state).mode & 0o077) throw Error("setup backup directory must be private");
-  const file = join(c.state, "setup.lock"), signature = processSignature(process.pid);
+  return withDirectoryLock(c.state, run);
+}
+
+function withDirectoryLock<T>(dir: string, run: () => T): T {
+  const file = join(dir, "setup.lock"), signature = processSignature(process.pid);
   if (!signature) throw Error("setup process identity unavailable");
   let fd: number;
   try { fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600); }
@@ -1190,16 +1195,39 @@ export function agyRefreshText(result: ReturnType<typeof refreshAgyWorkspaces>, 
   return lines.join("\n");
 }
 
+function usesRunningInstall(options: SetupContext): boolean {
+  return !options.native && !options.entry && (!options.env || options.env === process.env);
+}
+
+// Undo still releases the owner's reference after the host is uninstalled. A no-change
+// reapply has no hook edits, but still carries its installed lifecycle.
+export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): SetupTarget[] {
+  if (!usesRunningInstall(options) || plan.root && plan.root.path !== realPath(dirname(import.meta.dir))) return [];
+  return plan.actions.filter(action => (plan.mode === "undo" || action.available) &&
+    (["claude", "qwen", "codex", "kimi", "jcode"].includes(action.target) ||
+      action.target === "gemini" && (plan.mode === "undo" || action.hooks.some(hook => hook.event === "BeforeAgent") ||
+        action.lifecycle.startsWith("BeforeAgent ")))).map(action => action.target);
+}
+
 export async function runSetup(target: string, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; style?: Style; columns?: number; verbose?: boolean } = {}): Promise<string> {
+  if (target === "hook-runtime") {
+    const { message: hookRuntime, status: hookRuntimeStatus } = usesRunningInstall(options) ? prepareHookRuntime(["plugin"], mode, withDirectoryLock)
+      : { status: "unchanged", message: "Hook runtime not changed in an overridden setup context. Run amem setup hook-runtime from the installed CLI." };
+    return options.json ? JSON.stringify({ hookRuntime, hookRuntimeStatus }, null, 2) : hookRuntime;
+  }
   const plan = planSetup(target, mode, options), s = options.json ? PLAIN : options.style ?? PLAIN;
   const renderOptions: SetupRenderOptions = { columns: options.columns, verbose: options.verbose, ...(!options.json && mode !== "undo" && plan.placementWriter ? { writerCommands: setupWriterCommands(plan) } : {}) };
   if (cliAttribution()?.actor === "agent") {
     const policy = configuredPolicy(memoryHome(options.env ?? process.env), options.cwd ?? process.cwd());
     if (!policy.screenStandalone(JSON.parse(JSON.stringify(plan))) || (renderOptions.writerCommands && !policy.screenStandalone(renderOptions.writerCommands))) throw Error("Memory operation unavailable or refused; no partial result is shown.");
   }
-  if (mode === "preview") return withConsole(options.json ? JSON.stringify(plan, null, 2) : setupPlanText(plan, s, renderOptions));
-  const result = mode === "apply" ? applySetup(plan, options) : undoSetup(plan, options);
-  return withConsole(options.json ? JSON.stringify(result, null, 2) : setupResultText(result, s, plan, renderOptions));
+  const targets = hookRuntimeTargets(plan, options);
+  const result = mode === "preview" ? undefined : mode === "apply" ? applySetup(plan, options) : undoSetup(plan, options);
+  const output = withConsole(options.json ? JSON.stringify(result ?? plan, null, 2)
+    : result ? setupResultText(result, s, plan, renderOptions) : setupPlanText(plan, s, renderOptions));
+  if (!targets.length) return output;
+  const { message: hookRuntime, status: hookRuntimeStatus } = prepareHookRuntime(targets, mode, withDirectoryLock);
+  return options.json ? JSON.stringify({ ...JSON.parse(output), hookRuntime, hookRuntimeStatus }, null, 2) : output + "\n" + hookRuntime;
   // #659: `setup all` keeps an acon plugin manifest the person already installed in step, from the same install root; it never
   // creates one, and undo leaves it to `setup console --undo`. A refresh error after setup applied is a note, never a throw.
   function withConsole(output: string): string {

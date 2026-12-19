@@ -145,6 +145,8 @@ jobs:
           fi
       - run: bun run check:docs
       - run: npm pack --dry-run
+      - name: Verify compiled hooks from the candidate package
+        run: bun scripts/check-hook-runtime.ts
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
         if: always() && !cancelled()

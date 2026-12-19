@@ -75,10 +75,12 @@ const stagePatches = () => [
   },
   {
     file: "src/hooks.ts",
-    anchor: `    const child = Bun.spawn([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
-    replacement: `    // #1068 T2 patch 2/2: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
+    anchor: `    } else child = launch([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);`,
+    replacement: `    } else {
+    // #1068 T2 patch 2/2: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
     const stagedWorker = process.env.AMEM_HOOK_WORKER ? JSON.parse(process.env.AMEM_HOOK_WORKER) as string[] : undefined;
-    const child = Bun.spawn(stagedWorker ?? [process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
+    child = launch(stagedWorker ?? [process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);
+    }`,
   },
 ];
 
@@ -241,7 +243,7 @@ function readMetrics(base: string): Metric[] {
 export async function captureRows(f: Fixture): Promise<Record<string, unknown>[]> {
   const { CaptureStore } = await import("../src/memory/capture.ts");
   try {
-    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
     try { return store.readPage({ project: f.project, limit: 256 }).rows as unknown as Record<string, unknown>[]; } finally { store.close(); }
   } catch (error) {
     if (/no such table: rows/i.test((error as Error)?.message ?? "")) return [];
@@ -272,6 +274,17 @@ export function comparableRow(row: Record<string, unknown>): string {
   return JSON.stringify(kept.map(([key, value]) => [key, typeof value === "string" ? maskHash(value) : value]));
 }
 
+/** Timings explain which stage a failed call reached. They never affect equivalence. */
+export function hookProgress(metric?: Metric) {
+  const ms = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  return {
+    projectStartMs: ms(metric?.projectStartMs),
+    projectEndMs: ms(metric?.projectEndMs),
+    projectReceipt: typeof metric?.projectReceipt === "boolean" ? metric.projectReceipt : undefined,
+    drainStartMs: ms(metric?.drainStartMs),
+  };
+}
+
 export function comparableMetric(metric: Metric | undefined): string {
   if (!metric) return "none";
   return JSON.stringify(METRIC_COMPARED.flatMap(key => metric[key] === undefined ? [] : [[key, metric[key]] as [string, unknown]]));
@@ -284,13 +297,9 @@ export function maskVolatile(text: string, root: string): string {
     .replace(/\b\d+(?:\.\d+)? ?ms\b/g, "<ms>");
 }
 
-/**
- * Transpiled modules a Bun process with this HOME has written: the platform cache when BUN_RUNTIME_TRANSPILER_CACHE_PATH
- * names nothing. macOS keeps it under Library/Caches, Linux under XDG_CACHE_HOME or .cache, and the series sets
- * XDG_CACHE_HOME to the second, so both roots are read and the count is the series' own rather than the machine's.
- */
+/** The worker inherits HOME without XDG_CACHE_HOME, so Linux can use a different cache from its parent. */
 export function transpilerCacheFiles(home: string): number {
-  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun")]
+  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun"), join(home, ".bun/install/cache")]
     .filter(dir => existsSync(dir))
     .reduce((total, dir) => total + readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length, 0);
 }
@@ -330,9 +339,9 @@ export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
     && row.ownRow === (deferred ? "none" : "exactly-one") ? "complete" : "unfinished";
 }
 
-export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+export interface CallResult { hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
-async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
+export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
   if (!spoolBefore.complete) throw new Error(`the fixture spool inventory is incomplete before ${event}; rerun with a fresh fixture`);
   const metricsBefore = readMetrics(f.base).length;
@@ -353,6 +362,9 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
   const ownRow = unreadable ? "unreadable" : fresh.length === written.length - 1 ? ownRowOf(fresh, event, run, "aot") : "missing seed";
   const observed = {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
+    hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
+    ...hookProgress(metric),
+    handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
     stdoutBytes: result.stdout.byteLength, home: homeFiles, rows: written.map(comparableRow).sort(), ownRow,
     spoolAfter: pending, metric: comparableMetric(metric),
     transpilerFiles: transpilerCacheFiles(home),
@@ -536,7 +548,12 @@ export interface DeadlineObservation {
  */
 export async function deadlineObservation(root: string, stage: Stage, armName: "compiled" | "jit", event: "Stop" | "SessionEnd" = "Stop"): Promise<DeadlineObservation> {
   const arm = stageArms(root, stage).find(candidate => candidate.name === armName)!;
-  const pattern = workerPattern(arm, root), children = await childLister(), f = hookFixture(), stopped: number[] = [];
+  return observeDeadline(arm, workerPattern(arm, root), stageArms(root, stage)[0]!, event);
+}
+
+export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, event: "Stop" | "SessionEnd"): Promise<DeadlineObservation> {
+  const children = await childLister(), f = hookFixture(), stopped: number[] = [];
+  if (arm.env.HOME) f.env.HOME = arm.env.HOME;
   // A pid is signaled only while it still runs this arm's worker: the parent's kill may have retired it already, and the
   // system can hand the number to an unrelated process.
   const stillWorker = (pid: number): boolean => alive(pid) && namesWorker(pidCommand(pid), pattern);
@@ -579,15 +596,14 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); } catch { /* exited between the checks */ } }
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
-    // The kill must not cost the staged capture: ordinary JIT calls drain what the killed call left pending. One call is
+    // The kill must not cost the staged capture: ordinary calls drain what the killed call left pending. One call is
     // not always enough, because each ordinary call has a 140 ms handler budget and a cold store with a
     // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
     // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
     // is not a property of the stage.
-    const jit = stageArms(root, stage)[0]!;
     let recoveryCalls = 0, spoolAfterRecovery = spoolAfter;
     for (; recoveryCalls < 3 && spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files > 0; recoveryCalls++) {
-      Bun.spawnSync([...jit.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
       spoolAfterRecovery = readHookSpoolStatus(f.base);
     }
     const recovered = await captureRows(f);

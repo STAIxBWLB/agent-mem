@@ -262,9 +262,7 @@ async function parentProject(options: HookOptions, base: string, deadline: numbe
   return { cwd, scope, project, receipt, usage };
 }
 
-/** #226: after SIGKILL the parent waits at most this long for the owned worker's exit and output. A worker stuck in
- * uninterruptible I/O (fsync) can outlive the hook; the kill is already sent, its pipe is cancelled and its handle unref'd,
- * so nothing keeps this process alive and nothing stays resident. R1 judges it after a fixed 2 s post-exit window. */
+// A killed worker still stuck in I/O is unref'd after 10 ms and counted as abandoned.
 const REAP_BOUND_MS = 10;
 async function boundedWait<T>(work: Promise<T>): Promise<{ value?: T; late: boolean }> {
   let timer: ReturnType<typeof setTimeout> | undefined, late = false;
@@ -276,9 +274,9 @@ async function boundedWait<T>(work: Promise<T>): Promise<{ value?: T; late: bool
 let abandonedChildren = 0;
 /** Transcript hooks whose worker was killed before its drain finished; their staged records stay durable and pending. */
 let drainSkipped = 0;
-/** #226 instrumentation: the last worker drain's start (ms after hook start) and committed record count. */
+/** #226: last worker drain, relative to hook start. */
 let lastDrain: { startMs: number; drained: number } | undefined;
-/** Hook start on the performance clock, set by the entry points, so a worker can report times relative to it. */
+/** Workers report times relative to the original start. */
 let hookStartedAt = performance.now();
 let activeJcodeTiming: JcodeJournalTiming | undefined;
 type TranscriptObservation = { timing: TranscriptTiming; finishCaptureReturn?: () => void };
@@ -299,11 +297,13 @@ function beginTranscriptPhase(observation: TranscriptObservation | undefined, ph
   };
 }
 
-/** Only capture work uses a short-lived owned child; native handles remain in this CLI.
- * #226 (ruling b): a transcript hook boots that one worker at hook start, in parallel with native metadata. The worker
- * scans as soon as its first stdin line (scan options) arrives and drains after the second (the native receipt). At the
- * deadline the parent kills it and waits at most REAP_BOUND_MS; a kill skips that call's drain (counted, never a drop).
- * Host callbacks cannot cross this boundary; a host needing them calls sessionStartBrief in-process instead. */
+// Only setup defines this constant, embedding the trusted Bun and worker paths.
+declare const AMEM_JIT_WORKER: string[];
+const compiled = typeof AMEM_JIT_WORKER !== "undefined";
+let hookRuntime = "parent";
+let projectStartMs: number | undefined, projectEndMs: number | undefined, projectReceipt: boolean | undefined;
+
+// Read the optional scan before the receipt. Kill the group at the deadline.
 async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
   const workDeadline = deadline - WORKER_CLEANUP_MS;
   if (options.policy?.host || workDeadline - performance.now() < 5) return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
@@ -315,8 +315,20 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   const drainProgress: { startMs?: number; drained?: number } = {};
   const spawn = () => {
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnStartMs = performance.now();
-    const child = Bun.spawn([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],
-      { cwd: options.cwd, env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AMEM_HOME: base }, detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const launch = (argv: string[]) => Bun.spawn(argv, { cwd: options.cwd,
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AMEM_HOME: base },
+      detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    let child;
+    if (compiled) {
+      try {
+        child = launch([process.execPath, "--capture-worker"]);
+        hookRuntime = "pair";
+      } catch (error) {
+        if (workDeadline - performance.now() < 5) throw error;
+        child = launch(AMEM_JIT_WORKER);
+        hookRuntime = "fallback";
+      }
+    } else child = launch([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnEndMs = performance.now();
     owned = child;
     exit = child.exited.then(code => { exited = true; return code; });
@@ -324,10 +336,10 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     output = boundedOutput(child.stdout, value => tracker!.frame(value), value => {
       if (!isHookTranscriptProgress(value)) throw new Error("worker transcript progress bound");
       if (value.offset !== undefined && result.transcript?.offset !== undefined && value.offset < result.transcript.offset) throw new Error("worker transcript progress regressed");
-      // A reported scan fault stays reported: a later worker deadline frame cannot turn it into accepted progress (#221).
+      // A later deadline cannot clear a scan fault (#221).
       result.transcript = { ...result.transcript, ...value, ...(result.transcript?.stopReason === "unavailable" ? { stopReason: "unavailable" as const } : {}) };
     }, cancel => { cancelOutput = cancel; }, value => {
-      // #226 instrumentation: bounded numeric drain progress; anything else is ignored, never trusted.
+      // #226: accept only bounded numeric progress.
       const row = value as { startMs?: unknown; drained?: unknown } | null;
       if (row && typeof row.startMs === "number" && Number.isFinite(row.startMs) && row.startMs >= 0 && row.startMs < 10_000) drainProgress.startMs = row.startMs;
       if (row && Number.isSafeInteger(row.drained) && (row.drained as number) >= 0 && (row.drained as number) <= 1024) drainProgress.drained = row.drained as number;
@@ -341,8 +353,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     tracker!.captureLive();
     killed = true;
     if (early && observation) observation.timing.killAtMs ??= performance.now();
-    // The still-live leader is the detached process we just spawned, so its group is ours.
-    // The capture-only worker owns no native helper; those handles were reaped in this parent.
+    // Only the detached worker owns this group.
     try { process.kill(-owned.pid, "SIGKILL"); } catch { try { owned.kill("SIGKILL"); } catch { /* Already exited. */ } }
   };
   let timer: ReturnType<typeof setTimeout> | undefined, metadata: Awaited<ReturnType<typeof parentProject>> | undefined;
@@ -353,13 +364,23 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
     const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
-    metadata = await parentProject(options, base, workDeadline);
+    // Start cold Git reads before competing for CPU with the worker. Reap even if spawn fails.
+    if (compiled) projectStartMs = performance.now() - hookStartedAt;
+    const lookup = parentProject(options, base, workDeadline);
+    try { if (compiled && !early) spawn(); }
+    finally {
+      metadata = await lookup;
+      if (compiled) {
+        projectEndMs = performance.now() - hookStartedAt;
+        projectReceipt = !!metadata.receipt;
+      }
+    }
     result.rssKB = metadata.usage.rssKB; result.rawRssKB = metadata.usage.rawRssKB; result.rssSources = combineRssSources(metadata.usage.rssSources);
     if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return result;
     if (!owned) spawn();
     result.rssSources.unavailable++;
-    // The worker reads the configuration itself (same base, same cwd), so it screens with exactly the policy the parent did.
-    // Without a receipt the worker still finishes the scan and reports it, but drains nothing.
+    // The worker reloads the same policy from base and cwd.
+    // No receipt permits a scan only.
     send({ cwd: options.cwd, base, current: pending.name, event, identity: metadata.receipt, maxTokens, ownedGroup: true, deadlineAt: performance.timeOrigin + workDeadline, hookStartAt: performance.timeOrigin + hookStartedAt, policy, ...(session ? { session } : {}) });
     close();
     const answer = await Promise.race([
@@ -379,7 +400,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     close();
     if (owned) {
       stop();
-      // #226: bounded reap; a worker stuck in uninterruptible I/O is abandoned after REAP_BOUND_MS, never awaited.
+      // #226: bound the reap even for uninterruptible I/O.
       const reaped = exited || !(await boundedWait(exit!)).late;
       if (early && observation) {
         observation.timing.boundedWaitReturnAtMs = performance.now();
@@ -726,7 +747,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (activeJcodeTiming) activeJcodeTiming.metricSampleAtMs = performance.now();
         const transcriptTiming = observation?.timing;
         if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
-        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
+        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(compiled ? { hookRuntime, projectStartMs, projectEndMs, projectReceipt } : {}), ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
           rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
           ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]);
       } catch { /* Invalid input and unavailable homes still fail open. */ }

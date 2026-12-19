@@ -36,8 +36,10 @@ function fixture() {
 test("setup command table, parser and actual help expose the same targets and apply/undo/list options", async () => {
   const f = fixture(), before = snapshot(f.root), help = await runCli(["setup", "--help"], f.context);
   expect(help).toContain("amem setup <target> [options]"); expect(help).toContain("\n  --apply "); expect(help).toContain("\n  --undo "); expect(help).toContain("\n  --list "); expect(help).toContain("amem setup agy --list");
-  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
+  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console", "hook-runtime"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
   for (const target of targets) expect(parseCommand(["setup", target])).toMatchObject({ path: ["setup"], positionals: [target] });
+  for (const args of [["--root", f.root], ["--adopt-current"], ["--list"], ["--refresh"], ["--retire-receipt"], ["--confirm"]])
+    expect(() => parseCommand(["setup", "hook-runtime", ...args])).toThrow("amem setup hook-runtime");
   expect(parseCommand(["setup", "agy", "--list", "--json"]).options).toMatchObject({ "--list": true, "--json": true });
   for (const args of [["--list"], ["codex", "--list"], ["agy", "--list", "--apply"], ["agy", "--list", "--undo"], ["agy", "--list", "--root", f.root]]) {
     expect(() => parseCommand(["setup", ...args])).toThrow("usage: amem setup agy --list");
@@ -50,6 +52,20 @@ test("setup command table, parser and actual help expose the same targets and ap
     expect(() => parseCommand(["setup", ...args])).toThrow("--retire-receipt");
   }
   expect(f.calls()).toEqual([]); expect(snapshot(f.root)).toEqual(before);
+});
+
+test("#1076 host preview includes the local runtime status in JSON without changing wiring", () => {
+  const f = fixture(), before = snapshot(f.root);
+  const result = Bun.spawnSync([process.execPath, "--smol", fileURLToPath(new URL("../bin/amem.js", import.meta.url)), "setup", "claude", "--json"], {
+    env: { ...f.env, TMPDIR: f.cwd, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, cwd: f.cwd, stdout: "pipe", stderr: "pipe", timeout: 8000,
+  });
+  expect(result.exitCode).toBe(0);
+  const plan = JSON.parse(result.stdout.toString());
+  expect(plan.targets).toEqual(["claude"]);
+  expect(plan.hookRuntimeStatus).toBe(plan.hookRuntime.startsWith("Build") ? "build" : "source");
+  expect(plan.hookRuntime).toMatch(/Build and verify|uses the Bun source hook/);
+  expect(f.calls()).toEqual([]);
+  expect(snapshot(f.root)).toEqual(before);
 });
 
 test("Jcode setup-only support does not expose ingest or create capture state", async () => {

@@ -82,6 +82,8 @@ jobs:
       - name: Documentation stamps are fresh
         run: bun run check:docs --require-fresh
       - run: npm pack --dry-run
+      - name: Verify compiled hooks from the candidate package
+        run: bun scripts/check-hook-runtime.ts
   tag-check:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [gate, reuse]
