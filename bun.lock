@@ -24,7 +24,7 @@
         "@staix/agent-mem-v0530": "npm:@staix/agent-mem@0.53.0",
         "@staix/agent-mem-v1": "npm:@staix/agent-mem@0.1.1",
         "@staix/repo-tools": "0.1.0",
-        "@types/bun": "^1.3.0",
+        "@types/bun": "^1.5.0",
         "@types/bun-host-1-4-2": "npm:@types/bun@1.4.2",
         "bun-types-host-1-4-2": "npm:bun-types@1.4.2",
         "typescript": "^5.8.0",
@@ -66,13 +66,13 @@
 
     "@staix/repo-tools": ["@staix/repo-tools@0.1.0", "", { "bin": { "check-docs": "bin/check-docs.mjs", "check-closing-refs": "bin/check-closing-refs.mjs" } }, "sha512-lsDj7DR+U0vxMR/4YwyfNVyHz+o8xUtEjizaYnJUFoUJRd5oVgudSCtKQALP+MfNNO4rM6eXgsAhrE8KY5gJNQ=="],
 
-    "@types/bun": ["@types/bun@1.4.3", "", { "dependencies": { "bun-types": "1.4.3" } }, "sha512-N67Pqy8JXbAY/j0tNraS3V5mubGvc6rrrNDmDCtZLlFzccbUJPDb0tvgUBC5q4m8ybkP93Jcn1QB+RYQ6PvBhw=="],
+    "@types/bun": ["@types/bun@1.5.0", "", { "dependencies": { "bun-types": "1.5.0" } }, "sha512-0M9ZFP/obsQnRCvch2JAtu4i4NOCs3Joij6C/vIeAnAql2Af90NZbgrFIOY/5KCZPQ0ModYyEfF6iCD95zsawQ=="],
 
     "@types/bun-host-1-4-2": ["@types/bun@1.4.2", "", { "dependencies": { "bun-types": "1.4.2" } }, "sha512-GimotNn7+ZV0uVArItBbriZsR1oNf0+WTzPkdcFrzShI7k2norL0uzEaJT8T33dWr7O/c9ZDuAFQrctKCi72oQ=="],
 
     "@types/node": ["@types/node@26.6.5", "", { "dependencies": { "undici-types": "~8.9.0" } }, "sha512-uMzsv9stDdofIZBx4UGh4Z9ZgXnGC9seRDscilBcTHAeOFk67MZg/k9bWVfO+bk4qZmG+l52hRnLwUiH2LnJTg=="],
 
-    "bun-types": ["bun-types@1.4.3", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-tinRJNGOmUN+tEAsn2y2e942n9JHRHR42iUYzDH75NmhJqVBokGSQkkfSFdNWwsANIdrK6ACH9t01M452YyTwg=="],
+    "bun-types": ["bun-types@1.5.0", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-HRxf3tNMrtEtkN0nxmBQYyMGxXufB67mFDxuDqxjvBsPsl7w1sdegPZbB7m8I57YhK+wMCNQt3yaKI4NFATr6w=="],
 
     "bun-types-host-1-4-2": ["bun-types@1.4.2", "", { "dependencies": { "@types/node": "*" } }, "sha512-bxV1FgK7yBIzjRe5zBozIM4Bem11ZJcCXSrjWRG3YWLt8yFDePu4cLjpebO8OvPeIE9trbyPF4fuj3Cia4Fj3w=="],
 
