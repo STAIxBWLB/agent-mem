@@ -60,6 +60,15 @@ test("a live writer's temp file stays until the age bound answers for a reused p
   expect(existsSync(active)).toBe(false);                                   // 25 h is past the 24 h bound
 });
 
+test("a fresh home retires the machine.json temp file of a writer that died before linking it", async () => {
+  const base = join(scratch(), "memory"), file = join(base, "machine.json");
+  mkdirSync(base);                                                          // the home exists, but no writer ever published an identity
+  const abandoned = residue(file, await gonePid()); writeFileSync(abandoned, "{}\n");
+  writer(base);                                                             // machineId makes the record, then the sweep runs
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ id: expect.any(String) });
+  expect(existsSync(abandoned)).toBe(false);
+});
+
 test("a work-list writer open retires a project.json temp file and the capture after it lands exactly once", async () => {
   const base = join(scratch(), "memory");
   writer(base);
