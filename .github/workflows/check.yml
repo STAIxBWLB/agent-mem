@@ -147,6 +147,11 @@ jobs:
       - run: npm pack --dry-run
       - name: Verify compiled hooks from the candidate package
         run: bun scripts/check-hook-runtime.ts
+      # Independent diagnostic for #1076. Never substitute this instrumented run for the package proof.
+      - name: Trace first capture initialization on Linux
+        if: always() && !cancelled() && runner.os == 'Linux' && github.event.pull_request.number == 1077
+        continue-on-error: true
+        run: bun scripts/measure-capture-init.ts
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
         if: always() && !cancelled()
