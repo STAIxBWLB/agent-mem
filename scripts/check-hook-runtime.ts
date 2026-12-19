@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
-import { realPath } from "../src/memory/platform.ts";
+import { processSignature, realPath } from "../src/memory/platform.ts";
+import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
 import { captureRows, compareCalls, deadlineVerdict, equivalenceEvents, homePaths, maskVolatile, observeDeadline } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
@@ -37,6 +38,7 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
       console.log(JSON.stringify({ kind: "seeded", ...call }));
     } finally { fixture.close(); }
   }
+  assertSeededCapture(calls);
   return calls;
 }
 
@@ -58,7 +60,7 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
   const native = arm(root, "compiled"), jit = arm(root, "jit");
   const attempts = await seededPreToolUse(native, home);
   const errors: string[] = [];
-  try { assertSeededCapture(attempts); } catch (error) { errors.push(String(error)); }
+
   const take = async (a: Arm, event: typeof equivalenceEvents[number], run: number, home: string) => {
     const f = hookFixture();
     try {
@@ -76,7 +78,7 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
       const verdict = compareCalls([reference], [candidate]);
       const excepted = referenceDeadline(reference) && !verdict.differing.some(field => ["exit","signal","stdout","stderr"].includes(field));
       if (!verdict.equal) log("comparison", { ...verdict, run, excepted });
-      if (candidate.hookRuntime !== expected || candidate.outcome !== "complete" || candidate.wallMs > 300 ||
+      if (candidate.hookRuntime !== expected || candidate.outcome !== "complete" || candidate.wallMs > R2_WALL_MAX_MS || !(candidate.rssMB! < R2_RSS_CEILING_MB) ||
           reference.hookRuntime || !(verdict.equal || excepted)) errors.push("seeded " + event + " " + run);
     }
   }
@@ -90,7 +92,7 @@ async function timed(root: string, home: string): Promise<string[]> {
       if (row.kind === "summary") return;
       console.log(JSON.stringify({ ...row, label }));
       if (preparedHome && (row.outcome !== "complete" || row.hookRuntime !== "pair" || row.stdout !== "" || row.stderr !== "" ||
-          typeof row.wallMs !== "number" || row.wallMs > 300 || typeof row.rssMB !== "number")) {
+          typeof row.wallMs !== "number" || row.wallMs > R2_WALL_MAX_MS || typeof row.rssMB !== "number" || row.rssMB >= R2_RSS_CEILING_MB)) {
         errors.push([label, row.kind, row.event, row.cache, row.run].join(" "));
       }
     });
@@ -138,7 +140,7 @@ function install(lab: string): string {
 
 function setup(root: string, home: string, flag?: string): string {
   const child = Bun.spawnSync([...command(root), "setup", "hook-runtime", ...(flag ? [flag] : []), "--json"], {
-    cwd: home, env: { HOME: home, AMEM_HOME: join(home, "memory"), PATH: process.env.PATH, TMPDIR: tmpdir() },
+    cwd: home, env: { HOME: home, AMEM_HOME: join(home, "memory"), PATH: process.env.PATH, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
     stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 140_000,
   });
   strictEqual(child.exitCode, 0, "setup hook-runtime failed: " + child.stderr.toString().slice(0, 400));
@@ -174,16 +176,19 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
           stdout: "pipe", stderr: "pipe", timeout: 3000,
         });
         const spool = readHookSpoolStatus(f.base);
-        const metric = JSON.parse(readFileSync(join(f.base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!);
+        // BeforeAgent is deliberately metric-free. Check the absence on both paths.
+        const metrics = join(f.base, "metrics.jsonl");
+        if (name === "gemini") ok(!existsSync(metrics));
+        const metric = name === "gemini" ? {} : JSON.parse(readFileSync(metrics, "utf8").trim().split("\n").at(-1)!);
         const view = { exit: result.exitCode, signal: result.signalCode ?? null, stdout: maskVolatile(result.stdout.toString(), f.root),
           stderr: maskVolatile(result.stderr.toString(), f.root), paths: homePaths(f.base),
           spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows: (await captureRows(f)).map(comparableRow).sort() };
-        log("host", { name, mode: metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
+        log("host", { name, mode: name === "gemini" ? "no-metric" : metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
         return { view, metric };
       } finally { f.close(); }
     };
     const candidate = await take(home), reference = await take(jitHome), view = candidate.view;
-    if (candidate.metric.hookRuntime !== (capture ? "pair" : "parent") || reference.metric.hookRuntime ||
+    if (candidate.metric.hookRuntime !== (name === "gemini" ? undefined : capture ? "pair" : "parent") || reference.metric.hookRuntime ||
         view.exit !== 0 || view.signal || view.stderr || view.spool !== 0 || view.rows.length !== (capture ? 2 : 1) ||
         (managed ? !view.stdout.includes("p3-work-marker") : !!view.stdout) ||
         (capture && !view.rows.some(row => row.includes("host fixture"))) ||
@@ -218,8 +223,26 @@ async function checkInstalled(): Promise<void> {
     errors.push(...await hostMatrix(root, home, jitHome));
     setup(root, home, "--apply");
     strictEqual(resolveHookRuntime(root, home), image);
+    // A running builder and abandoned staging files must leave the previous generation usable.
+    const dir = dirname(image), lock = join(dir, "setup.lock"), pending = join(dir, "pending-fixture");
+    const signature = processSignature(process.pid);
+    ok(signature);
+    writeFileSync(pending, "{", { mode: 0o600 });
+    writeFileSync(lock, JSON.stringify({ pid: process.pid, signature }), { flag: "wx", mode: 0o600 });
+    try {
+      ok(setup(root, home, "--undo").includes("unavailable"));
+      strictEqual(resolveHookRuntime(root, home), image);
+    } finally { rmSync(lock); }
+    // Same version, different source file. Only reapply may rebuild, even if no host changed.
+    const source = join(root, "src/hook-entry.ts");
+    chmodSync(source, 0o600);
+    writeFileSync(source, readFileSync(source, "utf8") + "\n");
+    ok(!resolveHookRuntime(root, home));
+    setup(root, home, "--apply");
+    const rebuilt = resolveHookRuntime(root, home);
+    ok(rebuilt && rebuilt !== image && !existsSync(image));
     setup(root, home, "--undo");
-    ok(!existsSync(image) && !resolveHookRuntime(root, home));
+    ok(!existsSync(rebuilt) && !resolveHookRuntime(root, home) && existsSync(pending));
     deepStrictEqual(errors, [], "Compiled hook release blocked: " + errors.join(", "));
     log("pass", { seeded: 24, timed: 90, cells: 6 });
   } finally {
