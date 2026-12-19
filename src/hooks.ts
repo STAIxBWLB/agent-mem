@@ -1,3 +1,4 @@
+import { lstatSync } from "node:fs";
 import { appendRecordVariant } from "./memory/record-variant-log.ts";
 import { types } from "node:util";
 import { readRecordInstruction } from "./memory/record-instruction.ts";
@@ -359,16 +360,20 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   };
   let timer: ReturnType<typeof setTimeout> | undefined, metadata: Awaited<ReturnType<typeof parentProject>> | undefined;
   try {
+    // Overlap boot with cache validation. A cold home gives Git a head start.
+    let startWorker = early;
+    if (compiled && !early) try { startWorker = lstatSync(base + "/hook-project").isDirectory(); }
+    catch { /* Only a scheduling hint. Always resolve and verify below. */ }
+    if (startWorker) spawn();
     if (early) {
-      spawn();
       send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, backlog: true, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
     const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
-    // Start cold Git reads before competing for CPU with the worker. Reap even if spawn fails.
+    // Reap native reads even if spawn fails.
     if (compiled) projectStartMs = performance.now() - hookStartedAt;
     const lookup = parentProject(options, base, workDeadline);
-    try { if (compiled && !early) spawn(); }
+    try { if (compiled && !owned) spawn(); }
     finally {
       metadata = await lookup;
       if (compiled) {
@@ -380,8 +385,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return result;
     if (!owned) spawn();
     result.rssSources.unavailable++;
-    // The worker reloads the same policy from base and cwd.
-    // No receipt permits a scan only.
+    // Without a receipt the worker can only scan.
     send({ cwd: options.cwd, base, current: pending.name, event, identity: metadata.receipt, maxTokens, ownedGroup: true, deadlineAt: performance.timeOrigin + workDeadline, hookStartAt: performance.timeOrigin + hookStartedAt, policy, ...(session ? { session } : {}) });
     close();
     const answer = await Promise.race([
@@ -543,8 +547,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
   finally { result.rssKB = usage.rssKB; result.rawRssKB = usage.rawRssKB; result.rssSources = usage.rssSources; }
 }
 
-/** A full pending tier must still be drainable. Recover bounded old records before retrying
- * publication; this path uses one helper too, and the current normalized event stays pending. */
+/** At capacity one helper drains old records before staging the pending event. */
 async function captureAndWork(event: string, input: unknown, options: HookOptions, base: string, deadline: number, observation?: TranscriptObservation, decision?: RecapDecision) {
   if (decision) return sessionInParent(input, options, base, deadline, decision);
   const transcript = (event === "Stop" || event === "SessionEnd") && input !== null && typeof input === "object" && "transcript_path" in input && typeof input.transcript_path === "string" ? input : undefined;
@@ -571,7 +574,6 @@ async function captureAndWork(event: string, input: unknown, options: HookOption
   }
   if (!pending) {
     if (result) return { ...result, pending: false };
-    // Staging declined (policy, floor, invalid input) or ran out of time: only measured time makes it a deadline stop.
     return deadlineEvidence() ? { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false, pending: false, transcript: { stopReason: "deadline" as const } } : undefined;
   }
   result ??= await work(pending);
