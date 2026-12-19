@@ -44,7 +44,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
-import { callOutcome, ownRowOf, captureRows, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
+import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
@@ -141,21 +141,6 @@ function rowsInCaptureFile(file: string): number | undefined {
   }
 }
 
-function cacheFileCount(path: string): number {
-  return readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length;
-}
-
-/**
- * Bun's platform transpiler cache under one home, in every location Bun 1.5.0 writes it to: `Library/Caches/bun` when
- * macOS is what decides, `.cache/bun` when the start carries XDG_CACHE_HOME, and `.bun/install/cache` when it carries
- * neither. Measured on both platforms: one start writes exactly one of the three (25 `@t@/*.pile` files from the same
- * module set in each), so the sum is that start's cache and a location this platform never picks stays absent at 0.
- */
-function platformCacheFiles(home: string): number {
-  return [["Library", "Caches", "bun"], [".cache", "bun"], [".bun", "install", "cache"]]
-    .map(relative => join(home, ...relative)).filter(path => existsSync(path)).map(cacheFileCount).reduce((a, b) => a + b, 0);
-}
-
 /** Whether a start of this arm compiles TypeScript at run time, and so has a platform cache to warm. */
 export function hasJitStart(launch?: HookLaunch, event?: CallEvent): boolean {
   if (!launch) return true;
@@ -195,7 +180,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   // The count reads the platform cache Bun writes under the series home: the JIT hook writes it, and so does the worker
   // every arm spawns, because hooks.ts hands that worker PATH, HOME and AMEM_HOME only. A fully compiled arm writes
   // none, and 0 is then its figure rather than a missing one.
-  const transpilerFiles = platformCacheFiles(cacheHome);
+  const transpilerFiles = transpilerCacheFiles(cacheHome);
   if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles);
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
@@ -218,7 +203,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   }
   const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
-  if (expectedCacheFiles !== undefined) assertWarmCache(platformCacheFiles(cacheHome), expectedCacheFiles);
+  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerCacheFiles(cacheHome), expectedCacheFiles);
   const sample: CallSample = { event, cache, run, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks };
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
@@ -561,11 +546,11 @@ try {
 } catch (e) { if (!requested) throw e; }
 console.log(requested ? "miss" : "hit");`;
   const env = { ...fixture.env, ...launch?.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
-  const before = platformCacheFiles(fixture.env.HOME!);
+  const before = transpilerCacheFiles(fixture.env.HOME!);
   const result = Bun.spawnSync([process.execPath, "--smol", "-e", script], {
     cwd: fixture.cwd, env, stdout: "pipe", stderr: "pipe", timeout: 10000,
   });
-  assertWarmCache(platformCacheFiles(fixture.env.HOME!), before);
+  assertWarmCache(transpilerCacheFiles(fixture.env.HOME!), before);
   const observed = result.stdout.toString().trim();
   if (result.exitCode !== 0 || observed !== cache) {
     throw new Error(`Project cache expected ${cache}, observed ${observed || "no result"}: ${stderrExcerpt(result.stderr.toString())}. Check the isolated fixture and Git lookup.`);
@@ -593,7 +578,7 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
       const argv = launch ? [...launch.argv, "hook", event] : [process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event];
       const payload = { session_id: `attribution-${event}`, hook_event_name: event, cwd: fixture.cwd, prompt: "attribution", tool_name: "Bash", tool_input: { command: "echo attribution" }, tool_response: { stdout: "ok" } };
       const result = Bun.spawnSync(argv, { cwd: fixture.cwd, env: { ...fixture.env, ...childTmpdir, ...preloadEnv, ...launch?.env }, stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
-      return { kind: "cache-start", event, exit: result.exitCode, files: platformCacheFiles(home), series };
+      return { kind: "cache-start", event, exit: result.exitCode, files: transpilerCacheFiles(home), series };
     } finally { fixture.close(); }
   });
 }
@@ -632,13 +617,13 @@ export async function measureCalls(root: string, runs: number, events: readonly 
     // for the series, so a call that compiles something new is reported instead of averaged into the p50.
     let expectedCacheFiles = 0;
     for (let sweep = 0; sweep < 5; sweep++) {
-      const before = platformCacheFiles(countedHome);
+      const before = transpilerCacheFiles(countedHome);
       for (const event of events) {
         await sample(event, "miss", -1);
         await sample(event, "hit", -1);
         if (workerStages) { await sample(event, "miss", -1, undefined, false); await sample(event, "hit", -1, undefined, false); }
       }
-      expectedCacheFiles = platformCacheFiles(countedHome);
+      expectedCacheFiles = transpilerCacheFiles(countedHome);
       if (expectedCacheFiles === before) break;
       if (sweep === 4) {
         throw new Error(`Bun's platform transpiler cache under ${countedHome} did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check which start compiles new modules, then rerun.`);

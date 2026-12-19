@@ -284,13 +284,9 @@ export function maskVolatile(text: string, root: string): string {
     .replace(/\b\d+(?:\.\d+)? ?ms\b/g, "<ms>");
 }
 
-/**
- * Transpiled modules a Bun process with this HOME has written: the platform cache when BUN_RUNTIME_TRANSPILER_CACHE_PATH
- * names nothing. macOS keeps it under Library/Caches, Linux under XDG_CACHE_HOME or .cache, and the series sets
- * XDG_CACHE_HOME to the second, so both roots are read and the count is the series' own rather than the machine's.
- */
+/** The worker inherits HOME without XDG_CACHE_HOME, so Linux can use a different cache from its parent. */
 export function transpilerCacheFiles(home: string): number {
-  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun")]
+  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun"), join(home, ".bun/install/cache")]
     .filter(dir => existsSync(dir))
     .reduce((total, dir) => total + readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length, 0);
 }
