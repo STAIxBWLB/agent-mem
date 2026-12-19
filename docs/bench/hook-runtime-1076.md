@@ -59,7 +59,32 @@ if (calls.length !== 6 || calls.some(r => r.outcome !== "complete" ||
 
 For the startup-only control, build a new worker before its first invocation. Start it with piped stdin and stdout and wait for the first complete `{"rss":[0]}` line. End stdin and await exit. Running this on the executable that the seeded control just used would measure a repeat launch.
 
-## Installed check after review
+## Installed package at fb7dddb
+
+**Release blocked on both platforms.** In one pass per platform, macOS missed the 25% median improvement in two cells. Linux missed a capture. Setup, dispatch and both gates ran from the packed package using Bun 1.5.0 and the normal plugin launcher. The [raw observations](hook-runtime-1076.json) record every attempt, including failed references, with the commit and platform. The first two sets are this check. The next two are the hosted check of the previous revision. The remaining sets retain the earlier runs.
+
+Both builds passed their separate setup qualifications, all 24 seeded compiled calls including three initial PreToolUse warmups and run 0, six timed warmups and 11 host comparisons. The forced worker stop left zero survivors and an empty spool after recovery on each platform. The parent observed exit after 0.56 ms on macOS and 0.47 ms on Linux. A seeded macOS JIT PostToolUse warmup missed its deadline. Its compiled counterpart committed its own row.
+
+On macOS arm64 all 90 timed compiled calls completed. On Linux x64, 89 of 90 completed. For PreToolUse miss 3 the parent began project lookup at 17.66 ms and had a receipt at 24.96 ms. The worker reported drain start at 26 ms. At 115.90 ms outer wall time the hook had exited with no own row, one pending file and zero drained. The delay occurred after the lookup. These markers do not identify which operation in the drain took the remaining time.
+
+The table includes all 15 outer-wall times per cell. Each figure includes dispatch, and both cache states refer to the project cache. The last column covers the median criterion alone. A missed compiled capture fails the installed check regardless of its speed.
+
+| Platform | Event | Cache | JIT p50 ms | Compiled p50 ms | Reduction | Compiled p95 ms | RSS p95 MB | At least 25% |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| macOS | PreToolUse | miss | 100.56 | 72.76 | 27.65% | 79.59 | 44.20 | Yes |
+| macOS | PreToolUse | hit | 79.92 | 59.20 | 25.93% | 61.26 | 34.13 | Yes |
+| macOS | PostToolUse | miss | 97.89 | 72.64 | 25.80% | 76.69 | 44.13 | Yes |
+| macOS | PostToolUse | hit | 75.85 | 59.23 | 21.91% | 63.15 | 34.16 | **No** |
+| macOS | UserPromptSubmit | miss | 101.20 | 71.34 | 29.50% | 78.30 | 44.16 | Yes |
+| macOS | UserPromptSubmit | hit | 79.96 | 63.16 | 21.01% | 66.15 | 34.14 | **No** |
+| Linux | PreToolUse | miss | 102.82 | 59.87 | 41.77% | 115.90 | 65.82 | Yes |
+| Linux | PreToolUse | hit | 91.11 | 58.47 | 35.82% | 63.90 | 61.46 | Yes |
+| Linux | PostToolUse | miss | 102.27 | 60.03 | 41.31% | 63.11 | 65.87 | Yes |
+| Linux | PostToolUse | hit | 90.86 | 56.63 | 37.67% | 59.35 | 61.52 | Yes |
+| Linux | UserPromptSubmit | miss | 100.03 | 60.30 | 39.72% | 65.63 | 65.80 | Yes |
+| Linux | UserPromptSubmit | hit | 91.70 | 54.95 | 40.08% | 58.21 | 61.52 | Yes |
+
+## Earlier check at d94e11cf
 
 **Release remains blocked.** At `d94e11cf` the Linux x64 package check passed. On macOS arm64 the fifth seeded PreToolUse invocation left a pending item. The check stopped there. There are no new macOS timing cells for this revision. The earlier results below belong to a different build.
 
@@ -67,7 +92,7 @@ At setup the image must now pass both a seeded capture and a first write into a 
 
 The previous hosted [check run](https://github.com/STAIxBWLB/agent-mem/actions/runs/50498308334) tested the merge tree for `54357ccf`. macOS left the seed alone on attempts -3, 0, 1 and 2. Ubuntu passed all six seeded PreToolUse attempts. Five timed compiled calls there left pending items, four with a rollback journal present. The UserPromptSubmit hit p95 was 233.48 ms. A locked JIT store then interrupted the host matrix. These failures remain part of the record.
 
-### Current native results
+### Native results at d94e11cf
 
 - macOS arm64, Bun 1.5.0, 66,232,930-byte image. In order -1, -2, -3, 0, 1, 2 the outer times were 71.56, 118.09, 80.71, 74.08, **122.30**, 109.61 ms. Run 1 exited 0 with a compiled worker, the seed, no own row and one pending file. The metric had no drain frame and there was no project cache file. This narrows the observation to before a reported drain. It does not identify a specific slow operation. Setup qualification and a passing run 0 alone cannot establish completion on every fresh home.
 - Linux x64, Bun 1.5.0, 83,057,616-byte image. All 24 seeded calls and all 90 timed compiled calls completed. The first six outer times were 40.24, 38.22, 41.07, 40.27, 38.95 and 39.35 ms. All 11 additional host and input comparisons agreed. The forced stop left zero survivors, with exit observed after 0.22 ms of reap. All five records were recovered once.
