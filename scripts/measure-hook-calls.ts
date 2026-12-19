@@ -44,7 +44,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
-import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
+import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, hookProgress, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
@@ -211,7 +211,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     sample.metric = comparableMetric(hookRow);
     if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
     if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
-    Object.assign(sample, { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
+    Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
   // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
   if (run >= 0 || launch?.preparedHome) {

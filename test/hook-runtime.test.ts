@@ -3,7 +3,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertSeededCapture, referenceDeadline } from "../scripts/check-hook-runtime.ts";
-import { transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+
+test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
+  const lookup = { projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
+  expect(JSON.parse(JSON.stringify(hookProgress({ ...lookup, drainStartMs: -1, cwd: "private" })))).toEqual(lookup);
+  const drain = { ...lookup, projectReceipt: true, drainStartMs: 111 };
+  expect(hookProgress(drain)).toEqual(drain);
+  expect(JSON.stringify(hookProgress({ projectStartMs: Infinity, projectReceipt: "private" }))).toBe("{}");
+});
 
 test("#1076 the seeded gate catches the original cold misses including all three warmups", async () => {
   const receipt = await Bun.file(join(import.meta.dir, "../docs/bench/hook-compile-1068.json")).json();

@@ -274,6 +274,17 @@ export function comparableRow(row: Record<string, unknown>): string {
   return JSON.stringify(kept.map(([key, value]) => [key, typeof value === "string" ? maskHash(value) : value]));
 }
 
+/** Timings explain which stage a failed call reached. They never affect equivalence. */
+export function hookProgress(metric?: Metric) {
+  const ms = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  return {
+    projectStartMs: ms(metric?.projectStartMs),
+    projectEndMs: ms(metric?.projectEndMs),
+    projectReceipt: typeof metric?.projectReceipt === "boolean" ? metric.projectReceipt : undefined,
+    drainStartMs: ms(metric?.drainStartMs),
+  };
+}
+
 export function comparableMetric(metric: Metric | undefined): string {
   if (!metric) return "none";
   return JSON.stringify(METRIC_COMPARED.flatMap(key => metric[key] === undefined ? [] : [[key, metric[key]] as [string, unknown]]));
@@ -352,6 +363,7 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
   const observed = {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
     hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
+    ...hookProgress(metric),
     handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
     stdoutBytes: result.stdout.byteLength, home: homeFiles, rows: written.map(comparableRow).sort(), ownRow,
     spoolAfter: pending, metric: comparableMetric(metric),
