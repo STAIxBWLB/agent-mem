@@ -612,11 +612,12 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
       spoolAfterRecovery = readHookSpoolStatus(f.base);
     }
     const recovered = await captureRows(f);
-    // Only the four staged backlog excerpts count once each, plus the killed call's own row: the recovery calls stage and
-    // drain one row each of their own.
+    // In addition to the original seed, expect the four staged backlog rows, the killed call's
+    // own row and one row for each recovery call.
     const inventory = recoveryInventory(recovered, event, spoolAfterRecovery.complete);
     const expectedFollowups = Array.from({ length: recoveryCalls }, (_, i) => `echo ${99 + i}\naot ${99 + i}`);
-    const followupsOnce = recovered.length === 5 + recoveryCalls && expectedFollowups.every(excerpt =>
+    const seedRows = recovered.filter(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture").length;
+    const followupsOnce = seedRows === 1 && recovered.length === 6 + recoveryCalls && expectedFollowups.every(excerpt =>
       recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
     if (!followupsOnce) throw new Error("The deadline recovery calls must also save their own captures exactly once");
     const timing = reapTiming(metric);
