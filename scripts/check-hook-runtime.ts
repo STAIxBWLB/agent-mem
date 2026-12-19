@@ -176,8 +176,13 @@ function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
   // Replay commits the row without publishing the hook's derived project cache.
   const withoutAbsentCache = (paths: string[], other: string[], otherRecovered: boolean) =>
     paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
-  if (!ref.home || !native.home || JSON.stringify(withoutAbsentCache(refPaths, nativePaths, nativeRecovered)) !==
-      JSON.stringify(withoutAbsentCache(nativePaths, refPaths, refRecovered))) differing.push("home paths");
+  // A call killed inside an atomic write leaves its temp behind, the replay that commits its capture never renames it,
+  // and doctor skips .tmp as well. Excuse it only where the other side holds the target it was writing.
+  const withoutDeadTemp = (paths: string[], other: string[], hereRecovered: boolean) => paths.filter(path =>
+    !hereRecovered || !path.endsWith(".tmp") || !other.some(target => path.startsWith(target + ".")));
+  const refHome = withoutDeadTemp(withoutAbsentCache(refPaths, nativePaths, nativeRecovered), nativePaths, refRecovered);
+  const nativeHome = withoutDeadTemp(withoutAbsentCache(nativePaths, refPaths, refRecovered), refPaths, nativeRecovered);
+  if (!ref.home || !native.home || JSON.stringify(refHome) !== JSON.stringify(nativeHome)) differing.push("home paths");
   if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache ||
       ref.captureUnreadable?.length)) differing.push("reference cache state");
   const output = "masked" in ref ? ref.masked : ref;
