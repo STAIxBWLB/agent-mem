@@ -33,7 +33,7 @@ function optionLines(): () => Promise<string | undefined> {
 }
 
 // Fixed package helper, launched and reaped by each native hook; never registered or resident.
-if (import.meta.main) {
+export async function runWorker() {
   let owned = false, rssTelemetryValid = true;
   let lastProgress: HookTranscriptProgress | undefined;
   const frame = (rss: number[]) => { try { writeSync(1, JSON.stringify({ rss }) + "\n"); } catch { rssTelemetryValid = false; } };
@@ -197,3 +197,5 @@ if (import.meta.main) {
     await emit({ context: "", captured, valid: true });
   } catch { if (owned) stop(); process.exitCode = 1; }
 }
+
+if (import.meta.main) await runWorker();

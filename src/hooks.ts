@@ -262,9 +262,7 @@ async function parentProject(options: HookOptions, base: string, deadline: numbe
   return { cwd, scope, project, receipt, usage };
 }
 
-/** #226: after SIGKILL the parent waits at most this long for the owned worker's exit and output. A worker stuck in
- * uninterruptible I/O (fsync) can outlive the hook; the kill is already sent, its pipe is cancelled and its handle unref'd,
- * so nothing keeps this process alive and nothing stays resident. R1 judges it after a fixed 2 s post-exit window. */
+// A killed worker still stuck in I/O is unref'd after 10 ms and counted as abandoned.
 const REAP_BOUND_MS = 10;
 async function boundedWait<T>(work: Promise<T>): Promise<{ value?: T; late: boolean }> {
   let timer: ReturnType<typeof setTimeout> | undefined, late = false;
@@ -299,11 +297,13 @@ function beginTranscriptPhase(observation: TranscriptObservation | undefined, ph
   };
 }
 
-/** Only capture work uses a short-lived owned child; native handles remain in this CLI.
- * #226 (ruling b): a transcript hook boots that one worker at hook start, in parallel with native metadata. The worker
- * scans as soon as its first stdin line (scan options) arrives and drains after the second (the native receipt). At the
- * deadline the parent kills it and waits at most REAP_BOUND_MS; a kill skips that call's drain (counted, never a drop).
- * Host callbacks cannot cross this boundary; a host needing them calls sessionStartBrief in-process instead. */
+// Only setup defines this constant, embedding the trusted Bun and worker paths.
+declare const AMEM_JIT_WORKER: string[];
+const compiled = typeof AMEM_JIT_WORKER !== "undefined";
+let hookRuntime = "parent";
+
+// The detached worker reads the scan request (if any), then the receipt. Kill its
+// group at the work deadline and bound the reap. A pending record survives either.
 async function hookWorker(options: HookOptions, base: string, deadline: number, pending: PendingHookCapture, event: string, transcript?: unknown, session?: string, observation?: TranscriptObservation): Promise<{ context: string; rssKB: number; rawRssKB: number; captured: boolean; valid: boolean; rssSources?: HookRssSources; transcript?: HookTranscriptProgress }> {
   const workDeadline = deadline - WORKER_CLEANUP_MS;
   if (options.policy?.host || workDeadline - performance.now() < 5) return { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false };
@@ -315,8 +315,20 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   const drainProgress: { startMs?: number; drained?: number } = {};
   const spawn = () => {
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnStartMs = performance.now();
-    const child = Bun.spawn([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],
-      { cwd: options.cwd, env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AMEM_HOME: base }, detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    const launch = (argv: string[]) => Bun.spawn(argv, { cwd: options.cwd,
+      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", AMEM_HOME: base },
+      detached: true, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+    let child;
+    if (compiled) {
+      try {
+        child = launch([process.execPath, "--capture-worker"]);
+        hookRuntime = "pair";
+      } catch (error) {
+        if (workDeadline - performance.now() < 5) throw error;
+        child = launch(AMEM_JIT_WORKER);
+        hookRuntime = "fallback";
+      }
+    } else child = launch([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnEndMs = performance.now();
     owned = child;
     exit = child.exited.then(code => { exited = true; return code; });
@@ -341,14 +353,14 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     tracker!.captureLive();
     killed = true;
     if (early && observation) observation.timing.killAtMs ??= performance.now();
-    // The still-live leader is the detached process we just spawned, so its group is ours.
-    // The capture-only worker owns no native helper; those handles were reaped in this parent.
+    // Only the detached worker owns this group.
     try { process.kill(-owned.pid, "SIGKILL"); } catch { try { owned.kill("SIGKILL"); } catch { /* Already exited. */ } }
   };
   let timer: ReturnType<typeof setTimeout> | undefined, metadata: Awaited<ReturnType<typeof parentProject>> | undefined;
   try {
+    // Overlap native worker startup with the parent's metadata lookup, as for scans.
+    if (early || compiled) spawn();
     if (early) {
-      spawn();
       send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, backlog: true, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
@@ -726,7 +738,7 @@ export async function hookMain(args: readonly string[], startedAt = performance.
         if (activeJcodeTiming) activeJcodeTiming.metricSampleAtMs = performance.now();
         const transcriptTiming = observation?.timing;
         if (transcriptTiming) transcriptTiming.metricSampleAtMs = performance.now();
-        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
+        appendMetrics(canonicalPath(memoryHome()), [{ at: new Date().toISOString(), kind: "hook", ...(compiled ? { hookRuntime } : {}), ...(activeJcodeTiming ? { jcodeJournalTiming: activeJcodeTiming } : {}), ...(transcriptTiming ? { transcriptTiming } : {}), ...(brief ? { brief } : {}), wallMs: performance.now() - startedAt, recordInstructionBytes: emittedCost.recordInstructionBytes, recordInstructionEstimatedTokens: emittedCost.recordInstructionEstimatedTokens,
           rssMB: (self.kb + childRssKB) / 1024, rssSources: combineRssSources(rssSource(self), countedRssSources(childRssKB, childSources)), rssScope: "owned-images", rawRssMB: (process.resourceUsage().maxRSS + childRawRssKB) / 1024,
           ...transcriptMetric(transcriptProgress), ...(abandonedChildren ? { abandonedChildren } : {}), ...(drainSkipped ? { drainSkipped } : {}), ...(lastDrain ? { drainStartMs: lastDrain.startMs, drained: lastDrain.drained } : {}), ...(dropped ? { captureDrops: 1, captureDropReason: "spool_full" as const } : {}), ...recapMetric(decision, recapShown) }]);
       } catch { /* Invalid input and unavailable homes still fail open. */ }
