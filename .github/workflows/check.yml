@@ -145,6 +145,13 @@ jobs:
           fi
       - run: bun run check:docs
       - run: npm pack --dry-run
+      # Temporary #1076 investigation only. Pull the exact candidate into the object
+      # database, leaving the code checked out for normal measurements untouched.
+      - name: Trace first capture initialization on Linux
+        if: always() && !cancelled() && runner.os == 'Linux'
+        run: |
+          git fetch --no-tags origin d94e11cf768d360e51f17ec87168c4c5f26f9f78
+          bun scripts/measure-capture-init.ts
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
         if: always() && !cancelled()
