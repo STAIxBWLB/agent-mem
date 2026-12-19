@@ -7,7 +7,7 @@ import { canonicalJSON, hashJSON } from "../src/memory/generation.ts";
 import { PLACEMENT_FORMAT, PLACEMENT_PROFILE_SCHEMA, PLACEMENT_SHARDS_SCHEMA, validatePlacementProfile, validatePlacementShards } from "../src/memory/sync-placement-format.ts";
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, cpSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, cpSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -88,7 +88,7 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     return child.stdout.toString().trim();
   };
 
-  test.skipIf(process.platform !== "darwin")("#921: old writer creates the home, then outgrows a new APFS proof", async () => {
+  test.skipIf(process.platform !== "darwin")("#921: an N-1 append needs a renewed APFS proof for a large source", async () => {
     const f = fixture();
     const oldWrite = (text: string) => JSON.parse(run(f, `
       import { MemoryStore } from ${JSON.stringify(prev("src/memory/store.ts"))};
@@ -101,16 +101,30 @@ describe.skipIf(!root)("N-1: this build and the previous release share a home", 
     const old = oldWrite("before upgrade");
     growCuratedSegment(f.base, old.machine);
     oldWrite("indexed by old release");
-    buildRevisionHelper(f.base);
-    const read = () => readCuratedEntries(f.base, [old.id], { policy: { screen: async () => true } });
+    const helper = buildRevisionHelper(f.base);
+    const read = (...ids: string[]) => readCuratedEntries(f.base, [old.id, ...ids], { policy: { screen: async () => true } });
     const seed = () => new MemoryStore({ memoryDir: f.base, deferPromotions: true }).close();
     expect((await read()).incomplete).toBe(true);
     seed();
     expect((await read()).entries.get(old.id)?.text).toBe("before upgrade");
-    oldWrite("downgraded append");
-    expect(await read()).toEqual({ entries: new Map(), incomplete: true });
+    const appended = oldWrite("downgraded append");
+    if (previousAtLeast("0.62.4")) {
+      // #974: a supporting writer renews the proof on append, before any current-version refresh.
+      const renewed = await read(appended.id);
+      expect(renewed.incomplete).toBe(false);
+      expect(renewed.entries.get(old.id)?.text).toBe("before upgrade");
+      expect(renewed.entries.get(appended.id)?.text).toBe("downgraded append");
+
+      // Leave the receipt stale as a pre-0.62.4 writer would. Restore the helper before testing the read.
+      renameSync(helper, helper + ".off");
+      try { oldWrite("append without helper"); }
+      finally { renameSync(helper + ".off", helper); }
+    }
+    expect(await read(appended.id)).toEqual({ entries: new Map(), incomplete: true });
     seed();
-    expect((await read()).incomplete).toBe(false);
+    const refreshed = await read(appended.id);
+    expect(refreshed.incomplete).toBe(false);
+    expect(refreshed.entries.get(appended.id)?.text).toBe("downgraded append");
     expect(existsSync(join(f.base, "formats.json"))).toBe(false);
   }, 60000);
 

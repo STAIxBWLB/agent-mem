@@ -2,27 +2,38 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.63.0
 
 ### Changed
 
-- amem now requires Bun 1.5.0 or later for the CLI, `amem mcp`, the Claude plugin and Suite installs, and the launcher refuses any 1.4.x runtime with that message. Refs #1065.
+- Upgrade Bun to 1.5.0 or later before installing this release. The new minimum applies to the CLI, `amem mcp`, the Claude plugin and Suite installs. Refs #1065.
 
 ### Fixed
 
-- `amem alias compare` reports a key whose store crosses the 4,096 directory-entry ceiling during the read, as a writer's entry lands after the opening walk proved it under and before the closing walk, as `unavailable` with the ordinary wait-or-rebuild advice instead of `bounded`; a store already over the ceiling when the read starts, or a legacy proof meeting it, still reads `bounded`. Refs #1067.
-- `amem alias compare` reads a key whose own `log` and `local` pass the 4,096 directory-entry ceiling as `bounded` even when its index is missing, has a `-journal` beside it or holds WAL frames, instead of advising a rebuild first; a generation or split profile whose sealed legacy inputs pass the same ceiling also reads `bounded` instead of `unavailable` once its index opens (#1063).
-- `amem status`, `amem doctor` and `amem alias compare` omit a generation or split project's curated note count when its sealed legacy inputs no longer match the checkpoints the index recorded, as when a legacy client keeps appending after the migration without moving any offset, and when one of those pinned inputs, or the generation's active bridge snapshot, changes between that proof and the count's closing walk, so a sync publishing a newer legacy frontier before the count returns cannot leave the previous frontier's number. A project published by a foreign prune omits the count while the realm stamp its index applied differs from the one the published input set names, as a public prune advance leaves it until a writable refresh. Refs #1058.
-- `amem alias compare` reports a key whose store holds more than 4,096 directory entries across its `log` and `local` folders as `bounded` instead of `unavailable`, and no longer advises a wait, rebuild or repeat compare that cannot help; when a `bounded` or `limited` key sits beside a key with an ordinary failure, that advice applies to the other key only (#1057).
-- `amem status`, `amem doctor` and `amem alias compare` omit a project's curated note count while an expired row for that key awaits cleanup in the shared index. Refs #1048.
-- The same commands omit the count if a segment is added or changed, the index changes or a journal appears during the read. Refs #1048.
-- A project key transition can no longer pick up a count from a different store during migration. `amem alias compare` also omits the count if the active selector changes during the read. Refs #1048.
-- In agent-marked sessions, `amem doctor` now decides whether to refuse its report in the standalone policy module, which already owns the secret, personal-data and deny-path text check and both size bounds, instead of a second copy of that check in the CLI. A privacy-flag key anywhere in the report is read first and keeps `policy_withheld` even past a size bound; then a payload past a structural bound and a rendering past 256 KiB are refused as `report_too_large`, a cause decided before that representation's own content is screened, and no policy edit clears it. The person's report is unchanged, and every other caller of the policy gets the verdict it got before. Refs #1052.
-- In agent-marked sessions, an `amem doctor` report withheld only for its size (past a size bound of the standalone policy, or a rendering past 256 KiB) now reads `report_too_large` with "Ask the person to run amem doctor." instead of blaming the configured policy; the person's report is unchanged (#1051).
-- `amem doctor` no longer creates `index-v6.db-wal` or `index-v6.db-shm` beside a closed shared-v1 index (Linux) or grows a short `-shm` (macOS and Linux) when it snapshots the live index. It reads the index through the same file-evidence reader as `amem status`, so a running writer's committed notes are still checked. If the index cannot be read without changing it, or it changes during the read, only the index section reads unavailable, with the next step; the other sections still run. The 1 s busy timeout of the old read-only open is gone. Refs #1041.
-- In agent-marked sessions, `amem doctor` screens its whole report against `denyPaths` and `piiPatterns` before returning it, in the text and JSON presentations alike. A match withholds the entire report with `policy_withheld`, including a pending purge's payload, its optional phase and the remote-move wrapper. A report that renders past the 16 KiB per-string bound of the standalone policy is screened once as the whole string within the policy's 256 KiB bound instead of being withheld for its size, so a clean large report reaches the marked session and a match anywhere in it still withholds it. A marked session reads the report the person gets; unmarked output is unchanged. Refs #1048.
-- In agent-marked sessions, `amem project keep-separate` with no project key transition for the directory now refuses with the same message, the documented exit code 2 and the same usage line as an unmarked run, instead of the generic unavailable line and exit code 1. Refs #1048.
-- On a project key transition, `amem status`, `amem status --json` and `amem doctor` show the previous key's curated note count only in a shared-v1 home, through the catalog's reader, and omit it in a generation or split home and whenever it cannot be proved: the index holds WAL bytes or a journal, is behind its logs, changes during the read, has a log directory that cannot be listed or a log over the 32 MiB budget, or a purge or curated format floor is pending. The read creates, resizes and replaces no file in the memory home. The SessionStart notice gives no count in any home, because it now reads no log, index or gate for one: that proof reads up to 32 MiB of log synchronously, and the brief cannot bound it against the hook's remaining time. The line keeps the old and new keys and both commands. Refs #1039.
+- When a directory changes project keys, `amem status` and `amem doctor` show the previous key's curated note count only if they can verify it in a shared-v1 home within 32 MiB of logs. The check leaves the index and its sidecars untouched. The SessionStart notice skips the count to stay within its deadline and still shows both keys and both commands. Refs #1039.
+- `amem status`, `amem doctor` and `amem alias compare` omit the count while an expired note for that key awaits cleanup in the shared index. They also discard a count if the logs, index or active profile change during the read, or if a journal appears. A migration can no longer substitute another store's count. Refs #1048.
+- For generation and split homes, `amem alias compare` withholds a stale count if a legacy writer appends after migration, the sealed inputs or bridge snapshot change during the read, or the index has yet to apply a published prune. Refs #1058.
+- `amem alias compare` reports `bounded` when the initial scan finds more than 4,096 entries across `log` and `local`, even if the index is missing, has a journal or has pending WAL frames. The same ceiling applies to sealed legacy inputs after the index opens. The command skips futile retries and rebuilds for that key and still offers advice for a separate failure on the other key. Refs #1057, Refs #1063.
+- If a writer adds the 4,097th entry between scans, `amem alias compare` reports `unavailable` and offers the usual retry advice. Refs #1067.
+- `amem doctor` checks committed WAL frames without creating or resizing SQLite sidecars beside the shared index. If the index changes or cannot be read safely, only the index check reports `unavailable`. Other checks continue without the old one-second wait. Refs #1041.
+- In agent-marked sessions, `amem doctor` screens the report data and the complete text or JSON output, including pending purge and remote move details. A secret, personal data or a denied path withholds the whole report with `policy_withheld`. A malformed policy configuration gives `read_failed`. Unmarked sessions keep the existing report. Refs #1048.
+- A clean doctor report can render past 16 KiB in an agent-marked session. The policy checks the entire rendering up to 256 KiB. A larger rendering or report data over a size limit gives `report_too_large` and asks the person to run `amem doctor`. The policy checks each size limit before screening that representation's content. An active privacy flag takes precedence and gives `policy_withheld`. Refs #1051, Refs #1052.
+- When there is no project key transition, `amem project keep-separate` now gives agent-marked sessions the same message, usage line and exit code 2 as unmarked sessions. Refs #1048.
+
+### Performance
+
+- A curated count now loads at most 4,097 legacy checkpoints in one query. It reuses those rows to verify the index and detect the 4,096-entry ceiling. Refs #1069.
+
+### Compatibility with N-1 (0.62.8)
+
+- **Runtime.** The minimum Bun version rises from 1.4.2 to 1.5.0. The launcher rejects all 1.4.x versions and 1.5.0 prereleases.
+- **Storage.** Both versions can share a memory home. Log records, sync locks, configuration and format floors are unchanged.
+- **Index.** The derived index stays at version 6. Upgrading requires no rebuild or migration.
+- **CLI and JSON.** Commands and options are unchanged. Handle the new `bounded` value in `old.curated` and `new.curated` from `amem alias compare --json`. The byte limit still gives `limited`. A transition's `previousCuratedNotes` can be `null` in more cases. Scripts in agent-marked sessions should handle doctor refusals and exit code 2 for `keep-separate` without a transition.
+- **MCP.** All 12 tools keep their names and input schemas. The transport remains `@staix/mcp-stdio` 1.2.1.
+- **Hooks.** Event names, input and output formats and capture records are unchanged. The SessionStart project change notice omits the old key's count.
+- **Claude plugin.** Hook registration and MCP startup commands are unchanged. The plugin uses the new Bun minimum.
+- **Host API.** Version 1 retains the root and `./platform` exports used by vault-mem, agent-review and agent-hub. The runtime dependencies and their versions are unchanged.
 
 ## 0.62.8
 
