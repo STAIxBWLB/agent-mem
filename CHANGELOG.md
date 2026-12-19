@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- `amem status`, `amem doctor` and `amem alias compare` omit a generation or split project's curated note count when its sealed legacy inputs no longer match the checkpoints the index recorded, as when a legacy client keeps appending after the migration without moving any offset, and when one of those pinned inputs changes between that proof and the count's closing walk. A project published by a foreign prune omits the count while the realm stamp its index applied differs from the one the published input set names, as a public prune advance leaves it until a writable refresh. Refs #1058.
 - `amem alias compare` reports a key whose store holds more than 4,096 directory entries across its `log` and `local` folders as `bounded` instead of `unavailable`, and no longer advises a wait, rebuild or repeat compare that cannot help; when a `bounded` or `limited` key sits beside a key with an ordinary failure, that advice applies to the other key only (#1057).
 - `amem status`, `amem doctor` and `amem alias compare` omit a project's curated note count while an expired row for that key awaits cleanup in the shared index. Refs #1048.
 - The same commands omit the count if a segment is added or changed, the index changes or a journal appears during the read. Refs #1048.
