@@ -100,7 +100,7 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
 export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
@@ -234,6 +234,9 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     if (capture.unreadable.length) sample.captureUnreadable = capture.unreadable;
     sample.stdout = maskVolatile(result.stdout.toString(), f.root);
     sample.stderr = maskVolatile(result.stderr.toString(), f.root);
+    if (sample.exit !== 0 || sample.signal !== null) {
+      sample.failure = `exit ${sample.exit} signal ${sample.signal ?? "none"}: ${stderrExcerpt(sample.stderr)}`;
+    }
     // The home is listed before the row read: opening a store could add a file of its own to the listing.
     sample.home = homePaths(f.base);
     try {
@@ -527,6 +530,8 @@ function selfCheck(): void {
     ownRowOf([{ event: "PostToolUse", excerpt: "call 1" }], "PreToolUse", 1),
     ownRowOf([], "PreToolUse", 1),
   ], ["exactly-one", "mismatch", "duplicate", "mismatch", "none"]);
+  deepStrictEqual(compare(timed, { ...timed, signal: undefined })[0]?.incomplete.includes("signal"), true);
+  deepStrictEqual(compare(timed, { ...timed, spoolAfter: 1 })[0]?.incomplete.includes("candidate unfinished"), true);
   deepStrictEqual(compare(timed, { ...timed, ownRow: "duplicate" })[0]?.differing, ["own row"]);
   deepStrictEqual(hasJitStart({ argv: ["hook"], env: { AMEM_HOOK_WORKER: '["bun","worker.ts"]' } }, "SessionStart"), false);
   // Only an arm whose starts compile TypeScript has a platform cache to warm.
@@ -593,7 +598,10 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
   });
 }
 
-export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch) {
+/**
+ * @param onRow receives each series row as soon as it is taken, so a start that later fails leaves the calls before it.
+ */
+export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
@@ -645,11 +653,17 @@ export async function measureCalls(root: string, runs: number, events: readonly 
     for (const event of events) for (const cache of ["miss", "hit"] as const) {
       const samples: CallSample[] = [], control: CallSample[] = [];
       for (let run = 0; run < runs; run++) {
-        if (workerStages && run % 2 === 1) control.push(await sample(event, cache, run, expectedCacheFiles, false));
-        samples.push(await sample(event, cache, run, expectedCacheFiles));
-        if (workerStages && run % 2 === 0) control.push(await sample(event, cache, run, expectedCacheFiles, false));
+        if (workerStages && run % 2 === 1) { const taken = await sample(event, cache, run, expectedCacheFiles, false); control.push(taken); onRow?.({ kind: "control", ...taken }); }
+        const taken = await sample(event, cache, run, expectedCacheFiles);
+        samples.push(taken);
+        onRow?.({ kind: "sample", ...taken });
+        if (workerStages && run % 2 === 0) { const taken = await sample(event, cache, run, expectedCacheFiles, false); control.push(taken); onRow?.({ kind: "control", ...taken }); }
       }
-      out.push({ summary: summarize(samples, launch), samples, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
+      const summary = summarize(samples, launch);
+      onRow?.({ kind: "summary", ...summary });
+      const worker = workerStages ? summarizeWorker(samples, control) : undefined;
+      if (worker) onRow?.({ kind: "worker-summary", ...worker });
+      out.push({ summary, samples, ...(worker ? { worker, control } : {}) });
     }
     return { cells: out, attribution: attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -778,28 +792,30 @@ if (import.meta.main) {
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
   const referenceArg = arg("--compare-with"), outArg = arg("--out");
-  const reference = referenceArg === undefined ? undefined : readReference(referenceArg, outArg);
+  const outPath = outArg === undefined ? undefined : resolve(outArg);
+  let reference: ReturnType<typeof readReference> | undefined;
+  try { if (referenceArg !== undefined) reference = readReference(resolve(referenceArg), outPath); }
+  catch (error) { console.error(`measure-hook-calls: ${(error as Error).message}`); process.exit(2); }
   const records: unknown[] = [];
-  const emit = (row: object) => { records.push(row); console.log(JSON.stringify(row)); };
-  emit({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform, label: label ?? null, ...(hookLaunch ? { hookExec: hookLaunch.argv, hookEnv: Object.keys(hookLaunch.env ?? {}) } : {}) });
   const samples: CallSample[] = [];
-  const measured = await measureCalls(root, runs, events, workerStages, hookLaunch);
-  // What each of this arm's own starts leaves in the cache the series asserts, before the series rows that quote it.
-  for (const row of measured.attribution) emit(row);
-  for (const row of measured.cells) {
-    for (const sample of row.samples) { samples.push(sample); emit({ kind: "sample", ...sample }); }
-    emit({ kind: "summary", ...row.summary });
-    if (row.worker && row.control) {
-      for (const sample of row.control) emit({ kind: "control", ...sample });
-      emit({ kind: "worker-summary", ...row.worker });
+  const emit = (row: object) => {
+    records.push(row);
+    if ((row as { kind?: string }).kind === "sample") samples.push(row as unknown as CallSample);
+    console.log(JSON.stringify(row));
+  };
+  // Every row this run has taken is written out however it ends: a start that fails after the series began leaves the
+  // calls before it with their exit codes and reasons, and no gate, rather than replacing them with a stack trace.
+  const persist = () => { if (outPath !== undefined) writeFileSync(outPath, JSON.stringify(records, null, 1) + "\n", { mode: 0o600 }); };
+  emit({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform, label: label ?? null, ...(hookLaunch ? { hookExec: hookLaunch.argv, hookEnv: Object.keys(hookLaunch.env ?? {}) } : {}) });
+  try {
+    const measured = await measureCalls(root, runs, events, workerStages, hookLaunch, emit);
+    for (const row of measured.attribution) emit(row);
+    if (reference) {
+      const compared = compareTimed(reference.samples, reference.arm, samples, hookLaunch?.label ?? (hookLaunch ? "hook-exec" : "jit"));
+      const gate = timedGate(compared);
+      for (const row of compared) if (!row.equal) emit({ kind: "mismatch", ...row });
+      emit({ kind: "equivalence", ...gate });
+      if (gate.gate !== "pass") process.exitCode = 1;
     }
-  }
-  if (reference) {
-    const compared = compareTimed(reference.samples, reference.arm, samples, hookLaunch?.label ?? (hookLaunch ? "hook-exec" : "jit"));
-    const gate = timedGate(compared);
-    for (const row of compared) if (!row.equal) emit({ kind: "mismatch", ...row });
-    emit({ kind: "equivalence", ...gate });
-    if (gate.gate !== "pass") process.exitCode = 1;
-  }
-  if (outArg !== undefined) writeFileSync(resolve(outArg), JSON.stringify(records, null, 1) + "\n", { mode: 0o600 });
+  } finally { persist(); }
 }

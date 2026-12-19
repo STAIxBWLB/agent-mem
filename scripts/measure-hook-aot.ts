@@ -53,7 +53,7 @@ const HARNESS_BOUND_SLACK_MS = 1_000;
 /** src/hooks.ts REAP_BOUND_MS: how long the parent waits for a killed worker before abandoning it. */
 const PRODUCT_REAP_BOUND_MS = 10;
 const HANDLER_MS = 140, WORK_MS = HANDLER_MS - 25; // src/hooks.ts reserves 25 ms for cleanup.
-/** The deadline call's own wait on the hook: far above the host's 1 s budget, and finite so a stuck hook is recorded. */
+/** The deadline probe waits beyond the 140 ms handler and 1 s host budgets, and finite so a stuck hook is recorded. */
 const DEADLINE_EXIT_BOUND_MS = 20_000;
 
 /** Fields only the volatile wrapper carries: a row's identity and clock, never its content. */
@@ -363,7 +363,7 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
 
 export interface Verdict { event: string; reference: string; arm: string; equal: boolean; differing: string[]; incomplete: string[]; runs: number }
 
-function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict {
+export function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict {
   const differing: string[] = [], incomplete: string[] = [];
   const field = (name: string, pick: (row: CallResult) => unknown) => {
     const left = reference.map(row => JSON.stringify(pick(row))), right = candidate.map(row => JSON.stringify(pick(row)));
@@ -580,7 +580,7 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
     // The kill must not cost the staged capture: ordinary JIT calls drain what the killed call left pending. One call is
-    // not always enough, because each ordinary call is itself bounded by the hook's 1 s deadline and a cold store with a
+    // not always enough, because each ordinary call has a 140 ms handler budget and a cold store with a
     // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
     // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
     // is not a property of the stage.
@@ -815,6 +815,12 @@ export function selfCheck(): void {
   const complete: CallResult = { arm: "jit", event: "PreToolUse", run: 0, exit: 0, signal: null, wallMs: 100,
     stdoutBytes: 0, home: [], ownRow: "exactly-one", rows: ["seed", "mine"], spoolAfter: 0, metric: "[]", outcome: "complete",
     transpilerFiles: 0, masked: { stdout: "", stderr: "" } };
+  const seed = { event: "PostToolUse", excerpt: "p3 public capture fixture" };
+  const captured = { event: "PreToolUse", excerpt: "echo 1 | aot 1" };
+  deepStrictEqual(ownRowOf([captured], "PreToolUse", 1, "aot"), "exactly-one");
+  deepStrictEqual(ownRowOf([captured, captured], "PreToolUse", 1, "aot"), "duplicate");
+  deepStrictEqual(ownRowOf([seed], "PreToolUse", 1, "aot"), "mismatch");
+  deepStrictEqual(ownRowOf([{ ...captured, excerpt: "echo 10 | aot 10" }], "PreToolUse", 1, "aot"), "mismatch");
   const equalPair = (r: CallResult) => compareCalls([r], [r]).equal;
   deepStrictEqual(equalPair(complete), true);
   for (const patch of [{ spoolAfter: 1 }, { rows: ["seed"] }, { ownRow: "duplicate" }, { ownRow: "mismatch" }, { exit: 1 }, { signal: "SIGTERM" }]) {
