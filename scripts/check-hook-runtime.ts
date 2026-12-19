@@ -426,8 +426,10 @@ async function checkInstalled(): Promise<void> {
     ok(image, "Setup did not activate a qualified binary from the packed install");
     log("image", { bytes: statSync(image).size });
     const errors = await seeded(root, jitHome, home);
-    const installed = { ...arm(root, "compiled"), env: { HOME: home, TMPDIR: tmp } };
+    // The Stop timeout below kills its own worker on purpose, so its trace is written outside the read-only package root.
+    const installed = { ...arm(root, "compiled"), env: { ...reapDiagnosticEnv(home), HOME: home, TMPDIR: tmp } };
     const deadline = await observeDeadline(installed, image + " --capture-worker", installed, "Stop");
+    traceWorkerAfterExit(home, "installed Stop forced deadline");
     const verdict = deadlineVerdict(deadline);
     log("recovery", { ...deadline, command: undefined, workerPattern: undefined, ...verdict });
     if (!verdict.ok || deadline.metric?.hookRuntime !== "pair") errors.push("deadline or recovery");

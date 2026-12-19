@@ -12,7 +12,7 @@ interface WorkerTrace {
 }
 const workers = new Map<string, { label: string; trace: WorkerTrace }>();
 const traceFile = (root: string) => join(root, "worker-reap.json");
-export function reapDiagnosticEnv(root: string) {
+export function reapDiagnosticEnv(root: string): Record<string, string> {
   return process.env.AMEM_REAP_DIAGNOSTIC === "1" ? { AMEM_DIAGNOSTIC_REAP_FILE: traceFile(root) } : {};
 }
 
