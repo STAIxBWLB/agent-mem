@@ -163,7 +163,7 @@ test("#1076 AC2 under option B warns for a slow seeded call only after it saves 
   } finally { f.close(); }
 });
 
-test("#1076 excuse a recovered call's interrupted atomic write only beside its target", async () => {
+test("#1076 excuse a recovered call's interrupted shard descriptor write only beside that descriptor", async () => {
   const f = hookFixture();
   try {
     await f.seed();
@@ -175,7 +175,7 @@ test("#1076 excuse a recovered call's interrupted atomic write only beside its t
       .find(entry => entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name))!.name;
     const target = "projects/<hex16>/project.json";
     expect(homePaths(f.base)).toContain(target);
-    // The JIT reference was killed inside project.json's atomic write, so its temp outlives the call.
+    // A call killed between that write and its unlink leaves the temp behind, so it outlives the call.
     const dead = `${target}.3772.<hex8>.tmp`;
     writeFileSync(join(f.base, "projects", project, "project.json.3772.deadbeef.tmp"), "");
     const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
@@ -198,5 +198,39 @@ test("#1076 excuse a recovered call's interrupted atomic write only beside its t
     // The same temp with no target on the other side is a write that really was lost.
     const lost = { ...native, home: native.home.filter(path => path !== target) };
     expect(attributeComparison(reference, lost, compareCalls([reference], [lost]))).toMatchObject({ excepted: false });
+    // Residue of the same shape on the compiled side is still compared.
+    const residue = { ...native, home: [...native.home, dead].sort() };
+    expect(attributeComparison(reference, residue, compareCalls([reference], [residue]))).toMatchObject({ side: "unresolved", excepted: false });
+  } finally { f.close(); }
+});
+
+test("#1076 keep a recovered call's other temp files as a home difference", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    const seed = (await captureRows(f)).map(comparableRow);
+    expect(await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd,
+      session_id: "aot-PreToolUse-7", tool_name: "Bash", tool_input: { command: "echo 7" }, prompt: "aot 7" },
+    { base: f.base, cwd: f.cwd })).toBeDefined();
+    // A temp of another product file, in that file's own temp shape, is not the shard descriptor's write.
+    const other = "machine.json.3772.<hex8>.tmp";
+    writeFileSync(join(f.base, "machine.json.3772.deadbeef.tmp"), "");
+    expect(homePaths(f.base)).toEqual(expect.arrayContaining(["machine.json", other]));
+    const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
+      paths: [], tool: "Bash", status: "ok", excerpt: "echo 7\naot 7" });
+    const native: CallResult = {
+      arm: "compiled", event: "PreToolUse", run: 7, exit: 0, signal: null, wallMs: 101.5, rssMB: 61,
+      hookRuntime: "pair", stdoutBytes: 0, home: homePaths(f.base).filter(path => path !== other),
+      rows: [...seed, own].sort(), ownRow: "exactly-one", spoolAfter: 0, metric: '[["drained",1]]',
+      outcome: "complete", transpilerFiles: 54, masked: { stdout: "", stderr: "" },
+    };
+    const reference: CallResult = { ...native, arm: "jit", hookRuntime: undefined, wallMs: 148.2, rows: [],
+      ownRow: "none", spoolAfter: 1, metric: '[["drained",0]]', outcome: "unfinished", home: homePaths(f.base) };
+    const warnings: string[] = [];
+    await recoverCall(reference, f, false, process.env.HOME, warnings);
+    expect(homePaths(f.base)).toContain(other);
+    const verdict = compareCalls([reference], [native]);
+    expect(verdict.differing).toContain("home paths");
+    expect(attributeComparison(reference, native, verdict, warnings)).toMatchObject({ excepted: false });
   } finally { f.close(); }
 });

@@ -176,12 +176,17 @@ function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
   // Replay commits the row without publishing the hook's derived project cache.
   const withoutAbsentCache = (paths: string[], other: string[], otherRecovered: boolean) =>
     paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
-  // A call killed inside an atomic write leaves its temp behind, the replay that commits its capture never renames it,
-  // and doctor skips .tmp as well. Excuse it only where the other side holds the target it was writing.
-  const withoutDeadTemp = (paths: string[], other: string[], hereRecovered: boolean) => paths.filter(path =>
-    !hereRecovered || !path.endsWith(".tmp") || !other.some(target => path.startsWith(target + ".")));
-  const refHome = withoutDeadTemp(withoutAbsentCache(refPaths, nativePaths, nativeRecovered), nativePaths, refRecovered);
-  const nativeHome = withoutDeadTemp(withoutAbsentCache(nativePaths, refPaths, refRecovered), refPaths, nativeRecovered);
+  // src/memory/shard.ts writes a shard descriptor as `project.json.<pid>.<hex8>.tmp` and unlinks it in a finally, so a
+  // JIT call killed inside that window leaves the temp behind and the replay that commits its capture never retries the
+  // write. Excuse that one shape, and only beside a descriptor the compiled home already holds. A compiled call's own
+  // capture is proved by validNative, so its residue stays a difference, as does every other temp name.
+  const interruptedDescriptor = (path: string, other: string[]) => {
+    const shard = /^(projects\/<hex16>)\/project\.json\.(?:[0-9]+|<hex8>)\.<hex8>\.tmp$/.exec(path)?.[1];
+    return !!shard && other.includes(shard + "/project.json");
+  };
+  const refHome = withoutAbsentCache(refPaths, nativePaths, nativeRecovered)
+    .filter(path => !refRecovered || !interruptedDescriptor(path, nativePaths));
+  const nativeHome = withoutAbsentCache(nativePaths, refPaths, refRecovered);
   if (!ref.home || !native.home || JSON.stringify(refHome) !== JSON.stringify(nativeHome)) differing.push("home paths");
   if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache ||
       ref.captureUnreadable?.length)) differing.push("reference cache state");
