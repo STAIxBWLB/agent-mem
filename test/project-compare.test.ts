@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
@@ -489,3 +489,40 @@ test("#1063 a key under the entry ceiling with a missing index keeps today's una
   expect(c.next.reason).toContain("A curated index could not be proved current");
   expect(c.next.commands).toHaveLength(1);
 });
+
+test("#1067 a key whose store crosses the ceiling during the read keeps the wait-or-rebuild advice", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  const { countProjectCuratedNotes, setReadCuratedFinalInventoryHook } = await import("../src/memory/read-curated-entries.ts");
+  padEntries(h.base, OLD, 4096);
+  expect(countProjectCuratedNotes(h.base, OLD)).toBe(2);
+  // The 4,097th entry lands before the closing inventory walk: a changed inventory, so this side is unavailable rather than past a
+  // ceiling no wait can lift, and the advice it keeps is the one offered to any unprovable curated index.
+  const index = join(shardDir(h.base, OLD), indexFileName(false)), pad = join(shardDir(h.base, OLD), "log", "pad-closing-1067-late.txt");
+  let changed: string | undefined;
+  setReadCuratedFinalInventoryHook(file => {
+    if (file !== index) return;
+    writeFileSync(pad, "");
+    changed = h.tree();
+  });
+  try {
+    const c = compareProjectKeys(h.base, OLD, NEW);
+    expect(changed).toBeDefined();
+    expect(h.tree()).toBe(changed!);
+    expect(c.outcome).toBe("cannot-decide");
+    expect(c.old.curated).toBe("unavailable"); expect(c.new.curated).toBe(1);
+    expect(c.effect).toContain("Evidence could not be read: old curated index.");
+    expect(c.effect).not.toContain("over a read ceiling");
+    expect(c.next.reason).toContain("A curated index could not be proved current");
+    expect(c.next.reason).not.toContain("past the reader's fixed ceiling");
+    expect(c.next.commands).toHaveLength(1);
+  } finally {
+    setReadCuratedFinalInventoryHook(undefined);
+    rmSync(pad, { force: true });
+  }
+  // With the store holding still past the ceiling, the same side reads bounded and nothing is offered.
+  padEntries(h.base, OLD, 4097);
+  const stable = compareProjectKeys(h.base, OLD, NEW);
+  expect(stable.old.curated).toBe("bounded");
+  expect(stable.next.reason).toContain("past the reader's fixed ceiling");
+  expect(stable.next.commands).toEqual([]);
+}, 60000);
