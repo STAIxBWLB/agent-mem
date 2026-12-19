@@ -324,16 +324,22 @@ export class CaptureStore {
       db.run("PRAGMA journal_mode = WAL");
       // #687: bounded on every open, hooks included (a memory-only pragma). Capture never runs an explicit checkpoint: hooks must not wait.
       boundWal(db);
-      db.run(`CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, project TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL,
+      const initialize = () => {
+        db.run(`CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, project TEXT NOT NULL, agent TEXT NOT NULL, event TEXT NOT NULL,
         tool TEXT, paths TEXT NOT NULL, status TEXT, excerpt TEXT NOT NULL, bytes INTEGER NOT NULL, spool_id TEXT)`);
-      db.run("CREATE UNIQUE INDEX IF NOT EXISTS rows_spool ON rows (spool_id) WHERE spool_id IS NOT NULL");
-      db.run("CREATE INDEX IF NOT EXISTS rows_at ON rows (at)");
-      db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-      // #173: additive nullable columns. Older readers use explicit or `SELECT *` column names and ignore extras.
-      addAttributionColumns(db);
-      this.ensureBriefSummaryIndex(true);
-      this.ensureBriefRecordIndex(true);
-      this.ensureFts();
+        db.run("CREATE UNIQUE INDEX IF NOT EXISTS rows_spool ON rows (spool_id) WHERE spool_id IS NOT NULL");
+        db.run("CREATE INDEX IF NOT EXISTS rows_at ON rows (at)");
+        db.run("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        // #173: additive nullable columns. Older readers use explicit or `SELECT *` column names and ignore extras.
+        addAttributionColumns(db);
+        this.ensureBriefSummaryIndex(true);
+        this.ensureBriefRecordIndex(true);
+        this.ensureFts();
+      };
+      // #1076: publish a new schema in one commit. Existing shards can open
+      // without a writer lock and keep the usual incremental migrations.
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rows'").get()) initialize();
+      else db.transaction(initialize).immediate();
     } catch (error) {
       if (!lockError(error)) { db.close(); throw error; }
       this.contended = true; // R2: the hook spools and exits instead of waiting out another writer
