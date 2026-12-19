@@ -6,7 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
-- A writer that stops between writing its private temp file and unlinking it no longer leaves `<file>.<pid>.<hex8>.tmp` beside `machine.json` or a shard's `project.json`. A later write that finds the canonical record retires only exact temp names of that file whose process is gone, or that are older than 24 hours. It keeps the canonical file, a live writer's temp file and every other name, and reads at most 64 directory entries per sweep. Refs #1085.
+- A writer that stops between writing its private temp file and unlinking it no longer leaves `<file>.<pid>.<hex8>.tmp` beside `machine.json` or a shard's `project.json`. Opening a work list for writing, which no hook path reaches, retires only exact temp names of those files whose process is gone, or that are older than 24 hours. It keeps the canonical file, a live writer's temp file and every other name, and reads at most 64 directory entries per sweep. Refs #1085.
 
 ## 0.64.0
 

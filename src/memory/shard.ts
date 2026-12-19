@@ -66,7 +66,7 @@ export function ensureShardDescriptor(base: string, key: string): ShardDescripto
     return undefined;
   };
   const found = read();
-  if (found) { (require("./machine.ts") as { retireAbandonedTempFiles(file: string): number }).retireAbandonedTempFiles(file); return found; }
+  if (found) return found;
   const descriptor: ShardDescriptor = { schema: SHARD_SCHEMA, key, local: isLocalKey(key) };
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;

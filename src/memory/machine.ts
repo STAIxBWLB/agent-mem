@@ -21,14 +21,14 @@ export interface RetireTempFilesOptions {
 /**
  * #1085: retire the `<file>.<pid>.<hex8>.tmp` files an interrupted writer leaves behind. Both `machine.json` and a
  * shard's `project.json` publish by linking a private temp file into place and unlinking it, so a writer that dies in
- * between leaves that file, and the later writer that finds the canonical file never looked at it. Only the exact
+ * between leaves that file, and the next writer that finds the canonical file never looked at it. Only the exact
  * pattern beside an existing canonical `file` is removed: the canonical file, a live writer's temp file and every
- * other name stay. Callers reach this on the found path of their own `read()`, so the canonical file already holds
- * the valid record and this never runs while the identity is being decided. A pid that no longer runs is gone; a live
- * one can be a reused pid, and the age bound answers for that. Returns how many files it retired.
+ * other name stay. A pid that no longer runs is gone; a live one can be a reused pid, and the age bound answers for
+ * that. Returns how many files it retired.
  *
- * `src/memory/shard.ts` reaches this through `require()` typed by the signature alone: a static import would join the
- * hook's eager closure (#729), and a `typeof import` of this module reads as a lazy import to test/coexistence.test.ts.
+ * The one caller is the work-list writer open (`src/memory/work-lists.ts`), which runs no earlier than the first
+ * work-list write and never on the hook path: `capture.ts` reads `machineId` and `ensureShardDescriptor` on every
+ * capture, so a sweep on their found paths would sit inside `HANDLER_MS`.
  */
 export function retireAbandonedTempFiles(file: string, options: RetireTempFilesOptions = {}): number {
   const limit = options.limit ?? TEMP_SCAN_LIMIT;
@@ -75,7 +75,7 @@ export function machineId(dir: string): Machine {
     return undefined;
   };
   const found = read();
-  if (found) { retireAbandonedTempFiles(file); return found; }
+  if (found) return found;
   // Hubs of several projects can start at once on a fresh home: each writes its own temp file and links it into place,
   // which fails if another got there first; then everyone reads the one identity that won.
   const id = randomBytes(8).toString("hex");
@@ -89,3 +89,4 @@ export function machineId(dir: string): Machine {
   if (!won) throw new Error(`${file} holds no valid machine id; remove it and a new one is made`);
   return won;
 }
+
