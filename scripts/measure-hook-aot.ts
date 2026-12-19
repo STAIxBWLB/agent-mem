@@ -243,7 +243,7 @@ function readMetrics(base: string): Metric[] {
 export async function captureRows(f: Fixture): Promise<Record<string, unknown>[]> {
   const { CaptureStore } = await import("../src/memory/capture.ts");
   try {
-    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
     try { return store.readPage({ project: f.project, limit: 256 }).rows as unknown as Record<string, unknown>[]; } finally { store.close(); }
   } catch (error) {
     if (/no such table: rows/i.test((error as Error)?.message ?? "")) return [];

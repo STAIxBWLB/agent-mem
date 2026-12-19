@@ -358,14 +358,16 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   };
   let timer: ReturnType<typeof setTimeout> | undefined, metadata: Awaited<ReturnType<typeof parentProject>> | undefined;
   try {
-    // Overlap native worker startup with the parent's metadata lookup, as for scans.
-    if (early || compiled) spawn();
     if (early) {
+      spawn();
       send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, backlog: true, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
     const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
-    metadata = await parentProject(options, base, workDeadline);
+    // Start cold Git reads before competing for CPU with the worker. Reap even if spawn fails.
+    const lookup = parentProject(options, base, workDeadline);
+    try { if (compiled && !early) spawn(); }
+    finally { metadata = await lookup; }
     result.rssKB = metadata.usage.rssKB; result.rawRssKB = metadata.usage.rawRssKB; result.rssSources = combineRssSources(metadata.usage.rssSources);
     if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return result;
     if (!owned) spawn();

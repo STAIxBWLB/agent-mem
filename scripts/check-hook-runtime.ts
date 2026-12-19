@@ -180,16 +180,20 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const metrics = join(f.base, "metrics.jsonl");
         if (name === "gemini") ok(!existsSync(metrics));
         const metric = name === "gemini" ? {} : JSON.parse(readFileSync(metrics, "utf8").trim().split("\n").at(-1)!);
+        // A locked database is a failed observation. Preserve the failure and continue
+        // recording the matrix without reopening the store or repairing its schema.
+        const paths = homePaths(f.base);
+        const rows = await captureRows(f).then(values => values.map(comparableRow).sort(), () => null);
         const view = { exit: result.exitCode, signal: result.signalCode ?? null, stdout: maskVolatile(result.stdout.toString(), f.root),
-          stderr: maskVolatile(result.stderr.toString(), f.root), paths: homePaths(f.base),
-          spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows: (await captureRows(f)).map(comparableRow).sort() };
+          stderr: maskVolatile(result.stderr.toString(), f.root), paths,
+          spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows };
         log("host", { name, mode: name === "gemini" ? "no-metric" : metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
         return { view, metric };
       } finally { f.close(); }
     };
     const candidate = await take(home), reference = await take(jitHome), view = candidate.view;
     if (candidate.metric.hookRuntime !== (name === "gemini" ? undefined : capture ? "pair" : "parent") || reference.metric.hookRuntime ||
-        view.exit !== 0 || view.signal || view.stderr || view.spool !== 0 || view.rows.length !== (capture ? 2 : 1) ||
+        view.exit !== 0 || view.signal || view.stderr || view.spool !== 0 || !view.rows || view.rows.length !== (capture ? 2 : 1) ||
         (managed ? !view.stdout.includes("p3-work-marker") : !!view.stdout) ||
         (capture && !view.rows.some(row => row.includes("host fixture"))) ||
         JSON.stringify(view) !== JSON.stringify(reference.view)) problems.push(name);
