@@ -10,13 +10,17 @@
  "platforms": {
   "darwin-arm64": {
    "env": {
+    "kind": "env",
+    "root": "<root>",
+    "bun": "1.5.0",
     "platform": "darwin",
     "arch": "arm64",
-    "bun": "1.5.0",
-    "tmpdirEntries": 10113
+    "tmpdirEntries": 0
    },
    "aotCheck": [
     {
+     "kind": "aot-check",
+     "entryType": "package",
      "entry": "bin/amem.js",
      "exit": 0,
      "signal": null,
@@ -25,9 +29,6 @@
       "TS100058": 5,
       "TS100098": 14
      },
-     "files": 305,
-     "lines": 60150,
-     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
      "locations": [
       "src/memory/public-prune-witness.ts:36:100",
       "src/memory/purge-generation.ts:1014:52",
@@ -48,9 +49,15 @@
       "src/skills-install.ts:44:35",
       "src/skills-install.ts:92:93",
       "src/skills-install.ts:95:31"
-     ]
+     ],
+     "files": 305,
+     "lines": 60154,
+     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
+     "output": "src/memory/public-prune-witness.ts(36,100): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-generation.ts(1014,52): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(66,16): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(99,14): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/skills-install.ts(27,58): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(92,93): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(95,31): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(109,33): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\n             note  2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)\n✓ No type errors in 305 files, 60,154 lines, 85.5k lines/s"
     },
     {
+     "kind": "aot-check",
+     "entryType": "package",
      "entry": "src/session-brief-worker.ts",
      "exit": 0,
      "signal": null,
@@ -58,12 +65,66 @@
      "warnings": {
       "TS100058": 1
      },
-     "files": 178,
-     "lines": 33573,
-     "runTimeRegex": null,
      "locations": [
       "src/memory/sync-placement-format.ts:41:124"
-     ]
+     ],
+     "files": 178,
+     "lines": 33575,
+     "output": "src/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\n✓ No type errors in 178 files, 33,575 lines, 89.4k lines/s"
+    },
+    {
+     "kind": "aot-check",
+     "entryType": "stage",
+     "entry": "bin/amem.js",
+     "exit": 0,
+     "signal": null,
+     "errors": 0,
+     "warnings": {
+      "TS100058": 5,
+      "TS100098": 14
+     },
+     "locations": [
+      "src/memory/public-prune-witness.ts:36:100",
+      "src/memory/purge-generation.ts:1014:52",
+      "src/memory/purge-remote-git.ts:66:16",
+      "src/memory/purge-remote-git.ts:99:14",
+      "src/memory/sync-placement-format.ts:41:124",
+      "src/skills-install.ts:109:33",
+      "src/skills-install.ts:27:58",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:92:93",
+      "src/skills-install.ts:95:31"
+     ],
+     "files": 305,
+     "lines": 60152,
+     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
+     "output": "src/memory/public-prune-witness.ts(36,100): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-generation.ts(1014,52): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(66,16): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(99,14): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/skills-install.ts(27,58): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(92,93): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(95,31): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(109,33): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\n             note  2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)\n✓ No type errors in 305 files, 60,152 lines, 92.8k lines/s"
+    },
+    {
+     "kind": "aot-check",
+     "entryType": "stage",
+     "entry": "src/session-brief-worker.ts",
+     "exit": 0,
+     "signal": null,
+     "errors": 0,
+     "warnings": {
+      "TS100058": 1
+     },
+     "locations": [
+      "src/memory/sync-placement-format.ts:41:124"
+     ],
+     "files": 178,
+     "lines": 33575,
+     "output": "src/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\n✓ No type errors in 178 files, 33,575 lines, 95.4k lines/s"
     }
    ],
    "stage": {
@@ -73,109 +134,430 @@
     "hook": {
      "file": "<stage>/dist/amem-hook",
      "bytes": 75198946,
-     "buildMs": 693,
-     "buildId": "b67c8002974b90f293e8a48ed6c44887",
+     "buildMs": 725,
+     "buildId": "415fcde4d6d3c7767e3dd4aa8ebdbf32",
      "bundleModules": 305,
-     "checkedLines": 60150,
-     "output": "[68ms]  bundle  305 modules\n   [91ms]   check  60,150 lines\n  [517ms] compile  <stage>/dist/amem-hook  75.2 MB  88.8k lines/s\n         build id  b67c8002974b90f293e8a48ed6c44887"
+     "checkedLines": 60152,
+     "output": "[70ms]  bundle  305 modules\n   [97ms]   check  60,152 lines\n  [537ms] compile  <stage>/dist/amem-hook  75.2 MB  85.3k lines/s\n         build id  415fcde4d6d3c7767e3dd4aa8ebdbf32"
     },
     "worker": {
      "file": "<stage>/dist/amem-worker",
      "bytes": 64003810,
-     "buildMs": 354,
-     "buildId": "e2486b844f7557819b70f144c3364068",
+     "buildMs": 401,
+     "buildId": "e4bccffbb3250f4af808afcf45ebf1c5",
      "bundleModules": 178,
-     "checkedLines": 33573,
-     "output": "[68ms]  bundle  178 modules\n   [45ms]   check  33,573 lines\n  [227ms] compile  <stage>/dist/amem-worker  64.0 MB  98.3k lines/s\n         build id  e2486b844f7557819b70f144c3364068"
+     "checkedLines": 33575,
+     "output": "[70ms]  bundle  178 modules\n   [51ms]   check  33,575 lines\n  [265ms] compile  <stage>/dist/amem-worker  64.0 MB  86.7k lines/s\n         build id  e4bccffbb3250f4af808afcf45ebf1c5"
     }
    },
+   "flagProbe": [
+    {
+     "kind": "flag-probe",
+     "probe": "exec-argv",
+     "question": "does --compile-exec-argv put --smol into process.execArgv, the list bin/amem.js's re-exec guard reads?",
+     "tree": "stage copy, no patch",
+     "patches": [],
+     "flags": [
+      "--compile-exec-argv=--smol"
+     ],
+     "entry": "probe/exec-argv.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 53287522
+     },
+     "observed": {
+      "withFlag": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 53287522
+       },
+       "run": {
+        "exit": 0,
+        "signal": null,
+        "printed": {
+         "execArgv": [
+          "--smol"
+         ]
+        },
+        "stderr": "",
+        "execArgv": [
+         "--smol"
+        ]
+       }
+      },
+      "withoutFlag": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 53287522
+       },
+       "run": {
+        "exit": 0,
+        "signal": null,
+        "printed": {
+         "execArgv": []
+        },
+        "stderr": "",
+        "execArgv": []
+       }
+      }
+     },
+     "verdict": "confirmed",
+     "note": "with the flag the guard is already satisfied and the binary keeps its own pid and stdio; without it execArgv is empty, so the guard would execve into a missing interpreter path"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "release-read",
+     "question": "does a vanilla compiled bin/amem.js read its own release without --asset package.json, i.e. from the build rather than from a file beside it?",
+     "tree": "second stage copy, no patch",
+     "patches": [],
+     "flags": [],
+     "entry": "bin/amem.js",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 75198946
+     },
+     "observed": {
+      "buildVersion": "0.63.0",
+      "onDiskAfterEdit": "0.64.0",
+      "beforeEdit": {
+       "exit": 0,
+       "printed": "0.63.0"
+      },
+      "afterEdit": {
+       "exit": 0,
+       "printed": "0.63.0"
+      }
+     },
+     "verdict": "confirmed",
+     "note": "one binary, two launches, and the only change between them is the package.json on disk: a build that read beside the executable would report the edited version, so reporting its own is what keeps every recorded format floor working"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "release-floor",
+     "question": "does the compiled pair read the release a capture floor compares against, so a floor at that release drains and the next release up refuses?",
+     "tree": "stage copy, both patches",
+     "patches": [
+      1,
+      2
+     ],
+     "flags": [],
+     "entry": "src/session-brief-worker.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 64003810
+     },
+     "observed": {
+      "floorAtVersion": "0.63.0",
+      "floorAboveVersion": "0.64.0",
+      "hook": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 75198946
+       }
+      },
+      "workerAtVersion": {
+       "attempt": 1,
+       "floor": "0.63.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerAboveVersion": {
+       "attempt": 1,
+       "floor": "0.64.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 1,
+       "drained": 0,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerWithoutFloor": {
+       "attempt": 1,
+       "floor": null,
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      }
+     },
+     "verdict": "confirmed",
+     "note": "the floor file is the only difference between the three calls, and the version it names is the only difference between two of them, so this separates the release the compiled worker reads from every other patch; neither stage patch touches the release read, so this is that read unpatched"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "asset-package-json",
+     "question": "does --asset package.json change what the compiled pair reads for a capture floor, on the same tree and the same calls without the flag?",
+     "tree": "stage copy, both patches",
+     "patches": [
+      1,
+      2
+     ],
+     "flags": [
+      "--asset",
+      "package.json"
+     ],
+     "entry": "src/session-brief-worker.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 64003810
+     },
+     "observed": {
+      "hook": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 75198946
+       }
+      },
+      "workerAtVersion": {
+       "attempt": 1,
+       "floor": "0.63.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerAboveVersion": {
+       "attempt": 1,
+       "floor": "0.64.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 1,
+       "drained": 0,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerWithoutFloor": {
+       "attempt": 1,
+       "floor": null,
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "withoutFlag": {
+       "workerAtVersion": {
+        "attempt": 1,
+        "floor": "0.63.0",
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 0,
+        "drained": 1,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       },
+       "workerAboveVersion": {
+        "attempt": 1,
+        "floor": "0.64.0",
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 1,
+        "drained": 0,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       },
+       "workerWithoutFloor": {
+        "attempt": 1,
+        "floor": null,
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 0,
+        "drained": 1,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       }
+      }
+     },
+     "verdict": "confirmed",
+     "note": "both builds carry the flag and every other build input is the patched tree probe 3 already used, so identical rows say the flag neither supplies the release nor is needed to read it"
+    }
+   ],
    "equivalence": {
     "warmupRuns": 3,
     "stallRetakes": 2,
     "warmupRecords": 36,
-    "stallRecords": 0,
+    "stallRecords": 1,
     "calls": 36,
     "verdicts": [
      {
+      "kind": "equivalence-verdict",
       "event": "PreToolUse",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PreToolUse",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PostToolUse",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PostToolUse",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "UserPromptSubmit",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "UserPromptSubmit",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "SessionStart",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "SessionStart",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      }
     ]
    },
    "deadline": [
     {
+     "kind": "deadline",
      "arm": "jit",
      "exit": 0,
      "hookExit": "exit",
      "signal": null,
-     "wallMs": 122.25,
+     "wallMs": 123.13,
      "stopped": [
-      78019
+      44720
      ],
      "workerPattern": "<root>/src/session-brief-worker.ts",
      "command": "<bun> --smol <root>/src/session-brief-worker.ts",
      "survivorsAfterExit": 0,
+     "metric": {
+      "at": "2026-12-19T11:59:52.210Z",
+      "kind": "hook",
+      "transcriptTiming": {
+       "metricSampleAtMs": 114.069292,
+       "killAtMs": 113.206333,
+       "boundedWaitReturnAtMs": 113.382792,
+       "workerExitObserved": 1,
+       "tail": {
+        "workerAccounting": {
+         "startAtMs": 113.402292,
+         "endAtMs": 113.509625,
+         "userCpuUs": 95,
+         "systemCpuUs": 7
+        },
+        "captureReturn": {
+         "startAtMs": 113.515167,
+         "endAtMs": 113.529042,
+         "userCpuUs": 13,
+         "systemCpuUs": 1
+        },
+        "recordIdentity": {
+         "startAtMs": 113.531167,
+         "endAtMs": 113.691792,
+         "userCpuUs": 139,
+         "systemCpuUs": 22
+        },
+        "stdinCancel": {
+         "startAtMs": 113.710792,
+         "endAtMs": 113.739458,
+         "userCpuUs": 28,
+         "systemCpuUs": 1
+        },
+        "recordVariant": {
+         "startAtMs": 113.741125,
+         "endAtMs": 114.043583,
+         "userCpuUs": 171,
+         "systemCpuUs": 132
+        },
+        "selfRss": {
+         "startAtMs": 114.046875,
+         "endAtMs": 114.067375,
+         "userCpuUs": 17,
+         "systemCpuUs": 4
+        }
+       }
+      },
+      "wallMs": 114.082364265625,
+      "recordInstructionBytes": 0,
+      "recordInstructionEstimatedTokens": 0,
+      "rssMB": 44.75,
+      "rssSources": {
+       "vmhwm": 0,
+       "vmpeakBound": 0,
+       "platformRusage": 4,
+       "rawFallback": 0,
+       "unavailable": 0
+      },
+      "rssScope": "owned-images",
+      "rawRssMB": 44.75,
+      "transcriptStopReason": "deadline",
+      "drainSkipped": 1
+     },
      "spoolAfter": 5,
+     "recoveryCalls": 1,
      "recoveredRows": 7,
      "recoveredBacklog": 4,
      "spoolAfterRecovery": 0,
@@ -192,18 +574,83 @@
      }
     },
     {
+     "kind": "deadline",
      "arm": "compiled",
      "exit": 0,
      "hookExit": "exit",
      "signal": null,
-     "wallMs": 121.98,
+     "wallMs": 123.51,
      "stopped": [
-      78129
+      44873
      ],
      "workerPattern": "<stage>/dist/amem-worker",
      "command": "<stage>/dist/amem-worker",
      "survivorsAfterExit": 0,
+     "metric": {
+      "at": "2026-12-19T11:59:52.518Z",
+      "kind": "hook",
+      "transcriptTiming": {
+       "metricSampleAtMs": 113.728583,
+       "killAtMs": 113.243875,
+       "boundedWaitReturnAtMs": 113.381333,
+       "workerExitObserved": 1,
+       "tail": {
+        "workerAccounting": {
+         "startAtMs": 113.386,
+         "endAtMs": 113.424791,
+         "userCpuUs": 21,
+         "systemCpuUs": 6
+        },
+        "captureReturn": {
+         "startAtMs": 113.4325,
+         "endAtMs": 113.4475,
+         "userCpuUs": 11,
+         "systemCpuUs": 4
+        },
+        "recordIdentity": {
+         "startAtMs": 113.448833,
+         "endAtMs": 113.516416,
+         "userCpuUs": 44,
+         "systemCpuUs": 23
+        },
+        "stdinCancel": {
+         "startAtMs": 113.519375,
+         "endAtMs": 113.522291,
+         "userCpuUs": 3,
+         "systemCpuUs": 0
+        },
+        "recordVariant": {
+         "startAtMs": 113.523,
+         "endAtMs": 113.709958,
+         "userCpuUs": 85,
+         "systemCpuUs": 102
+        },
+        "selfRss": {
+         "startAtMs": 113.711958,
+         "endAtMs": 113.727583,
+         "userCpuUs": 10,
+         "systemCpuUs": 5
+        }
+       }
+      },
+      "wallMs": 113.7476113125,
+      "recordInstructionBytes": 0,
+      "recordInstructionEstimatedTokens": 0,
+      "rssMB": 26.109375,
+      "rssSources": {
+       "vmhwm": 0,
+       "vmpeakBound": 0,
+       "platformRusage": 4,
+       "rawFallback": 0,
+       "unavailable": 0
+      },
+      "rssScope": "owned-images",
+      "rawRssMB": 26.109375,
+      "transcriptStopReason": "deadline",
+      "drainSkipped": 1
+     },
      "spoolAfter": 5,
+     "recoveryCalls": 1,
      "recoveredRows": 7,
      "recoveredBacklog": 4,
      "spoolAfterRecovery": 0,
@@ -230,8 +677,31 @@
      "hookEnv": [],
      "platform": "darwin",
      "bun": "1.5.0",
-     "tmpdirEntries": 10115,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 24,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -242,123 +712,17 @@
         "--smol",
         "<root>/bin/amem.js"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 75.53,
-       "outerWallP95": 86.75,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 66.34,
-       "rssP95": 67.69,
-       "rawRssP50": 66.34,
-       "rawRssP95": 67.69,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 75.53,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "jit",
-       "hookExec": [
-        "<bun>",
-        "--smol",
-        "<root>/bin/amem.js"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 104.64,
-       "outerWallP95": 120.01,
+       "outerWallP50": 90.35,
+       "outerWallP95": 97.43,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -371,15 +735,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 83.8,
-       "rssP95": 86.77,
-       "rawRssP50": 83.8,
-       "rawRssP95": 86.77,
+       "rssP50": 70.33,
+       "rssP95": 71.13,
+       "rawRssP50": 70.33,
+       "rawRssP95": 71.14,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -442,7 +808,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 104.64,
+       "unattributedP50": 90.35,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -457,14 +823,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 76.83,
-       "outerWallP95": 97.36,
+       "outerWallP50": 89.64,
+       "outerWallP95": 98.42,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -477,15 +843,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 66.8,
-       "rssP95": 69.23,
-       "rawRssP50": 66.8,
-       "rawRssP95": 69.23,
+       "rssP50": 70.25,
+       "rssP95": 71.36,
+       "rawRssP50": 70.25,
+       "rawRssP95": 71.36,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -548,7 +916,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 76.83,
+       "unattributedP50": 89.64,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -560,17 +928,17 @@
         "--smol",
         "<root>/bin/amem.js"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 103.34,
-       "outerWallP95": 112.83,
+       "outerWallP50": 88.24,
+       "outerWallP95": 94.49,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -583,15 +951,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 83.81,
-       "rssP95": 85.22,
-       "rawRssP50": 83.81,
-       "rawRssP95": 85.22,
+       "rssP50": 69.88,
+       "rssP95": 71.45,
+       "rawRssP50": 69.89,
+       "rawRssP95": 71.45,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -654,7 +1024,223 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 103.34,
+       "unattributedP50": 88.24,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "jit",
+       "hookExec": [
+        "<bun>",
+        "--smol",
+        "<root>/bin/amem.js"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 87.83,
+       "outerWallP95": 102.66,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 53,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 70.38,
+       "rssP95": 71.52,
+       "rawRssP50": 70.38,
+       "rawRssP95": 71.52,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 87.83,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "jit",
+       "hookExec": [
+        "<bun>",
+        "--smol",
+        "<root>/bin/amem.js"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 89.22,
+       "outerWallP95": 108.45,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 53,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 70.17,
+       "rssP95": 71.31,
+       "rawRssP50": 70.17,
+       "rawRssP95": 71.31,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 89.22,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -669,14 +1255,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 75.63,
-       "outerWallP95": 82.76,
+       "outerWallP50": 88.27,
+       "outerWallP95": 96.68,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -689,15 +1275,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 66.19,
-       "rssP95": 68.06,
-       "rawRssP50": 66.19,
-       "rawRssP95": 68.06,
+       "rssP50": 70.52,
+       "rssP95": 72.03,
+       "rawRssP50": 70.52,
+       "rawRssP95": 72.03,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -760,117 +1348,14 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 75.63,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "jit",
-       "hookExec": [
-        "<bun>",
-        "--smol",
-        "<root>/bin/amem.js"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 105.19,
-       "outerWallP95": 113.45,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 83.39,
-       "rssP95": 85.75,
-       "rawRssP50": 83.39,
-       "rawRssP95": 85.75,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 105.19,
+       "unattributedP50": 88.27,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": null,
+     "mismatchCount": 0,
+     "mismatchRows": []
     },
     "compiled-hook+jit-worker": {
      "hookExec": [
@@ -881,8 +1366,31 @@
      ],
      "platform": "darwin",
      "bun": "1.5.0",
-     "tmpdirEntries": 10114,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 24,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -891,121 +1399,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 58.51,
-       "outerWallP95": 66.63,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 52.92,
-       "rssP95": 53.63,
-       "rawRssP50": 52.92,
-       "rawRssP95": 53.63,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 58.51,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled-hook+jit-worker",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 84.01,
-       "outerWallP95": 87.43,
+       "outerWallP50": 74.88,
+       "outerWallP95": 82.63,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -1018,15 +1422,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 69.14,
-       "rssP95": 69.97,
-       "rawRssP50": 69.14,
-       "rawRssP95": 69.97,
+       "rssP50": 61.16,
+       "rssP95": 62.44,
+       "rawRssP50": 61.16,
+       "rawRssP95": 62.44,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1089,7 +1495,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 84.01,
+       "unattributedP50": 74.88,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1102,14 +1508,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 56.27,
-       "outerWallP95": 59.52,
+       "outerWallP50": 72.95,
+       "outerWallP95": 76.56,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -1122,15 +1528,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 52.66,
-       "rssP95": 53.41,
-       "rawRssP50": 52.66,
-       "rawRssP95": 53.41,
+       "rssP50": 61.17,
+       "rssP95": 61.83,
+       "rawRssP50": 61.17,
+       "rawRssP95": 61.83,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1193,7 +1601,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 56.27,
+       "unattributedP50": 72.95,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1203,17 +1611,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 84.52,
-       "outerWallP95": 90.66,
+       "outerWallP50": 71.87,
+       "outerWallP95": 77.05,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -1226,15 +1634,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 69.33,
-       "rssP95": 70.36,
-       "rawRssP50": 69.33,
-       "rawRssP95": 70.36,
+       "rssP50": 60.94,
+       "rssP95": 61.84,
+       "rawRssP50": 60.94,
+       "rawRssP95": 61.84,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1297,7 +1707,219 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 84.52,
+       "unattributedP50": 71.87,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled-hook+jit-worker",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 73.18,
+       "outerWallP95": 84.04,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 27,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 61.08,
+       "rssP95": 62.13,
+       "rawRssP50": 61.08,
+       "rawRssP95": 62.13,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 73.18,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled-hook+jit-worker",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 74.57,
+       "outerWallP95": 96.63,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 27,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 61.17,
+       "rssP95": 62.3,
+       "rawRssP50": 61.17,
+       "rawRssP95": 62.3,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 74.57,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1310,14 +1932,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 56.51,
-       "outerWallP95": 65.26,
+       "outerWallP50": 73.53,
+       "outerWallP95": 94.74,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -1330,15 +1952,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 52.38,
-       "rssP95": 53.41,
-       "rawRssP50": 52.38,
-       "rawRssP95": 53.41,
+       "rssP50": 61.16,
+       "rssP95": 61.86,
+       "rawRssP50": 61.16,
+       "rawRssP95": 61.86,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1401,115 +2025,21 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 56.51,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled-hook+jit-worker",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 83.6,
-       "outerWallP95": 100,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 69.31,
-       "rssP95": 70.13,
-       "rawRssP50": 69.31,
-       "rawRssP95": 70.13,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 83.6,
+       "unattributedP50": 73.53,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": {
+      "kind": "equivalence",
+      "calls": 90,
+      "equal": 90,
+      "differing": 0,
+      "incomplete": 0,
+      "gate": "pass"
+     },
+     "mismatchCount": 0,
+     "mismatchRows": []
     },
     "compiled": {
      "hookExec": [
@@ -1520,8 +2050,31 @@
      ],
      "platform": "darwin",
      "bun": "1.5.0",
-     "tmpdirEntries": 10114,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 24,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -1530,121 +2083,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 29.49,
-       "outerWallP95": 32.14,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 33.48,
-       "rssP95": 33.53,
-       "rawRssP50": 33.48,
-       "rawRssP95": 33.53,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 29.49,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 56.08,
-       "outerWallP95": 59.57,
+       "outerWallP50": 61.1,
+       "outerWallP95": 65.05,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -1657,15 +2106,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 50.3,
-       "rssP95": 50.34,
-       "rawRssP50": 50.3,
-       "rawRssP95": 50.34,
+       "rssP50": 50.5,
+       "rssP95": 50.55,
+       "rawRssP50": 50.5,
+       "rawRssP95": 50.55,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1728,7 +2179,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 56.08,
+       "unattributedP50": 61.1,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1741,14 +2192,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 32.75,
-       "outerWallP95": 40.16,
+       "outerWallP50": 58.28,
+       "outerWallP95": 78,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -1761,15 +2212,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 33.48,
-       "rssP95": 33.53,
-       "rawRssP50": 33.48,
-       "rawRssP95": 33.53,
+       "rssP50": 50.5,
+       "rssP95": 50.64,
+       "rawRssP50": 50.5,
+       "rawRssP95": 50.64,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1832,7 +2285,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 32.75,
+       "unattributedP50": 58.28,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1842,17 +2295,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 64.09,
-       "outerWallP95": 72.02,
+       "outerWallP50": 59.95,
+       "outerWallP95": 65.74,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -1865,15 +2318,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 50.31,
-       "rssP95": 50.38,
-       "rawRssP50": 50.31,
-       "rawRssP95": 50.38,
+       "rssP50": 50.5,
+       "rssP95": 50.56,
+       "rawRssP50": 50.5,
+       "rawRssP95": 50.56,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -1936,7 +2391,219 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 64.09,
+       "unattributedP50": 59.95,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 59.28,
+       "outerWallP95": 64.96,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 0,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 50.48,
+       "rssP95": 50.56,
+       "rawRssP50": 50.48,
+       "rawRssP95": 50.56,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 59.28,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 58.25,
+       "outerWallP95": 64.76,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 0,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 50.48,
+       "rssP95": 50.55,
+       "rawRssP50": 50.48,
+       "rawRssP95": 50.55,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 58.25,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -1949,14 +2616,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 30.12,
-       "outerWallP95": 37.77,
+       "outerWallP50": 61.29,
+       "outerWallP95": 67.49,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -1969,15 +2636,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 33.48,
-       "rssP95": 33.5,
-       "rawRssP50": 33.48,
-       "rawRssP95": 33.5,
+       "rssP50": 50.5,
+       "rssP95": 50.58,
+       "rawRssP50": 50.5,
+       "rawRssP95": 50.58,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -2040,127 +2709,37 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 30.12,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 56.71,
-       "outerWallP95": 65.28,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 50.28,
-       "rssP95": 50.33,
-       "rawRssP50": 50.28,
-       "rawRssP95": 50.33,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 56.71,
+       "unattributedP50": 61.29,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": {
+      "kind": "equivalence",
+      "calls": 90,
+      "equal": 90,
+      "differing": 0,
+      "incomplete": 0,
+      "gate": "pass"
+     },
+     "mismatchCount": 0,
+     "mismatchRows": []
     }
    }
   },
   "linux-x64": {
    "env": {
+    "kind": "env",
+    "root": "<root>",
+    "bun": "1.5.0",
     "platform": "linux",
     "arch": "x64",
-    "bun": "1.5.0",
-    "tmpdirEntries": 2
+    "tmpdirEntries": 0
    },
    "aotCheck": [
     {
+     "kind": "aot-check",
+     "entryType": "package",
      "entry": "bin/amem.js",
      "exit": 0,
      "signal": null,
@@ -2169,9 +2748,6 @@
       "TS100058": 5,
       "TS100098": 14
      },
-     "files": 305,
-     "lines": 60150,
-     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
      "locations": [
       "src/memory/public-prune-witness.ts:36:100",
       "src/memory/purge-generation.ts:1014:52",
@@ -2192,9 +2768,15 @@
       "src/skills-install.ts:44:35",
       "src/skills-install.ts:92:93",
       "src/skills-install.ts:95:31"
-     ]
+     ],
+     "files": 305,
+     "lines": 60154,
+     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
+     "output": "src/memory/public-prune-witness.ts(36,100): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-generation.ts(1014,52): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(66,16): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(99,14): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/skills-install.ts(27,58): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(92,93): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(95,31): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(109,33): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\n             note  2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)\n✓ No type errors in 305 files, 60,154 lines, 53.1k lines/s"
     },
     {
+     "kind": "aot-check",
+     "entryType": "package",
      "entry": "src/session-brief-worker.ts",
      "exit": 0,
      "signal": null,
@@ -2202,12 +2784,66 @@
      "warnings": {
       "TS100058": 1
      },
-     "files": 178,
-     "lines": 33573,
-     "runTimeRegex": null,
      "locations": [
       "src/memory/sync-placement-format.ts:41:124"
-     ]
+     ],
+     "files": 178,
+     "lines": 33575,
+     "output": "src/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\n✓ No type errors in 178 files, 33,575 lines, 56.9k lines/s"
+    },
+    {
+     "kind": "aot-check",
+     "entryType": "stage",
+     "entry": "bin/amem.js",
+     "exit": 0,
+     "signal": null,
+     "errors": 0,
+     "warnings": {
+      "TS100058": 5,
+      "TS100098": 14
+     },
+     "locations": [
+      "src/memory/public-prune-witness.ts:36:100",
+      "src/memory/purge-generation.ts:1014:52",
+      "src/memory/purge-remote-git.ts:66:16",
+      "src/memory/purge-remote-git.ts:99:14",
+      "src/memory/sync-placement-format.ts:41:124",
+      "src/skills-install.ts:109:33",
+      "src/skills-install.ts:27:58",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:34:33",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:44:35",
+      "src/skills-install.ts:92:93",
+      "src/skills-install.ts:95:31"
+     ],
+     "files": 305,
+     "lines": 60152,
+     "runTimeRegex": "2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)",
+     "output": "src/memory/public-prune-witness.ts(36,100): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-generation.ts(1014,52): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(66,16): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/purge-remote-git.ts(99,14): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\nsrc/skills-install.ts(27,58): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(34,33): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-ops\", but the executable has no file at that path. Embed it with --asset skills/amem-ops\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-recall\", but the executable has no file at that path. Embed it with --asset skills/amem-recall\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-remember\", but the executable has no file at that path. Embed it with --asset skills/amem-remember\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-review\", but the executable has no file at that path. Embed it with --asset skills/amem-review\nsrc/skills-install.ts(44,35): warning TS100098: This reads \"skills/amem-status\", but the executable has no file at that path. Embed it with --asset skills/amem-status\nsrc/skills-install.ts(92,93): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(95,31): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\nsrc/skills-install.ts(109,33): warning TS100098: This reads \"skills/_shared/amem-adapter.md\", but the executable has no file at that path. Embed it with --asset skills/_shared/amem-adapter.md\n             note  2 regular expressions in @staix/mcp-stdio are compiled at run time (--explain lists them)\n✓ No type errors in 305 files, 60,152 lines, 52.3k lines/s"
+    },
+    {
+     "kind": "aot-check",
+     "entryType": "stage",
+     "entry": "src/session-brief-worker.ts",
+     "exit": 0,
+     "signal": null,
+     "errors": 0,
+     "warnings": {
+      "TS100058": 1
+     },
+     "locations": [
+      "src/memory/sync-placement-format.ts:41:124"
+     ],
+     "files": 178,
+     "lines": 33575,
+     "output": "src/memory/sync-placement-format.ts(41,124): warning TS100058: the pattern of this regular expression isn't a constant, so it may be compiled when the program runs\n✓ No type errors in 178 files, 33,575 lines, 57.8k lines/s"
     }
    ],
    "stage": {
@@ -2217,22 +2853,270 @@
     "hook": {
      "file": "<stage>/dist/amem-hook",
      "bytes": 91347920,
-     "buildMs": 1135,
-     "buildId": "787296c534fa949535008d8f2ff1af5b",
+     "buildMs": 1180,
+     "buildId": "3fc976fd535b800db4a3523dbd977d83",
      "bundleModules": 305,
-     "checkedLines": 60150,
-     "output": "[94ms]  bundle  305 modules\n  [161ms]   check  60,150 lines\n  [857ms] compile  <stage>/dist/amem-hook  91.3 MB  54.0k lines/s\n         build id  787296c534fa949535008d8f2ff1af5b"
+     "checkedLines": 60152,
+     "output": "[96ms]  bundle  305 modules\n  [164ms]   check  60,152 lines\n  [896ms] compile  <stage>/dist/amem-hook  91.3 MB  51.9k lines/s\n         build id  3fc976fd535b800db4a3523dbd977d83"
     },
     "worker": {
      "file": "<stage>/dist/amem-worker",
-     "bytes": 81009616,
-     "buildMs": 598,
-     "buildId": "1aca07ee708c0e617e5ab49f8590c5cf",
+     "bytes": 81026000,
+     "buildMs": 614,
+     "buildId": "59e93e65d8aaa8fd32308a829f583871",
      "bundleModules": 178,
-     "checkedLines": 33573,
-     "output": "[90ms]  bundle  178 modules\n   [95ms]   check  33,573 lines\n  [398ms] compile  <stage>/dist/amem-worker  81.0 MB  57.5k lines/s\n         build id  1aca07ee708c0e617e5ab49f8590c5cf"
+     "checkedLines": 33575,
+     "output": "[90ms]  bundle  178 modules\n   [91ms]   check  33,575 lines\n  [418ms] compile  <stage>/dist/amem-worker  81.0 MB  55.9k lines/s\n         build id  59e93e65d8aaa8fd32308a829f583871"
     }
    },
+   "flagProbe": [
+    {
+     "kind": "flag-probe",
+     "probe": "exec-argv",
+     "question": "does --compile-exec-argv put --smol into process.execArgv, the list bin/amem.js's re-exec guard reads?",
+     "tree": "stage copy, no patch",
+     "patches": [],
+     "flags": [
+      "--compile-exec-argv=--smol"
+     ],
+     "entry": "probe/exec-argv.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 70385040
+     },
+     "observed": {
+      "withFlag": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 70385040
+       },
+       "run": {
+        "exit": 0,
+        "signal": null,
+        "printed": {
+         "execArgv": [
+          "--smol"
+         ]
+        },
+        "stderr": "",
+        "execArgv": [
+         "--smol"
+        ]
+       }
+      },
+      "withoutFlag": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 70385040
+       },
+       "run": {
+        "exit": 0,
+        "signal": null,
+        "printed": {
+         "execArgv": []
+        },
+        "stderr": "",
+        "execArgv": []
+       }
+      }
+     },
+     "verdict": "confirmed",
+     "note": "with the flag the guard is already satisfied and the binary keeps its own pid and stdio; without it execArgv is empty, so the guard would execve into a missing interpreter path"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "release-read",
+     "question": "does a vanilla compiled bin/amem.js read its own release without --asset package.json, i.e. from the build rather than from a file beside it?",
+     "tree": "second stage copy, no patch",
+     "patches": [],
+     "flags": [],
+     "entry": "bin/amem.js",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 91347920
+     },
+     "observed": {
+      "buildVersion": "0.63.0",
+      "onDiskAfterEdit": "0.64.0",
+      "beforeEdit": {
+       "exit": 0,
+       "printed": "0.63.0"
+      },
+      "afterEdit": {
+       "exit": 0,
+       "printed": "0.63.0"
+      }
+     },
+     "verdict": "confirmed",
+     "note": "one binary, two launches, and the only change between them is the package.json on disk: a build that read beside the executable would report the edited version, so reporting its own is what keeps every recorded format floor working"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "release-floor",
+     "question": "does the compiled pair read the release a capture floor compares against, so a floor at that release drains and the next release up refuses?",
+     "tree": "stage copy, both patches",
+     "patches": [
+      1,
+      2
+     ],
+     "flags": [],
+     "entry": "src/session-brief-worker.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 81026000
+     },
+     "observed": {
+      "floorAtVersion": "0.63.0",
+      "floorAboveVersion": "0.64.0",
+      "hook": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 91347920
+       }
+      },
+      "workerAtVersion": {
+       "attempt": 1,
+       "floor": "0.63.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerAboveVersion": {
+       "attempt": 1,
+       "floor": "0.64.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 1,
+       "drained": 0,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerWithoutFloor": {
+       "attempt": 1,
+       "floor": null,
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      }
+     },
+     "verdict": "confirmed",
+     "note": "the floor file is the only difference between the three calls, and the version it names is the only difference between two of them, so this separates the release the compiled worker reads from every other patch; neither stage patch touches the release read, so this is that read unpatched"
+    },
+    {
+     "kind": "flag-probe",
+     "probe": "asset-package-json",
+     "question": "does --asset package.json change what the compiled pair reads for a capture floor, on the same tree and the same calls without the flag?",
+     "tree": "stage copy, both patches",
+     "patches": [
+      1,
+      2
+     ],
+     "flags": [
+      "--asset",
+      "package.json"
+     ],
+     "entry": "src/session-brief-worker.ts",
+     "build": {
+      "exit": 0,
+      "signal": null,
+      "bytes": 81026000
+     },
+     "observed": {
+      "hook": {
+       "build": {
+        "exit": 0,
+        "signal": null,
+        "bytes": 91347920
+       }
+      },
+      "workerAtVersion": {
+       "attempt": 1,
+       "floor": "0.63.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerAboveVersion": {
+       "attempt": 1,
+       "floor": "0.64.0",
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 1,
+       "drained": 0,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "workerWithoutFloor": {
+       "attempt": 1,
+       "floor": null,
+       "exit": 0,
+       "signal": null,
+       "spoolAfter": 0,
+       "drained": 1,
+       "drainSkipped": null,
+       "captureDrops": null,
+       "stderr": ""
+      },
+      "withoutFlag": {
+       "workerAtVersion": {
+        "attempt": 1,
+        "floor": "0.63.0",
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 0,
+        "drained": 1,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       },
+       "workerAboveVersion": {
+        "attempt": 1,
+        "floor": "0.64.0",
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 1,
+        "drained": 0,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       },
+       "workerWithoutFloor": {
+        "attempt": 1,
+        "floor": null,
+        "exit": 0,
+        "signal": null,
+        "spoolAfter": 0,
+        "drained": 1,
+        "drainSkipped": null,
+        "captureDrops": null,
+        "stderr": ""
+       }
+      }
+     },
+     "verdict": "confirmed",
+     "note": "both builds carry the flag and every other build input is the patched tree probe 3 already used, so identical rows say the flag neither supplies the release nor is needed to read it"
+    }
+   ],
    "equivalence": {
     "warmupRuns": 3,
     "stallRetakes": 2,
@@ -2241,85 +3125,158 @@
     "calls": 36,
     "verdicts": [
      {
+      "kind": "equivalence-verdict",
       "event": "PreToolUse",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PreToolUse",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PostToolUse",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "PostToolUse",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "UserPromptSubmit",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "UserPromptSubmit",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "SessionStart",
       "reference": "jit",
       "arm": "compiled-hook+jit-worker",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      },
      {
+      "kind": "equivalence-verdict",
       "event": "SessionStart",
       "reference": "jit",
       "arm": "compiled",
       "equal": true,
-      "runs": 3,
-      "differing": []
+      "differing": [],
+      "runs": 3
      }
     ]
    },
    "deadline": [
     {
+     "kind": "deadline",
      "arm": "jit",
      "exit": 0,
      "hookExit": "exit",
      "signal": null,
-     "wallMs": 115.62,
+     "wallMs": 117.46,
      "stopped": [
-      2848
+      3213
      ],
      "workerPattern": "<root>/src/session-brief-worker.ts",
      "command": "<bun> --smol <root>/src/session-brief-worker.ts",
      "survivorsAfterExit": 0,
+     "metric": {
+      "at": "2026-12-19T12:17:27.221Z",
+      "kind": "hook",
+      "transcriptTiming": {
+       "metricSampleAtMs": 113.500866,
+       "killAtMs": 112.178873,
+       "boundedWaitReturnAtMs": 112.452896,
+       "workerExitObserved": 1,
+       "tail": {
+        "workerAccounting": {
+         "startAtMs": 112.480351,
+         "endAtMs": 112.655869,
+         "userCpuUs": 200,
+         "systemCpuUs": 0
+        },
+        "captureReturn": {
+         "startAtMs": 112.664376,
+         "endAtMs": 112.690335,
+         "userCpuUs": 39,
+         "systemCpuUs": 0
+        },
+        "recordIdentity": {
+         "startAtMs": 112.693091,
+         "endAtMs": 112.979224,
+         "userCpuUs": 0,
+         "systemCpuUs": 286
+        },
+        "stdinCancel": {
+         "startAtMs": 113.006307,
+         "endAtMs": 113.056465,
+         "userCpuUs": 0,
+         "systemCpuUs": 50
+        },
+        "recordVariant": {
+         "startAtMs": 113.058418,
+         "endAtMs": 113.433804,
+         "userCpuUs": 0,
+         "systemCpuUs": 377
+        },
+        "selfRss": {
+         "startAtMs": 113.438071,
+         "endAtMs": 113.497662,
+         "userCpuUs": 0,
+         "systemCpuUs": 60
+        }
+       }
+      },
+      "wallMs": 113.524478125,
+      "recordInstructionBytes": 0,
+      "recordInstructionEstimatedTokens": 0,
+      "rssMB": 43.74609375,
+      "rssSources": {
+       "vmhwm": 4,
+       "vmpeakBound": 0,
+       "platformRusage": 0,
+       "rawFallback": 0,
+       "unavailable": 0
+      },
+      "rssScope": "owned-images",
+      "rawRssMB": 127.6875,
+      "transcriptStopReason": "deadline",
+      "drainSkipped": 1
+     },
      "spoolAfter": 5,
+     "recoveryCalls": 1,
      "recoveredRows": 7,
      "recoveredBacklog": 4,
      "spoolAfterRecovery": 0,
@@ -2336,18 +3293,83 @@
      }
     },
     {
+     "kind": "deadline",
      "arm": "compiled",
      "exit": 0,
      "hookExit": "exit",
      "signal": null,
-     "wallMs": 114.2,
+     "wallMs": 115.98,
      "stopped": [
-      2901
+      3268
      ],
      "workerPattern": "<stage>/dist/amem-worker",
      "command": "<stage>/dist/amem-worker",
      "survivorsAfterExit": 0,
+     "metric": {
+      "at": "2026-12-19T12:17:27.540Z",
+      "kind": "hook",
+      "transcriptTiming": {
+       "metricSampleAtMs": 112.266961,
+       "killAtMs": 111.297289,
+       "boundedWaitReturnAtMs": 111.756933,
+       "workerExitObserved": 1,
+       "tail": {
+        "workerAccounting": {
+         "startAtMs": 111.766066,
+         "endAtMs": 111.83698,
+         "userCpuUs": 47,
+         "systemCpuUs": 32
+        },
+        "captureReturn": {
+         "startAtMs": 111.848974,
+         "endAtMs": 111.871995,
+         "userCpuUs": 13,
+         "systemCpuUs": 9
+        },
+        "recordIdentity": {
+         "startAtMs": 111.87366,
+         "endAtMs": 111.986189,
+         "userCpuUs": 75,
+         "systemCpuUs": 50
+        },
+        "stdinCancel": {
+         "startAtMs": 111.991763,
+         "endAtMs": 111.997612,
+         "userCpuUs": 3,
+         "systemCpuUs": 2
+        },
+        "recordVariant": {
+         "startAtMs": 111.998614,
+         "endAtMs": 112.211865,
+         "userCpuUs": 128,
+         "systemCpuUs": 85
+        },
+        "selfRss": {
+         "startAtMs": 112.213673,
+         "endAtMs": 112.265689,
+         "userCpuUs": 38,
+         "systemCpuUs": 14
+        }
+       }
+      },
+      "wallMs": 112.2990149375,
+      "recordInstructionBytes": 0,
+      "recordInstructionEstimatedTokens": 0,
+      "rssMB": 36.57421875,
+      "rssSources": {
+       "vmhwm": 4,
+       "vmpeakBound": 0,
+       "platformRusage": 0,
+       "rawFallback": 0,
+       "unavailable": 0
+      },
+      "rssScope": "owned-images",
+      "rawRssMB": 132.9375,
+      "transcriptStopReason": "deadline",
+      "drainSkipped": 1
+     },
      "spoolAfter": 5,
+     "recoveryCalls": 1,
      "recoveredRows": 7,
      "recoveredBacklog": 4,
      "spoolAfterRecovery": 0,
@@ -2374,8 +3396,31 @@
      "hookEnv": [],
      "platform": "linux",
      "bun": "1.5.0",
-     "tmpdirEntries": 6,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 23,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 53,
+       "series": 53
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -2386,123 +3431,17 @@
         "--smol",
         "<root>/bin/amem.js"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 97.16,
-       "outerWallP95": 100.39,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 77.31,
-       "rssP95": 78.12,
-       "rawRssP50": 59.5,
-       "rawRssP95": 61.25,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 97.16,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "jit",
-       "hookExec": [
-        "<bun>",
-        "--smol",
-        "<root>/bin/amem.js"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 107.59,
-       "outerWallP95": 110.83,
+       "outerWallP50": 101.04,
+       "outerWallP95": 106.61,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -2515,15 +3454,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 81.84,
-       "rssP95": 82.32,
-       "rawRssP50": 110.25,
+       "rssP50": 76.4,
+       "rssP95": 76.94,
+       "rawRssP50": 115.5,
        "rawRssP95": 115.5,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -2586,7 +3527,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 107.59,
+       "unattributedP50": 101.04,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -2601,14 +3542,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 97.22,
-       "outerWallP95": 104.72,
+       "outerWallP50": 98.97,
+       "outerWallP95": 102.77,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -2621,15 +3562,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 77.19,
-       "rssP95": 77.74,
-       "rawRssP50": 57.75,
-       "rawRssP95": 59.5,
+       "rssP50": 76.63,
+       "rssP95": 77.05,
+       "rawRssP50": 117.17,
+       "rawRssP95": 118.92,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -2692,7 +3635,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 97.22,
+       "unattributedP50": 98.97,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -2704,17 +3647,17 @@
         "--smol",
         "<root>/bin/amem.js"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 106.51,
-       "outerWallP95": 112.44,
+       "outerWallP50": 99.1,
+       "outerWallP95": 104.21,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -2727,15 +3670,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 81.73,
-       "rssP95": 82.98,
-       "rawRssP50": 110.25,
-       "rawRssP95": 119,
+       "rssP50": 76.78,
+       "rssP95": 77.21,
+       "rawRssP50": 117.17,
+       "rawRssP95": 122.42,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -2798,7 +3743,223 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 106.51,
+       "unattributedP50": 99.1,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "jit",
+       "hookExec": [
+        "<bun>",
+        "--smol",
+        "<root>/bin/amem.js"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 102.4,
+       "outerWallP95": 107.68,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 53,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 76.76,
+       "rssP95": 77.14,
+       "rawRssP50": 117.17,
+       "rawRssP95": 118.92,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 102.4,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "jit",
+       "hookExec": [
+        "<bun>",
+        "--smol",
+        "<root>/bin/amem.js"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 99.32,
+       "outerWallP95": 101.27,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 53,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 76.39,
+       "rssP95": 76.97,
+       "rawRssP50": 117.17,
+       "rawRssP95": 122.42,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 99.32,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -2813,14 +3974,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 90.2,
-       "outerWallP95": 95.07,
+       "outerWallP50": 98.69,
+       "outerWallP95": 106.28,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 53,
        "cwdEntries": [
         1
        ],
@@ -2833,15 +3994,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 77.07,
-       "rssP95": 77.73,
-       "rawRssP50": 59.49,
-       "rawRssP95": 61.24,
+       "rssP50": 76.66,
+       "rssP95": 76.94,
+       "rawRssP50": 113.67,
+       "rawRssP95": 117.17,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -2904,117 +4067,14 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 90.2,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "jit",
-       "hookExec": [
-        "<bun>",
-        "--smol",
-        "<root>/bin/amem.js"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 109.21,
-       "outerWallP95": 111.73,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 81.58,
-       "rssP95": 82.17,
-       "rawRssP50": 111.99,
-       "rawRssP95": 115.49,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 109.21,
+       "unattributedP50": 98.69,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": null,
+     "mismatchCount": 0,
+     "mismatchRows": []
     },
     "compiled-hook+jit-worker": {
      "hookExec": [
@@ -3025,8 +4085,31 @@
      ],
      "platform": "linux",
      "bun": "1.5.0",
-     "tmpdirEntries": 8,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 23,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 27,
+       "series": 27
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -3035,121 +4118,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 70.12,
-       "outerWallP95": 72.61,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 72.43,
-       "rssP95": 72.98,
-       "rawRssP50": 63,
-       "rawRssP95": 63,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 70.12,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled-hook+jit-worker",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 73.52,
-       "outerWallP95": 81.91,
+       "outerWallP50": 75.91,
+       "outerWallP95": 83.9,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -3162,15 +4141,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 76.77,
-       "rssP95": 77.41,
+       "rssP50": 73.59,
+       "rssP95": 73.91,
        "rawRssP50": 120.75,
-       "rawRssP95": 122.5,
+       "rawRssP95": 120.75,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3233,7 +4214,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 73.52,
+       "unattributedP50": 75.91,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -3246,14 +4227,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 63.81,
-       "outerWallP95": 68.67,
+       "outerWallP50": 76.11,
+       "outerWallP95": 83.72,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -3266,15 +4247,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 72.28,
-       "rssP95": 73.3,
-       "rawRssP50": 61.25,
-       "rawRssP95": 63,
+       "rssP50": 73.44,
+       "rssP95": 73.66,
+       "rawRssP50": 122.47,
+       "rawRssP95": 122.47,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3337,7 +4320,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 63.81,
+       "unattributedP50": 76.11,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -3347,17 +4330,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 72.35,
-       "outerWallP95": 77.07,
+       "outerWallP50": 74.41,
+       "outerWallP95": 81.32,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -3370,15 +4353,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 76.79,
-       "rssP95": 77.29,
-       "rawRssP50": 120.75,
-       "rawRssP95": 122.5,
+       "rssP50": 73.38,
+       "rssP95": 73.67,
+       "rawRssP50": 124.22,
+       "rawRssP95": 125.97,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3441,7 +4426,219 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 72.35,
+       "unattributedP50": 74.41,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled-hook+jit-worker",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 76.23,
+       "outerWallP95": 82.41,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 27,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 73.37,
+       "rssP95": 73.89,
+       "rawRssP50": 125.97,
+       "rawRssP95": 125.97,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 76.23,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled-hook+jit-worker",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 71.05,
+       "outerWallP95": 82.35,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 27,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 73.28,
+       "rssP95": 74,
+       "rawRssP50": 125.97,
+       "rawRssP95": 125.97,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 71.05,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -3454,14 +4651,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 69.12,
-       "outerWallP95": 74.1,
+       "outerWallP50": 73.74,
+       "outerWallP95": 79.34,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 27,
        "cwdEntries": [
         1
        ],
@@ -3474,15 +4671,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 72.36,
-       "rssP95": 72.99,
-       "rawRssP50": 64.75,
-       "rawRssP95": 66.5,
+       "rssP50": 73.2,
+       "rssP95": 73.78,
+       "rawRssP50": 125.97,
+       "rawRssP95": 125.97,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3545,115 +4744,21 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 69.12,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled-hook+jit-worker",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 80.86,
-       "outerWallP95": 85.68,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 76.61,
-       "rssP95": 77.55,
-       "rawRssP50": 122.5,
-       "rawRssP95": 122.5,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 80.86,
+       "unattributedP50": 73.74,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": {
+      "kind": "equivalence",
+      "calls": 90,
+      "equal": 90,
+      "differing": 0,
+      "incomplete": 0,
+      "gate": "pass"
+     },
+     "mismatchCount": 0,
+     "mismatchRows": []
     },
     "compiled": {
      "hookExec": [
@@ -3664,8 +4769,31 @@
      ],
      "platform": "linux",
      "bun": "1.5.0",
-     "tmpdirEntries": 10,
+     "tmpdirEntries": 0,
      "launchCwdEntries": 23,
+     "cacheStarts": [
+      {
+       "kind": "cache-start",
+       "event": "PreToolUse",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      },
+      {
+       "kind": "cache-start",
+       "event": "PostToolUse",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      },
+      {
+       "kind": "cache-start",
+       "event": "UserPromptSubmit",
+       "exit": 0,
+       "files": 0,
+       "series": 0
+      }
+     ],
      "samples": 90,
      "summaries": [
       {
@@ -3674,121 +4802,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PostToolUse",
-       "cache": "hit",
-       "runs": 15,
-       "outerWallP50": 45.55,
-       "outerWallP95": 49.98,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 62.53,
-       "rssP95": 62.71,
-       "rawRssP50": 61.25,
-       "rawRssP95": 61.25,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 45.55,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "PostToolUse",
+       "event": "PreToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 48.3,
-       "outerWallP95": 55.56,
+       "outerWallP50": 49.37,
+       "outerWallP95": 52.66,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -3801,15 +4825,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 66.98,
-       "rssP95": 67.18,
-       "rawRssP50": 119,
-       "rawRssP95": 119,
+       "rssP50": 67.38,
+       "rssP95": 67.57,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3872,7 +4898,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 48.3,
+       "unattributedP50": 49.37,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -3885,14 +4911,14 @@
        "event": "PreToolUse",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 41.27,
-       "outerWallP95": 44.7,
+       "outerWallP50": 48.95,
+       "outerWallP95": 55.41,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -3905,15 +4931,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 62.61,
-       "rssP95": 62.76,
-       "rawRssP50": 59.5,
-       "rawRssP95": 59.5,
+       "rssP50": 67.37,
+       "rssP95": 67.64,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -3976,7 +5004,7 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 41.27,
+       "unattributedP50": 48.95,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -3986,17 +5014,17 @@
        "hookExec": [
         "<stage>/dist/amem-hook"
        ],
-       "event": "PreToolUse",
+       "event": "PostToolUse",
        "cache": "miss",
        "runs": 15,
-       "outerWallP50": 45.31,
-       "outerWallP95": 50.47,
+       "outerWallP50": 52.1,
+       "outerWallP95": 57.11,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -4009,15 +5037,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 67.02,
-       "rssP95": 67.16,
-       "rawRssP50": 119,
-       "rawRssP95": 119,
+       "rssP50": 67.45,
+       "rssP95": 67.59,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -4080,7 +5110,219 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 45.31,
+       "unattributedP50": 52.1,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "PostToolUse",
+       "cache": "hit",
+       "runs": 15,
+       "outerWallP50": 56.28,
+       "outerWallP95": 58.91,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 0,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 67.46,
+       "rssP95": 67.63,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 56.28,
+       "unattributedShare": 100,
+       "quarterStages": []
+      },
+      {
+       "kind": "summary",
+       "label": "compiled",
+       "hookExec": [
+        "<stage>/dist/amem-hook"
+       ],
+       "event": "UserPromptSubmit",
+       "cache": "miss",
+       "runs": 15,
+       "outerWallP50": 54.04,
+       "outerWallP95": 57.09,
+       "spoolBefore": {
+        "active": 0,
+        "reserve": 0
+       },
+       "captureRowsBefore": 0,
+       "transpilerFiles": 0,
+       "cwdEntries": [
+        1
+       ],
+       "workerOutcomes": {
+        "exited": 0,
+        "killed": 0,
+        "signaled": 0,
+        "unreaped": 0,
+        "deadline": 0,
+        "captureConfirmed": 0
+       },
+       "cacheHitsObserved": 0,
+       "rssP50": 67.43,
+       "rssP95": 67.69,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
+       "rssObserved": "15/15",
+       "drained": 15,
+       "pending": 0,
+       "captureUnreadable": 0,
+       "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
+       "stages": [
+        {
+         "stage": "runtime start",
+         "ran": "0/15"
+        },
+        {
+         "stage": "measurement preload",
+         "ran": "0/15"
+        },
+        {
+         "stage": "module load",
+         "ran": "0/15"
+        },
+        {
+         "stage": "stdin intake",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project resolution",
+         "ran": "0/15"
+        },
+        {
+         "stage": "screen",
+         "ran": "0/15"
+        },
+        {
+         "stage": "spool write",
+         "ran": "0/15"
+        },
+        {
+         "stage": "output",
+         "ran": "0/15"
+        },
+        {
+         "stage": "exit after launcher",
+         "ran": "0/15"
+        },
+        {
+         "stage": "project git spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "project git spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (count)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "other native spawns (ms)",
+         "p50": 0,
+         "ran": "15/15"
+        },
+        {
+         "stage": "worker spawn to reap",
+         "ran": "0/15"
+        }
+       ],
+       "unattributedP50": 54.04,
        "unattributedShare": 100,
        "quarterStages": []
       },
@@ -4093,14 +5335,14 @@
        "event": "UserPromptSubmit",
        "cache": "hit",
        "runs": 15,
-       "outerWallP50": 45.58,
-       "outerWallP95": 49.66,
+       "outerWallP50": 55.07,
+       "outerWallP95": 59.73,
        "spoolBefore": {
         "active": 0,
         "reserve": 0
        },
        "captureRowsBefore": 0,
-       "transpilerFiles": 22,
+       "transpilerFiles": 0,
        "cwdEntries": [
         1
        ],
@@ -4113,15 +5355,17 @@
         "captureConfirmed": 0
        },
        "cacheHitsObserved": 0,
-       "rssP50": 62.58,
-       "rssP95": 62.73,
-       "rawRssP50": 61.25,
-       "rawRssP95": 61.25,
+       "rssP50": 67.35,
+       "rssP95": 67.61,
+       "rawRssP50": 122.5,
+       "rawRssP95": 122.5,
        "rssObserved": "15/15",
        "drained": 15,
        "pending": 0,
        "captureUnreadable": 0,
        "drainSkipped": 0,
+       "ownRows": 15,
+       "stalled": 0,
        "stages": [
         {
          "stage": "runtime start",
@@ -4184,115 +5428,21 @@
          "ran": "0/15"
         }
        ],
-       "unattributedP50": 45.58,
-       "unattributedShare": 100,
-       "quarterStages": []
-      },
-      {
-       "kind": "summary",
-       "label": "compiled",
-       "hookExec": [
-        "<stage>/dist/amem-hook"
-       ],
-       "event": "UserPromptSubmit",
-       "cache": "miss",
-       "runs": 15,
-       "outerWallP50": 52.22,
-       "outerWallP95": 55.11,
-       "spoolBefore": {
-        "active": 0,
-        "reserve": 0
-       },
-       "captureRowsBefore": 0,
-       "transpilerFiles": 22,
-       "cwdEntries": [
-        1
-       ],
-       "workerOutcomes": {
-        "exited": 0,
-        "killed": 0,
-        "signaled": 0,
-        "unreaped": 0,
-        "deadline": 0,
-        "captureConfirmed": 0
-       },
-       "cacheHitsObserved": 0,
-       "rssP50": 67.03,
-       "rssP95": 67.14,
-       "rawRssP50": 120.75,
-       "rawRssP95": 120.75,
-       "rssObserved": "15/15",
-       "drained": 15,
-       "pending": 0,
-       "captureUnreadable": 0,
-       "drainSkipped": 0,
-       "stages": [
-        {
-         "stage": "runtime start",
-         "ran": "0/15"
-        },
-        {
-         "stage": "measurement preload",
-         "ran": "0/15"
-        },
-        {
-         "stage": "module load",
-         "ran": "0/15"
-        },
-        {
-         "stage": "stdin intake",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project resolution",
-         "ran": "0/15"
-        },
-        {
-         "stage": "screen",
-         "ran": "0/15"
-        },
-        {
-         "stage": "spool write",
-         "ran": "0/15"
-        },
-        {
-         "stage": "output",
-         "ran": "0/15"
-        },
-        {
-         "stage": "exit after launcher",
-         "ran": "0/15"
-        },
-        {
-         "stage": "project git spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "project git spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (count)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "other native spawns (ms)",
-         "p50": 0,
-         "ran": "15/15"
-        },
-        {
-         "stage": "worker spawn to reap",
-         "ran": "0/15"
-        }
-       ],
-       "unattributedP50": 52.22,
+       "unattributedP50": 55.07,
        "unattributedShare": 100,
        "quarterStages": []
       }
-     ]
+     ],
+     "comparison": {
+      "kind": "equivalence",
+      "calls": 90,
+      "equal": 90,
+      "differing": 0,
+      "incomplete": 0,
+      "gate": "pass"
+     },
+     "mismatchCount": 0,
+     "mismatchRows": []
     }
    }
   }

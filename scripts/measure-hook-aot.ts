@@ -2,28 +2,40 @@
  * #1068 T2 (measurement only): the AOT (compiled) hook stage, its AC4 equivalence cells and its deadline kill.
  *
  * `bun check --aot` only reports what `bun build --compile --aot` would refuse; the executable itself comes from the
- * build. Three source assumptions do not survive compilation, and this file makes exactly those three edits in a
- * stage copy outside the package (never in the repository):
+ * build. Two source assumptions do not survive compilation:
  * 1. bin/amem.js re-execs itself with `process.execve` for `--smol`; a compiled binary has no interpreter to enter.
- * 2. src/hooks.ts spawns `./session-brief-worker.ts` through `process.execPath`; the stage names the worker argv.
- * 3. src/memory/formats.ts reads `../../package.json` beside the module; the stage keeps the build's own release.
- * Then it builds both entries, re-runs `bun check --aot` on both, and compares the compiled arms against the installed
- * JIT command line on fresh fixtures per event: exit status, the memory home's file paths, the capture rows the call
- * wrote, stdout (fixture hashes, times and paths masked), the drained spool (a call that exits 0 without writing its
- * capture does not count as completed) and the hook's own `kind: "hook"` metric row minus timers and RSS. Each arm's
- * first calls per event are cold starts and are recorded apart as warmups, never compared.
+ * 2. src/hooks.ts spawns `./session-brief-worker.ts` through `process.execPath`, which a compiled parent resolves to itself.
+ * A third site looks broken and is not: src/memory/formats.ts reads `../../package.json` beside the module, and a
+ * compiled binary resolves that URL inside its own embedded snapshot, where `bun build --compile` places the package
+ * root's package.json, so the release reads back as the build's version. The check still reports the read (TS100098,
+ * "file read not embedded"), because a checker cannot tell which snapshot files a runtime URL will land on; the measured
+ * behaviour is what this script records, and the stage therefore leaves that file alone.
+ * AC1 is read on the package root as it is, before any patch, and a separate row reports the patched stage, because a
+ * check of the stage answers a question about the stage rather than about the release. The stage then builds both
+ * entries with two patches, one per assumption. Which of those a flag could replace is measured by --flag-probe rather
+ * than argued: `--compile-exec-argv=--smol` puts `--smol` into `process.execArgv` (exactly what patch 1 drops the re-exec
+ * for), no flag names a second compiled binary, so patch 2 remains the one real source change, and the release read needs
+ * no flag at all — a vanilla build of bin/amem.js already reports its own version from the snapshot.
+ * It compares the compiled arms against the installed JIT command line on fresh fixtures per event: exit status, the
+ * memory home's file paths, the capture rows the call wrote, stdout (fixture hashes, times and paths masked), the
+ * drained spool (a call that exits 0 without writing its capture does not count as completed) and the hook's own
+ * `kind: "hook"` metric row minus timers and RSS. Each arm's first calls per event are cold starts and are recorded
+ * apart as warmups, never compared. Every arm of one series starts under one throwaway HOME (with XDG_CACHE_HOME inside
+ * it), because a worker started on TypeScript writes Bun's transpile cache there: a HOME per arm would make each arm
+ * pay that compile again at every event even after its warmups, and the call count that filled the cache is recorded
+ * per cell so a measured call that compiled anything cannot be read as the warm path.
  * One arm stops the worker with SIGSTOP — by the hook's own child pid, because a `pgrep -f` poll costs longer than the
  * worker lives — so the parent's deadline kill, its reap bound and the retained capture are observed on the compiled
  * pair rather than only asserted by the JIT test fixture.
  *
  * Nothing here runs on a capture path and no product file changes; the stage lives under os.tmpdir().
- * ponytail: three stage patches, not build flags, because the assumptions are source-level (an execve, a `.ts` worker
- * path, a package.json beside the binary). Upgrade: `--define`/`--asset`/a worker argv flag once a compiled build can
- * name the worker and the release by itself.
+ * ponytail: the stage carries the two patches even though one has a flag equivalent, so that the timed arms and the
+ * flag probe run byte-identical sources apart from the flags each names. Upgrade: build the release from flags once the
+ * worker argv has one, which would retire the stage for everything except the measurement.
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 
@@ -44,7 +56,7 @@ const VOLATILE_ROW_FIELDS = ["id", "at", "session"] as const;
 /** Metric fields a stage must not move. wallMs, rssMB, rawRssMB, drainStartMs and at are timers or memory, compared apart. */
 const METRIC_COMPARED = ["abandonedChildren", "captureDrops", "captureDropReason", "drainSkipped", "drained", "recapShown", "recapSkip", "rssScope", "rssSources", "transcriptOffset", "transcriptStopReason"] as const;
 
-const stagePatches = (version: string) => [
+const stagePatches = () => [
   {
     file: "bin/amem.js",
     anchor: `    // Replace this bootstrap before importing stores/policy. One PID, stdin and process group survive;
@@ -53,24 +65,15 @@ const stagePatches = (version: string) => [
       process.execve(process.execPath, [process.execPath, "--smol", ...process.execArgv, import.meta.path, ...args],
         { ...process.env, AMEM_HOOK_BOOT_AT: String(absoluteStart) });
     }`,
-    replacement: `    // #1068 T2 patch 1/3: a compiled executable cannot execve into an interpreter, so this stage keeps its own PID.
+    replacement: `    // #1068 T2 patch 1/2: a compiled executable cannot execve into an interpreter, so this stage keeps its own PID.
     // Only the re-exec is dropped; the boot clock handoff below is the real one, so the deadline path stays shipped.`,
   },
   {
     file: "src/hooks.ts",
     anchor: `    const child = Bun.spawn([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
-    replacement: `    // #1068 T2 patch 2/3: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
+    replacement: `    // #1068 T2 patch 2/2: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
     const stagedWorker = process.env.AMEM_HOOK_WORKER ? JSON.parse(process.env.AMEM_HOOK_WORKER) as string[] : undefined;
     const child = Bun.spawn(stagedWorker ?? [process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
-  },
-  {
-    file: "src/memory/formats.ts",
-    anchor: `const READER_VERSION: string | undefined = (() => {
-  try { const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown }; return typeof version === "string" && SEMVER.test(version) ? version : undefined; }
-  catch { return undefined; }
-})();`,
-    replacement: `// #1068 T2 patch 3/3: a compiled executable has no package.json beside it; its own build release is the literal.
-const READER_VERSION: string | undefined = ${JSON.stringify(version)};`,
   },
 ];
 
@@ -83,8 +86,7 @@ export function replaceOnce(file: string, text: string, anchor: string, replacem
 
 /** Fail before building when any anchor drifted: the stage copy then differs from the shipped source. */
 export function validateStageAnchors(root: string): void {
-  const version = (JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string }).version;
-  for (const patch of stagePatches(version)) replaceOnce(patch.file, readFileSync(join(root, patch.file), "utf8"), patch.anchor, patch.replacement);
+  for (const patch of stagePatches()) replaceOnce(patch.file, readFileSync(join(root, patch.file), "utf8"), patch.anchor, patch.replacement);
 }
 
 function excerpt(text: string): string {
@@ -103,11 +105,31 @@ function runCommand(argv: string[], cwd: string, timeout = 600_000, env?: NodeJS
 export interface StageEntry { file: string; bytes: number; buildMs: number; buildId?: string; bundleModules?: number; checkedLines?: number; output: string }
 export interface Stage { dir: string; version: string; hook: StageEntry; worker: StageEntry }
 
-function compile(dir: string, entry: string, name: string): StageEntry {
-  const outfile = join(dir, "dist", name);
+/** The stage's own release, as its copied package.json carries it. */
+const packageVersion = (dir: string): string => (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string }).version;
+
+/** The next minor release: a floor no build of this version can meet, so a refusal is the floor and not the fixture. */
+const bumped = (version: string): string => {
+  const parts = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!parts) throw new Error(`${version} is not a release this probe can step past`);
+  return `${parts[1]}.${Number(parts[2]) + 1}.0`;
+};
+
+/** One stage patch applied to the copied tree, keeping the file's mode. */
+function applyPatch(dir: string, patch: { file: string; anchor: string; replacement: string }): void {
+  const path = join(dir, patch.file), text = readFileSync(path, "utf8");
+  writeFileSync(path, replaceOnce(patch.file, text, patch.anchor, patch.replacement), { mode: statSync(path).mode });
+}
+
+/**
+ * One compiled entry at an explicit path. `outfile`, `entry` and `cwd` are all read from the same resolved directory:
+ * a relative outfile beside a `cwd` that is that same relative directory names the directory twice, which is how the
+ * earlier harness built into `<stage>/<stage>/dist`.
+ */
+function build(dir: string, entry: string, outfile: string, flags: readonly string[] = []): StageEntry {
   mkdirSync(dirname(outfile), { recursive: true });
   const started = performance.now();
-  const built = runCommand([process.execPath, "build", "--compile", "--aot", "--outfile", outfile, entry], dir);
+  const built = runCommand([process.execPath, "build", "--compile", "--aot", ...flags, "--outfile", outfile, entry], dir);
   const buildMs = Math.round(performance.now() - started);
   if (built.exit !== 0) {
     throw new Error(`bun build --compile --aot refused ${entry} (exit ${built.exit}): ${excerpt(built.stderr || built.stdout)}; a named flag or a new stage patch would be needed, so stop and report`);
@@ -117,8 +139,10 @@ function compile(dir: string, entry: string, name: string): StageEntry {
     bundleModules: number(/bundle\s+([\d,]+) modules/), checkedLines: number(/check\s+([\d,]+) lines/), output: built.stdout.trim() };
 }
 
-/** git archive HEAD (or a --tree copy of an existing package tree) into an empty directory, the three named patches, then both compiled entries. */
-export function buildStage(root: string, dir: string, tree?: string): Stage {
+const compile = (dir: string, entry: string, name: string): StageEntry => build(dir, entry, join(dir, "dist", name));
+
+/** git archive HEAD (or a --tree copy of an existing package tree) into an empty directory: the base, with no patch and no build. */
+export function copyTree(root: string, dir: string, tree?: string): void {
   if (existsSync(join(dir, "bin/amem.js"))) throw new Error(`${dir} already holds a tree; give a new --stage directory so the stage stays the base plus its named patches`);
   if (tree && (!existsSync(join(tree, "package.json")) || !existsSync(join(tree, "bin/amem.js")))) throw new Error(`${tree} is not a package tree; --tree needs a directory holding package.json and bin/amem.js`);
   mkdirSync(dir, { recursive: true });
@@ -136,12 +160,13 @@ export function buildStage(root: string, dir: string, tree?: string): Stage {
     if (extracted.exit !== 0) throw new Error(`tar extraction failed (exit ${extracted.exit}): ${excerpt(extracted.stderr)}; rerun with a writable --stage directory`);
   } finally { if (existsSync(tar)) unlinkSync(tar); }
   symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
-  const version = (JSON.parse(readFileSync(join(dir, "package.json"), "utf8")) as { version: string }).version;
-  for (const patch of stagePatches(version)) {
-    const path = join(dir, patch.file), text = readFileSync(path, "utf8");
-    const mode = statSync(path).mode;
-    writeFileSync(path, replaceOnce(patch.file, text, patch.anchor, patch.replacement), { mode });
-  }
+}
+
+/** The copied tree, the two named patches, then both compiled entries. No build flag: both entries read their own release from the snapshot. */
+export function buildStage(root: string, dir: string, tree?: string): Stage {
+  copyTree(root, dir, tree);
+  const version = packageVersion(dir);
+  for (const patch of stagePatches()) applyPatch(dir, patch);
   return { dir, version, hook: compile(dir, "bin/amem.js", "amem-hook"), worker: compile(dir, "src/session-brief-worker.ts", "amem-worker") };
 }
 
@@ -189,7 +214,8 @@ function readMetrics(base: string): Metric[] {
   });
 }
 
-async function captureRows(f: Fixture): Promise<Record<string, unknown>[]> {
+/** Every capture row a fixture's store holds, in the same shape the equality cells compare. */
+export async function captureRows(f: Fixture): Promise<Record<string, unknown>[]> {
   const { CaptureStore } = await import("../src/memory/capture.ts");
   try {
     const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
@@ -209,7 +235,7 @@ export function maskHash(text: string): string {
 }
 
 /** Paths under the memory home, minus the files whose names or contents are per-call (spool items carry a uuid name). */
-function homePaths(base: string): string[] {
+export function homePaths(base: string): string[] {
   if (!existsSync(base)) return [];
   return readdirSync(base, { recursive: true, encoding: "utf8" })
     .filter(path => !/(?:^|[\\/])hook-spool(?:[\\/]|$)/.test(path) && !/(?:-wal|-shm|\.lock)$/.test(path))
@@ -236,22 +262,46 @@ export function maskVolatile(text: string, root: string): string {
 }
 
 /**
- * A call that ended with work still spooled, having neither drained it nor recorded the deadline kill that would
- * account for it, overran on its own — the host stalled, so the call says nothing about the stage. A recorded kill
- * (`drainSkipped`) is the opposite: that is the compiled arm hitting the deadline, and it must be compared.
+ * Transpiled modules a Bun process with this HOME has written: the platform cache when BUN_RUNTIME_TRANSPILER_CACHE_PATH
+ * names nothing. macOS keeps it under Library/Caches, Linux under XDG_CACHE_HOME or .cache, and the series sets
+ * XDG_CACHE_HOME to the second, so both roots are read and the count is the series' own rather than the machine's.
  */
-export function stalledCall(event: string, pending: number, metric: Metric | undefined): boolean {
-  return DRAINING_EVENTS.has(event) && pending > 0 && metric?.drained === undefined && metric?.drainSkipped === undefined;
+export function transpilerCacheFiles(home: string): number {
+  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun")]
+    .filter(dir => existsSync(dir))
+    .reduce((total, dir) => total + readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length, 0);
 }
 
-export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; spoolAfter: number; metric: string; stalled: boolean; masked: { stdout: string; stderr: string } }
+/** Whether this arm makes a Bun process compile TypeScript at run time, and so has a transpile cache to warm. */
+export function jitArm(arm: Arm): boolean {
+  const worker = arm.env.AMEM_HOOK_WORKER ? JSON.parse(arm.env.AMEM_HOOK_WORKER) as string[] : [];
+  return [...arm.argv, ...worker].some(part => part.endsWith(".ts"));
+}
 
-async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number): Promise<CallResult> {
+/**
+ * A call that ended with work still spooled, having neither drained it nor recorded the deadline kill that would
+ * account for it, overran on its own — the host stalled, so the call says nothing about the stage. A recorded kill
+ * (`drainSkipped`) is the opposite: that is the compiled arm hitting the deadline, and it must be compared. So is a
+ * crash signal (SIGSEGV, SIGBUS): only the harness's own bound ends a call with SIGTERM, and the product's deadline is
+ * 1 s, so a call still running at the harness bound measured the host.
+ */
+export function stalledCall(event: string, outcome: { signal: string | null; pending: number; metric: Metric | undefined }): boolean {
+  if (outcome.signal === "SIGTERM") return true;
+  return DRAINING_EVENTS.has(event) && outcome.pending > 0 && outcome.metric?.drained === undefined && outcome.metric?.drainSkipped === undefined;
+}
+
+export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; spoolAfter: number; metric: string; stalled: boolean; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+
+async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
   if (!spoolBefore.complete) throw new Error(`the fixture spool inventory is incomplete before ${event}; rerun with a fresh fixture`);
   const metricsBefore = readMetrics(f.base).length;
   const started = performance.now();
-  const result = Bun.spawnSync([...arm.argv, event], { cwd: f.cwd, env: { ...f.env, ...arm.env },
+  // The child inherits the caller's TMPDIR, as a real hook inherits the person's: Bun's start cost grows with the
+  // entries there, so the recorded count names the directory this call started under and TMPDIR=<small> is the control.
+  // HOME and XDG_CACHE_HOME are the series' own: the fixture keeps its stores under AMEM_HOME and AGENTHUB_HOME, so
+  // moving HOME changes only where Bun caches the compiled worker.
+  const result = Bun.spawnSync([...arm.argv, event], { cwd: f.cwd, env: { ...f.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...arm.env },
     stdin: Buffer.from(JSON.stringify(payload(event, f.cwd, run))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
   const wallMs = Math.round((performance.now() - started) * 100) / 100;
   const spoolAfter = readHookSpoolStatus(f.base);
@@ -263,7 +313,8 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
     stdoutBytes: result.stdout.byteLength, home: homePaths(f.base),
     rows: (await captureRows(f)).map(comparableRow).sort(),
     spoolAfter: pending, metric: comparableMetric(metric),
-    stalled: stalledCall(event, pending, metric),
+    stalled: stalledCall(event, { signal: signalName(result.signalCode), pending, metric }),
+    transpilerFiles: transpilerCacheFiles(home),
     masked: { stdout: maskVolatile(result.stdout.toString(), f.root), stderr: maskVolatile(result.stderr.toString(), f.root) },
   };
 }
@@ -284,6 +335,7 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
   field("capture rows", row => row.rows);
   field("spool after", row => row.spoolAfter);
   field("metric", row => row.metric);
+  field("transpiler cache", row => row.transpilerFiles);
   const first = reference[0];
   return { event: first?.event ?? "?", reference: first?.arm ?? "?", arm: candidate[0]?.arm ?? "?", equal: differing.length === 0, differing, runs: reference.length };
 }
@@ -301,32 +353,37 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
  */
 export const WARMUP_RUNS = 3;
 
-export async function equivalence(root: string, stage: Stage, events: readonly EquivalenceEvent[] = equivalenceEvents, runs = 3): Promise<{ warmups: CallResult[]; stalls: CallResult[]; calls: CallResult[]; verdicts: Verdict[] }> {
+export async function equivalence(root: string, stage: Stage, events: readonly EquivalenceEvent[] = equivalenceEvents, runs = 3): Promise<{ home: string; warmups: CallResult[]; stalls: CallResult[]; calls: CallResult[]; verdicts: Verdict[] }> {
   const arms = stageArms(root, stage), warmups: CallResult[] = [], stalls: CallResult[] = [], calls: CallResult[] = [], verdicts: Verdict[] = [];
-  for (const event of events) {
-    const byArm = new Map<string, CallResult[]>();
-    for (const arm of arms) {
-      const results: CallResult[] = [];
-      for (let warmRun = 0; warmRun < WARMUP_RUNS; warmRun++) {
-        const warm = hookFixture();
-        try { await warm.seed(); warmups.push(await runArm(arm, warm, event, -1 - warmRun)); } finally { warm.close(); }
-      }
-      for (let run = 0; run < runs; run++) {
-        for (let retake = 0; ; retake++) {
-          const f = hookFixture();
-          let result: CallResult;
-          try { await f.seed(); result = await runArm(arm, f, event, run); } finally { f.close(); }
-          if (!result.stalled || retake >= STALL_RETAKES) { results.push(result); break; }
-          stalls.push(result);
+  // One throwaway HOME for the whole series: only the TypeScript worker writes a transpile cache under it, so a home per
+  // arm would make each arm recompile the worker at every event and the arms would then be compared on cache state too.
+  const home = mkdtempSync(join(tmpdir(), "amem-aot-home-"));
+  try {
+    for (const event of events) {
+      const byArm = new Map<string, CallResult[]>();
+      for (const arm of arms) {
+        const results: CallResult[] = [];
+        for (let warmRun = 0; warmRun < WARMUP_RUNS; warmRun++) {
+          const warm = hookFixture();
+          try { await warm.seed(); warmups.push(await runArm(arm, warm, event, -1 - warmRun, home)); } finally { warm.close(); }
         }
+        for (let run = 0; run < runs; run++) {
+          for (let retake = 0; ; retake++) {
+            const f = hookFixture();
+            let result: CallResult;
+            try { await f.seed(); result = await runArm(arm, f, event, run, home); } finally { f.close(); }
+            if (!result.stalled || retake >= STALL_RETAKES) { results.push(result); break; }
+            stalls.push(result);
+          }
+        }
+        byArm.set(arm.name, results);
+        calls.push(...results);
       }
-      byArm.set(arm.name, results);
-      calls.push(...results);
+      const reference = byArm.get("jit")!;
+      for (const arm of arms.slice(1)) verdicts.push(compareCalls(reference, byArm.get(arm.name)!));
     }
-    const reference = byArm.get("jit")!;
-    for (const arm of arms.slice(1)) verdicts.push(compareCalls(reference, byArm.get(arm.name)!));
-  }
-  return { warmups, stalls, calls, verdicts };
+  } finally { rmSync(home, { recursive: true, force: true }); }
+  return { home, warmups, stalls, calls, verdicts };
 }
 
 /** The argv the parent spawns for its worker: any arguments the worker actually runs, so the caught pid can be named. */
@@ -390,7 +447,7 @@ async function stageBacklog(f: Fixture, count: number): Promise<void> {
   finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
 }
 
-export interface DeadlineObservation { arm: string; exit: number | null; hookExit: "exit" | "bound"; signal: string | null; wallMs: number; stopped: number[]; workerPattern: string; command?: string; survivorsAfterExit: number; metric: Metric | undefined; spoolAfter: number; recoveredRows: number; recoveredBacklog: number; spoolAfterRecovery: number }
+export interface DeadlineObservation { arm: string; exit: number | null; hookExit: "exit" | "bound"; signal: string | null; wallMs: number; stopped: number[]; workerPattern: string; command?: string; survivorsAfterExit: number; metric: Metric | undefined; spoolAfter: number; recoveryCalls: number; recoveredRows: number; recoveredBacklog: number; spoolAfterRecovery: number }
 
 /**
  * Stop the worker before it can drain, so the parent's own deadline kill, its 10 ms reap bound and the retained
@@ -433,15 +490,22 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     for (const pid of stopped) { try { process.kill(pid, "SIGCONT"); } catch { /* already gone */ } }
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
-    // The kill must not cost the staged capture: one ordinary JIT call drains what the killed call left pending.
+    // The kill must not cost the staged capture: ordinary JIT calls drain what the killed call left pending. One call is
+    // not always enough, because each ordinary call is itself bounded by the hook's 1 s deadline and a cold store with a
+    // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
+    // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
+    // is not a property of the stage.
     const jit = stageArms(root, stage)[0]!;
-    Bun.spawnSync([...jit.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
-    const spoolAfterRecovery = readHookSpoolStatus(f.base);
+    let recoveryCalls = 0, spoolAfterRecovery = spoolAfter;
+    for (; recoveryCalls < 3 && spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files > 0; recoveryCalls++) {
+      Bun.spawnSync([...jit.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      spoolAfterRecovery = readHookSpoolStatus(f.base);
+    }
     const recovered = await captureRows(f);
-    // Only the four staged backlog excerpts count: the recovery call stages and drains one more of its own.
+    // Only the four staged backlog excerpts count: the recovery calls stage and drain one row each of their own.
     const recoveredBacklog = recovered.filter(row => JSON.stringify(row).includes("aot backlog")).length;
     return { arm: arm.name, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped, workerPattern: pattern, ...(command ? { command } : {}), survivorsAfterExit, metric,
-      spoolAfter: spoolAfter.active.files + spoolAfter.reserve.files, recoveredRows: recovered.length, recoveredBacklog,
+      spoolAfter: spoolAfter.active.files + spoolAfter.reserve.files, recoveryCalls, recoveredRows: recovered.length, recoveredBacklog,
       spoolAfterRecovery: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files };
   } finally {
     // A worker the parent abandoned (or this harness stopped after the hook exited) must not be left suspended.
@@ -471,12 +535,160 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   return { killed, stoppedWorker, reaped, deadlineRecorded, drainSkipped, captureRetained, captureRecovered, ok: killed && reaped && deadlineRecorded && drainSkipped && captureRetained && captureRecovered, notes };
 }
 
+export interface FlagProbeResult {
+  kind: "flag-probe"; probe: string; question: string; tree: string; patches: number[]; flags: string[]; entry: string;
+  build: { exit: number | null; signal: string | null; bytes?: number; refusal?: string };
+  observed: Record<string, unknown>; verdict: "confirmed" | "refuted"; note: string;
+}
+
+/**
+ * Which of the two stage patches a build flag could replace, and which of the build's own reads need no flag, measured
+ * on copied trees. Each probe builds an entry and reads what it prints or records: nothing here is argued from the
+ * source. Probe 2 launches one vanilla build of the real hook entry before and after the tree's package.json is edited,
+ * because the release read resolves inside the build's snapshot and a version that follows the executable's directory
+ * would show the edit. Probe 3 drives the real hook entry with both patches applied and points it at the compiled worker,
+ * because the capture row a floor can refuse is written by the worker rather than the hook; the floor file is the only
+ * difference between its calls, and the version that file names is the only difference between two of them.
+ */
+export async function flagProbe(root: string, dir: string, tree?: string): Promise<FlagProbeResult[]> {
+  const rows: FlagProbeResult[] = [];
+  copyTree(root, dir, tree);
+  const version = packageVersion(dir);
+  mkdirSync(join(dir, "probe"), { recursive: true });
+  writeFileSync(join(dir, "probe/exec-argv.ts"), `console.log(JSON.stringify({ execArgv: process.execArgv }));\n`);
+  const compiled = (entry: string, outfile: string, flags: readonly string[]) => {
+    const built = runCommand([process.execPath, "build", "--compile", "--aot", ...flags, "--outfile", outfile, entry], dir);
+    return { file: outfile, exit: built.exit, signal: built.signal, bytes: existsSync(outfile) ? statSync(outfile).size : undefined,
+      ...(built.exit === 0 ? {} : { refusal: excerpt(built.stderr || built.stdout) }) };
+  };
+  const launched = (build: { file: string; exit: number | null; signal: string | null; bytes?: number; refusal?: string }) => {
+    const result = Bun.spawnSync([build.file], { cwd: dir, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+    let printed: Record<string, unknown> | undefined;
+    try { printed = JSON.parse(result.stdout.toString().trim()) as Record<string, unknown>; } catch { printed = undefined; }
+    return { build: { exit: build.exit, signal: build.signal, ...(build.bytes === undefined ? {} : { bytes: build.bytes }), ...(build.refusal ? { refusal: build.refusal } : {}) },
+      run: { exit: result.exitCode, signal: signalName(result.signalCode), printed: printed ?? null, stderr: result.stderr.toString().trim().slice(-400) } };
+  };
+
+  const smolFlag = launched(compiled("probe/exec-argv.ts", join(dir, "dist/probe-exec-argv-smol"), ["--compile-exec-argv=--smol"]));
+  const bare = launched(compiled("probe/exec-argv.ts", join(dir, "dist/probe-exec-argv-bare"), []));
+  const execArgv = (run: typeof smolFlag) => Array.isArray(run.run.printed?.execArgv) ? run.run.printed!.execArgv as string[] : null;
+  rows.push({ kind: "flag-probe", probe: "exec-argv", question: "does --compile-exec-argv put --smol into process.execArgv, the list bin/amem.js's re-exec guard reads?",
+    tree: "stage copy, no patch", patches: [], flags: ["--compile-exec-argv=--smol"], entry: "probe/exec-argv.ts", build: smolFlag.build,
+    observed: { withFlag: { build: smolFlag.build, run: { ...smolFlag.run, execArgv: execArgv(smolFlag) } }, withoutFlag: { build: bare.build, run: { ...bare.run, execArgv: execArgv(bare) } } },
+    verdict: execArgv(smolFlag)?.includes("--smol") && !execArgv(bare)?.includes("--smol") ? "confirmed" : "refuted",
+    note: "with the flag the guard is already satisfied and the binary keeps its own pid and stdio; without it execArgv is empty, so the guard would execve into a missing interpreter path" });
+
+  const releaseDir = join(dir, "release");
+  copyTree(root, releaseDir, tree);
+  const builtFromRelease = (entry: string, outfile: string, cwd: string) => {
+    const built = runCommand([process.execPath, "build", "--compile", "--aot", "--outfile", outfile, entry], cwd);
+    return { file: outfile, exit: built.exit, signal: built.signal, bytes: existsSync(outfile) ? statSync(outfile).size : undefined,
+      ...(built.exit === 0 ? {} : { refusal: excerpt(built.stderr || built.stdout) }) };
+  };
+  const printedVersion = (file: string) => {
+    const run = Bun.spawnSync([file, "--version"], { cwd: dir, stdout: "pipe", stderr: "pipe", timeout: 60_000 });
+    const text = `${run.stdout.toString()}${run.stderr.toString()}`.trim();
+    return { exit: run.exitCode, printed: /amem (\S+)/.exec(text)?.[1] ?? text.slice(0, 120) };
+  };
+  const releaseBuild = builtFromRelease("bin/amem.js", join(dir, "dist/probe-release"), releaseDir);
+  const buildVersion = packageVersion(releaseDir);
+  const readBeforeEdit = printedVersion(releaseBuild.file);
+  // The executable's own directory has no package.json; the value below can only come from the build's snapshot.
+  writeFileSync(join(releaseDir, "package.json"), `${JSON.stringify({ ...JSON.parse(readFileSync(join(releaseDir, "package.json"), "utf8")) as Record<string, unknown>, version: bumped(buildVersion) }, null, 2)}\n`);
+  const readAfterEdit = printedVersion(releaseBuild.file);
+  rows.push({ kind: "flag-probe", probe: "release-read", question: "does a vanilla compiled bin/amem.js read its own release without --asset package.json, i.e. from the build rather than from a file beside it?",
+    tree: "second stage copy, no patch", patches: [], flags: [], entry: "bin/amem.js",
+    build: { exit: releaseBuild.exit, signal: releaseBuild.signal, ...(releaseBuild.bytes === undefined ? {} : { bytes: releaseBuild.bytes }), ...(releaseBuild.refusal ? { refusal: releaseBuild.refusal } : {}) },
+    observed: { buildVersion, onDiskAfterEdit: bumped(buildVersion), beforeEdit: readBeforeEdit, afterEdit: readAfterEdit },
+    verdict: readBeforeEdit.printed === buildVersion && readAfterEdit.printed === buildVersion ? "confirmed" : "refuted",
+    note: "one binary, two launches, and the only change between them is the package.json on disk: a build that read beside the executable would report the edited version, so reporting its own is what keeps every recorded format floor working" });
+
+  for (const patch of stagePatches()) applyPatch(dir, patch);
+  // The capture row is written by the worker, not by the hook: the parent only stages a spool file, so the release read a
+  // floor can refuse is the one the worker makes when it opens the store. Both entries here carry the two stage patches
+  // and no build flag, so the floor file is the only variable between the calls.
+  const hook = compiled("bin/amem.js", join(dir, "dist/probe-hook"), []);
+  const worker = compiled("src/session-brief-worker.ts", join(dir, "dist/probe-worker"), []);
+  const floorCall = async (floor: string | undefined) => {
+    const once = async (attempt: number) => {
+      const f = hookFixture();
+      try {
+        await f.seed();
+        if (floor !== undefined) writeFileSync(join(f.base, "formats.json"), `${JSON.stringify([{ surface: "capture", minReader: floor, since: "2026-12-19" }])}\n`);
+        const before = readMetrics(f.base).length;
+        const result = Bun.spawnSync([hook.file, "hook", "PreToolUse"], { cwd: f.cwd, env: { ...f.env, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), AMEM_HOOK_WORKER: JSON.stringify([worker.file]) },
+          stdin: Buffer.from(JSON.stringify(payload("PreToolUse", f.cwd, 1))), stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+        const metric = readMetrics(f.base).slice(before).filter(row => row.kind === "hook").at(-1);
+        const spool = readHookSpoolStatus(f.base);
+        return { attempt, floor: floor ?? null, exit: result.exitCode, signal: signalName(result.signalCode), spoolAfter: spool.active.files + spool.reserve.files,
+          drained: metric?.drained ?? null, drainSkipped: metric?.drainSkipped ?? null, captureDrops: metric?.captureDrops ?? null,
+          stderr: result.stderr.toString().trim().slice(0, 200) };
+      } finally { f.close(); }
+    };
+    // A freshly built pair's first calls can record no drain frame at all — two execs of 64-75 MB images with nothing in
+    // the page cache — which says nothing about the floor; the same cold start the timed arms retake as a stall. So a
+    // measured call that records no drain is retaken, and only a call that reached the worker is read as the answer.
+    let row = await once(1);
+    for (let attempt = 2; row.drained === null && attempt <= 4; attempt++) row = await once(attempt);
+    return row;
+  };
+  // One throwaway call first: it warms both binaries, so the measured rows start from the warm path.
+  await floorCall(undefined);
+  const atVersion = await floorCall(version), aboveVersion = await floorCall(bumped(version)), withoutFloor = await floorCall(undefined);
+  const floorVerdict = (at: typeof atVersion, above: typeof aboveVersion, none: typeof withoutFloor) =>
+    at.exit === 0 && none.drained === at.drained && at.drained === 1 && above.drained === 0 && above.spoolAfter === 1;
+  rows.push({ kind: "flag-probe", probe: "release-floor", question: "does the compiled pair read the release a capture floor compares against, so a floor at that release drains and the next release up refuses?",
+    tree: "stage copy, both patches", patches: [1, 2], flags: [], entry: "src/session-brief-worker.ts", build: { exit: worker.exit, signal: worker.signal, ...(worker.bytes === undefined ? {} : { bytes: worker.bytes }) },
+    observed: { floorAtVersion: version, floorAboveVersion: bumped(version), hook: { build: { exit: hook.exit, signal: hook.signal, ...(hook.bytes === undefined ? {} : { bytes: hook.bytes }) } },
+      workerAtVersion: atVersion, workerAboveVersion: aboveVersion, workerWithoutFloor: withoutFloor },
+    verdict: floorVerdict(atVersion, aboveVersion, withoutFloor) ? "confirmed" : "refuted",
+    note: "the floor file is the only difference between the three calls, and the version it names is the only difference between two of them, so this separates the release the compiled worker reads from every other patch; neither stage patch touches the release read, so this is that read unpatched" });
+
+  // The same tree and the same three calls again, with --asset package.json added to both builds: the only difference is
+  // the flag, so an unchanged answer says the flag is not needed for a floor rather than that a floor hides the read.
+  const flaggedHook = compiled("bin/amem.js", join(dir, "dist/probe-hook-asset"), ["--asset", "package.json"]);
+  const flaggedWorker = compiled("src/session-brief-worker.ts", join(dir, "dist/probe-worker-asset"), ["--asset", "package.json"]);
+  const flaggedCall = async (floor: string | undefined) => {
+    const once = async (attempt: number) => {
+      const f = hookFixture();
+      try {
+        await f.seed();
+        if (floor !== undefined) writeFileSync(join(f.base, "formats.json"), `${JSON.stringify([{ surface: "capture", minReader: floor, since: "2026-12-19" }])}\n`);
+        const before = readMetrics(f.base).length;
+        const result = Bun.spawnSync([flaggedHook.file, "hook", "PreToolUse"], { cwd: f.cwd, env: { ...f.env, ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), AMEM_HOOK_WORKER: JSON.stringify([flaggedWorker.file]) },
+          stdin: Buffer.from(JSON.stringify(payload("PreToolUse", f.cwd, 1))), stdout: "pipe", stderr: "pipe", timeout: 20_000 });
+        const metric = readMetrics(f.base).slice(before).filter(row => row.kind === "hook").at(-1);
+        const spool = readHookSpoolStatus(f.base);
+        return { attempt, floor: floor ?? null, exit: result.exitCode, signal: signalName(result.signalCode), spoolAfter: spool.active.files + spool.reserve.files,
+          drained: metric?.drained ?? null, drainSkipped: metric?.drainSkipped ?? null, captureDrops: metric?.captureDrops ?? null,
+          stderr: result.stderr.toString().trim().slice(0, 200) };
+      } finally { f.close(); }
+    };
+    let row = await once(1);
+    for (let attempt = 2; row.drained === null && attempt <= 4; attempt++) row = await once(attempt);
+    return row;
+  };
+  await flaggedCall(undefined);
+  const flaggedAtVersion = await flaggedCall(version), flaggedAboveVersion = await flaggedCall(bumped(version)), flaggedWithoutFloor = await flaggedCall(undefined);
+  const sameFloor = (a: typeof atVersion, b: typeof flaggedAtVersion) => a.exit === b.exit && a.drained === b.drained && a.drainSkipped === b.drainSkipped && a.spoolAfter === b.spoolAfter && a.captureDrops === b.captureDrops;
+  rows.push({ kind: "flag-probe", probe: "asset-package-json", question: "does --asset package.json change what the compiled pair reads for a capture floor, on the same tree and the same calls without the flag?",
+    tree: "stage copy, both patches", patches: [1, 2], flags: ["--asset", "package.json"], entry: "src/session-brief-worker.ts",
+    build: { exit: flaggedWorker.exit, signal: flaggedWorker.signal, ...(flaggedWorker.bytes === undefined ? {} : { bytes: flaggedWorker.bytes }), ...(flaggedWorker.refusal ? { refusal: flaggedWorker.refusal } : {}) },
+    observed: { hook: { build: { exit: flaggedHook.exit, signal: flaggedHook.signal, ...(flaggedHook.bytes === undefined ? {} : { bytes: flaggedHook.bytes }) } },
+      workerAtVersion: flaggedAtVersion, workerAboveVersion: flaggedAboveVersion, workerWithoutFloor: flaggedWithoutFloor,
+      withoutFlag: { workerAtVersion: atVersion, workerAboveVersion: aboveVersion, workerWithoutFloor: withoutFloor } },
+    verdict: floorVerdict(flaggedAtVersion, flaggedAboveVersion, flaggedWithoutFloor) && sameFloor(atVersion, flaggedAtVersion) && sameFloor(aboveVersion, flaggedAboveVersion) && sameFloor(withoutFloor, flaggedWithoutFloor) ? "confirmed" : "refuted",
+    note: "both builds carry the flag and every other build input is the patched tree probe 3 already used, so identical rows say the flag neither supplies the release nor is needed to read it" });
+  return rows;
+}
+
 export function selfCheck(): void {
-  const patch = stagePatches("0.63.0");
-  for (const candidate of patch) {
+  for (const candidate of stagePatches()) {
     const patched = replaceOnce(candidate.file, `head\n${candidate.anchor}\ntail\n`, candidate.anchor, candidate.replacement);
     if (patched.includes(candidate.anchor) || patched === `head\n${candidate.anchor}\ntail\n`) throw new Error(`self-check: ${candidate.file} patch did not replace its anchor`);
   }
+  if (stagePatches().length !== 2) throw new Error(`self-check: ${stagePatches().length} stage patches, not the two the receipt records`);
+  if (bumped("0.63.0") !== "0.64.0" || bumped("1.9.7") !== "1.10.0" || bumped("0.63.0") === "0.63.0") throw new Error(`self-check: bumped() changed: ${bumped("0.63.0")}, ${bumped("1.9.7")}`);
   let refused = false;
   try { replaceOnce("x.ts", "a\na\n", "a", "b"); } catch { refused = true; }
   if (!refused) throw new Error("self-check: a twice-occurring anchor was accepted");
@@ -492,11 +704,13 @@ export function selfCheck(): void {
   if (comparableMetric({ drainSkipped: 1, rssMB: 2, wallMs: 3 }) !== comparableMetric({ drainSkipped: 1, rssMB: 9, wallMs: 8 })) throw new Error("self-check: a timer or RSS reading entered the metric comparison");
   if (comparableMetric({ drainSkipped: 1 }) === comparableMetric({ drainSkipped: 2 })) throw new Error("self-check: a compared metric field was dropped");
   if (comparableMetric(undefined) !== "none") throw new Error("self-check: a missing metric row is not distinct");
-  if (!stalledCall("PreToolUse", 1, {})) throw new Error("self-check: a call with work left behind is not a stall");
-  if (stalledCall("PreToolUse", 0, {})) throw new Error("self-check: a call with nothing pending is a stall");
-  if (stalledCall("PreToolUse", 1, { drained: 1 })) throw new Error("self-check: a drained call is a stall");
-  if (stalledCall("PreToolUse", 1, { drainSkipped: 1 })) throw new Error("self-check: an accounted deadline kill is a stall");
-  if (stalledCall("SessionStart", 1, { recapSkip: "off" })) throw new Error("self-check: SessionStart's own spool file is a stall");
+  if (!stalledCall("PreToolUse", { signal: null, pending: 1, metric: {} })) throw new Error("self-check: a call with work left behind is not a stall");
+  if (stalledCall("PreToolUse", { signal: null, pending: 0, metric: {} })) throw new Error("self-check: a call with nothing pending is a stall");
+  if (stalledCall("PreToolUse", { signal: null, pending: 1, metric: { drained: 1 } })) throw new Error("self-check: a drained call is a stall");
+  if (stalledCall("PreToolUse", { signal: null, pending: 1, metric: { drainSkipped: 1 } })) throw new Error("self-check: an accounted deadline kill is a stall");
+  if (!stalledCall("PreToolUse", { signal: "SIGTERM", pending: 0, metric: { drained: 1 } })) throw new Error("self-check: a call ended by the harness bound is not a stall");
+  if (stalledCall("PreToolUse", { signal: "SIGSEGV", pending: 0, metric: { drained: 1 } })) throw new Error("self-check: a crash signal was reported as the harness bound");
+  if (stalledCall("SessionStart", { signal: null, pending: 1, metric: { recapSkip: "off" } })) throw new Error("self-check: SessionStart's own spool file is a stall");
   const workerArgv = "bun --smol /stage/src/session-brief-worker.ts";
   if (!namesWorker(workerArgv, "/stage/src/session-brief-worker.ts")) throw new Error("self-check: the worker's own argv was not recognised");
   if (namesWorker("bun --smol /root/bin/amem.js hook Stop", "/stage/src/session-brief-worker.ts")) throw new Error("self-check: a pre-exec clone carrying the hook's argv was accepted as the worker");
@@ -504,7 +718,7 @@ export function selfCheck(): void {
 }
 
 if (import.meta.main) {
-  const usage = "use --root <package root>, --stage <new directory>, --tree <existing package tree to copy instead of git archive HEAD>, --events <comma-separated subset of " + equivalenceEvents.join(",") + ">, --runs <positive integer> and --out <json file>";
+  const usage = "use --root <package root>, --stage <new directory>, --tree <existing package tree to copy instead of git archive HEAD>, --flag-probe [--probe-stage <new directory>], --events <comma-separated subset of " + equivalenceEvents.join(",") + ">, --runs <positive integer> and --out <json file>";
   const arg = (name: string) => {
     const index = process.argv.indexOf(name);
     if (index < 0) return undefined;
@@ -522,22 +736,40 @@ if (import.meta.main) {
   const out = arg("--out");
   const records: unknown[] = [];
   const emit = (row: unknown) => { records.push(row); console.log(JSON.stringify(row)); };
-  selfCheck();
-  validateStageAnchors(root);
-  let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* unknown */ }
-  emit({ kind: "env", root, bun: Bun.version, platform: process.platform, arch: process.arch, tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null });
-  const stage = buildStage(root, arg("--stage") ?? mkdtempSync(join(tmpdir(), "amem-aot-stage-")), arg("--tree") ? resolve(arg("--tree")!) : undefined);
-  const trimmed = (entry: StageEntry) => ({ ...entry, output: entry.output.split("\n").slice(0, 40).join("\n") });
-  emit({ kind: "stage", dir: stage.dir, version: stage.version, hook: trimmed(stage.hook), worker: trimmed(stage.worker) });
-  for (const entry of ["bin/amem.js", "src/session-brief-worker.ts"]) emit({ kind: "aot-check", ...reviewAot(stage.dir, entry) });
-  const { warmups, stalls, calls, verdicts } = await equivalence(root, stage, events, runs);
-  for (const call of warmups) emit({ kind: "equivalence-warmup", ...call });
-  for (const call of stalls) emit({ kind: "equivalence-stall", ...call });
-  for (const call of calls) emit({ kind: "equivalence", ...call });
-  for (const verdict of verdicts) emit({ kind: "equivalence-verdict", ...verdict });
-  for (const armName of ["jit", "compiled"] as const) {
-    const observation = await deadlineObservation(root, stage, armName);
-    emit({ kind: "deadline", ...observation, metric: observation.metric, verdict: deadlineVerdict(observation) });
+  // The rows already emitted are the evidence for the checks that ran before a later stage fails: the unmodified-tree
+  // checks sit under everything else, so the receipt is written whatever happens after the first row, and a run that
+  // stopped leaves its failure beside the rows it did produce rather than no file at all.
+  const write = () => { if (out) writeFileSync(out, `${JSON.stringify(records, null, 1)}\n`, { mode: 0o600 }); };
+  try {
+    selfCheck();
+    validateStageAnchors(root);
+    let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* unknown */ }
+    emit({ kind: "env", root, bun: Bun.version, platform: process.platform, arch: process.arch, tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null });
+    // AC1 is read on the package root as it stands, before any patch: a check of the stage would answer about the stage.
+    for (const entry of ["bin/amem.js", "src/session-brief-worker.ts"]) emit({ kind: "aot-check", entryType: "package", ...reviewAot(root, entry) });
+    // One resolution, against the invoking directory. The build runs with the stage as its cwd, so a relative --stage
+    // would otherwise have a relative outfile resolved under it a second time (bench-stage/bench-stage/dist/...) while
+    // every read after the build resolves against the invoker.
+    const stage = buildStage(root, resolve(arg("--stage") ?? mkdtempSync(join(tmpdir(), "amem-aot-stage-"))), arg("--tree") ? resolve(arg("--tree")!) : undefined);
+    const trimmed = (entry: StageEntry) => ({ ...entry, output: entry.output.split("\n").slice(0, 40).join("\n") });
+    emit({ kind: "stage", dir: stage.dir, version: stage.version, hook: trimmed(stage.hook), worker: trimmed(stage.worker) });
+    for (const entry of ["bin/amem.js", "src/session-brief-worker.ts"]) emit({ kind: "aot-check", entryType: "stage", ...reviewAot(stage.dir, entry) });
+    if (process.argv.includes("--flag-probe")) {
+      for (const row of await flagProbe(root, resolve(arg("--probe-stage") ?? mkdtempSync(join(tmpdir(), "amem-aot-probe-"))), arg("--tree") ? resolve(arg("--tree")!) : undefined)) emit(row);
+    }
+    const { warmups, stalls, calls, verdicts } = await equivalence(root, stage, events, runs);
+    for (const call of warmups) emit({ kind: "equivalence-warmup", ...call });
+    for (const call of stalls) emit({ kind: "equivalence-stall", ...call });
+    for (const call of calls) emit({ kind: "equivalence", ...call });
+    for (const verdict of verdicts) emit({ kind: "equivalence-verdict", ...verdict });
+    for (const armName of ["jit", "compiled"] as const) {
+      const observation = await deadlineObservation(root, stage, armName);
+      emit({ kind: "deadline", ...observation, metric: observation.metric, verdict: deadlineVerdict(observation) });
+    }
+  } catch (error) {
+    emit({ kind: "failure", message: error instanceof Error ? error.message : String(error) });
+    throw error;
+  } finally {
+    write();
   }
-  if (out) writeFileSync(out, `${JSON.stringify(records, null, 1)}\n`, { mode: 0o600 });
 }
