@@ -1079,6 +1079,14 @@ function sealedInput(base: string, file: string) {
   return { path, original, lastLine: original.toString().trimEnd().split("\n").at(-1)! };
 }
 
+/** Bullet 3 of #1058: a read returns its answer, a refusal included, without touching the home. */
+function readUnchanged<T>(base: string, read: () => T): T {
+  const before = homeSnapshot(base, { hash: true });
+  const value = read();
+  expect(homeSnapshot(base, { hash: true })).toEqual(before);
+  return value;
+}
+
 test("#1058: a legacy append after the migration omits a generation home's count", async () => {
   // The migration seals each shared segment's checkpoint and imports the rows it read. A legacy client keeps appending to that same file, and
   // no recorded offset moves to show it, so the index stays fresh over rows the catalog would apply on its next refresh.
@@ -1086,15 +1094,15 @@ test("#1058: a legacy append after the migration omits a generation home's count
   const { profile } = await migrate({ memoryDir: f.base, generation: "e".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
   const { path, original, lastLine } = sealedInput(f.base, join(f.base, "generations", profile.generation!, "migration-sources.json"));
   // Acceptance: the number is the catalog's own figure for the key, taken after the read, never a literal this fixture assumes.
-  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  const value = readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project)), catalog = generationCount(f.base, f.project);
   expect(value).toBe(catalog);
   expect(catalog).toBeGreaterThan(0);
   appendFileSync(path, `${lastLine}\n`);
   try {
-    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
-    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("unavailable");
+    expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
   } finally { writeFileSync(path, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
 }, 60000);
 
 test("#1058: a legacy append after a shard migration omits a split home's count", async () => {
@@ -1105,14 +1113,15 @@ test("#1058: a legacy append after a shard migration omits a split home's count"
   });
   const shard = resolveShardProfile(f.base, { project: f.project });
   const { path, original, lastLine } = sealedInput(shard.legacyHome!, join(shard.dir, "migration-sources.json"));
-  const catalog = catalogFigure(f.base, f.project);
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  // The catalog's figure is taken after each number, because its scan opens a curated store that can refresh a shard index; it therefore sits
+  // outside the unchanged-home control that wraps the count alone.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
   appendFileSync(path, `${lastLine}\n`);
   try {
-    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
-    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("unavailable");
+    expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
   } finally { writeFileSync(path, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
 
 test("#1058: a public prune advance the shard index has not applied omits its count", async () => {
@@ -1127,12 +1136,9 @@ test("#1058: a public prune advance the shard index has not applied omits its co
   const selector = JSON.parse(readFileSync(join(f.base, "profile.json"), "utf8")) as { generation: string; pruneInputSetHash: string };
   const view = readPublicPruneView(f.base, selector.pruneInputSetHash, selector.generation), realm = `project:${shard.shardKey}`;
   expect(Object.hasOwn(view.realms, realm)).toBe(false);
-  // The catalog's figure comes first: its scan opens a curated store, which can refresh a shard index, so the unchanged-home control starts
-  // after it and covers the count under test alone.
-  const catalog = catalogFigure(f.base, f.project);
-  const before = homeSnapshot(f.base, { hash: true });
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
-  expect(homeSnapshot(f.base, { hash: true })).toEqual(before);
+  // The catalog's figure is taken after the count: its scan opens a curated store, which can refresh a shard index, so it stays outside the
+  // unchanged-home control that wraps the count alone.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
   const next = { ...view, realms: { ...view.realms, [realm]: "b".repeat(64) } }, hash = publicPruneViewHash(next), advance = { ...selector, pruneInputSetHash: hash };
   // The three writes below mirror `advancePublicPruneView` (src/memory/public-prune-advance.ts): it writes
   // `public-prune-input-sets/<hash>.json` as `canonicalJSON(view)` plus a newline, then `profile.json` as `{...profile, pruneInputSetHash}`
@@ -1145,12 +1151,10 @@ test("#1058: a public prune advance the shard index has not applied omits its co
   writeFileSync(profile, `${canonicalJSON(advance)}\n`, { mode: 0o600 });
   writeFileSync(shards, `${canonicalJSON({ ...JSON.parse(original.shards), selectorRevision: hashJSON(advance) })}\n`);
   try {
-    const advanced = homeSnapshot(f.base, { hash: true });
-    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
-    expect(curatedCount(f.base, f.project)).toBeNull();
-    expect(homeSnapshot(f.base, { hash: true })).toEqual(advanced);
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("unavailable");
+    expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
   } finally { rmSync(viewFile, { force: true }); writeFileSync(profile, original.profile); writeFileSync(shards, original.shards); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
 
 test("#1058: a legacy append inside the count's closing walk omits its count", async () => {
@@ -1160,15 +1164,23 @@ test("#1058: a legacy append inside the count's closing walk omits its count", a
   const { profile } = await migrate({ memoryDir: f.base, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
   const generation = profile.generation!;
   const { path, original, lastLine } = sealedInput(f.base, join(f.base, "generations", generation, "migration-sources.json"));
-  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  const value = readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project)), catalog = generationCount(f.base, f.project);
   expect(value).toBe(catalog);
   expect(catalog).toBeGreaterThan(0);
-  setReadCuratedAfterReadHook((file) => { if (file === join(f.base, "generations", generation, indexFileName(false))) appendFileSync(path, `${lastLine}\n`); });
+  // The hook's append is the change under test, so the reference snapshot is taken here, right after it, not before the walk starts.
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedAfterReadHook((file) => {
+    if (file !== join(f.base, "generations", generation, indexFileName(false))) return;
+    appendFileSync(path, `${lastLine}\n`);
+    changed = homeSnapshot(f.base, { hash: true });
+  });
   try {
     expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
     expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
   } finally { setReadCuratedAfterReadHook(undefined); writeFileSync(path, original); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
 }, 60000);
 
 /**
@@ -1194,19 +1206,27 @@ test("#1058: an active bridge snapshot advancing inside the count's closing walk
   // A writable open records the frontier it captured, as every refresh does.
   const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
   try { store.refresh(); } finally { store.close(); }
-  const value = countProjectCuratedNotes(f.base, f.project), catalog = generationCount(f.base, f.project);
+  const value = readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project)), catalog = generationCount(f.base, f.project);
   expect(value).toBe(catalog);
   expect(catalog).toBeGreaterThan(0);
-  setReadCuratedAfterReadHook((file) => { if (file === join(f.base, "generations", generation, indexFileName(false))) publishLegacyMain(f.base, generation, next); });
+  // The hook's publication is the change under test, so the reference snapshot is taken here, right after it, not before the walk starts.
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedAfterReadHook((file) => {
+    if (file !== join(f.base, "generations", generation, indexFileName(false))) return;
+    publishLegacyMain(f.base, generation, next);
+    changed = homeSnapshot(f.base, { hash: true });
+  });
   try {
     expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
     expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
   } finally {
     setReadCuratedAfterReadHook(undefined);
     writeProfileJSON(join(f.base, "generations", generation, "bridge-snapshot.json"), { schema: "agent-mem.legacy-head/v1", generation, commit: active });
     rmSync(join(f.base, "generations", generation, "bridge-snapshots", next), { recursive: true, force: true });
   }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
 }, 60000);
 
 test("#1058: a budget that proves a shard's own segments but not its sealed inputs reads limited", async () => {
@@ -1225,10 +1245,11 @@ test("#1058: a budget that proves a shard's own segments but not its sealed inpu
     try { return readdirSync(join(shard.dir, folder)).filter(name => name.endsWith(".jsonl")).map(name => join(shard.dir, folder, name)); }
     catch { return []; }
   });
-  const catalog = catalogFigure(f.base, f.project);
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
-  expect(countProjectCuratedNotes(f.base, f.project, 2 * bytes(own) + 2 * bytes(sealed) - 1)).toBe("limited");
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  // The catalog's figure is taken after each number, because its scan opens a curated store that can refresh a shard index; it therefore
+  // sits outside the unchanged-home control that wraps each count.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project, 2 * bytes(own) + 2 * bytes(sealed) - 1))).toBe("limited");
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
 
 test("#1058: a foreign shard profile publishing no input set omits its count", async () => {
@@ -1242,12 +1263,11 @@ test("#1058: a foreign shard profile publishing no input set omits its count", a
   const profileFile = join(f.base, "profile.json"), shardsFile = join(f.base, "shards.json");
   const original = { profile: readFileSync(profileFile, "utf8"), shards: readFileSync(shardsFile, "utf8") };
   const { pruneInputSetHash: _published, ...unpublished } = JSON.parse(original.profile) as Record<string, unknown>;
-  const catalog = catalogFigure(f.base, f.project);
   try {
     writeFileSync(profileFile, `${canonicalJSON(unpublished)}\n`, { mode: 0o600 });
     writeFileSync(shardsFile, `${canonicalJSON({ ...JSON.parse(original.shards), selectorRevision: hashJSON(unpublished) })}\n`);
-    expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable");
-    expect(curatedCount(f.base, f.project)).toBeNull();
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("unavailable");
+    expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
   } finally { writeFileSync(profileFile, original.profile); writeFileSync(shardsFile, original.shards); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe(catalog);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
