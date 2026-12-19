@@ -33,29 +33,60 @@ function commits(file: string) {
   return count;
 }
 
-test("#1076 the fresh schema commits once, separately from the first event", () => {
-  const { file, open } = fixture();
-  const store = open();
-  const schema = commits(file);
-  expect(store.append(input("first"))).toHaveProperty("id");
-  expect([schema, commits(file)]).toEqual([1, 2]);
-});
-
 // Interleave a second connection or inject a failure at a specific DDL statement.
-function duringOpen(open: () => CaptureStore, sql: string, action: () => void) {
+function duringOpen(open: () => CaptureStore, observe: (db: Database, sql: string) => void) {
   const run = Database.prototype.run;
-  let fired = false;
   const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: Parameters<typeof run>) {
-    if (!fired && args[0].startsWith(sql)) { fired = true; action(); }
+    observe(this, args[0]);
     return Reflect.apply(run, this, args);
   });
   try { return open(); } finally { spy.mockRestore(); }
 }
 
+test("#1076 the fresh schema commits once and matches a shard interrupted after CREATE TABLE", () => {
+  // Recover the exact first statement from the fresh path. Publishing just that
+  // table before the presence check exercises the old statement-by-statement
+  // path, including both ALTERs. No duplicate schema definition in the fixture.
+  let createRows = "";
+  function measure(partial: boolean) {
+    const { file, open } = fixture();
+    let start = 0;
+    const store = duringOpen(open, (db, sql) => {
+      if (sql.startsWith("PRAGMA journal_size_limit")) {
+        start = performance.now();
+        if (partial) db.run(createRows);
+      }
+      if (sql.startsWith("CREATE TABLE IF NOT EXISTS rows ")) createRows = sql;
+    });
+    const schemaMs = performance.now() - start;
+    expect(start).toBeGreaterThan(0);
+    const schemaCommits = commits(file);
+    const append = performance.now();
+    const result = store.append(input("first"));
+    const appendMs = performance.now() - append;
+    expect(result).toHaveProperty("id");
+    const total = commits(file);
+    expect(total).toBe(schemaCommits + 1);
+    if (process.env.CI) console.log(JSON.stringify({ partial, schemaCommits, schemaMs, appendMs, total }));
+    const reader = new Database(file, { readonly: true });
+    try {
+      return { schemaCommits, schema: reader.query("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all() };
+    } finally { reader.close(); }
+  }
+  const fresh = measure(false);
+  expect(createRows).not.toBe("");
+  const partial = measure(true);
+  expect(fresh.schemaCommits).toBe(1);
+  expect(partial.schemaCommits).toBeGreaterThan(1);
+  expect(fresh.schema).toEqual(partial.schema);
+});
+
 test("#1076 a late failure rolls back both nested brief index builds and the next open recovers", () => {
   const { file, open } = fixture();
   const stop = fts5Available() ? "CREATE TRIGGER IF NOT EXISTS rows_au " : "CREATE INDEX IF NOT EXISTS rows_brief_records_v1 ";
-  expect(() => duringOpen(open, stop, () => { throw new Error("interrupt schema"); })).toThrow("interrupt schema");
+  expect(() => duringOpen(open, (_, sql) => {
+    if (sql.startsWith(stop)) throw new Error("interrupt schema");
+  })).toThrow("interrupt schema");
   const check = new Database(file, { readonly: true });
   try { expect(check.query("SELECT name FROM sqlite_master").all()).toEqual([]); }
   finally { check.close(); }
@@ -75,8 +106,12 @@ test("#1076 two first opens share one schema and preserve both events exactly on
   let concurrent: ReturnType<CaptureStore["append"]> | undefined;
   // The first connection has created rows but has not published its schema.
   // Open an independent writer at this exact point without relying on sleeps.
-  const first = duringOpen(open, "CREATE UNIQUE INDEX IF NOT EXISTS rows_spool ", () => {
-    concurrent = open().append(input("queued"));
+  let started = false;
+  const first = duringOpen(open, (_, sql) => {
+    if (!started && sql.startsWith("CREATE UNIQUE INDEX IF NOT EXISTS rows_spool ")) {
+      started = true;
+      concurrent = open().append(input("queued"));
+    }
   });
   expect(concurrent).toEqual({ spooled: true });
   expect(commits(file)).toBe(1);
