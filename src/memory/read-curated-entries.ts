@@ -134,11 +134,12 @@ export const CURATED_COUNT_FRESHNESS_BYTES = 256 * 1024 * 1024;
  * what the index records (#1058), or when a foreign profile names no input set; `limited` (#889) when its logs exceed
  * `freshnessBytes`, or that budget runs out inside the legacy proof, so freshness cannot be proved at all and no refresh
  * helps; `bounded` (#1057) when the source holds more than PROJECT_EXPORT_MAX_FILES directory entries across its `log` and
- * `local` (one reader counts both, before name filtering), a ceiling no refresh lifts either. Writes nothing.
+ * `local` (one reader counts both, before name filtering), or the open index's legacy proof hits that ceiling. Writes nothing.
  * A transition requires an unselected shared home throughout. Alias comparison follows the active profile.
  */
 export function countProjectCuratedNotes(base: string, key: string, freshnessBytes = CURATED_COUNT_FRESHNESS_BYTES,
   options: { selector?: "any" | "shared" } = {}): number | "absent" | "unavailable" | "limited" | "bounded" {
+  let pending: number | "bounded" | "limited" | undefined;
   try {
     // Bracket source selection itself. Even a replacement at the same path (e.g. deactivation) invalidates the read.
     const profile = join(base, "profile.json"), shards = join(base, "shards.json");
@@ -172,9 +173,29 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     }
 
     const file = join(source.dir, indexFileName(source.foreign));
+    // #1063: the source's own entry ceiling (its log and local) is read before the index, so a store past it reads bounded whatever
+    // state its index is in (missing, beside a -journal, holding WAL frames). The sealed legacy inputs' ceiling is met only by the
+    // proof below, once the index opens. The index and WAL are stamped before this walk and compared after it, so a change during
+    // the walk still reads unavailable, and bounded is given only while the selection is unchanged.
+    // ponytail: the walk counts at most PROJECT_EXPORT_MAX_FILES + 1 entries, but Bun 1.4.4 allocates the whole first
+    // Dir.readSync batch for a larger directory on a read that then stops at the index. Ceiling: that one allocation per read.
+    // Upgrade: an incremental listing that stops at the first entry past the ceiling.
+    if (!sameSelection()) return "unavailable";
+    const before = indexStamp(file), journalBefore = exportStamp(`${file}-journal`);
+    // An overflow interrupts segmentInventory before it can stamp either directory.
+    const log = join(source.dir, "log"), local = join(source.dir, "local");
+    const logBefore = exportStamp(log), localBefore = exportStamp(local);
     preflight?.(file);
-    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";
-    const before = indexStamp(file), db = openIndex(file);
+    let segments: string;
+    try { segments = segmentInventory(source); }
+    catch (error) {
+      if (!(error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files")) return "unavailable";
+      return exportStamp(log) === logBefore && exportStamp(local) === localBefore
+        && indexStamp(file) === before && exportStamp(`${file}-journal`) === journalBefore && sameSelection()
+        ? "bounded" : "unavailable";
+    }
+    if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
+    const db = openIndex(file);
     if (!db) return "unavailable";
     const budget = { bytes: freshnessBytes, limited: false };
     // #1058: a legacy append moves no checkpoint, so the sealed inputs are proved here and every pinned stamp is read again before a number returns.
@@ -184,21 +205,20 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
       if (previous !== undefined && previous !== stamp) throw unprovableExport;
       guards.set(path, stamp);
     };
-    let count: number, segments: string;
     try {
-      segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
       const profile = source.profile;
       if (profile?.kind === "generation") {
         try { verifyExportLegacy(db, profile, budget, pin); }
         catch (error) {
-          // #1058: a sealed input the shared byte budget could not prove may pass a larger budget, so it reads limited. Every other
-          // failure of the legacy proof stays unavailable, including its own directory-entry ceiling (the #1057 ruling).
+          // #1063: keep the first limit the legacy proof hit. Both limits need the same closing checks as a count.
           const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
-          return error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes" ? "limited" : "unavailable";
+          if ((error === boundedExport && budget.limited) || bound === "bytes" || bound === "metadata-bytes") pending = "limited";
+          else if (error === boundedExport || bound === "source-files") pending = "bounded";
+          else return "unavailable";
         }
       }
-      if (profile?.foreignPruneFormat) {
+      if (pending === undefined && profile?.foreignPruneFormat) {
         // #1058: a public prune advance republishes this key's realm while the index still records the stamp it applied, so the two disagree.
         if (!profile.pruneInputSetHash || !profile.generation || !profile.sharded) return "unavailable";
         const view = readPublicPruneView(profile.home, profile.pruneInputSetHash, profile.generation);
@@ -208,7 +228,7 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
       }
       // A generation catalog retains raw rows. A shared index can need a prune even when every log hash matches.
       if (!source.generation && hasExpiredSharedRow(db, key, Date.now())) return "unavailable";
-      count = (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
+      pending ??= (db.query("SELECT COUNT(*) AS n FROM entries WHERE scope = 'project' AND project = ?" + (source.foreign ? " AND id NOT IN (SELECT id FROM generation_targets)" : "")).get(key) as { n: number }).n;
     } finally { db.close(); }
     afterRead?.(file);
     // The inventory can take thousands of stats. Check the journal, index, WAL and selectors after that walk.
@@ -217,11 +237,10 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     if (lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";
     // The legacy proof sealed its inputs at one instant; the closing inventory walk above can outlast that, so every pinned stamp is re-read.
     if ([...guards].some(([path, stamp]) => exportStamp(path) !== stamp)) return "unavailable";
-    return sameSelection() ? count : "unavailable";
+    return sameSelection() ? pending : "unavailable";
   } catch (error) {
-    // #1057: only the directory-entry ceiling is permanent. The expiring-row cap is not (a prune can bring the rows under it),
-    // so it stays unavailable with every other failure that may pass on a later read.
-    if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return "bounded";
+    // A closing overflow invalidates a pending legacy limit. #1067 tracks the existing numeric case separately.
+    if (typeof pending === "number" && error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return "bounded";
     return "unavailable";
   }
 }

@@ -174,7 +174,7 @@ export function compareProjectKeys(home: string, oldInput: string, newInput: str
     const bounded = [a, b].filter(s => s.curated === "bounded").map(sideName);
     const permanent = [
       ...(limited.length ? [`The ${limited.join(" and ")} key's curated logs exceed the ${CURATED_COUNT_FRESHNESS_BYTES / 1024 / 1024} MiB freshness limit.`] : []),
-      ...(bounded.length ? [`The ${bounded.join(" and ")} key's curated store holds more than ${PROJECT_EXPORT_MAX_FILES_TEXT} directory entries across its log and local folders, the reader's fixed ceiling; that stopped the read before its byte limit was checked.`] : []),
+      ...(bounded.length ? [`The ${bounded.join(" and ")} key's curated store is past the reader's fixed ceiling of ${PROJECT_EXPORT_MAX_FILES_TEXT} (directory entries across its log and local folders, or the sealed legacy inputs it was migrated from), which stopped the read before any byte limit could decide it.`] : []),
     ];
     const ordinary = unreadable.filter(item => !item.endsWith("(over the freshness limit)") && !item.endsWith("(over a read ceiling)"));
     const archived = [a, b].some(s => s.state === "archived");
