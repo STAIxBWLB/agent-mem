@@ -33,27 +33,26 @@
  * flag probe run byte-identical sources apart from the flags each names. Upgrade: build the release from flags once the
  * worker argv has one, which would retire the stage for everything except the measurement.
  */
+import { deepStrictEqual, throws } from "node:assert";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
-import { hookFixture } from "../test/fakes/hooks-fixture.ts";
+import { R2_WALL_MAX_MS } from "./budget-attempt.ts";
+import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
 
 export const equivalenceEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type EquivalenceEvent = typeof equivalenceEvents[number];
 type Fixture = ReturnType<typeof hookFixture>;
 type Metric = Record<string, unknown>;
 
-/** The events whose handler drains the worker's capture; SessionStart keeps its one spool file by design on every arm. */
-const DRAINING_EVENTS: ReadonlySet<string> = new Set(["PreToolUse", "PostToolUse", "UserPromptSubmit"]);
-/** How many times one cell may be re-run after the harness bound ended a call: only that bound names the host. */
-const STALL_RETAKES = 2;
 /** The bound one timed call runs under: a call ended by it is the only observation that names the host. */
 const HARNESS_BOUND_MS = 10_000;
 /** The bound is enforced at the kill, so a call it ended reports at least this much wall time below the bound. */
 const HARNESS_BOUND_SLACK_MS = 1_000;
 /** src/hooks.ts REAP_BOUND_MS: how long the parent waits for a killed worker before abandoning it. */
 const PRODUCT_REAP_BOUND_MS = 10;
+const HANDLER_MS = 140, WORK_MS = HANDLER_MS - 25; // src/hooks.ts reserves 25 ms for cleanup.
 /** The deadline call's own wait on the hook: far above the host's 1 s budget, and finite so a stuck hook is recorded. */
 const DEADLINE_EXIT_BOUND_MS = 20_000;
 
@@ -121,6 +120,14 @@ const bumped = (version: string): string => {
   return `${parts[1]}.${Number(parts[2]) + 1}.0`;
 };
 
+function checkStageTree(dir: string): void {
+  for (const name of readdirSync(dir)) {
+    const file = join(dir, name), stat = lstatSync(file);
+    if (stat.isDirectory()) checkStageTree(file);
+    else if (!stat.isFile() || stat.nlink !== 1) throw new Error(`Unsafe stage entry ${file}. Use a clean package tree without links or special files.`);
+  }
+}
+
 /** One stage patch applied to the copied tree, keeping the file's mode. */
 function applyPatch(dir: string, patch: { file: string; anchor: string; replacement: string }): void {
   const path = join(dir, patch.file), text = readFileSync(path, "utf8");
@@ -172,6 +179,9 @@ export function copyTree(root: string, dir: string, tree?: string): void {
     const extracted = runCommand(["tar", "-xf", tar, "-C", dir], root);
     if (extracted.exit !== 0) throw new Error(`tar extraction failed (exit ${extracted.exit}): ${excerpt(extracted.stderr)}; rerun with a writable --stage directory`);
   } finally { rmSync(scratch, { recursive: true, force: true }); }
+  // Validate the archive before adding the one deliberate link to dependencies. This also covers
+  // copied parents of patch targets, the release manifest, probe sources and compiler output paths.
+  checkStageTree(dir);
   symlinkSync(join(root, "node_modules"), join(dir, "node_modules"));
 }
 
@@ -291,33 +301,36 @@ export function jitArm(arm: Arm): boolean {
   return [...arm.argv, ...worker].some(part => part.endsWith(".ts"));
 }
 
-/**
- * How a call's own record says it ended: the harness bound ended it, it left its own work unfinished, or neither.
- * A recorded deadline kill (`drainSkipped`) is the compiled arm reaching the deadline, which is a cell to compare; so is
- * a crash signal (SIGSEGV, SIGBUS). Only the harness's own bound ends a call with SIGTERM, and the product's deadline is
- * 1 s, so a call still running at that bound measured the host.
- */
 export type CallOutcome = "complete" | "host-stall" | "unfinished";
 
-/** The deadline's skip counter is a count, not a flag: an absent or zero value records no kill on this call. */
 export function skipRecorded(metric: Metric | undefined): boolean {
   const skipped = metric?.drainSkipped;
   return typeof skipped === "number" ? skipped > 0 : skipped === true;
 }
 
-/**
- * A retake is owed only to independent evidence that the host, not the stage, ended the call: the harness bound firing.
- * Work left spooled with neither a drain nor a recorded deadline kill is the opposite finding — the call did not finish
- * its own work — so it is kept as incomplete and withholds the gate instead of being re-taken out of the series, since a
- * retake here would hide exactly the difference AC4 exists to compare.
- */
-export function callOutcome(event: string, outcome: { signal: string | null; pending: number; metric: Metric | undefined; wallMs: number }): CallOutcome {
-  if (outcome.signal === "SIGTERM" && outcome.wallMs >= HARNESS_BOUND_MS - HARNESS_BOUND_SLACK_MS) return "host-stall";
-  if (DRAINING_EVENTS.has(event) && outcome.pending > 0 && outcome.metric?.drained === undefined && !skipRecorded(outcome.metric)) return "unfinished";
-  return "complete";
+/** Check the event and the run marker before masking volatile fields. T2 also has one known seed row. */
+export function ownRowOf(rows: readonly Record<string, unknown>[], event: string, run: number, prefix = "call") {
+  if (!rows.length) return "none";
+  const marker = new RegExp(`(?:^|[^0-9])${prefix} ${run}(?:[^0-9]|$)`);
+  const own = rows.filter(row => row.event === event && marker.test(String(row.excerpt ?? "")));
+  return own.length > 1 ? "duplicate" : own.length === 1 && rows.length === 1 ? "exactly-one" : "mismatch";
 }
 
-export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; spoolAfter: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+interface Observation {
+  event: string; exit: number | null; signal?: string | number | null; wallMs: number;
+  rows?: string[]; ownRow?: string; spoolAfter?: number; metric?: string; captureUnreadable?: string[];
+}
+
+/** Equal omissions on the two sides are still failures. SessionStart defers its capture to the next worker. */
+export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
+  if (row.signal === "SIGTERM" && row.wallMs >= HARNESS_BOUND_MS - HARNESS_BOUND_SLACK_MS) return "host-stall";
+  if (row.exit !== 0 || row.signal !== null || !row.metric || row.metric === "none" || row.captureUnreadable?.length) return "unfinished";
+  const deferred = row.event === "SessionStart";
+  return row.spoolAfter === (deferred ? 1 : 0) && row.rows?.length === seedRows + (deferred ? 0 : 1)
+    && row.ownRow === (deferred ? "none" : "exactly-one") ? "complete" : "unfinished";
+}
+
+export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
@@ -326,24 +339,26 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
   const started = performance.now();
   // The child inherits the caller's TMPDIR, as a real hook inherits the person's: Bun's start cost grows with the
   // entries there, so the recorded count names the directory this call started under and TMPDIR=<small> is the control.
-  // HOME and XDG_CACHE_HOME are the series' own: the fixture keeps its stores under AMEM_HOME and AGENTHUB_HOME, so
-  // moving HOME changes only where Bun caches the compiled worker.
   const result = Bun.spawnSync([...arm.argv, event], { cwd: f.cwd, env: { ...f.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...arm.env },
     stdin: Buffer.from(JSON.stringify(payload(event, f.cwd, run))), stdout: "pipe", stderr: "pipe", timeout: HARNESS_BOUND_MS });
-  const wallMs = Math.round((performance.now() - started) * 100) / 100;
+  const wallMs = performance.now() - started;
   const spoolAfter = readHookSpoolStatus(f.base);
-  if (!spoolAfter.complete) throw new Error(`the fixture spool inventory is incomplete after ${event}; inspect the call and rerun`);
+
   const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
-  const pending = spoolAfter.active.files + spoolAfter.reserve.files;
-  return {
+  const pending = spoolAfter.complete ? spoolAfter.active.files + spoolAfter.reserve.files : undefined;
+  const homeFiles = homePaths(f.base);
+  let unreadable = false;
+  const written = await captureRows(f).catch(() => { unreadable = true; return []; });
+  const fresh = written.filter(row => !(row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture"));
+  const ownRow = unreadable ? "unreadable" : fresh.length === written.length - 1 ? ownRowOf(fresh, event, run, "aot") : "missing seed";
+  const observed = {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
-    stdoutBytes: result.stdout.byteLength, home: homePaths(f.base),
-    rows: (await captureRows(f)).map(comparableRow).sort(),
+    stdoutBytes: result.stdout.byteLength, home: homeFiles, rows: written.map(comparableRow).sort(), ownRow,
     spoolAfter: pending, metric: comparableMetric(metric),
-    outcome: callOutcome(event, { signal: signalName(result.signalCode), pending, metric, wallMs }),
     transpilerFiles: transpilerCacheFiles(home),
     masked: { stdout: maskVolatile(result.stdout.toString(), f.root), stderr: maskVolatile(result.stderr.toString(), f.root) },
   };
+  return { ...observed, outcome: callOutcome(observed, 1) };
 }
 
 export interface Verdict { event: string; reference: string; arm: string; equal: boolean; differing: string[]; incomplete: string[]; runs: number }
@@ -362,10 +377,16 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
   field("capture rows", row => row.rows);
   field("spool after", row => row.spoolAfter);
   field("metric", row => row.metric);
-  field("transpiler cache", row => row.transpilerFiles);
+  field("own row", row => row.ownRow);
   // A call that did not finish its own work leaves the cell unproven even where every recorded cell agrees: it is a hole
   // in the series, not a matching observation, so the gate is withheld rather than read as equivalence.
-  const unfinished = [...reference, ...candidate].filter(row => row.outcome !== "complete");
+  const unfinished = [...reference, ...candidate].filter(row => row.outcome !== "complete" || callOutcome(row, 1) !== "complete");
+  for (const row of [...reference, ...candidate]) {
+    if (row.event !== "SessionStart") continue;
+    let context: unknown;
+    try { context = JSON.parse(row.masked.stdout).hookSpecificOutput.additionalContext; } catch { /* no brief */ }
+    if (typeof context !== "string" || !context.includes(workMarker)) incomplete.push(`${row.arm}#${row.run} missing seeded context`);
+  }
   if (unfinished.length) incomplete.push(`${unfinished.length} unfinished call(s): ${unfinished.map(row => `${row.arm}@${row.event}#${row.run} ${row.outcome}`).join(", ")}`);
   const first = reference[0];
   return { event: first?.event ?? "?", reference: first?.arm ?? "?", arm: candidate[0]?.arm ?? "?", equal: differing.length === 0 && incomplete.length === 0, differing, incomplete, runs: reference.length };
@@ -378,15 +399,12 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
  * are recorded apart as warmups and never compared: the cells measure the warm path. Three, because a freshly built
  * compiled hook has needed more than one call before it fits the deadline on this host, and the count is fixed rather
  * than driven by the outcome so that a missing capture on a warm call still shows up as a differing cell.
- * A cell whose call was ended by the harness bound — the one record that names the host rather than the stage — is
- * re-taken twice and every discarded attempt is recorded, so one host stall on either arm is reported rather than
- * counted as a divergence. A call that left its own work unfinished is not re-taken: it stays in the series as an
- * incomplete cell, which withholds the gate.
+ * Every subsequent attempt stays at its original position, including timeouts.
  */
 export const WARMUP_RUNS = 3;
 
-export async function equivalence(root: string, stage: Stage, events: readonly EquivalenceEvent[] = equivalenceEvents, runs = 3): Promise<{ home: string; warmups: CallResult[]; stalls: CallResult[]; calls: CallResult[]; verdicts: Verdict[] }> {
-  const arms = stageArms(root, stage), warmups: CallResult[] = [], stalls: CallResult[] = [], calls: CallResult[] = [], verdicts: Verdict[] = [];
+export async function equivalence(root: string, stage: Stage, events: readonly EquivalenceEvent[] = equivalenceEvents, runs = 3): Promise<{ home: string; warmups: CallResult[]; calls: CallResult[]; verdicts: Verdict[] }> {
+  const arms = stageArms(root, stage), warmups: CallResult[] = [], calls: CallResult[] = [], verdicts: Verdict[] = [];
   // One throwaway HOME for the whole series: only the TypeScript worker writes a transpile cache under it, so a home per
   // arm would make each arm recompile the worker at every event and the arms would then be compared on cache state too.
   const home = mkdtempSync(join(tmpdir(), "amem-aot-home-"));
@@ -400,13 +418,8 @@ export async function equivalence(root: string, stage: Stage, events: readonly E
           try { await warm.seed(); warmups.push(await runArm(arm, warm, event, -1 - warmRun, home)); } finally { warm.close(); }
         }
         for (let run = 0; run < runs; run++) {
-          for (let retake = 0; ; retake++) {
-            const f = hookFixture();
-            let result: CallResult;
-            try { await f.seed(); result = await runArm(arm, f, event, run, home); } finally { f.close(); }
-            if (result.outcome !== "host-stall" || retake >= STALL_RETAKES) { results.push(result); break; }
-            stalls.push(result);
-          }
+          const f = hookFixture();
+          try { await f.seed(); results.push(await runArm(arm, f, event, run, home)); } finally { f.close(); }
         }
         byArm.set(arm.name, results);
         calls.push(...results);
@@ -415,7 +428,7 @@ export async function equivalence(root: string, stage: Stage, events: readonly E
       for (const arm of arms.slice(1)) verdicts.push(compareCalls(reference, byArm.get(arm.name)!));
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
-  return { home, warmups, stalls, calls, verdicts };
+  return { home, warmups, calls, verdicts };
 }
 
 /** The argv the parent spawns for its worker: any arguments the worker actually runs, so the caught pid can be named. */
@@ -541,7 +554,7 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     // The worker is this call's own direct child (it spawns before native metadata), so its pid is listed, never searched
     // for; identification still precedes the stop, on both platforms. A pre-exec clone carries the hook's argv, so it is
     // never a candidate: Linux lists a child from the instant of clone, and stopping that pid left the hook blocked in
-    // vfork for seconds on dgx01 (2026-12-19). Exactly one child names the worker; two at once is ambiguous, so nothing
+    // vfork for seconds on Linux. Exactly one child names the worker; two at once is ambiguous, so nothing
     // is stopped and the poll is noted rather than one of them being picked by list order.
     const selection = { polls: 0, ambiguous: 0 };
     const until = performance.now() + 1500;
@@ -560,7 +573,7 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     // A hook the host bounds at 1 s that outlives this bound is recorded as not exiting: an unbounded await here once
     // cost a whole remote run when a stopped child held the hook in vfork.
     const outcome = await Promise.race([child.exited, Bun.sleep(DEADLINE_EXIT_BOUND_MS).then(() => "bound" as const)]);
-    const exit = outcome === "bound" ? null : outcome, wallMs = Math.round((performance.now() - started) * 100) / 100;
+    const exit = outcome === "bound" ? null : outcome, wallMs = performance.now() - started;
     if (outcome === "bound") { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
     const survivorsAfterExit = await goneWithin(stopped, 200);
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); } catch { /* exited between the checks */ } }
@@ -606,12 +619,17 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   if (metric.abandonedChildren !== undefined) notes.push(`abandonedChildren=${String(metric.abandonedChildren)}`);
   if (metric.drainStartMs !== undefined) notes.push(`the worker reached its drain frame (drainStartMs=${String(metric.drainStartMs)}, drained=${String(metric.drained)}), so the stop landed inside the drain`);
   const { killAtMs, boundedWaitReturnAtMs, workerExitObserved } = observation.timing ?? {};
-  const reapMs = killAtMs === undefined || boundedWaitReturnAtMs === undefined ? undefined : Math.round((boundedWaitReturnAtMs - killAtMs) * 100) / 100;
+  const reapMs = killAtMs === undefined || boundedWaitReturnAtMs === undefined ? undefined : boundedWaitReturnAtMs - killAtMs;
+  const onTime = killAtMs !== undefined && killAtMs >= 0 && killAtMs <= WORK_MS
+    && typeof metric.wallMs === "number" && metric.wallMs >= 0 && metric.wallMs <= HANDLER_MS
+    && observation.wallMs >= 0 && observation.wallMs <= R2_WALL_MAX_MS;
+  if (!onTime) notes.push(`Check worker kill (${killAtMs} ms), handler (${metric.wallMs} ms) and outer wall (${observation.wallMs} ms) against ${WORK_MS}/${HANDLER_MS}/${R2_WALL_MAX_MS} ms.`);
   if (reapMs === undefined) notes.push("the hook metric records no kill or bounded-wait clock, so the bounded reap has no timing that names this run");
+  else if (!(reapMs >= 0)) notes.push("the bounded wait must end after the kill");
   else if (reapMs > PRODUCT_REAP_BOUND_MS) notes.push(`the bounded wait returned ${reapMs} ms after the kill, past the product's ${PRODUCT_REAP_BOUND_MS} ms bound`);
   if (workerExitObserved !== 1) notes.push(`the worker's exit was not observed inside the bounded wait (workerExitObserved=${String(workerExitObserved)})`);
-  const killed = observation.exit === 0 && stoppedWorker;
-  const reaped = observation.survivorsAfterExit === 0 && metric.abandonedChildren === undefined && reapMs !== undefined && reapMs <= PRODUCT_REAP_BOUND_MS && workerExitObserved === 1;
+  const killed = observation.exit === 0 && observation.signal === null && observation.hookExit === "exit" && stoppedWorker;
+  const reaped = observation.survivorsAfterExit === 0 && metric.abandonedChildren === undefined && reapMs !== undefined && reapMs >= 0 && reapMs <= PRODUCT_REAP_BOUND_MS && workerExitObserved === 1;
   const deadlineRecorded = metric.transcriptStopReason === "deadline" && metric.transcriptOffset === undefined;
   const drainSkipped = metric.drainSkipped === 1 && metric.captureDrops === undefined;
   const captureRetained = observation.spoolAfter > 0;
@@ -620,7 +638,7 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   if (!spoolComplete) notes.push("the spool inventory was incomplete after recovery, so the recovered counts are a lower bound");
   if (!backlogOnce) notes.push(`the four staged backlog excerpts did not each reach the capture once (${backlogRows} rows)`);
   if (stopRows !== 1) notes.push(`the killed call's own ${observation.event} row reached the capture ${stopRows} time(s), not once`);
-  return { killed, stoppedWorker, reaped, ...(reapMs === undefined ? {} : { reapMs }), deadlineRecorded, drainSkipped, captureRetained, captureRecovered, ok: killed && reaped && deadlineRecorded && drainSkipped && captureRetained && captureRecovered, notes };
+  return { killed, stoppedWorker, reaped, ...(reapMs === undefined ? {} : { reapMs }), deadlineRecorded, drainSkipped, captureRetained, captureRecovered, ok: onTime && killed && reaped && deadlineRecorded && drainSkipped && captureRetained && captureRecovered, notes };
 }
 
 export interface FlagProbeResult {
@@ -642,7 +660,8 @@ export async function flagProbe(root: string, dir: string, tree?: string): Promi
   const rows: FlagProbeResult[] = [];
   copyTree(root, dir, tree);
   const version = packageVersion(dir);
-  mkdirSync(join(dir, "probe"), { recursive: true });
+  mkdirSync(join(dir, "probe"));
+  mkdirSync(join(dir, "dist"));
   writeFileSync(join(dir, "probe/exec-argv.ts"), `console.log(JSON.stringify({ execArgv: process.execArgv }));\n`);
   const compiled = (entry: string, outfile: string, flags: readonly string[]) => {
     const built = runCommand([process.execPath, "build", "--compile", "--aot", ...flags, "--outfile", outfile, entry], dir);
@@ -714,7 +733,7 @@ export async function flagProbe(root: string, dir: string, tree?: string): Promi
       } finally { f.close(); }
     };
     // A freshly built pair's first calls can record no drain frame at all — two execs of 64-75 MB images with nothing in
-    // the page cache — which says nothing about the floor; the same cold start the timed arms retake as a stall. So a
+    // the page cache — which says nothing about the floor; this diagnostic is outside both comparison series. A
     // measured call that records no drain is retaken, and only a call that reached the worker is read as the answer.
     let row = await once(1);
     for (let attempt = 2; row.drained === null && attempt <= 4; attempt++) row = await once(attempt);
@@ -793,14 +812,18 @@ export function selfCheck(): void {
   if (comparableMetric({ drainSkipped: 1 }) === comparableMetric({ drainSkipped: 2 })) throw new Error("self-check: a compared metric field was dropped");
   if (comparableMetric(undefined) !== "none") throw new Error("self-check: a missing metric row is not distinct");
   if (skipRecorded({ drainSkipped: 1 }) !== true || skipRecorded({ drainSkipped: 0 }) !== false || skipRecorded({}) !== false) throw new Error(`self-check: the numeric deadline skip counter is not read as a count`);
-  if (callOutcome("PreToolUse", { signal: null, pending: 0, metric: {}, wallMs: 90 }) !== "complete") throw new Error("self-check: a call with nothing pending did not complete");
-  if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: {}, wallMs: 90 }) !== "unfinished") throw new Error("self-check: a call with work left behind is not unfinished");
-  if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: { drained: 1 }, wallMs: 90 }) !== "complete") throw new Error("self-check: a drained call is unfinished");
-  if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: { drainSkipped: 1 }, wallMs: 90 }) !== "complete") throw new Error("self-check: an accounted deadline kill is unfinished");
-  if (callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: { drained: 1 }, wallMs: HARNESS_BOUND_MS + 12 }) !== "host-stall") throw new Error("self-check: a call ended by the harness bound is not a host stall");
-  if (callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: { drained: 1 }, wallMs: 120 }) !== "complete") throw new Error("self-check: a SIGTERM below the harness bound was read as the bound");
-  if (callOutcome("PreToolUse", { signal: "SIGSEGV", pending: 0, metric: { drained: 1 }, wallMs: HARNESS_BOUND_MS + 12 }) !== "complete") throw new Error("self-check: a crash signal was reported as the harness bound");
-  if (callOutcome("SessionStart", { signal: null, pending: 1, metric: { recapSkip: "off" }, wallMs: 90 }) !== "complete") throw new Error("self-check: SessionStart's own spool file is unfinished");
+  const complete: CallResult = { arm: "jit", event: "PreToolUse", run: 0, exit: 0, signal: null, wallMs: 100,
+    stdoutBytes: 0, home: [], ownRow: "exactly-one", rows: ["seed", "mine"], spoolAfter: 0, metric: "[]", outcome: "complete",
+    transpilerFiles: 0, masked: { stdout: "", stderr: "" } };
+  const equalPair = (r: CallResult) => compareCalls([r], [r]).equal;
+  deepStrictEqual(equalPair(complete), true);
+  for (const patch of [{ spoolAfter: 1 }, { rows: ["seed"] }, { ownRow: "duplicate" }, { ownRow: "mismatch" }, { exit: 1 }, { signal: "SIGTERM" }]) {
+    deepStrictEqual(equalPair({ ...complete, ...patch }), false);
+  }
+  const session = { ...complete, event: "SessionStart", rows: ["seed"], spoolAfter: 1, ownRow: "none" };
+  deepStrictEqual(equalPair(session), false);
+  deepStrictEqual(equalPair({ ...session, masked: { stdout: JSON.stringify({ hookSpecificOutput: { additionalContext: workMarker } }), stderr: "" } }), true);
+  deepStrictEqual(callOutcome({ ...complete, signal: "SIGTERM", wallMs: HARNESS_BOUND_MS }), "host-stall");
   const backlogRow = (index: number) => ({ event: "PostToolUse", excerpt: `aot backlog ${index}` });
   const clean = recoveryInventory([0, 1, 2, 3].map(backlogRow).concat([{ event: "Stop", excerpt: "e" }, { event: "PostToolUse", excerpt: "echo 99" }]), "Stop", true);
   if (!clean.spoolComplete || !clean.backlogOnce || clean.backlogRows !== 4 || clean.stopRows !== 1) throw new Error(`self-check: a complete recovery inventory was not read as complete: ${JSON.stringify(clean)}`);
@@ -810,10 +833,15 @@ export function selfCheck(): void {
   if (missing.backlogOnce || missing.backlogRows !== 3 || missing.stopRows !== 0) throw new Error(`self-check: a short recovery inventory was read as complete: ${JSON.stringify(missing)}`);
   const bounded: DeadlineObservation = { arm: "jit", event: "Stop", exit: 0, hookExit: "exit", signal: null, wallMs: 123, stopped: [1], workerPattern: "/w.ts",
     command: "bun /w.ts", selection: { polls: 1, ambiguous: 0 }, survivorsAfterExit: 0, timing: { killAtMs: 113, boundedWaitReturnAtMs: 113.4, workerExitObserved: 1 },
-    metric: { transcriptStopReason: "deadline", drainSkipped: 1 }, spoolAfter: 5, recoveryCalls: 1, recoveredRows: 7, recoveredBacklog: 4,
+    metric: { wallMs: 115, transcriptStopReason: "deadline", drainSkipped: 1 }, spoolAfter: 5, recoveryCalls: 1, recoveredRows: 7, recoveredBacklog: 4,
     recovered: { spoolComplete: true, backlogRows: 4, backlogOnce: true, stopRows: 1 }, spoolAfterRecovery: 0 };
   if (deadlineVerdict(bounded).ok !== true) throw new Error(`self-check: a bounded reap and complete recovery did not pass: ${deadlineVerdict(bounded).notes.join("; ")}`);
   for (const broken of [
+    { patch: { timing: { killAtMs: 116, boundedWaitReturnAtMs: 117, workerExitObserved: 1 } }, note: "a late kill" },
+    { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 112, workerExitObserved: 1 } }, note: "a reversed interval" },
+    { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 123.001, workerExitObserved: 1 } }, note: "rounding down an overrun" },
+    { patch: { wallMs: R2_WALL_MAX_MS + 1 }, note: "an over-budget invocation" },
+    { patch: { metric: { ...bounded.metric, wallMs: HANDLER_MS + 1 } }, note: "an over-budget handler" },
     { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 131 } }, note: "a bounded wait past the product's reap bound" },
     { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 113.4, workerExitObserved: 0 } }, note: "an unobserved worker exit" },
     { patch: { timing: undefined }, note: "no reap clocks at all" },
@@ -823,6 +851,19 @@ export function selfCheck(): void {
   ] as { patch: Partial<DeadlineObservation>; note: string }[]) {
     if (deadlineVerdict({ ...bounded, ...broken.patch }).ok) throw new Error(`self-check: ${broken.note} still passed the deadline verdict`);
   }
+  const scratch = mkdtempSync(join(tmpdir(), "amem-stage-check-"));
+  try {
+    const tree = join(scratch, "tree"), sentinel = join(scratch, "original");
+    mkdirSync(tree);
+    writeFileSync(sentinel, "intact");
+    for (const target of [sentinel, scratch]) {
+      const link = join(tree, "linked");
+      symlinkSync(target, link);
+      throws(() => checkStageTree(tree), /Unsafe stage entry/);
+      rmSync(link);
+    }
+    deepStrictEqual(readFileSync(sentinel, "utf8"), "intact");
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
   const workerArgv = "bun --smol /stage/src/session-brief-worker.ts";
   if (!namesWorker(workerArgv, "/stage/src/session-brief-worker.ts")) throw new Error("self-check: the worker's own argv was not recognised");
   if (namesWorker("bun --smol /root/bin/amem.js hook Stop", "/stage/src/session-brief-worker.ts")) throw new Error("self-check: a pre-exec clone carrying the hook's argv was accepted as the worker");
@@ -869,9 +910,8 @@ if (import.meta.main) {
     if (process.argv.includes("--flag-probe")) {
       for (const row of await flagProbe(root, resolve(arg("--probe-stage") ?? mkdtempSync(join(tmpdir(), "amem-aot-probe-"))), arg("--tree") ? resolve(arg("--tree")!) : undefined)) emit(row);
     }
-    const { warmups, stalls, calls, verdicts } = await equivalence(root, stage, events, runs);
+    const { warmups, calls, verdicts } = await equivalence(root, stage, events, runs);
     for (const call of warmups) emit({ kind: "equivalence-warmup", ...call });
-    for (const call of stalls) emit({ kind: "equivalence-stall", ...call });
     for (const call of calls) emit({ kind: "equivalence", ...call });
     for (const verdict of verdicts) emit({ kind: "equivalence-verdict", ...verdict });
     for (const armName of ["jit", "compiled"] as const) {
