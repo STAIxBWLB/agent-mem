@@ -606,13 +606,19 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
     // is not a property of the stage.
     let recoveryCalls = 0, spoolAfterRecovery = spoolAfter;
     for (; recoveryCalls < 3 && spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files > 0; recoveryCalls++) {
-      Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      const recoveryResult = Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      if (recoveryResult.exitCode !== 0 || recoveryResult.signalCode || recoveryResult.stderr.length || recoveryResult.stdout.length)
+        throw new Error("The deadline recovery hook did not exit cleanly");
       spoolAfterRecovery = readHookSpoolStatus(f.base);
     }
     const recovered = await captureRows(f);
     // Only the four staged backlog excerpts count once each, plus the killed call's own row: the recovery calls stage and
     // drain one row each of their own.
     const inventory = recoveryInventory(recovered, event, spoolAfterRecovery.complete);
+    const expectedFollowups = Array.from({ length: recoveryCalls }, (_, i) => `echo ${99 + i}\naot ${99 + i}`);
+    const followupsOnce = recovered.length === 5 + recoveryCalls && expectedFollowups.every(excerpt =>
+      recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
+    if (!followupsOnce) throw new Error("The deadline recovery calls must also save their own captures exactly once");
     const timing = reapTiming(metric);
     return { arm: arm.name, event, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped,
       workerPattern: pattern, ...(command ? { command } : {}), selection, survivorsAfterExit, ...(timing ? { timing } : {}), metric,

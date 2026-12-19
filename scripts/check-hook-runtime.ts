@@ -7,7 +7,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
-import { compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
+import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
 import { captureRows, compareCalls, deadlineVerdict, equivalenceEvents, homePaths, maskVolatile, observeDeadline } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
@@ -124,6 +124,7 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   const remaining = spool.complete ? spool.active.files + spool.reserve.files : -1;
   log("queued-recovery", { label, applied: receipt.applied, retained: receipt.retained, rows: rows.length, pending: remaining, wallMs });
   requireRecoveredRows(rows, expected, remaining);
+  deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] }, "Recovery left additional or unreadable capture rows");
   warnings.push(`${label}: 1 queued capture recovered exactly once after a ${wallMs.toFixed(2)} ms call`);
   return rows;
 }
@@ -156,6 +157,8 @@ function comparableAfterRecovery(ref: Call, native: Call) {
       ref.ownRow !== "exactly-one" || JSON.stringify(ref.rows) !== JSON.stringify(native.rows) ||
       JSON.stringify(ref.home) !== JSON.stringify(native.home)) return false;
   if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache || ref.captureUnreadable?.length)) return false;
+  const output = "masked" in ref ? ref.masked : ref;
+  if (output.stdout !== "" || output.stderr !== "") return false;
   const metric = (s: string) => JSON.stringify(JSON.parse(s).filter(([key]: [string]) => key !== "drained" && key !== "rssSources"));
   return metric(ref.metric!) === metric(native.metric!);
 }
@@ -353,7 +356,8 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
       view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
       (!capture || view.rows.includes(own));
     if (valid && !reference.metric.abandonedChildren && !reference.metric.captureDrops && !reference.metric.hookRuntime && JSON.stringify(view) === JSON.stringify(ref)) continue;
-    if (difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false)) problems.push(name);
+    difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
+    problems.push(name);
   }
   return problems;
 }

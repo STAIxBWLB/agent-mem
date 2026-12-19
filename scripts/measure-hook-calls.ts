@@ -107,7 +107,7 @@ export interface CallSample { hookRuntime?: string; handlerMs?: number; run?: nu
 export interface HookLaunch { preparedHome?: string; argv: readonly string[]; env?: Record<string, string>; label?: string }
 
 /** Rows this fixture's capture files hold; a file the reader cannot see rows in is named instead of failing the run. */
-function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
+export function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
   if (!existsSync(base)) return { rows: 0, unreadable: [] };
   const files = readdirSync(base, { recursive: true, encoding: "utf8" }).filter(path => /(?:^|[\\/])capture\.db$/.test(path));
   let rows = 0;
