@@ -54,7 +54,7 @@ const HARNESS_BOUND_MS = 10_000;
 const HARNESS_BOUND_SLACK_MS = 1_000;
 /** src/hooks.ts REAP_BOUND_MS: how long the parent waits for a killed worker before abandoning it. */
 const PRODUCT_REAP_BOUND_MS = 10;
-/** The deadline call's own wait on the hook: far above the host's 1 s budget, and finite so a stuck hook is recorded. */
+/** The deadline call's own wait on the hook: far above the handler's 140 ms worker deadline, and finite so a stuck hook is recorded. */
 const DEADLINE_EXIT_BOUND_MS = 20_000;
 
 /** Fields only the volatile wrapper carries: a row's identity and clock, never its content. */
@@ -293,9 +293,11 @@ export function jitArm(arm: Arm): boolean {
 
 /**
  * How a call's own record says it ended: the harness bound ended it, it left its own work unfinished, or neither.
- * A recorded deadline kill (`drainSkipped`) is the compiled arm reaching the deadline, which is a cell to compare; so is
- * a crash signal (SIGSEGV, SIGBUS). Only the harness's own bound ends a call with SIGTERM, and the product's deadline is
- * 1 s, so a call still running at that bound measured the host.
+ * A crash signal (SIGSEGV, SIGBUS) is a cell to compare. Only the harness's own bound ends a call with SIGTERM; the
+ * product's own limit sits far below it, in the handler's 140 ms budget, where it kills the call's worker and never the
+ * call. A spool this call left behind with no drain recorded is therefore unfinished whatever the metric says, because
+ * the only skip counter the product writes belongs to a killed transcript worker, and the events compared here have no
+ * transcript at all.
  */
 export type CallOutcome = "complete" | "host-stall" | "unfinished";
 
@@ -307,22 +309,40 @@ export function skipRecorded(metric: Metric | undefined): boolean {
 
 /**
  * A retake is owed only to independent evidence that the host, not the stage, ended the call: the harness bound firing.
- * Work left spooled with neither a drain nor a recorded deadline kill is the opposite finding — the call did not finish
- * its own work — so it is kept as incomplete and withholds the gate instead of being re-taken out of the series, since a
- * retake here would hide exactly the difference AC4 exists to compare.
+ * Work left spooled with no drain recorded is the opposite finding — the call did not finish its own work — so it is kept
+ * as incomplete and withholds the gate instead of being re-taken out of the series, since a retake here would hide
+ * exactly the difference AC4 exists to compare. A deadline skip in the metric is not evidence that the host ended this
+ * call: the product records it only for a killed transcript worker, and these events carry no transcript.
  */
 export function callOutcome(event: string, outcome: { signal: string | null; pending: number; metric: Metric | undefined; wallMs: number }): CallOutcome {
   if (outcome.signal === "SIGTERM" && outcome.wallMs >= HARNESS_BOUND_MS - HARNESS_BOUND_SLACK_MS) return "host-stall";
-  if (DRAINING_EVENTS.has(event) && outcome.pending > 0 && outcome.metric?.drained === undefined && !skipRecorded(outcome.metric)) return "unfinished";
+  if (DRAINING_EVENTS.has(event) && outcome.pending > 0 && outcome.metric?.drained === undefined) return "unfinished";
   return "complete";
 }
 
-export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; spoolAfter: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+export type OwnRow = "exactly-one" | "duplicate" | "mismatch" | "none";
+
+/**
+ * How this call's own capture stands in its fresh fixture. The seeded fixture already holds one row, so the call's own
+ * capture is one row naming the call (`aot <run>` in the prompt, `echo <run>` in the tool call) and a store grown by no
+ * more than that row. A drain reported over a duplicate, a foreign row or no row at all is not the capture this call
+ * staged, however well the two arms' row sets agree.
+ */
+export function ownRowOf(rows: readonly Record<string, unknown>[], seeded: number, event: string, run: number): OwnRow {
+  const marker = new RegExp(`(?:^|[^0-9])(?:aot|echo) ${run}(?![0-9])`);
+  const own = rows.filter(row => row.event === event && marker.test(String(row.excerpt ?? "")));
+  if (own.length > 1) return "duplicate";
+  if (own.length === 0) return rows.length > seeded ? "mismatch" : "none";
+  return rows.length === seeded + 1 ? "exactly-one" : "mismatch";
+}
+
+export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: OwnRow; spoolAfter: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
   if (!spoolBefore.complete) throw new Error(`the fixture spool inventory is incomplete before ${event}; rerun with a fresh fixture`);
   const metricsBefore = readMetrics(f.base).length;
+  const seeded = (await captureRows(f)).length;
   const started = performance.now();
   // The child inherits the caller's TMPDIR, as a real hook inherits the person's: Bun's start cost grows with the
   // entries there, so the recorded count names the directory this call started under and TMPDIR=<small> is the control.
@@ -335,10 +355,13 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
   if (!spoolAfter.complete) throw new Error(`the fixture spool inventory is incomplete after ${event}; inspect the call and rerun`);
   const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
   const pending = spoolAfter.active.files + spoolAfter.reserve.files;
+  // Every compared cell is read after the clock stopped, and the one store read serves both the row cells and the
+  // own-capture cell.
+  const written = await captureRows(f);
   return {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
     stdoutBytes: result.stdout.byteLength, home: homePaths(f.base),
-    rows: (await captureRows(f)).map(comparableRow).sort(),
+    rows: written.map(comparableRow).sort(), ownRow: ownRowOf(written, seeded, event, run),
     spoolAfter: pending, metric: comparableMetric(metric),
     outcome: callOutcome(event, { signal: signalName(result.signalCode), pending, metric, wallMs }),
     transpilerFiles: transpilerCacheFiles(home),
@@ -348,7 +371,7 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
 
 export interface Verdict { event: string; reference: string; arm: string; equal: boolean; differing: string[]; incomplete: string[]; runs: number }
 
-function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict {
+export function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict {
   const differing: string[] = [], incomplete: string[] = [];
   const field = (name: string, pick: (row: CallResult) => unknown) => {
     const left = reference.map(row => JSON.stringify(pick(row))), right = candidate.map(row => JSON.stringify(pick(row)));
@@ -360,6 +383,7 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
   field("stderr", row => row.masked.stderr);
   field("home paths", row => row.home);
   field("capture rows", row => row.rows);
+  field("own row", row => row.ownRow);
   field("spool after", row => row.spoolAfter);
   field("metric", row => row.metric);
   field("transpiler cache", row => row.transpilerFiles);
@@ -367,6 +391,14 @@ function compareCalls(reference: CallResult[], candidate: CallResult[]): Verdict
   // in the series, not a matching observation, so the gate is withheld rather than read as equivalence.
   const unfinished = [...reference, ...candidate].filter(row => row.outcome !== "complete");
   if (unfinished.length) incomplete.push(`${unfinished.length} unfinished call(s): ${unfinished.map(row => `${row.arm}@${row.event}#${row.run} ${row.outcome}`).join(", ")}`);
+  // Equal cells are not equal work when both sides staged nothing: a draining event must leave each call holding the one
+  // capture row that names it and an empty spool. A spool both arms left pending is the drain not happening on either,
+  // and matching empty row sets are then two absences, not the capture this comparison exists to prove.
+  for (const row of [...reference, ...candidate]) {
+    if (!DRAINING_EVENTS.has(row.event)) continue;
+    if (row.ownRow !== "exactly-one") incomplete.push(`${row.arm}@${row.event}#${row.run} own capture ${row.ownRow}`);
+    if (row.spoolAfter !== 0) incomplete.push(`${row.arm}@${row.event}#${row.run} spool after ${row.spoolAfter}, not 0`);
+  }
   const first = reference[0];
   return { event: first?.event ?? "?", reference: first?.arm ?? "?", arm: candidate[0]?.arm ?? "?", equal: differing.length === 0 && incomplete.length === 0, differing, incomplete, runs: reference.length };
 }
@@ -557,8 +589,9 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
       if (first) { try { process.kill(first.pid, "SIGSTOP"); stopped.push(first.pid); command = first.command; } catch { /* exited first */ } }
       if (!stopped.length) await Bun.sleep(0.2);
     }
-    // A hook the host bounds at 1 s that outlives this bound is recorded as not exiting: an unbounded await here once
-    // cost a whole remote run when a stopped child held the hook in vfork.
+    // A hook that outlives this harness bound is recorded as not exiting and killed, so a stopped child holding the hook
+    // in vfork costs one cell rather than the run. The product's own limit is the handler's 140 ms worker deadline, which
+    // kills the call's worker and never the call; the host's 1 s limit sits outside this measurement.
     const outcome = await Promise.race([child.exited, Bun.sleep(DEADLINE_EXIT_BOUND_MS).then(() => "bound" as const)]);
     const exit = outcome === "bound" ? null : outcome, wallMs = Math.round((performance.now() - started) * 100) / 100;
     if (outcome === "bound") { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
@@ -567,7 +600,7 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
     // The kill must not cost the staged capture: ordinary JIT calls drain what the killed call left pending. One call is
-    // not always enough, because each ordinary call is itself bounded by the hook's 1 s deadline and a cold store with a
+    // not always enough, because every call's handler works under the same 140 ms worker deadline and a cold store with a
     // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
     // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
     // is not a property of the stage.
@@ -796,11 +829,26 @@ export function selfCheck(): void {
   if (callOutcome("PreToolUse", { signal: null, pending: 0, metric: {}, wallMs: 90 }) !== "complete") throw new Error("self-check: a call with nothing pending did not complete");
   if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: {}, wallMs: 90 }) !== "unfinished") throw new Error("self-check: a call with work left behind is not unfinished");
   if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: { drained: 1 }, wallMs: 90 }) !== "complete") throw new Error("self-check: a drained call is unfinished");
-  if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: { drainSkipped: 1 }, wallMs: 90 }) !== "complete") throw new Error("self-check: an accounted deadline kill is unfinished");
+  if (callOutcome("PreToolUse", { signal: null, pending: 1, metric: { drainSkipped: 1 }, wallMs: 90 }) !== "unfinished") throw new Error("self-check: a deadline skip belongs to a killed transcript worker and these events carry none, so the spool left behind is unfinished");
   if (callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: { drained: 1 }, wallMs: HARNESS_BOUND_MS + 12 }) !== "host-stall") throw new Error("self-check: a call ended by the harness bound is not a host stall");
   if (callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: { drained: 1 }, wallMs: 120 }) !== "complete") throw new Error("self-check: a SIGTERM below the harness bound was read as the bound");
   if (callOutcome("PreToolUse", { signal: "SIGSEGV", pending: 0, metric: { drained: 1 }, wallMs: HARNESS_BOUND_MS + 12 }) !== "complete") throw new Error("self-check: a crash signal was reported as the harness bound");
   if (callOutcome("SessionStart", { signal: null, pending: 1, metric: { recapSkip: "off" }, wallMs: 90 }) !== "complete") throw new Error("self-check: SessionStart's own spool file is unfinished");
+  const seededRow = { event: "PostToolUse", excerpt: "p3 public capture fixture" };
+  const ownCapture = { event: "PreToolUse", excerpt: `echo 1 | {"stdout":"ok"}` };
+  if (ownRowOf([seededRow, ownCapture], 1, "PreToolUse", 1) !== "exactly-one") throw new Error("self-check: a call's own capture row was not read as its own");
+  if (ownRowOf([seededRow, ownCapture, ownCapture], 1, "PreToolUse", 1) !== "duplicate") throw new Error("self-check: a duplicated capture row was read as the call's own");
+  if (ownRowOf([seededRow, { event: "PreToolUse", excerpt: "echo 10" }], 1, "PreToolUse", 1) !== "mismatch") throw new Error("self-check: another call's row was read as this call's own");
+  if (ownRowOf([seededRow], 1, "PreToolUse", 1) !== "none") throw new Error("self-check: a call that staged nothing was read as holding its capture");
+  const callRow = (extra: Partial<CallResult> = {}): CallResult => ({ arm: "jit", event: "PreToolUse", run: 1, exit: 0, signal: null, wallMs: 20, stdoutBytes: 3, home: ["capture.db"],
+    rows: ["row-a"], ownRow: "exactly-one", spoolAfter: 0, metric: "none", outcome: "complete", transpilerFiles: 0, masked: { stdout: "", stderr: "" }, ...extra });
+  const compared = (extra: Partial<CallResult>, event = "PreToolUse") => compareCalls([callRow({ event })], [callRow({ event, arm: "compiled", ...extra })]);
+  if (!compared({}).equal || compared({}).incomplete.length) throw new Error("self-check: two identical complete calls are not equal");
+  if (compared({ ownRow: "none" }).equal || !compared({ ownRow: "none" }).incomplete.some(note => /own capture none/.test(note))) throw new Error(`self-check: a call holding no capture of its own passed equivalence: ${JSON.stringify(compared({ ownRow: "none" }).incomplete)}`);
+  if (compared({ spoolAfter: 1 }).equal || !compared({ spoolAfter: 1 }).incomplete.some(note => /spool after 1, not 0/.test(note))) throw new Error(`self-check: a spool both arms left pending passed equivalence: ${JSON.stringify(compared({ spoolAfter: 1 }).incomplete)}`);
+  const sessionStartShape: Partial<CallResult> = { event: "SessionStart", ownRow: "none", spoolAfter: 1 };
+  const sessionStart = compareCalls([callRow(sessionStartShape)], [callRow({ ...sessionStartShape, arm: "compiled" })]);
+  if (!sessionStart.equal || sessionStart.incomplete.length) throw new Error(`self-check: SessionStart's own spool file was held against equivalence: ${JSON.stringify(sessionStart.incomplete)}`);
   const backlogRow = (index: number) => ({ event: "PostToolUse", excerpt: `aot backlog ${index}` });
   const clean = recoveryInventory([0, 1, 2, 3].map(backlogRow).concat([{ event: "Stop", excerpt: "e" }, { event: "PostToolUse", excerpt: "echo 99" }]), "Stop", true);
   if (!clean.spoolComplete || !clean.backlogOnce || clean.backlogRows !== 4 || clean.stopRows !== 1) throw new Error(`self-check: a complete recovery inventory was not read as complete: ${JSON.stringify(clean)}`);

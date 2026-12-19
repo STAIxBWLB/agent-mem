@@ -17,19 +17,24 @@
  * three locations the start picks: the JIT hook writes it under XDG, and so does the worker a drain starts, because the
  * product hands that worker PATH, HOME and AMEM_HOME only and no XDG variable, which on Linux moves the cache to
  * `.bun/install/cache`. All three locations are counted, so both starts are read on either platform.
- * Only those calls fill it: the project-cache warm runs under a home of its own, and one untimed call per event reports
- * what a single start of the arm leaves, so the warm figure every sample asserts belongs to processes the series ran. A
- * warmup sweep per event and cache state must leave it stable, and only an arm whose starts are all compiled may leave
+ * Only those calls fill it: the project-cache warm keeps the series HOME and diverts only the Bun cache its own start
+ * writes, and one untimed call per event reports what a single start of the arm leaves, so the warm figure every sample
+ * asserts belongs to processes the series ran. The warm must publish a binding under that same home, because the scope
+ * it is validated against hashes HOME; a `hit` sample is taken only after the harness has read that binding back and
+ * resolved through it with a Git reader that refuses every read, so a `hit` cell means the call hit, not that a warm ran.
+ * A warmup sweep per event and cache state must leave it stable, and only an arm whose starts are all compiled may leave
  * it at 0, which is then its reading rather than a missing one. A call whose write-open was contended spools and exits
  * before the schema exists, so it is reported as a pending spool with 0 capture rows readable, never as a failed run.
  * --out writes every emitted row to one JSON array, and --compare-with <that file> compares this arm's timed calls one
  * by one against it: same event, same cache state, same position in the series, on what each call did (exit, signal,
- * masked stdout and stderr, home paths, the row it wrote, spool count, metric row) and never on how long it took. A cell
+ * masked stdout and stderr, home paths, the row it wrote, spool count, metric row) and never on how long it took. The
+ * reference is read before anything is written, an --out naming that same file is refused rather than allowed to replace
+ * the baseline, and the complete record is written whether the gate passes or not. A cell
  * the reference never recorded counts as a failed comparison, and the run exits 1 rather than let a series stand for a
  * baseline it was not measured against. Only a call this harness's own bound ended is retaken, twice at most, with every
  * retake kept beside the sample, because that bound is the only observation that names the host; a call that left its own
  * work spooled with neither a drain nor a deadline record is unfinished, keeps its place in the series and withholds the
- * gate. A --hook-env may not set HOME, AMEM_HOME,
+ * gate, and so does a call that exited non-zero on its own. A --hook-env may not set HOME, AMEM_HOME,
  * AGENTHUB_HOME or XDG_CONFIG_HOME: those decide where the hook stores its capture, so an arm free to move them would be
  * timed against a home the comparison does not read. It may not set BUN_RUNTIME_TRANSPILER_CACHE_PATH either, because
  * the series counts the cache its own processes write under the series home.
@@ -42,7 +47,8 @@ import { Database } from "bun:sqlite";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { readHookSpoolStatus } from "../src/hook-spool.ts";
+import { hookCaptureScope, readHookSpoolStatus } from "../src/hook-spool.ts";
+import { resolveHookProject } from "../src/hook-project.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
@@ -108,7 +114,7 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
 export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
@@ -175,14 +181,16 @@ export function hasJitStart(launch?: HookLaunch): boolean {
 }
 
 /**
- * What one timed call's own work came to. Only this harness's bound ends a call with SIGTERM, and the product's deadline
- * is 1 s, so a call still running at that bound measured the host and is the one outcome a retake may replace. A call
- * that left work spooled with neither a drain nor a deadline record did not finish its own work: it is unfinished, and
- * retaking it would hide exactly the difference AC4 compares. The skip counter is a count, so a recorded zero is no kill.
+ * What one timed call's own work came to. Only this harness's bound ends a call with SIGTERM, and that bound is the one
+ * observation that names the host; the handler's own worker deadline sits far below it, inside the handler's 140 ms
+ * budget, so a call the product killed is never a host stall. Any other non-zero exit or signal is the arm's own
+ * failure, and a call that left work spooled with neither a drain nor a deadline record did not finish its own work.
+ * Both are unfinished: retaking either would hide exactly the difference AC4 compares.
  */
-export function callOutcome(event: CallEvent, sample: { signal?: string | number | null; pending?: number; metric?: Record<string, unknown>; wallMs: number }): CallOutcome {
+export function callOutcome(event: CallEvent, sample: { exit: number | null; signal?: string | number | null; pending?: number; metric?: Record<string, unknown>; wallMs: number }): CallOutcome {
   if (sample.signal === "SIGTERM" && sample.wallMs >= CALL_BOUND_MS - CALL_BOUND_SLACK_MS) return "host-stall";
-  if (DRAINING_EVENTS.has(event) && (sample.pending ?? 0) > 0 && sample.metric?.drained === undefined && !skipRecorded(sample.metric)) return "unfinished";
+  if (sample.exit !== 0) return "unfinished";
+  if (DRAINING_EVENTS.has(event) && (sample.pending ?? 0) > 0 && sample.metric?.drained === undefined) return "unfinished";
   return "complete";
 }
 
@@ -245,14 +253,18 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
   if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
-  // A call this harness's own bound ended still yields the evidence of what it left; the retake loop replaces it. Any
-  // other non-zero exit means the arm itself did not run, which the sample cannot stand for.
+  // A call this harness's own bound ended still yields the evidence of what it left; the retake loop replaces it. A timed
+  // call that failed on its own is recorded with its exit and cause and holds its place in the series, so one bad cell
+  // costs neither that call's cells nor every later call's row; only a warmup or instrumentation failure stops the run.
   const boundEnded = result.signalCode === "SIGTERM" && wallMs >= CALL_BOUND_MS - CALL_BOUND_SLACK_MS;
-  if (result.exitCode !== 0 && !boundEnded) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${argv.join(" ")} runs from that root and rerun`);
+  const callFailure = result.exitCode === 0 || boundEnded ? undefined
+    : `exit ${result.exitCode} signal ${result.signalCode ?? "none"}: ${stderrExcerpt(result.stderr.toString())}`;
+  if (callFailure !== undefined && run < 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: ${callFailure}; check that ${argv.join(" ")} runs from that root and rerun`);
   const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
   if (expectedCacheFiles !== undefined) assertWarmCache(platformCacheFiles(cacheHome), expectedCacheFiles);
-  const sample: CallSample = { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks };
+  const sample: CallSample = { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null,
+    ...(callFailure === undefined ? {} : { failure: callFailure }), marks };
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
     sample.metric = comparableMetric(hookRow);
@@ -273,7 +285,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     const written = await captureRows(f);
     sample.rows = written.map(comparableRow).sort();
     sample.ownRow = ownRowOf(written, event, run);
-    sample.outcome = callOutcome(event, { signal: result.signalCode ?? null, pending: sample.spoolAfter, metric: hookRow, wallMs });
+    sample.outcome = callOutcome(event, { exit: result.exitCode, signal: result.signalCode ?? null, pending: sample.spoolAfter, metric: hookRow, wallMs });
   }
   return sample;
 }
@@ -429,10 +441,31 @@ function summarizeWorker(samples: CallSample[], control: CallSample[]) {
 
 /** The cells AC4 compares for one call: what it did and left behind, never how long it took. */
 const TIMED_CELLS: readonly [string, (s: CallSample) => unknown][] = [
-  ["exit", s => s.exit], ["signal", s => s.signal ?? null], ["stdout", s => s.stdout], ["stderr", s => s.stderr],
+  ["exit", s => s.exit], ["signal", s => s.signal], ["stdout", s => s.stdout], ["stderr", s => s.stderr],
   ["home paths", s => s.home], ["capture rows", s => s.rows], ["own row", s => s.ownRow], ["spool after", s => s.spoolAfter],
   ["metric", s => s.metric],
 ];
+
+/**
+ * The spool count each event's own capture is expected to leave: the events whose call drains end at an empty spool, and
+ * SessionStart stages one record it never drains. An event not listed writes no capture, so its row set is optional.
+ */
+const CAPTURE_LEFTOVERS: Readonly<Record<string, number>> = { PostToolUse: 0, UserPromptSubmit: 0, SessionStart: 1 };
+
+/**
+ * Whether one side's call left the capture that call staged: a readable row set holding exactly the one row this call
+ * wrote, and the spool count its event is expected to leave. Two calls that both staged nothing produce matching empty
+ * rows and matching leftover spools, and neither is the work the other did.
+ */
+function captureEvidence(event: string, sample: CallSample): string[] {
+  const expected = CAPTURE_LEFTOVERS[event];
+  if (expected === undefined) return [];
+  const missing: string[] = [];
+  if (sample.captureUnreadable !== undefined) missing.push("capture unreadable");
+  if (sample.ownRow !== "exactly-one") missing.push(`own row ${sample.ownRow ?? "unrecorded"}`);
+  if (sample.spoolAfter !== expected) missing.push(`spool after ${sample.spoolAfter ?? "unrecorded"}, not ${expected}`);
+  return missing;
+}
 
 export interface TimedComparison { event: CallEvent; cache: "miss" | "hit"; run: number; reference: string; arm: string; equal: boolean; differing: string[]; incomplete: string[] }
 
@@ -464,6 +497,10 @@ export function compareTimed(reference: readonly CallSample[], referenceArm: str
         const mine = pick(left), theirs = pick(right);
         if (mine === undefined || theirs === undefined) incomplete.push(name);
         else if (JSON.stringify(mine) !== JSON.stringify(theirs)) differing.push(name);
+      }
+      // Equal cells are not equal work when both sides staged nothing: each side must also hold its own capture.
+      for (const [side, sideSample] of [[referenceArm, left], [candidateArm, right]] as const) {
+        for (const reason of captureEvidence(event, sideSample)) incomplete.push(`${side} ${reason}`);
       }
       rows.push({ event, cache, run, reference: referenceArm, arm: candidateArm, equal: differing.length === 0 && incomplete.length === 0, differing, incomplete });
     }
@@ -507,16 +544,31 @@ function selfCheck(): void {
   deepStrictEqual([sessionStages["metadata wait (containing)"], sessionStages["project resolution"],
     sessionStages["brief build"], sessionStages["context screen"]], [6, 3, 3, 1]);
   deepStrictEqual(summarize([session]).unattributedP50, 10);
-  const timed: CallSample = { ...session, stdout: "done\n", stderr: "", home: ["capture.db"], rows: ["row-a"], ownRow: "exactly-one", spoolAfter: 0, metric: "{\"kind\":\"hook\"}" };
+  const timed: CallSample = { ...session, stdout: "done\n", stderr: "", home: ["capture.db"], rows: ["row-a"], ownRow: "exactly-one", spoolAfter: 1, signal: null, metric: "{\"kind\":\"hook\"}" };
   const other: CallSample = { ...timed, wallMs: 999 };
   const compared = compareTimed([timed, timed], "jit", [other, other], "compiled");
   deepStrictEqual([compared.length, timedGate(compared).gate], [2, "pass"]);
   deepStrictEqual([compared[0]!.event, compared[0]!.cache, compared[0]!.run, compared[0]!.reference, compared[0]!.arm], ["SessionStart", "miss", 0, "jit", "compiled"]);
-  deepStrictEqual(compareTimed([timed], "jit", [{ ...timed, spoolAfter: 1 }], "compiled").map(row => row.differing), [["spool after"]]);
+  deepStrictEqual(compareTimed([timed], "jit", [{ ...timed, spoolAfter: 0 }], "compiled").map(row => [row.differing, row.incomplete]),
+    [[["spool after"], ["compiled spool after 0, not 1"]]]);
   deepStrictEqual(compareTimed([timed], "jit", [{ ...timed, rows: undefined }], "compiled").map(row => [row.equal, row.incomplete]), [[false, ["capture rows"]]]);
   deepStrictEqual(compareTimed([timed, timed], "jit", [timed], "compiled").map(row => row.incomplete), [[], ["candidate call missing"]]);
   deepStrictEqual([timedGate([]).calls, timedGate([]).gate, timedGate(compareTimed([timed], "jit", [{ ...timed, exit: 1 }], "compiled")).differing],
     [0, "withheld", 1]);
+  // A missing signal field is not a null one: it stays an incomplete cell instead of being compared as an absent signal.
+  deepStrictEqual(compareTimed([timed], "jit", [{ ...timed, signal: undefined }], "compiled").map(row => [row.equal, row.incomplete]), [[false, ["signal"]]]);
+  // Equal cells are not equal work when both sides staged nothing: a draining event must show its own row and an empty
+  // spool on each side, while SessionStart's one staging spool is that event's own expectation.
+  const drain: CallSample = { ...timed, event: "PostToolUse", spoolAfter: 0 };
+  deepStrictEqual(compareTimed([drain], "jit", [drain], "compiled").map(row => [row.equal, row.incomplete]), [[true, []]]);
+  deepStrictEqual(compareTimed([drain], "jit", [{ ...drain, rows: [], ownRow: "none" }], "compiled").map(row => [row.differing, row.incomplete]),
+    [[["capture rows", "own row"], ["compiled own row none"]]]);
+  deepStrictEqual(compareTimed([drain], "jit", [{ ...drain, spoolAfter: 1 }], "compiled").map(row => [row.differing, row.incomplete]),
+    [[["spool after"], ["compiled spool after 1, not 0"]]]);
+  deepStrictEqual(compareTimed([drain], "jit", [{ ...drain, captureUnreadable: ["capture.db"] }], "compiled").map(row => row.incomplete), [["compiled capture unreadable"]]);
+  // A match of two empty row sets and two empty spools is two calls that both failed to capture, not an equivalent pair.
+  deepStrictEqual(compareTimed([{ ...drain, rows: [], ownRow: "none" }], "jit", [{ ...drain, rows: [], ownRow: "none" }], "compiled")
+    .map(row => [row.equal, row.incomplete]), [[false, ["jit own row none", "compiled own row none"]]]);
   // A row carrying this call's excerpt must also be the only row: a wrong event or a duplicate is not this call's capture.
   deepStrictEqual([
     ownRowOf([{ event: "PreToolUse", excerpt: "echo 1\ncall 1" }], "PreToolUse", 1),
@@ -527,19 +579,20 @@ function selfCheck(): void {
   ], ["exactly-one", "mismatch", "duplicate", "mismatch", "none"]);
   deepStrictEqual(compareTimed([{ ...timed, ownRow: "exactly-one" }], "jit", [{ ...timed, ownRow: "duplicate" }], "compiled").map(row => row.differing), [["own row"]]);
   deepStrictEqual(compareTimed([{ ...timed, ownRow: "exactly-one", outcome: "unfinished" }], "jit", [{ ...timed, ownRow: "exactly-one" }], "compiled").map(row => [row.equal, row.incomplete]), [[false, ["unfinished call"]]]);
-  // Only this harness's bound names the host; an unexplained spool is unfinished and holds its place, and a recorded
-  // zero skip is no deadline record at all.
+  // Only this harness's own bound names the host. A non-zero exit, a signal below that bound and an unexplained spool
+  // are all this arm's own unfinished work, and a recorded deadline skip does not turn the second into a host stall.
   deepStrictEqual([
-    callOutcome("PostToolUse", { pending: 1, metric: {}, wallMs: 120 }),
-    callOutcome("PostToolUse", { pending: 0, metric: {}, wallMs: 120 }),
-    callOutcome("PostToolUse", { pending: 1, metric: { drained: 1 }, wallMs: 120 }),
-    callOutcome("PostToolUse", { pending: 1, metric: { drainSkipped: 1 }, wallMs: 120 }),
-    callOutcome("PostToolUse", { pending: 1, metric: { drainSkipped: 0 }, wallMs: 120 }),
-    callOutcome("PreToolUse", { pending: 1, metric: {}, wallMs: 120 }),
-    callOutcome("SessionStart", { signal: "SIGTERM", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
-    callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: {}, wallMs: 120 }),
-    callOutcome("PreToolUse", { signal: "SIGSEGV", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
-  ], ["unfinished", "complete", "complete", "complete", "unfinished", "complete", "host-stall", "complete", "complete"]);
+    callOutcome("PostToolUse", { exit: 0, pending: 1, metric: {}, wallMs: 120 }),
+    callOutcome("PostToolUse", { exit: 0, pending: 0, metric: {}, wallMs: 120 }),
+    callOutcome("PostToolUse", { exit: 0, pending: 1, metric: { drained: 1 }, wallMs: 120 }),
+    callOutcome("PostToolUse", { exit: 3, pending: 1, metric: { drainSkipped: 1 }, wallMs: 120 }),
+    callOutcome("PostToolUse", { exit: 0, pending: 1, metric: { drainSkipped: 1 }, wallMs: 120 }),
+    callOutcome("PreToolUse", { exit: 3, pending: 0, metric: {}, wallMs: 120 }),
+    callOutcome("PreToolUse", { exit: 0, pending: 1, metric: {}, wallMs: 120 }),
+    callOutcome("SessionStart", { exit: null, signal: "SIGTERM", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
+    callOutcome("PreToolUse", { exit: null, signal: "SIGTERM", pending: 0, metric: {}, wallMs: 120 }),
+    callOutcome("PreToolUse", { exit: null, signal: "SIGSEGV", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
+  ], ["unfinished", "complete", "complete", "unfinished", "unfinished", "unfinished", "complete", "host-stall", "unfinished", "unfinished"]);
   // Only an arm whose starts compile TypeScript has a platform cache to warm.
   deepStrictEqual([
     hasJitStart(), hasJitStart({ argv: ["/stage/dist/amem-hook"] }),
@@ -550,11 +603,12 @@ function selfCheck(): void {
 }
 
 /**
- * Warms the hook's own project cache for a `hit` call. It runs under a home of its own: this script is not a start the
- * arm measures, and given the series home Bun would write its transpiler cache into the directory every sample asserts,
- * so part of that figure would belong to a process the series never timed.
+ * Warms the hook's own project cache for a `hit` call. It runs under the series home, because the binding it writes
+ * carries that home: `hookCaptureScope` hashes HOME into both the scope and the validity, so a binding warmed anywhere
+ * else could never match the call it exists to serve. Only the Bun cache this warm's own start writes is diverted, so
+ * the platform cache every sample asserts stays what the series' own calls made it.
  */
-function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>, home: string): void {
+function warmProjectCache(root: string, fixture: ReturnType<typeof hookFixture>, home: string, transpilerCache: string): void {
   const project = JSON.stringify(join(root, "src/hook-project.ts"));
   const spool = JSON.stringify(join(root, "src/hook-spool.ts"));
   const script = `import { resolveHookProject } from ${project};
@@ -562,10 +616,29 @@ import { hookCaptureScope } from ${spool};
 const cwd = process.cwd(), base = process.env.AMEM_HOME;
 resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemaining: () => 2000 });`;
   const result = Bun.spawnSync([process.execPath, "--smol", "-e", script], {
-    cwd: fixture.cwd, env: { ...fixture.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache") }, stdout: "pipe", stderr: "pipe", timeout: 10000,
+    cwd: fixture.cwd, env: { ...fixture.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache }, stdout: "pipe", stderr: "pipe", timeout: 10000,
   });
   if (result.exitCode !== 0) {
     throw new Error(`Could not warm the fixture project cache: ${stderrExcerpt(result.stderr.toString())}; check the selected package root and rerun.`);
+  }
+}
+
+/**
+ * Whether that warm published a binding this call can hit, read inside this process without a mark: the resolver is
+ * asked under the same home with a Git reader that refuses every read, so only a binding whose cwd, scope, validity,
+ * binary and project all still match can answer. A miss throws here, before any sample is taken, because a `hit` cell
+ * labelled by construction alone would be a timing of whatever the call actually found.
+ */
+function projectCacheHit(fixture: ReturnType<typeof hookFixture>): boolean {
+  const previousHome = process.env.HOME;
+  try {
+    process.env.HOME = fixture.env.HOME;
+    resolveHookProject({ cwd: fixture.cwd, base: fixture.base, scope: hookCaptureScope(fixture.cwd, fixture.base), publishCache: false,
+      timeRemaining: () => 2000, gitRead: () => { throw new Error("project cache miss"); } });
+    return true;
+  } catch { return false; }
+  finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
   }
 }
 
@@ -594,19 +667,23 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
   });
 }
 
-export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch) {
+/**
+ * @param onRow receives each series row as soon as it is taken, so a start that later fails leaves the calls before it.
+ */
+export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
-  const cacheHome = join(dir, "cache-home"), workerHome = join(dir, "worker-home"), warmHome = join(dir, "warm-home");
+  const cacheHome = join(dir, "cache-home"), workerHome = join(dir, "worker-home"), warmTranspilerCache = join(dir, "warm-transpiler");
   mkdirSync(cacheHome);
-  mkdirSync(warmHome);
+  mkdirSync(warmTranspilerCache);
   if (workerStages) mkdirSync(workerHome);
   // One HOME for the whole series. The product starts the worker with PATH, HOME and AMEM_HOME only, so a cache variable
   // passed to the hook can never reach it; HOME (with XDG_CACHE_HOME under it) is the one input both starts keep, and it
   // is where Bun then writes the platform cache this series counts. A fresh fixture home per call would leave that cache
   // cold for every sample, so the series home is shared and the warmup sweep is what fills it, out of real calls only.
+  // The project-cache warm runs under this same home, which is the only home the binding it publishes can answer for.
   const countedHome = workerStages ? workerHome : cacheHome;
   writeFileSync(preload, preloadSource(root, trace, failure, workerStages), { mode: 0o600 });
   writeFileSync(failure, "", { mode: 0o600 });
@@ -616,7 +693,12 @@ export async function measureCalls(root: string, runs: number, events: readonly 
       try {
         fixture.env.HOME = countedHome;
         fixture.env.XDG_CACHE_HOME = join(countedHome, ".cache");
-        if (cache === "hit") warmProjectCache(root, fixture, warmHome);
+        if (cache === "hit") {
+          warmProjectCache(root, fixture, countedHome, warmTranspilerCache);
+          if (!projectCacheHit(fixture)) {
+            throw new Error(`the warmed project cache did not answer a hit for ${event} under ${countedHome}, so the series would time a miss and call it a hit; check the fixture cwd, scope and git validity, then rerun.`);
+          }
+        }
         return await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
       } finally { fixture.close(); }
     };
@@ -645,15 +727,19 @@ export async function measureCalls(root: string, runs: number, events: readonly 
     for (const event of events) for (const cache of ["miss", "hit"] as const) {
       const samples: CallSample[] = [], control: CallSample[] = [], retakes: CallSample[] = [];
       for (let run = 0; run < runs; run++) {
-        if (workerStages && run % 2 === 1) control.push(await sample(event, cache, run, expectedCacheFiles, false));
+        if (workerStages && run % 2 === 1) { const taken = await sample(event, cache, run, expectedCacheFiles, false); control.push(taken); onRow?.({ kind: "control", ...taken }); }
         let taken = await sample(event, cache, run, expectedCacheFiles);
         // Only a call this harness's own bound ended is the host's, not the arm's, so only it is retaken; the retakes
         // stay beside the sample the series uses, and one that survives both retakes is compared as incomplete.
-        for (let retake = 1; taken.outcome === "host-stall" && retake <= 2; retake++) { retakes.push(taken); taken = await sample(event, cache, run, expectedCacheFiles); }
+        for (let retake = 1; taken.outcome === "host-stall" && retake <= 2; retake++) { retakes.push(taken); onRow?.({ kind: "retake", ...taken }); taken = await sample(event, cache, run, expectedCacheFiles); }
         samples.push(taken);
-        if (workerStages && run % 2 === 0) control.push(await sample(event, cache, run, expectedCacheFiles, false));
+        onRow?.({ kind: "sample", ...taken });
+        if (workerStages && run % 2 === 0) { const taken = await sample(event, cache, run, expectedCacheFiles, false); control.push(taken); onRow?.({ kind: "control", ...taken }); }
       }
-      out.push({ summary: summarize(samples, launch), samples, retakes, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
+      const summary = summarize(samples, launch);
+      onRow?.({ kind: "summary", ...summary });
+      if (workerStages) onRow?.({ kind: "worker-summary", ...summarizeWorker(samples, control) });
+      out.push({ summary, samples, retakes, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
     }
     return { cells: out, attribution: attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -782,34 +868,48 @@ if (import.meta.main) {
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
   const referenceArg = arg("--compare-with"), outArg = arg("--out");
+  const outPath = outArg === undefined ? undefined : resolve(outArg);
+  // The reference is read before anything is written. Two paths that name one file would make the write destroy the
+  // baseline this run is judged against, and a reference that is not a record stops the run before it starts.
+  let referenceRows: unknown[] | undefined;
+  if (referenceArg !== undefined) {
+    const referencePath = resolve(referenceArg);
+    const real = (path: string) => { try { return realPath(path); } catch { return path; } };
+    if (outPath !== undefined && (outPath === referencePath || real(outPath) === real(referencePath))) {
+      console.error(`measure-hook-calls: --out ${outArg} and --compare-with ${referenceArg} name the same file, so writing this run would replace the baseline it is compared against; give --out a path of its own and rerun`);
+      process.exit(2);
+    }
+    let reference: unknown;
+    try { reference = JSON.parse(readFileSync(referencePath, "utf8")); } catch { reference = undefined; }
+    if (!Array.isArray(reference)) { console.error(`measure-hook-calls: --compare-with ${referenceArg} is not the --out record of another run; write that run with --out and rerun`); process.exit(2); }
+    referenceRows = reference as unknown[];
+  }
   const records: unknown[] = [];
-  const emit = (row: object) => { records.push(row); console.log(JSON.stringify(row)); };
-  emit({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform, label: label ?? null, ...(hookLaunch ? { hookExec: hookLaunch.argv, hookEnv: Object.keys(hookLaunch.env ?? {}) } : {}) });
   const samples: CallSample[] = [];
-  const measured = await measureCalls(root, runs, events, workerStages, hookLaunch);
+  const emit = (row: object) => {
+    records.push(row);
+    if ((row as { kind?: string }).kind === "sample") samples.push(row as unknown as CallSample);
+    console.log(JSON.stringify(row));
+  };
+  // Every row this run has taken is written out however it ends: a start that fails after the series began leaves the
+  // calls before it with their exit codes and reasons, and no gate, rather than replacing them with a stack trace.
+  const persist = () => { if (outPath !== undefined) writeFileSync(outPath, JSON.stringify(records, null, 1) + "\n", { mode: 0o600 }); };
+  emit({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform, label: label ?? null, ...(hookLaunch ? { hookExec: hookLaunch.argv, hookEnv: Object.keys(hookLaunch.env ?? {}) } : {}) });
+  let measured: Awaited<ReturnType<typeof measureCalls>>;
+  try { measured = await measureCalls(root, runs, events, workerStages, hookLaunch, emit); }
+  catch (error) { persist(); throw error; }
   // What each of this arm's own starts leaves in the cache the series asserts, before the series rows that quote it.
   for (const row of measured.attribution) emit(row);
-  for (const row of measured.cells) {
-    for (const sample of row.samples) { samples.push(sample); emit({ kind: "sample", ...sample }); }
-    // Retaken host stalls stay in the record: the sample above is the call the series used, these are what it replaced.
-    for (const retake of row.retakes) emit({ kind: "retake", ...retake });
-    emit({ kind: "summary", ...row.summary });
-    if (row.worker && row.control) {
-      for (const sample of row.control) emit({ kind: "control", ...sample });
-      emit({ kind: "worker-summary", ...row.worker });
-    }
-  }
-  // Written before the comparison, so a series that fails to stand for its baseline still leaves its own evidence.
-  if (outArg !== undefined) writeFileSync(resolve(outArg), JSON.stringify(records, null, 1) + "\n", { mode: 0o600 });
-  if (referenceArg !== undefined) {
-    const reference = JSON.parse(readFileSync(resolve(referenceArg), "utf8")) as unknown;
-    if (!Array.isArray(reference)) { console.error(`measure-hook-calls: --compare-with ${referenceArg} is not the --out record of another run; write that run with --out and rerun`); process.exit(2); }
-    const referenceSamples = (reference as { kind?: string }[]).filter(row => row.kind === "sample") as CallSample[];
-    const referenceArm = ((reference[0] as { label?: string | null } | undefined)?.label) ?? "unlabelled";
+  let withheld = false;
+  if (referenceRows !== undefined) {
+    const referenceSamples = (referenceRows as { kind?: string }[]).filter(row => row.kind === "sample") as CallSample[];
+    const referenceArm = ((referenceRows[0] as { label?: string | null } | undefined)?.label) ?? "unlabelled";
     const compared = compareTimed(referenceSamples, referenceArm, samples, hookLaunch?.label ?? (hookLaunch ? "hook-exec" : "jit"));
     const gate = timedGate(compared);
     for (const row of compared) if (!row.equal) emit({ kind: "mismatch", ...row });
     emit({ kind: "equivalence", ...gate });
-    if (gate.gate !== "pass") process.exitCode = 1;
+    withheld = gate.gate !== "pass";
   }
+  persist();
+  if (withheld) process.exitCode = 1;
 }
