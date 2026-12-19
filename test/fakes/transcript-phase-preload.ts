@@ -24,8 +24,8 @@ export const transcriptPhaseAnchors: Record<string, readonly PhaseAnchor[]> = {
     after("handler-end", "    const output = await hookMain(args.slice(1), started);", mark(6)),
   ],
   "src/hooks.ts": [
-    before("metadata-start", "    metadata = await parentProject(options, base, workDeadline);", mark(28)),
-    after("metadata-end", "    metadata = await parentProject(options, base, workDeadline);", mark(29)),
+    before("metadata-start", "    const lookup = parentProject(options, base, workDeadline);", mark(28)),
+    after("metadata-end", "      metadata = await lookup;", mark(29)),
     after("stop-start", "    if (!owned || exited) return;", mark(30, "owned.pid")),
     before("live-rss-start", "    tracker!.captureLive();", mark(31)),
     after("live-rss-end", "    tracker!.captureLive();", mark(32)),
@@ -40,7 +40,7 @@ export const transcriptPhaseAnchors: Record<string, readonly PhaseAnchor[]> = {
     before("metric-sample", "      appendMetrics(canonicalPath(memoryHome()), [{", mark(46)),
   ],
   "src/session-brief-worker.ts": [
-    after("worker-entry", "if (import.meta.main) {", mark(9)),
+    after("worker-entry", "export async function runWorker() {", mark(9)),
     before("first-drain-start", "        drain({ startMs: Math.round(now() - (options.hookStartAt ?? end)), drained: drainedCount });", mark(55, "options.hookStartAt ?? end")),
     after("first-drain-frame-end", "        drain({ startMs: Math.round(now() - (options.hookStartAt ?? end)), drained: drainedCount });", mark(56)),
     ...wrap("replay", "    const replay = async (until: number, waitForReady = true) => {", "\n    };\n    let context: Awaited<typeof ready>;", 20, 21),
