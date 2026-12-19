@@ -26,9 +26,10 @@
  * by one against it: same event, same cache state, same position in the series, on what each call did (exit, signal,
  * masked stdout and stderr, home paths, the row it wrote, spool count, metric row) and never on how long it took. A cell
  * the reference never recorded counts as a failed comparison, and the run exits 1 rather than let a series stand for a
- * baseline it was not measured against. A call that left work spooled with neither a drain nor a deadline record
- * overran on the host, so it is retaken up to twice and every retake is kept beside the sample; a stall that survives
- * the retakes is compared as incomplete and withholds the gate. A --hook-env may not set HOME, AMEM_HOME,
+ * baseline it was not measured against. Only a call this harness's own bound ended is retaken, twice at most, with every
+ * retake kept beside the sample, because that bound is the only observation that names the host; a call that left its own
+ * work spooled with neither a drain nor a deadline record is unfinished, keeps its place in the series and withholds the
+ * gate. A --hook-env may not set HOME, AMEM_HOME,
  * AGENTHUB_HOME or XDG_CONFIG_HOME: those decide where the hook stores its capture, so an arm free to move them would be
  * timed against a home the comparison does not read. It may not set BUN_RUNTIME_TRANSPILER_CACHE_PATH either, because
  * the series counts the cache its own processes write under the series home.
@@ -45,10 +46,18 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
-import { captureRows, comparableMetric, comparableRow, homePaths, maskVolatile } from "./measure-hook-aot.ts";
+import { captureRows, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
+
+/** The bound one timed call runs under: a call ended by it is the only observation that names the host. */
+const CALL_BOUND_MS = 10_000;
+/** The bound is enforced at the kill, so a call it ended reports at least this much wall time below the bound. */
+const CALL_BOUND_SLACK_MS = 1_000;
+/** The events whose call drains capture: only these can leave a spool this call never explained. */
+const DRAINING_EVENTS: ReadonlySet<string> = new Set(["PostToolUse", "UserPromptSubmit"]);
+
 
 /** Fail before measuring when any anchor has drifted from the source. */
 export function validateCallAnchors(root: string): void {
@@ -99,7 +108,7 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; stalled?: boolean; exit: number | null; signal?: string | number | null; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
 export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
@@ -165,11 +174,16 @@ export function hasJitStart(launch?: HookLaunch): boolean {
     .some(part => /\.(?:ts|tsx|js|mjs|cjs)$/.test(part));
 }
 
-/** A call that left work spooled with neither a drain nor a deadline record overran on the host, so it is retaken. */
-export function stalledCall(event: CallEvent, sample: { signal?: string | number | null; pending?: number; metric?: Record<string, unknown> }): boolean {
-  if (sample.signal === "SIGTERM") return true;
-  return (event === "PostToolUse" || event === "UserPromptSubmit")
-    && (sample.pending ?? 0) > 0 && sample.metric?.drained === undefined && sample.metric?.drainSkipped === undefined;
+/**
+ * What one timed call's own work came to. Only this harness's bound ends a call with SIGTERM, and the product's deadline
+ * is 1 s, so a call still running at that bound measured the host and is the one outcome a retake may replace. A call
+ * that left work spooled with neither a drain nor a deadline record did not finish its own work: it is unfinished, and
+ * retaking it would hide exactly the difference AC4 compares. The skip counter is a count, so a recorded zero is no kill.
+ */
+export function callOutcome(event: CallEvent, sample: { signal?: string | number | null; pending?: number; metric?: Record<string, unknown>; wallMs: number }): CallOutcome {
+  if (sample.signal === "SIGTERM" && sample.wallMs >= CALL_BOUND_MS - CALL_BOUND_SLACK_MS) return "host-stall";
+  if (DRAINING_EVENTS.has(event) && (sample.pending ?? 0) > 0 && sample.metric?.drained === undefined && !skipRecorded(sample.metric)) return "unfinished";
+  return "complete";
 }
 
 function assertWarmCache(actual: number, expected: number): void {
@@ -227,11 +241,14 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     : { ...f.env, ...childTmpdir, ...(preload ? { BUN_OPTIONS: `--preload=${preload}` } : {}) };
   const started = performance.timeOrigin + performance.now();
   const result = Bun.spawnSync(argv, { cwd: f.cwd, env,
-    stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
+    stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: CALL_BOUND_MS });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
   if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
-  if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${argv.join(" ")} runs from that root and rerun`);
+  // A call this harness's own bound ended still yields the evidence of what it left; the retake loop replaces it. Any
+  // other non-zero exit means the arm itself did not run, which the sample cannot stand for.
+  const boundEnded = result.signalCode === "SIGTERM" && wallMs >= CALL_BOUND_MS - CALL_BOUND_SLACK_MS;
+  if (result.exitCode !== 0 && !boundEnded) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${argv.join(" ")} runs from that root and rerun`);
   const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
   if (expectedCacheFiles !== undefined) assertWarmCache(platformCacheFiles(cacheHome), expectedCacheFiles);
@@ -239,7 +256,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
     sample.metric = comparableMetric(hookRow);
-    Object.assign(sample, { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: hookRow.drainSkipped === true });
+    Object.assign(sample, { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
   // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
   if (run >= 0) {
@@ -256,7 +273,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     const written = await captureRows(f);
     sample.rows = written.map(comparableRow).sort();
     sample.ownRow = ownRowOf(written, event, run);
-    sample.stalled = stalledCall(event, { signal: result.signalCode ?? null, pending: sample.spoolAfter, metric: hookRow });
+    sample.outcome = callOutcome(event, { signal: result.signalCode ?? null, pending: sample.spoolAfter, metric: hookRow, wallMs });
   }
   return sample;
 }
@@ -373,7 +390,8 @@ export function summarize(samples: CallSample[], launch?: HookLaunch) {
     pending: samples.filter(s => s.spoolAfter !== undefined && s.spoolAfter !== 0).length,
     captureUnreadable: samples.filter(s => s.captureUnreadable !== undefined).length,
     drainSkipped: samples.filter(s => s.drainSkipped === true).length,
-    ownRows: samples.filter(s => s.ownRow === "exactly-one").length, stalled: samples.filter(s => s.stalled === true).length, stages,
+    ownRows: samples.filter(s => s.ownRow === "exactly-one").length,
+    outcomes: { complete: samples.filter(s => (s.outcome ?? "complete") === "complete").length, hostStall: samples.filter(s => s.outcome === "host-stall").length, unfinished: samples.filter(s => s.outcome === "unfinished").length }, stages,
     unattributedP50, unattributedShare: Math.round(unattributedP50 / outer * 1000) / 10,
     quarterStages: ranked.filter(s => s.share! >= 25).map(s => s.stage) };
 }
@@ -438,8 +456,10 @@ export function compareTimed(reference: readonly CallSample[], referenceArm: str
         continue;
       }
       const differing: string[] = [], incomplete: string[] = [];
-      // A stall says this call did not finish its own work, whatever the other cells happen to show.
-      if (left.stalled || right.stalled) incomplete.push("stalled call");
+      // A call that did not finish its own work says so whatever the other cells happen to show, and the outcome names
+      // whether this harness's bound ended it or it left the work unfinished.
+      const unfinished = [left.outcome, right.outcome].find(outcome => outcome !== undefined && outcome !== "complete");
+      if (unfinished) incomplete.push(`${unfinished} call`);
       for (const [name, pick] of TIMED_CELLS) {
         const mine = pick(left), theirs = pick(right);
         if (mine === undefined || theirs === undefined) incomplete.push(name);
@@ -506,7 +526,20 @@ function selfCheck(): void {
     ownRowOf([], "PreToolUse", 1),
   ], ["exactly-one", "mismatch", "duplicate", "mismatch", "none"]);
   deepStrictEqual(compareTimed([{ ...timed, ownRow: "exactly-one" }], "jit", [{ ...timed, ownRow: "duplicate" }], "compiled").map(row => row.differing), [["own row"]]);
-  deepStrictEqual(compareTimed([{ ...timed, ownRow: "exactly-one", stalled: true }], "jit", [{ ...timed, ownRow: "exactly-one" }], "compiled").map(row => [row.equal, row.incomplete]), [[false, ["stalled call"]]]);
+  deepStrictEqual(compareTimed([{ ...timed, ownRow: "exactly-one", outcome: "unfinished" }], "jit", [{ ...timed, ownRow: "exactly-one" }], "compiled").map(row => [row.equal, row.incomplete]), [[false, ["unfinished call"]]]);
+  // Only this harness's bound names the host; an unexplained spool is unfinished and holds its place, and a recorded
+  // zero skip is no deadline record at all.
+  deepStrictEqual([
+    callOutcome("PostToolUse", { pending: 1, metric: {}, wallMs: 120 }),
+    callOutcome("PostToolUse", { pending: 0, metric: {}, wallMs: 120 }),
+    callOutcome("PostToolUse", { pending: 1, metric: { drained: 1 }, wallMs: 120 }),
+    callOutcome("PostToolUse", { pending: 1, metric: { drainSkipped: 1 }, wallMs: 120 }),
+    callOutcome("PostToolUse", { pending: 1, metric: { drainSkipped: 0 }, wallMs: 120 }),
+    callOutcome("PreToolUse", { pending: 1, metric: {}, wallMs: 120 }),
+    callOutcome("SessionStart", { signal: "SIGTERM", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
+    callOutcome("PreToolUse", { signal: "SIGTERM", pending: 0, metric: {}, wallMs: 120 }),
+    callOutcome("PreToolUse", { signal: "SIGSEGV", pending: 0, metric: {}, wallMs: CALL_BOUND_MS + 12 }),
+  ], ["unfinished", "complete", "complete", "complete", "unfinished", "complete", "host-stall", "complete", "complete"]);
   // Only an arm whose starts compile TypeScript has a platform cache to warm.
   deepStrictEqual([
     hasJitStart(), hasJitStart({ argv: ["/stage/dist/amem-hook"] }),
@@ -514,15 +547,6 @@ function selfCheck(): void {
     hasJitStart({ argv: ["/stage/dist/amem-hook"], env: { AMEM_HOOK_WORKER: "[\"/stage/dist/amem-worker\"]" } }),
     hasJitStart({ argv: ["/stage/dist/amem-hook"], env: { AMEM_HOOK_WORKER: "not json" } }),
   ], [true, false, true, false, false]);
-  // A spooled call with no drain and no deadline record overran; a drain or a deadline record explains the spool.
-  deepStrictEqual([
-    stalledCall("PostToolUse", { pending: 1, metric: {} }),
-    stalledCall("PostToolUse", { pending: 0, metric: {} }),
-    stalledCall("PostToolUse", { pending: 1, metric: { drained: 1 } }),
-    stalledCall("PostToolUse", { pending: 1, metric: { drainSkipped: 1 } }),
-    stalledCall("PreToolUse", { pending: 1, metric: {} }),
-    stalledCall("SessionStart", { signal: "SIGTERM", metric: {} }),
-  ], [true, false, false, false, false, true]);
 }
 
 /**
@@ -623,9 +647,9 @@ export async function measureCalls(root: string, runs: number, events: readonly 
       for (let run = 0; run < runs; run++) {
         if (workerStages && run % 2 === 1) control.push(await sample(event, cache, run, expectedCacheFiles, false));
         let taken = await sample(event, cache, run, expectedCacheFiles);
-        // A stall is the host's, not the arm's, so it is retaken; the retakes stay beside the sample the series uses, and
-        // a stall that survives both retakes is still the compared call and withholds the gate.
-        for (let retake = 1; taken.stalled && retake <= 2; retake++) { retakes.push(taken); taken = await sample(event, cache, run, expectedCacheFiles); }
+        // Only a call this harness's own bound ended is the host's, not the arm's, so only it is retaken; the retakes
+        // stay beside the sample the series uses, and one that survives both retakes is compared as incomplete.
+        for (let retake = 1; taken.outcome === "host-stall" && retake <= 2; retake++) { retakes.push(taken); taken = await sample(event, cache, run, expectedCacheFiles); }
         samples.push(taken);
         if (workerStages && run % 2 === 0) control.push(await sample(event, cache, run, expectedCacheFiles, false));
       }
@@ -714,8 +738,16 @@ if (import.meta.main) {
     let env: Record<string, string> | undefined;
     if (hookEnvArg !== undefined) {
       let values: unknown; try { values = JSON.parse(hookEnvArg); } catch { values = undefined; }
-      if (!values || typeof values !== "object" || Array.isArray(values) || Object.values(values).some(value => typeof value !== "string")) {
-        console.error(`measure-hook-calls: --hook-env ${hookEnvArg} is not a JSON object of string values; ${usage}`); process.exit(2);
+      if (!values || typeof values !== "object" || Array.isArray(values)) {
+        console.error(`measure-hook-calls: --hook-env is not a JSON object, so nothing was read from it; ${usage}`); process.exit(2);
+      }
+      // The answer to a wrong --hook-env is the field and the type it carried: the value itself is not ours to print.
+      const wrongType = Object.entries(values as Record<string, unknown>)
+        .filter(([, value]) => typeof value !== "string")
+        .map(([key, value]) => `${key} (${value === null ? "null" : Array.isArray(value) ? "array" : typeof value})`);
+      if (wrongType.length) {
+        console.error(`measure-hook-calls: --hook-env gives ${wrongType.join(", ")}, which ${wrongType.length === 1 ? "is" : "are"} not string values; ${usage}`);
+        process.exit(2);
       }
       env = values as Record<string, string>;
       // resolveMemoryHome reads AMEM_HOME first, then the config's home under AGENTHUB_HOME: an arm that moves either
@@ -759,7 +791,7 @@ if (import.meta.main) {
   for (const row of measured.attribution) emit(row);
   for (const row of measured.cells) {
     for (const sample of row.samples) { samples.push(sample); emit({ kind: "sample", ...sample }); }
-    // Retaken stalls stay in the record: the sample above is the call the series used, these are what it replaced.
+    // Retaken host stalls stay in the record: the sample above is the call the series used, these are what it replaced.
     for (const retake of row.retakes) emit({ kind: "retake", ...retake });
     emit({ kind: "summary", ...row.summary });
     if (row.worker && row.control) {
