@@ -220,7 +220,7 @@ test('workflow retains required names and installs docs tools only for light che
     on: Record<string, unknown>; jobs: Record<string, { name?: string; needs?: string | string[]; if?: string;
       'runs-on': string; 'timeout-minutes': number; strategy?: { matrix: { os: string[] } };
       permissions?: Record<string, string>; steps: { id?: string; uses?: string; name?: string; run?: string; if?: string;
-        with?: Record<string, unknown>; env?: Record<string, string>; 'continue-on-error'?: boolean }[] }>;
+        with?: Record<string, unknown>; env?: Record<string, string>; 'continue-on-error'?: boolean | string }[] }>;
   };
   expect(JSON.stringify(workflow.on)).not.toMatch(/"paths(?:-ignore)?":/);
   expect(Object.keys(workflow.on)).toEqual(['push', 'pull_request', 'workflow_dispatch']);
@@ -249,6 +249,15 @@ test('workflow retains required names and installs docs tools only for light che
   expect(measureMac.strategy!.matrix.os).toEqual(['macos-latest']);
   expect(testsMac.steps).toEqual(tests!.steps);
   expect(measureMac.steps).toEqual(measure!.steps);
+  const installed = 'bun scripts/check-hook-runtime.ts';
+  const runtime = measure!.steps.find(step => step.run === installed);
+  expect(runtime?.id).toBe('hook_runtime');
+  expect(runtime?.['continue-on-error']).toBe("${{ github.event_name == 'pull_request' }}");
+  expect(measure!.steps.some(step => step.if?.includes("steps.hook_runtime.outcome == 'failure'") && step.run?.includes('::warning::'))).toBe(true);
+  const release = Bun.YAML.parse(await Bun.file(new URL('../.github/workflows/release.yml', import.meta.url)).text()) as typeof workflow;
+  const releaseStep = release.jobs.gate!.steps.find(step => step.run === installed);
+  expect(releaseStep).toBeDefined();
+  expect(releaseStep?.['continue-on-error']).toBeUndefined();
   const advisory = ['measure-hooks-budget.ts', 'measure-hook-baseline.ts', 'measure-transcript-budget.ts',
     'measure-hook-stages.ts', 'measure-budget.ts', 'measure-mcp-budget.ts', 'measure-shard-ac8.ts'];
   for (const name of advisory) {

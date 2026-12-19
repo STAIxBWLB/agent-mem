@@ -1,5 +1,7 @@
 # First capture on a seeded home (#1076)
 
+See the [latest installed comparison](#installed-dispatch-at-46e009bd) for the two accepted macOS limitations. Earlier checks below retain their original outcomes.
+
 ## Failure before the worker reads stdin
 
 On macOS arm64 with Bun 1.5.0, the parent can spend the whole work window waiting for a newly built worker to start. The parent stops the child at the original deadline. The input survives in the spool and the hook exits 0. A check of the exit code alone misses the failed capture.
@@ -59,9 +61,94 @@ if (calls.length !== 6 || calls.some(r => r.outcome !== "complete" ||
 
 For the startup-only control, build a new worker before its first invocation. Start it with piped stdin and stdout and wait for the first complete `{"rss":[0]}` line. End stdin and await exit. Running this on the executable that the seeded control just used would measure a repeat launch.
 
-## Installed package at fb7dddb
+## Installed dispatch at 46e009bd
 
-**Release blocked on both platforms.** In one pass per platform, macOS missed the 25% median improvement in two cells. Linux missed a capture. Setup, dispatch and both gates ran from the packed package using Bun 1.5.0 and the normal plugin launcher. The [raw observations](hook-runtime-1076.json) record every attempt, including failed references, with the commit and platform. The first two sets are this check. The next two are the hosted check of the previous revision. The remaining sets retain the earlier runs.
+**The macOS check failed.** On 2026-12-20 the release owner accepted two limitations at `46e009bd`. The first compiled PreToolUse warmup with a cold project cache left its capture queued for later replay. The UserPromptSubmit hit median improved by 24.28%, below 25%. The acceptance leaves both observations and the failing verdict intact. Linux passed the same check. These are one-pass results from the packed install on macOS arm64 and Linux x64 with Bun 1.5.0, before a hosted check of this revision.
+
+The owner also accepted queued Linux delays when the event remains recoverable. No such delay occurred in this Linux run. Loss, duplicates, crashes, nonzero hook exits and failures to stop the worker at the deadline remain blockers. Pull request CI reports the installed check and warns on failure. Full main checks and the release workflow still require it. The harness retains the original timing, capture and recovery checks.
+
+Both runs used `bun --smol bin/amem.js hook <event>` and `scripts/check-hook-runtime.ts`, with a small temporary directory outside any checkout. Each timed call had a single working-directory entry, an empty hook spool and no capture database. The harness verified the project cache separately. The [receipt](hook-runtime-1076.json) keeps all observations, including the first attempts. It contains no rerun in place of a failure.
+
+| OS | Seeded compiled | Compiled warmups | Timed compiled | Timed JIT | Host pairs | Forced reap (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| macOS | 24/24 | 5/6 | 90/90 | 87/90 | 11/11 | 7.87 |
+| Linux | 24/24 | 6/6 | 90/90 | 90/90 | 11/11 | 0.33 |
+
+Both forced stops left zero surviving workers. The recovery call consumed the retained event exactly once and left no pending files. The JIT seeded cases completed 24/24 on both systems. On macOS two timed JIT deadlines had no capture database and one had no own row. All three had one pending item. Their completed native counterparts passed independent row, output, runtime, resource and path checks. Both timings of every pair stay in the medians.
+
+### Capture before the deadline
+
+On the failed warmup, the compiled parent entered the handler at 97.21 ms, completed stdin at 99.09 ms and reached worker admission after staging at 108.32 ms. This left 3.68 ms to the 112 ms work cutoff (140 ms less 3 ms for the handler and 25 ms for cleanup). Admission requires at least 5 ms. The hook returned without starting a worker or a lookup. It exited 0 in 116.32 ms with one pending item, no database and no own row. This failure occurred before storage initialization. The 97.21 ms includes the initial runtime, validation, executable replacement and module loading. The observation cannot distinguish an OS stall from a delay inside those steps.
+
+The following medians cover all 45 compiled timed calls for each cache state. Each column is elapsed milliseconds from the original hook start except the last column, which starts before invoking the launcher. `dispatchMs` marks handler entry, `intakeMs` the end of stdin, and `stageEndMs` entry to worker admission.
+
+| OS | Cache | Handler entry | Input read | Staged | Lookup start | Receipt | Drain | Handler end | Outer |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| macOS | miss | 26.09 | 26.26 | 27.60 | 27.62 | 51.40 | 53 | 64.34 | 71.60 |
+| macOS | hit | 26.68 | 26.84 | 28.11 | 28.42 | 29.34 | 38 | 50.38 | 57.80 |
+| Linux | miss | 15.97 | 16.15 | 17.28 | 17.31 | 24.71 | 26 | 38.33 | 40.97 |
+| Linux | hit | 15.81 | 15.99 | 17.09 | 17.56 | 18.14 | 23 | 36.33 | 38.84 |
+
+### Installed comparison
+
+15 attempts per cell. The 25% requirement applies to each median. All compiled p95 values were below 150 ms.
+
+| OS | Event | Cache | JIT p50 ms | Compiled p50 ms | Reduction | Compiled p95 ms | RSS p95 MB |
+|---|---|---|---:|---:|---:|---:|---:|
+| macOS | PreToolUse | miss | 100.73 | 70.80 | 29.71% | 83.69 | 44.19 |
+| macOS | PreToolUse | hit | 76.71 | 56.64 | 26.16% | 63.66 | 34.14 |
+| macOS | PostToolUse | miss | 102.21 | 75.01 | 26.61% | 80.30 | 44.23 |
+| macOS | PostToolUse | hit | 80.44 | 57.05 | 29.07% | 64.86 | 34.14 |
+| macOS | UserPromptSubmit | miss | 110.43 | 70.49 | 36.17% | 92.83 | 44.28 |
+| macOS | UserPromptSubmit | hit | 80.44 | 60.91 | **24.28%** | 70.46 | 34.20 |
+| Linux | PreToolUse | miss | 85.10 | 40.33 | 52.61% | 44.39 | 65.75 |
+| Linux | PreToolUse | hit | 77.21 | 36.70 | 52.47% | 42.23 | 61.31 |
+| Linux | PostToolUse | miss | 87.74 | 40.84 | 53.45% | 42.30 | 65.75 |
+| Linux | PostToolUse | hit | 73.83 | 39.14 | 46.99% | 42.82 | 61.38 |
+| Linux | UserPromptSubmit | miss | 85.35 | 43.07 | 49.54% | 49.54 | 65.69 |
+| Linux | UserPromptSubmit | hit | 73.60 | 39.62 | 46.17% | 42.30 | 61.41 |
+
+For the failing median the ceiling was about 60.33 ms, against an observed 60.91 ms. No other cell can offset the gap.
+
+### Dispatch cost on macOS
+
+I traced separate scratch copies of the installed package using timestamps in the launcher, runtime verifier, compiled entry, parent and worker. Each row pools five calls for each of the three events. Values are median durations in milliseconds. The timers and file writes add overhead. These diagnostics explain the stages and do not decide the speed gate. The launch column ends at the first JavaScript marker. Selection ends before exec or source import. Handler load includes exec on the compiled path. Worker boot overlaps lookup on the compiled path, so adding the columns would double count time.
+
+| Revision | Arm | Cache | Launch | Selection | Handler load | Entry to lookup | Lookup | Worker boot | Outer |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| cc68fab5 | JIT | miss | 15.73 | 2.52 | 6.10 | 4.07 | 23.10 | 21.43 | 91.71 |
+| cc68fab5 | JIT | hit | 16.02 | 2.57 | 6.24 | 4.07 | 1.27 | 22.92 | 72.54 |
+| cc68fab5 | compiled | miss | 15.90 | 4.54 | 10.57 | 1.40 | 21.97 | 9.03 | 65.91 |
+| cc68fab5 | compiled | hit | 16.28 | 4.86 | 10.82 | 1.34 | 1.06 | 8.90 | 55.83 |
+| be701319 | JIT | miss | 15.87 | 2.44 | 6.31 | 4.13 | 23.57 | 22.33 | 95.09 |
+| be701319 | JIT | hit | 15.82 | 2.44 | 6.26 | 4.12 | 1.36 | 22.57 | 71.28 |
+| be701319 | compiled | miss | 15.82 | 4.38 | 10.49 | 1.37 | 22.34 | 8.90 | 66.39 |
+| be701319 | compiled | hit | 15.93 | 4.35 | 10.23 | 1.31 | 1.02 | 8.47 | 53.53 |
+
+The verifier now loads synchronously and hashes the same bounded sequence of file and directory stamps in one call. The hit selection median fell by 0.51 ms. Starting Bun and loading the compiled parent still took about 26 ms together. This is an observed cost of the plugin route, not a guaranteed lower bound. The final revision also overlaps worker startup with synchronous validation when a project cache directory exists. Its presence only schedules startup. The parent and worker must still verify the project receipt. On a fresh home the parent starts native Git reads first. No additional worker, cached authorization or event retry is involved.
+
+### Same-machine seeded comparison
+
+Each series ran ten rounds of six PreToolUse calls in order (-1, -2, -3, 0, 1, 2). Each used a newly seeded fixture. The JIT control used the merged tree at cc68fab5 with no active image. Each compiled revision prepared one image through normal setup. Round numbers below start at zero. The JSON records the drain start of every attempt. A missing mark means that no start was observed.
+
+| Revision | Completed | Misses with drain start | Misses with no drain start |
+|---|---:|---|---:|
+| JIT | 45/60 | Round 0, run -2 at 102 ms | 14 |
+| 54357ccf | 59/60 | Round 4, run -2 at 102 ms | 0 |
+| d94e11cf | 60/60 | None | 0 |
+| 46e009bd | 60/60 | None | 0 |
+
+The seeded comparison did not reproduce the separate unseeded warmup failure. Neither a complete seeded series nor an exit code of zero proves that every invocation committed its capture.
+
+### Prior hosted integration
+
+The temporary integration at 2a1817a2 had the same tree as cc68fab5. The [Ubuntu draft check](https://github.com/STAIxBWLB/agent-mem/actions/runs/50506096072/job/155840037631) missed PreToolUse hit 10. The handler took 283.00 ms and outer wall was 286.19 ms. Only the parent ran, with no lookup, receipt or drain mark and no database. That revision did not time entry or staging. The [Ubuntu dispatch](https://github.com/STAIxBWLB/agent-mem/actions/runs/50506100652/job/155839965642) completed 90/90 compiled calls. On the [macOS dispatch](https://github.com/STAIxBWLB/agent-mem/actions/runs/50506100652/job/155839965618) seeded run 1 began lookup at 31.90 ms, obtained its receipt at 89.61 ms and began draining at 92 ms, with zero drained. Run 2 began lookup at 62.55 ms and ended it at 116.70 ms without a receipt or drain. All three missed events remained pending.
+
+Replaying the saved seeded and timed comparisons still flags the Ubuntu compiled miss. It distinguishes 20 JIT-only differences on the draft, including six bounded reap timeouts, and 62 JIT-only differences on the dispatch. Counted JIT deadlines require evidence of one pending item, clean exit and output, and a handler reaching the worker's final 8 ms admission window or later. Matched omissions, incomplete native captures, runtime fallback and unrelated mismatches continue to block release. The prior hosted evidence is under `hostedIntegration`. It cannot qualify the new tree.
+
+## Earlier installed package at fb7dddb
+
+**Release blocked on both platforms.** In one pass per platform, macOS missed the 25% median improvement in two cells. Linux missed a capture. Setup, dispatch and both gates ran from the packed package using Bun 1.5.0 and the normal plugin launcher. The [raw observations](hook-runtime-1076.json) record every attempt, including failed references, with the commit and platform. The entries for this revision follow the 46e009bd runs.
 
 Both builds passed their separate setup qualifications, all 24 seeded compiled calls including three initial PreToolUse warmups and run 0, six timed warmups and 11 host comparisons. The forced worker stop left zero survivors and an empty spool after recovery on each platform. The parent observed exit after 0.56 ms on macOS and 0.47 ms on Linux. A seeded macOS JIT PostToolUse warmup missed its deadline. Its compiled counterpart committed its own row.
 
