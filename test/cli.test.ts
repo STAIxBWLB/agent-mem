@@ -59,7 +59,18 @@ test("person reads are unscreened and flags keep their list default; promotion r
 test("bin refuses Node before TS and an agent history read runs (#431)", () => {
   const bin = join(import.meta.dir, "../bin/amem.js");
   const node = Bun.spawnSync(["node", bin, "--help"], { stdout: "pipe", stderr: "pipe" });
-  expect(node.exitCode).toBe(1); expect(node.stderr.toString()).toContain("Bun >=1.4.2 is required");
+  expect(node.exitCode).toBe(1); expect(node.stderr.toString()).toContain("Bun >=1.5.0 is required");
+  // #1065: the guard compares the version numerically: every 1.4.x is refused, 1.5.0 and later pass.
+  const guarded = (bun: string) => {
+    const preload = join(temp(), "bun-version.js");
+    require("node:fs").writeFileSync(preload, `Object.defineProperty(process.versions, "bun", { value: ${JSON.stringify(bun)}, configurable: true });`);
+    return Bun.spawnSync([process.execPath, "--preload", preload, bin, "--version"], { env: { PATH: process.env.PATH, HOME: temp() }, stdout: "pipe", stderr: "pipe" });
+  };
+  for (const old of ["1.4.2", "1.4.4", "1.4.10", "0.9.0"]) {
+    const refused = guarded(old);
+    expect([old, refused.exitCode, refused.stderr.toString().includes("Bun >=1.5.0 is required")]).toEqual([old, 1, true]);
+  }
+  for (const ok of ["1.5.0", "1.5.3", "1.10.0", "2.0.0"]) expect([ok, guarded(ok).exitCode]).toEqual([ok, 0]);
   const home = temp(), env = { PATH: process.env.PATH, HOME: home, AMEM_HOME: join(home, "memory"), AGENTHUB_PEER_ID: "codex" };
   const help = Bun.spawnSync([process.execPath, bin, "--help"], { env, stdout: "pipe", stderr: "pipe" });
   expect(help.exitCode).toBe(0); expect(help.stdout.toString()).toContain("▸ Usage\n  amem ");

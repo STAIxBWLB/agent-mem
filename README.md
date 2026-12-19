@@ -3,12 +3,12 @@
 Curated memory with append-only JSONL logs, a derived SQLite index, short- and long-term tiers, a typed graph, goals with leases, and git sync between machines. Extracted from [agent-hub](https://github.com/STAIxBWLB/agent-hub), with compatible storage and entry IDs.
 
 <!-- facts:version -->
-Version: 0.62.8. Requires Bun 1.4.2 or later; runtime dependencies: @staix/cli-output, @staix/mcp-stdio.
+Version: 0.62.8. Requires Bun 1.5.0 or later; runtime dependencies: @staix/cli-output, @staix/mcp-stdio.
 <!-- /facts:version -->
 
 ## Quick start
 
-Choose one installation method. The standalone CLI requires Bun 1.4.2 or newer. `amem mcp` and the Claude plugin require Bun 1.4.4 or newer. Suite requires Bun 1.4.4 or newer for npm tools.
+Choose one installation method. The standalone CLI, `amem mcp`, the Claude plugin and Suite all require Bun 1.5.0 or newer.
 
 ### Standalone install
 
