@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Performance
+
+- The first hook capture in a new project shard now creates the capture database schema in one transaction, reducing the time spent on setup before the first event can be saved. Refs #1076.
+
 ## 0.63.0
 
 ### Changed
