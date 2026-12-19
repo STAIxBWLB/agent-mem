@@ -31,7 +31,7 @@ export const transcriptPhaseAnchors: Record<string, readonly PhaseAnchor[]> = {
     after("live-rss-end", "    tracker!.captureLive();", mark(32)),
     before("reap-start", reap, mark(35)), after("reap-end", reap, mark(36, "Number(reaped)")),
     before("output-start", output, mark(37)), after("output-end", output, mark(38, "Number(body.late)")),
-    after("abandoned", "      if (!reaped) abandonedChildren++;", mark(39, "Number(!reaped)")),
+    after("abandoned", "        abandonedChildren++;", mark(39, "Number(!reaped)")),
     before("accounting-start", "      const accounting = tracker!.finish(workerRawKB);", mark(40)),
     after("accounting-end", "      const accounting = tracker!.finish(workerRawKB);", mark(41)),
     before("variant-start", variant, mark(42)), after("variant-end", variant, mark(43)),
