@@ -1312,22 +1312,131 @@ test("#1063: the sealed legacy inputs' ceiling is reported only once the index o
   finally { writeFileSync(index, saved); }
 }, 60000);
 
-test("#1063: a selector replaced during the legacy listing reads unavailable, not bounded", async () => {
+// Allocate the new inode while the old one still exists. Unlinking first lets Linux reuse the same stamp.
+function replace1063(file: string, bytes: Buffer) {
+  const next = file + ".next";
+  writeFileSync(next, bytes, { flag: "wx" });
+  renameSync(next, file);
+}
+
+test("#1063: legacy overflow still checks the selected source after closing the index", async () => {
   const f = await shardHome((store, project) => {
     store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 selection change in the legacy listing", peer: "person", source: "person", about: [] });
   });
   const shard = resolveShardProfile(f.base, { project: f.project });
   pad1063([join(shard.legacyHome!, "log")], 4097, "selection");
-  const marker = join(f.base, "shards.json"), bytes = readFileSync(marker);
+  const { compareProjectKeys } = await import("../src/memory/project-compare.ts");
   const bridge = await import("../src/memory/shard-bridge.ts"), original = bridge.readShardLegacySnapshot;
-  // The selector is replaced (same bytes, new inode) as the proof starts listing the legacy folders.
-  const spy = spyOn(bridge, "readShardLegacySnapshot").mockImplementation((...args: Parameters<typeof original>) => {
-    rmSync(marker); writeFileSync(marker, bytes);
-    return original(...args);
+  const index = join(shard.dir, indexFileName(false)), marker = join(f.base, "shards.json");
+  const log = join(shard.dir, "log"), segment = join(log, "concurrent.jsonl");
+  const compare = () => compareProjectKeys(f.base, f.project, "other");
+  for (const file of [index + "-wal", index + "-journal", index, marker, segment]) {
+    const replace = file === index || file === marker, bytes = replace ? readFileSync(file) : Buffer.alloc(0);
+    if (!replace) rmSync(file, { force: true });
+    const was = stamp1063(file);
+    let changed: ReturnType<typeof homeSnapshot> | undefined, closing = false;
+    const spy = spyOn(bridge, "readShardLegacySnapshot").mockImplementation((...args: Parameters<typeof original>) => {
+      replace1063(file, bytes);
+      changed = homeSnapshot(f.base, { hash: true });
+      return original(...args);
+    });
+    setReadCuratedFinalInventoryHook(path => { if (path === index) closing = true; });
+    try {
+      const result = compare();
+      expect(changed).toBeDefined();
+      expect(stamp1063(file)).not.toBe(was);
+      expect(readFileSync(file)).toEqual(bytes);
+      expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+      expect(result.old.curated).toBe("unavailable");
+      expect(result.next.commands).toHaveLength(1);
+      expect(closing).toBe(true);
+    } finally {
+      spy.mockRestore();
+      setReadCuratedFinalInventoryHook(undefined);
+      if (!replace) rmSync(file, { force: true });
+    }
+  }
+  const stable = readUnchanged(f.base, compare);
+  expect(stable.old.curated).toBe("bounded");
+  expect(stable.next.commands).toEqual([]);
+
+  // A legacy ceiling is pending when the closing inventory of the shard itself crosses the ceiling.
+  pad1063([log, join(shard.dir, "local")], 4096, "own");
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedFinalInventoryHook(() => {
+    writeFileSync(segment, "");
+    changed = homeSnapshot(f.base, { hash: true });
   });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-  finally { spy.mockRestore(); }
-  expect(countProjectCuratedNotes(f.base, f.project)).toBe("bounded");
+  try {
+    const result = countProjectCuratedNotes(f.base, f.project);
+    expect(changed).toBeDefined();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+    expect(result).toBe("unavailable");
+  } finally { setReadCuratedFinalInventoryHook(undefined); }
+}, 60000);
+
+test("#1063: a legacy byte limit still checks the journal at the closing walk", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 limited", peer: "person", source: "person", about: [] });
+  });
+  const count = () => countProjectCuratedNotes(f.base, f.project, 1);
+  expect(readUnchanged(f.base, count)).toBe("limited");
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedFinalInventoryHook(file => {
+    writeFileSync(file + "-journal", "");
+    changed = homeSnapshot(f.base, { hash: true });
+  });
+  try {
+    const result = count();
+    expect(changed).toBeDefined();
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+    expect(result).toBe("unavailable");
+  } finally { setReadCuratedFinalInventoryHook(undefined); }
+}, 60000);
+
+test("#1063: 4,097 legacy checkpoints hit the row ceiling before listing any legacy folder", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 checkpoints", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const db = new Database(join(shard.dir, indexFileName(false)));
+  try {
+    const rows = () => (db.query("SELECT count(*) AS n FROM generation_segments WHERE source != 'generation'").get() as { n: number }).n;
+    const insert = db.query("INSERT INTO generation_segments(source,path,offset,hash) VALUES ('legacy-local',?,0,?)");
+    db.transaction(() => {
+      for (let i = rows(); i < 4097; i++) insert.run("log/checkpoint-" + i + ".jsonl", "0".repeat(64));
+    })();
+    expect(rows()).toBe(4097);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } finally { db.close(); }
+  const bridge = await import("../src/memory/shard-bridge.ts");
+  const spy = spyOn(bridge, "readShardLegacySnapshot");
+  try {
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+    expect(spy).not.toHaveBeenCalled();
+  } finally { spy.mockRestore(); }
+}, 60000);
+
+test("#1063: a missing index with an entry added during the opening walk is unavailable until stable", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1063 opening race", { expires: live1048() }); });
+  const log = join(f.base, "log"), local = join(f.base, "local");
+  pad1063([log, local], 4096, "opening");
+  rmSync(join(f.base, indexFileName(false)));
+  const count = () => countProjectCuratedNotes(f.base, f.project);
+  expect(readUnchanged(f.base, count)).toBe("unavailable");
+  let changed: ReturnType<typeof homeSnapshot> | undefined;
+  setReadCuratedPreflightHook(() => {
+    writeFileSync(join(local, "late.txt"), "");
+    changed = homeSnapshot(f.base, { hash: true });
+  });
+  try {
+    const result = count();
+    expect(changed).toBeDefined();
+    expect(readdirSync(log).length + readdirSync(local).length).toBe(4097);
+    expect(homeSnapshot(f.base, { hash: true })).toEqual(changed!);
+    expect(result).toBe("unavailable");
+  } finally { setReadCuratedPreflightHook(undefined); }
+  expect(readUnchanged(f.base, count)).toBe("bounded");
 }, 60000);
 
 /** #1063: the identity of a file as the count's stamps read it, or "absent". */
@@ -1337,7 +1446,7 @@ test("#1063: an index or WAL changed during the opening walk withholds the count
   const f = await expiryHome((store, project) => { short1048(store, project, "#1063 counted over an opening-walk change", { expires: live1048() }); });
   const index = join(f.base, indexFileName(false)), wal = `${index}-wal`;
   const cases = [
-    { name: "index replaced", path: index, change: () => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); }, undo: () => {} },
+    { name: "index replaced", path: index, change: () => replace1063(index, readFileSync(index)), undo: () => {} },
     { name: "empty WAL created", path: wal, change: () => writeFileSync(wal, ""), undo: () => rmSync(wal, { force: true }) },
   ];
   for (const { name, path, change, undo } of cases) {
@@ -1367,7 +1476,7 @@ test("#1063: an index, WAL or journal changed during the opening walk of a key p
   const reset = () => { for (const s of ["-wal", "-journal"]) rmSync(`${index}${s}`, { force: true }); writeFileSync(index, saved); };
   const cases: [string, string, () => void, () => void][] = [
     ["index created", index, () => rmSync(index), () => writeFileSync(index, saved)],
-    ["index replaced", index, () => {}, () => { rmSync(index); writeFileSync(index, saved); }],
+    ["index replaced", index, () => {}, () => replace1063(index, saved)],
     ["empty WAL created", `${index}-wal`, () => {}, () => writeFileSync(`${index}-wal`, "")],
     ["journal created", `${index}-journal`, () => {}, () => writeFileSync(`${index}-journal`, "")],
   ];
