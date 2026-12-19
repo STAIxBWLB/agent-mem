@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- amem now requires Bun 1.5.0 or later for the CLI, `amem mcp`, the Claude plugin and Suite installs, and the launcher refuses any 1.4.x runtime with that message. Refs #1065.
+
 ### Fixed
 
 - `amem alias compare` reads a key whose own `log` and `local` pass the 4,096 directory-entry ceiling as `bounded` even when its index is missing, has a `-journal` beside it or holds WAL frames, instead of advising a rebuild first; a generation or split profile whose sealed legacy inputs pass the same ceiling also reads `bounded` instead of `unavailable` once its index opens (#1063).
