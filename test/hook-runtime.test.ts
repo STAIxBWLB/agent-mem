@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { assertSeededCapture, attributeComparison, installedVerdict, referenceDeadline, replayQueued, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
-import { captureRows, comparableRow, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { captureRows, comparableRow, compareCalls, homePaths, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
   const lookup = { dispatchMs: 4, intakeMs: 6, stageEndMs: 10, projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
@@ -14,22 +14,6 @@ test("#1076 stage evidence distinguishes a missing receipt from a drain that sta
   const drain = { ...lookup, projectReceipt: true, drainStartMs: 111 };
   expect(hookProgress(drain)).toEqual(drain);
   expect(JSON.stringify(hookProgress({ projectStartMs: Infinity, projectReceipt: "private" }))).toBe("{}");
-});
-
-test("#1076 the seeded gate catches the original cold misses including all three warmups", async () => {
-  const receipt = await Bun.file(join(import.meta.dir, "../docs/bench/hook-compile-1068.json")).json();
-  const attempts = (platform: string): CallResult[] => {
-    const { warmups, calls } = receipt.platforms[platform].equivalence;
-    return [...warmups, ...calls].filter(call => call.event === "PreToolUse" && call.arm === "compiled");
-  };
-  expect(() => assertSeededCapture(attempts("darwin-arm64"))).toThrow("Incomplete compiled PreToolUse attempts: -1, -2, -3, 0");
-  const good = attempts("linux-x64");
-  assertSeededCapture(good);
-  expect(() => assertSeededCapture(good.slice(3))).toThrow();
-  for (const patch of [{ spoolAfter: undefined }, { spoolAfter: 1 }, { arm: "jit" }, { exit: 1 }, { signal: "SIGKILL" },
-    { rows: [good[0]!.rows[0]!, good[0]!.rows[0]!] }, { rows: good[1]!.rows }]) {
-    expect(() => assertSeededCapture([{ ...good[0]!, ...patch }, ...good.slice(1)])).toThrow("attempts: -1");
-  }
 });
 
 test("#1076 count the Linux worker transpiler cache even without the parent's XDG cache", () => {
@@ -128,5 +112,40 @@ test("#1076 recovery saves the queued fixture once and rejects a missing expecte
     expect(rows).toContain(expected);
     expect(await queue()).toBeDefined();
     await expect(replayQueued(f, [...rows, expected.replace("queued event", "lost event")], "wrong fixture", 116.32)).rejects.toThrow("exactly once");
+  } finally { f.close(); }
+});
+
+
+test("#1076 AC2 under option A warns only after a seeded attempt saves its queued capture", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    const seed = (await captureRows(f)).map(comparableRow);
+    const input = { hook_event_name: "PreToolUse", cwd: f.cwd, session_id: "aot-PreToolUse--1",
+      tool_name: "Bash", tool_input: { command: "echo -1" }, prompt: "aot -1" };
+    expect(await stageHookCapture("PreToolUse", input, { base: f.base, cwd: f.cwd })).toBeDefined();
+    const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
+      paths: [], tool: "Bash", status: "ok", excerpt: "echo -1\naot -1" });
+    const native: CallResult = {
+      arm: "compiled", event: "PreToolUse", run: -1, exit: 0, signal: null, wallMs: 120.8, rssMB: 70,
+      hookRuntime: "pair", stdoutBytes: 0, home: homePaths(f.base), rows: seed, ownRow: "none", spoolAfter: 1,
+      metric: '[["drained",0]]', outcome: "unfinished", transpilerFiles: 0, masked: { stdout: "", stderr: "" },
+    };
+    const reference: CallResult = {
+      ...native, arm: "jit", hookRuntime: undefined, rows: [...seed, own].sort(), ownRow: "exactly-one",
+      spoolAfter: 0, metric: '[["drained",1]]', outcome: "complete",
+    };
+    const verdict = compareCalls([reference], [native]);
+    const warnings: string[] = [];
+    const judge = (call: CallResult) => {
+      const result = attributeComparison(reference, call, verdict);
+      installedVerdict(result.excepted ? [] : [result.reason], warnings, () => {});
+    };
+    expect(() => judge(native)).toThrow("Compiled hook correctness failed");
+    await recoverCall(native, f, true, process.env.HOME, warnings);
+    reference.home = homePaths(f.base);
+    expect(() => judge(native)).not.toThrow();
+    expect(warnings).toEqual(["compiled PreToolUse seeded -1: 1 queued capture recovered exactly once after a 120.80 ms call"]);
+    expect(() => judge({ ...native, metric: '[["abandonedChildren",1]]' })).toThrow("Compiled hook correctness failed");
   } finally { f.close(); }
 });

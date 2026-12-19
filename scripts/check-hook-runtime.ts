@@ -14,19 +14,6 @@ import { captureRows, compareCalls, deadlineVerdict, equivalenceEvents, homePath
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
-/** #1076. A compiled omission fails even when the JIT reference also misses its deadline. */
-export function assertSeededCapture(calls: readonly CallResult[]): void {
-  deepStrictEqual(calls.map(call => call.run), [-1, -2, -3, 0, 1, 2], "Keep all six seeded PreToolUse attempts in order");
-  const failures = [];
-  for (const call of calls) {
-    const event = "PreToolUse", own = expectedCapture(call);
-    if (call.arm !== "compiled" || call.event !== event || callOutcome(call, 1) !== "complete"
-      || !call.rows.includes(seedRow) || !call.rows.includes(own) || call.masked.stdout || call.masked.stderr)
-      failures.push(call.run);
-  }
-  if (failures.length) throw new Error(`Incomplete compiled PreToolUse attempts: ${failures.join(", ")}`);
-}
-
 /** Use the original #1068 input and a separate seeded store on every attempt. */
 export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResult[]> {
   const calls: CallResult[] = [];
@@ -117,7 +104,7 @@ function cleanMetric(metric: string | undefined) {
   return !!metric && metric !== "none" && !metric.includes('"abandonedChildren"') && !metric.includes('"captureDrops"');
 }
 
-export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!) {
+export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!, notices = warnings) {
   const pending = readHookSpoolStatus(f.base);
   strictEqual(pending.complete && pending.active.files + pending.reserve.files, 1, "Expected one publication to recover: " + label);
   // Use the ordinary worker drain, which can reclaim the timed worker's owned spool name.
@@ -145,11 +132,11 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   log("queued-recovery", { label, captured: drained.captured.length, blocked: drained.blocked, rows: rows.length, pending: remaining, wallMs });
   requireRecoveredRows(rows, expected, remaining);
   deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] }, "Recovery left additional or unreadable capture rows");
-  warnings.push(`${label}: 1 queued capture recovered exactly once after a ${wallMs.toFixed(2)} ms call`);
+  notices.push(`${label}: 1 queued capture recovered exactly once after a ${wallMs.toFixed(2)} ms call`);
   return rows;
 }
 
-async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string) {
+export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {
   if (row.outcome !== "unfinished" || row.event === "SessionStart" || row.spoolAfter !== 1) return;
   const output = "masked" in row ? row.masked : row;
   if (row.exit !== 0 || row.signal !== null || output.stdout !== "" || output.stderr !== "" ||
@@ -159,7 +146,7 @@ async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: stri
   if (row.rows?.some(r => !expected.includes(r)) || row.rows && new Set(row.rows).size !== row.rows.length) return;
   const label = `${compiled ? "compiled" : "jit"} ${row.event} ${timed ? row.cache : "seeded"} ${row.run}`;
   let rows: string[];
-  try { rows = await replayQueued(f, expected, label, row.wallMs, home); }
+  try { rows = await replayQueued(f, expected, label, row.wallMs, home, notices); }
   catch (error) {
     log("queued-recovery-failed", { label, error: String(error) });
     return;
