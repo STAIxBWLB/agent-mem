@@ -14,13 +14,11 @@ import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from ".
 /** #1076. A compiled omission fails even when the JIT reference also misses its deadline. */
 export function assertSeededCapture(calls: readonly CallResult[]): void {
   deepStrictEqual(calls.map(call => call.run), [-1, -2, -3, 0, 1, 2], "Keep all six seeded PreToolUse attempts in order");
-  const common = { project: "project@<hex8>", paths: [] };
-  const seed = comparableRow({ ...common, agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture", status: null, tool: null });
   const failures = [];
   for (const call of calls) {
-    const event = "PreToolUse", own = comparableRow({ ...common, agent: "claude", event, tool: "Bash", status: "ok", excerpt: `echo ${call.run}\naot ${call.run}` });
+    const event = "PreToolUse", own = expectedCapture(call);
     if (call.arm !== "compiled" || call.event !== event || callOutcome(call, 1) !== "complete"
-      || !call.rows.includes(seed) || !call.rows.includes(own) || call.masked.stdout || call.masked.stderr)
+      || !call.rows.includes(seedRow) || !call.rows.includes(own) || call.masked.stdout || call.masked.stderr)
       failures.push(call.run);
   }
   if (failures.length) throw new Error(`Incomplete compiled PreToolUse attempts: ${failures.join(", ")}`);
@@ -38,7 +36,6 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
       console.log(JSON.stringify({ kind: "seeded", ...call }));
     } finally { fixture.close(); }
   }
-  assertSeededCapture(calls);
   return calls;
 }
 
@@ -47,13 +44,90 @@ const events = ["PreToolUse", "PostToolUse", "UserPromptSubmit"] as const;
 const command = (root: string) => [process.execPath, "--smol", join(root, "bin/amem.js")];
 const arm = (root: string, name: string): Arm => ({ name, argv: [...command(root), "hook"], env: {} });
 
-/** A pending, otherwise clean source call that hit the work deadline is the sole
- * exception. Never grant it to a native run or a substituted runtime. */
-export function referenceDeadline(row: CallResult | CallSample): boolean {
+type Call = CallResult | CallSample;
+const project = "projects/<hex16>", machine = project + "/machine/<hex16>";
+const created = new Set(["hook-project", "hook-project/<hex64>.json", "machine.json", project + "/project.json",
+  "projects", project, project + "/machine", machine, machine + "/capture.db", machine + "/spool"]);
+const seedRow = comparableRow({ project: "project@<hex8>", paths: [], agent: "fixture", event: "PostToolUse",
+  excerpt: "p3 public capture fixture", tool: null, status: null });
+
+// The worker declines a drain with less than 8 ms left in its 140 - 3 - 25 ms window.
+// A clock alone is insufficient. Require a clean exit, one durable pending item and the source runtime.
+function pendingDeadline(ms: number | undefined, pending: number | undefined) {
+  return pending === 1 && Number.isFinite(ms) && ms! >= 140 - 3 - 25 - 8;
+}
+
+export function referenceDeadline(row: Call): boolean {
   const output = "masked" in row ? row.masked : row;
   return row.event !== "SessionStart" && row.outcome === "unfinished" && row.hookRuntime === undefined &&
-    row.exit === 0 && row.signal === null && row.ownRow === "none" && row.spoolAfter === 1 &&
-    output.stdout === "" && output.stderr === "" && (row.handlerMs ?? 0) >= 107 && row.wallMs < 300;
+    row.exit === 0 && row.signal === null && pendingDeadline(row.handlerMs, row.spoolAfter) &&
+    output.stdout === "" && output.stderr === "" && row.wallMs < R2_WALL_MAX_MS &&
+    (row.ownRow === "none" || row.ownRow === "exactly-one" ||
+      ("cache" in row && row.ownRow === undefined && !!row.captureUnreadable?.length));
+}
+
+function pendingKind(row: Call) {
+  if (row.ownRow === "exactly-one") return "pending-after-row";
+  if (!row.home?.includes(machine + "/capture.db")) return "pending-no-store";
+  if ("cache" in row && row.captureUnreadable?.length) return "pending-unreadable";
+  return "pending-no-row";
+}
+
+// An interrupted source write can leave a journal and only a prefix of the new shard.
+// No unrelated file difference is explained by a capture deadline.
+function pendingPaths(left: string[] | undefined, right: string[] | undefined): boolean {
+  return !!left && !!right && right.includes(machine + "/capture.db") && right.includes(machine + "/spool") &&
+    !right.includes(machine + "/capture.db-journal") && left.every(p => right.includes(p) || p === machine + "/capture.db-journal") &&
+    right.every(p => left.includes(p) || created.has(p));
+}
+
+function expectedCapture(row: Call) {
+  const message = ("cache" in row ? "call " : "aot ") + row.run;
+  const excerpt = row.event === "UserPromptSubmit" ? message : `echo ${row.run}\n${message}`;
+  return comparableRow({ project: "project@<hex8>", paths: [], agent: "claude", event: row.event, excerpt, tool: "Bash", status: "ok" });
+}
+
+function validNative(row: Call) {
+  const timed = "cache" in row, deferred = row.event === "SessionStart", output = timed ? row : row.masked;
+  return !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"') &&
+    row.hookRuntime === (deferred ? "parent" : "pair") && row.outcome === "complete" &&
+    callOutcome(row, timed ? 0 : 1) === "complete" && row.wallMs <= R2_WALL_MAX_MS && row.rssMB! < R2_RSS_CEILING_MB &&
+    (timed ? row.captureRowsAfter === row.rows?.length && row.cache === row.projectCache : row.rows.includes(seedRow)) &&
+    output.stderr === "" && (deferred ? output.stdout?.includes("p3-work-marker") : output.stdout === "" && row.rows?.includes(expectedCapture(row)));
+}
+
+function pendingMatch(ref: Call, native: Call) {
+  if (!referenceDeadline(ref) || !pendingPaths(ref.home, native.home) || ref.event !== native.event || ref.run !== native.run) return false;
+  if ("cache" in ref) {
+    if (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache ||
+        ref.captureRowsAfter !== (ref.ownRow === "exactly-one" ? 1 : 0)) return false;
+  } else if ("cache" in native || !ref.rows.includes(seedRow)) return false;
+  if (ref.ownRow === "exactly-one" && JSON.stringify(ref.rows) !== JSON.stringify(native.rows)) return false;
+  if (ref.ownRow !== "exactly-one" && (ref.rows?.length ?? 0) !== ("cache" in ref ? 0 : 1)) return false;
+  // A JIT deadline may also have exhausted its bounded reap. Retain that evidence.
+  // A missing child on the compiled side or a drop on either side is never excused.
+  if (!ref.metric || ref.metric === "none" || !native.metric) return false;
+  const stable = (metric: string, source: boolean) => JSON.stringify(JSON.parse(metric).filter(([key]: [string]) =>
+    key !== "drained" && key !== "rssSources" && !(source && key === "abandonedChildren")));
+  return stable(ref.metric, true) === stable(native.metric, false);
+}
+
+export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }) {
+  const valid = validNative(native) && (!("cache" in native) || !("run" in verdict) || native.run === verdict.run);
+  const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete";
+  const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
+    && pendingMatch(ref, native);
+  const side = valid ? jit ? "jit" : verdict.equal ? "equal" : "unresolved" : jit ? "both" : "compiled";
+  const reason = referenceDeadline(ref) ? pendingKind(ref) + (ref.metric?.includes('"abandonedChildren"') ? "-reap-timeout" : "") : side;
+  return { side, reason, excepted };
+}
+
+const totals = new Map<string, number>();
+function difference(details: object, side: string, reason: string, excepted: boolean) {
+  const key = side + "/" + reason;
+  totals.set(key, (totals.get(key) ?? 0) + 1);
+  log("comparison", { ...details, side, reason, excepted });
+  return !excepted;
 }
 
 async function seeded(root: string, jitHome: string, home: string): Promise<string[]> {
@@ -61,6 +135,7 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
   const attempts = await seededPreToolUse(native, home);
   const errors: string[] = [];
 
+  try { assertSeededCapture(attempts); } catch (error) { errors.push(String(error)); }
   const take = async (a: Arm, event: typeof equivalenceEvents[number], run: number, home: string) => {
     const f = hookFixture();
     try {
@@ -71,15 +146,12 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
     } finally { f.close(); }
   };
   for (const event of equivalenceEvents) {
-    const expected = event === "SessionStart" ? "parent" : "pair";
     for (const [i, run] of [-1, -2, -3, 0, 1, 2].entries()) {
       const candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
       const reference = await take(jit, event, run, jitHome);
       const verdict = compareCalls([reference], [candidate]);
-      const excepted = referenceDeadline(reference) && !verdict.differing.some(field => ["exit","signal","stdout","stderr"].includes(field));
-      if (!verdict.equal) log("comparison", { ...verdict, run, excepted });
-      if (candidate.hookRuntime !== expected || candidate.outcome !== "complete" || candidate.wallMs > R2_WALL_MAX_MS || !(candidate.rssMB! < R2_RSS_CEILING_MB) ||
-          reference.hookRuntime || !(verdict.equal || excepted)) errors.push("seeded " + event + " " + run);
+      const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
+      if (side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) errors.push("seeded " + event + " " + run);
     }
   }
   return errors;
@@ -91,8 +163,7 @@ async function timed(root: string, home: string): Promise<string[]> {
     { argv: command(root), label, preparedHome }, row => {
       if (row.kind === "summary") return;
       console.log(JSON.stringify({ ...row, label }));
-      if (preparedHome && (row.outcome !== "complete" || row.hookRuntime !== "pair" || row.stdout !== "" || row.stderr !== "" ||
-          typeof row.wallMs !== "number" || row.wallMs > R2_WALL_MAX_MS || typeof row.rssMB !== "number" || row.rssMB >= R2_RSS_CEILING_MB)) {
+      if (preparedHome && !validNative(row as unknown as CallSample)) {
         errors.push([label, row.kind, row.event, row.cache, row.run].join(" "));
       }
     });
@@ -103,13 +174,11 @@ async function timed(root: string, home: string): Promise<string[]> {
     const median = (samples: CallSample[]) => samples.map(s => s.wallMs).sort((a, b) => a - b)[7]!;
     const reduction = 100 * (1 - median(cell.samples) / median(baseline.samples));
     const comparisons = compareTimed(baseline.samples, "jit", cell.samples, "compiled");
-    for (const row of comparisons) if (!row.equal) {
-      const ref = baseline.samples[row.run]!;
-      const excepted = referenceDeadline(ref) && ref.projectCache === cache && ref.run === row.run &&
-        !row.differing.some(field => ["exit","signal","stdout","stderr"].includes(field)) &&
-        !row.incomplete.some(text => text !== "reference unfinished");
-      log("comparison", { ...row, excepted });
-      if (!excepted) errors.push([event, cache, row.run, "mismatch"].join(" "));
+    for (const row of comparisons) {
+      const ref = baseline.samples[row.run], native = cell.samples[row.run];
+      const { side, reason, excepted } = ref && native ? attributeComparison(ref, native, row)
+        : { side: "unresolved", reason: "missing-call", excepted: false };
+      if (side !== "equal" && difference(row, side, reason, excepted)) errors.push([event, cache, row.run, "mismatch"].join(" "));
     }
     const stats = ({ summary: s }: typeof cell) => ({ p50: s.outerWallP50, p95: s.outerWallP95, rssP95: s.rssP95, files: s.transpilerFiles });
     log("gate", { event, cache, reduction, jit: stats(baseline), native: stats(cell) });
@@ -192,11 +261,21 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
       } finally { f.close(); }
     };
     const candidate = await take(home), reference = await take(jitHome), view = candidate.view;
-    if (candidate.metric.hookRuntime !== (name === "gemini" ? undefined : capture ? "pair" : "parent") || reference.metric.hookRuntime ||
-        view.exit !== 0 || view.signal || view.stderr || view.spool !== 0 || !view.rows || view.rows.length !== (capture ? 2 : 1) ||
-        (managed ? !view.stdout.includes("p3-work-marker") : !!view.stdout) ||
-        (capture && !view.rows.some(row => row.includes("host fixture"))) ||
-        JSON.stringify(view) !== JSON.stringify(reference.view)) problems.push(name);
+    const ref = reference.view;
+    const own = comparableRow({ project: "project@<hex8>", paths: [], agent: jcode ? "jcode" : "claude",
+      event: jcode ? name === "post_tool" ? "PostToolUse" : "Stop" : event, tool: name === "turn_end" ? null : "Bash",
+      status: name === "PostToolUseFailure" ? "failed" : "ok", excerpt: name === "PostToolUseFailure" ? "host fixture\nhost fixture" : "host fixture" });
+    const valid = !candidate.metric.abandonedChildren && !candidate.metric.captureDrops && candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") &&
+      view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
+      view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
+      (!capture || view.rows.includes(own));
+    if (valid && !reference.metric.hookRuntime && JSON.stringify(view) === JSON.stringify(ref)) continue;
+    const pending = capture && !reference.metric.hookRuntime && ref.exit === 0 && !ref.signal && !ref.stdout && !ref.stderr &&
+      pendingDeadline(reference.metric.wallMs, ref.spool) && pendingPaths(ref.paths, view.paths) &&
+      (ref.rows?.length === 1 && ref.rows[0] === seedRow || JSON.stringify(ref.rows) === JSON.stringify(view.rows));
+    const side = valid ? pending ? "jit" : "unresolved" : pending ? "both" : "compiled";
+    const reason = pending ? ref.rows?.length === 2 ? "pending-after-row" : "pending-no-row" : side;
+    if (difference({ name }, side, reason, valid && pending)) problems.push(name);
   }
   return problems;
 }
@@ -231,6 +310,7 @@ async function checkInstalled(): Promise<void> {
     if (!verdict.ok || deadline.metric?.hookRuntime !== "pair") errors.push("deadline or recovery");
     errors.push(...await timed(root, home));
     errors.push(...await hostMatrix(root, home, jitHome));
+    log("attribution", { counts: Object.fromEntries(totals) });
     strictEqual(setup(root, home, "--apply"), "reuse");
     strictEqual(resolveHookRuntime(root, home), image);
     // A running builder and abandoned staging files must leave the previous generation usable.

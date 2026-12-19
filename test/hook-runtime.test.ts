@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertSeededCapture, referenceDeadline } from "../scripts/check-hook-runtime.ts";
-import { hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
+import { assertSeededCapture, attributeComparison, referenceDeadline } from "../scripts/check-hook-runtime.ts";
+import { comparableRow, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
   const lookup = { projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
@@ -49,4 +50,34 @@ test("#1076 a pending JIT deadline cannot excuse a native miss or a different fa
   for (const change of [{ hookRuntime: "pair" }, { hookRuntime: "fallback" }, { handlerMs: 60 }, { wallMs: 350 },
     { signal: "SIGTERM" }, { exit: 1 }, { event: "SessionStart" }, { spoolAfter: 0 }, { masked: { stdout: "", stderr: "error" } }])
     expect(referenceDeadline({ ...row, ...change })).toBeFalse();
+});
+
+test("#1076 attribute the two pending queues without accepting a compiled miss", () => {
+  const own = comparableRow({ project: "project@<hex8>", paths: [], agent: "claude", event: "PreToolUse",
+    tool: "Bash", status: "ok", excerpt: "echo 0\ncall 0" });
+  const shard = "projects/<hex16>/machine/<hex16>";
+  const ok = { event: "PreToolUse", run: 0, cache: "miss", projectCache: "miss", handlerMs: 61, wallMs: 64,
+    exit: 0, signal: null, stdout: "", stderr: "", hookRuntime: "pair", rssMB: 72, metric: '[["drained",1]]',
+    outcome: "complete", rows: [own], ownRow: "exactly-one", spoolAfter: 0, captureRowsAfter: 1,
+    home: ["metrics.jsonl", shard + "/capture.db", shard + "/spool"] } as CallSample;
+  // Hosted JIT stopped before the database existed. Only its row and spool evidence are incomplete.
+  const missing: CallSample = { ...ok, hookRuntime: undefined, handlerMs: 106.55, wallMs: 112, metric: "[]",
+    outcome: "unfinished", home: ["metrics.jsonl"], rows: undefined, ownRow: undefined, spoolAfter: 1,
+    captureRowsAfter: 0, captureUnreadable: ["capture.db"] };
+  expect(referenceDeadline(missing)).toBeTrue();
+  const judge = (ref: CallSample, native = ok) => attributeComparison(ref, native, compareTimed([ref], "jit", [native], "compiled")[0]!);
+  expect(judge(missing)).toMatchObject({ side: "jit", reason: "pending-no-store", excepted: true });
+  expect(judge({ ...missing, home: [...ok.home!, shard + "/capture.db-journal"] })).toMatchObject({ reason: "pending-unreadable", excepted: true });
+  expect(judge({ ...missing, home: ok.home, rows: [], ownRow: "none", captureUnreadable: undefined })).toMatchObject({ reason: "pending-no-row", excepted: true });
+  expect(judge({ ...missing, home: ok.home, rows: [own], ownRow: "exactly-one", captureRowsAfter: 1, captureUnreadable: undefined })).toMatchObject({ reason: "pending-after-row", excepted: true });
+  expect(judge({ ...missing, metric: '[["abandonedChildren",1]]' })).toMatchObject({ reason: "pending-no-store-reap-timeout", excepted: true });
+  expect(judge(missing, { ...missing, hookRuntime: "pair" })).toMatchObject({ side: "both", excepted: false });
+  for (const change of [{ captureRowsAfter: 0 }, { rows: [own.replace("call 0", "call 1")] }, { rows: [] },
+    { home: [...ok.home!, "unexpected"] }, { hookRuntime: "fallback" }, { exit: 1 }, { signal: "SIGKILL" },
+    { stderr: "error" }, { spoolAfter: 1 }, { rssMB: 150 }, { wallMs: 301 }, { metric: '[["abandonedChildren",1]]' }])
+    expect(judge(missing, { ...ok, ...change }).excepted).toBeFalse();
+  for (const change of [{ handlerMs: 60 }, { captureUnreadable: undefined }, { signal: "SIGKILL" }, { stderr: "error" },
+    { ownRow: "mismatch" }, { run: 1 }, { hookRuntime: "parent" }, { home: ["other"] }, { metric: "none" }])
+    expect(judge({ ...missing, ...change }).excepted).toBeFalse();
+  expect(judge({ ...ok, hookRuntime: undefined }, { ...ok, hookRuntime: "parent" })).toMatchObject({ side: "compiled", excepted: false });
 });
