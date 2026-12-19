@@ -117,7 +117,7 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 ## Compiled hook setup
 
-`amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. It returns a `hookRuntime` status in JSON. Hook-host setup includes that status when preparing its own installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
+`amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Its JSON `hookRuntime` status distinguishes a new build, reuse and source execution. If setup cannot prepare an image, this field gives a reason and a check to perform. Hook-host setup includes that status when preparing its own installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
 
 ## Console (acon)
 

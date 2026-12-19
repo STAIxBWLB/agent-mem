@@ -59,9 +59,42 @@ if (calls.length !== 6 || calls.some(r => r.outcome !== "complete" ||
 
 For the startup-only control, build a new worker before its first invocation. Start it with piped stdin and stdout and wait for the first complete `{"rss":[0]}` line. End stdin and await exit. Running this on the executable that the seeded control just used would measure a repeat launch.
 
-## Installed candidate on 2026-12-19
+## Installed check after review
 
-**Release blocked.** All 12 medians cleared 25%. Linux failed two compiled captures and the 150 ms group p95. The [per-call observations](hook-runtime-1076.json) retain the failed calls, partial experiments and reference exceptions. Each group name identifies the phase, arm, event and project-cache state. A null runtime on a reference denotes source execution.
+**Release remains blocked.** At `d94e11cf` the Linux x64 package check passed. On macOS arm64 the fifth seeded PreToolUse invocation left a pending item. The check stopped there. There are no new macOS timing cells for this revision. The earlier results below belong to a different build.
+
+At setup the image must now pass both a seeded capture and a first write into a separate empty home. Updating the receipt protocol prevents reuse of an image qualified under the earlier rule. For ordinary compiled calls the parent starts the native lookup before spawning the worker and awaits the lookup even on a launch error. Transcript workers still start before the lookup. The test reads rows through a read-only store and treats an unreadable store as a failed observation.
+
+The previous hosted [check run](https://github.com/STAIxBWLB/agent-mem/actions/runs/50498308334) tested the merge tree for `54357ccf`. macOS left the seed alone on attempts -3, 0, 1 and 2. Ubuntu passed all six seeded PreToolUse attempts. Five timed compiled calls there left pending items, four with a rollback journal present. The UserPromptSubmit hit p95 was 233.48 ms. A locked JIT store then interrupted the host matrix. These failures remain part of the record.
+
+### Current native results
+
+- macOS arm64, Bun 1.5.0, 66,232,930-byte image. In order -1, -2, -3, 0, 1, 2 the outer times were 71.56, 118.09, 80.71, 74.08, **122.30**, 109.61 ms. Run 1 exited 0 with a compiled worker, the seed, no own row and one pending file. The metric had no drain frame and there was no project cache file. This narrows the observation to before a reported drain. It does not identify a specific slow operation. Setup qualification and a passing run 0 alone cannot establish completion on every fresh home.
+- Linux x64, Bun 1.5.0, 83,057,616-byte image. All 24 seeded calls and all 90 timed compiled calls completed. The first six outer times were 40.24, 38.22, 41.07, 40.27, 38.95 and 39.35 ms. All 11 additional host and input comparisons agreed. The forced stop left zero survivors, with exit observed after 0.22 ms of reap. All five records were recovered once.
+- Linux raw timed comparisons agreed in 88 of 90 pairs. JIT PostToolUse misses 9 and 10 reported 113.80 and 113.28 ms in the handler, zero drained and one pending. In each pair the candidate completed with its own row and an empty spool. Only those two reference failures used the JIT deadline exception.
+
+| Linux event | Project cache | JIT p50 ms | Compiled p50 ms | Reduction | Compiled p95 ms | RSS p95 MB |
+|---|---|---:|---:|---:|---:|---:|
+| PreToolUse | miss | 95.42 | 52.32 | 45.17% | 61.54 | 65.96 |
+| PreToolUse | hit | 87.60 | 56.93 | 35.01% | 60.09 | 61.63 |
+| PostToolUse | miss | 96.25 | 60.29 | 37.36% | 63.52 | 65.99 |
+| PostToolUse | hit | 83.54 | 57.38 | 31.32% | 61.95 | 61.51 |
+| UserPromptSubmit | miss | 94.20 | 61.32 | 34.90% | 66.20 | 65.90 |
+| UserPromptSubmit | hit | 82.76 | 56.36 | 31.90% | 59.40 | 61.55 |
+
+### Independent first-write diagnostic
+
+The Linux diagnostic in `scripts/measure-capture-init.ts` uses a new project and memory home for each event. It rotates through the unmodified 0.63.0 release tree and source and compiled execution of a disposable candidate tree with synchronous timing marks. These marks add I/O, so the diagnostic cannot serve as an installed gate. The [raw results](hook-runtime-1076.json) include the earlier diagnostic snapshot `89719e75` under `initialization`. Phase marks are milliseconds from the start of the command. A missing end means the operation did not report completion. The two row counts distinguish the original event and a different follow-up event. A null count means the final read was unavailable.
+
+On Linux overlayfs the unmodified release left 3 of 90 first writes pending with rollback journals. On run 65 a subsequent event stored both rows once and emptied the spool. On runs 82 and 83 the subsequent event left two pending. The instrumented source hook finished 90 of 90. The instrumented compiled hook completed 89 of 90. On run 83 it opened the file in 0.22 ms, started WAL selection at 76.86 ms and never reported returning from that statement. The next event reached WAL selection at 28.17 ms and also returned with work pending. Both left a rollback journal. Completed compiled calls had median durations of 3.78 ms for WAL selection and 15.75 ms for schema creation including FTS. No change was made to synchronization, journal mode, database layout or timeouts.
+
+Pending first writes therefore also occur on the released source hook. The trace distinguishes WAL selection from subsequent schema work for the instrumented miss. It cannot identify an individual filesystem call or attribute a different run's miss to the same cause.
+
+Possible follow-ups require separate decisions. Keeping the current spool and recovery contract preserves durability and compatibility but does not meet the immediate capture requirement on a slow disk. Batching existing schema statements into a transaction could reduce later syncs, but cannot prevent a stall during the earlier WAL selection. Preparing an empty database before a hook would change which files setup creates and when. It would need a design for unknown projects, concurrent writers, purge and old clients, and would leave the first unseen project uncovered. Reducing sync guarantees risks losing an acknowledged record after power loss and was not tested. These observations do not call for a change to the derived index version or any format floor.
+
+## Earlier installed check on 2026-12-19
+
+At `cd60f52b` all 12 medians cleared 25%. Linux failed two compiled captures and the 150 ms group p95. The [per-call observations](hook-runtime-1076.json) retain the failed calls, partial experiments and reference exceptions. Each group name identifies the phase, arm, event and project-cache state. A null runtime on a reference denotes source execution.
 
 The failing test at `e7cf826d`, before product edits, observed three misses at 815.61, 122.94 and 122.63 ms on a new separate pair. Run 0 and the following calls completed. At the diagnostic single-image entry, the first real invocation took 757.59 ms and completed, as did the five subsequent invocations. Setup therefore qualifies the actual file on a synthetic project outside the handler path before publishing it. Qualification itself requires the original seed, one new row, both spool inventories empty and a worker in the new image.
 

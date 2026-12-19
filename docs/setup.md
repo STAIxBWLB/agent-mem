@@ -66,9 +66,9 @@ bun --smol bin/amem.js setup hook-runtime --apply
 bun --smol bin/amem.js setup hook-runtime --undo
 ```
 
-Preview writes nothing. Apply uses the current Bun to build one executable for both processes, roughly 65-95 MB plus temporary build space. The package can be read-only. No extra binary is downloaded. Setup checks the first capture in a temporary project before activating the image under `$HOME/.amem-hooks/`. The hook command in the host stays the same.
+Preview writes nothing and shows whether setup would build, reuse the verified file or keep the source hook. Apply uses the current Bun to build one executable for both processes, roughly 65-95 MB plus temporary build space. The package can be read-only. No extra binary is downloaded. Before activation under `$HOME/.amem-hooks/`, the executable must capture its first event in a project with an existing record and in a second project with no capture database. Both checks use temporary homes and must leave no pending capture. The hook command in the host stays the same.
 
-If setup cannot verify a build, the source hook remains available. A missing, outdated or altered image also falls back to source. Run apply again after changing Bun or upgrading the package. When registering a different installation with `--root`, run the build-only command from that installation. A Suite switch to another installation uses that installation's own verified image, if present.
+If setup cannot verify a build, the source hook remains available. Check the `hookRuntime` message for the cause and next step. A failed first capture can indicate slow storage or blocked execution. A missing, outdated or altered image also falls back to source. Run apply again after changing Bun or upgrading the package. When registering a different installation with `--root`, run the build-only command from that installation. A Suite switch to another installation uses that installation's own verified image, if present.
 
 Undo removes the requesting target's registration from this cache. It removes the executable only when no target still needs it and its identity and digest match. A plugin-only registration is independent of direct host setup. Interrupted builds and modified files may leave unused files in the private directory.
 
