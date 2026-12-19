@@ -1,7 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import * as runtime from "../src/hook-runtime.ts";
+import { prepareHookRuntime } from "../src/setup-hook-runtime.ts";
+import { hookRuntimeTargets, planSetup, runSetup, type SetupTarget } from "../src/setup.ts";
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
@@ -113,4 +116,127 @@ process.execve = (image, args, env) => {
     expect(call.rows.length + spool.active.files + spool.reserve.files).toBe(2);
     if (!call.spoolAfter) expect(call.ownRow).toBe("exactly-one");
   } finally { f.close(); }
+});
+
+test("#1076 host selection follows installed hooks, available clients and the resolved package", () => {
+  const f = hookFixture();
+  try {
+    const opts = { cwd: f.cwd, env: f.env, native: () => {}, geminiVersion: "0.67.0" };
+    const plan = planSetup("all", "preview", opts);
+    const hosts: SetupTarget[] = ["claude", "codex", "gemini", "jcode", "kimi", "qwen"];
+    const select = () => hookRuntimeTargets(plan, {}).sort();
+    expect(select()).toEqual(hosts);
+    const gemini = plan.actions.find(action => action.target === "gemini")!;
+    gemini.hooks = []; // no-change reapply still targets BeforeAgent
+    expect(select()).toEqual(hosts);
+    plan.mode = "apply";
+    gemini.lifecycle = "manual transcript ingest with amem ingest gemini";
+    plan.actions.find(action => action.target === "kimi")!.available = false;
+    expect(select()).toEqual(hosts.filter(host => host !== "gemini" && host !== "kimi"));
+    plan.mode = "undo";
+    expect(select()).toEqual(hosts);
+    for (const context of [{ env: f.env }, { native: () => {} }, { entry: "different-entry" }])
+      expect(hookRuntimeTargets(plan, context)).toEqual([]);
+    plan.root = { path: f.root, version: "1.0.0" };
+    expect(select()).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("#1076 unsupported and overridden setup contexts never promise a build", async () => {
+  const previous = process.env.HOME;
+  process.env.HOME = "relative-unusable-home";
+  const spy = spyOn(runtime, "supportedRuntime").mockReturnValue(false);
+  try {
+    const preview = await runSetup("hook-runtime", "preview");
+    expect(preview).toBe("This platform uses the Bun source hook.");
+    expect(await runSetup("hook-runtime", "apply")).toBe(preview);
+  } finally { spy.mockRestore(); if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
+  for (const mode of ["preview", "apply", "undo"] as const) {
+    const message = JSON.parse(await runSetup("hook-runtime", mode, { env: {}, json: true })).hookRuntime;
+    expect(message).toContain("not changed");
+    expect(message).not.toContain("Build and verify");
+  }
+});
+
+native("#1076 owner set survives no-op reapply, partial undo and a busy setup lock", () => {
+  const f = fixture(realPath(join(import.meta.dir, ".."))), previous = process.env.HOME;
+  process.env.HOME = f.home;
+  const owners = () => readRuntime(f.dir)!.owners.sort();
+  const lock = <T>(_dir: string, run: () => T) => run();
+  try {
+    const before = readFileSync(f.active, "utf8");
+    expect(prepareHookRuntime(["plugin"], "preview", lock)).toContain("Reuse");
+    expect(readFileSync(f.active, "utf8")).toBe(before);
+    expect(prepareHookRuntime(["codex"], "apply", () => { throw Error("private lock details"); })).toContain("lock");
+    expect(owners()).toEqual(["plugin"]);
+    for (const target of ["claude", "codex", "claude"])
+      expect(prepareHookRuntime([target], "apply", lock)).toContain("current");
+    expect(owners()).toEqual(["claude", "codex", "plugin"]);
+    expect(prepareHookRuntime(["claude"], "undo", lock)).toContain("Other targets");
+    expect(owners()).toEqual(["codex", "plugin"]);
+    expect(f.eligible()).toBe(f.file);
+    prepareHookRuntime(["plugin"], "undo", lock);
+    expect(owners()).toEqual(["codex"]);
+    expect(f.eligible()).toBe(f.file);
+    expect(prepareHookRuntime(["codex"], "undo", lock)).toContain("Retired");
+    expect(existsSync(f.file)).toBeFalse();
+    expect(existsSync(f.active)).toBeFalse();
+  } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
+});
+
+native("#1076 setup reports the unsafe location or foreign receipt without disclosing it", async () => {
+  const f = fixture(realPath(join(import.meta.dir, ".."))), previous = process.env.HOME;
+  process.env.HOME = f.home;
+  try {
+    for (const mode of ["preview", "apply"] as const) {
+      chmodSync(f.home, 0o770);
+      const result = await runSetup("hook-runtime", mode);
+      expect(result).toContain("HOME");
+      expect(result).not.toContain(f.home);
+      chmodSync(f.home, 0o700);
+      f.write({ root: join(f.home, "private-name") });
+      const foreign = await runSetup("hook-runtime", mode);
+      expect(foreign).toContain("another installation");
+      expect(foreign).not.toContain("private-name");
+      expect(existsSync(f.file)).toBeTrue();
+    }
+  } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
+});
+
+native("#1076 a seeded success cannot activate a build that misses first database creation", () => {
+  const f = fixture(realPath(join(import.meta.dir, "..")));
+  unlinkSync(f.active);
+  unlinkSync(f.file);
+  // Stub only the compiler and its image. Exercise setup's real isolated stores,
+  // seed verification and publication without invoking a compiler in a unit test.
+  const preload = join(f.home, "qualify.ts"), evidence = join(f.home, "attempts");
+  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync } from "node:fs";
+import { join } from "node:path";
+import { CaptureStore } from ${JSON.stringify(join(f.root, "src/memory/capture.ts"))};
+import { memoryProjectKey } from ${JSON.stringify(join(f.root, "src/memory/project.ts"))};
+const spawn = Bun.spawnSync.bind(Bun);
+let image;
+Bun.spawnSync = (args, opts) => {
+  if (Array.isArray(args) && args.includes("--compile")) {
+    image = args[args.indexOf("--outfile") + 1];
+    writeFileSync(image, "test only");
+  } else if (image && args[0] === image) {
+    const base = opts.env.AMEM_HOME, cwd = opts.cwd, seeded = existsSync(join(base, "machine.json"));
+    appendFileSync(${JSON.stringify(evidence)}, seeded ? "seed" : "fresh");
+    if (!seeded) return {exitCode:0, stdout:Buffer.alloc(0), stderr:Buffer.alloc(0)};
+    const project = memoryProjectKey(cwd, { repositoryIsolation: true });
+    const store = new CaptureStore({ memoryDir:base, project, cwd });
+    try { store.append({project, agent:"claude", event:"PreToolUse", excerpt:"echo 0\\naot 0"}); }
+    finally { store.close(); }
+    writeFileSync(join(base, "metrics.jsonl"), JSON.stringify({hookRuntime:"pair"}));
+  } else return spawn(args, opts);
+  return {exitCode:0, stdout:Buffer.alloc(0), stderr:Buffer.alloc(0)};
+};`);
+  const result = Bun.spawnSync([process.execPath, "--smol", "--preload", preload, join(f.root, "bin/amem.js"), "setup", "hook-runtime", "--apply", "--json"],
+    { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
+  expect(result.exitCode).toBe(0);
+  expect(readFileSync(evidence, "utf8")).toBe("seedfresh");
+  expect(JSON.parse(result.stdout.toString()).hookRuntime).toContain("capture verification failed");
+  expect(existsSync(f.active)).toBeFalse();
+  expect(f.eligible()).toBeUndefined();
 });

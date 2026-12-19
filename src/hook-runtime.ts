@@ -4,8 +4,13 @@ import { dirname, isAbsolute, join } from "node:path";
 import { ownedUnwritableDirectory, realPath } from "./memory/platform.ts";
 
 // Private to setup and the launcher. Neither the working directory nor hook input selects code.
-export const runtimeError = (reason: string) => Error(`Hook runtime unavailable (${reason}). Check the installation and rerun amem setup hook-runtime --apply.`);
-export const protocol = 1;
+export class RuntimeError extends Error {
+  constructor(readonly reason: string) {
+    super(`Hook runtime unavailable (${reason}). Check the installation and rerun amem setup hook-runtime --apply.`);
+  }
+}
+export const runtimeError = (reason: string) => new RuntimeError(reason);
+export const protocol = 2;
 export const supportedRuntime = (os = process.platform, arch = process.arch) =>
   os === "darwin" && arch === "arm64" || os === "linux" && arch === "x64";
 export const hash = (bytes: string | Uint8Array) => createHash("sha256").update(bytes).digest("hex");

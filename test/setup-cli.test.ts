@@ -54,6 +54,19 @@ test("setup command table, parser and actual help expose the same targets and ap
   expect(f.calls()).toEqual([]); expect(snapshot(f.root)).toEqual(before);
 });
 
+test("#1076 host preview includes the local runtime status in JSON without changing wiring", () => {
+  const f = fixture(), before = snapshot(f.root);
+  const result = Bun.spawnSync([process.execPath, "--smol", fileURLToPath(new URL("../bin/amem.js", import.meta.url)), "setup", "claude", "--json"], {
+    env: { ...f.env, TMPDIR: f.cwd, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" }, cwd: f.cwd, stdout: "pipe", stderr: "pipe", timeout: 8000,
+  });
+  expect(result.exitCode).toBe(0);
+  const plan = JSON.parse(result.stdout.toString());
+  expect(plan.targets).toEqual(["claude"]);
+  expect(plan.hookRuntime).toMatch(/Build and verify|uses the Bun source hook/);
+  expect(f.calls()).toEqual([]);
+  expect(snapshot(f.root)).toEqual(before);
+});
+
 test("Jcode setup-only support does not expose ingest or create capture state", async () => {
   const f = fixture(), before = snapshot(f.root);
   await expect(runCli(["ingest", "jcode"], { ...f.context, env: { ...f.env, AGENTHUB_PEER_ID: "jcode" } })).rejects.toThrow("kind takes codex or kimi or pi or qwen");

@@ -1,4 +1,4 @@
-import { prepareHookRuntime, runtimePreview } from "./setup-hook-runtime.ts";
+import { prepareHookRuntime } from "./setup-hook-runtime.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
@@ -1195,11 +1195,24 @@ export function agyRefreshText(result: ReturnType<typeof refreshAgyWorkspaces>, 
   return lines.join("\n");
 }
 
+function usesRunningInstall(options: SetupContext): boolean {
+  return !options.native && !options.entry && (!options.env || options.env === process.env);
+}
+
+// Undo still releases the owner's reference after the host is uninstalled. A no-change
+// reapply has no hook edits, but still carries its installed lifecycle.
+export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): SetupTarget[] {
+  if (!usesRunningInstall(options) || plan.root && plan.root.path !== realPath(dirname(import.meta.dir))) return [];
+  return plan.actions.filter(action => (plan.mode === "undo" || action.available) &&
+    (["claude", "qwen", "codex", "kimi", "jcode"].includes(action.target) ||
+      action.target === "gemini" && (plan.mode === "undo" || action.hooks.some(hook => hook.event === "BeforeAgent") ||
+        action.lifecycle.startsWith("BeforeAgent ")))).map(action => action.target);
+}
+
 export async function runSetup(target: string, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; style?: Style; columns?: number; verbose?: boolean } = {}): Promise<string> {
-  const runtime = (targets: string[]) => mode === "preview" ? runtimePreview : prepareHookRuntime(targets, mode === "undo", withDirectoryLock);
-  const forInstall = !options.native && !options.entry && (!options.env || options.env === process.env);
   if (target === "hook-runtime") {
-    const hookRuntime = forInstall ? runtime(["plugin"]) : runtimePreview;
+    const hookRuntime = usesRunningInstall(options) ? prepareHookRuntime(["plugin"], mode, withDirectoryLock)
+      : "Hook runtime not changed in an overridden setup context. Run amem setup hook-runtime from the installed CLI.";
     return options.json ? JSON.stringify({ hookRuntime }, null, 2) : hookRuntime;
   }
   const plan = planSetup(target, mode, options), s = options.json ? PLAIN : options.style ?? PLAIN;
@@ -1208,16 +1221,12 @@ export async function runSetup(target: string, mode: SetupPlan["mode"], options:
     const policy = configuredPolicy(memoryHome(options.env ?? process.env), options.cwd ?? process.cwd());
     if (!policy.screenStandalone(JSON.parse(JSON.stringify(plan))) || (renderOptions.writerCommands && !policy.screenStandalone(renderOptions.writerCommands))) throw Error("Memory operation unavailable or refused; no partial result is shown.");
   }
-  // Only prepare the running install, never execute an arbitrary --root to verify it.
-  const targets = forInstall && (!plan.root || plan.root.path === realPath(dirname(import.meta.dir))) ? plan.actions.filter(action =>
-    (mode === "undo" || action.available) && (["claude", "qwen", "codex", "kimi", "jcode"].includes(action.target)
-      || action.target === "gemini" && (mode === "undo" || action.hooks.some(hook => hook.event === "BeforeAgent") || action.lifecycle.includes("BeforeAgent"))))
-    .map(action => action.target) : [];
+  const targets = hookRuntimeTargets(plan, options);
   const result = mode === "preview" ? undefined : mode === "apply" ? applySetup(plan, options) : undoSetup(plan, options);
   const output = withConsole(options.json ? JSON.stringify(result ?? plan, null, 2)
     : result ? setupResultText(result, s, plan, renderOptions) : setupPlanText(plan, s, renderOptions));
   if (!targets.length) return output;
-  const hookRuntime = runtime(targets);
+  const hookRuntime = prepareHookRuntime(targets, mode, withDirectoryLock);
   return options.json ? JSON.stringify({ ...JSON.parse(output), hookRuntime }, null, 2) : output + "\n" + hookRuntime;
   // #659: `setup all` keeps an acon plugin manifest the person already installed in step, from the same install root; it never
   // creates one, and undo leaves it to `setup console --undo`. A refresh error after setup applied is a note, never a throw.

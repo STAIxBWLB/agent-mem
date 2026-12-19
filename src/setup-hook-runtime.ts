@@ -6,27 +6,48 @@ import { CaptureStore } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { memoryGitSync, ownedUnwritableDirectory, realPath } from "./memory/platform.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, runtimeError, smallFile, supportedRuntime, type RuntimeReceipt } from "./hook-runtime.ts";
+import { fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, RuntimeError, runtimeError, smallFile, supportedRuntime, type RuntimeReceipt } from "./hook-runtime.ts";
 
 type Lock = <T>(dir: string, run: () => T) => T;
-export const runtimePreview = "Build and verify a local hook executable (about 70-95 MB plus staging space). Keep the Bun source hook if preparation fails.";
-const fallback = "Compiled hook unavailable. Use the Bun source hook and rerun amem setup hook-runtime --apply to retry.";
+const runtimePreview = "Build and verify a local hook executable (about 65-95 MB plus staging space). Keep the Bun source hook if preparation fails.";
+// Only constant causes and remedies may reach setup output. Native errors can contain private paths.
+const unavailable = (why: string) => "Compiled hook unavailable. " + why;
+function failure(error: unknown, stage: string): string {
+  if (!(error instanceof RuntimeError)) return unavailable(stage);
+  switch (error.reason) {
+    case "unsafe runtime directory": return unavailable("Check that the hook cache is an owner-only directory without symlinks.");
+    case "runtime input limit": return unavailable("This install exceeds 512 build inputs. Use a clean package or the Bun source hook.");
+    case "unknown install": case "linked runtime input": case "invalid runtime input":
+      return unavailable("Check the installed package for missing or linked inputs.");
+    case "native build": return unavailable("Local compilation failed. Check Bun, free space and cache permissions.");
+    case "fixture init": return unavailable("The test project could not be initialized. Check Git on PATH.");
+    case "hook qualification": case "hook verification":
+      return unavailable("First capture verification failed. Check executable permissions and local storage latency.");
+    default: return unavailable("Check the installation and private cache for unsafe or changed files.");
+  }
+}
 const token = () => randomUUID().replaceAll("-", "");
 
-function ensurePrivate(dir: string): void {
-  if (!lstatSync(dir, { throwIfNoEntry: false })) mkdirSync(dir, { mode: 0o700 });
+function ensurePrivate(dir: string, preview: boolean): void {
+  if (!lstatSync(dir, { throwIfNoEntry: false })) {
+    if (preview) return;
+    mkdirSync(dir, { mode: 0o700 });
+  }
   if (!privateDir(dir)) throw runtimeError("unsafe runtime directory");
 }
 
-// Execute a real first request in isolation. The image must pass before it can be selected by a host.
-function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv): void {
-  const cwd = join(scratch, "project"), base = join(scratch, "memory");
+// The first seeded request catches a cold worker. A separate empty home must also
+// finish creating capture.db, committing the event and retiring its receipt.
+function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded: boolean): void {
+  const cwd = join(scratch, seeded ? "project" : "empty"), base = join(scratch, seeded ? "memory" : "fresh");
   mkdirSync(cwd);
   if (memoryGitSync(["init", "-q", "--template=", cwd], { env, cwd, timeout: 3000 }).status !== 0) throw runtimeError("fixture init");
   const project = memoryProjectKey(cwd, { repositoryIsolation: true });
-  const store = new CaptureStore({ memoryDir: base, cwd, project });
-  try { store.append({ project, agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture" }); }
-  finally { store.close(); }
+  if (seeded) {
+    const store = new CaptureStore({ memoryDir: base, cwd, project });
+    try { store.append({ project, agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture" }); }
+    finally { store.close(); }
+  }
   const event = "PreToolUse";
   const r = Bun.spawnSync([image, "hook", event], {
     cwd, env: { ...env, AMEM_HOME: base, CLAUDECODE: "1" }, timeout: 5000, stdout: "pipe", stderr: "pipe",
@@ -39,7 +60,7 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv): void {
   const check = new CaptureStore({ memoryDir: base, cwd, project, readOnly: true });
   try {
     const rows = check.readPage({ project, limit: 3 }).rows;
-    if (rows.length !== 2 || !rows.some(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture") ||
+    if (rows.length !== (seeded ? 2 : 1) || seeded && !rows.some(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture") ||
       !rows.some(row => row.event === event && row.excerpt === "echo 0\naot 0")) throw runtimeError("hook verification");
   } finally { check.close(); }
 }
@@ -56,13 +77,18 @@ function build(dir: string, root: string, owners: string[]): RuntimeReceipt {
     const env = { HOME: scratch, PATH: process.env.PATH, TMPDIR: scratch, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
     const bun = realPath(process.execPath);
     const source = [bun, "--smol", join(root, "src/session-brief-worker.ts")];
-    const compile = Bun.spawnSync([bun, "--no-install", "build", "--compile", "--aot", "--compile-executable-path=" + bun,
+    const compile = Bun.spawnSync([bun, "--no-install", "build", "--compile", "--aot", "--minify-whitespace", "--compile-executable-path=" + bun,
       "--define", "AMEM_JIT_WORKER=" + JSON.stringify(source), "--outfile", file, "src/hook-entry.ts"],
       { cwd: root, env, stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 120000 });
     if (compile.exitCode !== 0 || compile.signalCode) throw runtimeError("native build");
     chmodSync(file, 0o700);
     const stamp = imageStamp(file), sha256 = hash(readFileSync(file));
-    qualify(file, scratch, env);
+    try {
+      qualify(file, scratch, env, true);
+      qualify(file, scratch, env, false);
+    } catch (error) {
+      throw error instanceof RuntimeError ? error : runtimeError("hook qualification");
+    }
     if (imageStamp(file) !== stamp || before !== fingerprint(root, inputs)) throw runtimeError("runtime changed during build");
     return { protocol, version: pkg.version, root, platform: process.platform + "-" + process.arch, bun: Bun.version,
       inputs, fingerprint: before, image, stamp, sha256, owners };
@@ -77,22 +103,30 @@ function retire(dir: string, record: RuntimeReceipt): void {
 }
 
 /** Never compile a foreign --root. Setup may register it, but only that install can build its own code. */
-export function prepareHookRuntime(targets: string[], undo: boolean, lock: Lock): string {
+export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" | "undo", lock: Lock): string {
   if (!supportedRuntime()) return "This platform uses the Bun source hook.";
+  const preview = mode === "preview", undo = mode === "undo";
+  let stage = "Check HOME and write access to the private hook cache.";
   try {
-    if (!process.env.HOME || !isAbsolute(process.env.HOME)) return fallback;
+    if (!process.env.HOME || !isAbsolute(process.env.HOME)) return unavailable("Set HOME to an absolute path.");
     const home = realPath(process.env.HOME), root = realPath(dirname(import.meta.dir));
     const cache = join(home, ".amem-hooks"), dir = runtimeDirectory(home, root);
     const memory = memoryHome();
-    if (!ownedUnwritableDirectory(home) || [root, memory].some(base => cache === base || cache.startsWith(base + sep) || base.startsWith(cache + sep))) return fallback;
+    if (!ownedUnwritableDirectory(home)) return unavailable("Check HOME ownership and remove group or other write access.");
+    if ([root, memory].some(base => cache === base || cache.startsWith(base + sep) || base.startsWith(cache + sep)))
+      return unavailable("Keep the package and memory home separate from the hook cache.");
     const active = join(dir, "active.json");
     if (undo && !lstatSync(active, { throwIfNoEntry: false })) return "No compiled hook is registered.";
-    ensurePrivate(cache);
-    ensurePrivate(dir);
-    return lock(dir, () => {
+    ensurePrivate(cache, preview);
+    ensurePrivate(dir, preview);
+    const inspect = () => {
+      stage = "Check the private hook receipt and its permissions.";
       const old = lstatSync(active, { throwIfNoEntry: false }) ? readRuntime(dir, !undo) : undefined;
       if (undo && !old) return "No compiled hook is registered.";
-      if (old && old.root !== root) return fallback;
+      if (old && old.root !== root) return unavailable("The receipt belongs to another installation. Check the install root.");
+      const reusable = old && !undo && resolveHookRuntime(root, home) && hash(readFileSync(join(dir, old.image))) === old.sha256;
+      if (preview) return reusable ? "Reuse the verified compiled hook for this installation." : runtimePreview;
+      stage = "Check permissions and free space in the private hook cache.";
       const owners = new Set(old?.owners);
       for (const target of targets) if (undo) owners.delete(target); else owners.add(target);
       if (!owners.size && old) {
@@ -100,7 +134,6 @@ export function prepareHookRuntime(targets: string[], undo: boolean, lock: Lock)
         retire(dir, old);
         return "Retired the compiled hook.";
       }
-      const reusable = old && resolveHookRuntime(root, home) && hash(readFileSync(join(dir, old.image))) === old.sha256;
       const next = old && (undo || reusable) ? { ...old, owners: [...owners] } : build(dir, root, [...owners]);
       const temporary = join(dir, "pending-" + token());
       try {
@@ -113,6 +146,9 @@ export function prepareHookRuntime(targets: string[], undo: boolean, lock: Lock)
       }
       if (old && old.image !== next.image) retire(dir, old);
       return undo ? "Other targets still use the compiled hook." : reusable ? "Compiled hook is current." : "Verified and activated the compiled hook.";
-    });
-  } catch { return fallback; }
+    };
+    if (preview) return inspect();
+    stage = "Check the setup lock and wait for active setup to finish.";
+    return lock(dir, inspect);
+  } catch (error) { return failure(error, stage); }
 }
