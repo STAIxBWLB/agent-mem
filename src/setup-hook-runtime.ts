@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readHookSpoolStatus } from "./hook-spool.ts";
 import { CaptureStore } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
@@ -23,8 +24,14 @@ function failure(error: unknown, stage: string) {
       return unavailable("Check the installed package for missing or linked inputs.");
     case "native build": return unavailable("Local compilation failed. Check Bun, free space and cache permissions.");
     case "fixture init": return unavailable("The test project could not be initialized. Check Git on PATH.");
-    case "hook qualification": case "hook verification":
-      return unavailable("First capture verification failed. Check executable permissions and local storage latency.");
+    case "hook qualification process":
+      return unavailable("The first capture process did not exit cleanly with empty output. Check local executable permissions and Bun.");
+    case "hook qualification metric":
+      return unavailable("The first capture metric did not confirm a compiled pair with no dropped captures or abandoned workers. Check the local Bun install and storage latency.");
+    case "hook qualification spool":
+      return unavailable("The first capture spool could not be verified empty after recovery. Check local storage permissions and latency.");
+    case "hook verification":
+      return unavailable("First capture verification failed: expected rows did not each appear once. Check local storage permissions and latency.");
     default: return unavailable("Check the installation and private cache for unsafe or changed files.");
   }
 }
@@ -38,8 +45,35 @@ function ensurePrivate(dir: string, preview: boolean): void {
   if (!privateDir(dir)) throw runtimeError("unsafe runtime directory");
 }
 
-// The first seeded request catches a cold worker. A separate empty home must also
-// finish creating capture.db, committing the event and retiring its receipt.
+const QUALIFY_TIMEOUT_MS = 5000;
+
+function qualificationPending(base: string): number {
+  try {
+    const spool = readHookSpoolStatus(base);
+    if (spool.complete) return spool.active.files + spool.reserve.files;
+  } catch { /* Only the fixed failure reason may leave the fixture. */ }
+  throw runtimeError("hook qualification spool");
+}
+
+// The receipt binds HOME as part of its scope. Keep setup's HOME untouched and
+// drain inside a child that uses the same isolated environment as the hook.
+function drainQualification(base: string, cwd: string, project: string, env: NodeJS.ProcessEnv, timeout: number): void {
+  if (timeout <= 0) throw runtimeError("hook qualification spool");
+  const output = Bun.spawnSync([process.execPath, "--no-install", "--smol", "--eval", `
+    import { drainHookCaptures } from ${JSON.stringify(fileURLToPath(new URL("./hook-spool.ts", import.meta.url)))};
+    import { CaptureStore } from ${JSON.stringify(fileURLToPath(new URL("./memory/capture.ts", import.meta.url)))};
+    const [base, project] = process.argv.slice(1);
+    const cwd = process.cwd(), store = new CaptureStore({ memoryDir: base, cwd, project, busyTimeoutMs: 0 });
+    try {
+      const drained = await drainHookCaptures({ base, project, cwd }, (input, _receipt, options) => store.append(input, options));
+      if (drained.captured.length !== 1 || drained.blocked !== 0) process.exitCode = 1;
+    } finally { store.close(); }
+  `, base, project], { cwd, env, timeout, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  if (output.exitCode !== 0 || output.signalCode) throw runtimeError("hook qualification spool");
+}
+
+// The seeded case must preserve its seed. The empty home must also create its
+// own capture database. Each case has one hook invocation.
 function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded: boolean): void {
   const cwd = join(scratch, seeded ? "project" : "empty"), base = join(scratch, seeded ? "memory" : "fresh");
   mkdirSync(cwd);
@@ -50,21 +84,34 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
     try { store.append({ project, agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture" }); }
     finally { store.close(); }
   }
-  const event = "PreToolUse";
+  const event = "PreToolUse", hookEnv = { ...env, AMEM_HOME: base, CLAUDECODE: "1" };
+  const deadline = performance.now() + QUALIFY_TIMEOUT_MS;
   const r = Bun.spawnSync([image, "hook", event], {
-    cwd, env: { ...env, AMEM_HOME: base, CLAUDECODE: "1" }, timeout: 5000, stdout: "pipe", stderr: "pipe",
+    cwd, env: hookEnv, timeout: QUALIFY_TIMEOUT_MS, stdout: "pipe", stderr: "pipe",
     stdin: Buffer.from(JSON.stringify({ session_id: "aot-PreToolUse-0", hook_event_name: event, source: "startup", cwd,
       prompt: "aot 0", tool_name: "Bash", tool_input: { command: "echo 0" }, tool_response: { stdout: "ok" } })),
   });
-  const spool = readHookSpoolStatus(base);
-  if (r.exitCode !== 0 || r.signalCode || r.stdout.length || r.stderr.length || !spool.complete || spool.active.files || spool.reserve.files ||
-    JSON.parse(readFileSync(join(base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!).hookRuntime !== "pair") throw runtimeError("hook qualification");
-  const check = new CaptureStore({ memoryDir: base, cwd, project, readOnly: true });
+  if (r.exitCode !== 0 || r.signalCode || r.stdout.length || r.stderr.length) throw runtimeError("hook qualification process");
   try {
-    const rows = check.readPage({ project, limit: 3 }).rows;
-    if (rows.length !== (seeded ? 2 : 1) || seeded && !rows.some(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture") ||
-      !rows.some(row => row.event === event && row.excerpt === "echo 0\naot 0")) throw runtimeError("hook verification");
-  } finally { check.close(); }
+    const metric = JSON.parse(readFileSync(join(base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!);
+    if (metric.hookRuntime !== "pair" || (metric.captureDrops ?? 0) !== 0 || (metric.abandonedChildren ?? 0) !== 0)
+      throw runtimeError("hook qualification metric");
+  } catch { throw runtimeError("hook qualification metric"); }
+  const pending = qualificationPending(base);
+  if (pending > 1) throw runtimeError("hook qualification spool");
+  if (pending === 1) drainQualification(base, cwd, project, hookEnv, Math.floor(deadline - performance.now()));
+  if (qualificationPending(base) !== 0) throw runtimeError("hook qualification spool");
+  try {
+    const check = new CaptureStore({ memoryDir: base, cwd, project, readOnly: true });
+    try {
+      const expected = seeded ? 2 : 1;
+      const rows = check.readPage({ project, limit: 3 }).rows;
+      if (rows.length !== expected || check.stats().rows !== expected ||
+          seeded && !rows.some(row => row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture") ||
+          !rows.some(row => row.agent === "claude" && row.event === event && row.excerpt === "echo 0\naot 0"))
+        throw runtimeError("hook verification");
+    } finally { check.close(); }
+  } catch { throw runtimeError("hook verification"); }
 }
 
 function build(dir: string, root: string, owners: string[]): RuntimeReceipt {
@@ -89,7 +136,7 @@ function build(dir: string, root: string, owners: string[]): RuntimeReceipt {
       qualify(file, scratch, env, true);
       qualify(file, scratch, env, false);
     } catch (error) {
-      throw error instanceof RuntimeError ? error : runtimeError("hook qualification");
+      throw error instanceof RuntimeError ? error : runtimeError("hook qualification process");
     }
     if (imageStamp(file) !== stamp || before !== fingerprint(root, inputs)) throw runtimeError("runtime changed during build");
     return { protocol, version: pkg.version, root, platform: process.platform + "-" + process.arch, bun: Bun.version,

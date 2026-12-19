@@ -225,14 +225,31 @@ native("#1076 setup reports the unsafe location or foreign receipt without discl
   } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
 });
 
-native("#1076 a seeded success cannot activate a build that misses first database creation", () => {
+const qualificationCases = [
+  ["missing metric", "unavailable", "metric did not confirm"],
+  ["queued", "active", "Verified and activated"],
+  ["lost", "unavailable", "expected rows"],
+  ["duplicate", "unavailable", "expected rows"],
+  ["extra pending", "unavailable", "spool could not be verified"],
+  ["wrong runtime", "unavailable", "metric did not confirm"],
+  ["abandoned", "unavailable", "metric did not confirm"],
+  ["drop", "unavailable", "metric did not confirm"],
+  ["nonzero", "unavailable", "did not exit cleanly"],
+  ["output", "unavailable", "did not exit cleanly"],
+  ["crash", "unavailable", "did not exit cleanly"],
+] as const;
+for (const [outcome, status, message] of qualificationCases) native(`#1076 qualify a fresh capture with outcome ${outcome}`, () => {
   const f = fixture(realPath(join(import.meta.dir, "..")));
   unlinkSync(f.active);
   unlinkSync(f.file);
   // Stub only the compiler and its image. Exercise setup's real isolated stores,
   // seed verification and publication without invoking a compiler in a unit test.
   const preload = join(f.home, "qualify.ts"), evidence = join(f.home, "attempts");
-  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync } from "node:fs";
+  const queue = join(f.home, "queue.ts");
+  writeFileSync(queue, `import { stageHookCapture } from ${JSON.stringify(join(f.root, "src/hook-spool.ts"))};
+const cwd = process.cwd(), input = JSON.parse(await Bun.stdin.text());
+if (!await stageHookCapture("PreToolUse", input, { base: process.env.AMEM_HOME, cwd })) process.exit(1);`);
+  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from ${JSON.stringify(join(f.root, "src/memory/capture.ts"))};
 import { memoryProjectKey } from ${JSON.stringify(join(f.root, "src/memory/project.ts"))};
@@ -245,22 +262,43 @@ Bun.spawnSync = (args, opts) => {
   } else if (image && args[0] === image) {
     const base = opts.env.AMEM_HOME, cwd = opts.cwd, seeded = existsSync(join(base, "machine.json"));
     appendFileSync(${JSON.stringify(evidence)}, seeded ? "seed" : "fresh");
-    if (!seeded) return {exitCode:0, stdout:Buffer.alloc(0), stderr:Buffer.alloc(0)};
-    const project = memoryProjectKey(cwd, { repositoryIsolation: true });
-    const store = new CaptureStore({ memoryDir:base, project, cwd });
-    try { store.append({project, agent:"claude", event:"PreToolUse", excerpt:"echo 0\\naot 0"}); }
-    finally { store.close(); }
-    writeFileSync(join(base, "metrics.jsonl"), JSON.stringify({hookRuntime:"pair"}));
+    const scenario = seeded ? "immediate" : ${JSON.stringify(outcome)};
+    const empty = Buffer.alloc(0);
+    if (scenario === "nonzero" || scenario === "crash" || scenario === "output")
+      return {exitCode:scenario === "nonzero" ? 1 : 0, signalCode:scenario === "crash" ? "SIGKILL" : null,
+        stdout:scenario === "output" ? Buffer.from("fixture output") : empty, stderr:empty};
+    if (scenario === "missing metric") return {exitCode:0, stdout:empty, stderr:empty};
+    mkdirSync(base, { recursive: true });
+    if (scenario === "queued" || scenario === "extra pending") {
+      for (let i = 0; i < (scenario === "queued" ? 1 : 2); i++) {
+        const queued = spawn([process.execPath, ${JSON.stringify(queue)}], opts);
+        if (queued.exitCode !== 0) throw new Error(queued.stderr.toString());
+      }
+    } else if (scenario === "immediate" || scenario === "duplicate") {
+      const project = memoryProjectKey(cwd, { repositoryIsolation: true });
+      const store = new CaptureStore({ memoryDir:base, project, cwd });
+      try {
+        for (let i = 0; i < (scenario === "duplicate" ? 2 : 1); i++)
+          store.append({project, agent:"claude", event:"PreToolUse", excerpt:"echo 0\\naot 0"});
+      } finally { store.close(); }
+    }
+    writeFileSync(join(base, "metrics.jsonl"), JSON.stringify({hookRuntime:scenario === "wrong runtime" ? "fallback" : "pair",
+      ...(scenario === "abandoned" ? {abandonedChildren:1} : {}), ...(scenario === "drop" ? {captureDrops:1} : {})}));
+  } else if (Array.isArray(args) && args.includes("--eval")) {
+    if (!existsSync(${JSON.stringify(join(f.dir, "setup.lock"))})) throw new Error("recovery ran outside the setup lock");
+    appendFileSync(${JSON.stringify(evidence)}, "drain");
+    return spawn(args, opts);
   } else return spawn(args, opts);
   return {exitCode:0, stdout:Buffer.alloc(0), stderr:Buffer.alloc(0)};
 };`);
   const result = Bun.spawnSync([process.execPath, "--smol", "--preload", preload, join(f.root, "bin/amem.js"), "setup", "hook-runtime", "--apply", "--json"],
     { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
   expect(result.exitCode).toBe(0);
-  expect(readFileSync(evidence, "utf8")).toBe("seedfresh");
+  expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : "seedfresh");
+  expect(existsSync(join(f.home, "memory"))).toBeFalse();
   const report = JSON.parse(result.stdout.toString());
-  expect(report.hookRuntimeStatus).toBe("unavailable");
-  expect(report.hookRuntime).toContain("capture verification failed");
-  expect(existsSync(f.active)).toBeFalse();
-  expect(f.eligible()).toBeUndefined();
+  expect(report.hookRuntimeStatus).toBe(status);
+  expect(report.hookRuntime).toContain(message);
+  expect(existsSync(f.active)).toBe(status === "active");
+  expect(!!f.eligible()).toBe(status === "active");
 });
