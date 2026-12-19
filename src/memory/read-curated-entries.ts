@@ -180,13 +180,13 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     // Dir.readSync batch for a larger directory on a read that then stops at the index. Ceiling: that one allocation per read.
     // Upgrade: an incremental listing that stops at the first entry past the ceiling.
     if (!sameSelection()) return "unavailable";
-    const before = indexStamp(file);
+    const before = indexStamp(file), journalBefore = exportStamp(`${file}-journal`);
     preflight?.(file);
     let segments: string;
     try { segments = segmentInventory(source); }
     catch (error) {
       // Bounded only over an unchanged selection, index and WAL: a stable missing, journaled or WAL-holding index still permits it.
-      if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return sameSelection() && indexStamp(file) === before ? "bounded" : "unavailable";
+      if (error instanceof SegmentReadBudgetError && error.bound?.kind === "source-files") return sameSelection() && indexStamp(file) === before && exportStamp(`${file}-journal`) === journalBefore ? "bounded" : "unavailable";
       throw error;
     }
     if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false }) || indexStamp(file) !== before) return "unavailable";

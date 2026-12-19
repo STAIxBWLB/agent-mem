@@ -1357,21 +1357,35 @@ test("#1063: an index or WAL changed during the opening walk withholds the count
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(1);
 }, 60000);
 
-test("#1063: an index replaced during the opening walk of a key past its own ceiling reads unavailable, not bounded", async () => {
+test("#1063: an index, WAL or journal changed during the opening walk of a key past its own ceiling reads unavailable; a stable one reads bounded", async () => {
   const f = await shardHome((store, project) => {
     store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 own ceiling with an index change", peer: "person", source: "person", about: [] });
   });
   const shard = resolveShardProfile(f.base, { project: f.project });
   pad1063([join(shard.dir, "log")], 4097, "own-index");
-  const index = join(shard.dir, indexFileName(false)), was = stamp1063(index);
-  let ran = false;
-  setReadCuratedPreflightHook(() => { const bytes = readFileSync(index); rmSync(index); writeFileSync(index, bytes); ran = true; });
-  try { expect(countProjectCuratedNotes(f.base, f.project)).toBe("unavailable"); }
-  finally { setReadCuratedPreflightHook(undefined); }
-  expect(ran).toBe(true); expect(stamp1063(index)).not.toBe(was);
-  // A stable missing index still permits bounded.
-  rmSync(index);
-  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+  const index = join(shard.dir, indexFileName(false)), saved = readFileSync(index);
+  const reset = () => { for (const s of ["-wal", "-journal"]) rmSync(`${index}${s}`, { force: true }); writeFileSync(index, saved); };
+  const cases: [string, string, () => void, () => void][] = [
+    ["index created", index, () => rmSync(index), () => writeFileSync(index, saved)],
+    ["index replaced", index, () => {}, () => { rmSync(index); writeFileSync(index, saved); }],
+    ["empty WAL created", `${index}-wal`, () => {}, () => writeFileSync(`${index}-wal`, "")],
+    ["journal created", `${index}-journal`, () => {}, () => writeFileSync(`${index}-journal`, "")],
+  ];
+  for (const [name, path, setup, change] of cases) {
+    reset(); setup();
+    const was = stamp1063(path);
+    let ran = false;
+    setReadCuratedPreflightHook(() => { change(); ran = true; });
+    let value: unknown;
+    try { value = countProjectCuratedNotes(f.base, f.project); } finally { setReadCuratedPreflightHook(undefined); }
+    expect([name, ran, stamp1063(path) !== was, value]).toEqual([name, true, true, "unavailable"]);
+  }
+  // Stable states still permit bounded: missing, journaled and WAL-holding.
+  for (const [name, spoil] of [["missing", () => rmSync(index)], ["journaled", () => writeFileSync(`${index}-journal`, "")], ["WAL-holding", () => writeFileSync(`${index}-wal`, "x".repeat(4096))]] as const) {
+    reset(); spoil();
+    expect([name, readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))]).toEqual([name, "bounded"]);
+  }
+  reset();
 }, 60000);
 
 test("#1063: a legacy input that moves as the proof meets its ceiling reads unavailable, not bounded", async () => {
@@ -1395,4 +1409,38 @@ test("#1063: a legacy input that moves as the proof meets its ceiling reads unav
   expect(ran).toBe(true); expect(stamp1063(log)).not.toBe(was);
   // Once the folder holds still past the ceiling, the answer is bounded.
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+}, 60000);
+
+test("#1063: an archive published past the ceiling between the marker's pin and its read reads unavailable, not bounded", async () => {
+  const f = await expiryHome((store, project) => { short1048(store, project, "#1063 counted over an archive published at the ceiling", { expires: live1048() }); });
+  const { profile } = await migrate({ memoryDir: f.base, generation: "d".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  const generation = profile.generation!, active = "a".repeat(40);
+  publishLegacyMain(f.base, generation, active);
+  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  try { store.refresh(); } finally { store.close(); }
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
+  const marker = join(f.base, "generations", generation, "bridge-snapshot.json");
+  // The next archive lists `segments` entries; the marker moves to it last, as a generation sync publishes.
+  const publish = (commit: string, segments: number) => {
+    const archive = join(f.base, "generations", generation, "bridge-snapshots", commit);
+    mkdirSync(join(archive, "log"), { recursive: true });
+    const list = Array.from({ length: segments }, (_, i) => ({ path: `log/${String(i).padStart(16, "0")}.jsonl`, offset: 0, hash: "0".repeat(64), tailBytes: 0 }));
+    writeFileSync(join(archive, "snapshot.json"), `${canonicalJSON({ schema: "agent-mem.legacy-snapshot/v1", generation, commit, segments: list })}\n`, { mode: 0o600 });
+    writeProfileJSON(marker, { schema: "agent-mem.legacy-head/v1", generation, commit });
+  };
+  const bridge = await import("../src/memory/bridge.ts"), original = bridge.legacyHead;
+  for (const [segments, commit] of [[4096, "b".repeat(40)], [4097, "c".repeat(40)]] as const) {
+    const was = stamp1063(marker);
+    let ran = false;
+    const spy = spyOn(bridge, "legacyHead").mockImplementation((...args: Parameters<typeof original>) => {
+      if (!ran) { publish(commit, segments); ran = true; }
+      return original(...args);
+    });
+    let value: unknown;
+    try { value = countProjectCuratedNotes(f.base, f.project); } finally { spy.mockRestore(); }
+    expect([segments, ran, stamp1063(marker) !== was, value]).toEqual([segments, true, true, "unavailable"]);
+    writeProfileJSON(marker, { schema: "agent-mem.legacy-head/v1", generation, commit: active });
+    rmSync(join(f.base, "generations", generation, "bridge-snapshots", commit), { recursive: true, force: true });
+  }
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(generationCount(f.base, f.project));
 }, 60000);
