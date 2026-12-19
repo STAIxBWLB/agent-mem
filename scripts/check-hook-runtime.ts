@@ -37,7 +37,7 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
       const call = await runArm(arm, fixture, "PreToolUse", run, home);
       calls.push(call);
       console.log(JSON.stringify({ kind: "seeded", ...call }));
-      await recoverCall(call, fixture, true);
+      await recoverCall(call, fixture, true, home);
     } finally { fixture.close(); }
   }
   return calls;
@@ -117,13 +117,15 @@ function cleanMetric(metric: string | undefined) {
   return !!metric && metric !== "none" && !metric.includes('"abandonedChildren"') && !metric.includes('"captureDrops"');
 }
 
-export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number) {
+export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!) {
   const pending = readHookSpoolStatus(f.base);
   strictEqual(pending.complete && pending.active.files + pending.reserve.files, 1, "Expected one publication to recover: " + label);
   // Use the ordinary worker drain, which can reclaim the timed worker's owned spool name.
   const { base, project, cwd } = f;
   const store = new CaptureStore({ memoryDir: base, project, cwd, busyTimeoutMs: 0 });
   let drained: Awaited<ReturnType<typeof drainHookCaptures>>;
+  const previousHome = process.env.HOME;
+  process.env.HOME = home;
   try {
     let committed = false;
     drained = await drainHookCaptures({ base, project, cwd }, (input, _receipt, appendOptions) => {
@@ -133,7 +135,10 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
     });
     if (captureBriefNeedsRefresh(store, 0, committed))
       buildCaptureBriefCache(store, { base, project, cwd, builtThrough: store.briefCommitId });
-  } finally { store.close(); }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    store.close();
+  }
   const rows = (await captureRows(f)).map(comparableRow).sort();
   const spool = readHookSpoolStatus(f.base);
   const remaining = spool.complete ? spool.active.files + spool.reserve.files : -1;
@@ -144,7 +149,7 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   return rows;
 }
 
-async function recoverCall(row: Call, f: Fixture, compiled: boolean) {
+async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string) {
   if (row.outcome !== "unfinished" || row.event === "SessionStart" || row.spoolAfter !== 1) return;
   const output = "masked" in row ? row.masked : row;
   if (row.exit !== 0 || row.signal !== null || output.stdout !== "" || output.stderr !== "" ||
@@ -154,7 +159,7 @@ async function recoverCall(row: Call, f: Fixture, compiled: boolean) {
   if (row.rows?.some(r => !expected.includes(r)) || row.rows && new Set(row.rows).size !== row.rows.length) return;
   const label = `${compiled ? "compiled" : "jit"} ${row.event} ${timed ? row.cache : "seeded"} ${row.run}`;
   let rows: string[];
-  try { rows = await replayQueued(f, expected, label, row.wallMs); }
+  try { rows = await replayQueued(f, expected, label, row.wallMs, home); }
   catch (error) {
     log("queued-recovery-failed", { label, error: String(error) });
     return;
@@ -236,7 +241,7 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
       await f.seed();
       const call = await runArm(a, f, event, run, home);
       log("equivalence", call);
-      await recoverCall(call, f, a.name === "compiled");
+      await recoverCall(call, f, a.name === "compiled", home);
       return call;
     } finally { f.close(); }
   };
@@ -360,7 +365,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const queued = capture && view.spool === 1 && view.exit === 0 && !view.signal && !view.stdout && !view.stderr &&
           !metric.abandonedChildren && !metric.captureDrops && view.rows?.every(row => row === seedRow || row === own) &&
           new Set(view.rows).size === view.rows.length;
-        const saved = queued ? await replayQueued(f, [seedRow, own], name, metric.wallMs) : undefined;
+        const saved = queued ? await replayQueued(f, [seedRow, own], name, metric.wallMs, home) : undefined;
         return { view: saved ? { ...view, rows: saved, paths: homePaths(f.base), spool: 0 } : view, metric, saved: !!saved };
       } finally { f.close(); }
     };

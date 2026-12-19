@@ -106,9 +106,17 @@ test("#1076 recovery saves the queued fixture once and rejects a missing expecte
   try {
     await f.seed();
     const seed = (await captureRows(f)).map(comparableRow);
-    const queue = () => stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd,
-      session_id: "exercise-recovery", tool_name: "Bash", tool_input: { command: "echo 42" }, prompt: "queued event" },
-      { base: f.base, cwd: f.cwd });
+    const queue = async () => {
+      const previousHome = process.env.HOME;
+      process.env.HOME = f.env.HOME;
+      try {
+        return await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd,
+          session_id: "exercise-recovery", tool_name: "Bash", tool_input: { command: "echo 42" }, prompt: "queued event" },
+        { base: f.base, cwd: f.cwd });
+      } finally {
+        if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+      }
+    };
     const expected = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 42\nqueued event" });
     const staged = await queue();
