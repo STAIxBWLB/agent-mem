@@ -10,7 +10,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Performance
 
-- The release owner accepted two macOS arm64 limitations of the compiled hook. One of six preparation calls, the first PreToolUse with a cold project cache, queued its event for later replay. With a warm project cache, UserPromptSubmit reduced median time by 24.28%, short of the 25% target (80.44 ms to 60.91 ms). All 90 timed compiled calls completed on each platform. Refs #1076.
+- The release owner accepted two macOS arm64 limitations of the compiled hook. One of six preparation calls, the first PreToolUse with a cold project cache, queued its event for later replay. With a warm project cache, UserPromptSubmit reduced median time by 24.28%, short of the 25% target (80.44 ms to 60.91 ms). All 90 timed compiled calls completed on each platform. The release owner chose to warn on missed timing targets and captures verified after replay. Capture correctness and the worker deadline still gate PR, main and release checks. Refs #1076.
 - The first hook capture in a new project shard now creates the capture database schema in one transaction, reducing the time spent on setup before the first event can be saved. Refs #1076.
 
 ## 0.63.0

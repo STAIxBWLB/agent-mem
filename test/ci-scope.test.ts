@@ -251,9 +251,8 @@ test('workflow retains required names and installs docs tools only for light che
   expect(measureMac.steps).toEqual(measure!.steps);
   const installed = 'bun scripts/check-hook-runtime.ts';
   const runtime = measure!.steps.find(step => step.run === installed);
-  expect(runtime?.id).toBe('hook_runtime');
-  expect(runtime?.['continue-on-error']).toBe("${{ github.event_name == 'pull_request' }}");
-  expect(measure!.steps.some(step => step.if?.includes("steps.hook_runtime.outcome == 'failure'") && step.run?.includes('::warning::'))).toBe(true);
+  expect(runtime).toBeDefined();
+  expect(runtime?.['continue-on-error']).toBeUndefined();
   const release = Bun.YAML.parse(await Bun.file(new URL('../.github/workflows/release.yml', import.meta.url)).text()) as typeof workflow;
   const releaseStep = release.jobs.gate!.steps.find(step => step.run === installed);
   expect(releaseStep).toBeDefined();

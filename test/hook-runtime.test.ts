@@ -1,10 +1,12 @@
+import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { stageHookCapture } from "../src/hook-spool.ts";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { assertSeededCapture, attributeComparison, referenceDeadline } from "../scripts/check-hook-runtime.ts";
-import { comparableRow, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { assertSeededCapture, attributeComparison, installedVerdict, referenceDeadline, replayQueued, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { captureRows, comparableRow, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
   const lookup = { dispatchMs: 4, intakeMs: 6, stageEndMs: 10, projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
@@ -80,4 +82,39 @@ test("#1076 attribute the two pending queues without accepting a compiled miss",
     { ownRow: "mismatch" }, { run: 1 }, { hookRuntime: "parent" }, { home: ["other"] }, { metric: "none" }])
     expect(judge({ ...missing, ...change }).excepted).toBeFalse();
   expect(judge({ ...ok, hookRuntime: undefined }, { ...ok, hookRuntime: "parent" })).toMatchObject({ side: "compiled", excepted: false });
+});
+
+test("#1076 reports speed misses but fails the installed check on missing or duplicated recovery", () => {
+  const messages: string[] = [];
+  const warn = (message: string) => messages.push(message);
+  const speed = speedWarnings("UserPromptSubmit hit", 24.28, 150);
+  expect(() => installedVerdict([], speed, warn)).not.toThrow();
+  expect(messages).toEqual([
+    "::warning::UserPromptSubmit hit: p50 reduction 24.28%, target 25%",
+    "::warning::UserPromptSubmit hit: p95 150.00 ms, limit below 150 ms",
+  ]);
+  expect(speedWarnings("PreToolUse miss", 25, 149.99)).toEqual([]);
+  expect(() => requireRecoveredRows(["seed", "event"], ["event", "seed"], 0)).not.toThrow();
+  for (const [rows, spool] of [[["seed"], 0], [["seed", "event", "event"], 0], [["seed", "event"], 1], [["seed", "event"], -1]] as const)
+    expect(() => requireRecoveredRows(rows, ["event", "seed"], spool)).toThrow();
+  expect(() => installedVerdict(["missing event after recovery"], speed, warn)).toThrow("Compiled hook correctness failed");
+});
+
+
+test("#1076 recovery saves the queued fixture once and rejects a missing expected event", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    const seed = (await captureRows(f)).map(comparableRow);
+    const queue = () => stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd,
+      session_id: "exercise-recovery", tool_name: "Bash", tool_input: { command: "echo 42" }, prompt: "queued event" },
+      { base: f.base, cwd: f.cwd });
+    const expected = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
+      paths: [], tool: "Bash", status: "ok", excerpt: "echo 42\nqueued event" });
+    expect(await queue()).toBeDefined();
+    const rows = await replayQueued(f, [...seed, expected], "fixture", 116.32);
+    expect(rows).toContain(expected);
+    expect(await queue()).toBeDefined();
+    await expect(replayQueued(f, [...rows, expected.replace("queued event", "lost event")], "wrong fixture", 116.32)).rejects.toThrow("exactly once");
+  } finally { f.close(); }
 });

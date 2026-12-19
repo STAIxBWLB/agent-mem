@@ -146,12 +146,7 @@ jobs:
       - run: bun run check:docs
       - run: npm pack --dry-run
       - name: Verify compiled hooks from the candidate package
-        id: hook_runtime
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: bun scripts/check-hook-runtime.ts
-      - name: Report a failed pull request measurement
-        if: github.event_name == 'pull_request' && steps.hook_runtime.outcome == 'failure'
-        run: echo "::warning::Compiled hook check failed. Inspect the candidate package log for pending captures, equivalence and timing results."
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
         if: always() && !cancelled()

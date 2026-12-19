@@ -589,7 +589,8 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
 /**
  * @param onRow receives each series row as soon as it is taken, so a start that later fails leaves the calls before it.
  */
-export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void) {
+export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void,
+  afterSample?: (row: CallSample, fixture: ReturnType<typeof hookFixture>) => Promise<void>) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
@@ -613,6 +614,7 @@ export async function measureCalls(root: string, runs: number, events: readonly 
         const projectCache = checkProjectCache(root, fixture, cache, launch);
         const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
         result.projectCache = projectCache;
+        if (afterSample && (run >= 0 || launch?.preparedHome)) await afterSample(result, fixture);
         if (run < 0 && launch?.preparedHome) onRow?.({ kind: "warmup", ...result });
         return result;
       } finally { fixture.close(); }
