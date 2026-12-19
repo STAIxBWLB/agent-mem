@@ -4,8 +4,13 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Hook setup on macOS arm64 and Linux x64 builds and verifies a local executable shared by the hook and its worker. Plugin users can run `amem setup hook-runtime --apply` from the plugin installation. Existing hook commands keep working from source when the build is missing or stale. Setup JSON adds `hookRuntimeStatus` alongside the message so automation can detect an unavailable build even when host setup succeeds. Refs #1076, Refs #1068.
+
 ### Performance
 
+- The release owner accepted two macOS arm64 limitations of the compiled hook. One of six preparation calls, the first PreToolUse with a cold project cache, queued its event for later replay. With a warm project cache, UserPromptSubmit reduced median time by 24.28%, short of the 25% target (80.44 ms to 60.91 ms). All 90 timed compiled calls completed on each platform. The release owner chose to warn on missed p50 and p95 targets, calls over 300 ms, and captures verified after replay. An unconfirmed bounded reap warns only after the check proves worker exit by PID and process identity and confirms the capture was saved exactly once with no pending records. Under the release owner's Q2 ruling, either runtime may leave the PID-tagged `project.json` or `machine.json` temporary file beside its valid canonical file after verified replay. Surviving workers, unverified identity, failed kills and capture errors still block PR, main and release checks. Refs #1076.
 - The first hook capture in a new project shard now creates the capture database schema in one transaction, reducing the time spent on setup before the first event can be saved. Refs #1076.
 
 ## 0.63.0

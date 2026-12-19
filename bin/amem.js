@@ -23,6 +23,26 @@ if (args[0] === "hook") {
     delete process.env.AMEM_HOOK_BOOT_AT;
     const now = performance.timeOrigin + performance.now();
     const started = (Number.isFinite(inheritedStart) && inheritedStart > 0 && inheritedStart <= now ? Math.min(absoluteStart, inheritedStart) : absoluteStart) - performance.timeOrigin;
+    // One replacement before stdin. A failed exec leaves the same unconsumed pipe for JIT.
+    try {
+      const { resolveHookRuntime } = require("../src/hook-runtime.ts");
+      const image = resolveHookRuntime();
+      if (image) {
+        try {
+          process.execve(image, [image, ...args], { ...process.env, AMEM_HOOK_BOOT_AT: String(started + performance.timeOrigin) });
+        } catch {
+          // Bun queues an experimental-API warning even on ENOEXEC. Keep this hook silent
+          // without swallowing other warnings or changing the caller's warning handlers.
+          for (const listener of process.listeners("warning")) if (listener.name === "onWarning") {
+            const forward = warning => {
+              if (warning.name !== "ExperimentalWarning" || !warning.message.startsWith("process.execve ")) listener.call(process, warning);
+            };
+            process.off("warning", listener).on("warning", forward);
+            process.nextTick(() => process.off("warning", forward).on("warning", listener));
+          }
+        }
+      }
+    } catch { /* No native child ran. Keep the original clock and arguments. */ }
     const { hookMain } = await import("../src/hooks.ts");
     const output = await hookMain(args.slice(1), started);
     if (output) console.log(output);

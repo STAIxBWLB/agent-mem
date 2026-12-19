@@ -44,7 +44,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
-import { callOutcome, ownRowOf, captureRows, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
+import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, descriptorFixture, hookProgress, comparableMetric, comparableRow, homePaths, reapProof, type ReapProof, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
@@ -100,13 +100,14 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
-export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
+// preparedHome is private to the packed-install test. The CLI cannot supply a fixture HOME.
+export interface HookLaunch { preparedHome?: string; argv: readonly string[]; env?: Record<string, string>; label?: string }
 
 /** Rows this fixture's capture files hold; a file the reader cannot see rows in is named instead of failing the run. */
-function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
+export function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
   if (!existsSync(base)) return { rows: 0, unreadable: [] };
   const files = readdirSync(base, { recursive: true, encoding: "utf8" }).filter(path => /(?:^|[\\/])capture\.db$/.test(path));
   let rows = 0;
@@ -139,21 +140,6 @@ function rowsInCaptureFile(file: string): number | undefined {
     if (performance.now() >= deadline) return undefined;
     Bun.sleepSync(25);
   }
-}
-
-function cacheFileCount(path: string): number {
-  return readdirSync(path, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length;
-}
-
-/**
- * Bun's platform transpiler cache under one home, in every location Bun 1.5.0 writes it to: `Library/Caches/bun` when
- * macOS is what decides, `.cache/bun` when the start carries XDG_CACHE_HOME, and `.bun/install/cache` when it carries
- * neither. Measured on both platforms: one start writes exactly one of the three (25 `@t@/*.pile` files from the same
- * module set in each), so the sum is that start's cache and a location this platform never picks stays absent at 0.
- */
-function platformCacheFiles(home: string): number {
-  return [["Library", "Caches", "bun"], [".cache", "bun"], [".bun", "install", "cache"]]
-    .map(relative => join(home, ...relative)).filter(path => existsSync(path)).map(cacheFileCount).reduce((a, b) => a + b, 0);
 }
 
 /** Whether a start of this arm compiles TypeScript at run time, and so has a platform cache to warm. */
@@ -195,7 +181,7 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   // The count reads the platform cache Bun writes under the series home: the JIT hook writes it, and so does the worker
   // every arm spawns, because hooks.ts hands that worker PATH, HOME and AMEM_HOME only. A fully compiled arm writes
   // none, and 0 is then its figure rather than a missing one.
-  const transpilerFiles = platformCacheFiles(cacheHome);
+  const transpilerFiles = transpilerCacheFiles(cacheHome);
   if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles);
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
@@ -218,15 +204,19 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   }
   const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
     .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
-  if (expectedCacheFiles !== undefined) assertWarmCache(platformCacheFiles(cacheHome), expectedCacheFiles);
+  if (expectedCacheFiles !== undefined) assertWarmCache(transpilerCacheFiles(cacheHome), expectedCacheFiles);
   const sample: CallSample = { event, cache, run, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, signal: result.signalCode ?? null, marks };
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
     sample.metric = comparableMetric(hookRow);
-    Object.assign(sample, { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
+    sample.reap = reapProof(hookRow);
+    if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
+    if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
+    Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
   // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
-  if (run >= 0) {
+  if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1") {
+    sample.descriptor = descriptorFixture(f.base);
     const after = readHookSpoolStatus(f.base);
     if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
     const capture = captureRowsInFixture(f.base);
@@ -561,11 +551,11 @@ try {
 } catch (e) { if (!requested) throw e; }
 console.log(requested ? "miss" : "hit");`;
   const env = { ...fixture.env, ...launch?.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
-  const before = platformCacheFiles(fixture.env.HOME!);
+  const before = transpilerCacheFiles(fixture.env.HOME!);
   const result = Bun.spawnSync([process.execPath, "--smol", "-e", script], {
     cwd: fixture.cwd, env, stdout: "pipe", stderr: "pipe", timeout: 10000,
   });
-  assertWarmCache(platformCacheFiles(fixture.env.HOME!), before);
+  assertWarmCache(transpilerCacheFiles(fixture.env.HOME!), before);
   const observed = result.stdout.toString().trim();
   if (result.exitCode !== 0 || observed !== cache) {
     throw new Error(`Project cache expected ${cache}, observed ${observed || "no result"}: ${stderrExcerpt(result.stderr.toString())}. Check the isolated fixture and Git lookup.`);
@@ -593,7 +583,7 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
       const argv = launch ? [...launch.argv, "hook", event] : [process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event];
       const payload = { session_id: `attribution-${event}`, hook_event_name: event, cwd: fixture.cwd, prompt: "attribution", tool_name: "Bash", tool_input: { command: "echo attribution" }, tool_response: { stdout: "ok" } };
       const result = Bun.spawnSync(argv, { cwd: fixture.cwd, env: { ...fixture.env, ...childTmpdir, ...preloadEnv, ...launch?.env }, stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
-      return { kind: "cache-start", event, exit: result.exitCode, files: platformCacheFiles(home), series };
+      return { kind: "cache-start", event, exit: result.exitCode, files: transpilerCacheFiles(home), series };
     } finally { fixture.close(); }
   });
 }
@@ -601,13 +591,14 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
 /**
  * @param onRow receives each series row as soon as it is taken, so a start that later fails leaves the calls before it.
  */
-export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void) {
+export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void,
+  afterSample?: (row: CallSample, fixture: ReturnType<typeof hookFixture>) => Promise<boolean | void>) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
   const preload = join(dir, "preload.ts"), trace = join(dir, "trace.jsonl"), failure = join(dir, "failure.txt");
-  const cacheHome = join(dir, "cache-home"), workerHome = join(dir, "worker-home");
-  mkdirSync(cacheHome);
+  const cacheHome = launch?.preparedHome ?? join(dir, "cache-home"), workerHome = join(dir, "worker-home");
+  if (!launch?.preparedHome) mkdirSync(cacheHome);
   if (workerStages) mkdirSync(workerHome);
   // One HOME for the whole series. The product starts the worker with PATH, HOME and AMEM_HOME only, so a cache variable
   // passed to the hook can never reach it; HOME (with XDG_CACHE_HOME under it) is the one input both starts keep, and it
@@ -619,26 +610,29 @@ export async function measureCalls(root: string, runs: number, events: readonly 
   try {
     const sample = async (event: CallEvent, cache: "miss" | "hit", run: number, expected?: number, instrumented = true) => {
       const fixture = hookFixture();
+      let retained = false;
       try {
         fixture.env.HOME = countedHome;
         fixture.env.XDG_CACHE_HOME = join(countedHome, ".cache");
         const projectCache = checkProjectCache(root, fixture, cache, launch);
         const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
         result.projectCache = projectCache;
+        if (afterSample && (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1")) retained = (await afterSample(result, fixture)) === true;
+        if (run < 0 && launch?.preparedHome) onRow?.({ kind: "warmup", ...result });
         return result;
-      } finally { fixture.close(); }
+      } finally { if (!retained) fixture.close(); }
     };
     // One throwaway sweep per event and cache state warms every start this arm makes. The count it leaves is then fixed
     // for the series, so a call that compiles something new is reported instead of averaged into the p50.
     let expectedCacheFiles = 0;
     for (let sweep = 0; sweep < 5; sweep++) {
-      const before = platformCacheFiles(countedHome);
+      const before = transpilerCacheFiles(countedHome);
       for (const event of events) {
         await sample(event, "miss", -1);
         await sample(event, "hit", -1);
         if (workerStages) { await sample(event, "miss", -1, undefined, false); await sample(event, "hit", -1, undefined, false); }
       }
-      expectedCacheFiles = platformCacheFiles(countedHome);
+      expectedCacheFiles = transpilerCacheFiles(countedHome);
       if (expectedCacheFiles === before) break;
       if (sweep === 4) {
         throw new Error(`Bun's platform transpiler cache under ${countedHome} did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check which start compiles new modules, then rerun.`);
@@ -646,7 +640,9 @@ export async function measureCalls(root: string, runs: number, events: readonly 
     }
     // An arm with no TypeScript start writes no cache and reports 0. Any other arm leaving it empty means the measured
     // processes are not writing the cache this count reads, and the series would report an empty figure it cannot stand.
-    if (events.some(event => hasJitStart(launch, event)) && expectedCacheFiles === 0) {
+    // For installed AOT only the dispatch stub uses Bun. It can be smaller than the
+    // cache threshold. The caller verifies the actual runtime on every observation.
+    if (!launch?.preparedHome && events.some(event => hasJitStart(launch, event)) && expectedCacheFiles === 0) {
       throw new Error(`the counted transpiler cache under ${countedHome} is empty after the warmup sweep, but this arm starts TypeScript through Bun; it was read at Library/Caches/bun, .cache/bun and .bun/install/cache, so check that HOME reaches that start, then rerun.`);
     }
     const out = [];
@@ -665,7 +661,7 @@ export async function measureCalls(root: string, runs: number, events: readonly 
       if (worker) onRow?.({ kind: "worker-summary", ...worker });
       out.push({ summary, samples, ...(worker ? { worker, control } : {}) });
     }
-    return { cells: out, attribution: attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
+    return { cells: out, attribution: launch?.preparedHome ? [] : attributeStarts(root, dir, events, launch, expectedCacheFiles, preload) };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 

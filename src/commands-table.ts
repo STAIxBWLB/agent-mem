@@ -41,13 +41,13 @@ const filters = (what: string) => ({ ...json(what), "--tier": { description: "Me
   "--since": date("Only notes since this ISO date or time"), "--limit": number("Maximum results") });
 export const GLOBAL_OPTIONS = { "--help": flag("Show help"), "--color": { description: "Color output: auto, always or never", value: ["auto", "always", "never"] } as OptionDefinition, "--ascii": flag("Use ASCII markers") };
 export const ROOT_OPTIONS = { "--version": flag("Show version"), ...json("the notes") };
-const setupTargets = ["claude", "codex", "kimi", "pi", "qwen", "jcode", "opencode", "gemini", "agy", "all", "console"] as const;
+const setupTargets = ["claude", "codex", "kimi", "pi", "qwen", "jcode", "opencode", "gemini", "agy", "all", "console", "hook-runtime"] as const;
 export const COMMANDS: Record<string, CommandDefinition> = {
   consolidate: { group: "review", description: "Queue consolidation candidates for review", details: "Deterministic and project-local. Curated notes change only after explicit acceptance.",
     examples: ["amem consolidate", "amem consolidate --json"], mutates: true,
     options: { ...json("the queued candidates"), "--project": text("This project's key", "Another project is refused; run from its directory.") } },
   setup: { group: "setup", description: "Preview or apply MCP setup and capture hooks",
-    details: "Covers native coding CLIs, or the acon console plugin manifest (console). Apply and undo use explicit flags.",
+    details: "Covers native coding CLIs, or the acon console plugin manifest (console). Use hook-runtime to prepare just the local compiled hook for a plugin. Apply and undo use explicit flags.",
     examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
     options: { ...json("the setup plan or receipt list"), "--list": flag("List agy receipt workspaces and repair commands", "Use only with the agy target."),
       "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
@@ -392,6 +392,8 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     if (argument?.values && !argument.values.includes(positionals[i]!)) throw new CommandUsageError(`${argument.name} takes ${argument.values.join(" or ")}`);
   }
   if (path[0] === "setup" && options["--help"] !== true) {
+    if (positionals[0] === "hook-runtime" && ["--list", "--refresh", "--root", "--adopt-current", "--retire-receipt", "--confirm"].some(flag => options[flag] !== undefined))
+      throw new CommandUsageError("usage: amem setup hook-runtime [--apply|--undo] [--json]");
     if (options["--retire-receipt"] === true && (positionals.length !== 1 || ["all", "console"].includes(positionals[0]!)
       || ["--apply", "--undo", "--list", "--refresh", "--root", "--adopt-current", "--verbose"].some(flag => options[flag] !== undefined)))
       throw new CommandUsageError("usage: amem setup <native target> --retire-receipt [--confirm] [--json]");

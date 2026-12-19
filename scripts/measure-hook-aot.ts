@@ -38,6 +38,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
+import { readShardDescriptor, shardKeyHash } from "../src/memory/shard.ts";
+import { processGroupLiveness, processLiveness } from "../src/memory/platform.ts";
 import { R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
 
@@ -45,6 +47,23 @@ export const equivalenceEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit
 type EquivalenceEvent = typeof equivalenceEvents[number];
 type Fixture = ReturnType<typeof hookFixture>;
 type Metric = Record<string, unknown>;
+
+export const reapFixtureEnv = { AMEM_REAP_DIAGNOSTIC: "1" };
+
+export interface ReapProof { pid: number; signature: string; groupKill: true }
+
+export function reapProof(metric: Metric | undefined): ReapProof[] | undefined {
+  const evidence: unknown = metric?.workerReapEvidence;
+  if (!Array.isArray(evidence) || !evidence.length || evidence.length !== metric?.abandonedChildren) return;
+  if (!evidence.every(item => item && Number.isSafeInteger(item.pid) && item.pid > 0 &&
+      typeof item.signature === "string" && /^[a-f0-9]{64}$/.test(item.signature) && item.groupKill === true)) return;
+  if (new Set(evidence.map(item => item.pid)).size !== evidence.length) return;
+  return evidence;
+}
+
+export function workersGone(proof: readonly ReapProof[], pid = processLiveness, group = processGroupLiveness): boolean {
+  return proof.length > 0 && proof.every(worker => pid(worker.pid, worker.signature) === "gone" && group(worker.pid) === "gone");
+}
 
 /** The bound one timed call runs under: a call ended by it is the only observation that names the host. */
 const HARNESS_BOUND_MS = 10_000;
@@ -75,10 +94,12 @@ const stagePatches = () => [
   },
   {
     file: "src/hooks.ts",
-    anchor: `    const child = Bun.spawn([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
-    replacement: `    // #1068 T2 patch 2/2: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
+    anchor: `    } else child = launch([process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);`,
+    replacement: `    } else {
+    // #1068 T2 patch 2/2: a compiled parent has no TypeScript worker beside it; the stage names the worker argv.
     const stagedWorker = process.env.AMEM_HOOK_WORKER ? JSON.parse(process.env.AMEM_HOOK_WORKER) as string[] : undefined;
-    const child = Bun.spawn(stagedWorker ?? [process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))],`,
+    child = launch(stagedWorker ?? [process.execPath, "--smol", fileURLToPath(new URL("./session-brief-worker.ts", import.meta.url))]);
+    }`,
   },
 ];
 
@@ -241,7 +262,7 @@ function readMetrics(base: string): Metric[] {
 export async function captureRows(f: Fixture): Promise<Record<string, unknown>[]> {
   const { CaptureStore } = await import("../src/memory/capture.ts");
   try {
-    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd, readOnly: true });
     try { return store.readPage({ project: f.project, limit: 256 }).rows as unknown as Record<string, unknown>[]; } finally { store.close(); }
   } catch (error) {
     if (/no such table: rows/i.test((error as Error)?.message ?? "")) return [];
@@ -266,10 +287,59 @@ export function homePaths(base: string): string[] {
     .map(maskHash);
 }
 
+/** Keep unmasked shard identity until the descriptor and its directory agree. */
+function shardResidue(base: string): string[] | undefined {
+  try {
+    const projects = join(base, "projects");
+    if (!lstatSync(projects).isDirectory()) return;
+    const shards = readdirSync(projects, { withFileTypes: true }).filter(entry => /^[0-9a-f]{16}$/.test(entry.name));
+    // A masked comparison cannot correlate two different shards within the same fixture.
+    if (shards.length !== 1 || !shards[0]!.isDirectory()) return;
+    const shard = shards[0]!.name;
+    const dir = join(projects, shard);
+    if (!lstatSync(join(dir, "project.json")).isFile()) return;
+    const descriptor = readShardDescriptor(base, shard);
+    if (!descriptor || !descriptor.key || shardKeyHash(descriptor.key) !== shard) return;
+    return readdirSync(dir, { withFileTypes: true })
+      .filter(entry => entry.isFile() && /^project\.json\.[1-9][0-9]*\.[0-9a-f]{8}\.tmp$/.test(entry.name))
+      .map(entry => maskHash(`projects/${shard}/${entry.name}`));
+  } catch { return undefined; }
+}
+
+function machineResidue(base: string): string[] | undefined {
+  try {
+    const canonical = join(base, "machine.json");
+    if (!lstatSync(canonical).isFile()) return;
+    const id = JSON.parse(readFileSync(canonical, "utf8"))?.id;
+    if (typeof id !== "string" || !/^[0-9a-f]{16}$/.test(id)) return;
+    return readdirSync(base, { withFileTypes: true })
+      .filter(entry => entry.isFile() && /^machine\.json\.[1-9][0-9]*\.[0-9a-f]{8}\.tmp$/.test(entry.name))
+      .map(entry => maskHash(entry.name));
+  } catch { return undefined; }
+}
+
+export function descriptorFixture(base: string): Record<string, string[] | undefined> {
+  return { "projects/<hex16>/project.json": shardResidue(base), "machine.json": machineResidue(base) };
+}
+
 /** What a call must reproduce exactly: content, not its clock, its row ids or its fixture hashes. */
 export function comparableRow(row: Record<string, unknown>): string {
   const kept = Object.entries(row).filter(([key]) => !(VOLATILE_ROW_FIELDS as readonly string[]).includes(key)).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
   return JSON.stringify(kept.map(([key, value]) => [key, typeof value === "string" ? maskHash(value) : value]));
+}
+
+/** Timings explain which stage a failed call reached. They never affect equivalence. */
+export function hookProgress(metric?: Metric) {
+  const ms = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+  return {
+    dispatchMs: ms(metric?.dispatchMs),
+    intakeMs: ms(metric?.intakeMs),
+    stageEndMs: ms(metric?.stageEndMs),
+    projectStartMs: ms(metric?.projectStartMs),
+    projectEndMs: ms(metric?.projectEndMs),
+    projectReceipt: typeof metric?.projectReceipt === "boolean" ? metric.projectReceipt : undefined,
+    drainStartMs: ms(metric?.drainStartMs),
+  };
 }
 
 export function comparableMetric(metric: Metric | undefined): string {
@@ -284,13 +354,9 @@ export function maskVolatile(text: string, root: string): string {
     .replace(/\b\d+(?:\.\d+)? ?ms\b/g, "<ms>");
 }
 
-/**
- * Transpiled modules a Bun process with this HOME has written: the platform cache when BUN_RUNTIME_TRANSPILER_CACHE_PATH
- * names nothing. macOS keeps it under Library/Caches, Linux under XDG_CACHE_HOME or .cache, and the series sets
- * XDG_CACHE_HOME to the second, so both roots are read and the count is the series' own rather than the machine's.
- */
+/** The worker inherits HOME without XDG_CACHE_HOME, so Linux can use a different cache from its parent. */
 export function transpilerCacheFiles(home: string): number {
-  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun")]
+  return [join(home, "Library/Caches/bun"), join(home, ".cache/bun"), join(home, ".bun/install/cache")]
     .filter(dir => existsSync(dir))
     .reduce((total, dir) => total + readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).length, 0);
 }
@@ -330,9 +396,9 @@ export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
     && row.ownRow === (deferred ? "none" : "exactly-one") ? "complete" : "unfinished";
 }
 
-export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+export interface CallResult { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
-async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
+export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
   if (!spoolBefore.complete) throw new Error(`the fixture spool inventory is incomplete before ${event}; rerun with a fresh fixture`);
   const metricsBefore = readMetrics(f.base).length;
@@ -353,8 +419,11 @@ async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number
   const ownRow = unreadable ? "unreadable" : fresh.length === written.length - 1 ? ownRowOf(fresh, event, run, "aot") : "missing seed";
   const observed = {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
-    stdoutBytes: result.stdout.byteLength, home: homeFiles, rows: written.map(comparableRow).sort(), ownRow,
-    spoolAfter: pending, metric: comparableMetric(metric),
+    hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
+    ...hookProgress(metric),
+    handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
+    stdoutBytes: result.stdout.byteLength, home: homeFiles, descriptor: descriptorFixture(f.base), rows: written.map(comparableRow).sort(), ownRow,
+    spoolAfter: pending, metric: comparableMetric(metric), reap: reapProof(metric),
     transpilerFiles: transpilerCacheFiles(home),
     masked: { stdout: maskVolatile(result.stdout.toString(), f.root), stderr: maskVolatile(result.stderr.toString(), f.root) },
   };
@@ -525,7 +594,7 @@ export interface DeadlineObservation {
   stopped: number[]; workerPattern: string; command?: string; selection: { polls: number; ambiguous: number };
   survivorsAfterExit: number; timing?: { killAtMs?: number; boundedWaitReturnAtMs?: number; workerExitObserved?: number };
   metric: Metric | undefined; spoolAfter: number; recoveryCalls: number; recoveredRows: number; recoveredBacklog: number;
-  recovered: RecoveryInventory; spoolAfterRecovery: number;
+  recovered: RecoveryInventory; spoolAfterRecovery: number; recoveryReaps?: ReapProof[];
 }
 
 /**
@@ -536,7 +605,12 @@ export interface DeadlineObservation {
  */
 export async function deadlineObservation(root: string, stage: Stage, armName: "compiled" | "jit", event: "Stop" | "SessionEnd" = "Stop"): Promise<DeadlineObservation> {
   const arm = stageArms(root, stage).find(candidate => candidate.name === armName)!;
-  const pattern = workerPattern(arm, root), children = await childLister(), f = hookFixture(), stopped: number[] = [];
+  return observeDeadline(arm, workerPattern(arm, root), stageArms(root, stage)[0]!, event);
+}
+
+export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, event: "Stop" | "SessionEnd"): Promise<DeadlineObservation> {
+  const children = await childLister(), f = hookFixture(), stopped: number[] = [];
+  if (arm.env.HOME) f.env.HOME = arm.env.HOME;
   // A pid is signaled only while it still runs this arm's worker: the parent's kill may have retired it already, and the
   // system can hand the number to an unrelated process.
   const stillWorker = (pid: number): boolean => alive(pid) && namesWorker(pidCommand(pid), pattern);
@@ -579,26 +653,45 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); } catch { /* exited between the checks */ } }
     const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
     const spoolAfter = readHookSpoolStatus(f.base);
-    // The kill must not cost the staged capture: ordinary JIT calls drain what the killed call left pending. One call is
+    // The kill must not cost the staged capture: ordinary calls drain what the killed call left pending. One call is
     // not always enough, because each ordinary call has a 140 ms handler budget and a cold store with a
     // staged backlog can spend that budget before the last spool file, so recovery is repeated until the spool is empty
     // and the count is recorded beside the rows. Durability is what the kill must not cost; the number of calls it takes
     // is not a property of the stage.
-    const jit = stageArms(root, stage)[0]!;
     let recoveryCalls = 0, spoolAfterRecovery = spoolAfter;
+    const recoveryReaps: ReapProof[] = [];
     for (; recoveryCalls < 3 && spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files > 0; recoveryCalls++) {
-      Bun.spawnSync([...jit.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      const previousMetrics = readMetrics(f.base).length;
+      const recoveryResult = Bun.spawnSync([...recovery.argv, "PostToolUse"], { cwd: f.cwd, env: { ...f.env, ...recovery.env }, stdin: Buffer.from(JSON.stringify(payload("PostToolUse", f.cwd, 99 + recoveryCalls))), stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+      if (recoveryResult.exitCode !== 0 || recoveryResult.signalCode || recoveryResult.stderr.length || recoveryResult.stdout.length)
+        throw new Error("The deadline recovery hook did not exit cleanly");
+      if (recovery.env.AMEM_REAP_DIAGNOSTIC === "1") {
+        const recoveryMetric = readMetrics(f.base).slice(previousMetrics).filter(row => row.kind === "hook").at(-1);
+        if (!recoveryMetric || recoveryMetric.captureDrops)
+          throw new Error("The deadline recovery hook has unproved capture");
+        if (recoveryMetric.abandonedChildren) {
+          const proof = reapProof(recoveryMetric);
+          if (!proof) throw new Error("The deadline recovery hook has unproved worker identity or kill");
+          recoveryReaps.push(...proof);
+        }
+      }
       spoolAfterRecovery = readHookSpoolStatus(f.base);
     }
     const recovered = await captureRows(f);
-    // Only the four staged backlog excerpts count once each, plus the killed call's own row: the recovery calls stage and
-    // drain one row each of their own.
+    // In addition to the original seed, expect the four staged backlog rows, the killed call's
+    // own row and one row for each recovery call.
     const inventory = recoveryInventory(recovered, event, spoolAfterRecovery.complete);
+    const expectedFollowups = Array.from({ length: recoveryCalls }, (_, i) => `echo ${99 + i}\naot ${99 + i}`);
+    const seedRows = recovered.filter(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture").length;
+    const followupsOnce = seedRows === 1 && recovered.length === 6 + recoveryCalls && expectedFollowups.every(excerpt =>
+      recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
+    if (!followupsOnce) throw new Error("The deadline recovery calls must also save their own captures exactly once");
     const timing = reapTiming(metric);
     return { arm: arm.name, event, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped,
       workerPattern: pattern, ...(command ? { command } : {}), selection, survivorsAfterExit, ...(timing ? { timing } : {}), metric,
       spoolAfter: spoolAfter.active.files + spoolAfter.reserve.files, recoveryCalls, recoveredRows: recovered.length, recoveredBacklog: inventory.backlogRows,
-      recovered: inventory, spoolAfterRecovery: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files };
+      recovered: inventory, spoolAfterRecovery: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files,
+      ...(recoveryReaps.length ? { recoveryReaps } : {}) };
   } finally {
     // A worker the parent abandoned (or this harness stopped after the hook exited) must not be left suspended.
     for (const pid of stopped) if (stillWorker(pid)) { try { process.kill(pid, "SIGCONT"); process.kill(pid, "SIGKILL"); } catch { /* exited between the checks */ } }
@@ -607,7 +700,7 @@ export async function deadlineObservation(root: string, stage: Stage, armName: "
 }
 
 /** The receipt's plain statements, derived here so the numbers in prose come from the run. */
-export function deadlineVerdict(observation: DeadlineObservation): { killed: boolean; stoppedWorker: boolean; reaped: boolean; reapMs?: number; deadlineRecorded: boolean; drainSkipped: boolean; captureRetained: boolean; captureRecovered: boolean; ok: boolean; notes: string[] } {
+export function deadlineVerdict(observation: DeadlineObservation, { warnOnOuterWall = false, allowLateReap = false } = {}): { killed: boolean; stoppedWorker: boolean; reaped: boolean; reapMs?: number; deadlineRecorded: boolean; drainSkipped: boolean; captureRetained: boolean; captureRecovered: boolean; ok: boolean; notes: string[] } {
   const metric = observation.metric ?? {};
   const notes: string[] = [];
   if (observation.stopped.length === 0) notes.push("no worker was caught to stop, so this run exercised the ordinary path, not the deadline");
@@ -622,7 +715,7 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   const reapMs = killAtMs === undefined || boundedWaitReturnAtMs === undefined ? undefined : boundedWaitReturnAtMs - killAtMs;
   const onTime = killAtMs !== undefined && killAtMs >= 0 && killAtMs <= WORK_MS
     && typeof metric.wallMs === "number" && metric.wallMs >= 0 && metric.wallMs <= HANDLER_MS
-    && observation.wallMs >= 0 && observation.wallMs <= R2_WALL_MAX_MS;
+    && Number.isFinite(observation.wallMs) && observation.wallMs >= 0 && (warnOnOuterWall || observation.wallMs <= R2_WALL_MAX_MS);
   if (!onTime) notes.push(`Check worker kill (${killAtMs} ms), handler (${metric.wallMs} ms) and outer wall (${observation.wallMs} ms) against ${WORK_MS}/${HANDLER_MS}/${R2_WALL_MAX_MS} ms.`);
   if (reapMs === undefined) notes.push("the hook metric records no kill or bounded-wait clock, so the bounded reap has no timing that names this run");
   else if (!(reapMs >= 0)) notes.push("the bounded wait must end after the kill");
@@ -635,10 +728,12 @@ export function deadlineVerdict(observation: DeadlineObservation): { killed: boo
   const captureRetained = observation.spoolAfter > 0;
   const { spoolComplete, backlogRows, backlogOnce, stopRows } = observation.recovered;
   const captureRecovered = observation.spoolAfterRecovery === 0 && spoolComplete && backlogOnce && backlogRows === 4 && stopRows === 1;
+  const lateReap = allowLateReap && observation.survivorsAfterExit === 0 && metric.abandonedChildren === 1 &&
+    workerExitObserved === 0 && reapMs !== undefined && reapMs >= 0;
   if (!spoolComplete) notes.push("the spool inventory was incomplete after recovery, so the recovered counts are a lower bound");
   if (!backlogOnce) notes.push(`the four staged backlog excerpts did not each reach the capture once (${backlogRows} rows)`);
   if (stopRows !== 1) notes.push(`the killed call's own ${observation.event} row reached the capture ${stopRows} time(s), not once`);
-  return { killed, stoppedWorker, reaped, ...(reapMs === undefined ? {} : { reapMs }), deadlineRecorded, drainSkipped, captureRetained, captureRecovered, ok: onTime && killed && reaped && deadlineRecorded && drainSkipped && captureRetained && captureRecovered, notes };
+  return { killed, stoppedWorker, reaped, ...(reapMs === undefined ? {} : { reapMs }), deadlineRecorded, drainSkipped, captureRetained, captureRecovered, ok: onTime && killed && (reaped || lateReap) && deadlineRecorded && drainSkipped && captureRetained && captureRecovered, notes };
 }
 
 export interface FlagProbeResult {
@@ -842,6 +937,10 @@ export function selfCheck(): void {
     metric: { wallMs: 115, transcriptStopReason: "deadline", drainSkipped: 1 }, spoolAfter: 5, recoveryCalls: 1, recoveredRows: 7, recoveredBacklog: 4,
     recovered: { spoolComplete: true, backlogRows: 4, backlogOnce: true, stopRows: 1 }, spoolAfterRecovery: 0 };
   if (deadlineVerdict(bounded).ok !== true) throw new Error(`self-check: a bounded reap and complete recovery did not pass: ${deadlineVerdict(bounded).notes.join("; ")}`);
+  const slow = { ...bounded, wallMs: R2_WALL_MAX_MS + 1 };
+  if (!deadlineVerdict(slow, { warnOnOuterWall: true }).ok ||
+      deadlineVerdict({ ...slow, survivorsAfterExit: 1 }, { warnOnOuterWall: true }).ok)
+    throw new Error("self-check: advisory outer wall must keep the worker-liveness gate");
   for (const broken of [
     { patch: { timing: { killAtMs: 116, boundedWaitReturnAtMs: 117, workerExitObserved: 1 } }, note: "a late kill" },
     { patch: { timing: { killAtMs: 113, boundedWaitReturnAtMs: 112, workerExitObserved: 1 } }, note: "a reversed interval" },
