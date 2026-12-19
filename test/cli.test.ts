@@ -66,11 +66,11 @@ test("bin refuses Node before TS and an agent history read runs (#431)", () => {
     require("node:fs").writeFileSync(preload, `Object.defineProperty(process.versions, "bun", { value: ${JSON.stringify(bun)}, configurable: true });`);
     return Bun.spawnSync([process.execPath, "--preload", preload, bin, "--version"], { env: { PATH: process.env.PATH, HOME: temp() }, stdout: "pipe", stderr: "pipe" });
   };
-  for (const old of ["1.4.2", "1.4.4", "1.4.10", "0.9.0"]) {
+  for (const old of ["1.4.2", "1.4.4", "1.4.10", "0.9.0", "1.5.0-canary.1"]) {
     const refused = guarded(old);
     expect([old, refused.exitCode, refused.stderr.toString().includes("Bun >=1.5.0 is required")]).toEqual([old, 1, true]);
   }
-  for (const ok of ["1.5.0", "1.5.3", "1.10.0", "2.0.0"]) expect([ok, guarded(ok).exitCode]).toEqual([ok, 0]);
+  for (const ok of ["1.5.0", "1.5.0+build.7", "1.5.3", "1.10.0", "2.0.0"]) expect([ok, guarded(ok).exitCode]).toEqual([ok, 0]);
   const home = temp(), env = { PATH: process.env.PATH, HOME: home, AMEM_HOME: join(home, "memory"), AGENTHUB_PEER_ID: "codex" };
   const help = Bun.spawnSync([process.execPath, bin, "--help"], { env, stdout: "pipe", stderr: "pipe" });
   expect(help.exitCode).toBe(0); expect(help.stdout.toString()).toContain("▸ Usage\n  amem ");

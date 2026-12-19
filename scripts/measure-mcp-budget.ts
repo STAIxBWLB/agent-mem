@@ -3,6 +3,7 @@ import { activatePublicPruneView } from "../src/memory/public-prune-activation.t
  * Instrumentation is confined to the child fixture; production handlers and transport are unchanged.
  * A .bun-version bump to 1.4.3+ requires re-baselining macOS R3: Bun changed rss/maxRSS to
  * physical footprint/its peak in 1.4.3. Cross-version memory counters are not directly comparable.
+ * Re-measured on macOS arm64 with Bun 1.5.0 for #1065: both groups passed the unchanged R1/R3 budgets.
  */
 import { spawn } from "node:child_process";
 import { budgetGroup, BudgetStall } from "./budget-attempt.ts";
