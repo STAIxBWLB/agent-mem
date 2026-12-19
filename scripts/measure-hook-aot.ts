@@ -288,7 +288,7 @@ export function homePaths(base: string): string[] {
 }
 
 /** Keep unmasked shard identity until the descriptor and its directory agree. */
-export function descriptorFixture(base: string): { residue: string[] } | undefined {
+function shardResidue(base: string): string[] | undefined {
   try {
     const projects = join(base, "projects");
     if (!lstatSync(projects).isDirectory()) return;
@@ -300,11 +300,26 @@ export function descriptorFixture(base: string): { residue: string[] } | undefin
     if (!lstatSync(join(dir, "project.json")).isFile()) return;
     const descriptor = readShardDescriptor(base, shard);
     if (!descriptor || !descriptor.key || shardKeyHash(descriptor.key) !== shard) return;
-    const residue = readdirSync(dir, { withFileTypes: true })
+    return readdirSync(dir, { withFileTypes: true })
       .filter(entry => entry.isFile() && /^project\.json\.[1-9][0-9]*\.[0-9a-f]{8}\.tmp$/.test(entry.name))
       .map(entry => maskHash(`projects/${shard}/${entry.name}`));
-    return { residue };
   } catch { return undefined; }
+}
+
+function machineResidue(base: string): string[] | undefined {
+  try {
+    const canonical = join(base, "machine.json");
+    if (!lstatSync(canonical).isFile()) return;
+    const id = JSON.parse(readFileSync(canonical, "utf8"))?.id;
+    if (typeof id !== "string" || !/^[0-9a-f]{16}$/.test(id)) return;
+    return readdirSync(base, { withFileTypes: true })
+      .filter(entry => entry.isFile() && /^machine\.json\.[1-9][0-9]*\.[0-9a-f]{8}\.tmp$/.test(entry.name))
+      .map(entry => maskHash(entry.name));
+  } catch { return undefined; }
+}
+
+export function descriptorFixture(base: string): Record<string, string[] | undefined> {
+  return { "projects/<hex16>/project.json": shardResidue(base), "machine.json": machineResidue(base) };
 }
 
 /** What a call must reproduce exactly: content, not its clock, its row ids or its fixture hashes. */

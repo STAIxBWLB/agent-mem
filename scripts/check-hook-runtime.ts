@@ -212,9 +212,13 @@ function withoutAbsentCache(paths: string[], other: string[], otherRecovered: bo
 
 function withoutDescriptorResidue(paths: string[], other: string[], replayed: boolean,
   descriptor: Call["descriptor"], otherDescriptor: Call["descriptor"]) {
-  const canonical = "projects/<hex16>/project.json";
-  if (!replayed || !descriptor || !otherDescriptor || !paths.includes(canonical) || !other.includes(canonical)) return paths;
-  return paths.filter(path => !descriptor.residue.includes(path) || other.includes(path));
+  if (!replayed || !descriptor || !otherDescriptor) return paths;
+  const residue = new Set<string>();
+  for (const [canonical, files] of Object.entries(descriptor)) {
+    if (files && otherDescriptor[canonical] && paths.includes(canonical) && other.includes(canonical))
+      for (const file of files) residue.add(file);
+  }
+  return paths.filter(path => !residue.has(path) || other.includes(path));
 }
 
 function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {

@@ -180,7 +180,9 @@ test("#1076 AC2 under option B warns for a slow seeded call only after it saves 
   } finally { f.close(); }
 });
 
-test.each(["jit", "compiled"])("#1076 verify exact descriptor residue after recovery on %s", async arm => {
+test.each([
+  ["jit", "shard"], ["compiled", "shard"], ["jit", "machine"], ["compiled", "machine"],
+])("#1076 verify exact %s replay with %s descriptor residue", async (arm, kind) => {
   const f = hookFixture();
   try {
     await f.seed();
@@ -190,11 +192,12 @@ test.each(["jit", "compiled"])("#1076 verify exact descriptor residue after reco
     { base: f.base, cwd: f.cwd })).toBeDefined();
     const project = readdirSync(join(f.base, "projects"), { withFileTypes: true })
       .find(entry => entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name))!.name;
-    const target = "projects/<hex16>/project.json";
+    const target = kind === "shard" ? "projects/<hex16>/project.json" : "machine.json";
+    const physical = target.replace("<hex16>", project);
     expect(homePaths(f.base)).toContain(target);
-    // A call killed between that write and its unlink leaves the temp behind, so it outlives the call.
+    // A call interrupted before unlink leaves its temporary descriptor behind.
     const dead = `${target}.3772.<hex8>.tmp`;
-    writeFileSync(join(f.base, "projects", project, "project.json.3772.deadbeef.tmp"), "");
+    writeFileSync(join(f.base, physical + ".3772.deadbeef.tmp"), "");
     const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 8\naot 8" });
     const native: CallResult = {
@@ -225,15 +228,18 @@ test.each(["jit", "compiled"])("#1076 verify exact descriptor residue after reco
     expect(compare(clean)).toMatchObject({ side: "recovered", excepted: true });
     const missingTarget = { ...clean, home: clean.home.filter(path => path !== target) };
     expect(compare(missingTarget).excepted).toBe(false);
-    writeFileSync(join(f.base, "projects", project, "project.json"), "{}");
-    expect(descriptorFixture(f.base)).toBeUndefined();
+    writeFileSync(join(f.base, physical), "{}");
+    expect(descriptorFixture(f.base)[target]).toBeUndefined();
     expect(compare({ ...clean, descriptor: descriptorFixture(f.base) }).excepted).toBe(false);
+    const recoveredView = { exit: 0, signal: null, stdout: "", stderr: "", spool: 0, rows: clean.rows, paths: homePaths(f.base) };
+    expect(sameHostView({ view: recoveredView, saved: true, descriptor: descriptorFixture(f.base) },
+      { view: { ...recoveredView, paths: clean.home }, saved: false, descriptor: clean.descriptor })).toBe(false);
   } finally { f.close(); }
 });
 
 test.each([
-  ["jit", "other product"], ["jit", "wrong descriptor name"],
-  ["compiled", "other product"], ["compiled", "wrong descriptor name"],
+  ["jit", "other product"], ["jit", "wrong shard name"], ["jit", "wrong machine name"],
+  ["compiled", "other product"], ["compiled", "wrong shard name"], ["compiled", "wrong machine name"],
 ])("#1076 keep %s temp residue with %s as a home difference", async (arm, kind) => {
   const f = hookFixture();
   try {
@@ -244,8 +250,9 @@ test.each([
     { base: f.base, cwd: f.cwd })).toBeDefined();
     const project = readdirSync(join(f.base, "projects"), { withFileTypes: true })
       .find(entry => entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name))!.name;
-    const other = kind === "other product" ? "machine.json.3772.<hex8>.tmp" : "projects/<hex16>/project.json.3772.DEADBEEF.tmp";
-    const physical = kind === "other product" ? "machine.json.3772.deadbeef.tmp" : `projects/${project}/project.json.3772.DEADBEEF.tmp`;
+    const other = kind === "other product" ? "formats.json.3772.<hex8>.tmp" :
+      kind === "wrong machine name" ? "machine.json.3772.DEADBEEF.tmp" : "projects/<hex16>/project.json.3772.DEADBEEF.tmp";
+    const physical = other.replace("<hex16>", project).replace("<hex8>", "deadbeef");
     writeFileSync(join(f.base, physical), "");
     const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 7\naot 7" });
