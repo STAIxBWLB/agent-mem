@@ -1628,3 +1628,34 @@ test("#1069: the count loads the legacy checkpoints once, 4,097 rows and no more
   expect(loaded).toBe(4097);
   expect(selects).toBe(1);
 }, 60000);
+
+/**
+ * #1069 review: the ceiling answers before the sealed inputs. An input `migration-sources.json` names and the index records no
+ * checkpoint for fails `indexFresh`'s sealed loop, so under the ceiling the count reads unavailable. Past 4,096 imported checkpoints
+ * a rebuild cannot lift the bound, so the count names the ceiling (`bounded`) and the uncovered input no longer omits it.
+ */
+test("#1069: a sealed input the index records no checkpoint for past the ceiling reads bounded, not unavailable", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1069 uncovered input over the checkpoint ceiling", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const sealed = JSON.parse(readFileSync(join(shard.dir, "migration-sources.json"), "utf8")) as { sources: { source: string; path: string }[] };
+  const input = sealed.sources[0]!;
+  const db = new Database(join(shard.dir, indexFileName(false)));
+  try {
+    db.query("DELETE FROM generation_segments WHERE source = ? AND path = ?").run(input.source, input.path);
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } finally { db.close(); }
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("unavailable");
+  const padded = new Database(join(shard.dir, indexFileName(false)));
+  try {
+    padded.transaction(() => {
+      const insert = padded.query("INSERT INTO generation_segments(source,path,offset,hash) VALUES ('legacy-local',?,0,?)");
+      const recorded = (padded.query("SELECT count(*) AS n FROM generation_segments WHERE source != 'generation'").get() as { n: number }).n;
+      for (let i = recorded; i < 8192; i++) insert.run("log/ceiling-" + i + ".jsonl", "0".repeat(64));
+    })();
+    padded.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } finally { padded.close(); }
+  // The full window leaves the sealed loop out and the row ceiling answers, with no advice a rebuild could not already meet.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+}, 60000);
