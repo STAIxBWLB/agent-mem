@@ -315,6 +315,8 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
   let tracker: HookWorkerRss | undefined, output: Promise<string | undefined> | undefined, exit: Promise<number> | undefined;
   const result = { context: unavailable, rssKB: 0, rawRssKB: 0, captured: false, valid: false, rssSources: emptyRssSources(), transcript: undefined as HookTranscriptProgress | undefined };
   const drainProgress: { startMs?: number; drained?: number } = {};
+  const traceFile = process.env.AMEM_DIAGNOSTIC_REAP_FILE;
+  const diagnosis = traceFile ? (await import("./diagnostic-worker-reap.ts")).workerReapDiagnostic(traceFile, hookStartedAt) : undefined;
   const spawn = () => {
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnStartMs = performance.now();
     const launch = (argv: string[]) => Bun.spawn(argv, { cwd: options.cwd,
@@ -334,6 +336,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (activeJcodeTiming) activeJcodeTiming.workerSpawnEndMs = performance.now();
     owned = child;
     exit = child.exited.then(code => { exited = true; return code; });
+    diagnosis?.started(child.pid);
     tracker = new HookWorkerRss(child.pid);
     output = boundedOutput(child.stdout, value => tracker!.frame(value), value => {
       if (!isHookTranscriptProgress(value)) throw new Error("worker transcript progress bound");
@@ -341,7 +344,6 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       // A later deadline cannot clear a scan fault (#221).
       result.transcript = { ...result.transcript, ...value, ...(result.transcript?.stopReason === "unavailable" ? { stopReason: "unavailable" as const } : {}) };
     }, cancel => { cancelOutput = cancel; }, value => {
-      // #226: accept only bounded numeric progress.
       const row = value as { startMs?: unknown; drained?: unknown } | null;
       if (row && typeof row.startMs === "number" && Number.isFinite(row.startMs) && row.startMs >= 0 && row.startMs < 10_000) drainProgress.startMs = row.startMs;
       if (row && Number.isSafeInteger(row.drained) && (row.drained as number) >= 0 && (row.drained as number) <= 1024) drainProgress.drained = row.drained as number;
@@ -355,12 +357,15 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     tracker!.captureLive();
     killed = true;
     if (early && observation) observation.timing.killAtMs ??= performance.now();
-    // Only the detached worker owns this group.
-    try { process.kill(-owned.pid, "SIGKILL"); } catch { try { owned.kill("SIGKILL"); } catch { /* Already exited. */ } }
+    let signal = "group";
+    try { process.kill(-owned.pid, "SIGKILL"); } catch {
+      try { owned.kill("SIGKILL"); signal = "process"; } catch { signal = "unconfirmed"; }
+    }
+    diagnosis?.killed(signal);
   };
   let timer: ReturnType<typeof setTimeout> | undefined, metadata: Awaited<ReturnType<typeof parentProject>> | undefined;
   try {
-    // Overlap boot with cache validation. A cold home gives Git a head start.
+    // On cold homes start Git first.
     let startWorker = early;
     if (compiled && !early) try { startWorker = lstatSync(base + "/hook-project").isDirectory(); }
     catch { /* Only a scheduling hint. Always resolve and verify below. */ }
@@ -370,7 +375,6 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     }
     const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
     const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
-    // Reap native reads even if spawn fails.
     if (compiled) projectStartMs = performance.now() - hookStartedAt;
     const lookup = parentProject(options, base, workDeadline);
     try { if (compiled && !owned) spawn(); }
@@ -385,7 +389,6 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (!early && (!metadata.receipt || workDeadline - performance.now() < 5)) return result;
     if (!owned) spawn();
     result.rssSources.unavailable++;
-    // Without a receipt the worker can only scan.
     send({ cwd: options.cwd, base, current: pending.name, event, identity: metadata.receipt, maxTokens, ownedGroup: true, deadlineAt: performance.timeOrigin + workDeadline, hookStartAt: performance.timeOrigin + hookStartedAt, policy, ...(session ? { session } : {}) });
     close();
     const answer = await Promise.race([
@@ -405,8 +408,8 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     close();
     if (owned) {
       stop();
-      // #226: bound the reap even for uninterruptible I/O.
       const reaped = exited || !(await boundedWait(exit!)).late;
+      const diagnosticReapAt = diagnosis ? performance.now() : 0;
       if (early && observation) {
         observation.timing.boundedWaitReturnAtMs = performance.now();
         observation.timing.workerExitObserved = exited ? 1 : 0;
@@ -415,7 +418,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       const finishAccounting = beginTranscriptPhase(observation, "workerAccounting");
       if (!reaped || body.late) { cancelOutput?.(); owned.unref(); }
       if (!reaped) abandonedChildren++;
-      // Bun subprocess usage is bytes; process.resourceUsage is KiB. Not reaped: the last live sample is the RSS (ruling Q2).
+      // Q2: use the last RSS sample if the reap timed out.
       const workerRawKB = reaped ? (owned.resourceUsage()?.maxRSS ?? 0) / 1024 : 0;
       if (reaped ? body.late || body.value === undefined : !tracker!.hasLiveSample()) tracker!.invalidate();
       const accounting = tracker!.finish(workerRawKB);
@@ -424,8 +427,9 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
       if (drainProgress.startMs !== undefined) lastDrain = { startMs: drainProgress.startMs, drained: drainProgress.drained ?? 0 };
       finishAccounting?.();
       if (observation) observation.finishCaptureReturn = beginTranscriptPhase(observation, "captureReturn");
+      if (diagnosis) await diagnosis.ended(owned, reaped, diagnosticReapAt);
       if (early && killed) {
-        // #221: a kill without accepted progress is a deadline stop; a kill also skips this call's drain (ruling b).
+        // #221: an unfinished worker leaves the drain pending.
         if (result.transcript?.offset === undefined && result.transcript?.stopReason !== "unavailable") result.transcript = { stopReason: "deadline" };
         if (!result.valid) drainSkipped++;
       }

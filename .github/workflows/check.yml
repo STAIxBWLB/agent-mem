@@ -146,6 +146,8 @@ jobs:
       - run: bun run check:docs
       - run: npm pack --dry-run
       - name: Verify compiled hooks from the candidate package
+        env:
+          AMEM_REAP_DIAGNOSTIC: ${{ runner.os == 'macOS' && '1' || '0' }}
         run: bun scripts/check-hook-runtime.ts
       # #420 AC1: advisory only; the ordinary test shards skip this 5,154-row workload.
       - name: Placement 5154-row batch measurement
@@ -248,7 +250,7 @@ jobs:
         run: npx -y npm@11.20.0 pkg fix && git diff --exit-code package.json
   measure-macos:
     needs: decision
-    if: needs.decision.outputs.run_full != 'false' && needs.decision.outputs.macos_deferred != 'true'
+    if: needs.decision.outputs.run_full != 'false'
     timeout-minutes: 30
     strategy:
       fail-fast: false

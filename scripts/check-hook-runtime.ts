@@ -13,6 +13,7 @@ import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } fro
 import { captureRows, compareCalls, deadlineVerdict, equivalenceEvents, homePaths, maskVolatile, observeDeadline } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
+import { reapDiagnosticEnv, reportWorkersAtEnd, traceWorkerAfterExit, trackedWorker, workerLiveness } from "./worker-reap-diagnostic.ts";
 
 /** Use the original #1068 input and a separate seeded store on every attempt. */
 export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResult[]> {
@@ -136,7 +137,36 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   return rows;
 }
 
+async function diagnoseAbandoned(f: Fixture, label: string, expected: string[], pendingBefore: number | undefined, wallMs: number, home?: string) {
+  const trace = trackedWorker(f.root);
+  const until = performance.now() + 1000;
+  let liveness = trace ? workerLiveness(trace) : null;
+  while (trace && liveness?.pid !== "gone" && performance.now() < until) {
+    await Bun.sleep(25);
+    liveness = workerLiveness(trace);
+  }
+  let recovery = "not attempted";
+  if (liveness?.pid === "gone" && liveness.group === "gone" && pendingBefore === 1) {
+    try {
+      await replayQueued(f, expected, `diagnostic ${label}`, wallMs, home, []);
+      recovery = "verified";
+    } catch (error) { recovery = String(error); }
+  }
+  const spool = readHookSpoolStatus(f.base);
+  const rows = await captureRows(f).then(values => values.map(comparableRow), () => null);
+  const inventory = captureRowsInFixture(f.base);
+  log("abandoned-capture-end-state", { label, pid: trace?.pid, liveness, recovery,
+    pending: spool.complete ? spool.active.files + spool.reserve.files : null,
+    totalRows: inventory.rows, unreadableStores: inventory.unreadable.length,
+    matchingRows: rows?.filter(value => value === expected.at(-1)).length ?? null });
+}
+
 export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {
+  if (process.env.AMEM_REAP_DIAGNOSTIC === "1" && row.metric?.includes('"abandonedChildren"')) {
+    const label = `${compiled ? "compiled" : "jit"} ${row.event} ${"cache" in row ? row.cache : "seeded"} ${row.run}`;
+    await diagnoseAbandoned(f, label, [...("cache" in row ? [] : [seedRow]), expectedCapture(row)], row.spoolAfter, row.wallMs, home);
+    return; // The original observation is still fatal.
+  }
   if (row.outcome !== "unfinished" || row.event === "SessionStart" || row.spoolAfter !== 1) return;
   const output = "masked" in row ? row.masked : row;
   if (row.exit !== 0 || row.signal !== null || output.stdout !== "" || output.stderr !== "" ||
@@ -329,13 +359,14 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const input = { hook_event_name: event, session_id: session, cwd: f.cwd, source: "startup", prompt: marker, error: marker,
           tool_name: "Bash", tool_input: { command: marker }, timestamp: new Date().toISOString(),
           ...(name === "gemini" ? { transcript_path: transcript } : {}) };
-        const env = { ...f.env, HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
+        const env = { ...f.env, ...reapDiagnosticEnv(f.root), HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
           ...(jcode ? { JCODE_HOOK_EVENT: name, JCODE_HOOK_STATUS: "ok", JCODE_HOOK_CWD: f.cwd, JCODE_HOOK_SESSION_ID: session,
             JCODE_HOOK_TOOL_NAME: "Bash", JCODE_HOOK_TOOL_INPUT: JSON.stringify(input.tool_input), JCODE_HOOK_LAST_ASSISTANT_TEXT: marker } : {}) };
         const result = Bun.spawnSync([...command(root), "hook", event, ...(managed ? ["--host", name] : [])], {
           cwd: f.cwd, env, stdin: jcode ? "ignore" : Buffer.from(name === "malformed" ? "{" : JSON.stringify(input)),
           stdout: "pipe", stderr: "pipe", timeout: 3000,
         });
+        traceWorkerAfterExit(f.root, `host ${home === jitHome ? "jit" : "compiled"} ${name}`);
         const spool = readHookSpoolStatus(f.base);
         // BeforeAgent is deliberately metric-free. Check the absence on both paths.
         const metrics = join(f.base, "metrics.jsonl");
@@ -349,6 +380,9 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
           stderr: maskVolatile(result.stderr.toString(), f.root), paths,
           spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows };
         log("host", { name, mode: name === "gemini" ? "no-metric" : metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
+        if (process.env.AMEM_REAP_DIAGNOSTIC === "1" && metric.abandonedChildren)
+          await diagnoseAbandoned(f, `host ${home === jitHome ? "jit" : "compiled"} ${name}`,
+            capture ? [seedRow, own] : [seedRow], view.spool, metric.wallMs, home);
         const queued = capture && view.spool === 1 && view.exit === 0 && !view.signal && !view.stdout && !view.stderr &&
           !metric.abandonedChildren && !metric.captureDrops && view.rows?.every(row => row === seedRow || row === own) &&
           new Set(view.rows).size === view.rows.length;
@@ -425,6 +459,7 @@ async function checkInstalled(): Promise<void> {
     installedVerdict(errors, warnings);
     log("pass", { seeded: 24, timed: 90, cells: 6 });
   } finally {
+    reportWorkersAtEnd();
     if (initial === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = initial;
     if (existsSync(join(lab, "package"))) chmodSync(join(lab, "package"), 0o700);
     rmSync(lab, { recursive: true, force: true });

@@ -44,6 +44,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
+import { reapDiagnosticEnv, traceWorkerAfterExit } from "./worker-reap-diagnostic.ts";
 import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, hookProgress, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
@@ -194,9 +195,10 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
     ? { ...f.env, ...childTmpdir, ...launch.env }
     : { ...f.env, ...childTmpdir, ...(preload ? { BUN_OPTIONS: `--preload=${preload}` } : {}) };
   const started = performance.timeOrigin + performance.now();
-  const result = Bun.spawnSync(argv, { cwd: f.cwd, env,
+  const result = Bun.spawnSync(argv, { cwd: f.cwd, env: { ...env, ...reapDiagnosticEnv(f.root) },
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: CALL_BOUND_MS });
   const wallMs = performance.timeOrigin + performance.now() - started;
+  traceWorkerAfterExit(f.root, `${launch?.label ?? "jit"} ${event} ${cache} ${run}`);
   const anchorFailure = readFileSync(failure, "utf8").trim();
   if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
   if ((run < 0 || preload) && (result.exitCode !== 0 || result.signalCode)) {

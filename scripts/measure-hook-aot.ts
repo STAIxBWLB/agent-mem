@@ -40,6 +40,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { hookFixture, workMarker } from "../test/fakes/hooks-fixture.ts";
+import { reapDiagnosticEnv, traceWorkerAfterExit } from "./worker-reap-diagnostic.ts";
 
 export const equivalenceEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type EquivalenceEvent = typeof equivalenceEvents[number];
@@ -351,9 +352,10 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
   const started = performance.now();
   // The child inherits the caller's TMPDIR, as a real hook inherits the person's: Bun's start cost grows with the
   // entries there, so the recorded count names the directory this call started under and TMPDIR=<small> is the control.
-  const result = Bun.spawnSync([...arm.argv, event], { cwd: f.cwd, env: { ...f.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...arm.env },
+  const result = Bun.spawnSync([...arm.argv, event], { cwd: f.cwd, env: { ...f.env, HOME: home, XDG_CACHE_HOME: join(home, ".cache"), ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}), ...arm.env, ...reapDiagnosticEnv(f.root) },
     stdin: Buffer.from(JSON.stringify(payload(event, f.cwd, run))), stdout: "pipe", stderr: "pipe", timeout: HARNESS_BOUND_MS });
   const wallMs = performance.now() - started;
+  traceWorkerAfterExit(f.root, `${arm.name} ${event} seeded ${run}`);
   const spoolAfter = readHookSpoolStatus(f.base);
 
   const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
