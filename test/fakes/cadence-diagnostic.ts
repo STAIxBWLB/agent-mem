@@ -39,12 +39,12 @@ export interface CadencePhase { stage: string; elapsedMs: number; deadlineMs?: n
 export interface CadenceStop { deadlineMs: number; cause: string | null; aborted: boolean }
 export interface CadenceCallDiagnostic {
   diagnostic: "cadence-test-call"; call: number; command: string; ifDue: boolean; force: boolean;
-  elapsedMs: number; exitCode: number; signalCode: string | number | null;
+  elapsedMs: number; exitCode: number | null; signalCode: string | number | null;
   outcome: Record<string, unknown>; phases: CadencePhase[];
   observedDeadlinesMs: number[]; stops: CadenceStop[] | null; stopStateComplete: boolean;
 }
 export function collectCadenceCallDiagnostic(input: {
-  call: number; command: string; ifDue: boolean; force: boolean; elapsedMs: number; exitCode: number;
+  call: number; command: string; ifDue: boolean; force: boolean; elapsedMs: number; exitCode: number | null;
   signalCode?: unknown; stdout: string; stderr: string;
 }): CadenceCallDiagnostic {
   const phases = input.stderr.split("\n").flatMap(line => {
