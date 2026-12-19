@@ -2,16 +2,31 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.64.0
 
 ### Added
 
 - Hook setup on macOS arm64 and Linux x64 builds and verifies a local executable shared by the hook and its worker. Plugin users can run `amem setup hook-runtime --apply` from the plugin installation. Existing hook commands keep working from source when the build is missing or stale. Setup JSON adds `hookRuntimeStatus` alongside the message so automation can detect an unavailable build even when host setup succeeds. Refs #1076, Refs #1068.
 
+### Fixed
+
+- In its private qualification fixture, setup drains a queued first capture once before deciding whether to activate the compiled hook. Activation requires the expected rows exactly once and an empty spool. A failed qualification identifies the process, metric, spool or row check. Refs #1076.
+
 ### Performance
 
 - The release owner accepted two macOS arm64 limitations of the compiled hook. One of six preparation calls, the first PreToolUse with a cold project cache, queued its event for later replay. With a warm project cache, UserPromptSubmit reduced median time by 24.28%, short of the 25% target (80.44 ms to 60.91 ms). All 90 timed compiled calls completed on each platform. The release owner chose to warn on missed p50 and p95 targets, calls over 300 ms, and captures verified after replay. An unconfirmed bounded reap warns only after the check proves worker exit by PID and process identity and confirms the capture was saved exactly once with no pending records. Under the release owner's Q2 ruling, either runtime may leave the PID-tagged `project.json` or `machine.json` temporary file beside its valid canonical file after verified replay. Surviving workers, unverified identity, failed kills and capture errors still block PR, main and release checks. Refs #1076.
 - The first hook capture in a new project shard now creates the capture database schema in one transaction, reducing the time spent on setup before the first event can be saved. Refs #1076.
+
+### Compatibility with N-1 (0.63.0)
+
+- **Runtime.** Bun 1.5.0 remains the minimum. macOS arm64 and Linux x64 can build the local optional hook executable. Other platforms continue using Bun source hooks.
+- **Storage.** Both versions can share a memory home. Capture rows, spool formats, sync locks and format floors are unchanged. New capture databases initialize the same schema in one transaction.
+- **Index.** The derived index stays at version 6. Upgrading requires no rebuild or migration.
+- **CLI and JSON.** `amem setup hook-runtime` adds an explicit target for the compiled runtime. Setup JSON can include `hookRuntime` and `hookRuntimeStatus` when hook runtime preparation applies. Other existing command and response shapes are unchanged.
+- **MCP.** The existing tools, input schemas and transport are unchanged.
+- **Hooks.** Existing hook commands, events, input, output and capture deadlines stay compatible. Setup can activate a local executable containing both the hook and worker, with source fallback. The hook metrics add compiled runtime and timing fields.
+- **Claude plugin.** Hook registration and MCP startup commands are unchanged. Plugin users can activate the same locally built runtime.
+- **Host API.** Version 1 retains the root and `./platform` exports used by vault-mem, agent-review and agent-hub. Runtime dependencies are unchanged.
 
 ## 0.63.0
 
