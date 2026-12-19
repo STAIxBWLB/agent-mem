@@ -332,7 +332,7 @@ export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
 
 export interface CallResult { arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
-async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
+export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
   if (!spoolBefore.complete) throw new Error(`the fixture spool inventory is incomplete before ${event}; rerun with a fresh fixture`);
   const metricsBefore = readMetrics(f.base).length;
