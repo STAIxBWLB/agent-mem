@@ -406,7 +406,7 @@ test("#1057 a key over the file ceiling gets no refresh, rebuild or wait and no 
   expect(c.outcome).toBe("cannot-decide");
   expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe(1);
   expect(c.effect).toContain("old curated index (over a read ceiling)");
-  expect(c.next.reason).toContain("more than 4,096 directory entries across its log and local folders");
+  expect(c.next.reason).toContain("past the reader's fixed ceiling of 4,096 (directory entries across its log and local folders, or the sealed legacy inputs it was migrated from)");
   expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
   expect(c.next.reason).not.toContain("expiring rows");
   expect(c.next.reason).not.toContain("segment");
@@ -455,5 +455,37 @@ test("#1057 a limited key beside an ordinary index failure gets advice scoped to
   expect(c.next.reason).toContain("No refresh, rebuild or wait can prove that count here");
   expect(c.next.reason).toContain("The new key's curated index could not be proved current");
   expect(c.next.reason).not.toContain("The old key's curated index could not");
+  expect(c.next.commands).toHaveLength(1);
+});
+
+// #1063: the entry ceiling is read before the index, so a key past it reads bounded whatever state its index is in.
+const IMMEDIATE = "No refresh, rebuild or wait can prove that count here";
+for (const [state, spoil] of [
+  ["missing", (file: string) => rmSync(file, { force: true })],
+  ["beside a -journal", (file: string) => require("node:fs").writeFileSync(`${file}-journal`, "")],
+  ["holding pending WAL frames", (file: string) => require("node:fs").writeFileSync(`${file}-wal`, "x".repeat(4096))],
+  ["behind its logs", (file: string) => { const dir = join(file, ".."), log = join(dir, "log"); const seg = readdirSync(log).find(name => name.endsWith(".jsonl"))!; appendFileSync(join(log, seg), "\n"); }],
+] as const) {
+  test(`#1063 a key over the entry ceiling with its index ${state} reads bounded in one step`, async () => {
+    const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+    padEntries(h.base, OLD, 4097);
+    spoil(join(shardDir(h.base, OLD), indexFileName(false)));
+    const before = h.tree(), c = compareProjectKeys(h.base, OLD, NEW);
+    expect(h.tree()).toBe(before);                                       // the read creates no index, -wal or -shm
+    expect(c.old.curated).toBe("bounded");
+    expect(c.next.reason).toContain(IMMEDIATE);
+    expect(c.next.reason).not.toMatch(FUTILE);
+    expect(c.next.commands).toEqual([]);
+  });
+}
+
+test("#1063 a key under the entry ceiling with a missing index keeps today's unavailable advice", async () => {
+  const h = await home(); h.curated(OLD, 2); h.curated(NEW, 1);
+  padEntries(h.base, OLD, 4096);
+  rmSync(join(shardDir(h.base, OLD), indexFileName(false)), { force: true });
+  const before = h.tree(), c = compareProjectKeys(h.base, OLD, NEW);
+  expect(h.tree()).toBe(before);
+  expect(c.old.curated).toBe("unavailable");
+  expect(c.next.reason).toContain("A curated index could not be proved current");
   expect(c.next.commands).toHaveLength(1);
 });

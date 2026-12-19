@@ -172,6 +172,11 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
     }
 
     const file = join(source.dir, indexFileName(source.foreign));
+    // #1063: the entry ceiling is read before the index, so a store past it reads bounded whatever state its index is in (missing,
+    // beside a -journal, holding WAL frames). A changed selection is checked first and still reads unavailable. Cost: this one
+    // bounded listing is now also taken by a read that then stops at the index; a read that reaches the index took it already.
+    if (!sameSelection()) return "unavailable";
+    const segments = segmentInventory(source);
     preflight?.(file);
     if (!sameSelection() || lstatSync(`${file}-journal`, { throwIfNoEntry: false })) return "unavailable";
     const before = indexStamp(file), db = openIndex(file);
@@ -184,18 +189,20 @@ export function countProjectCuratedNotes(base: string, key: string, freshnessByt
       if (previous !== undefined && previous !== stamp) throw unprovableExport;
       guards.set(path, stamp);
     };
-    let count: number, segments: string;
+    let count: number;
     try {
-      segments = segmentInventory(source);
       if (!indexFresh(db, source, budget)) return budget.limited ? "limited" : "unavailable";
       const profile = source.profile;
       if (profile?.kind === "generation") {
         try { verifyExportLegacy(db, profile, budget, pin); }
         catch (error) {
-          // #1058: a sealed input the shared byte budget could not prove may pass a larger budget, so it reads limited. Every other
-          // failure of the legacy proof stays unavailable, including its own directory-entry ceiling (the #1057 ruling).
+          // #1058: a sealed input the shared byte budget could not prove may pass a larger budget, so it reads limited.
+          // #1063: the proof's own 4,096 ceiling reads bounded: more than 4,096 checkpoint rows (boundedExport with no byte overrun)
+          // or more than 4,096 entries or archived segments (a source-files bound). Its inputs are sealed, so no rebuild lifts it.
+          // A byte cause sets budget.limited or a bytes bound first, so it never reads bounded. Every other failure stays unavailable.
           const bound = error instanceof SegmentReadBudgetError ? error.bound?.kind : undefined;
-          return error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes" ? "limited" : "unavailable";
+          if (error === boundedExport && budget.limited || bound === "bytes" || bound === "metadata-bytes") return "limited";
+          return error === boundedExport || bound === "source-files" ? "bounded" : "unavailable";
         }
       }
       if (profile?.foreignPruneFormat) {

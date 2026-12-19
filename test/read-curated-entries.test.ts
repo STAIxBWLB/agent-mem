@@ -1271,3 +1271,21 @@ test("#1058: a foreign shard profile publishing no input set omits its count", a
   } finally { writeFileSync(profileFile, original.profile); writeFileSync(shardsFile, original.shards); }
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
 }, 60000);
+
+test("#1063: a shard whose sealed legacy inputs pass the 4,096-entry ceiling reads bounded, a byte overrun alone still reads limited, and 4,096 count", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1063 counted under a legacy ceiling", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const legacyLog = join(shard.legacyHome!, "log");
+  const present = readdirSync(legacyLog).length + (existsSync(join(shard.legacyHome!, "local")) ? readdirSync(join(shard.legacyHome!, "local")).length : 0);
+  // A byte overrun of the same proof reads limited, never bounded: checked before the ceiling is reached.
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project, 1))).toBe("limited");
+  const pads = Array.from({ length: 4097 - present }, (_, i) => join(legacyLog, `pad-1063-${i}.txt`));
+  for (const pad of pads) writeFileSync(pad, "");
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+  // Over both, the listing ceiling stops the proof before any byte is read, as for the shard's own log (#1057).
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project, 1))).toBe("bounded");
+  for (const pad of pads.slice(0, 1)) rmSync(pad);
+  expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe(catalogFigure(f.base, f.project));
+}, 60000);
