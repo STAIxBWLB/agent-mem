@@ -420,7 +420,7 @@ test("#1057 a key over both limits reads bounded and is offered nothing", async 
   const c = compareProjectKeys(h.base, OLD, NEW, { curatedFreshnessBytes: 1 });
   expect(c.old.curated).toBe("bounded"); expect(c.new.curated).toBe("limited");
   expect(c.next.reason).toContain("freshness limit");
-  expect(c.next.reason).toContain("stopped the read before its byte limit was checked");
+  expect(c.next.reason).toContain("stopped the read before any byte limit could decide it");
   expect(c.next.reason).toContain("No refresh, rebuild or wait can prove those counts here and none is offered for them");
   expect(c.next.reason).not.toMatch(FUTILE);
   expect(c.next.commands).toEqual([]);
