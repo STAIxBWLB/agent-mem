@@ -1,8 +1,69 @@
 import { randomBytes } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { linkSync, lstatSync, mkdirSync, opendirSync, readFileSync, rmSync, writeFileSync, type Dir, type Stats } from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { processLiveness } from "./platform.ts";
 
 export interface Machine { id: string; label: string }
+
+/** Entries one temp-file sweep reads at most, so a directory full of stray names cannot make a capture write unbounded. */
+const TEMP_SCAN_LIMIT = 64;
+/** Past this age a temp file is not in flight, whatever pid it names: a reused pid can be a live, unrelated process. */
+const TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+
+export interface RetireTempFilesOptions {
+  /** Whether the pid a temp file names still runs. The default asks the platform's own identity probe. */
+  isLive?: (pid: number) => boolean;
+  now?: number;
+  maxAgeMs?: number;
+  limit?: number;
+}
+
+/**
+ * #1085: retire the `<file>.<pid>.<hex8>.tmp` files an interrupted writer leaves behind. Both `machine.json` and a
+ * shard's `project.json` publish by linking a private temp file into place and unlinking it, so a writer that dies in
+ * between leaves that file, and the later writer that finds the canonical file never looked at it. Only the exact
+ * pattern beside an existing canonical `file` is removed: the canonical file, a live writer's temp file and every
+ * other name stay. Callers reach this on the found path of their own `read()`, so the canonical file already holds
+ * the valid record and this never runs while the identity is being decided. A pid that no longer runs is gone; a live
+ * one can be a reused pid, and the age bound answers for that. Returns how many files it retired.
+ *
+ * `src/memory/shard.ts` reaches this through `require()` typed by the signature alone: a static import would join the
+ * hook's eager closure (#729), and a `typeof import` of this module reads as a lazy import to test/coexistence.test.ts.
+ */
+export function retireAbandonedTempFiles(file: string, options: RetireTempFilesOptions = {}): number {
+  const limit = options.limit ?? TEMP_SCAN_LIMIT;
+  if (limit <= 0) return 0;
+  try { if (!lstatSync(file).isFile()) return 0; } catch { return 0; }
+  const dir = dirname(file), now = options.now ?? Date.now(), maxAgeMs = options.maxAgeMs ?? TEMP_MAX_AGE_MS;
+  const isLive = options.isLive ?? ((pid: number) => processLiveness(pid) === "live");
+  const owned = (stat: Stats): boolean => {
+    const uid = process.getuid?.();
+    return !stat.isSymbolicLink() && stat.isFile() && (uid === undefined || stat.uid === uid);
+  };
+  const temp = new RegExp(`^${basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.([0-9]+)\\.([0-9a-f]{8})\\.tmp$`);
+  let handle: Dir;
+  try { handle = opendirSync(dir); } catch { return 0; }
+  let retired = 0, seen = 0;
+  try {
+    for (;;) {
+      if (seen >= limit) break;
+      const entry = handle.readSync();
+      if (!entry) break;
+      seen++;
+      const match = temp.exec(entry.name);
+      if (!match) continue;
+      const path = join(dir, entry.name);
+      let stat: Stats;
+      try { stat = lstatSync(path); } catch { continue; }
+      if (!owned(stat)) continue;
+      if (isLive(Number(match[1])) && now - stat.mtimeMs < maxAgeMs) continue;
+      try { rmSync(path, { force: true }); retired++; } catch { /* another sweep retired it first */ }
+    }
+  } catch { /* an unreadable entry ends the sweep with what it retired so far */ }
+  finally { try { handle.closeSync(); } catch { /* already closed */ } }
+  return retired;
+}
+
 /** Random per `~/.agenthub`, with a person-given label; created on first use. */
 export function machineId(dir: string): Machine {
   const file = join(dir, "machine.json");
@@ -14,7 +75,7 @@ export function machineId(dir: string): Machine {
     return undefined;
   };
   const found = read();
-  if (found) return found;
+  if (found) { retireAbandonedTempFiles(file); return found; }
   // Hubs of several projects can start at once on a fresh home: each writes its own temp file and links it into place,
   // which fails if another got there first; then everyone reads the one identity that won.
   const id = randomBytes(8).toString("hex");
@@ -28,4 +89,3 @@ export function machineId(dir: string): Machine {
   if (!won) throw new Error(`${file} holds no valid machine id; remove it and a new one is made`);
   return won;
 }
-
