@@ -155,19 +155,34 @@ export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home
   const final = timed ? { ...row, ...fields, captureRowsAfter: rows.length, captureUnreadable: undefined } : { ...row, ...fields };
   recovered.add(final);
   effective.set(row, final);
+  log("queued-recovery-state", { label, paths: final.home, rows: final.rows.length, pending: final.spoolAfter });
 }
 
-function comparableAfterRecovery(ref: Call, native: Call) {
-  if (!recovered.has(ref) && !recovered.has(native)) return false;
+const hookProjectPaths = new Set(["hook-project", "hook-project/<hex64>.json"]);
+
+function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
+  const refRecovered = recovered.has(ref), nativeRecovered = recovered.has(native);
+  if (!refRecovered && !nativeRecovered) return false;
+  const differing: string[] = [];
+  if (!valid) differing.push("native correctness");
   if (ref.outcome !== "complete" || !cleanMetric(ref.metric) || ref.exit !== 0 || ref.signal !== null ||
-      ref.hookRuntime !== undefined || ref.event !== native.event || ref.run !== native.run || ref.spoolAfter !== 0 ||
-      ref.ownRow !== "exactly-one" || JSON.stringify(ref.rows) !== JSON.stringify(native.rows) ||
-      JSON.stringify(ref.home) !== JSON.stringify(native.home)) return false;
-  if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache || ref.captureUnreadable?.length)) return false;
+      ref.hookRuntime !== undefined || ref.event !== native.event || ref.run !== native.run ||
+      ref.spoolAfter !== 0 || ref.ownRow !== "exactly-one") differing.push("reference correctness");
+  if (JSON.stringify(ref.rows) !== JSON.stringify(native.rows)) differing.push("capture rows");
+  const refPaths = ref.home ?? [], nativePaths = native.home ?? [];
+  // Replay commits the row without publishing the hook's derived project cache.
+  const withoutAbsentCache = (paths: string[], other: string[], otherRecovered: boolean) =>
+    paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
+  if (!ref.home || !native.home || JSON.stringify(withoutAbsentCache(refPaths, nativePaths, nativeRecovered)) !==
+      JSON.stringify(withoutAbsentCache(nativePaths, refPaths, refRecovered))) differing.push("home paths");
+  if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache ||
+      ref.captureUnreadable?.length)) differing.push("reference cache state");
   const output = "masked" in ref ? ref.masked : ref;
-  if (output.stdout !== "" || output.stderr !== "") return false;
+  if (output.stdout !== "" || output.stderr !== "") differing.push("reference output");
   const metric = (s: string) => JSON.stringify(JSON.parse(s).filter(([key]: [string]) => key !== "drained" && key !== "rssSources"));
-  return metric(ref.metric!) === metric(native.metric!);
+  if (!cleanMetric(ref.metric) || !cleanMetric(native.metric) || metric(ref.metric!) !== metric(native.metric!)) differing.push("metric");
+  log("queued-recovery-comparison", { event: native.event, run: native.run, cache: "cache" in native ? native.cache : "seeded", differing });
+  return differing.length === 0;
 }
 
 function validNative(row: Call) {
@@ -199,7 +214,7 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
   ref = effective.get(ref) ?? ref;
   native = effective.get(native) ?? native;
   const valid = validNative(native) && (!("cache" in native) || !("run" in verdict) || native.run === verdict.run);
-  if (valid && comparableAfterRecovery(ref, native)) return { side: "recovered", reason: "queued-capture-verified", excepted: true };
+  if (comparableAfterRecovery(ref, native, valid === true)) return { side: "recovered", reason: "queued-capture-verified", excepted: true };
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
     && pendingMatch(ref, native);

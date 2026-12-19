@@ -143,9 +143,15 @@ test("#1076 AC2 under option A warns only after a seeded attempt saves its queue
     };
     expect(() => judge(native)).toThrow("Compiled hook correctness failed");
     await recoverCall(native, f, true, process.env.HOME, warnings);
-    reference.home = homePaths(f.base);
+    const recoveredPaths = homePaths(f.base);
+    reference.home = [...recoveredPaths, "hook-project", "hook-project/<hex64>.json"].sort();
     expect(() => judge(native)).not.toThrow();
     expect(warnings).toEqual(["compiled PreToolUse seeded -1: 1 queued capture recovered exactly once after a 120.80 ms call"]);
+    reference.home = [...reference.home, "hook-project/unrelated.json"].sort();
+    expect(() => judge(native)).toThrow("Compiled hook correctness failed");
+    reference.home = recoveredPaths;
+    reference.rows = seed;
+    expect(() => judge(native)).toThrow("Compiled hook correctness failed");
     expect(() => judge({ ...native, metric: '[["abandonedChildren",1]]' })).toThrow("Compiled hook correctness failed");
   } finally { f.close(); }
 });
