@@ -9,13 +9,21 @@
  *
  * --startup-gap explains why one `bun --smol` start measured 4 ms in #694 and about 36-42 ms in #694 T1.
  * --inventory lists every launch command `amem setup` writes per host and whether it carries --smol.
+ * --hook-exec runs one cell set on a hook launch argv of its own (a JSON array, `hook <event>` appended), with
+ * --hook-env (a JSON object) and --label: #1068 times a compiled hook beside the installed command line. A compiled
+ * executable takes no BUN_OPTIONS preload, so a --hook-exec cell carries no stage marks and no transpiler-cache
+ * assertion; it reports the outer wall p50/p95, the hook's own peak RSS from its metrics row and whether each call
+ * drained its capture. One warmup sweep per event and cache state precedes the timed runs; point --hook-env at a
+ * BUN_RUNTIME_TRANSPILER_CACHE_PATH and that sweep warms it for a JIT arm. A call whose write-open was contended
+ * spools and exits before the schema exists, so it is reported as a pending spool with 0 capture rows readable,
+ * never as a failed run.
  * No product code changes; nothing here runs on a capture path.
  * ponytail: marks are wall-clock points in one process; overlapping async stages are reported as intervals, not
  * exclusive slices, so shares can sum above 100%. Upgrade: a per-stage exclusive-time sampler if ranking needs it.
  */
 import { deepStrictEqual } from "node:assert";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
@@ -76,18 +84,45 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles: number; captureRowsBefore: 0; captureRowsAfter?: number; stdout?: string; spoolAfter?: number; exit: number | null; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; spoolAfter?: number; exit: number | null; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
-function captureRowsInFixture(base: string): number {
-  if (!existsSync(base)) return 0;
-  let count = 0;
-  for (const path of readdirSync(base, { recursive: true, encoding: "utf8" })) {
-    if (!/(?:^|[\\/])capture\.db$/.test(path)) continue;
-    const db = new Database(join(base, path), { readonly: true });
-    try { count += (db.query("SELECT count(*) AS count FROM rows").get() as { count: number }).count; }
-    finally { db.close(); }
+/** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
+export interface HookLaunch { argv: readonly string[]; env?: Record<string, string>; label?: string }
+
+/** Rows this fixture's capture files hold; a file the reader cannot see rows in is named instead of failing the run. */
+function captureRowsInFixture(base: string): { rows: number; unreadable: string[] } {
+  if (!existsSync(base)) return { rows: 0, unreadable: [] };
+  const files = readdirSync(base, { recursive: true, encoding: "utf8" }).filter(path => /(?:^|[\\/])capture\.db$/.test(path));
+  let rows = 0;
+  const unreadable: string[] = [];
+  for (const path of files) {
+    const count = rowsInCaptureFile(join(base, path));
+    if (count === undefined) unreadable.push(path);
+    else rows += count;
   }
-  return count;
+  return { rows, unreadable };
+}
+
+const captureCount = (db: Database): number => (db.query("SELECT count(*) AS count FROM rows").get() as { count: number }).count;
+
+/**
+ * A 0-byte file holds no rows: a contended write-open spools and exits before the schema exists, which is the hook's
+ * fail-open path, not a read error. A non-zero file can still hide its `rows` table in a live writer's WAL, so that
+ * one is retried briefly and then reported unreadable; neither state may fail the run, because the product permits
+ * both and the sample's spool count is what tells a spooled capture from a lost one.
+ */
+function rowsInCaptureFile(file: string): number | undefined {
+  if (statSync(file).size === 0) return 0;
+  const deadline = performance.now() + 1000;
+  for (;;) {
+    try {
+      const db = new Database(file, { readonly: true });
+      try { db.run("PRAGMA busy_timeout = 500"); return captureCount(db); }
+      finally { db.close(); }
+    } catch (error) { if (!/no such table/i.test(String(error))) return undefined; }
+    if (performance.now() >= deadline) return undefined;
+    Bun.sleepSync(25);
+  }
 }
 
 function cacheFileCount(path: string): number {
@@ -100,8 +135,18 @@ function assertWarmCache(actual: number, expected: number): void {
   }
 }
 
+/** The last `kind:"hook"` row the call itself wrote; peak RSS and the drain decision are recorded there. */
+function lastHookMetric(base: string): { rssMB?: number; rawRssMB?: number; drainSkipped?: boolean } | undefined {
+  const path = join(base, "metrics.jsonl");
+  if (!existsSync(path)) return undefined;
+  const rows = readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(line => { try { return JSON.parse(line) as Record<string, unknown>; } catch { return undefined; } });
+  const row = [...rows].reverse().find(entry => entry?.kind === "hook");
+  if (!row) return undefined;
+  return { rssMB: typeof row.rssMB === "number" ? row.rssMB : undefined, rawRssMB: typeof row.rawRssMB === "number" ? row.rawRssMB : undefined, drainSkipped: row.drainSkipped === true };
+}
+
 /** Runs one installed-form hook call and returns its marks relative to the parent's spawn. */
-function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string | undefined, trace: string, failure: string, transpilerCache: string, expectedCacheFiles?: number): CallSample {
+function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEvent, cache: "miss" | "hit", run: number, preload: string | undefined, trace: string, failure: string, transpilerCache: string, expectedCacheFiles?: number, launch?: HookLaunch): CallSample {
   const cwdEntries = readdirSync(f.cwd).length;
   const spool = readHookSpoolStatus(f.base);
   const spoolBefore = { active: spool.active.files, reserve: spool.reserve.files };
@@ -116,22 +161,29 @@ function runCall(root: string, f: ReturnType<typeof hookFixture>, event: CallEve
   if (expectedCacheFiles !== undefined) assertWarmCache(transpilerFiles, expectedCacheFiles);
   writeFileSync(trace, "", { mode: 0o600 });
   const payload = { session_id: `calls-${run}`, hook_event_name: event, cwd: f.cwd, prompt: `call ${run}`, tool_name: "Bash", tool_input: { command: `echo ${run}` }, tool_response: { stdout: "ok" } };
+  const argv = launch ? [...launch.argv, "hook", event] : [process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event];
+  const env = launch
+    ? { ...f.env, ...launch.env }
+    : { ...f.env, ...(preload ? { BUN_OPTIONS: `--preload=${preload}` } : {}), BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache };
   const started = performance.timeOrigin + performance.now();
-  const result = Bun.spawnSync([process.execPath, "--smol", join(root, "bin/amem.js"), "hook", event], { cwd: f.cwd, env: { ...f.env, ...(preload ? { BUN_OPTIONS: `--preload=${preload}` } : {}), BUN_RUNTIME_TRANSPILER_CACHE_PATH: transpilerCache },
+  const result = Bun.spawnSync(argv, { cwd: f.cwd, env,
     stdin: Buffer.from(JSON.stringify(payload)), stdout: "pipe", stderr: "pipe", timeout: 10000 });
   const wallMs = performance.timeOrigin + performance.now() - started;
   const anchorFailure = readFileSync(failure, "utf8").trim();
   if (anchorFailure) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: preload anchor failed: ${anchorFailure}`);
-  if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${root}/bin/amem.js hook ${event} runs from that root and rerun`);
-  const marks = readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
-    .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 }));
+  if (result.exitCode !== 0) throw new Error(`measure-hook-calls ${event} ${cache} run ${run}: exit ${result.exitCode} signal ${result.signalCode ?? "none"}, stderr: ${stderrExcerpt(result.stderr.toString())}; check that ${argv.join(" ")} runs from that root and rerun`);
+  const marks = preload ? readFileSync(trace, "utf8").trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { child: boolean; stage: string; at: number; id?: number; outcome?: string })
+    .map(row => ({ child: row.child, stage: row.stage, id: row.id, outcome: row.outcome, ms: Math.round((row.at - started) * 100) / 100 })) : [];
   if (expectedCacheFiles !== undefined) assertWarmCache(cacheFileCount(transpilerCache), expectedCacheFiles);
   const sample: CallSample = { event, cache, wallMs, spoolBefore, cwdEntries, transpilerFiles, captureRowsBefore: 0, exit: result.exitCode, marks };
+  if (launch) Object.assign(sample, lastHookMetric(f.base));
   if (!preload && run >= 0) {
     const after = readHookSpoolStatus(f.base);
     if (!after.complete) throw new Error("The post-call spool inventory is incomplete; inspect the benchmark fixture and rerun.");
     sample.spoolAfter = after.active.files + after.reserve.files;
-    sample.captureRowsAfter = captureRowsInFixture(f.base);
+    const capture = captureRowsInFixture(f.base);
+    sample.captureRowsAfter = capture.rows;
+    if (capture.unreadable.length) sample.captureUnreadable = capture.unreadable;
     sample.stdout = result.stdout.toString();
   }
   return sample;
@@ -215,8 +267,10 @@ function unattributedWall(sample: CallSample): number {
 }
 
 const p50 = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? Math.round(((s[(s.length - 1) >> 1]! + s[s.length >> 1]!) / 2) * 100) / 100 : undefined; };
+/** Nearest-rank p95: the smallest observed value at or above 95% of the series. */
+const p95 = (xs: number[]) => { const s = [...xs].sort((a, b) => a - b); return s.length ? Math.round(s[Math.max(0, Math.ceil(s.length * 0.95) - 1)]! * 100) / 100 : undefined; };
 
-export function summarize(samples: CallSample[]) {
+export function summarize(samples: CallSample[], launch?: HookLaunch) {
   const outer = p50(samples.map(s => s.wallMs))!;
   const unattributedP50 = p50(samples.map(unattributedWall))!;
   const workerOutcomes = { exited: 0, killed: 0, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 };
@@ -239,7 +293,14 @@ export function summarize(samples: CallSample[]) {
   });
   const ranked = stages.filter(s => s.share !== undefined && s.ran === `${samples.length}/${samples.length}`).sort((a, b) => b.share! - a.share!);
   ranked.forEach((s, i) => Object.assign(s, { rank: i + 1 }));
-  return { event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, spoolBefore: samples[0]!.spoolBefore, captureRowsBefore: 0, transpilerFiles: samples[0]!.transpilerFiles, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length, stages,
+  return { ...(launch ? { label: launch.label, hookExec: launch.argv } : {}), event: samples[0]!.event, cache: samples[0]!.cache, runs: samples.length, outerWallP50: outer, outerWallP95: p95(samples.map(s => s.wallMs)), spoolBefore: samples[0]!.spoolBefore, captureRowsBefore: 0, transpilerFiles: samples[0]!.transpilerFiles, cwdEntries: [...new Set(samples.map(s => s.cwdEntries))], workerOutcomes, cacheHitsObserved: samples.filter(s => first(s, "project-cache-hit") !== undefined).length,
+    rssP50: p50(samples.flatMap(s => s.rssMB === undefined ? [] : [s.rssMB])), rssP95: p95(samples.flatMap(s => s.rssMB === undefined ? [] : [s.rssMB])),
+    rawRssP50: p50(samples.flatMap(s => s.rawRssMB === undefined ? [] : [s.rawRssMB])), rawRssP95: p95(samples.flatMap(s => s.rawRssMB === undefined ? [] : [s.rawRssMB])),
+    rssObserved: `${samples.filter(s => s.rssMB !== undefined).length}/${samples.length}`,
+    drained: samples.filter(s => (s.captureRowsAfter ?? 0) > 0 && (s.spoolAfter ?? 1) === 0).length,
+    pending: samples.filter(s => s.spoolAfter !== undefined && s.spoolAfter !== 0).length,
+    captureUnreadable: samples.filter(s => s.captureUnreadable !== undefined).length,
+    drainSkipped: samples.filter(s => s.drainSkipped === true).length, stages,
     unattributedP50, unattributedShare: Math.round(unattributedP50 / outer * 1000) / 10,
     quarterStages: ranked.filter(s => s.share! >= 25).map(s => s.stage) };
 }
@@ -287,6 +348,7 @@ function selfCheck(): void {
   deepStrictEqual([nativeCommandKind(["git"]), nativeCommandKind([...supervisor, "/usr/bin/git"]),
     nativeCommandKind([...supervisor, "/bin/ps"])], ["git", "git", "native"]);
   const stages = callStages(sample);
+  deepStrictEqual([p50([1, 2, 3, 4]), p95([1, 2, 3, 4]), p95(Array.from({ length: 20 }, (_, i) => i + 1))], [2.5, 4, 19]);
   deepStrictEqual([stages["project git spawns (count)"], stages["project git spawns (ms)"],
     stages["other native spawns (count)"], stages["other native spawns (ms)"]], [2, 4, 1, 3]);
   deepStrictEqual(summarize([sample]).workerOutcomes, { exited: 1, killed: 1, signaled: 0, unreaped: 0, deadline: 0, captureConfirmed: 0 });
@@ -321,7 +383,7 @@ resolveHookProject({ cwd, base, scope: hookCaptureScope(cwd, base), timeRemainin
   }
 }
 
-export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false) {
+export function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
@@ -337,21 +399,27 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
       try {
         if (workerStages) fixture.env.HOME = workerHome;
         if (cache === "hit") warmProjectCache(root, fixture, transpilerCache);
-        return runCall(root, fixture, event, cache, run, instrumented ? preload : undefined, trace, failure, transpilerCache, expected);
+        return runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, transpilerCache, expected, launch);
       } finally { fixture.close(); }
     };
-    let expectedCacheFiles = 0;
-    for (let sweep = 0; sweep < 5; sweep++) {
-      const before = cacheFileCount(transpilerCache);
-      for (const event of events) {
-        sample(event, "miss", -1);
-        sample(event, "hit", -1);
-        if (workerStages) { sample(event, "miss", -1, undefined, false); sample(event, "hit", -1, undefined, false); }
-      }
-      expectedCacheFiles = cacheFileCount(transpilerCache);
-      if (expectedCacheFiles > 0 && expectedCacheFiles === before) break;
-      if (sweep === 4) {
-        throw new Error(`Bun transpiler cache did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check the cache path and preload, then rerun.`);
+    let expectedCacheFiles: number | undefined = 0;
+    if (launch) {
+      // A compiled launch has no transpiler cache to stabilize; one sweep still warms OS caches and any cache path the arm sets.
+      for (const event of events) for (const cache of ["miss", "hit"] as const) sample(event, cache, -1);
+      expectedCacheFiles = undefined;
+    } else {
+      for (let sweep = 0; sweep < 5; sweep++) {
+        const before = cacheFileCount(transpilerCache);
+        for (const event of events) {
+          sample(event, "miss", -1);
+          sample(event, "hit", -1);
+          if (workerStages) { sample(event, "miss", -1, undefined, false); sample(event, "hit", -1, undefined, false); }
+        }
+        expectedCacheFiles = cacheFileCount(transpilerCache);
+        if (expectedCacheFiles > 0 && expectedCacheFiles === before) break;
+        if (sweep === 4) {
+          throw new Error(`Bun transpiler cache did not stabilize after five warmup sweeps (found ${expectedCacheFiles} files); check the cache path and preload, then rerun.`);
+        }
       }
     }
     const out = [];
@@ -362,7 +430,7 @@ export function measureCalls(root: string, runs: number, events: readonly CallEv
         samples.push(sample(event, cache, run, expectedCacheFiles));
         if (workerStages && run % 2 === 0) control.push(sample(event, cache, run, expectedCacheFiles, false));
       }
-      out.push({ summary: summarize(samples), samples, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
+      out.push({ summary: summarize(samples, launch), samples, ...(workerStages ? { worker: summarizeWorker(samples, control), control } : {}) });
     }
     return out;
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -419,7 +487,8 @@ export async function launchInventory() {
 }
 
 if (import.meta.main) {
-  const usage = "use --runs <positive integer>, --root <package root>, --events <comma-separated subset of " + callEvents.join(",") + "> and rerun";
+  const usage = "use --runs <positive integer>, --root <package root>, --events <comma-separated subset of " + callEvents.join(",")
+    + ">, or --hook-exec <JSON array> with --hook-env <JSON object> and --label <name>, and rerun";
   const arg = (name: string) => {
     const i = process.argv.indexOf(name);
     if (i < 0) return undefined;
@@ -432,6 +501,33 @@ if (import.meta.main) {
   const rootArg = arg("--root"), eventsArg = arg("--events");
   const root = resolve(rootArg ?? resolve(import.meta.dir, ".."));
   const workerStages = process.argv.includes("--worker-stages");
+  const hookExecArg = arg("--hook-exec"), hookEnvArg = arg("--hook-env"), label = arg("--label");
+  let hookLaunch: HookLaunch | undefined;
+  if (hookExecArg !== undefined) {
+    let parsed: unknown; try { parsed = JSON.parse(hookExecArg); } catch { parsed = undefined; }
+    if (!Array.isArray(parsed) || !parsed.length || parsed.some(part => typeof part !== "string" || !part)) {
+      console.error(`measure-hook-calls: --hook-exec ${hookExecArg} is not a non-empty JSON array of strings; ${usage}`); process.exit(2);
+    }
+    const argv = parsed as string[];
+    try { accessSync(argv[0]!, constants.X_OK); } catch {
+      console.error(`measure-hook-calls: --hook-exec program ${argv[0]} is not an executable file; build the stage arm first and rerun`); process.exit(2);
+    }
+    let env: Record<string, string> | undefined;
+    if (hookEnvArg !== undefined) {
+      let values: unknown; try { values = JSON.parse(hookEnvArg); } catch { values = undefined; }
+      if (!values || typeof values !== "object" || Array.isArray(values) || Object.values(values).some(value => typeof value !== "string")) {
+        console.error(`measure-hook-calls: --hook-env ${hookEnvArg} is not a JSON object of string values; ${usage}`); process.exit(2);
+      }
+      env = values as Record<string, string>;
+    }
+    hookLaunch = { argv, ...(env ? { env } : {}), ...(label ? { label } : {}) };
+    if (workerStages) {
+      console.error("measure-hook-calls: --hook-exec cannot be combined with --worker-stages, because the worker stage marks need the BUN_OPTIONS preload a compiled executable cannot take; rerun with one of them");
+      process.exit(2);
+    }
+  } else if (hookEnvArg !== undefined || label !== undefined) {
+    console.error(`measure-hook-calls: --hook-env and --label apply only to a --hook-exec cell; add --hook-exec and rerun`); process.exit(2);
+  }
   const events = (eventsArg?.split(",") ?? (workerStages ? callEvents.slice(0, 3) : callEvents)) as CallEvent[];
   const unknownEvents = events.filter(event => !callEvents.includes(event));
   if (unknownEvents.length) { console.error(`measure-hook-calls: unknown --events ${unknownEvents.join(",")}; use a comma-separated subset of ${callEvents.join(",")} and rerun`); process.exit(2); }
@@ -441,8 +537,8 @@ if (import.meta.main) {
   selfCheck();
   // The fixture cwd lives under os.tmpdir(); Bun's start scales with that directory (see --startup-gap), so record it.
   let tmpEntries: number | undefined; try { tmpEntries = readdirSync(tmpdir()).length; } catch { /* reported as unknown */ }
-  console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform }));
-  for (const row of measureCalls(root, runs, events, workerStages)) {
+  console.log(JSON.stringify({ tmpdir: tmpdir(), tmpdirEntries: tmpEntries ?? null, launchCwdEntries: readdirSync(process.cwd()).length, bun: Bun.version, platform: process.platform, ...(hookLaunch ? { label: hookLaunch.label ?? null, hookExec: hookLaunch.argv, hookEnv: Object.keys(hookLaunch.env ?? {}) } : {}) }));
+  for (const row of measureCalls(root, runs, events, workerStages, hookLaunch)) {
     for (const sample of row.samples) console.log(JSON.stringify({ kind: "sample", ...sample }));
     console.log(JSON.stringify({ kind: "summary", ...row.summary }));
     if (row.worker && row.control) {
