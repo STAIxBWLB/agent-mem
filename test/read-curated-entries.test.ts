@@ -1590,3 +1590,41 @@ test("#1067: a store past the ceiling when the read starts keeps reading bounded
   expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
   expect(readUnchanged(f.base, () => curatedCount(f.base, f.project))).toBeNull();
 }, 60000);
+
+/**
+ * #1069: the count answers from one bounded read of the imported legacy checkpoints. Eight thousand rows are recorded so an
+ * unbounded read is twice the 4,096-row ceiling: the count reads bounded either way, so the case pins what that answer cost,
+ * the rows the reader's own selects handed back, never a duration.
+ */
+test("#1069: the count loads the legacy checkpoints once, 4,097 rows and no more", async () => {
+  const f = await shardHome((store, project) => {
+    store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", text: "#1069 checkpoints", peer: "person", source: "person", about: [] });
+  });
+  const shard = resolveShardProfile(f.base, { project: f.project });
+  const db = new Database(join(shard.dir, indexFileName(false)));
+  try {
+    const insert = db.query("INSERT INTO generation_segments(source,path,offset,hash) VALUES ('legacy-local',?,0,?)");
+    db.transaction(() => {
+      const recorded = (db.query("SELECT count(*) AS n FROM generation_segments WHERE source != 'generation'").get() as { n: number }).n;
+      for (let i = recorded; i < 8192; i++) insert.run("log/checkpoint-" + i + ".jsonl", "0".repeat(64));
+    })();
+    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  } finally { db.close(); }
+  // Count what the reader's imported-checkpoint selects return, so a check that loads the whole table and a proof re-reading the
+  // ceiling cannot pass for the one bounded read. Only those selects are wrapped; every other statement is handed back untouched.
+  const realQuery = Database.prototype.query;
+  let loaded = 0, selects = 0;
+  const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string, ...params: unknown[]) {
+    const statement = (realQuery as (this: Database, ...args: unknown[]) => { all: (...args: unknown[]) => unknown[] }).call(this, sql, ...params);
+    if (sql.startsWith("SELECT source") && /FROM generation_segments/.test(sql)) {
+      const all = statement.all;
+      statement.all = (...args: unknown[]) => { const rows = all.call(statement, ...args); loaded += rows.length; selects++; return rows; };
+    }
+    return statement;
+  } as unknown as typeof realQuery);
+  try {
+    expect(readUnchanged(f.base, () => countProjectCuratedNotes(f.base, f.project))).toBe("bounded");
+  } finally { spy.mockRestore(); }
+  expect(loaded).toBe(4097);
+  expect(selects).toBe(1);
+}, 60000);
