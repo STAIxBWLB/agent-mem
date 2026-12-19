@@ -2,8 +2,10 @@ import { deepStrictEqual, ok, strictEqual } from "node:assert";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { applyHookSpoolReplay, planHookSpoolReplay } from "../src/hook-spool-replay.ts";
-import { readHookSpoolStatus } from "../src/hook-spool.ts";
+import { buildCaptureBriefCache } from "../src/brief-capture.ts";
+import { captureBriefNeedsRefresh } from "../src/brief-cache.ts";
+import { drainHookCaptures, readHookSpoolStatus } from "../src/hook-spool.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
@@ -116,13 +118,26 @@ function cleanMetric(metric: string | undefined) {
 }
 
 export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number) {
-  const plan = await planHookSpoolReplay({ base: f.base });
-  strictEqual(plan.records.length, 1, "Expected one publication to recover: " + label);
-  const receipt = await applyHookSpoolReplay({ base: f.base, plan });
+  const pending = readHookSpoolStatus(f.base);
+  strictEqual(pending.complete && pending.active.files + pending.reserve.files, 1, "Expected one publication to recover: " + label);
+  // Use the ordinary worker drain, which can reclaim the timed worker's owned spool name.
+  const { base, project, cwd } = f;
+  const store = new CaptureStore({ memoryDir: base, project, cwd, busyTimeoutMs: 0 });
+  let drained: Awaited<ReturnType<typeof drainHookCaptures>>;
+  try {
+    let committed = false;
+    drained = await drainHookCaptures({ base, project, cwd }, (input, _receipt, appendOptions) => {
+      const appended = store.append(input, appendOptions);
+      committed ||= "id" in appended;
+      return appended;
+    });
+    if (captureBriefNeedsRefresh(store, 0, committed))
+      buildCaptureBriefCache(store, { base, project, cwd, builtThrough: store.briefCommitId });
+  } finally { store.close(); }
   const rows = (await captureRows(f)).map(comparableRow).sort();
   const spool = readHookSpoolStatus(f.base);
   const remaining = spool.complete ? spool.active.files + spool.reserve.files : -1;
-  log("queued-recovery", { label, applied: receipt.applied, retained: receipt.retained, rows: rows.length, pending: remaining, wallMs });
+  log("queued-recovery", { label, captured: drained.captured.length, blocked: drained.blocked, rows: rows.length, pending: remaining, wallMs });
   requireRecoveredRows(rows, expected, remaining);
   deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] }, "Recovery left additional or unreadable capture rows");
   warnings.push(`${label}: 1 queued capture recovered exactly once after a ${wallMs.toFixed(2)} ms call`);

@@ -1,7 +1,7 @@
 import { hookFixture } from "./fakes/hooks-fixture.ts";
-import { stageHookCapture } from "../src/hook-spool.ts";
+import { readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
@@ -111,7 +111,11 @@ test("#1076 recovery saves the queued fixture once and rejects a missing expecte
       { base: f.base, cwd: f.cwd });
     const expected = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 42\nqueued event" });
-    expect(await queue()).toBeDefined();
+    const staged = await queue();
+    expect(staged).toBeDefined();
+    const file = join(f.base, "hook-spool", staged!.name);
+    renameSync(file, file + ".draining-" + "a".repeat(24));
+    expect(readHookSpoolStatus(f.base).claimed).toBe(1);
     const rows = await replayQueued(f, [...seed, expected], "fixture", 116.32);
     expect(rows).toContain(expected);
     expect(await queue()).toBeDefined();
