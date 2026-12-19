@@ -1,8 +1,9 @@
 #!/usr/bin/env -S bun --smol
 // Plain JavaScript: refuse Node before it can load TypeScript or bun:sqlite.
-const version = /^(\d+)\.(\d+)\.(\d+)/.exec(process.versions.bun ?? "");
-if (!version || Number(version[1]) < 1 || (Number(version[1]) === 1 && (Number(version[2]) < 4 || (Number(version[2]) === 4 && Number(version[3]) < 2)))) {
-  console.error("amem: Bun >=1.4.2 is required. Install Bun: https://bun.sh");
+// A 1.5.0 prerelease (1.5.0-canary.1) orders below 1.5.0; build metadata (1.5.0+abc) does not.
+const version = /^(\d+)\.(\d+)\.(\d+)(-)?/.exec(process.versions.bun ?? "");
+if (!version || Number(version[1]) < 1 || (Number(version[1]) === 1 && (Number(version[2]) < 5 || (Number(version[2]) === 5 && Number(version[3]) === 0 && version[4] === "-")))) {
+  console.error("amem: Bun >=1.5.0 is required. Install Bun: https://bun.sh");
   process.exit(1);
 }
 const args = process.argv.slice(2);

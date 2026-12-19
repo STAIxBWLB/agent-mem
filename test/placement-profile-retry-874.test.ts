@@ -4,12 +4,11 @@ import { join } from "node:path";
 import { canonicalJSON } from "../src/memory/generation.ts";
 import { REALM_EXTENSION_LOG } from "../src/memory/sync-placement-realm-extension-storage.ts";
 import * as history from "../src/memory/sync-placement-writer-history.ts";
-import { SharedWriterRevisionError } from "../src/memory/sync-placement-writer-revision-format.ts";
 import { closeInventoryFixtures, inventoryFixture } from "./fakes/sync-placement-inventory.ts";
 
 // #874 (B): a sealed-profile read that straddles a renewal phase change retries a bounded number of times, only on `changed`.
 const real = { ...history };
-let script: (SharedWriterRevisionError["code"] | (() => void) | undefined)[] = [];
+let script: (InstanceType<typeof SharedWriterRevisionError>["code"] | (() => void) | undefined)[] = [];
 let calls = 0;
 mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
   ...real,
@@ -21,6 +20,9 @@ mock.module("../src/memory/sync-placement-writer-history.ts", () => ({
     return anchors;
   },
 }));
+// Bun 1.5 evaluates modules again per test file once a file mocks one. Take the error class from the same
+// module instance the source under test loads, so its instanceof check sees the scripted `changed` (#1065).
+const { SharedWriterRevisionError } = await import("../src/memory/sync-placement-writer-revision-format.ts");
 const { applyRealmAdmission } = await import("../src/memory/sync-placement-realm-admission.ts");
 const { resolveShardProfile } = await import("../src/memory/shard.ts");
 const { PROFILE_CHANGED_ATTEMPTS } = await import("../src/memory/sync-placement-realm-effective.ts");

@@ -4,13 +4,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const repository=resolve(import.meta.dir,".."),modules=join(repository,"node_modules");
-const compiler=join(modules,"typescript","bin","tsc"),hostTypes="bun-types-host-1-4-2",hostWrapper=join("@types","bun-host-1-4-2");
+const compiler=join(modules,"typescript","bin","tsc"),hostTypes="bun-types-host-1-5-0",hostWrapper=join("@types","bun-host-1-5-0");
 /** Compiler subprocess only: importing the public package is a generated typecheck, never runtime evaluation. */
 function compileHost(install:string){
   const alias=JSON.parse(readFileSync(join(modules,hostTypes,"package.json"),"utf8")) as {name?:string;version?:string};
-  expect(alias.name).toBe("bun-types");expect(alias.version).toBe("1.4.2");
+  expect(alias.name).toBe("bun-types");expect(alias.version).toBe("1.5.0");
   const wrapper=JSON.parse(readFileSync(join(modules,hostWrapper,"package.json"),"utf8")) as {name?:string;version?:string};
-  expect(wrapper.name).toBe("@types/bun");expect(wrapper.version).toBe("1.4.2");
+  expect(wrapper.name).toBe("@types/bun");expect(wrapper.version).toBe("1.5.0");
   const root=mkdtempSync(join(tmpdir(),"amem-strict-host-"));
   try{
     const project=join(root,"host"),home=join(root,"home"),temp=join(root,"tmp");
@@ -26,9 +26,11 @@ function compileHost(install:string){
     writeFileSync(join(project,"entry.ts"),`import * as memory from "@staix/agent-mem";
 export const publicStore = memory.MemoryStore;
 // Witness the actual object-call overload, not the last signature of a possibly merged overloaded function.
+// #1065: from bun-types 1.5.0 an object argument returns plain string, so undefined must be refused here.
 function objectWriter() { return Bun.TOML.stringify({ setup_value: 1 }); }
-const tomlCanBeUndefined: ReturnType<typeof objectWriter> = undefined;
-void tomlCanBeUndefined;
+// @ts-expect-error the object-call overload no longer includes undefined
+const tomlCannotBeUndefined: ReturnType<typeof objectWriter> = undefined;
+void tomlCannotBeUndefined;
 `,{mode:0o600});
     writeFileSync(join(project,"tsconfig.json"),JSON.stringify({compilerOptions:{
       target:"ESNext",module:"Preserve",moduleResolution:"bundler",lib:["ESNext"],strict:true,noUncheckedIndexedAccess:true,noEmit:true,
@@ -45,18 +47,16 @@ void tomlCanBeUndefined;
   }finally{rmSync(root,{recursive:true,force:true});}
 }
 
-test("published0.22.0 reproduces exactly the two setup TOML errors in an independent strict Bun1.4.2 host",()=>{
+// #1065: the two setup TOML errors of published 0.22.0 came from the Bun 1.4.x object-call type (string | undefined).
+// Under the 1.5.0 floor host the same package compiles clean, so the witness now pins that the floor removed them.
+test("published0.22.0 compiles clean in an independent strict Bun1.5.0 host",()=>{
   const install=join(modules,"@staix","agent-mem-v0220"),pkg=JSON.parse(readFileSync(join(install,"package.json"),"utf8")) as {name?:string;version?:string};
   expect(pkg.name).toBe("@staix/agent-mem");expect(pkg.version).toBe("0.22.0");
-  const result=compileHost(install);expect(result.signalCode,result.output).toBeFalsy();expect(result.exitCode,result.output).not.toBe(0);
-  const codes=[...result.output.matchAll(/error TS(\d+):/g)].map(match=>match[1]);expect(codes,result.output).toEqual(["2322","2322"]);
-  const lines=[...result.output.matchAll(/setup-toml\.ts\((\d+),\d+\): error TS2322:/g)].map(match=>Number(match[1])).sort((a,b)=>a-b);
-  expect(lines,result.output).toEqual([40,258]);
-  expect(result.output).toContain("Type 'string | undefined' is not assignable to type 'string'.");
-  expect(result.output).not.toMatch(/entry\.ts\(\d+,\d+\): error/);
+  const result=compileHost(install);expect(result.signalCode,result.output).toBeFalsy();expect(result.exitCode,result.output).toBe(0);
+  expect(result.output).toBe("");
 },60_000);
 
-test("current shipped TypeScript compiles through the public package import in an independent strict Bun1.4.2 host",()=>{
+test("current shipped TypeScript compiles through the public package import in an independent strict Bun1.5.0 host",()=>{
   const result=compileHost(repository);expect(result.signalCode,result.output).toBeFalsy();expect(result.exitCode,result.output).toBe(0);
   expect(result.output).toBe("");
 },60_000);

@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Changed
+
+- amem now requires Bun 1.5.0 or later for the CLI, `amem mcp`, the Claude plugin and Suite installs, and the launcher refuses any 1.4.x runtime with that message. Refs #1065.
+
 ### Fixed
 
 - `amem alias compare` reports a key whose store crosses the 4,096 directory-entry ceiling during the read, as a writer's entry lands after the opening walk proved it under and before the closing walk, as `unavailable` with the ordinary wait-or-rebuild advice instead of `bounded`; a store already over the ceiling when the read starts, or a legacy proof meeting it, still reads `bounded`. Refs #1067.
