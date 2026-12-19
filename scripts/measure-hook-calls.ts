@@ -44,7 +44,7 @@ import { readHookSpoolStatus } from "../src/hook-spool.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { instrument, instrumentedFiles, nativeCommandKind } from "./hook-call-marks.ts";
-import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, hookProgress, comparableMetric, comparableRow, homePaths, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
+import { transpilerCacheFiles, callOutcome, ownRowOf, captureRows, descriptorFixture, hookProgress, comparableMetric, comparableRow, homePaths, reapProof, type ReapProof, maskVolatile, skipRecorded, type CallOutcome } from "./measure-hook-aot.ts";
 
 export const callEvents = ["PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"] as const;
 type CallEvent = typeof callEvents[number];
@@ -100,7 +100,7 @@ function stderrExcerpt(diagnostic: string): string {
   return (errorAt < 0 ? diagnostic.slice(-400) : diagnostic.slice(errorAt, errorAt + 400)).trim() || "(empty)";
 }
 
-export interface CallSample { hookRuntime?: string; handlerMs?: number; run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
+export interface CallSample { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; run?: number; projectCache?: "miss" | "hit"; event: CallEvent; cache: "miss" | "hit"; wallMs: number; spoolBefore: { active: number; reserve: number }; cwdEntries: number; transpilerFiles?: number; captureRowsBefore: 0; captureRowsAfter?: number; captureUnreadable?: string[]; stdout?: string; stderr?: string; home?: string[]; rows?: string[]; ownRow?: string; metric?: string; spoolAfter?: number; outcome?: CallOutcome; exit: number | null; signal?: string | number | null; failure?: string; rssMB?: number; rawRssMB?: number; drainSkipped?: boolean; marks: { child: boolean; stage: string; ms: number; id?: number; outcome?: string }[] }
 
 /** A hook launch argv measured as its own arm; a compiled executable cannot take the BUN_OPTIONS preload. */
 // preparedHome is private to the packed-install test. The CLI cannot supply a fixture HOME.
@@ -209,12 +209,14 @@ async function runCall(root: string, f: ReturnType<typeof hookFixture>, event: C
   const hookRow = lastHookRow(f.base);
   if (hookRow) {
     sample.metric = comparableMetric(hookRow);
+    sample.reap = reapProof(hookRow);
     if (typeof hookRow.hookRuntime === "string") sample.hookRuntime = hookRow.hookRuntime;
     if (typeof hookRow.wallMs === "number") sample.handlerMs = hookRow.wallMs;
     Object.assign(sample, hookProgress(hookRow), { rssMB: typeof hookRow.rssMB === "number" ? hookRow.rssMB : undefined, rawRssMB: typeof hookRow.rawRssMB === "number" ? hookRow.rawRssMB : undefined, drainSkipped: skipRecorded(hookRow) });
   }
   // Every compared cell is read after the clock stopped, so the evidence costs the timed call nothing.
-  if (run >= 0 || launch?.preparedHome) {
+  if (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1") {
+    sample.descriptor = descriptorFixture(f.base);
     const after = readHookSpoolStatus(f.base);
     if (after.complete) sample.spoolAfter = after.active.files + after.reserve.files;
     const capture = captureRowsInFixture(f.base);
@@ -590,7 +592,7 @@ function attributeStarts(root: string, dir: string, events: readonly CallEvent[]
  * @param onRow receives each series row as soon as it is taken, so a start that later fails leaves the calls before it.
  */
 export async function measureCalls(root: string, runs: number, events: readonly CallEvent[] = callEvents, workerStages = false, launch?: HookLaunch, onRow?: (row: Record<string, unknown>) => void,
-  afterSample?: (row: CallSample, fixture: ReturnType<typeof hookFixture>) => Promise<void>) {
+  afterSample?: (row: CallSample, fixture: ReturnType<typeof hookFixture>) => Promise<boolean | void>) {
   root = realPath(root);
   validateCallAnchors(root);
   const dir = mkdtempSync(join(tmpdir(), "amem-hook-calls-"));
@@ -608,16 +610,17 @@ export async function measureCalls(root: string, runs: number, events: readonly 
   try {
     const sample = async (event: CallEvent, cache: "miss" | "hit", run: number, expected?: number, instrumented = true) => {
       const fixture = hookFixture();
+      let retained = false;
       try {
         fixture.env.HOME = countedHome;
         fixture.env.XDG_CACHE_HOME = join(countedHome, ".cache");
         const projectCache = checkProjectCache(root, fixture, cache, launch);
         const result = await runCall(root, fixture, event, cache, run, launch || !instrumented ? undefined : preload, trace, failure, countedHome, expected, launch);
         result.projectCache = projectCache;
-        if (afterSample && (run >= 0 || launch?.preparedHome)) await afterSample(result, fixture);
+        if (afterSample && (run >= 0 || launch?.preparedHome || launch?.env?.AMEM_REAP_DIAGNOSTIC === "1")) retained = (await afterSample(result, fixture)) === true;
         if (run < 0 && launch?.preparedHome) onRow?.({ kind: "warmup", ...result });
         return result;
-      } finally { fixture.close(); }
+      } finally { if (!retained) fixture.close(); }
     };
     // One throwaway sweep per event and cache state warms every start this arm makes. The count it leaves is then fixed
     // for the series, so a call that compiles something new is reported instead of averaged into the p50.

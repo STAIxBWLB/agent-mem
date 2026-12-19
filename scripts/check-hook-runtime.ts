@@ -10,7 +10,7 @@ import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
-import { captureRows, compareCalls, deadlineVerdict, equivalenceEvents, homePaths, maskVolatile, observeDeadline } from "./measure-hook-aot.ts";
+import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
@@ -19,13 +19,14 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
   const calls: CallResult[] = [];
   for (const run of [-1, -2, -3, 0, 1, 2]) {
     const fixture = hookFixture();
+    let retained = false;
     try {
       await fixture.seed();
       const call = await runArm(arm, fixture, "PreToolUse", run, home);
       calls.push(call);
       console.log(JSON.stringify({ kind: "seeded", ...call }));
-      await recoverCall(call, fixture, true, home);
-    } finally { fixture.close(); }
+      retained = await recoverOrRetain(call, fixture, true, home);
+    } finally { if (!retained) fixture.close(); }
   }
   return calls;
 }
@@ -33,7 +34,7 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
 const log = (kind: string, data: object) => console.log(JSON.stringify({ kind, ...data }));
 const events = ["PreToolUse", "PostToolUse", "UserPromptSubmit"] as const;
 const command = (root: string) => [process.execPath, "--smol", join(root, "bin/amem.js")];
-const arm = (root: string, name: string): Arm => ({ name, argv: [...command(root), "hook"], env: {} });
+const arm = (root: string, name: string): Arm => ({ name, argv: [...command(root), "hook"], env: reapFixtureEnv });
 
 type Call = CallResult | CallSample;
 const project = "projects/<hex16>", machine = project + "/machine/<hex16>";
@@ -81,6 +82,7 @@ function expectedCapture(row: Call) {
 type Fixture = ReturnType<typeof hookFixture>;
 const recovered = new WeakSet<Call>();
 const effective = new WeakMap<Call, Call>();
+const lateReap = new WeakSet<Call>();
 
 export function requireRecoveredRows(rows: readonly string[], expected: readonly string[], spool: number) {
   strictEqual(spool, 0, "Recovery left a pending capture or incomplete spool inventory");
@@ -100,6 +102,27 @@ export function speedWarnings(cell: string, reduction: number, p95: number): str
 }
 
 const warnings: string[] = [];
+const reapsAtEnd: { label: string; proof: ReapProof[] }[] = [];
+const retainedFixtures: { row: Call; fixture: Fixture; compiled: boolean; home?: string }[] = [];
+const retainedHostFixtures: Fixture[] = [];
+const comparisonsAtEnd: (() => void | Promise<void>)[] = [];
+export function reportReapAtEnd(label: string, proof: ReapProof[], errors: string[], notices: string[]) {
+  if (!workersGone(proof)) errors.push(label + " worker alive or unverifiable at check end");
+  else notices.push(`${label}: ${proof.length} unconfirmed bounded reap(s), worker and group gone at check end, capture saved once, pending 0`);
+}
+function abandoned(metric: string | undefined) { return !!metric?.includes('"abandonedChildren"'); }
+function withoutAbandonment(metric: string) {
+  return JSON.stringify(JSON.parse(metric).filter(([key]: [string]) => key !== "abandonedChildren"));
+}
+
+async function recoverOrRetain(row: Call, fixture: Fixture, compiled: boolean, home?: string): Promise<boolean> {
+  if (abandoned(row.metric) && row.reap && !workersGone(row.reap)) {
+    retainedFixtures.push({ row, fixture, compiled, home });
+    return true;
+  }
+  await recoverCall(row, fixture, compiled, home);
+  return false;
+}
 function warnSlowCall(label: string, wallMs: number, notices = warnings) {
   if (wallMs > R2_WALL_MAX_MS) notices.push(`${label}: call took ${wallMs.toFixed(2)} ms, target at most ${R2_WALL_MAX_MS} ms`);
 }
@@ -140,32 +163,58 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
 }
 
 export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {
-  if (row.outcome !== "unfinished" || row.event === "SessionStart" || row.spoolAfter !== 1) return;
+  const needsReap = abandoned(row.metric);
+  if (row.event === "SessionStart" || (row.outcome !== "unfinished" || row.spoolAfter !== 1) &&
+      (!needsReap || row.outcome !== "complete" || row.spoolAfter !== 0)) return;
+  const metric = needsReap && row.metric ? withoutAbandonment(row.metric) : row.metric;
   const output = "masked" in row ? row.masked : row;
   if (row.exit !== 0 || row.signal !== null || output.stdout !== "" || output.stderr !== "" ||
-      !cleanMetric(row.metric) || (compiled ? row.hookRuntime !== "pair" && row.hookRuntime !== "parent" : row.hookRuntime !== undefined)) return;
+      !cleanMetric(metric) || (compiled ? row.hookRuntime !== "pair" && row.hookRuntime !== "parent" : row.hookRuntime !== undefined)) return;
   const timed = "cache" in row;
   const expected = [...(timed ? [] : [seedRow]), expectedCapture(row)];
   if (row.rows?.some(r => !expected.includes(r)) || row.rows && new Set(row.rows).size !== row.rows.length) return;
   const label = `${compiled ? "compiled" : "jit"} ${row.event} ${timed ? row.cache : "seeded"} ${row.run}`;
-  let rows: string[];
-  try { rows = await replayQueued(f, expected, label, row.wallMs, home, notices); }
+  let rows: string[], replayed = false;
+  try {
+    if (needsReap && (!row.reap || !workersGone(row.reap))) throw new Error("owned worker exit unproved");
+    const spool = readHookSpoolStatus(f.base);
+    const pending = spool.complete ? spool.active.files + spool.reserve.files : -1;
+    replayed = (needsReap ? pending : row.spoolAfter) === 1;
+    if (replayed) rows = await replayQueued(f, expected, label, row.wallMs, home, notices);
+    else {
+      rows = (await captureRows(f)).map(comparableRow).sort();
+      requireRecoveredRows(rows, expected, pending);
+      deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] });
+    }
+  }
   catch (error) {
     log("queued-recovery-failed", { label, error: String(error) });
     return;
   }
-  const fields = { rows, home: homePaths(f.base), outcome: "complete" as const, ownRow: "exactly-one", spoolAfter: 0 };
-  const final = timed ? { ...row, ...fields, captureRowsAfter: rows.length, captureUnreadable: undefined } : { ...row, ...fields };
-  recovered.add(final);
+  const fields = { rows, home: homePaths(f.base), descriptor: descriptorFixture(f.base), outcome: "complete" as const, ownRow: "exactly-one", spoolAfter: 0 };
+  const final = (timed ? { ...row, ...fields, captureRowsAfter: rows.length, captureUnreadable: undefined } : { ...row, ...fields }) as Call;
+  if (metric !== undefined) final.metric = metric;
+  if (replayed) recovered.add(final);
+  if (needsReap) {
+    lateReap.add(final);
+    reapsAtEnd.push({ label, proof: row.reap! });
+  }
   effective.set(row, final);
-  log("queued-recovery-state", { label, paths: final.home, rows: final.rows.length, pending: final.spoolAfter });
+  log("queued-recovery-state", { label, paths: final.home, rows: rows.length, pending: final.spoolAfter });
 }
 
 const hookProjectPaths = new Set(["hook-project", "hook-project/<hex64>.json"]);
 
+function withoutDescriptorResidue(paths: string[], other: string[], replayed: boolean,
+  descriptor: Call["descriptor"], otherDescriptor: Call["descriptor"]) {
+  const canonical = "projects/<hex16>/project.json";
+  if (!replayed || !descriptor || !otherDescriptor || !paths.includes(canonical) || !other.includes(canonical)) return paths;
+  return paths.filter(path => !descriptor.residue.includes(path) || other.includes(path));
+}
+
 function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
   const refRecovered = recovered.has(ref), nativeRecovered = recovered.has(native);
-  if (!refRecovered && !nativeRecovered) return false;
+  if (!refRecovered && !nativeRecovered && !lateReap.has(ref) && !lateReap.has(native)) return false;
   const differing: string[] = [];
   if (!valid) differing.push("native correctness");
   if (ref.outcome !== "complete" || !cleanMetric(ref.metric) || ref.exit !== 0 || ref.signal !== null ||
@@ -176,17 +225,10 @@ function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
   // Replay commits the row without publishing the hook's derived project cache.
   const withoutAbsentCache = (paths: string[], other: string[], otherRecovered: boolean) =>
     paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
-  // src/memory/shard.ts writes a shard descriptor as `project.json.<pid>.<hex8>.tmp` and unlinks it in a finally, so a
-  // JIT call killed inside that window leaves the temp behind and the replay that commits its capture never retries the
-  // write. Excuse that one shape, and only beside a descriptor the compiled home already holds. A compiled call's own
-  // capture is proved by validNative, so its residue stays a difference, as does every other temp name.
-  const interruptedDescriptor = (path: string, other: string[]) => {
-    const shard = /^(projects\/<hex16>)\/project\.json\.(?:[0-9]+|<hex8>)\.<hex8>\.tmp$/.exec(path)?.[1];
-    return !!shard && other.includes(shard + "/project.json");
-  };
-  const refHome = withoutAbsentCache(refPaths, nativePaths, nativeRecovered)
-    .filter(path => !refRecovered || !interruptedDescriptor(path, nativePaths));
-  const nativeHome = withoutAbsentCache(nativePaths, refPaths, refRecovered);
+  const refHome = withoutDescriptorResidue(withoutAbsentCache(refPaths, nativePaths, nativeRecovered),
+    nativePaths, refRecovered, ref.descriptor, native.descriptor);
+  const nativeHome = withoutDescriptorResidue(withoutAbsentCache(nativePaths, refPaths, refRecovered),
+    refPaths, nativeRecovered, native.descriptor, ref.descriptor);
   if (!ref.home || !native.home || JSON.stringify(refHome) !== JSON.stringify(nativeHome)) differing.push("home paths");
   if ("cache" in ref && (!("cache" in native) || ref.cache !== native.cache || ref.projectCache !== ref.cache ||
       ref.captureUnreadable?.length)) differing.push("reference cache state");
@@ -226,9 +268,13 @@ function pendingMatch(ref: Call, native: Call) {
 export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }, notices = warnings) {
   ref = effective.get(ref) ?? ref;
   native = effective.get(native) ?? native;
+  if (abandoned(ref.metric) || abandoned(native.metric)) return { side: "unresolved", reason: "worker-exit-unproved", excepted: false };
   const valid = validNative(native) && (!("cache" in native) || !("run" in verdict) || native.run === verdict.run);
   if (valid) warnSlowCall(`compiled ${native.event} ${"cache" in native ? native.cache : "seeded"} ${native.run}`, native.wallMs, notices);
-  if (comparableAfterRecovery(ref, native, valid === true)) return { side: "recovered", reason: "queued-capture-verified", excepted: true };
+  if (comparableAfterRecovery(ref, native, valid === true)) return { side: "recovered",
+    reason: recovered.has(ref) || recovered.has(native) ? "queued-capture-verified" : "capture-and-reap-verified", excepted: true };
+  if (recovered.has(ref) || recovered.has(native) || lateReap.has(ref) || lateReap.has(native))
+    return { side: "unresolved", reason: "recovered-call-mismatch", excepted: false };
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
     && pendingMatch(ref, native);
@@ -253,21 +299,26 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
   deepStrictEqual(attempts.map(call => call.run), [-1, -2, -3, 0, 1, 2]);
   const take = async (a: Arm, event: typeof equivalenceEvents[number], run: number, home: string) => {
     const f = hookFixture();
+    let retained = false;
     try {
       await f.seed();
       const call = await runArm(a, f, event, run, home);
       log("equivalence", call);
-      await recoverCall(call, f, a.name === "compiled", home);
+      retained = await recoverOrRetain(call, f, a.name === "compiled", home);
       return call;
-    } finally { f.close(); }
+    } finally { if (!retained) f.close(); }
   };
   for (const event of equivalenceEvents) {
     for (const [i, run] of [-1, -2, -3, 0, 1, 2].entries()) {
       const candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
       const reference = await take(jit, event, run, jitHome);
       const verdict = compareCalls([reference], [candidate]);
-      const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
-      if ((side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) || (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) errors.push("seeded " + event + " " + run);
+      const check = () => {
+        const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
+        if ((side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) || (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) errors.push("seeded " + event + " " + run);
+      };
+      if (abandoned(reference.metric) || abandoned(candidate.metric)) comparisonsAtEnd.push(check);
+      else check();
     }
   }
   return errors;
@@ -276,16 +327,21 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
 async function timed(root: string, home: string): Promise<string[]> {
   const errors: string[] = [];
   const take = (label: string, preparedHome?: string) => measureCalls(root, 15, events, false,
-    { argv: command(root), label, preparedHome }, row => {
+    { argv: command(root), label, preparedHome, env: reapFixtureEnv }, row => {
       if (row.kind === "summary") return;
       console.log(JSON.stringify({ ...row, label }));
     }, async (sample, fixture) => {
-      await recoverCall(sample, fixture, !!preparedHome);
-      if (preparedHome && sample.run! < 0) {
+      const retained = await recoverOrRetain(sample, fixture, !!preparedHome);
+      if (sample.run! < 0 && (preparedHome || abandoned(sample.metric))) {
         const warmup = [label, "warmup", sample.event, sample.cache, sample.run].join(" ");
-        if (validNative(effective.get(sample) ?? sample)) warnSlowCall(warmup, sample.wallMs);
-        else errors.push(warmup);
+        const check = () => {
+          if (preparedHome ? validNative(effective.get(sample) ?? sample) : effective.has(sample)) warnSlowCall(warmup, sample.wallMs);
+          else errors.push(warmup);
+        };
+        if (retained) comparisonsAtEnd.push(check);
+        else check();
       }
+      return retained;
     });
   const jit = await take("jit"), compiled = await take("compiled", home);
   strictEqual(compiled.cells.length, 6);
@@ -296,9 +352,13 @@ async function timed(root: string, home: string): Promise<string[]> {
     const comparisons = compareTimed(baseline.samples, "jit", cell.samples, "compiled");
     for (const row of comparisons) {
       const ref = baseline.samples[row.run], native = cell.samples[row.run];
-      const { side, reason, excepted } = ref && native ? attributeComparison(ref, native, row)
-        : { side: "unresolved", reason: "missing-call", excepted: false };
-      if ((side !== "equal" && difference(row, side, reason, excepted)) || (ref && side === "jit" && ref.outcome !== "complete" && !effective.has(ref))) errors.push([event, cache, row.run, "mismatch"].join(" "));
+      const check = () => {
+        const { side, reason, excepted } = ref && native ? attributeComparison(ref, native, row)
+          : { side: "unresolved", reason: "missing-call", excepted: false };
+        if ((side !== "equal" && difference(row, side, reason, excepted)) || (ref && side === "jit" && ref.outcome !== "complete" && !effective.has(ref))) errors.push([event, cache, row.run, "mismatch"].join(" "));
+      };
+      if (abandoned(ref?.metric) || abandoned(native?.metric)) comparisonsAtEnd.push(check);
+      else check();
     }
     const stats = ({ summary: s }: typeof cell) => ({ p50: s.outerWallP50, p95: s.outerWallP95, rssP95: s.rssP95, files: s.transpilerFiles });
     log("gate", { event, cache, reduction, jit: stats(baseline), native: stats(cell) });
@@ -352,6 +412,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
       status: name === "PostToolUseFailure" ? "failed" : "ok", excerpt: name === "PostToolUseFailure" ? "host fixture\nhost fixture" : "host fixture" });
     const take = async (home: string) => {
       const f = hookFixture();
+      let retained = false;
       try {
         await f.seed();
         const marker = "host fixture", session = "host-case", transcript = join(f.root, "fresh.jsonl");
@@ -361,7 +422,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const input = { hook_event_name: event, session_id: session, cwd: f.cwd, source: "startup", prompt: marker, error: marker,
           tool_name: "Bash", tool_input: { command: marker }, timestamp: new Date().toISOString(),
           ...(name === "gemini" ? { transcript_path: transcript } : {}) };
-        const env = { ...f.env, HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
+        const env = { ...f.env, ...reapFixtureEnv, HOME: home, TMPDIR: tmpdir(), AMEM_HOOK_WORKER: '["invalid-worker-override"]',
           ...(jcode ? { JCODE_HOOK_EVENT: name, JCODE_HOOK_STATUS: "ok", JCODE_HOOK_CWD: f.cwd, JCODE_HOOK_SESSION_ID: session,
             JCODE_HOOK_TOOL_NAME: "Bash", JCODE_HOOK_TOOL_INPUT: JSON.stringify(input.tool_input), JCODE_HOOK_LAST_ASSISTANT_TEXT: marker } : {}) };
         const started = performance.now();
@@ -383,23 +444,57 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
           stderr: maskVolatile(result.stderr.toString(), f.root), paths,
           spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows };
         log("host", { name, mode: name === "gemini" ? "no-metric" : metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
-        const queued = capture && view.spool === 1 && view.exit === 0 && !view.signal && !view.stdout && !view.stderr &&
-          !metric.abandonedChildren && !metric.captureDrops && view.rows?.every(row => row === seedRow || row === own) &&
-          new Set(view.rows).size === view.rows.length;
-        const saved = queued ? await replayQueued(f, [seedRow, own], name, metric.wallMs, home) : undefined;
-        return { view: saved ? { ...view, rows: saved, paths: homePaths(f.base), spool: 0 } : view, metric, saved: !!saved, wallMs };
-      } finally { f.close(); }
+        const proof = reapProof(metric);
+        const complete = async () => {
+          const gone = !!proof && workersGone(proof);
+          let current = view;
+          if (metric.abandonedChildren && gone) {
+            const queue = readHookSpoolStatus(f.base);
+            current = { ...view, paths: homePaths(f.base), spool: queue.complete ? queue.active.files + queue.reserve.files : -1,
+              rows: await captureRows(f).then(values => values.map(comparableRow).sort(), () => null) };
+          }
+          const queued = capture && current.spool === 1 && view.exit === 0 && !view.signal && !view.stdout && !view.stderr &&
+            (!metric.abandonedChildren || gone) && !metric.captureDrops && current.rows?.every(row => row === seedRow || row === own) &&
+            new Set(current.rows).size === current.rows.length;
+          const saved = queued ? await replayQueued(f, [seedRow, own], name, metric.wallMs, home) : undefined;
+          const final = saved ? { ...current, rows: saved, paths: homePaths(f.base), spool: 0 } : current;
+          const inventory = metric.abandonedChildren && gone ? captureRowsInFixture(f.base) : undefined;
+          const exact = final.spool === 0 && final.rows?.length === 2 && final.rows.includes(seedRow) && final.rows.includes(own) &&
+            inventory?.rows === 2 && inventory.unreadable.length === 0;
+          const resolvedReap = !!(capture && metric.abandonedChildren && gone && exact && !metric.captureDrops &&
+            final.exit === 0 && !final.signal && !final.stdout && !final.stderr);
+          if (resolvedReap) reapsAtEnd.push({ label: `${home === jitHome ? "jit" : "compiled"} host ${name}`, proof: proof! });
+          return { view: final, metric, resolvedReap, saved: !!saved, wallMs, descriptor: descriptorFixture(f.base) };
+        };
+        if (metric.abandonedChildren && proof && !workersGone(proof)) {
+          retained = true;
+          retainedHostFixtures.push(f);
+          return { complete };
+        }
+        return { observed: await complete() };
+      } finally { if (!retained) f.close(); }
     };
-    const candidate = await take(home), reference = await take(jitHome), view = candidate.view;
-    const ref = reference.view;
-    const valid = !candidate.metric.abandonedChildren && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
-      view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
-      view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
-      (!capture || view.rows.includes(own));
-    if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
-    if (valid && !reference.metric.abandonedChildren && !reference.metric.captureDrops && !reference.metric.hookRuntime && JSON.stringify(view) === JSON.stringify(ref)) continue;
-    difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
-    problems.push(name);
+    const compiled = await take(home), jit = await take(jitHome);
+    const check = async () => {
+      const candidate = compiled.observed ?? await compiled.complete!();
+      const reference = jit.observed ?? await jit.complete!();
+      const view = candidate.view;
+      const ref = reference.view;
+      const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
+        view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
+        view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
+        (!capture || view.rows.includes(own));
+      if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
+      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && JSON.stringify({
+        ...view, paths: withoutDescriptorResidue(view.paths, ref.paths, candidate.saved, candidate.descriptor, reference.descriptor),
+      }) === JSON.stringify({
+        ...ref, paths: withoutDescriptorResidue(ref.paths, view.paths, reference.saved, reference.descriptor, candidate.descriptor),
+      })) return;
+      difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
+      problems.push(name);
+    };
+    if (compiled.complete || jit.complete) comparisonsAtEnd.push(check);
+    else await check();
   }
   return problems;
 }
@@ -427,15 +522,22 @@ async function checkInstalled(): Promise<void> {
     ok(image, "Setup did not activate a qualified binary from the packed install");
     log("image", { bytes: statSync(image).size });
     const errors = await seeded(root, jitHome, home);
-    const installed = { ...arm(root, "compiled"), env: { HOME: home, TMPDIR: tmp } };
+    const installed = { ...arm(root, "compiled"), env: { ...reapFixtureEnv, HOME: home, TMPDIR: tmp } };
     const deadline = await observeDeadline(installed, image + " --capture-worker", installed, "Stop");
-    const verdict = deadlineVerdict(deadline, { warnOnOuterWall: true });
-    log("recovery", { ...deadline, command: undefined, workerPattern: undefined, ...verdict });
+    const forcedReap = reapProof(deadline.metric);
+    const resolvedReap = !!forcedReap && deadline.survivorsAfterExit === 0 &&
+      forcedReap.length === deadline.stopped.length && forcedReap.every(worker => deadline.stopped.includes(worker.pid)) &&
+      workersGone(forcedReap);
+    const verdict = deadlineVerdict(deadline, { warnOnOuterWall: true, allowLateReap: resolvedReap });
+    log("recovery", { ...deadline, command: undefined, workerPattern: undefined, recoveryReaps: deadline.recoveryReaps?.length, ...verdict });
     if (!verdict.ok || deadline.metric?.hookRuntime !== "pair") errors.push("deadline or recovery");
-    else warnSlowCall("compiled forced Stop deadline", deadline.wallMs);
-    errors.push(...await timed(root, home));
-    errors.push(...await hostMatrix(root, home, jitHome));
-    log("attribution", { counts: Object.fromEntries(totals) });
+    else {
+      if (resolvedReap) reapsAtEnd.push({ label: "compiled forced Stop deadline", proof: forcedReap! });
+      if (deadline.recoveryReaps) reapsAtEnd.push({ label: "compiled forced Stop recovery", proof: deadline.recoveryReaps });
+      warnSlowCall("compiled forced Stop deadline", deadline.wallMs);
+    }
+    const timedErrors = await timed(root, home);
+    const hostErrors = await hostMatrix(root, home, jitHome);
     strictEqual(setup(root, home, "--apply"), "reuse");
     strictEqual(resolveHookRuntime(root, home), image);
     // A running builder and abandoned staging files must leave the previous generation usable.
@@ -458,9 +560,16 @@ async function checkInstalled(): Promise<void> {
     ok(rebuilt && rebuilt !== image && !existsSync(image));
     strictEqual(setup(root, home, "--undo"), "retired");
     ok(!existsSync(rebuilt) && !resolveHookRuntime(root, home) && existsSync(pending));
+    for (const { row, fixture, compiled, home } of retainedFixtures) await recoverCall(row, fixture, compiled, home);
+    for (const check of comparisonsAtEnd) await check();
+    errors.push(...timedErrors, ...hostErrors);
+    for (const { label, proof } of reapsAtEnd) reportReapAtEnd(label, proof, errors, warnings);
+    log("attribution", { counts: Object.fromEntries(totals) });
     installedVerdict(errors, warnings);
     log("pass", { seeded: 24, timed: 90, cells: 6 });
   } finally {
+    for (const { fixture } of retainedFixtures) fixture.close();
+    for (const fixture of retainedHostFixtures) fixture.close();
     if (initial === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = initial;
     if (existsSync(join(lab, "package"))) chmodSync(join(lab, "package"), 0o700);
     rmSync(lab, { recursive: true, force: true });

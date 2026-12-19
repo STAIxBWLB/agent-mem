@@ -5,8 +5,10 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
-import { captureRows, comparableRow, compareCalls, homePaths, hookProgress, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { captureRows, comparableRow, compareCalls, descriptorFixture, homePaths, hookProgress, reapProof, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { processSignature } from "../src/memory/platform.ts";
+import { readMetrics } from "../src/memory/metrics.ts";
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
   const lookup = { dispatchMs: 4, intakeMs: 6, stageEndMs: 10, projectStartMs: 12, projectEndMs: 110, projectReceipt: false };
@@ -56,7 +58,7 @@ test("#1076 attribute the two pending queues without accepting a compiled miss",
   expect(judge({ ...missing, home: [...ok.home!, shard + "/capture.db-journal"] })).toMatchObject({ reason: "pending-unreadable", excepted: true });
   expect(judge({ ...missing, home: ok.home, rows: [], ownRow: "none", captureUnreadable: undefined })).toMatchObject({ reason: "pending-no-row", excepted: true });
   expect(judge({ ...missing, home: ok.home, rows: [own], ownRow: "exactly-one", captureRowsAfter: 1, captureUnreadable: undefined })).toMatchObject({ reason: "pending-after-row", excepted: true });
-  expect(judge({ ...missing, metric: '[["abandonedChildren",1]]' })).toMatchObject({ reason: "pending-no-store-reap-timeout", excepted: true });
+  expect(judge({ ...missing, metric: '[["abandonedChildren",1]]' })).toMatchObject({ reason: "worker-exit-unproved", excepted: false });
   expect(judge(missing, { ...missing, hookRuntime: "pair" })).toMatchObject({ side: "both", excepted: false });
   for (const change of [{ captureRowsAfter: 0 }, { rows: [own.replace("call 0", "call 1")] }, { rows: [] },
     { home: [...ok.home!, "unexpected"] }, { hookRuntime: "fallback" }, { exit: 1 }, { signal: "SIGKILL" },
@@ -163,7 +165,7 @@ test("#1076 AC2 under option B warns for a slow seeded call only after it saves 
   } finally { f.close(); }
 });
 
-test("#1076 excuse a recovered call's interrupted shard descriptor write only beside that descriptor", async () => {
+test.each(["jit", "compiled"])("#1076 verify exact descriptor residue after recovery on %s", async arm => {
   const f = hookFixture();
   try {
     await f.seed();
@@ -182,29 +184,42 @@ test("#1076 excuse a recovered call's interrupted shard descriptor write only be
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 8\naot 8" });
     const native: CallResult = {
       arm: "compiled", event: "PreToolUse", run: 8, exit: 0, signal: null, wallMs: 103.68, rssMB: 61,
-      hookRuntime: "pair", stdoutBytes: 0, home: homePaths(f.base).filter(path => path !== dead),
+      hookRuntime: "pair", stdoutBytes: 0, descriptor: descriptorFixture(f.base), home: homePaths(f.base).filter(path => path !== dead),
       rows: [...seed, own].sort(), ownRow: "exactly-one", spoolAfter: 0, metric: '[["drained",1]]',
       outcome: "complete", transpilerFiles: 54, masked: { stdout: "", stderr: "" },
     };
     const reference: CallResult = { ...native, arm: "jit", hookRuntime: undefined, wallMs: 153.82, rows: [],
       ownRow: "none", spoolAfter: 1, metric: '[["drained",0]]', outcome: "unfinished", home: homePaths(f.base) };
-    const verdict = compareCalls([reference], [native]);
-    expect(verdict.differing).toContain("home paths");
+    const compiled = arm === "compiled";
+    const clean = compiled ? { ...native, arm: "jit" as const, hookRuntime: undefined } : native;
+    const interrupted = { ...reference, arm: compiled ? "compiled" as const : "jit" as const,
+      hookRuntime: compiled ? "pair" as const : undefined };
+    const compare = (other: CallResult, attempt = interrupted) => {
+      const [ref, candidate] = compiled ? [other, attempt] : [attempt, other];
+      return attributeComparison(ref, candidate, compareCalls([ref], [candidate]), []);
+    };
+    expect(compare(clean).excepted).toBe(false);
+    const duplicate = { ...interrupted, rows: [own, own] };
+    await recoverCall(duplicate, f, compiled, process.env.HOME, []);
+    expect(compare(clean, duplicate).excepted).toBe(false);
+
     const warnings: string[] = [];
-    await recoverCall(reference, f, false, process.env.HOME, warnings);
+    await recoverCall(interrupted, f, compiled, process.env.HOME, warnings);
     expect(homePaths(f.base)).toContain(dead);
-    expect(warnings).toEqual(["jit PreToolUse seeded 8: 1 queued capture recovered exactly once after a 153.82 ms call"]);
-    expect(attributeComparison(reference, native, verdict, warnings)).toMatchObject({ side: "recovered", excepted: true });
-    // The same temp with no target on the other side is a write that really was lost.
-    const lost = { ...native, home: native.home.filter(path => path !== target) };
-    expect(attributeComparison(reference, lost, compareCalls([reference], [lost]))).toMatchObject({ excepted: false });
-    // Residue of the same shape on the compiled side is still compared.
-    const residue = { ...native, home: [...native.home, dead].sort() };
-    expect(attributeComparison(reference, residue, compareCalls([reference], [residue]))).toMatchObject({ side: "unresolved", excepted: false });
+    expect(warnings).toEqual([`${arm} PreToolUse seeded 8: 1 queued capture recovered exactly once after a 153.82 ms call`]);
+    expect(compare(clean)).toMatchObject({ side: "recovered", excepted: true });
+    const missingTarget = { ...clean, home: clean.home.filter(path => path !== target) };
+    expect(compare(missingTarget).excepted).toBe(false);
+    writeFileSync(join(f.base, "projects", project, "project.json"), "{}");
+    expect(descriptorFixture(f.base)).toBeUndefined();
+    expect(compare({ ...clean, descriptor: descriptorFixture(f.base) }).excepted).toBe(false);
   } finally { f.close(); }
 });
 
-test("#1076 keep a recovered call's other temp files as a home difference", async () => {
+test.each([
+  ["jit", "other product"], ["jit", "wrong descriptor name"],
+  ["compiled", "other product"], ["compiled", "wrong descriptor name"],
+])("#1076 keep %s temp residue with %s as a home difference", async (arm, kind) => {
   const f = hookFixture();
   try {
     await f.seed();
@@ -212,25 +227,110 @@ test("#1076 keep a recovered call's other temp files as a home difference", asyn
     expect(await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd,
       session_id: "aot-PreToolUse-7", tool_name: "Bash", tool_input: { command: "echo 7" }, prompt: "aot 7" },
     { base: f.base, cwd: f.cwd })).toBeDefined();
-    // A temp of another product file, in that file's own temp shape, is not the shard descriptor's write.
-    const other = "machine.json.3772.<hex8>.tmp";
-    writeFileSync(join(f.base, "machine.json.3772.deadbeef.tmp"), "");
-    expect(homePaths(f.base)).toEqual(expect.arrayContaining(["machine.json", other]));
+    const project = readdirSync(join(f.base, "projects"), { withFileTypes: true })
+      .find(entry => entry.isDirectory() && /^[0-9a-f]{16}$/.test(entry.name))!.name;
+    const other = kind === "other product" ? "machine.json.3772.<hex8>.tmp" : "projects/<hex16>/project.json.3772.DEADBEEF.tmp";
+    const physical = kind === "other product" ? "machine.json.3772.deadbeef.tmp" : `projects/${project}/project.json.3772.DEADBEEF.tmp`;
+    writeFileSync(join(f.base, physical), "");
     const own = comparableRow({ project: "project@<hex8>", agent: "claude", event: "PreToolUse",
       paths: [], tool: "Bash", status: "ok", excerpt: "echo 7\naot 7" });
     const native: CallResult = {
       arm: "compiled", event: "PreToolUse", run: 7, exit: 0, signal: null, wallMs: 101.5, rssMB: 61,
-      hookRuntime: "pair", stdoutBytes: 0, home: homePaths(f.base).filter(path => path !== other),
+      hookRuntime: "pair", stdoutBytes: 0, descriptor: descriptorFixture(f.base), home: homePaths(f.base).filter(path => path !== other),
       rows: [...seed, own].sort(), ownRow: "exactly-one", spoolAfter: 0, metric: '[["drained",1]]',
       outcome: "complete", transpilerFiles: 54, masked: { stdout: "", stderr: "" },
     };
     const reference: CallResult = { ...native, arm: "jit", hookRuntime: undefined, wallMs: 148.2, rows: [],
       ownRow: "none", spoolAfter: 1, metric: '[["drained",0]]', outcome: "unfinished", home: homePaths(f.base) };
+    const compiled = arm === "compiled";
+    const clean = compiled ? { ...native, arm: "jit" as const, hookRuntime: undefined } : native;
+    const interrupted = { ...reference, arm: compiled ? "compiled" as const : "jit" as const,
+      hookRuntime: compiled ? "pair" as const : undefined };
+    const [ref, candidate] = compiled ? [clean, interrupted] : [interrupted, clean];
     const warnings: string[] = [];
-    await recoverCall(reference, f, false, process.env.HOME, warnings);
+    await recoverCall(interrupted, f, compiled, process.env.HOME, warnings);
     expect(homePaths(f.base)).toContain(other);
-    const verdict = compareCalls([reference], [native]);
+    const verdict = compareCalls([ref], [candidate]);
     expect(verdict.differing).toContain("home paths");
-    expect(attributeComparison(reference, native, verdict, warnings)).toMatchObject({ excepted: false });
+    expect(attributeComparison(ref, candidate, verdict, warnings)).toMatchObject({ excepted: false });
+  } finally { f.close(); }
+});
+
+test("#1076 a late reap warns only with identity-bound exit and an exact capture", async () => {
+  const child = Bun.spawn(["/bin/sleep", "30"], { detached: true, stdout: "ignore", stderr: "ignore" });
+  const f = hookFixture();
+  const errors: string[] = [], warnings: string[] = [];
+  try {
+    const signature = processSignature(child.pid);
+    expect(signature).toBeDefined();
+    const proof = reapProof({ abandonedChildren: 1, workerReapEvidence: [{ pid: child.pid, signature, groupKill: true }] })!;
+    expect(reapProof({ abandonedChildren: 1, workerReapEvidence: [{ pid: child.pid, groupKill: true }] })).toBeUndefined();
+    expect(reapProof({ abandonedChildren: 1, workerReapEvidence: [{ pid: child.pid, signature, groupKill: false }] })).toBeUndefined();
+    reportReapAtEnd("live fixture", proof, errors, warnings);
+    expect(errors).toHaveLength(1);
+    expect(warnings).toEqual([]);
+    process.kill(-child.pid, "SIGKILL");
+    await child.exited;
+
+    await f.seed();
+    const seed = (await captureRows(f)).map(comparableRow);
+    const own = comparableRow({ project: "project@<hex8>", paths: [], agent: "claude", event: "PreToolUse",
+      tool: "Bash", status: "ok", excerpt: "echo 8\naot 8" });
+    const reference: CallResult = {
+      arm: "jit", event: "PreToolUse", run: 8, exit: 0, signal: null, wallMs: 100, rssMB: 60,
+      stdoutBytes: 0, home: homePaths(f.base), rows: [...seed, own].sort(), ownRow: "exactly-one", spoolAfter: 0,
+      metric: '[["drained",1]]', outcome: "complete", transpilerFiles: 1, masked: { stdout: "", stderr: "" },
+    };
+    const candidate: CallResult = { ...reference, arm: "compiled", hookRuntime: "pair", rows: [], ownRow: "none",
+      spoolAfter: 1, metric: '[["abandonedChildren",1],["drained",0]]', outcome: "unfinished", reap: proof };
+    await recoverCall(candidate, f, true, process.env.HOME, warnings);
+    expect(attributeComparison(reference, candidate, compareCalls([reference], [candidate]))).toMatchObject({ excepted: false });
+    expect(warnings).toEqual([]);
+
+    expect(await stageHookCapture("PreToolUse", { hook_event_name: "PreToolUse", cwd: f.cwd, session_id: "aot-PreToolUse-8",
+      tool_name: "Bash", tool_input: { command: "echo 8" }, prompt: "aot 8" }, { base: f.base, cwd: f.cwd })).toBeDefined();
+    const queued = { ...candidate, home: homePaths(f.base) };
+    await recoverCall(queued, f, true, process.env.HOME, warnings);
+    const complete = { ...reference, home: homePaths(f.base) };
+    expect(attributeComparison(complete, queued, compareCalls([complete], [queued]))).toMatchObject({ excepted: true });
+    const finalErrors: string[] = [];
+    reportReapAtEnd("recovered fixture", proof, finalErrors, warnings);
+    expect(finalErrors).toEqual([]);
+    expect(warnings.at(-1)).toContain("capture saved once, pending 0");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await child.exited;
+    f.close();
+  }
+});
+
+test("#1076 normal hooks do not launch the fixture identity probe or emit fixture evidence", async () => {
+  const f = hookFixture();
+  try {
+    await f.seed();
+    const started = join(f.root, "identity-probe");
+    const preload = join(f.root, "assert-no-identity.ts"), loaded = join(f.root, "preload-loaded");
+    writeFileSync(preload, `import cp from "node:child_process"; import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(loaded)}, "loaded");
+const exec = cp.execFile;
+cp.execFile = function(file, args, ...rest) {
+  if (args?.includes("lstart=,comm=")) writeFileSync(${JSON.stringify(started)}, "unexpected");
+  return exec.call(this, file, args, ...rest);
+};`);
+    const run = f.runFunctional("PreToolUse", { cwd: f.cwd, tool_name: "Bash",
+      tool_input: { command: "echo normal" } }, { BUN_OPTIONS: "--preload=" + preload });
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout.length).toBe(0);
+    expect(run.stderr.length).toBe(0);
+    expect(await Bun.file(loaded).text()).toBe("loaded");
+    expect(await Bun.file(started).exists()).toBe(false);
+    expect(readMetrics(f.base).filter(row => row.kind === "hook").at(-1)).not.toHaveProperty("workerReapEvidence");
+    expect((await captureRows(f)).some(row => row.event === "PreToolUse")).toBe(true);
+    const marked = f.runFunctional("PreToolUse", { cwd: f.cwd, tool_name: "Bash",
+      tool_input: { command: "echo marked" } }, { BUN_OPTIONS: "--preload=" + preload, AMEM_REAP_DIAGNOSTIC: "1" });
+    expect(marked.exitCode).toBe(run.exitCode);
+    expect(marked.stdout.toString()).toBe(run.stdout.toString());
+    expect(marked.stderr.toString()).toBe(run.stderr.toString());
+    expect(await Bun.file(started).text()).toBe("unexpected");
   } finally { f.close(); }
 });
