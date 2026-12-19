@@ -41,8 +41,15 @@ async function runCaptureWorker(f: Fixture, command: string[], current: string, 
   const request = { cwd, base, current, identity, event, ownedGroup: true, deadlineAt: Date.now() + 3000 };
   const child = Bun.spawnSync(command, { cwd, env: f.env, detached: true, timeout: 5000,
     stdin: Buffer.from(JSON.stringify(request) + "\n"), stdout: "pipe", stderr: "pipe" });
+  // This is the detached worker, whose stop() emits final RSS and kills its
+  // own group. A timeout can also produce SIGKILL after a complete frame.
+  expect(child.exitedDueToTimeout).not.toBe(true);
+  expect(child.exitedDueToMaxBuffer).not.toBe(true);
+  expect(child.exitCode).toBeNull();
+  expect(child.signalCode).toBe("SIGKILL");
   expect(child.stderr.toString()).toBe("");
   const frames = child.stdout.toString().trim().split("\n").map(line => JSON.parse(line));
+  expect(frames.at(-1)?.rss?.[0]).toBe(3);
   expect(frames.find(frame => frame.complete)).toMatchObject({ complete: true, valid: true, captured: true });
   expect(frames.filter(frame => frame.drain).at(-1)?.drain.drained).toBe(count);
 }
