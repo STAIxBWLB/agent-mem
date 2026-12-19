@@ -84,13 +84,24 @@ native("#1076 a missing or changed image, links and unsafe permissions fall back
   }
 });
 
-native("#1076 ENOEXEC before intake preserves stdin, uses JIT once and emits no warning or host decision", async () => {
+native.each(["ENOEXEC", "EACCES"])("#1076 %s before intake preserves stdin, uses JIT once and emits no warning or host decision", async code => {
   const install = realPath(join(import.meta.dir, "..")), runtime = fixture(install), f = hookFixture();
   try {
     expect(runtime.eligible()).toBe(runtime.file);
     await f.seed();
-    const call = await runArm({ name: "jit", argv: [process.execPath, "--smol", join(install, "bin/amem.js"), "hook"],
+    const preload = join(runtime.home, "attempt.ts"), observed = join(runtime.home, "exec-error");
+    // Revoke execute permission *after* validation to exercise the real failed exec,
+    // not just the launcher's much earlier eligibility check.
+    writeFileSync(preload, `import { appendFileSync, chmodSync } from "node:fs";
+const exec = process.execve;
+process.execve = (image, args, env) => {
+  if (${code === "EACCES"}) chmodSync(image, 0o600);
+  try { return exec(image, args, env); }
+  catch (error) { appendFileSync(${JSON.stringify(observed)}, error.code); throw error; }
+};`);
+    const call = await runArm({ name: "jit", argv: [process.execPath, "--smol", "--preload", preload, join(install, "bin/amem.js"), "hook"],
       env: { AMEM_HOOK_WORKER: '["not-an-installed-worker"]' } }, f, "PreToolUse", 7, runtime.home);
+    expect(readFileSync(observed, "utf8")).toBe(code);
     expect(call.masked).toEqual({ stdout: "", stderr: "" });
     expect(call.exit).toBe(0);
     expect(call.signal).toBeNull();

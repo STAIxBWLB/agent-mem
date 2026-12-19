@@ -38,6 +38,8 @@ test("setup command table, parser and actual help expose the same targets and ap
   expect(help).toContain("amem setup <target> [options]"); expect(help).toContain("\n  --apply "); expect(help).toContain("\n  --undo "); expect(help).toContain("\n  --list "); expect(help).toContain("amem setup agy --list");
   expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console", "hook-runtime"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
   for (const target of targets) expect(parseCommand(["setup", target])).toMatchObject({ path: ["setup"], positionals: [target] });
+  for (const args of [["--root", f.root], ["--adopt-current"], ["--list"], ["--refresh"], ["--retire-receipt"], ["--confirm"]])
+    expect(() => parseCommand(["setup", "hook-runtime", ...args])).toThrow("amem setup hook-runtime");
   expect(parseCommand(["setup", "agy", "--list", "--json"]).options).toMatchObject({ "--list": true, "--json": true });
   for (const args of [["--list"], ["codex", "--list"], ["agy", "--list", "--apply"], ["agy", "--list", "--undo"], ["agy", "--list", "--root", f.root]]) {
     expect(() => parseCommand(["setup", ...args])).toThrow("usage: amem setup agy --list");

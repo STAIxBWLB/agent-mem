@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assertSeededCapture } from "../scripts/check-hook-runtime.ts";
+import { assertSeededCapture, referenceDeadline } from "../scripts/check-hook-runtime.ts";
 import { transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 test("#1076 the seeded gate catches the original cold misses including all three warmups", async () => {
@@ -32,4 +32,13 @@ test("#1076 count the Linux worker transpiler cache even without the parent's XD
       expect(transpilerCacheFiles(home)).toBe(index + 1);
     }
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+test("#1076 a pending JIT deadline cannot excuse a native miss or a different failure", () => {
+  const row = { event: "PreToolUse", outcome: "unfinished", exit: 0, signal: null, ownRow: "none", spoolAfter: 1,
+    masked: { stdout: "", stderr: "" }, handlerMs: 111, wallMs: 119 } as CallResult;
+  expect(referenceDeadline(row)).toBeTrue();
+  for (const change of [{ hookRuntime: "pair" }, { hookRuntime: "fallback" }, { handlerMs: 60 }, { wallMs: 350 },
+    { signal: "SIGTERM" }, { exit: 1 }, { event: "SessionStart" }, { spoolAfter: 0 }, { masked: { stdout: "", stderr: "error" } }])
+    expect(referenceDeadline({ ...row, ...change })).toBeFalse();
 });
