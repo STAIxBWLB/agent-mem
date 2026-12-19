@@ -5,10 +5,25 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, speedWarnings } from "../scripts/check-hook-runtime.ts";
 import { captureRows, comparableRow, compareCalls, descriptorFixture, homePaths, hookProgress, reapProof, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
+
+test("#1076 host comparison tolerates only a replayed peer's missing derived cache", () => {
+  const view = { exit: 0, signal: null, stdout: "", stderr: "", paths: ["machine.json"], spool: 0, rows: ["seed", "capture"] };
+  const recovered = { view, saved: true };
+  const cached = { view: { ...view, paths: ["hook-project", "hook-project/<hex64>.json", ...view.paths] }, saved: false };
+
+  expect(sameHostView(cached, recovered)).toBe(true);
+  expect(sameHostView(recovered, cached)).toBe(true);
+  expect(sameHostView(cached, { ...recovered, saved: false })).toBe(false);
+  expect(sameHostView({ ...cached, saved: true }, { ...recovered, saved: false })).toBe(false);
+  expect(sameHostView({ ...cached, view: { ...cached.view, paths: [...cached.view.paths, "hook-project/unrelated.json"] } }, recovered)).toBe(false);
+  expect(sameHostView(cached, { ...recovered, view: { ...view, paths: [] } })).toBe(false);
+  expect(sameHostView(cached, { ...recovered, view: { ...view, rows: ["seed"] } })).toBe(false);
+  expect(sameHostView(cached, { ...recovered, view: { ...view, spool: 1 } })).toBe(false);
+});
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {
   const lookup = { dispatchMs: 4, intakeMs: 6, stageEndMs: 10, projectStartMs: 12, projectEndMs: 110, projectReceipt: false };

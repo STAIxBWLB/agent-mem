@@ -205,6 +205,11 @@ export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home
 
 const hookProjectPaths = new Set(["hook-project", "hook-project/<hex64>.json"]);
 
+// Replay commits the row without publishing the hook's derived project cache.
+function withoutAbsentCache(paths: string[], other: string[], otherRecovered: boolean) {
+  return paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
+}
+
 function withoutDescriptorResidue(paths: string[], other: string[], replayed: boolean,
   descriptor: Call["descriptor"], otherDescriptor: Call["descriptor"]) {
   const canonical = "projects/<hex16>/project.json";
@@ -222,9 +227,6 @@ function comparableAfterRecovery(ref: Call, native: Call, valid: boolean) {
       ref.spoolAfter !== 0 || ref.ownRow !== "exactly-one") differing.push("reference correctness");
   if (JSON.stringify(ref.rows) !== JSON.stringify(native.rows)) differing.push("capture rows");
   const refPaths = ref.home ?? [], nativePaths = native.home ?? [];
-  // Replay commits the row without publishing the hook's derived project cache.
-  const withoutAbsentCache = (paths: string[], other: string[], otherRecovered: boolean) =>
-    paths.filter(path => !otherRecovered || !hookProjectPaths.has(path) || other.includes(path));
   const refHome = withoutDescriptorResidue(withoutAbsentCache(refPaths, nativePaths, nativeRecovered),
     nativePaths, refRecovered, ref.descriptor, native.descriptor);
   const nativeHome = withoutDescriptorResidue(withoutAbsentCache(nativePaths, refPaths, refRecovered),
@@ -399,6 +401,31 @@ function setup(root: string, home: string, flag?: string): string {
   return hookRuntimeStatus;
 }
 
+interface HostView {
+  exit: number | null;
+  signal: string | number | null;
+  stdout: string;
+  stderr: string;
+  paths: string[];
+  spool: number;
+  rows: string[] | null;
+}
+
+interface HostSnapshot {
+  view: HostView;
+  saved: boolean;
+  descriptor?: Call["descriptor"];
+}
+
+export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
+  const normalize = (arm: HostSnapshot, peer: HostSnapshot) => ({
+    ...arm.view,
+    paths: withoutDescriptorResidue(withoutAbsentCache(arm.view.paths, peer.view.paths, peer.saved),
+      peer.view.paths, arm.saved, arm.descriptor, peer.descriptor),
+  });
+  return JSON.stringify(normalize(candidate, reference)) === JSON.stringify(normalize(reference, candidate));
+}
+
 // Cover the remaining host transports without installing any real client configuration.
 async function hostMatrix(root: string, home: string, jitHome: string): Promise<string[]> {
   const problems: string[] = [];
@@ -479,17 +506,12 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
       const candidate = compiled.observed ?? await compiled.complete!();
       const reference = jit.observed ?? await jit.complete!();
       const view = candidate.view;
-      const ref = reference.view;
       const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
         view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
         view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
         (!capture || view.rows.includes(own));
       if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
-      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && JSON.stringify({
-        ...view, paths: withoutDescriptorResidue(view.paths, ref.paths, candidate.saved, candidate.descriptor, reference.descriptor),
-      }) === JSON.stringify({
-        ...ref, paths: withoutDescriptorResidue(ref.paths, view.paths, reference.saved, reference.descriptor, candidate.descriptor),
-      })) return;
+      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
       difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
       problems.push(name);
     };
