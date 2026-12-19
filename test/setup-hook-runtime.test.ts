@@ -150,9 +150,11 @@ test("#1076 unsupported and overridden setup contexts never promise a build", as
     const preview = await runSetup("hook-runtime", "preview");
     expect(preview).toBe("This platform uses the Bun source hook.");
     expect(await runSetup("hook-runtime", "apply")).toBe(preview);
+    expect(JSON.parse(await runSetup("hook-runtime", "apply", { json: true }))).toEqual({ hookRuntime: preview, hookRuntimeStatus: "source" });
   } finally { spy.mockRestore(); if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
   for (const mode of ["preview", "apply", "undo"] as const) {
-    const message = JSON.parse(await runSetup("hook-runtime", mode, { env: {}, json: true })).hookRuntime;
+    const { hookRuntime: message, hookRuntimeStatus } = JSON.parse(await runSetup("hook-runtime", mode, { env: {}, json: true }));
+    expect(hookRuntimeStatus).toBe("unchanged");
     expect(message).toContain("not changed");
     expect(message).not.toContain("Build and verify");
   }
@@ -165,22 +167,24 @@ native("#1076 owner set survives no-op reapply, partial undo and a busy setup lo
   const lock = <T>(_dir: string, run: () => T) => run();
   try {
     const before = readFileSync(f.active, "utf8");
-    expect(prepareHookRuntime(["plugin"], "preview", lock)).toContain("Reuse");
+    expect(prepareHookRuntime(["plugin"], "preview", lock)).toEqual({ status: "reuse", message: expect.stringContaining("Reuse") });
     expect(readFileSync(f.active, "utf8")).toBe(before);
-    expect(prepareHookRuntime(["codex"], "apply", () => { throw Error("private lock details"); })).toContain("lock");
+    expect(prepareHookRuntime(["codex"], "apply", () => { throw Error("private lock details"); })).toEqual({ status: "unavailable", message: expect.stringContaining("lock") });
     expect(owners()).toEqual(["plugin"]);
     for (const target of ["claude", "codex", "claude"])
-      expect(prepareHookRuntime([target], "apply", lock)).toContain("current");
+      expect(prepareHookRuntime([target], "apply", lock)).toEqual({ status: "reuse", message: expect.stringContaining("current") });
     expect(owners()).toEqual(["claude", "codex", "plugin"]);
-    expect(prepareHookRuntime(["claude"], "undo", lock)).toContain("Other targets");
+    expect(prepareHookRuntime(["claude"], "undo", lock)).toEqual({ status: "active", message: expect.stringContaining("Other targets") });
     expect(owners()).toEqual(["codex", "plugin"]);
     expect(f.eligible()).toBe(f.file);
     prepareHookRuntime(["plugin"], "undo", lock);
     expect(owners()).toEqual(["codex"]);
     expect(f.eligible()).toBe(f.file);
-    expect(prepareHookRuntime(["codex"], "undo", lock)).toContain("Retired");
+    expect(prepareHookRuntime(["codex"], "undo", lock)).toEqual({ status: "retired", message: expect.stringContaining("Retired") });
     expect(existsSync(f.file)).toBeFalse();
     expect(existsSync(f.active)).toBeFalse();
+    expect(prepareHookRuntime(["codex"], "undo", lock).status).toBe("absent");
+    expect(prepareHookRuntime(["codex"], "preview", lock).status).toBe("build");
   } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
 });
 
@@ -236,7 +240,9 @@ Bun.spawnSync = (args, opts) => {
     { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
   expect(result.exitCode).toBe(0);
   expect(readFileSync(evidence, "utf8")).toBe("seedfresh");
-  expect(JSON.parse(result.stdout.toString()).hookRuntime).toContain("capture verification failed");
+  const report = JSON.parse(result.stdout.toString());
+  expect(report.hookRuntimeStatus).toBe("unavailable");
+  expect(report.hookRuntime).toContain("capture verification failed");
   expect(existsSync(f.active)).toBeFalse();
   expect(f.eligible()).toBeUndefined();
 });

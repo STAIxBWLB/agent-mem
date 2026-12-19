@@ -11,8 +11,10 @@ import { fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resol
 type Lock = <T>(dir: string, run: () => T) => T;
 const runtimePreview = "Build and verify a local hook executable (about 65-95 MB plus staging space). Keep the Bun source hook if preparation fails.";
 // Only constant causes and remedies may reach setup output. Native errors can contain private paths.
-const unavailable = (why: string) => "Compiled hook unavailable. " + why;
-function failure(error: unknown, stage: string): string {
+type RuntimeStatus = "build" | "reuse" | "active" | "retired" | "absent" | "source" | "unavailable" | "unchanged";
+const result = (status: RuntimeStatus, message: string) => ({ status, message });
+const unavailable = (why: string) => result("unavailable", "Compiled hook unavailable. " + why);
+function failure(error: unknown, stage: string) {
   if (!(error instanceof RuntimeError)) return unavailable(stage);
   switch (error.reason) {
     case "unsafe runtime directory": return unavailable("Check that the hook cache is an owner-only directory without symlinks.");
@@ -103,8 +105,8 @@ function retire(dir: string, record: RuntimeReceipt): void {
 }
 
 /** Never compile a foreign --root. Setup may register it, but only that install can build its own code. */
-export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" | "undo", lock: Lock): string {
-  if (!supportedRuntime()) return "This platform uses the Bun source hook.";
+export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" | "undo", lock: Lock) {
+  if (!supportedRuntime()) return result("source", "This platform uses the Bun source hook.");
   const preview = mode === "preview", undo = mode === "undo";
   let stage = "Check HOME and write access to the private hook cache.";
   try {
@@ -116,23 +118,23 @@ export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" 
     if ([root, memory].some(base => cache === base || cache.startsWith(base + sep) || base.startsWith(cache + sep)))
       return unavailable("Keep the package and memory home separate from the hook cache.");
     const active = join(dir, "active.json");
-    if (undo && !lstatSync(active, { throwIfNoEntry: false })) return "No compiled hook is registered.";
+    if (undo && !lstatSync(active, { throwIfNoEntry: false })) return result("absent", "No compiled hook is registered.");
     ensurePrivate(cache, preview);
     ensurePrivate(dir, preview);
     const inspect = () => {
       stage = "Check the private hook receipt and its permissions.";
       const old = lstatSync(active, { throwIfNoEntry: false }) ? readRuntime(dir, !undo) : undefined;
-      if (undo && !old) return "No compiled hook is registered.";
+      if (undo && !old) return result("absent", "No compiled hook is registered.");
       if (old && old.root !== root) return unavailable("The receipt belongs to another installation. Check the install root.");
       const reusable = old && !undo && resolveHookRuntime(root, home) && hash(readFileSync(join(dir, old.image))) === old.sha256;
-      if (preview) return reusable ? "Reuse the verified compiled hook for this installation." : runtimePreview;
+      if (preview) return reusable ? result("reuse", "Reuse the verified compiled hook for this installation.") : result("build", runtimePreview);
       stage = "Check permissions and free space in the private hook cache.";
       const owners = new Set(old?.owners);
       for (const target of targets) if (undo) owners.delete(target); else owners.add(target);
       if (!owners.size && old) {
         unlinkSync(active);
         retire(dir, old);
-        return "Retired the compiled hook.";
+        return result("retired", "Retired the compiled hook.");
       }
       const next = old && (undo || reusable) ? { ...old, owners: [...owners] } : build(dir, root, [...owners]);
       const temporary = join(dir, "pending-" + token());
@@ -145,7 +147,8 @@ export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" 
         throw error;
       }
       if (old && old.image !== next.image) retire(dir, old);
-      return undo ? "Other targets still use the compiled hook." : reusable ? "Compiled hook is current." : "Verified and activated the compiled hook.";
+      if (undo) return result("active", "Other targets still use the compiled hook.");
+      return reusable ? result("reuse", "Compiled hook is current.") : result("active", "Verified and activated the compiled hook.");
     };
     if (preview) return inspect();
     stage = "Check the setup lock and wait for active setup to finish.";

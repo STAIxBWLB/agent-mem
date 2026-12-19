@@ -1211,9 +1211,9 @@ export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): Setu
 
 export async function runSetup(target: string, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; style?: Style; columns?: number; verbose?: boolean } = {}): Promise<string> {
   if (target === "hook-runtime") {
-    const hookRuntime = usesRunningInstall(options) ? prepareHookRuntime(["plugin"], mode, withDirectoryLock)
-      : "Hook runtime not changed in an overridden setup context. Run amem setup hook-runtime from the installed CLI.";
-    return options.json ? JSON.stringify({ hookRuntime }, null, 2) : hookRuntime;
+    const { message: hookRuntime, status: hookRuntimeStatus } = usesRunningInstall(options) ? prepareHookRuntime(["plugin"], mode, withDirectoryLock)
+      : { status: "unchanged", message: "Hook runtime not changed in an overridden setup context. Run amem setup hook-runtime from the installed CLI." };
+    return options.json ? JSON.stringify({ hookRuntime, hookRuntimeStatus }, null, 2) : hookRuntime;
   }
   const plan = planSetup(target, mode, options), s = options.json ? PLAIN : options.style ?? PLAIN;
   const renderOptions: SetupRenderOptions = { columns: options.columns, verbose: options.verbose, ...(!options.json && mode !== "undo" && plan.placementWriter ? { writerCommands: setupWriterCommands(plan) } : {}) };
@@ -1226,8 +1226,8 @@ export async function runSetup(target: string, mode: SetupPlan["mode"], options:
   const output = withConsole(options.json ? JSON.stringify(result ?? plan, null, 2)
     : result ? setupResultText(result, s, plan, renderOptions) : setupPlanText(plan, s, renderOptions));
   if (!targets.length) return output;
-  const hookRuntime = prepareHookRuntime(targets, mode, withDirectoryLock);
-  return options.json ? JSON.stringify({ ...JSON.parse(output), hookRuntime }, null, 2) : output + "\n" + hookRuntime;
+  const { message: hookRuntime, status: hookRuntimeStatus } = prepareHookRuntime(targets, mode, withDirectoryLock);
+  return options.json ? JSON.stringify({ ...JSON.parse(output), hookRuntime, hookRuntimeStatus }, null, 2) : output + "\n" + hookRuntime;
   // #659: `setup all` keeps an acon plugin manifest the person already installed in step, from the same install root; it never
   // creates one, and undo leaves it to `setup console --undo`. A refresh error after setup applied is a note, never a throw.
   function withConsole(output: string): string {

@@ -117,7 +117,19 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 ## Compiled hook setup
 
-`amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Its JSON `hookRuntime` status distinguishes a new build, reuse and source execution. If setup cannot prepare an image, this field gives a reason and a check to perform. Hook-host setup includes that status when preparing its own installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
+`amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Setup can finish successfully even if the optional build fails. Check `hookRuntimeStatus` in JSON for the result and `hookRuntime` for the explanation and next step. Host setup includes both fields when it prepares the running installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
+
+| `hookRuntimeStatus` | Meaning |
+|---|---|
+| `build` | Preview would build and verify an executable. |
+| `reuse` | Preview would reuse the verified executable, or apply reused it. |
+| `active` | Apply activated the new executable, or other targets still own it after undo. |
+| `retired` | Undo removed the final registration. |
+| `absent` | Undo found no registration for this installation. |
+| `source` | This platform runs the Bun source hook. |
+| `unavailable` | Setup could not complete the requested runtime operation. An earlier registration may still be active. |
+| `unchanged` | An overridden setup context left the runtime alone. |
+
 
 ## Console (acon)
 

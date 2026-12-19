@@ -62,6 +62,7 @@ test("#1076 host preview includes the local runtime status in JSON without chang
   expect(result.exitCode).toBe(0);
   const plan = JSON.parse(result.stdout.toString());
   expect(plan.targets).toEqual(["claude"]);
+  expect(plan.hookRuntimeStatus).toBe(plan.hookRuntime.startsWith("Build") ? "build" : "source");
   expect(plan.hookRuntime).toMatch(/Build and verify|uses the Bun source hook/);
   expect(f.calls()).toEqual([]);
   expect(snapshot(f.root)).toEqual(before);

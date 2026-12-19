@@ -144,9 +144,9 @@ function setup(root: string, home: string, flag?: string): string {
     stdin: "ignore", stderr: "pipe", stdout: "pipe", timeout: 140_000,
   });
   strictEqual(child.exitCode, 0, "setup hook-runtime failed: " + child.stderr.toString().slice(0, 400));
-  const result = JSON.parse(child.stdout.toString()).hookRuntime;
-  log("setup", { action: flag ?? "preview", result });
-  return result;
+  const { hookRuntime: result, hookRuntimeStatus } = JSON.parse(child.stdout.toString());
+  log("setup", { action: flag ?? "preview", result, hookRuntimeStatus });
+  return hookRuntimeStatus;
 }
 
 // Cover the remaining host transports without installing any real client configuration.
@@ -216,10 +216,10 @@ async function checkInstalled(): Promise<void> {
     for (const dir of [home, jitHome, tmp]) mkdirSync(dir, { mode: 0o700 });
     process.env.TMPDIR = tmp;
     const root = install(lab);
-    setup(root, home);
+    strictEqual(setup(root, home), "build");
     ok(!existsSync(join(home, ".amem-hooks")));
     chmodSync(root, 0o555);
-    setup(root, home, "--apply");
+    strictEqual(setup(root, home, "--apply"), "active");
     const image = resolveHookRuntime(root, home);
     ok(image, "Setup did not activate a qualified binary from the packed install");
     log("image", { bytes: statSync(image).size });
@@ -231,7 +231,7 @@ async function checkInstalled(): Promise<void> {
     if (!verdict.ok || deadline.metric?.hookRuntime !== "pair") errors.push("deadline or recovery");
     errors.push(...await timed(root, home));
     errors.push(...await hostMatrix(root, home, jitHome));
-    setup(root, home, "--apply");
+    strictEqual(setup(root, home, "--apply"), "reuse");
     strictEqual(resolveHookRuntime(root, home), image);
     // A running builder and abandoned staging files must leave the previous generation usable.
     const dir = dirname(image), lock = join(dir, "setup.lock"), pending = join(dir, "pending-fixture");
@@ -240,7 +240,7 @@ async function checkInstalled(): Promise<void> {
     writeFileSync(pending, "{", { mode: 0o600 });
     writeFileSync(lock, JSON.stringify({ pid: process.pid, signature }), { flag: "wx", mode: 0o600 });
     try {
-      ok(setup(root, home, "--undo").includes("unavailable"));
+      strictEqual(setup(root, home, "--undo"), "unavailable");
       strictEqual(resolveHookRuntime(root, home), image);
     } finally { rmSync(lock); }
     // Same version, different source file. Only reapply may rebuild, even if no host changed.
@@ -248,10 +248,10 @@ async function checkInstalled(): Promise<void> {
     chmodSync(source, 0o600);
     writeFileSync(source, readFileSync(source, "utf8") + "\n");
     ok(!resolveHookRuntime(root, home));
-    setup(root, home, "--apply");
+    strictEqual(setup(root, home, "--apply"), "active");
     const rebuilt = resolveHookRuntime(root, home);
     ok(rebuilt && rebuilt !== image && !existsSync(image));
-    setup(root, home, "--undo");
+    strictEqual(setup(root, home, "--undo"), "retired");
     ok(!existsSync(rebuilt) && !resolveHookRuntime(root, home) && existsSync(pending));
     deepStrictEqual(errors, [], "Compiled hook release blocked: " + errors.join(", "));
     log("pass", { seeded: 24, timed: 90, cells: 6 });
