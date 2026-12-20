@@ -1,4 +1,5 @@
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 
@@ -32,13 +33,53 @@ export function readToolRetentionFile(path: string): number | undefined {
   } catch { return undefined; }
 }
 
-/** Merge the tool window into one config file, keeping every other key. Only a person's confirmed apply writes this. */
+/** Merge the tool window into one config file, keeping every other key, in one atomic replacement. */
 export function writeToolRetentionFile(path: string, days: number): void {
   if (!Number.isFinite(days) || days <= 0) throw new Error("capture.tool_retention_days must be a positive number");
-  let current: Record<string, unknown> = {};
-  try { const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown; if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) current = parsed as Record<string, unknown>; } catch { /* a new or unreadable file starts empty */ }
+  replaceAtomically(path, { ...rawConfig(path), tool_retention_days: days });
+}
+
+function replaceAtomically(path: string, value: Record<string, unknown>): void {
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify({ ...current, tool_retention_days: days }) + "\n", { mode: 0o600 });
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(tmp, path);
+  } finally { rmSync(tmp, { force: true }); }
+}
+
+function rawConfig(path: string): Record<string, unknown> {
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || stat.size > 64 * 1024) return {};
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+
+/**
+ * The single writer for capture config files (#1104): merges the given keys and publishes cap, authored and tool windows in
+ * one atomic rename, so no append ever reads an intermediate pair. Without an explicit tool window, an existing one is kept;
+ * a file that held only `retention_days` keeps its single window (AC2), so a cap-only update never shortens tool retention;
+ * and a new file gets the built-in tool window, never longer than its authored one.
+ */
+export function writeCaptureWindowsFile(path: string, config: { capMb?: number; retentionDays?: number; toolRetentionDays?: number },
+  defaults: { capMb: number; retentionDays: number }): { capMb?: number; retentionDays?: number; toolRetentionDays: number } {
+  for (const [key, value] of [["cap_mb", config.capMb], ["retention_days", config.retentionDays], ["tool_retention_days", config.toolRetentionDays]] as const) {
+    if (value !== undefined && (!Number.isFinite(value) || value <= 0)) throw new Error(`capture.${key} must be a positive number`);
+  }
+  const raw = rawConfig(path), oldCap = positive(raw.cap_mb), oldRetention = positive(raw.retention_days), oldTool = positive(raw.tool_retention_days);
+  const capMb = config.capMb ?? oldCap, retentionDays = config.retentionDays ?? oldRetention;
+  const retention = retentionDays ?? defaults.retentionDays;
+  const tool = Math.min(retention, config.toolRetentionDays ?? oldTool ?? (oldRetention !== undefined ? retention : CAPTURE_DEFAULT_TOOL_RETENTION_DAYS));
+  replaceAtomically(path, { cap_mb: capMb ?? defaults.capMb, retention_days: retention, tool_retention_days: tool });
+  return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), toolRetentionDays: tool };
+}
+
+/** The effective authored window for a shard directory without opening a store (shard file, home default, machine config, built-in). */
+export function authoredRetentionDays(dir: string, base: string): number {
+  return positive(rawConfig(join(dir, "config.json")).retention_days) ?? positive(rawConfig(join(base, "capture-config.json")).retention_days)
+    ?? loadAmemConfig(base).config.capture.retentionDays ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
 }
 
 /** Whether one config file sets `retention_days` (a valid value), the key every release reads. */

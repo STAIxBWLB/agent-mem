@@ -1,9 +1,9 @@
 import { assertCliPolicy } from "./cli-attribution.ts";
-import { readToolRetentionFile, writeToolRetentionFile } from "./capture-windows.ts";
+import { readToolRetentionFile, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { capacityReport, type ShardSplit } from "./capacity.ts";
-import { readCaptureConfigFile, writeCaptureConfigFile, type CaptureConfig } from "./capture.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { machineId } from "./store.ts";
@@ -76,10 +76,14 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   const identity = (rows: SplitTarget[]) => JSON.stringify(rows.map(({ key, dir, current }) => ({ key, dir, current })));
   if (!Array.isArray(approved.split) || identity(approved.split) !== identity(live)) throw new Error("capacity preview changed (a shard appeared or went, or a shard's config moved); re-run without --confirm");
   assertCliPolicy({ approved, live });
+  // #1104: a preview saved by an older release has no tool window; every target is checked before the first write.
+  const valid = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n > 0;
+  if (approved.split.some(row => !row?.target || !valid(row.target.capMb) || !valid(row.target.retentionDays) || !valid(row.target.toolRetentionDays))) {
+    throw new Error("capacity preview is from an older release or incomplete; re-run without --confirm");
+  }
   const written = approved.split.map(row => {
-    const file = join(row.dir, "config.json"), next = writeCaptureConfigFile(file, { capMb: row.target.capMb, retentionDays: row.target.retentionDays });
-    writeToolRetentionFile(file, row.target.toolRetentionDays);
-    return { key: row.key, cap_mb: next.capMb ?? row.target.capMb, retention_days: next.retentionDays ?? row.target.retentionDays, tool_retention_days: row.target.toolRetentionDays };
+    const file = join(row.dir, "config.json"), next = writeCaptureWindowsFile(file, row.target, { capMb: CAPTURE_DEFAULT_CAP_MB, retentionDays: CAPTURE_DEFAULT_RETENTION_DAYS });
+    return { key: row.key, cap_mb: next.capMb ?? row.target.capMb, retention_days: next.retentionDays ?? row.target.retentionDays, tool_retention_days: next.toolRetentionDays };
   });
   rmSync(file, { force: true });
   return { split: approved.split, written };

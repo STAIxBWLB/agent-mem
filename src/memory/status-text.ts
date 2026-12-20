@@ -81,6 +81,8 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   if (status.pending.rows && !interrupted) findings.push({ text: `${plural(status.pending.rows, "old-layout row")} wait for the shard migration`, next: ["amem migrate --shards --dry-run", "amem migrate --shards --resume"] });
   const transition = status.projectTransition;
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
+  // #1104: name what to do before authored rows age out of capture.
+  if (status.captureAgeOut?.authoredDueWithin7Days) findings.push({ text: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored capture row")} leave within 7 days; consolidate and review them to keep what matters`, next: ["amem consolidate", "amem review walk"] });
   const recap = status.sessionRecap, unbound = recap?.enabled && recap.captureBriefCache === "unbound";
   const overall: State = candidateState === "unavailable" || unbound ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;

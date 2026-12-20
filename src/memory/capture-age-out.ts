@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import { readCandidates } from "./candidate-pending.ts";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { readCaptureConfig } from "./capture.ts";
@@ -34,13 +34,9 @@ export function captureAgeOut(base: string, keys: readonly string[], now: number
       authored.add(config.retentionDays); tool.add(toolRetentionDays(dir, base, config.retentionDays));
       const cutoff = new Date(now - config.retentionDays * DAY_MS), soon = new Date(now - Math.max(0, config.retentionDays - withinDays) * DAY_MS);
       if (!Number.isFinite(cutoff.getTime()) || !Number.isFinite(soon.getTime())) continue;
-      try {
-        const db = new Database(file, { readonly: true });
-        try {
-          db.run("PRAGMA busy_timeout = 0");
-          due += (db.query(`SELECT COUNT(*) AS n FROM rows WHERE ${authoredEventSql()} AND at >= ? AND at < ?`).get(cutoff.toISOString(), soon.toISOString()) as { n: number }).n;
-        } finally { db.close(); }
-      } catch { /* a busy or unreadable store reports nothing rather than stalling status */ }
+      // The non-mutating sidecar reader (#1026/#723): no -wal/-shm is created, grown or removed, and a busy store reads as unavailable.
+      const read = readCandidates(file, db => (db.query(`SELECT COUNT(*) AS n FROM rows WHERE ${authoredEventSql()} AND at >= ? AND at < ?`).get(cutoff.toISOString(), soon.toISOString()) as { n: number }).n);
+      if (read.ok) due += read.value;
     }
   }
   if (!seen) return undefined;

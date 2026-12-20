@@ -20,7 +20,7 @@ import { CandidateStore, withPendingCandidates, type Candidate, type CandidateIn
 import { pendingSummary } from "../memory/candidate-pending.ts";
 import { candidateOverlapsBatch } from "../memory/candidate-overlaps.ts";
 import { capacityReport } from "../memory/capacity.ts";
-import { readCaptureConfigFile, writeCaptureConfigFile } from "../memory/capture.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, readCaptureConfigFile } from "../memory/capture.ts";
 import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
@@ -395,14 +395,17 @@ export const plugin = {
         case "capacity_apply": {
           const report = capacityReport({ memoryDir: base });
           if (!await policy().screen(report)) return refusal(report, policy());
-          const file = join(base, "capture-config.json"), current = readCaptureConfigFile(file);
-          const target = { capMb: report.proposal.capMb, retentionDays: report.proposal.retentionDays };
+          const { readToolRetentionFile, writeCaptureWindowsFile } = await import("../memory/capture-windows.ts");
+          const file = join(base, "capture-config.json"), currentTool = readToolRetentionFile(file);
+          const current = { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) };
+          // #1104: both windows are previewed, bound in the confirm token and published together.
+          const target = { capMb: report.proposal.capMb, retentionDays: report.proposal.retentionDays, toolRetentionDays: Math.min(report.proposal.toolRetentionDays, report.proposal.retentionDays) };
           // `amem capacity apply`: the CLI's preview file is replaced by the console's confirm token, bound to the same values.
           const blocked = gate(input, sha({ file, current, target }), { verb: "Apply capacity", changes: [{ op: existsSync(file) ? "modify" : "create", target: file }],
-            preview: [`cap_mb: ${current.capMb ?? "default"} -> ${target.capMb}`, `retention_days: ${current.retentionDays ?? "default"} -> ${target.retentionDays}`, `reason: ${report.proposal.reason}`] });
+            preview: [`cap_mb: ${current.capMb ?? "default"} -> ${target.capMb}`, `retention_days: ${current.retentionDays ?? "default"} -> ${target.retentionDays}`, `tool_retention_days: ${current.toolRetentionDays ?? "default"} -> ${target.toolRetentionDays}`, `reason: ${report.proposal.reason}`] });
           if (blocked) return blocked;
-          const written = writeCaptureConfigFile(file, target);
-          return { ok: true, message: `Capture capacity set to ${written.capMb} MB, ${written.retentionDays} days` };
+          const written = writeCaptureWindowsFile(file, target, { capMb: CAPTURE_DEFAULT_CAP_MB, retentionDays: CAPTURE_DEFAULT_RETENTION_DAYS });
+          return { ok: true, message: `Capture capacity set to ${written.capMb} MB, ${written.retentionDays} days (tool events ${written.toolRetentionDays})` };
         }
         case "project_forget": {
           const key = requireShard(base, projectArg(input)), state = projectState(base, key), shard = readCatalogFresh(base).find(p => p.key === key);

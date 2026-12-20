@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
@@ -8,6 +8,7 @@ import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { planGc, type GcResult } from "../src/memory/gc.ts";
 import { gcText } from "../src/memory/gc-text.ts";
 import { capacityReport, capacitySplit } from "../src/memory/capacity.ts";
+import { applySplit, previewSplit } from "../src/memory/capacity-split.ts";
 import type { MetricSample } from "../src/memory/metrics.ts";
 import { runCli } from "../src/cli.ts";
 import { captureSessionKey } from "../src/memory/capture-input.ts";
@@ -65,7 +66,7 @@ test("the tool window never exceeds the authored one, and a capacity rewrite kee
   const dir = home(), file = join(dir, "memory", "capture-config.json");
   writeToolRetentionFile(file, 60);
   writeCaptureConfigFile(file, { capMb: 64, retentionDays: 30 });
-  expect(readToolRetentionFile(file)).toBe(60);
+  expect(readToolRetentionFile(file)).toBe(30);   // the writer keeps the tool key, clamped to the authored window it writes
   expect(readCaptureConfigFile(file)).toEqual({ capMb: 64, retentionDays: 30 });
   seedAt(dir, [{ event: "PostToolUse", daysAgo: 40 }]);
   const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
@@ -97,9 +98,9 @@ test("AC2: a config with only retention_days, as an older release writes it, evi
   cleanup.push(() => store.close());
   expect(store.evict().expired).toBe(2);   // both 35-day rows, whatever their class; the 20-day tool row stays
   expect(store.rows().map(row => row.event)).toEqual(["PostToolUse"]);
-  // This version's writer keeps both keys, so the previous release still reads retention_days and evicts nothing newer than it.
+  // This version's writer keeps both keys and the single legacy window, so the previous release still reads retention_days and evicts nothing newer than it.
   writeCaptureConfigFile(file, { capMb: 64 });
-  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 30, tool_retention_days: 14 });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 30, tool_retention_days: 30 });
 });
 
 test("AC3: a 36-day-old pending Record-derived candidate keeps its quoted row through eviction and review accept verifies it", async () => {
@@ -205,4 +206,61 @@ test("status age-out leaves out rows already past their window", () => {
   const dir = home();
   seed(dir, [{ event: "Record", daysAgo: 60 }, { event: "Record", daysAgo: 40 }]);
   expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
+});
+
+test("a cap-only update to a legacy single-window file keeps that window for tool rows, in one file write", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }]);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30 }) + "\n", { mode: 0o600 });
+  writeCaptureConfigFile(file, { capMb: 64 });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 30, tool_retention_days: 30 });
+  expect(readdirSync(join(dir, "memory")).filter(name => name.endsWith(".tmp"))).toEqual([]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(0);
+});
+
+test("eviction scans a bounded page of the retained authored band and still removes tool rows inside it", () => {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 3000 }, () => ({ event: "Record", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 30 }, { event: "PostToolUse", daysAgo: 16 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  const queries: string[] = [], query = (store as unknown as { db: { query: (sql: string) => unknown } }).db;
+  const original = query.query.bind(query);
+  query.query = (sql: string) => { queries.push(sql); return original(sql); };
+  const result = store.evict();
+  expect(result.expired).toBe(1);   // the 30-day tool row sorts before the authored band and goes
+  // Every band page is LIMITed; no unbounded range walk over the retained authored rows.
+  expect(queries.filter(sql => sql.includes("FROM rows WHERE at")).every(sql => sql.includes("LIMIT"))).toBe(true);
+});
+
+test("the brief observes the authored cutoff before eviction", () => {
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 50 }, { event: "Record", daysAgo: 10 }, { event: "Recap", daysAgo: 50 }, { event: "Recap", daysAgo: 10 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.readBriefRecords().rows.map(row => Math.round((NOW - Date.parse(row.at)) / DAY))).toEqual([10]);
+  expect(store.readBriefSummaries().rows.map(row => Math.round((NOW - Date.parse(row.at)) / DAY))).toEqual([10]);
+});
+
+test("a split preview without tool windows (older release) is refused before any shard file changes", () => {
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 1 }]);
+  const preview = previewSplit(base, { now: () => NOW });
+  const shard = preview.split[0]!, shardFile = join(shard.dir, "config.json"), before = existsSync(shardFile) ? readFileSync(shardFile, "utf8") : null;
+  const file = join(base, "capacity-split.preview.json"), saved = JSON.parse(readFileSync(file, "utf8")) as { split: { target: Record<string, unknown> }[] };
+  for (const row of saved.split) delete row.target.toolRetentionDays;
+  writeFileSync(file, JSON.stringify(saved) + "\n", { mode: 0o600 });
+  expect(() => applySplit(base, { now: () => NOW + 1000 })).toThrow("older release");
+  expect(existsSync(shardFile) ? readFileSync(shardFile, "utf8") : null).toBe(before);
+});
+
+test("status age-out reads without creating WAL sidecars", () => {
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 40 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW }), db = join(store.dir, "capture.db");
+  store.close();
+  for (const sidecar of ["-wal", "-shm"]) rmSync(db + sidecar, { force: true });
+  expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
+  expect(existsSync(db + "-wal") || existsSync(db + "-shm")).toBe(false);
 });

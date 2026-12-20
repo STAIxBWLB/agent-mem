@@ -16,7 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
-import { authoredEventSql, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, captureCutoffs, readToolRetentionFile, toolRetentionDays } from "./capture-windows.ts";
+import { captureCutoffs, isAuthoredEvent, toolRetentionDays, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -178,20 +178,9 @@ export function readCaptureConfigFile(path: string): Partial<CaptureConfig> {
 
 /** Merge `config` into one config file; only given keys change. The person (or R7's apply) writes these, never an agent. */
 export function writeCaptureConfigFile(path: string, config: Partial<CaptureConfig>): Partial<CaptureConfig> {
-  const next = { ...readCaptureConfigFile(path) };
-  if (config.capMb !== undefined) {
-    if (!Number.isFinite(config.capMb) || config.capMb <= 0) throw new Error("capture.cap_mb must be a positive number");
-    next.capMb = config.capMb;
-  }
-  if (config.retentionDays !== undefined) {
-    if (!Number.isFinite(config.retentionDays) || config.retentionDays <= 0) throw new Error("capture.retention_days must be a positive number");
-    next.retentionDays = config.retentionDays;
-  }
-  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  // #1104 AC2: this version writes both windows, keeping a tool window already set. A file with only retention_days reads as one
-  // window for every row, so the built-in tool window is written explicitly rather than left implied.
-  const retention = next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS, tool = readToolRetentionFile(path) ?? Math.min(CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, retention);
-  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: retention, tool_retention_days: tool }) + "\n", { mode: 0o600 });
+  // #1104: one atomic write of both windows; an existing single legacy window is kept (capture-windows.ts).
+  const { toolRetentionDays: _tool, ...next } = writeCaptureWindowsFile(path, { ...(config.capMb === undefined ? {} : { capMb: config.capMb }), ...(config.retentionDays === undefined ? {} : { retentionDays: config.retentionDays }) },
+    { capMb: CAPTURE_DEFAULT_CAP_MB, retentionDays: CAPTURE_DEFAULT_RETENTION_DAYS });
   return next;
 }
 
@@ -757,9 +746,14 @@ export class CaptureStore {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
     const start = performance.now();
-    // #1104: one bounded pass over both classes. A tool row leaves after the tool window, an authored row after the authored one.
+    // #1104: past the authored cutoff every row has expired (the tool window is never longer), so that range deletes on the `at`
+    // index like before. Between the two cutoffs only tool rows go; that band is walked by a bounded scan, never a whole range.
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.retentionDays);
-    const expired = cut ? this.evictWhere(`at < ? AND (NOT ${authoredEventSql()} OR at < ?)`, [cut.tool, cut.authored], start) : { rows: 0, bytes: 0 };
+    let expired = { rows: 0, bytes: 0 };
+    if (cut) {
+      expired = this.evictWhere("at < ?", [cut.authored], start);
+      if (cut.tool > cut.authored) expired.rows += this.evictToolBand(cut.authored, cut.tool, start);
+    }
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
@@ -768,6 +762,38 @@ export class CaptureStore {
       trimmed += removed.rows;
     }
     return { expired: expired.rows, trimmed };
+  }
+
+  /**
+   * Tool rows in [authored, tool): pages of at most CAPTURE_EVICT_BATCH_ROWS scanned rows, resuming after the last (at, id),
+   * at most CAPTURE_EVICT_MAX_BATCHES pages and within the time budget. Retained authored rows cost one page slot each, so a
+   * band of only authored rows ends the sweep after the page bound instead of rescanning the whole band.
+   */
+  /** ISO time before which authored rows are past their window; undefined for an unrepresentable window. */
+  private authoredCutoff(): string | undefined {
+    const at = new Date(this.now() - this.retentionDays * 24 * 3600_000);
+    return Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
+  }
+
+  private evictToolBand(from: string, to: string, start: number): number {
+    let removed = 0, after: { at: string; id: number } | undefined;
+    for (let page = 0; page < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; page++) {
+      const scanned = (after
+        ? this.db.query("SELECT id, bytes, event, at FROM rows WHERE at < ? AND (at > ? OR (at = ? AND id > ?)) ORDER BY at, id LIMIT ?").all(to, after.at, after.at, after.id, CAPTURE_EVICT_BATCH_ROWS)
+        : this.db.query("SELECT id, bytes, event, at FROM rows WHERE at >= ? AND at < ? ORDER BY at, id LIMIT ?").all(from, to, CAPTURE_EVICT_BATCH_ROWS)) as { id: number; bytes: number; event: string; at: string }[];
+      if (!scanned.length) break;
+      const last = scanned[scanned.length - 1]!;
+      after = { at: last.at, id: last.id };
+      const doomed = scanned.filter(row => !isAuthoredEvent(row.event)).map(({ id, bytes, event }) => ({ id, bytes, event }));
+      if (doomed.length) {
+        const { briefThrough } = this.db.transaction(() => deleteCaptureRows(this.db, this.dir, this.key, doomed)).immediate();
+        if (briefThrough) pendingBriefEvictions.add(this);
+        this.briefCommitId = Math.max(this.briefCommitId, briefThrough);
+        removed += doomed.length;
+      }
+      if (scanned.length < CAPTURE_EVICT_BATCH_ROWS) break;
+    }
+    return removed;
   }
 
   private evictWhere(where: string, bind: string[], start: number): { rows: number; bytes: number } {
@@ -862,6 +888,9 @@ export class CaptureStore {
         .all(this.key, limit + 1) as RawRow[];
       partial = this.db.query("SELECT id FROM rows INDEXED BY rows_at ORDER BY at DESC,id DESC LIMIT 129").all().length > 128;
     }
+    // #1104: the brief observes the authored cutoff before eviction runs. Rows are newest first, so the expired ones are the tail.
+    const cutoff = this.authoredCutoff();
+    if (cutoff !== undefined) rows = rows.filter(row => row.at >= cutoff);
     return { rows: rows.slice(0, limit).map(toRow), partial: partial || rows.length > limit };
   }
 
@@ -967,6 +996,9 @@ export class CaptureStore {
         .all(this.key, limit + 1) as RawRow[];
       partial = this.db.query("SELECT id FROM rows INDEXED BY rows_at ORDER BY at DESC,id DESC LIMIT 129").all().length > 128;
     }
+    // #1104: the brief observes the authored cutoff before eviction runs. Rows are newest first, so the expired ones are the tail.
+    const cutoff = this.authoredCutoff();
+    if (cutoff !== undefined) rows = rows.filter(row => row.at >= cutoff);
     return { rows: rows.slice(0, limit).map(toRow), partial: partial || rows.length > limit };
   }
 
