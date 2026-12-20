@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { toolInputLine, withholdToolArguments } from "../src/memory/capture-input.ts";
+import { withholdToolArguments } from "../src/memory/capture-input.ts";
+import { toolInputLine } from "../src/memory/tool-excerpt.ts";
 
 const prefix = "ahub answer qs-1 q=a";
 for (const [command, expected] of [

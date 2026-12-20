@@ -5,8 +5,9 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { CaptureAppend, CaptureInput } from "./memory/capture.ts";
 import { parseRecordLines, type ParsedRecord, type RecordDropReason } from "./hook-record.ts";
-import { captureSessionKey, CAPTURE_MAX_EXCERPT, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputFields, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
+import { captureSessionKey, CAPTURE_MAX_EXCERPT, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
+import { lazyModule } from "./memory/lazy-module.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions, loadAmemConfig, repoConfigRoot } from "./memory/config.ts";
 import { fold } from "./memory/policy.ts";
@@ -16,6 +17,8 @@ import { appendMetrics, type CaptureDropReason } from "./memory/metrics.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES } from "./hook-contract.ts";
 import { isOwnAmemReadCall } from "./amem-read-tools.ts";
+// #729/#1100: tool-excerpt shaping loads only on tool events, off the eager hook closure.
+const toolExcerpt = lazyModule(() => require("./memory/tool-excerpt.ts") as typeof import("./memory/tool-excerpt.ts"));
 
 // #199: v1 records (closed key set, no format field) are read, never written. Every 0.14-0.17 decoder deletes a record it cannot verify,
 // so a record that adds a field publishes under a name the v1 pattern does not match (`hook-v2-`); old versions then ignore it
@@ -747,23 +750,32 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const configured = loadAmemConfig(base, repoConfigRoot(cwd)).config;   // the repository's .amem/config narrows here too
   const toolEvent = event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
   const contentText = typeof content === "string" ? content : JSON.stringify(content) ?? "";
-  const excerpt = toolEvent
-    ? toolCaptureExcerpt(toolInputFields(tool), contentText, Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT))
-    : contentText;
+  const cap = Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT), excerpt = toolEvent ? toolExcerpt().toolCaptureExcerpt(toolExcerpt().toolInputFields(tool), contentText, cap) : contentText;
   // #173: attribution. Only a fixed-width hash of the native session id is kept, never the id or transcript path;
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.
   const session = captureSessionKey(value.session_id);
   const subagent = typeof value.agent_id === "string" && value.agent_id.length > 0;
+  // Keep the normalizer's screen as well as the full envelope and bounded tool text screens.
+  const screen = (text: string) => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern)));
   const capture = normalizeCaptureFields({ agent: options.agent ?? "claude", event, paths, status: event === "PostToolUseFailure" ? "failed" : "ok",
     ...(session ? { session } : {}), ...(subagent ? { subagent: true } : {}),
     ...(typeof value.tool_name === "string" ? { tool: value.tool_name } : {}), excerpt },
-    undefined,
-    (text: string) => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),   // keep the normalizer's screen as well as the full envelope and bounded tool text screens
+    undefined, screen,
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, ...(configured.denyPaths.length ? { denyPaths: configured.denyPaths } : {}) });
   // The unchanged normalizer screen and final whole-capture policy also cover the joined input/content.
   // Enriched tool rows are refused rather than persisting the normalizer's redaction marker.
   if (toolEvent && capture.excerpt === "[secret-screened]") return undefined;
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
+  // #1100: the uncompacted pre-#1100 excerpt passes the same screens, so compaction never admits what the joined text refused.
+  if (toolEvent) {
+    const all = toolExcerpt().toolInputFields(tool, true);
+    all.whole = all.map(() => false);
+    const full = clipCaptureUtf8(toolExcerpt().toolCaptureExcerpt(all, contentText), cap);
+    if (full !== excerpt) {
+      if (screen(full)) return undefined;
+      if (!await policy.screen({ cwd, capture: { ...capture, excerpt: full } })) return refusedByPolicy(options);
+    }
+  }
   if (!await policy.screen({ cwd, capture })) return refusedByPolicy(options);
   return publishCapture(event, capture, { ...options, cwd, base });
 }

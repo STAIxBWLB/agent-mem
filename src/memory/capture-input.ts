@@ -16,8 +16,6 @@ export class RecordNormalizationRefusal extends Error {
   }
 }
 export const TOOL_INPUT_LINE_BYTES = 512;
-const TOOL_INPUT_ORDER = ["command", "pattern", "query", "url", "description", "prompt", "skill", "subject"] as const;
-const TOOL_INPUT_OMIT = new Set(["content", "old_string", "new_string", "edits"]);
 const ROW_OVERHEAD_BYTES = 96;
 /** The session key is a fixed-width hash prefix, so it adds a bounded amount covered by the row overhead. */
 export const SESSION_KEY = /^[a-f0-9]{16}$/;
@@ -202,29 +200,6 @@ export function withholdToolArguments(argumentsText: string): string {
   }
   // Parsing drops duplicate keys. Inspect all serialized literals before preserving an unchanged original.
   return changed ? JSON.stringify(holder.value) : withholdUnparsedArguments(argumentsText);
-}
-
-export function toolInputFields(input: unknown): string[] {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return [];
-  const byKey = new Map(Object.entries(input).filter(([k, v]) => typeof v === "string" && !TOOL_INPUT_OMIT.has(k.toLowerCase()) && v.length > 0));
-  const out: string[] = [];
-  for (const key of [...TOOL_INPUT_ORDER.filter(k => byKey.has(k)), ...[...byKey.keys()].filter(k => !(TOOL_INPUT_ORDER as readonly string[]).includes(k)).sort()]) {
-    const value = clipCaptureUtf8(withholdAnswerCommand(stripPrivateSpans(byKey.get(key) as string)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "), TOOL_INPUT_LINE_BYTES);
-    if (value && !(/^(description|prompt|subject|title|summary)$/i.test(key) && out.includes(value))) out.push(value);
-  }
-  return out;
-}
-
-const joinInput = (fields: readonly string[]) => clipCaptureUtf8(fields.join(" | "), TOOL_INPUT_LINE_BYTES).trimEnd();
-export const toolInputLine = (input: unknown): string => joinInput(toolInputFields(input));
-
-/** #1100: exact first-line echo kept once; outcome keeps 3/4 of max. */
-export function toolCaptureExcerpt(fields: readonly string[], content: string, max = 1e9): string {
-  const text = stripPrivateSpans(content), echo = (head: string) => !!text && (text === head || text.startsWith(head + "\n"));
-  let line = joinInput(fields);
-  line = !line || echo(line) ? "" : joinInput(fields.filter(f => !echo(f)));
-  if (line && text) line = clipCaptureUtf8(line, Math.max(max >> 2, max - Buffer.byteLength(text) - 1)).trimEnd();
-  return clipCaptureUtf8(line && text ? `${line}\n${text}` : line || text, max);
 }
 
 /** Pure capture shaping; no store, project lookup or filesystem operation is loaded or invoked here. */

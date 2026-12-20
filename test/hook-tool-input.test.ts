@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stageHookCapture } from "../src/hook-spool.ts";
-import { toolCaptureExcerpt, toolInputFields, toolInputLine } from "../src/memory/capture-input.ts";
+import { toolCaptureExcerpt, toolInputFields, toolInputLine } from "../src/memory/tool-excerpt.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 const fixtures: ReturnType<typeof hookFixture>[] = [];
@@ -123,10 +123,10 @@ test("#1100: near matches, changed arguments and echoes elsewhere keep both copi
 });
 
 test("#1100: only restating display roles drop an exact copy; other roles keep equal values", () => {
-  expect(toolInputFields({ command: "make", description: "make" })).toEqual(["make"]);
-  expect(toolInputFields({ command: "make", description: "make it" })).toEqual(["make", "make it"]);
-  expect(toolInputFields({ pattern: "foo", query: "foo" })).toEqual(["foo", "foo"]);
-  expect(toolInputFields({ pattern: "foo", path: "foo" })).toEqual(["foo", "foo"]);
+  expect([...toolInputFields({ command: "make", description: "make" })]).toEqual(["make"]);
+  expect([...toolInputFields({ command: "make", description: "make it" })]).toEqual(["make", "make it"]);
+  expect([...toolInputFields({ pattern: "foo", query: "foo" })]).toEqual(["foo", "foo"]);
+  expect([...toolInputFields({ pattern: "foo", path: "foo" })]).toEqual(["foo", "foo"]);
 });
 
 test("#1100: the outcome keeps its budget before a long input and clipping is stable for Korean and emoji", () => {
@@ -163,4 +163,32 @@ test("#1100: staged excerpts shrink on echoed input; failure, success and Pre st
   expect(other).toBe(`git status\n${command}\nunrelated`);
   const secret = await excerptOf("PostToolUse", { tool_input: { command: "echo AKIAABCDEFGHIJKLMNOP" }, tool_response: "echo AKIAABCDEFGHIJKLMNOP\nAKIAABCDEFGHIJKLMNOP" });
   expect(secret === undefined || !secret.includes("AKIA")).toBe(true);
+});
+
+test("#1100 review: an outcome that fits the cap stays whole and the input takes only the rest", () => {
+  const input = "i".repeat(200), outcome = "o".repeat(249) + "!";
+  const excerpt = toolCaptureExcerpt([input], outcome, 300);
+  expect(excerpt.endsWith("\n" + outcome)).toBe(true);
+  expect(Buffer.byteLength(excerpt)).toBe(300);
+});
+
+test("#1100 review: a clipped, withheld or flattened field never proves an echo", () => {
+  const long = "x".repeat(600), fields = toolInputFields({ command: long });
+  expect(fields.whole).toEqual([false]);
+  expect(toolCaptureExcerpt(fields, `${"x".repeat(512)}\nok`)).toBe(`${"x".repeat(512)}\n${"x".repeat(512)}\nok`);
+  expect(toolCaptureExcerpt(toolInputFields({ command: "a\tb" }), "a b\nok")).toBe("a b\na b\nok");
+});
+
+test("#1100 review: an echo removes one field only; an equal value in another role stays", () => {
+  expect(toolCaptureExcerpt(toolInputFields({ pattern: "foo", path: "foo" }), "foo\nbar")).toBe("foo\nfoo\nbar");
+});
+
+test("#1100 review: compaction never admits text the uncompacted join refuses", async () => {
+  const f = fixture(); mkdirSync(f.base, { recursive: true });
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["alpha | omega"] }));
+  const options = { cwd: f.cwd, base: f.base };
+  expect(await stageHookCapture("PostToolUse", { cwd: f.cwd, tool_input: { command: "alpha", query: "omega" }, tool_response: "alpha\nresult" }, options)).toBeUndefined();
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["make | make"] }));
+  expect(await stageHookCapture("PostToolUse", { cwd: f.cwd, tool_input: { command: "make", description: "make" }, tool_response: "ok" }, options)).toBeUndefined();
+  expect(pending(f)).toEqual([]);
 });
