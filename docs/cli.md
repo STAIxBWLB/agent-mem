@@ -198,6 +198,25 @@ Whether the stored notes are still *right* is measured separately by `amem eval 
 
 The R7 capacity advisor reports this machine's load and proposes capture bounds: `amem capacity [--json]` shows capture size and growth, disk, memory, the rolling `metrics.jsonl` readings and the proposal with its binding constraint; `amem capacity apply [--cap-mb N] [--retention-days N]` saves a preview, and only a matching later `--confirm` writes the home default config. The CLI previews capacity changes and writes only when the matching command is repeated with `--confirm`; an agent marker does not refuse the command. The read-only proposal is also available through `amem_capacity`. Under the 2026-10-17 owner decision (item 2) the proposal is the largest cap and retention that fit, and it may be above the current values: the cap is the disk-share bound itself (default 2% of free space, `--disk-share`), and retention is the share divided by the measured daily growth, up to a 365-day ceiling (a `ponytail:` constant, a person setting is the upgrade path). A hook p95 over 150 ms or hook RSS over 100 MB halves the proposed cap, and recorded MCP search process peak RSS over 320 MB halves the retention (#565). The live capacity threshold is separate from the 200 MB CI fixture gate. The reason names every binding constraint: `disk-share retention` or `retention ceiling`, `disk-share cap`, `R3 search RSS`, `R2 hook cost`. JSON also groups stable identifiers in `proposal.reasons.disk` (`disk-share-retention`, `retention-ceiling`, `disk-share-cap`) and `proposal.reasons.performance` (`r3-search-rss`, `r2-hook-cost`). The `performanceOnlyCuts` array lists `retention` or `cap` when the disk and ceiling calculation would keep or raise that setting and the performance adjustment takes it below the current value. Text output names those cuts. A proposal is never written by the advisor, and `apply` still takes `--cap-mb` and `--retention-days` to override it. Benchmark samples stay in the measuring script's synthetic home; only real hook and search invocations feed the advisor's rolling metrics.
 
+### Prune and compact local capture
+
+```sh
+amem capture prune --class claude-mem-import --class pre-tool-covered --before 2026-10-01T00:00:00Z
+amem capture compact --project github.com/org/repo
+```
+
+Both commands default to the current project. Use `--project <key>` for a different project or `--all` for local capture shards of this machine. Add `--json` for machine-readable output. Preview reports a fingerprint and writes no files. Repeat the same command with `--confirm --fingerprint <fingerprint>` to apply the preview. If a checkpointed snapshot is unavailable because of pending WAL frames or a rollback journal, close the capture writers and preview again.
+
+Prune reports the number of selected rows, total excerpt bytes and oldest and newest captured timestamps per shard. Repeat `--class` to select a union. The optional `--before` applies a strict UTC cutoff to the selected rows.
+
+- `claude-mem-import` selects rows from claude-mem.
+- `pre-tool-covered` selects PreToolUse rows with a later PostToolUse or PostToolUseFailure in the same identified session and tool. The later event is determined by capture row ID.
+- `exact-duplicate` selects duplicate rows with the same project, agent, event, tool, session and excerpt. The lowest row ID in the group is kept by this class.
+
+Deletion runs in bounded batches. If the receipt shows remaining rows, preview again before confirming another batch. A shard that becomes busy or changes after confirmation preflight can be skipped even when another shard completes. Pruning claude-mem rows advances a per-shard timestamp watermark. Later claude-mem capture imports skip source rows at or below that mark even with `--restart` or a wider `--capture-days` window. This also skips older source rows that have never been imported.
+
+Compact reports file bytes, free pages, their estimated reclaimable bytes, free disk space, and the disk requirement. It reserves twice the file size plus the larger of 16 MiB and 10% of the file size and checks available space again before running in-place SQLite `VACUUM`. Close live readers and sessions with reader leases before confirming. Busy shards are left in place. Hooks continue to spool when they meet the writer lock.
+
 ## Repo scope (#15 T4)
 
 Team-shareable decisions, contracts and `fail` lessons can live in the repository itself, in `.amem/log.jsonl`, and travel with git. Nothing enters it by itself.

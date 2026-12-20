@@ -2001,6 +2001,43 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       : `kept ${line.key} apart from ${line.prev} for this directory; the notice stops. To join them later: ${transition.aliasCommand}`;
   }
   if (sub === "capture") {
+    const action = parsed.path[1];
+    if (action === "prune" || action === "compact") {
+      const { CAPTURE_PRUNE_CLASSES, CaptureMaintenanceRefusal, confirmCaptureMaintenance, previewCaptureMaintenance } = await import("./memory/capture-prune.ts");
+      const { captureMaintenanceText } = await import("./memory/capture-prune-text.ts");
+      const selected = options["--project"];
+      if (options["--all"] && selected !== undefined) throw new CommandUsageError("For amem capture prune or amem capture compact, choose either --project or --all.");
+      const scope = options["--all"] ? {} : { project: typeof selected === "string" ? selected : boundProject() };
+      const classes = [...new Set(repeated(args, "--class"))].sort();
+      const isClass = (value: string): value is typeof CAPTURE_PRUNE_CLASSES[number] => CAPTURE_PRUNE_CLASSES.some(kind => kind === value);
+      if (action === "prune" && (!classes.length || !classes.every(isClass)))
+        throw new CommandUsageError(`For amem capture prune, choose --class from ${CAPTURE_PRUNE_CLASSES.join(", ")}.`);
+      const before = options["--before"];
+      const cutoff = typeof before === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(before) ? new Date(before) : undefined;
+      if (before !== undefined && (!cutoff || Number.isNaN(cutoff.getTime()) || cutoff.toISOString() !== (typeof before === "string" && before.length === 20 ? before.slice(0, -1) + ".000Z" : before)))
+        throw new CommandUsageError("amem capture prune --before takes an ISO UTC timestamp such as 2026-01-01T00:00:00Z.");
+      const fingerprint = options["--fingerprint"];
+      const confirm = options["--confirm"] === true;
+      if (confirm !== (typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint)) || !confirm && fingerprint !== undefined)
+        throw new CommandUsageError("Preview with amem capture prune or amem capture compact, then repeat with --confirm and --fingerprint from that preview.");
+      const request = action === "compact" ? { action, ...scope } as const : {
+        action, ...scope, classes: classes.filter(isClass), ...(cutoff ? { before: cutoff.toISOString() } : {}),
+      } as const;
+      try {
+        if (actor === "agent") {
+          administrative({ command: parsed.path, arguments: args });
+          if (confirm) administrative(previewCaptureMaintenance(memoryHome(), request));
+        }
+        const result = administrative(confirm && typeof fingerprint === "string"
+          ? confirmCaptureMaintenance(memoryHome(), request, fingerprint) : previewCaptureMaintenance(memoryHome(), request));
+        if (result.shards.some(shard => "reason" in shard && shard.reason)) context.onExitCode?.(EXIT.fail);
+        return options["--json"] ? JSON.stringify(result, null, 2) : captureMaintenanceText(result);
+      } catch (error) {
+        if (!(error instanceof CaptureMaintenanceRefusal)) throw error;
+        context.onExitCode?.(EXIT.fail);
+        return options["--json"] ? JSON.stringify({ reason: error.reason }) : captureMaintenanceText({ reason: error.reason });
+      }
+    }
     const session = options["--session"];
     if (typeof session !== "string" || !/^[0-9a-f]{16}$/.test(session) || options["--format"] !== "jsonl" || options["--read-only"] !== true)
       throw new CommandUsageError("usage: amem capture export <project> --session <hash> --format jsonl --read-only");
