@@ -8,6 +8,9 @@ import { confirmCaptureMaintenance, previewCaptureMaintenance, type CaptureMaint
 import { importClaudeMemCapture } from "../src/memory/import.ts";
 import { registerReaderLease } from "../src/memory/reader-lease.ts";
 import { appendAlias } from "../src/memory/shard.ts";
+import { CandidateStore } from "../src/memory/candidates.ts";
+import { recordCandidates, recordCaptureLookup, recordSourceCheck } from "../src/memory/record-candidates.ts";
+import { MemoryStore } from "../src/memory/store.ts";
 import { runCli } from "../src/cli.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 
@@ -84,6 +87,45 @@ test("preview stays read-only and selects classes, preserving uncovered rows and
       actual: (db.query("SELECT CAST(value AS INTEGER) AS n FROM meta WHERE key = 'bytes'").get() as { n: number }).n,
     });
   } finally { db.close(); }
+});
+
+test("exact duplicates preserve authored rows and a candidate citing the later Record", () => {
+  const f = fixture();
+  const authored = ["Record", "Recap", "Compact"];
+  const later = new Date(Date.parse(older) + 1_000).toISOString();
+  for (const event of [...authored, "PostToolUse"]) {
+    for (const at of [older, later]) f.store.append({ project: f.project, agent: "claude", event, at,
+      ...(sessions[0] ? { session: sessions[0] } : {}), excerpt: "amem: decision | - | Keep authored source evidence" });
+  }
+  const originals = f.store.rows();
+  const ids = originals.filter(row => authored.includes(row.event)).map(row => row.id);
+  expect(ids).toHaveLength(6);
+  const cited = originals.find(row => row.event === "Record" && row.at === later)!;
+  const [proposal] = recordCandidates({ rows: [cited], partial: false }, f.project, { queued: new Set(), reviewed: new Set() }).proposals;
+  expect(proposal?.input).toMatchObject({ record: { sources: [{ at: later }] } });
+  f.store.close();
+  const candidates = new CandidateStore({ memoryDir: f.base });
+  try {
+    const candidateId = candidates.put(proposal!.input, "public");
+    const request = prune("exact-duplicate");
+    const preview = previewCaptureMaintenance(f.base, request);
+    expect(preview.shards[0]).toMatchObject({ rows: 1 });
+    expect(confirmCaptureMaintenance(f.base, request, preview.fingerprint).shards[0]).toMatchObject({ removedRows: 1, remainingRows: 0 });
+
+    const reader = f.open();
+    try {
+      expect(reader.rows().filter(row => authored.includes(row.event)).map(row => row.id)).toEqual(ids);
+      expect(reader.rows().filter(row => row.event === "PostToolUse")).toHaveLength(1);
+    } finally { reader.close(); }
+
+    const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true, screen: () => "promote" });
+    try {
+      const accepted = candidates.accept(candidateId, { project: f.project, actor: "person", verdict: "public", store,
+        policy: () => true, recordSource: recordSourceCheck(recordCaptureLookup(f.base, f.cwd)) });
+      expect(accepted.alreadyAccepted).toBe(false);
+      expect(store.get(accepted.noteId, f.project)?.text).toContain("Keep authored source evidence");
+    } finally { store.close(); }
+  } finally { candidates.close(); }
 });
 
 test("prune bounds each confirm and reports remaining rows", () => {

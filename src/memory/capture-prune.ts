@@ -104,7 +104,8 @@ function pruneRows(db: Database, request: Extract<CaptureMaintenanceRequest, { a
     ) post ON post.session = pre.session AND post.tool = pre.tool AND post.last_post > pre.id WHERE pre.event = 'PreToolUse'`
       : "SELECT id FROM rows WHERE 0",
     "exact-duplicate": `SELECT id FROM (
-      SELECT id, row_number() OVER (PARTITION BY project, agent, event, tool${session}, excerpt ORDER BY id) AS occurrence FROM rows
+      SELECT id, row_number() OVER (PARTITION BY project, agent, event, tool${session}, excerpt ORDER BY id) AS occurrence
+      FROM rows WHERE event NOT IN ('Record', 'Recap', 'Compact')
     ) WHERE occurrence > 1`,
   };
   const selected = request.classes.map(kind => selections[kind]).join(" UNION ");

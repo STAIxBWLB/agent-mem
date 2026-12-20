@@ -211,7 +211,7 @@ Prune reports the number of selected rows, total excerpt bytes and oldest and ne
 
 - `claude-mem-import` selects rows from claude-mem.
 - `pre-tool-covered` selects PreToolUse rows with a later PostToolUse or PostToolUseFailure in the same identified session and tool. The later event is determined by capture row ID.
-- `exact-duplicate` selects duplicate rows with the same project, agent, event, tool, session and excerpt. The lowest row ID in the group is kept by this class.
+- `exact-duplicate` selects duplicate rows with the same project, agent, event, tool, session and excerpt. This class keeps the lowest row ID in each group and preserves every authored Record, Recap and Compact row.
 
 Deletion runs in bounded batches. If the receipt shows remaining rows, preview again before confirming another batch. A shard that becomes busy or changes after confirmation preflight can be skipped even when another shard completes. Pruning claude-mem rows advances a per-shard timestamp watermark. Later claude-mem capture imports skip source rows at or below that mark even with `--restart` or a wider `--capture-days` window. This also skips older source rows that have never been imported.
 
