@@ -49,7 +49,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
   setup: { group: "setup", description: "Preview or apply MCP setup and capture hooks",
     details: "Covers native coding CLIs, or the acon console plugin manifest (console). Use hook-runtime to prepare just the local compiled hook for a plugin. Apply and undo use explicit flags.",
     examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup hook-runtime --list", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
-    options: { ...json("the setup plan or inventory"), "--list": flag("List agy receipt workspaces or summarize the compiled hook cache", "Use with the agy or hook-runtime target."),
+    options: { ...json("the setup plan or inventory"), "--list": flag("List agy receipts or the compiled hook cache", "Use with the agy or hook-runtime target."),
       "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
       "--retire-receipt": flag("Preview retiring a stale receipt (suite takeover)"),
       "--confirm": flag("Remove the verified stale receipt", "Use with --retire-receipt."),
