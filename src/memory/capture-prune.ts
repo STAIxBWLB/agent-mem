@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertFormatFloor } from "./formats.ts";
 import { CAPTURE_EVICT_BATCH_ROWS, CAPTURE_EVICT_MAX_BATCHES, CAPTURE_EVICT_MAX_MS, CaptureStore } from "./capture.ts";
-import { PRUNE_CAPTURE_BATCH, type CaptureDeletionRow } from "./capture-internal.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, type CaptureDeletionRow } from "./capture-internal.ts";
 import { readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { realPath } from "./platform.ts";
@@ -19,7 +19,7 @@ export class CaptureMaintenanceRefusal extends Error {
   constructor(readonly reason: "busy" | "changed" | "space" | "unavailable") { super(reason); }
 }
 type Compaction = { fileBytes: number; freelistPages: number; reclaimableBytes: number; freeBytes: number; tempBytes: number; marginBytes: number };
-type ShardPreview = { project: string; rows: number; excerptBytes: number; oldest: string | null; newest: string | null } |
+type ShardPreview = { project: string; rows: number; excerptBytes: number; oldest: string | null; newest: string | null; aboveOffloadWatermark?: number } |
   ({ project: string } & Compaction);
 export interface CaptureMaintenancePreview { preview: true; fingerprint: string; shards: ShardPreview[] }
 type PlanShard = { project: string; file: string; version: string; facts: ShardPreview; ids: CaptureDeletionRow[] };
@@ -39,7 +39,7 @@ function regular(path: string) {
   return stat;
 }
 
-function version(file: string): string {
+export function captureMaintenanceVersion(file: string): string {
   if (realPath(dirname(file)) !== dirname(file)) throw unavailable();
   const db = regular(file);
   const wal = regular(file + "-wal");
@@ -49,7 +49,7 @@ function version(file: string): string {
   return [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":");
 }
 
-function localShards(base: string, project: string | undefined): { project: string; file: string }[] {
+export function localCaptureMaintenanceShards(base: string, project: string | undefined): { project: string; file: string }[] {
   const machineFile = join(base, "machine.json");
   const machineStat = regular(machineFile);
   if (!machineStat) return [];
@@ -125,8 +125,8 @@ function plan(base: string, request: CaptureMaintenanceRequest): { base: string;
   base = realPath(base);
   assertFormatFloor(base, "capture");
   const digest = createHash("sha256").update(JSON.stringify([base, request]));
-  const shards = localShards(base, request.project).map(({ project, file }) => {
-    const before = version(file);
+  const shards = localCaptureMaintenanceShards(base, request.project).map(({ project, file }) => {
+    const before = captureMaintenanceVersion(file);
     // A normal SQLite WAL reader can create sidecars. Preview only a stable, checkpointed file and verify its stamp again after the immutable read.
     const db = new Database(pathToFileURL(file).href + "?immutable=1", SQLITE_READ);
     const ids: CaptureDeletionRow[] = [];
@@ -135,19 +135,21 @@ function plan(base: string, request: CaptureMaintenanceRequest): { base: string;
       digest.update(JSON.stringify([project, file, before]));
       if (request.action === "compact") facts = { project, ...compactFacts(db, file) };
       else {
-        let rows = 0, excerptBytes = 0, oldest: string | null = null, newest: string | null = null;
+        const watermark = captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK);
+        let rows = 0, excerptBytes = 0, aboveOffloadWatermark = 0, oldest: string | null = null, newest: string | null = null;
         for (const row of pruneRows(db, request)) {
           rows++;
           excerptBytes += row.excerptBytes;
           if (oldest === null || row.at < oldest) oldest = row.at;
           if (newest === null || row.at > newest) newest = row.at;
           if (ids.length < BATCH_LIMIT) ids.push(row);
+          if (watermark !== undefined && row.id > watermark) aboveOffloadWatermark++;
           digest.update(JSON.stringify([row.id, row.at, row.bytes]));
         }
-        facts = { project, rows, excerptBytes, oldest, newest };
+        facts = { project, rows, excerptBytes, oldest, newest, ...(watermark === undefined ? {} : { aboveOffloadWatermark }) };
       }
     } finally { db.close(); }
-    if (version(file) !== before) throw changed();
+    if (captureMaintenanceVersion(file) !== before) throw changed();
     return { project, file, version: before, facts, ids };
   });
   return { base, preview: { preview: true, fingerprint: digest.digest("hex"), shards: shards.map(shard => shard.facts) }, shards };
@@ -166,7 +168,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
   if ("rows" in facts && !facts.rows) return { project, removedRows: 0, removedBytes: 0, remainingRows: 0 };
   let db: Database | undefined;
   try {
-    if (version(file) !== shard.version) throw changed();
+    if (captureMaintenanceVersion(file) !== shard.version) throw changed();
     // A registered reader refuses compaction before the capture database is opened, so closing it cannot touch its sidecars.
     if (!("rows" in facts)) withNoLiveReaderAdmission(base, () => undefined, { includeShards: true, preserveFilesOnBusy: true, leasesOnly: true });
     db = new Database(file, SQLITE_WRITE);
@@ -176,7 +178,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
       const writer = db;
       const remainingRows = writer.transaction(() => {
         assertFormatFloor(base, "capture");
-        if (version(file) !== shard.version) throw changed();
+        if (captureMaintenanceVersion(file) !== shard.version) throw changed();
         const deadline = performance.now() + CAPTURE_EVICT_MAX_MS;
         while (removedRows < ids.length && performance.now() < deadline) {
           const batch = ids.slice(removedRows, removedRows + CAPTURE_EVICT_BATCH_ROWS);
@@ -190,7 +192,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
     const mode = db.query("PRAGMA locking_mode = EXCLUSIVE").get() as { locking_mode?: string } | null;
     if (mode?.locking_mode?.toLowerCase() !== "exclusive") throw unavailable();
     db.run("BEGIN EXCLUSIVE");
-    if (version(file) !== shard.version) throw changed();
+    if (captureMaintenanceVersion(file) !== shard.version) throw changed();
     const current = compactFacts(db, file);
     if (current.freeBytes < current.tempBytes + current.marginBytes) throw new CaptureMaintenanceRefusal("space");
     // EXCLUSIVE locking mode retains the lock after rollback; VACUUM requires an autocommit connection.

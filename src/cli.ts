@@ -404,6 +404,8 @@ function markedReadOnly(parsed: ReturnType<typeof parseCommand>): boolean {
     && !(parsed.path[0] === "project" && parsed.path[1] === "export");
 }
 
+const confirmed = (value: string | boolean | undefined) => value === true || typeof value === "string";
+
 /**
  * #893 item 3: the one CLI contention decision treats a confirm command's preview (no --confirm) as a read. Preview commands:
  * gc, project import, project forget, project keep-separate, repo attributes, review decide, formats raise, purge and purge
@@ -411,7 +413,7 @@ function markedReadOnly(parsed: ReturnType<typeof parseCommand>): boolean {
  * the --out preview file or the review `shown` stamp is not a curated write and does not count.
  */
 function contentionRead(parsed: ReturnType<typeof parseCommand>): boolean {
-  return markedReadOnly(parsed) || parsed.definition.mutates === "confirm" && parsed.options["--confirm"] !== true && parsed.options["--resume"] !== true;
+  return markedReadOnly(parsed) || parsed.definition.mutates === "confirm" && !confirmed(parsed.options["--confirm"]) && parsed.options["--resume"] !== true;
 }
 
 /** #893 item 1: a project display read's store with its read check (purge, F0, import-fence probe, preparation) begun. */
@@ -891,7 +893,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   const goal = parsed.path[0] === "goal", review = parsed.path[0] === "review", sub = goal || review ? parsed.path[1]! : parsed.path[0]!;
   const policyFree = options["--policy-free"] === true;
   const mutating = definition.mutates === true || definition.mutates === "apply" && options["--apply"] === true || definition.mutates === "label" && options["--label"] !== undefined
-    || definition.mutates === "confirm" && options["--confirm"] === true;
+    || definition.mutates === "confirm" && confirmed(options["--confirm"]);
   // F4: the configured policy (the machine's `amem.config.json`, narrowed by the repository's `.amem/config`) applies to every command that used to need
   // `--policy-free`. The flag is still accepted and means nothing more, so existing scripts keep working.
   const policyCwd = context.cwd ?? process.cwd();
@@ -1141,7 +1143,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const { resolveStatusProject } = await import("./session-start-input.ts");
     const { sessionRecapStatus } = await import("./session-recap-status.ts");
     const recapProject = await resolveStatusProject(policyCwd, where.home, performance.now() + 1000);
+    const captureOffload = recapProject === undefined ? undefined
+      : (await import("./memory/capture-offload.ts")).captureOffloadStatus(where.home, recapProject, context.now?.());
     const status = { home: { path: where.home, source: where.source },
+      ...(captureOffload === undefined ? {} : { captureOffload }),
       ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
@@ -2019,6 +2024,30 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "capture") {
     const action = parsed.path[1];
+    if (action === "offload") {
+      const { confirmCaptureOffload, previewCaptureOffload } = await import("./memory/capture-offload.ts");
+      const to = options["--to"], project = options["--project"], fingerprint = options["--confirm"];
+      if (typeof to !== "string") throw new CommandUsageError("amem capture offload needs --to <dir> outside the memory home.");
+      if (options["--all"] === true && project !== undefined)
+        throw new CommandUsageError("For amem capture offload, choose either --project or --all.");
+      if (fingerprint !== undefined && (typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)))
+        throw new CommandUsageError("Preview amem capture offload, then repeat with --confirm <fingerprint>.");
+      const request = { to: resolve(policyCwd, to), policy: policyOf(),
+        ...(options["--all"] === true ? {} : { project: typeof project === "string" ? project : boundProject() }) };
+      if (actor === "agent") administrative({ command: parsed.path, arguments: args });
+      const preview = actor === "agent" || fingerprint === undefined
+        ? administrative(await previewCaptureOffload(memoryHome(), request)) : undefined;
+      const receipt = fingerprint === undefined ? preview! : await confirmCaptureOffload(memoryHome(), request, fingerprint);
+      const json = JSON.stringify(receipt, null, 2);
+      if (options["--json"]) return fingerprint === undefined ? json : screenedReceipt(json, json);
+      const rows = receipt.shards.reduce((count, shard) => count + shard.rows, 0);
+      const withheld = receipt.shards.reduce((count, shard) => count + shard.withheld, 0);
+      const text = [receipt.preview ? "Preview of capture offload" : "Capture offload complete", receipt.target,
+        ...receipt.shards.flatMap(shard => [`${shard.project}  ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes, ${shard.withheld} withheld`,
+          ...(shard.archiveFile ? [`  ${shard.archiveFile}`] : [])]),
+        `${rows} rows, ${withheld} withheld`, ...(receipt.preview ? [`Repeat with --confirm ${receipt.fingerprint}`] : receipt.manifest ? [receipt.manifest] : [])].join("\n");
+      return receipt.preview ? screenedReadPair(json, text) : screenedReceipt(json, text);
+    }
     if (action === "prune" || action === "compact") {
       const { CAPTURE_PRUNE_CLASSES, CaptureMaintenanceRefusal, confirmCaptureMaintenance, previewCaptureMaintenance } = await import("./memory/capture-prune.ts");
       const { captureMaintenanceText } = await import("./memory/capture-prune-text.ts");

@@ -223,6 +223,19 @@ Deletion runs in bounded batches. If the receipt shows remaining rows, preview a
 
 Compact reports file bytes, free pages, their estimated reclaimable bytes, free disk space, and the disk requirement. It reserves twice the file size plus the larger of 16 MiB and 10% of the file size and checks available space again before running in-place SQLite `VACUUM`. Close live readers and sessions with reader leases before confirming. Busy shards are left in place. Hooks continue to spool when they meet the writer lock.
 
+### Offload capture to a research archive
+
+```sh
+amem capture offload --all --to /path/to/research-archive
+amem capture offload --all --to /path/to/research-archive --confirm <fingerprint>
+```
+
+Use `--project <key>` for one project or omit the selection for the current project. Preview reports each local shard's target file, new rows, excerpt bytes and screened-out count. It creates no files. Confirm retries the same preview against the current inputs. Use `--json` for a receipt with each ID range and checksum.
+
+The destination is a local directory outside the memory home. The existing project-export secret and policy screens apply to captured excerpts. The archive contains no curated notes, goals or work lists. Each completed shard advances its own watermark. A repeat run archives only newer rows. If publication was interrupted, amem can verify and reuse a matching file. An overlapping range or a changed file needs reconciliation against the archive manifest before retrying.
+
+`amem status` reports the current project's pending row count, oldest pending age, hold setting and rows lost to the size cap while held. [Enable the offload hold](configuration.md#capture-offload-hold) to protect pending rows from age eviction. Class-prune previews report selected rows above an existing watermark. To keep those rows, offload before confirming the prune. amem never imports, searches or recalls from the archive.
+
 ## Repo scope (#15 T4)
 
 Team-shareable decisions, contracts and `fail` lessons can live in the repository itself, in `.amem/log.jsonl`, and travel with git. Nothing enters it by itself.
