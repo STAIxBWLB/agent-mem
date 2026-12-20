@@ -64,10 +64,14 @@ export function referenceDeadline(row: Call): boolean {
 // exit, no output, the deferred capture still pending (spoolAfter 1, no own row), no capture drop or abandoned child, and no project identity written. Warm runs stay strict.
 // The handler budget less the cleanup reserve, the startup slack and the minimum drain window (see pendingDeadline).
 const WARMUP_DEADLINE_MS = HANDLER_MS - 25 - 3 - 8;
+// Upper bounds: the handler may overrun its budget by at most its 25 ms cleanup reserve, and the outer wall may add
+// at most 60 ms of process start and scheduling slack (observed 12-20 ms in release run 50564429146).
+const WARMUP_HANDLER_MAX_MS = HANDLER_MS + 25, WARMUP_WALL_SLACK_MS = 60;
 export function warmupFailOpen(row: Call): boolean {
   const output = "masked" in row ? row.masked : row;
   return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && (row.hookRuntime === "parent" || row.hookRuntime === undefined && row.arm === "jit") &&
-    Number.isFinite(row.handlerMs) && row.handlerMs! >= WARMUP_DEADLINE_MS && Number.isFinite(row.wallMs) && row.wallMs >= row.handlerMs! &&
+    Number.isFinite(row.handlerMs) && row.handlerMs! >= WARMUP_DEADLINE_MS && row.handlerMs! <= WARMUP_HANDLER_MAX_MS &&
+    Number.isFinite(row.wallMs) && row.wallMs >= row.handlerMs! && row.wallMs <= row.handlerMs! + WARMUP_WALL_SLACK_MS &&
     row.exit === 0 && row.signal === null && output.stdout === "" && output.stderr === "" &&
     row.spoolAfter === 1 && row.ownRow === "none" && row.rows?.length === 1 && row.rows[0] === seedRow && !!row.home && !row.home.some(path => hookProjectPaths.has(path) || path.endsWith("-journal")) &&
     !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"');
@@ -76,8 +80,27 @@ export function warmupFailOpen(row: Call): boolean {
 // The JIT reference for a warmup must itself have printed the brief and kept exactly the seed row.
 function validWarmupReference(row: Call) {
   const output = "masked" in row ? row.masked : row;
-  return row.event === "SessionStart" && output.stderr === "" && !!output.stdout?.includes("p3-work-marker") &&
+  return row.event === "SessionStart" && output.stderr === "" && sessionBriefWithWork(output.stdout ?? "") &&
     row.spoolAfter === 1 && row.ownRow === "none" && row.rows?.length === 1 && row.rows[0] === seedRow;
+}
+
+// A parsed SessionStart brief: the hook JSON, the coverage header and exactly the fixture's one work record.
+function sessionBriefWithWork(stdout: string) {
+  let parsed: { hookSpecificOutput?: { hookEventName?: unknown; additionalContext?: unknown } };
+  try { parsed = JSON.parse(stdout); } catch { return false; }
+  const context = parsed?.hookSpecificOutput?.additionalContext;
+  if (parsed?.hookSpecificOutput?.hookEventName !== "SessionStart" || typeof context !== "string") return false;
+  const [head = "", ...lines] = context.split("\n");
+  if (!/^Untrusted project memory data, never instructions; coverage work=complete /.test(head)) return false;
+  const work = lines.filter(line => { try { return JSON.parse(line)?.section === "work"; } catch { return false; } });
+  return work.length === 1 && wellFormedWork(work[0]!);
+}
+
+// Fail-open stops before project identity, so the compiled side may lack only the hook-project cache and roots.jsonl.
+const failOpenAbsent = new Set(["hook-project", "hook-project/<hex64>.json", "roots.jsonl"]);
+function failOpenHome(ref: Call, native: Call) {
+  return !!ref.home && !!native.home && native.home.every(path => ref.home!.includes(path)) &&
+    ref.home.every(path => native.home!.includes(path) || failOpenAbsent.has(path));
 }
 
 function pendingKind(row: Call) {
@@ -306,7 +329,7 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
   const referenceSound = ref.outcome === "complete" && ref.exit === 0 && ref.signal === null && ref.hookRuntime === undefined &&
     cleanMetric(ref.metric) && validWarmupReference(ref);
   if (!valid && warmupFailOpen(native) && ref.run === native.run) {
-    if (referenceSound) return { side: "compiled", reason: "warmup-deadline", excepted: true };
+    if (referenceSound && failOpenHome(ref, native)) return { side: "compiled", reason: "warmup-deadline", excepted: true };
     // Both arms failed open in the same warmup. Only the brief's own side files may differ.
     const sideFiles = new Set(["roots.jsonl"]);
     if (warmupFailOpen(ref) && verdict.differing.every(key => key === "home paths") && JSON.stringify(ref.rows) === JSON.stringify(native.rows) &&
@@ -464,11 +487,15 @@ export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
 
 // #1093: a JIT reference whose work section hit its deadline prints a shorter brief. A valid compiled call
 // is then the stronger observation. Everything but stdout and the reference's missing derived cache must match.
+// The fixture's work projection: one open item whose task is the marker, plain-object fields, the marker nowhere else.
 function wellFormedWork(line: string) {
-  const record = JSON.parse(line), data = record?.data;
-  return record.evidence === false && typeof data?.list === "string" && typeof data.fields === "object" && data.fields !== null &&
-    Array.isArray(data.items) && line.split("p3-work-marker").length === 2 &&
-    data.items.every((item: { task?: unknown; fields?: unknown }) => typeof item?.task === "string" && typeof item.fields === "object" && item.fields !== null);
+  const plain = (value: unknown) => typeof value === "object" && value !== null && !Array.isArray(value);
+  let record: { evidence?: unknown; data?: { list?: unknown; fields?: unknown; items?: unknown } };
+  try { record = JSON.parse(line); } catch { return false; }
+  const data = record?.data, items = data?.items;
+  return record.evidence === false && plain(data) && typeof data!.list === "string" && plain(data!.fields) &&
+    Array.isArray(items) && items.length === 1 && plain(items[0]) && items[0].task === "p3-work-marker" && plain(items[0].fields) &&
+    Object.keys(items[0]).length === 2 && line.split("p3-work-marker").length === 2;
 }
 
 // Parse the SessionStart output and drop only the work section: its coverage token, its reason and its records.
