@@ -1,4 +1,4 @@
-import { prepareHookRuntime } from "./setup-hook-runtime.ts";
+import { prepareHookRuntime, previewHookRuntimeRetirement } from "./setup-hook-runtime.ts";
 import { compiledBuild } from "./compiled-build.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
@@ -1221,6 +1221,15 @@ export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): Setu
     (["claude", "qwen", "codex", "kimi", "jcode"].includes(action.target) ||
       action.target === "gemini" && (plan.mode === "undo" || action.hooks.some(hook => hook.event === "BeforeAgent") ||
         action.lifecycle.startsWith("BeforeAgent ")))).map(action => action.target);
+}
+
+export function listHookRuntimeCache(env: NodeJS.ProcessEnv, json: boolean) {
+  const result = previewHookRuntimeRetirement(env.HOME ?? "");
+  const lines = [`Compiled hook cache: ${result.inspected} entries inspected (${result.complete ? "complete" : "incomplete"}).`];
+  if (!result.complete) lines.push("Manual review is needed for unresolved entries or checks.");
+  for (const [reason, count] of Object.entries(result.counts)) if (count) lines.push(`  ${reason}: ${count}`);
+  for (const issue of result.issues) lines.push(`  ${issue}`);
+  return { result, output: json ? JSON.stringify(result, null, 2) : lines.join("\n") };
 }
 
 export async function runSetup(target: string, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; style?: Style; columns?: number; verbose?: boolean } = {}): Promise<string> {

@@ -1,10 +1,10 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as runtime from "../src/hook-runtime.ts";
-import { prepareHookRuntime } from "../src/setup-hook-runtime.ts";
+import { prepareHookRuntime, previewHookRuntimeRetirement } from "../src/setup-hook-runtime.ts";
 import { hookRuntimeTargets, planSetup, runSetup, type SetupTarget } from "../src/setup.ts";
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
@@ -21,11 +21,15 @@ const native = test.skipIf(!supportedRuntime());
 function fixture(install?: string) {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-runtime-")));
   homes.push(home);
-  const root = install ?? join(home, "install"), dir = runtimeDirectory(home, root);
+  return installFixture(home, install ?? join(home, "install"), install === undefined);
+}
+
+function installFixture(home: string, root: string, create: boolean) {
+  const dir = runtimeDirectory(home, root);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const inputs = ["src", "src/hook-entry.ts", "src/session-brief-worker.ts", "bin", "bin/amem.js", "package.json"];
-  if (!install) {
-    mkdirSync(root);
+  if (create) {
+    mkdirSync(root, { recursive: true });
     for (const name of ["src", "bin"]) mkdirSync(join(root, name));
     for (const name of inputs) if (name.includes("/")) writeFileSync(join(root, name), "");
     writeFileSync(join(root, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "99.0.0" }));
@@ -40,6 +44,93 @@ function fixture(install?: string) {
   write();
   return { home, root, dir, file, active, write, eligible: () => resolveHookRuntime(root, home) };
 }
+
+function inventorySnapshot(path: string): unknown {
+  const st = lstatSync(path, { bigint: true });
+  const content = st.isDirectory() ? readdirSync(path).sort().map(name => [name, inventorySnapshot(join(path, name))])
+    : st.isSymbolicLink() ? readlinkSync(path) : readFileSync(path).toString("base64");
+  return { mode: st.mode, mtime: st.mtimeNs, content };
+}
+
+function unchangedInventory(home: string) {
+  const before = inventorySnapshot(home);
+  const result = previewHookRuntimeRetirement(home);
+  expect(inventorySnapshot(home)).toEqual(before);
+  return result;
+}
+
+test("#1079 two install roots stay unresolved across rebuild, move, removal and offline volume", () => {
+  const first = fixture();
+  const second = installFixture(first.home, join(first.home, "second-volume", "install"), true);
+  const rebuilt = join(first.dir, "hook-" + "2".repeat(32));
+  writeFileSync(rebuilt, "rebuilt", { mode: 0o700 });
+  first.write({ image: "hook-" + "2".repeat(32), stamp: imageStamp(rebuilt) });
+  const present = unchangedInventory(first.home);
+  expect(present).toMatchObject({ complete: false, inspected: 2, counts: { "references-unverified": 2 } });
+  expect(JSON.stringify(present)).not.toContain(first.home);
+  const moved = join(first.home, "renamed");
+  renameSync(first.root, moved);
+  expect(unchangedInventory(first.home).counts["root-unavailable"]).toBe(1);
+  renameSync(moved, first.root);
+  rmSync(first.root, { recursive: true });
+  expect(unchangedInventory(first.home).counts["root-unavailable"]).toBe(1);
+  renameSync(dirname(second.root), join(first.home, "offline"));
+  expect(unchangedInventory(first.home).counts["root-unavailable"]).toBe(2);
+});
+
+test("#1079 interrupted builds, bad receipts and linked or changed objects are reported", () => {
+  const f = fixture(), cache = dirname(f.dir);
+  const interrupted = join(cache, "a".repeat(64));
+  mkdirSync(interrupted, { mode: 0o700 });
+  const unknown = "unknown-private-name";
+  writeFileSync(join(cache, unknown), "");
+  const linked = join(cache, "b".repeat(64));
+  symlinkSync(f.dir, linked);
+  const counts = unchangedInventory(f.home);
+  expect(counts).toMatchObject({ complete: false, inspected: 4, counts: {
+    "unknown-entry": 1, "unsafe-directory": 1, "receipt-unavailable": 1, "references-unverified": 1,
+  } });
+  expect(JSON.stringify(counts)).not.toContain(unknown);
+  writeFileSync(f.active, "{");
+  expect(unchangedInventory(f.home).counts["receipt-unavailable"]).toBe(2);
+  f.write({ root: f.home });
+  expect(unchangedInventory(f.home).counts["foreign-receipt"]).toBe(1);
+  f.write({ image: "hook-" + "3".repeat(32) });
+  expect(unchangedInventory(f.home).counts["image-unverified"]).toBe(1);
+  f.write();
+  const alias = join(f.dir, "alias");
+  linkSync(f.file, alias);
+  expect(unchangedInventory(f.home).counts["image-unverified"]).toBe(1);
+  unlinkSync(alias);
+  renameSync(f.file, alias);
+  symlinkSync(alias, f.file);
+  expect(unchangedInventory(f.home).counts["image-unverified"]).toBe(1);
+  unlinkSync(f.file);
+  linkSync(f.active, f.file);
+  expect(unchangedInventory(f.home).counts["receipt-unavailable"]).toBe(2);
+  unlinkSync(f.file);
+  renameSync(f.active, f.file);
+  symlinkSync(f.file, f.active);
+  expect(unchangedInventory(f.home).counts["receipt-unavailable"]).toBe(2);
+});
+
+test("#1079 cache preview reads at most 64 entries and leaves an empty home empty", () => {
+  const home = realPath(mkdtempSync(join(tmpdir(), "amem-empty-runtime-")));
+  homes.push(home);
+  expect(unchangedInventory(home)).toMatchObject({ complete: true, inspected: 0, issues: [] });
+  expect(readdirSync(home)).toEqual([]);
+  const cache = join(home, ".amem-hooks");
+  mkdirSync(cache, { mode: 0o700 });
+  for (let i = 0; i < 64; i++) writeFileSync(join(cache, `unrecognized-${i}`), "");
+  expect(unchangedInventory(home)).toMatchObject({ inspected: 64, counts: { "unknown-entry": 64 }, issues: [] });
+  writeFileSync(join(cache, "one-more"), "");
+  expect(unchangedInventory(home)).toMatchObject({
+    complete: false, inspected: 64, counts: { "unknown-entry": 64 }, issues: ["entry-limit"],
+  });
+  renameSync(cache, cache + "-old");
+  symlinkSync(cache + "-old", cache);
+  expect(unchangedInventory(home)).toMatchObject({ complete: false, inspected: 0, issues: ["cache-unavailable"] });
+});
 
 test("#1076 the runtime is optional and native only on the two qualified OS/arch pairs", () => {
   expect(supportedRuntime("darwin", "arm64")).toBeTrue();

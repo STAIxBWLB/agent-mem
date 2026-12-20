@@ -1,13 +1,105 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { dirname, isAbsolute, join, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readHookSpoolStatus } from "./hook-spool.ts";
 import { CaptureStore } from "./memory/capture.ts";
 import { memoryHome } from "./memory/home.ts";
 import { memoryGitSync, ownedUnwritableDirectory, realPath } from "./memory/platform.ts";
 import { memoryProjectKey } from "./memory/project.ts";
-import { fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, RuntimeError, runtimeError, smallFile, supportedRuntime, type RuntimeReceipt } from "./hook-runtime.ts";
+import { fileStamp, fingerprint, hash, imageStamp, privateDir, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, RuntimeError, runtimeError, smallFile, supportedRuntime, type RuntimeReceipt } from "./hook-runtime.ts";
+
+const inventoryLimit = 64;
+
+export interface HookRuntimeRetirementPreview {
+  complete: boolean;
+  inspected: number;
+  counts: Record<"unknown-entry" | "unsafe-directory" | "receipt-unavailable" | "foreign-receipt" | "image-unverified" |
+    "root-unavailable" | "references-unverified" | "changed-entry", number>;
+  issues: Array<"home-unavailable" | "cache-unavailable" | "cache-changed" | "entry-limit">;
+}
+
+function isPhysicalDirectory(path: string): boolean {
+  if (!isAbsolute(path) || resolve(path) !== path) return false;
+  const components = path.split(sep).slice(1);
+  if (components.length > inventoryLimit) return false;
+  let current: string = sep;
+  for (const component of components) {
+    current = join(current, component);
+    if (!lstatSync(current, { throwIfNoEntry: false })?.isDirectory()) return false;
+  }
+  return true;
+}
+
+function inspectRuntimeEntry(home: string, dir: string): keyof HookRuntimeRetirementPreview["counts"] {
+  if (!privateDir(dir)) return "unsafe-directory";
+  const before = fileStamp(lstatSync(dir, { bigint: true }));
+  const receiptPath = join(dir, "active.json");
+  let receipt: RuntimeReceipt | undefined, receiptStamp: string;
+  try {
+    receiptStamp = fileStamp(lstatSync(receiptPath, { bigint: true }));
+    receipt = readRuntime(dir);
+    if (fileStamp(lstatSync(receiptPath, { bigint: true })) !== receiptStamp) return "changed-entry";
+  } catch { return "receipt-unavailable"; }
+  if (!receipt || typeof receipt.root !== "string" || !isAbsolute(receipt.root) || runtimeDirectory(home, receipt.root) !== dir)
+    return "foreign-receipt";
+  try {
+    if (imageStamp(join(dir, receipt.image)) !== receipt.stamp) return "image-unverified";
+  } catch { return "image-unverified"; }
+  let rootAvailable = false;
+  try { rootAvailable = isPhysicalDirectory(receipt.root); }
+  catch { /* An unreadable or offline root is unresolved. */ }
+  if (fileStamp(lstatSync(dir, { bigint: true })) !== before ||
+      fileStamp(lstatSync(receiptPath, { bigint: true })) !== receiptStamp) return "changed-entry";
+  // Receipt owners are setup hints. Older launchers and plugin references can exist outside the receipt.
+  return rootAvailable ? "references-unverified" : "root-unavailable";
+}
+
+export function previewHookRuntimeRetirement(home: string): HookRuntimeRetirementPreview {
+  const report: HookRuntimeRetirementPreview = { complete: false, inspected: 0, issues: [], counts: {
+    "unknown-entry": 0, "unsafe-directory": 0, "receipt-unavailable": 0, "foreign-receipt": 0,
+    "image-unverified": 0, "root-unavailable": 0, "references-unverified": 0, "changed-entry": 0,
+  } };
+  try {
+    if (!isPhysicalDirectory(home) || !ownedUnwritableDirectory(home)) {
+      report.issues.push("home-unavailable");
+      return report;
+    }
+  } catch {
+    report.issues.push("home-unavailable");
+    return report;
+  }
+  const cache = join(home, ".amem-hooks");
+  try {
+    const start = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
+    if (!start) { report.complete = true; return report; }
+    if (!privateDir(cache)) { report.issues.push("cache-unavailable"); return report; }
+    const stamp = fileStamp(start);
+    const cacheUnchanged = () => {
+      const current = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
+      return current && fileStamp(current) === stamp;
+    };
+    const reader = opendirSync(cache, { bufferSize: 1 });
+    try {
+      while (report.inspected < inventoryLimit) {
+        if (!cacheUnchanged()) break;
+        const entry = reader.readSync();
+        if (!entry) break;
+        report.inspected++;
+        if (!/^[a-f0-9]{64}$/.test(entry.name)) { report.counts["unknown-entry"]++; continue; }
+        let status: keyof HookRuntimeRetirementPreview["counts"];
+        try { status = inspectRuntimeEntry(home, join(cache, entry.name)); }
+        catch { status = "changed-entry"; }
+        report.counts[status]++;
+      }
+      if (report.inspected === inventoryLimit && cacheUnchanged() && reader.readSync()) report.issues.push("entry-limit");
+    } finally { reader.closeSync(); }
+    if (!cacheUnchanged()) report.issues.push("cache-changed");
+    // Every nonempty classification still needs manual review, including valid receipts.
+    report.complete = report.issues.length === 0 && report.inspected === 0;
+  } catch { report.issues.push("cache-unavailable"); }
+  return report;
+}
 
 type Lock = <T>(dir: string, run: () => T) => T;
 const runtimePreview = "Build and verify a local hook executable (about 65-95 MB plus staging space). Keep the Bun source hook if preparation fails.";

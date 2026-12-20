@@ -64,6 +64,7 @@ For a Claude plugin installation, run the installed plugin's entry from its own 
 bun --smol bin/amem.js setup hook-runtime
 bun --smol bin/amem.js setup hook-runtime --apply
 bun --smol bin/amem.js setup hook-runtime --undo
+bun --smol bin/amem.js setup hook-runtime --list
 ```
 
 Preview writes nothing and shows whether setup would build, reuse the verified file or keep the source hook. Apply uses the current Bun to build one executable for both processes, roughly 65-95 MB plus temporary build space. The package can be read-only. No extra binary is downloaded. Before activation under `$HOME/.amem-hooks/`, the executable must capture its first event in a project with an existing record and in a second project with no capture database. Both checks use temporary homes. If the hook parks its capture in the queue, setup runs the ordinary drain once within the existing qualification timeout. Setup requires the expected rows exactly once and an empty queue. The hook command in the host stays the same.
@@ -73,6 +74,8 @@ If setup cannot verify a build, the source hook remains available. Check [`hookR
 Undo removes the requesting target's registration from this cache. It removes the executable only when no target still needs it and its identity and digest match. A plugin-only registration is independent of direct host setup. Interrupted builds and modified files may leave unused files in the private directory.
 
 Each physical install path has its own directory under `$HOME/.amem-hooks/<install-root-hash>/`. Changing paths can leave another 65-95 MB executable behind on each upgrade. Setup never removes another installation's image. Before removing an old installation, run undo for its registered targets from that installation if you also want to remove those registrations. For a plugin-only build, use `bun --smol bin/amem.js setup hook-runtime --undo` there. Once that installation is gone, the new one cannot retire its image.
+
+`amem setup hook-runtime --list` inspects up to 64 immediate cache entries and reports counts and fixed reasons. The preview is read-only and reports no package paths or file names. An extra entry, a failed check or unverified registrations make the result incomplete (`complete: false` in JSON). An absent install root or offline volume remains unresolved. Existing receipts record setup targets, and older launchers or plugin registrations may still refer to the cache. Use the counts for manual review.
 
 ## MCP session attribution
 
