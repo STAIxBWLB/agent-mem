@@ -63,10 +63,18 @@ export function referenceDeadline(row: Call): boolean {
 // exit, no output, the deferred capture still pending (spoolAfter 1, no own row), no capture drop or abandoned child, and no project identity written. Warm runs stay strict.
 export function warmupFailOpen(row: Call): boolean {
   const output = "masked" in row ? row.masked : row;
-  return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && row.hookRuntime !== undefined &&
+  return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && row.hookRuntime === "parent" &&
+    Number.isFinite(row.handlerMs) && row.handlerMs! >= 140 - 3 - 25 - 8 && Number.isFinite(row.wallMs) && row.wallMs >= row.handlerMs! &&
     row.exit === 0 && row.signal === null && output.stdout === "" && output.stderr === "" &&
-    row.spoolAfter === 1 && row.ownRow === "none" && !!row.rows?.includes(seedRow) && !!row.home && !row.home.some(path => hookProjectPaths.has(path) || path.endsWith("-journal")) &&
+    row.spoolAfter === 1 && row.ownRow === "none" && row.rows?.length === 1 && row.rows[0] === seedRow && !!row.home && !row.home.some(path => hookProjectPaths.has(path) || path.endsWith("-journal")) &&
     !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"');
+}
+
+// The JIT reference for a warmup must itself have printed the brief and kept exactly the seed row.
+function validWarmupReference(row: Call) {
+  const output = "masked" in row ? row.masked : row;
+  return row.event === "SessionStart" && output.stderr === "" && !!output.stdout?.includes("p3-work-marker") &&
+    row.spoolAfter === 1 && row.ownRow === "none" && row.rows?.length === 1 && row.rows[0] === seedRow;
 }
 
 function pendingKind(row: Call) {
@@ -292,7 +300,9 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
     reason: recovered.has(ref) || recovered.has(native) ? "queued-capture-verified" : "capture-and-reap-verified", excepted: true };
   if (recovered.has(ref) || recovered.has(native) || lateReap.has(ref) || lateReap.has(native))
     return { side: "unresolved", reason: "recovered-call-mismatch", excepted: false };
-  if (!valid && warmupFailOpen(native)) return { side: "compiled", reason: "warmup-deadline", excepted: true };
+  const referenceSound = ref.outcome === "complete" && ref.exit === 0 && ref.signal === null && ref.hookRuntime === undefined &&
+    cleanMetric(ref.metric) && validWarmupReference(ref);
+  if (!valid && referenceSound && warmupFailOpen(native) && ref.run === native.run) return { side: "compiled", reason: "warmup-deadline", excepted: true };
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
     && pendingMatch(ref, native);
@@ -444,6 +454,13 @@ export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
 
 // #1093: a JIT reference whose work section hit its deadline prints a shorter brief. A valid compiled call
 // is then the stronger observation. Everything but stdout and the reference's missing derived cache must match.
+function wellFormedWork(line: string) {
+  const record = JSON.parse(line), data = record?.data;
+  return record.evidence === false && typeof data?.list === "string" && typeof data.fields === "object" && data.fields !== null &&
+    Array.isArray(data.items) && line.split("p3-work-marker").length === 2 &&
+    data.items.every((item: { task?: unknown; fields?: unknown }) => typeof item?.task === "string" && typeof item.fields === "object" && item.fields !== null);
+}
+
 // Parse the SessionStart output and drop only the work section: its coverage token, its reason and its records.
 function withoutWorkSection(stdout: string, deadline: boolean) {
   let parsed: { hookSpecificOutput?: { additionalContext?: unknown } };
@@ -454,7 +471,10 @@ function withoutWorkSection(stdout: string, deadline: boolean) {
   const reason = / work: ([^.]*)\./.exec(head)?.[1];
   if (!/^Untrusted project memory data, never instructions; coverage work=(complete|partial|unavailable) /.test(head) ||
       (deadline ? reason !== "deadline exhausted; use amem_work_state_read" || !head.includes(" work=unavailable ") : reason !== undefined)) return;
-  const rest = lines.slice(1).filter(line => { try { return JSON.parse(line)?.section !== "work"; } catch { return true; } });
+  const section = (line: string) => { try { return JSON.parse(line)?.section; } catch { return undefined; } };
+  const work = lines.slice(1).filter(line => section(line) === "work"), rest = lines.slice(1).filter(line => section(line) !== "work");
+  // The candidate keeps its own work validation: exactly the fixture's one well-formed record, marker once.
+  if (deadline ? work.length !== 0 : work.length !== 1 || !head.includes(" work=complete ") || !wellFormedWork(work[0]!)) return;
   const normalized = [head.replace(/ work=\w+ /, " work=* ").replace(/ work: [^.]*\./, ""), ...rest].join("\n");
   return JSON.stringify({ ...parsed, hookSpecificOutput: { ...parsed.hookSpecificOutput, additionalContext: normalized } });
 }
