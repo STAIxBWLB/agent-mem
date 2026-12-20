@@ -1,5 +1,6 @@
 import { MARKER_COLUMN, MARKERS, Report, markerCell, wrap } from "@staix/cli-output";
 import { humanBytes, singleLine, wordedKey, PLAIN, type Style } from "./style.ts";
+import type { CaptureOffloadStatus } from "./capture-offload.ts";
 
 export interface SessionRecapStatus {
   enabled: boolean;
@@ -18,6 +19,7 @@ export interface StatusView {
   /** #581: present only while this working root last resolved to a different, unjoined key. */
   projectTransition?: { previousKey: string; key: string; previousCuratedNotes: number | null; aliasCommand: string; keepCommand: string };
   sessionRecap?: SessionRecapStatus;
+  captureOffload?: CaptureOffloadStatus;
 }
 
 /** Human rendering options (#590): `--verbose` history lines, the wrap width and the version in the context line. */
@@ -80,7 +82,11 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   const transition = status.projectTransition;
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
   const recap = status.sessionRecap, unbound = recap?.enabled && recap.captureBriefCache === "unbound";
-  const overall: State = candidateState === "unavailable" || unbound ? "unavailable" : candidateState === "attention" || migrationState === "attention" || transition ? "attention" : "ok";
+  const offload = status.captureOffload;
+  if (offload !== undefined && !("unavailable" in offload) && offload.rows)
+    findings.push({ text: `${plural(offload.rows, "capture row")} above the offload watermark`, next: ["amem capture offload --to <dir>"] });
+  const overall: State = candidateState === "unavailable" || unbound || offload && "unavailable" in offload ? "unavailable"
+    : candidateState === "attention" || migrationState === "attention" || transition || offload && "rows" in offload && offload.rows ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;
   const limitFacts = Object.entries(limits).filter(([, value]) => value !== undefined && value !== null)
     .map(([key, value]) => typeof value === "number" && key.endsWith("Bytes") ? `${wordedKey(key)} ${humanBytes(value)}`
@@ -100,6 +106,9 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
     { state: "ok", name: "policy", fact: `machine ${machine ?? "none (defaults)"}, repo ${repo ?? "none"}, ${plural(denyPaths, "deny path")}, ${plural(piiPatterns, "PII pattern")}${limitFacts.length ? `, ${limitFacts.join(", ")}` : ""}` },
     ...(recap ? [{ state: unbound ? "unavailable" as const : "ok" as const, name: "session recap",
       fact: (recap.enabled ? "on" : "off") + ", capture cache " + recap.captureBriefCache + (unbound ? ". Check Git and the project directory." : "") }] : []),
+    ...(offload ? ["unavailable" in offload
+      ? { state: "unavailable" as const, name: "capture offload", fact: "capture metadata could not be read" }
+      : { state: "ok" as const, name: "capture offload", fact: `hold ${offload.hold ? "on" : "off"}, ${offload.rows} above watermark, ${offload.capLoss} removed by cap before offload${offload.oldestDays === null ? "" : `, oldest ${offload.oldestDays} d`}` }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);

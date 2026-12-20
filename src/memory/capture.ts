@@ -1,11 +1,11 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { APPEND_CLAUDE_MEM_IMPORT, PRUNE_CAPTURE_BATCH, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { boundWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { looksSecret } from "./screen.ts";
 import { outsideCountPlanIsBounded } from "./capture-plan.ts";
@@ -171,12 +171,13 @@ const configValues = (parsed: Record<string, unknown>): Partial<CaptureConfig> =
 
 /** The R6 settings one config file holds; absent or invalid keys are simply not set. */
 export function readCaptureConfigFile(path: string): Partial<CaptureConfig> {
-  try { return configValues(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>); } catch { return {}; }
+  return configValues(readCaptureConfigObject(path));
 }
 
 /** Merge `config` into one config file; only given keys change. The person (or R7's apply) writes these, never an agent. */
 export function writeCaptureConfigFile(path: string, config: Partial<CaptureConfig>): Partial<CaptureConfig> {
-  const next = { ...readCaptureConfigFile(path) };
+  const saved = readCaptureConfigObject(path);
+  const next = configValues(saved);
   if (config.capMb !== undefined) {
     if (!Number.isFinite(config.capMb) || config.capMb <= 0) throw new Error("capture.cap_mb must be a positive number");
     next.capMb = config.capMb;
@@ -186,7 +187,8 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
     next.retentionDays = config.retentionDays;
   }
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS }) + "\n", { mode: 0o600 });
+  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
+    ...(typeof saved.offload_hold === "boolean" ? { offload_hold: saved.offload_hold } : {}) }) + "\n", { mode: 0o600 });
   return next;
 }
 
@@ -195,12 +197,20 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
  * over the person's machine configuration (`amem.config.json` `capture`, F4) over the built-in defaults. A malformed machine configuration throws.
  */
 export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
-  const homeDefault = base === undefined ? {} : readCaptureConfigFile(join(base, "capture-config.json"));
+  return effectiveCaptureConfig(dir, base).config;
+}
+
+function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {
+  const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
+  const homeDefault = configValues(home);
   const shard = readCaptureConfigFile(join(dir, "config.json"));
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   return {
-    capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? CAPTURE_DEFAULT_CAP_MB,
-    retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
+    config: {
+      capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? CAPTURE_DEFAULT_CAP_MB,
+      retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
+    },
+    offloadHold: includeHold && base !== undefined && captureOffloadHold(dir, base, home),
   };
 }
 
@@ -238,6 +248,12 @@ export interface CaptureSearchWindow {
 export class CaptureStore {
   /** #1097: the prune batch deleter, reachable only through the internal symbol so it stays off the host API. */
   static [PRUNE_CAPTURE_BATCH] = pruneCaptureBatch;
+  static [ADVANCE_CAPTURE_OFFLOAD](db: Database, expected: number, through: number): void {
+    if (!db.inTransaction || !Number.isSafeInteger(through) || through <= expected || (captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK) ?? 0) !== expected)
+      throw new Error("Capture offload could not advance its watermark. Preview amem capture offload again.");
+    db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(CAPTURE_OFFLOAD_WATERMARK, String(through));
+  }
   readonly dir: string;
   /** Highest Record or summary id inserted, replayed or evicted by a committed write on this instance. */
   briefCommitId = 0;
@@ -253,6 +269,7 @@ export class CaptureStore {
   private readonly caps: import("./capture-input.ts").CaptureCaps;
   private readonly capMb: number;
   private readonly retentionDays: number;
+  private readonly offloadHold: boolean;
   /** Set when the schema setup itself met the lock: appends spool without touching the database again. */
   private contended = false;
   private readonly readOnly: boolean;
@@ -293,9 +310,10 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const config = readCaptureConfig(this.dir, this.base); // each invocation: a config change applies at the next hook
+    const { config, offloadHold } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
+    this.offloadHold = offloadHold;
     this.now = opts.now ?? Date.now;
     const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
     // F4: the person's PII patterns screen every excerpt and their deny paths filter every path, whoever appends (hook, ingest or library). A host's own `screen` replaces only the secret part.
@@ -749,30 +767,50 @@ export class CaptureStore {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
     const start = performance.now();
-    const expired = this.evictWhere("at < ?", [new Date(this.now() - this.retentionDays * 24 * 3600_000).toISOString()], start);
+    const cutoff = new Date(this.now() - this.retentionDays * 24 * 3600_000).toISOString();
+    const watermark = this.offloadHold ? this.offloadWatermark() : undefined;
+    const expired = !this.offloadHold ? this.evictWhere("at < ?", [cutoff], start).rows
+      : !watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark) ? 0
+      : this.evictWhere("at < ? AND id <= ?", [cutoff, watermark], start).rows;
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
-      const removed = this.evictWhere("1 = 1", [], start);
+      const removed = this.evictWhere("1 = 1", [], start, this.offloadHold);
       if (!removed.rows) break;
       trimmed += removed.rows;
     }
-    return { expired: expired.rows, trimmed };
+    return { expired, trimmed };
   }
 
-  private evictWhere(where: string, bind: string[], start: number): { rows: number; bytes: number } {
+  private offloadWatermark(): number | undefined {
+    try { return captureMetaCount(this.db, CAPTURE_OFFLOAD_WATERMARK) ?? 0; }
+    catch (error) { if (lockError(error)) throw error; return undefined; }
+  }
+
+  private evictWhere(where: string, bind: (string | number)[], start: number, offloadCapLoss = false): { rows: number; bytes: number } {
     let rows = 0, bytes = 0;
+    const select = () => this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`)
+      .all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
     for (let batch = 0; batch < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; batch++) {
-      const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
-      if (!old.length) break;
-      const { bytes: removedBytes, briefThrough: removedThrough } =
-        this.db.transaction(() => deleteCaptureRows(this.db, this.dir, this.key, old)).immediate();
+      const old = offloadCapLoss ? undefined : select();
+      if (old?.length === 0) break;
+      const { bytes: removedBytes, briefThrough: removedThrough, count } = this.db.transaction(() => {
+        const selected = old ?? select();
+        if (!selected.length) return { bytes: 0, briefThrough: 0, count: 0 };
+        if (offloadCapLoss) {
+          const through = this.offloadWatermark();
+          const loss = through === undefined ? 0 : selected.filter(row => row.id > through).length;
+          if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
+            DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
+        }
+        return { ...deleteCaptureRows(this.db, this.dir, this.key, selected), count: selected.length };
+      }).immediate();
       // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
       if (removedThrough) pendingBriefEvictions.add(this);
       this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
-      rows += old.length;
+      rows += count;
       bytes += removedBytes;
-      if (old.length < CAPTURE_EVICT_BATCH_ROWS) break;
+      if (count < CAPTURE_EVICT_BATCH_ROWS) break;
     }
     return { rows, bytes };
   }

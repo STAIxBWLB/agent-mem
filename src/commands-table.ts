@@ -147,6 +147,11 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       options: { ...json("the preview or compaction receipt"), "--project": text("Project key; defaults to the current project"),
         "--all": flag("Select every capture shard on this machine"), "--confirm": flag("Apply the reviewed preview"),
         "--fingerprint": text("Fingerprint printed by the preview") } },
+    offload: { description: "Preview or archive screened capture rows", mutates: "confirm",
+      examples: ["amem capture offload --to ./archive", "amem capture offload --to ./archive --all --json"],
+      options: { ...json("the preview or archive receipt"), "--to": path("Local archive directory outside the memory home"),
+        "--project": text("Project key; defaults to the current project"), "--all": flag("Select every capture shard on this machine"),
+        "--confirm": text("Write the archive for this preview fingerprint") } },
   } },
   project: { group: "maintenance", description: "Export, import, archive or forget one project", options: json("the project receipt"), commands: {
     export: { description: "Write one project's memory to a new export file",

@@ -41,6 +41,28 @@ const PAGE = 500;
 
 interface CaptureRowRaw { id: number; at: string; project: string; agent: string; event: string; tool: string | null; paths: string; status: string | null; excerpt: string }
 
+/** Shared projection for project export and offload. Screen the row before adding any archive metadata. */
+export function* captureExportRows(db: Database, after = 0, through?: number) {
+  const page = db.query(`SELECT id, at, project, agent, event, tool, paths, status, excerpt FROM rows WHERE id > ?${through === undefined ? "" : " AND id <= ?"} ORDER BY id LIMIT ?`);
+  for (;;) {
+    const rows = page.all(...(through === undefined ? [after, PAGE] : [after, through, PAGE])) as CaptureRowRaw[];
+    for (const r of rows) {
+      after = r.id;
+      yield { id: r.id, row: { at: r.at, agent: r.agent, event: r.event, tool: r.tool,
+        paths: JSON.parse(r.paths) as string[], status: r.status, excerpt: r.excerpt } };
+    }
+    if (rows.length < PAGE) return;
+  }
+}
+
+export function projectExportScreen(base: string, host?: MemoryPolicy) {
+  const policy = bindHostPolicyFloor(base, host);
+  return {
+    assertCurrent: policy.assertCurrent,
+    allowed: async (value: unknown) => !looksSecret(JSON.stringify(value)) && await policy.screen(value),
+  };
+}
+
 export const READ_ONLY_PROJECT_EXPORT_SCHEMA = "agent-mem.project-read-only-export/v1";
 export const READ_ONLY_PROJECT_EXPORT_MAX_ROWS = 20_000;
 const READ_ONLY_PROJECT_EXPORT_MAX_BYTES = 16 * 1024 * 1024, DEFAULT_PROJECT_EXPORT_PAGE = 500;
@@ -139,9 +161,8 @@ export async function exportProject(base: string, key: string, opts: { to: strin
   const project = requireShard(base, key), format = opts.format ?? "json";
   if (!["json", "jsonl", "markdown"].includes(format)) throw new Error("export format must be json, jsonl or markdown");
   if (projectState(base, project) === "forgotten") throw new Error(`project ${project} is forgotten: it cannot be exported`);
-  const file = destination(base, opts.to), policy = bindHostPolicyFloor(base, opts.policy);
+  const file = destination(base, opts.to), { allowed, assertCurrent } = projectExportScreen(base, opts.policy);
   exportHooks.afterCheck?.(file);
-  const allowed = async (value: unknown): Promise<boolean> => !looksSecret(JSON.stringify(value)) && await policy.screen(value);
   const counts: ExportCounts = { capture: 0, curated: 0, goals: 0, workLists: 0 };
   let withheld = 0;
   let fd: number;
@@ -175,15 +196,9 @@ export async function exportProject(base: string, key: string, opts: { to: strin
       const db = new Database(dbFile, { readonly: true });
       try {
         db.run("PRAGMA busy_timeout = 3000");
-        for (let after = 0; ;) {
-          const rows = db.query("SELECT id, at, project, agent, event, tool, paths, status, excerpt FROM rows WHERE id > ? ORDER BY id LIMIT ?").all(after, PAGE) as CaptureRowRaw[];
-          for (const r of rows) {
-            after = r.id;
-            const row = { at: r.at, agent: r.agent, event: r.event, tool: r.tool, paths: JSON.parse(r.paths) as string[], status: r.status, excerpt: r.excerpt };
-            if (!await allowed(row)) { withheld++; continue; }
-            emit(row); counts.capture++;
-          }
-          if (rows.length < PAGE) break;
+        for (const { row } of captureExportRows(db)) {
+          if (!await allowed(row)) { withheld++; continue; }
+          emit(row); counts.capture++;
         }
       } finally { db.close(); }
     }
@@ -214,7 +229,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
       stores.push({ close: () => work.close() });
       for (const list of await work.read(undefined, true)) { emit(list); counts.workLists++; }
     }
-    policy.assertCurrent();
+    assertCurrent();
     if (format === "json") out(`],"counts":${JSON.stringify(counts)},"withheld":${withheld}}\n`);
     else if (format === "jsonl") out(`${JSON.stringify({ schema: EXPORT_SCHEMA, project, type: "counts", counts, withheld })}\n`);
     else out(`\n## Counts\n\n${JSON.stringify({ counts, withheld })}\n`);

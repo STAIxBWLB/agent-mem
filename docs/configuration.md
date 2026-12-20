@@ -6,6 +6,12 @@ The machine's memory home contains `amem.config.json`. A repository's `.amem/con
 
 The machine's `amem.config.json` can opt in up to 64 canonical project keys through `captureExportProjects`. It defaults to an empty list. Repository configuration cannot enable capture export and continues to narrow the configured privacy policy. Run the export from the opted-in project so its repository policy applies. See [the finished-session contract](contracts.md#finished-session-capture-export-772).
 
+## Capture offload hold
+
+Set `"offload_hold": true` in the memory home's `capture-config.json`. A shard can override it with a boolean in `projects/<key-hash>/machine/<machine-id>/capture-config.json`. Keep the setting in these files so older versions can still parse `amem.config.json`.
+
+While the hold is on, ordinary age eviction waits for the shard's offload watermark. The size cap still evicts oldest rows while the shard is over cap. Check `amem status` for the effective hold, pending count and cap loss. Current versions of `amem capacity apply` preserve the setting. Older readers ignore it and evict by age as usual. An older `amem capacity apply` can drop it when rewriting the home config. Recheck the hold after using an older version.
+
 ## Record-kind shadow
 
 Record-kind shadowing starts off. To enable it, add this machine-only setting to the configuration inside the memory home.

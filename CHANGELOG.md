@@ -9,6 +9,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Release assets now offer a standalone `amem` CLI and MCP executable for macOS arm64 and Linux x64. The npm entry continues to handle hook and console setup and commands that require npm writer evidence. Refs #1108.
 
 - Preview and prune local capture by class, including claude-mem imports, covered PreToolUse and exact duplicates. Pruned imports cannot be restored by restarting the import cursor. A separate previewed compact command reclaims space with SQLite VACUUM when the shard is idle and disk space permits. Refs #1097.
+- Preview and confirm incremental, screened capture offload to a local research archive. An optional hold protects pending rows from age eviction, and status reports rows lost to the size cap. The 14-day and 45-day capture defaults require this command in the same or an earlier release. Refs #1105.
 
 ### Fixed
 

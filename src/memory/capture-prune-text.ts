@@ -13,7 +13,7 @@ export function captureMaintenanceText(result: CaptureMaintenancePreview | Captu
   if ("reason" in result) return reasons[result.reason];
   if (result.preview) {
     const lines = result.shards.map(shard => "rows" in shard
-      ? `${safeProject(shard.project)}: ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes${shard.oldest ? ` (${shard.oldest} through ${shard.newest})` : ""}`
+      ? `${safeProject(shard.project)}: ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes${shard.oldest ? ` (${shard.oldest} through ${shard.newest})` : ""}${shard.aboveOffloadWatermark === undefined ? "" : `, ${shard.aboveOffloadWatermark} above the offload watermark`}`
       : `${safeProject(shard.project)}: ${shard.fileBytes} file bytes, ${shard.freelistPages} free pages (${shard.reclaimableBytes} reclaimable bytes), ${shard.freeBytes} disk bytes free, ${shard.tempBytes} temporary bytes plus ${shard.marginBytes} margin needed`);
     return ["preview", ...lines, `Repeat with --confirm --fingerprint ${result.fingerprint}`].join("\n");
   }
