@@ -1,4 +1,5 @@
 import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
+import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
 import { estimateCuratedFreshness } from "./read-curated-entries.ts";
 import { qualifiedPurgeEnabled } from "./purge-remote-format.ts";
@@ -540,6 +541,7 @@ async function writersSection(options: DoctorOptions): Promise<Section | undefin
   // #551: only a proven non-placement home omits the section. Markers that cannot be read or parsed prove nothing either
   // way, so they are reported as unverified rather than as a home that never activated placement sync.
   if (placementMarkerState(options.home) === "not placement") return undefined;
+  if (compiledBuild()) return { status: "unavailable", reason: "Placement writer roots require physical npm install evidence. " + RELEASE_NPM_REMEDY };
   const { isAdmittedPlacementWriter, isAdmittedSuitePlacementWriter, placementWriterVerification } = await import("../sync-placement-writer-context.ts");
   const { shellQuote } = await import("./sync-placement-writer-listing.ts");
   let retireReceipts: { target: string; preview: string; confirm: string }[] = [];

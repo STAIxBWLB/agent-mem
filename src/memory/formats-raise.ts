@@ -130,6 +130,18 @@ export function runningAmemRoots(table: () => string, embedded: (dir: string) =>
   return [...mains, ...preloads].slice(0, MAX_WRITERS);
 }
 
+/** A process named amem without install-root evidence can still be a live writer. */
+export function unrecognizedAmemProcess(args: string, running: readonly RunningRoot[], names?: string): boolean {
+  const known = new Set(running.filter(row => !row.host).map(row => row.pid));
+  const unknown = (table: string, command: (value: string) => string) => table.split("\n").some(line => {
+    const match = /^\s*(\d+)\s+(\S.*)$/.exec(line);
+    if (!match) return false;
+    const pid = Number(match[1]);
+    return pid !== process.pid && !known.has(pid) && basename(command(match[2]!).trim()) === "amem";
+  });
+  return names !== undefined && unknown(names, value => value) || unknown(args, value => value.split(/\s+/, 1)[0]!);
+}
+
 export function planFormatRaise(home: string, surface: string, minReader: string, inventory: FormatWriterInventory, now: () => Date = () => new Date()): FormatRaisePlan {
   if (surface !== "home" && !(FORMAT_SURFACES as readonly string[]).includes(surface)) throw new Error(`unknown format surface ${surface}; use one of home, ${FORMAT_SURFACES.join(", ")}`);
   if (!PLAIN.test(minReader)) throw new Error("minReader must be a plain release version such as 0.27.0");

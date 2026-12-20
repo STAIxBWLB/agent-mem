@@ -4,8 +4,9 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { decodeReceipt, setupReceiptRemedy, type SetupTarget } from "./setup-writer-roots.ts";
+import { compiledPackageVersion } from "./memory/formats.ts";
 import { SETUP_CONFIG_BYTES } from "./setup-toml.ts";
-import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, compiledMcpLauncher, managedHookEntries, piExtensionCommand, setupCommandTokens, mcpLauncher, mcpRecord, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { resolveSetupPaths, type SetupEnvironment } from "./setup-paths.ts";
 import { readSuiteConfigImage, resolvedPath, suiteAmemRoot, suiteAmemShim, suiteHookEntry, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { jcodeHooksManaged } from "./setup-jcode.ts";
@@ -101,6 +102,7 @@ function suitePiHookMatches(after: ConfigImage, current: ConfigImage, receiptEnt
 }
 
 function launch(record: unknown): string | undefined {
+  if (compiledMcpLauncher(record)) return;
   if (!plain(record) || typeof record.command !== "string" || !Array.isArray(record.args) || !record.args.every(arg => typeof arg === "string")) return undefined;
   const args = [...record.args as string[]];
   if (args.at(-1) === "mcp") args.pop();
@@ -168,7 +170,12 @@ function entry(target: SetupTarget, file: string, name: string, reason: string, 
 function installMissing(target: SetupTarget, after: ConfigImage): "missing" | "unavailable" | false {
   try {
     // The writer inventory refuses an applied receipt without a supported launcher (unsupported), so it is never silently fine here.
-    const launch = mcpLauncher(mcpRecord(target, after), target);
+    const record = mcpRecord(target, after), compiled = compiledMcpLauncher(record, target);
+    if (compiled) {
+      const stat = lstatSync(compiled, { throwIfNoEntry: false });
+      return !stat ? "missing" : !stat.isFile() || !(stat.mode & 0o111) ? "unavailable" : false;
+    }
+    const launch = mcpLauncher(record, target);
     if (!launch || launch.bun.includes("\0") || launch.entry.length > 4096 || launch.entry.includes("\0") || !["/bin/amem.js", "/src/cli.ts"].some(suffix => launch.entry.endsWith(suffix))
       || target === "opencode" && [launch.bun, launch.entry].some(value => /\{(?:env|file):/.test(value))) return "unavailable";
     let root: string;
@@ -256,7 +263,8 @@ function consoleDrift(env: SetupEnvironment, budget: { remaining: number }): Set
     if (module.bytes === null || createHash("sha256").update(Buffer.from(module.bytes, "base64")).digest("hex") !== manifest.sha256) return finding("drift", CONSOLE_DRIFT_REASON);
   } catch { return finding("unavailable", "the acon console plugin module cannot be read safely; run amem setup console --apply"); }
   // An intact module from an older install still loads, but it serves that release's panels: refresh it to this one.
-  const theirs = installVersion(dirname(dirname(dirname(String(manifest.module))))), ours = installVersion(fileURLToPath(new URL("..", import.meta.url)));
+  const theirs = installVersion(dirname(dirname(dirname(String(manifest.module))))),
+    ours = compiledPackageVersion() ?? installVersion(fileURLToPath(new URL("..", import.meta.url)));
   if (theirs !== null && ours !== null && versionBelow(theirs, ours)) return finding("drift", `the acon console plugin manifest names amem ${theirs}, older than this amem ${ours}; run amem setup console --apply to refresh it`);
   return "current";
 }

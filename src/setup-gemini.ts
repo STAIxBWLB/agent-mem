@@ -25,7 +25,7 @@ export function assertGeminiRuntime(bun: string, entry: string): void {
   if ([bun, entry].some(value => value.includes("$"))) throw Error("Gemini CLI expands $VAR placeholders in settings strings; setup cannot register this runtime exactly");
 }
 /** Native registration: user scope, stdio, in the private staging HOME (setup.ts stagingEnvironment). */
-export function geminiAddCommand(bun: string, entry: string): string[] {
-  return ["gemini", "mcp", "add", "--scope", "user", "--transport", "stdio", "amem", bun, "--", "--smol", entry, "mcp"];
+export function geminiAddCommand(command: string, args: readonly string[]): string[] {
+  return ["gemini", "mcp", "add", "--scope", "user", "--transport", "stdio", "amem", command, "--", ...args];
 }
 export const GEMINI_REMOVE: readonly string[] = ["gemini", "mcp", "remove", "--scope", "user", "amem"];

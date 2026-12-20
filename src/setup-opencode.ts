@@ -10,6 +10,6 @@ export function readOpencodeMcp(image: ConfigImage): unknown { return codec.read
 export function putOpencodeMcp(image: ConfigImage, value: unknown): ConfigImage { return codec.put(image, value); }
 export function restoreOpencodeMcp(before: ConfigImage, after: ConfigImage, current: ConfigImage): ConfigImage { return codec.restore(before, after, current); }
 /** The local stdio server record OpenCode starts in the session's project directory (no `cwd`). */
-export function opencodeServer(bun: string, entry: string): Record<string, unknown> {
-  return { type: "local", command: [bun, "--smol", entry, "mcp"], enabled: true };
+export function opencodeServer(command: string, args: readonly string[]): Record<string, unknown> {
+  return { type: "local", command: [command, ...args], enabled: true };
 }

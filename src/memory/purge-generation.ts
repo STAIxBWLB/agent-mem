@@ -1,3 +1,4 @@
+import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { platform } from "node:os";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -63,6 +64,7 @@ function purgeWriterRefusal(home: string, cause: PurgeWriterRefusalKind, phase: 
       : "The cut is retained; restore the exact named writer state and run amem purge --resume.";
     return localPurgeWriterRefusal(cause, phase, `Local purge refused during ${phase}: sync placement writer set is ${cause}. ${action}`);
   }
+  if (compiledBuild()) return localPurgeWriterRefusal(cause, phase, "Local purge writer verification needs a physical npm install. " + RELEASE_NPM_REMEDY);
   const ownRoot = realPath(fileURLToPath(new URL("../..", import.meta.url)));
   const renewal = listPlacementWriters(home, ownRoot, {}, { measure: false }).renewal;
   if (!renewal) return localPurgeWriterRefusal(cause, phase, `Local purge refused: sync placement writer set is ${cause}; inspect amem migrate --sync-placement --writers.`);

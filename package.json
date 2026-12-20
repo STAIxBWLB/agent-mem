@@ -46,6 +46,7 @@
   },
   "files": [
     "src/",
+    "!src/cli-entry.ts",
     "bin/",
     ".claude-plugin/",
     "hooks/",
@@ -56,6 +57,6 @@
   ],
   "scripts": {
     "check:docs": "bun ./node_modules/.bin/check-docs",
-    "check": "bun x tsc --noEmit && bun scripts/check-boundary.ts && bun scripts/refusal-inventory.ts && bun scripts/readme-facts.ts && bun run check:docs && bun test --timeout 20000"
+    "check": "bun x tsc --noEmit && bun check --aot src/cli-entry.ts && bun scripts/check-compiled-paths.ts && bun scripts/check-boundary.ts && bun scripts/refusal-inventory.ts && bun scripts/readme-facts.ts && bun run check:docs && bun test --timeout 20000"
   }
 }

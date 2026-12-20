@@ -80,6 +80,8 @@ Release agent-mem first, then vault-mem and agent-review, then agent-hub. Raise 
 2. Before publication, require the release workflow's successful identical-tree `check` proof with both OS gates. Keep the version, main ancestry, CHANGELOG, manifest, typecheck, boundary and pack gates. Manual release dispatch is proof-only and must never publish. Do not move a release tag while its run is active.
 3. After release, read back the published version with a cache-busting registry request. Do not use `npm view` for this check. Read back the Release body.
 
+After npm publication and Release notes, native runners produce `amem-v<version>-<target>.tar.gz` and `amem-v<version>-<target>.sha256`. The release job checks the archive's sole member, its SHA-256 and the extracted executable's version before uploading. The upload job rechecks the same frozen tag object. The read-only release dispatch never uploads assets. To verify packaging without publishing, run `bash scripts/package-amem-executable.sh <target> <output-directory>` on the matching architecture.
+
 Read [Release gate reuse](contracts.md#release-gate-reuse-302) when changing this workflow or investigating a reuse refusal.
 
 ## Storage invariants

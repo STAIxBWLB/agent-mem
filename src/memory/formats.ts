@@ -21,6 +21,10 @@ export interface FormatFloor { surface: string; minReader: string; since: string
 // The writer refuses until the person records the floor, so no host writes a row its peers cannot sync past.
 export const PREFERENCE_MIN_READER = "0.25.0";
 const MAX_BYTES = 64 * 1024, SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/;
+declare const AMEM_VERSION: unknown;
+export function compiledPackageVersion(): string | undefined {
+  return typeof AMEM_VERSION === "string" && SEMVER.test(AMEM_VERSION) ? AMEM_VERSION : undefined;
+}
 
 export class FormatFloorError extends Error {
   constructor(readonly code: "format_floor" | "format_floor_unreadable", message: string, readonly floor?: FormatFloor & { reader: string }) { super(message); this.name = "FormatFloorError"; }
@@ -29,7 +33,7 @@ export class FormatFloorError extends Error {
  * This release's version, read once when the module loads, so a long-running process whose install is replaced in place keeps comparing its own
  * version. Undefined when it cannot be read: then every applicable floor refuses.
  */
-const READER_VERSION: string | undefined = (() => {
+const READER_VERSION: string | undefined = compiledPackageVersion() ?? (() => {
   try { const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown }; return typeof version === "string" && SEMVER.test(version) ? version : undefined; }
   catch { return undefined; }
 })();
