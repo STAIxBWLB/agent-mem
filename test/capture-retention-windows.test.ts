@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
@@ -263,4 +263,67 @@ test("status age-out reads without creating WAL sidecars", () => {
   for (const sidecar of ["-wal", "-shm"]) rmSync(db + sidecar, { force: true });
   expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
   expect(existsSync(db + "-wal") || existsSync(db + "-shm")).toBe(false);
+});
+
+test("the tool-band cursor resumes across evictions, so a long retained authored prefix cannot starve expired tool rows", () => {
+  const dir = home();
+  // 1,100 retained authored rows at 20 days sort before the expired tool row at 16 days: more than one invocation's pages.
+  seed(dir, [...Array.from({ length: 1100 }, () => ({ event: "Record", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 16 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  let expired = 0;
+  for (let i = 0; i < 4 && !expired; i++) expired += store.evict().expired;
+  expect(expired).toBe(1);
+  expect(store.rows().filter(row => row.event === "PostToolUse")).toEqual([]);
+});
+
+test("both age phases share one batch allowance per eviction", () => {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 900 }, () => ({ event: "PostToolUse", daysAgo: 60 })), ...Array.from({ length: 900 }, () => ({ event: "PostToolUse", daysAgo: 20 }))]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  const queries: string[] = [], db = (store as unknown as { db: { query: (sql: string) => unknown } }).db;
+  const original = db.query.bind(db);
+  db.query = (sql: string) => { queries.push(sql); return original(sql); };
+  store.evict();
+  // Four 256-row pages in total across the authored range and the tool band.
+  expect(queries.filter(sql => /^SELECT id, bytes, event(, at)? FROM rows WHERE (at|1 = 1)/.test(sql) && sql.includes("LIMIT")).length).toBeLessThanOrEqual(4);
+});
+
+test("a row deleted by another writer between selection and deletion is not debited from meta.bytes", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  const db = (store as unknown as { db: { query: (sql: string) => { run: (...a: unknown[]) => unknown; all: (...a: unknown[]) => unknown[] } } }).db;
+  const original = db.query.bind(db);
+  db.query = (sql: string) => {
+    const q = original(sql);
+    if (!sql.startsWith("SELECT id, bytes, event, at FROM rows")) return q;
+    return { ...q, all: (...a: unknown[]) => { const rows = q.all(...a); original("DELETE FROM rows WHERE id IN (SELECT id FROM rows ORDER BY at LIMIT 1)").run(); return rows; } } as never;
+  };
+  const before = store.stats().bytes;
+  store.evict();
+  db.query = original;
+  expect(store.stats().bytes).toBe(before);   // the concurrent delete owns its own debit
+});
+
+test("MCP readPage observes both class cutoffs before eviction", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 2 }, { event: "Record", daysAgo: 30 }, { event: "Record", daysAgo: 50 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  const page = store.readPage({ project: "proj", limit: 10 });
+  expect(page.rows.map(row => `${row.event}@${Math.round((NOW - Date.parse(row.at)) / DAY)}`).sort()).toEqual(["PostToolUse@2", "Record@30"]);
+});
+
+test("a legacy retention_days-only capture-config.json reached by symlink keeps its single window", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }]);
+  const file = join(dir, "memory", "capture-config.json"), target = join(dir, "legacy.json");
+  writeFileSync(target, JSON.stringify({ retention_days: 30 }));
+  rmSync(file); symlinkSync(target, file);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(0);
 });

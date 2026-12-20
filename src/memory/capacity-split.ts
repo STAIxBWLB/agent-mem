@@ -79,7 +79,7 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   // #1104: a preview saved by an older release has no tool window; every target is checked before the first write.
   const valid = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n > 0;
   if (approved.split.some(row => !row?.target || !valid(row.target.capMb) || !valid(row.target.retentionDays) || !valid(row.target.toolRetentionDays))) {
-    throw new Error("capacity preview is from an older release or incomplete; re-run without --confirm");
+    throw new Error("capacity preview is from an older release or incomplete; re-run amem capacity apply --split without --confirm");
   }
   const written = approved.split.map(row => {
     const file = join(row.dir, "config.json"), next = writeCaptureWindowsFile(file, row.target, { capMb: CAPTURE_DEFAULT_CAP_MB, retentionDays: CAPTURE_DEFAULT_RETENTION_DAYS });

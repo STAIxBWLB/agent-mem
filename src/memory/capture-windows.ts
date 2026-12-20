@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 
@@ -27,7 +27,7 @@ const positive = (value: unknown): number | undefined => {
 /** The tool window one config file sets, if any. A missing, unreadable or invalid key is simply not set. */
 export function readToolRetentionFile(path: string): number | undefined {
   try {
-    const stat = lstatSync(path, { throwIfNoEntry: false });
+    const stat = statSync(path, { throwIfNoEntry: false }); // follows a symlink, as readCaptureConfigFile does
     if (!stat || !stat.isFile() || stat.size > 64 * 1024) return undefined;
     return positive((JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null)?.tool_retention_days);
   } catch { return undefined; }
@@ -35,7 +35,7 @@ export function readToolRetentionFile(path: string): number | undefined {
 
 /** Merge the tool window into one config file, keeping every other key, in one atomic replacement. */
 export function writeToolRetentionFile(path: string, days: number): void {
-  if (!Number.isFinite(days) || days <= 0) throw new Error("capture.tool_retention_days must be a positive number");
+  if (!Number.isFinite(days) || days <= 0) throw new Error("capture.tool_retention_days must be a positive number; amem capacity apply proposes valid windows");
   replaceAtomically(path, { ...rawConfig(path), tool_retention_days: days });
 }
 
@@ -50,7 +50,7 @@ function replaceAtomically(path: string, value: Record<string, unknown>): void {
 
 function rawConfig(path: string): Record<string, unknown> {
   try {
-    const stat = lstatSync(path, { throwIfNoEntry: false });
+    const stat = statSync(path, { throwIfNoEntry: false }); // follows a symlink, as readCaptureConfigFile does
     if (!stat || !stat.isFile() || stat.size > 64 * 1024) return {};
     const parsed = JSON.parse(readFileSync(path, "utf8")) as unknown;
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
@@ -65,9 +65,10 @@ function rawConfig(path: string): Record<string, unknown> {
  */
 export function writeCaptureWindowsFile(path: string, config: { capMb?: number; retentionDays?: number; toolRetentionDays?: number },
   defaults: { capMb: number; retentionDays: number }): { capMb?: number; retentionDays?: number; toolRetentionDays: number } {
-  for (const [key, value] of [["cap_mb", config.capMb], ["retention_days", config.retentionDays], ["tool_retention_days", config.toolRetentionDays]] as const) {
-    if (value !== undefined && (!Number.isFinite(value) || value <= 0)) throw new Error(`capture.${key} must be a positive number`);
-  }
+  const bad = (value: number | undefined) => value !== undefined && (!Number.isFinite(value) || value <= 0);
+  if (bad(config.capMb)) throw new Error("capture.cap_mb must be a positive number; amem capacity apply proposes valid windows");
+  if (bad(config.retentionDays)) throw new Error("capture.retention_days must be a positive number; amem capacity apply proposes valid windows");
+  if (bad(config.toolRetentionDays)) throw new Error("capture.tool_retention_days must be a positive number; amem capacity apply proposes valid windows");
   const raw = rawConfig(path), oldCap = positive(raw.cap_mb), oldRetention = positive(raw.retention_days), oldTool = positive(raw.tool_retention_days);
   const capMb = config.capMb ?? oldCap, retentionDays = config.retentionDays ?? oldRetention;
   const retention = retentionDays ?? defaults.retentionDays;
@@ -85,7 +86,7 @@ export function authoredRetentionDays(dir: string, base: string): number {
 /** Whether one config file sets `retention_days` (a valid value), the key every release reads. */
 function setsRetention(path: string): boolean {
   try {
-    const stat = lstatSync(path, { throwIfNoEntry: false });
+    const stat = statSync(path, { throwIfNoEntry: false }); // follows a symlink, as readCaptureConfigFile does
     if (!stat || !stat.isFile() || stat.size > 64 * 1024) return false;
     return positive((JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null)?.retention_days) !== undefined;
   } catch { return false; }

@@ -16,7 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
-import { captureCutoffs, isAuthoredEvent, toolRetentionDays, writeCaptureWindowsFile } from "./capture-windows.ts";
+import { authoredEventSql, captureCutoffs, isAuthoredEvent, toolRetentionDays, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -63,6 +63,7 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
   invalidateBriefCache(binding, 2);
 }
 const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
+const TOOL_BAND_CURSOR = "tool-band-cursor";
 
 function addCaptureBytes(db: Database, delta: number): void {
   db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?")
@@ -71,10 +72,12 @@ function addCaptureBytes(db: Database, delta: number): void {
 
 /** Shared deletion path. The caller holds the capture database's writer transaction. */
 function deleteCaptureRows(db: Database, dir: string, key: string, rows: readonly Pick<CaptureDeletionRow, "id" | "bytes" | "event">[]): { bytes: number; briefThrough: number } {
-  const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
-  const briefThrough = rows.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
+  // #1104: a row selected before this transaction may already be gone (another hook or GC); only rows this call deleted
+  // count toward meta.bytes and the brief signal.
+  const gone = rows.filter(({ id }) => db.query("DELETE FROM rows WHERE id = ?").run(id).changes > 0);
+  const bytes = gone.reduce((sum, row) => sum + row.bytes, 0);
+  const briefThrough = gone.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
     ? Math.max(id, row.id) : id, 0);
-  for (const { id } of rows) db.query("DELETE FROM rows WHERE id = ?").run(id);
   if (briefThrough) invalidateCaptureBriefCaches(dir, key);
   if (bytes) addCaptureBytes(db, -bytes);
   return { bytes, briefThrough };
@@ -751,8 +754,10 @@ export class CaptureStore {
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.retentionDays);
     let expired = { rows: 0, bytes: 0 };
     if (cut) {
-      expired = this.evictWhere("at < ?", [cut.authored], start);
-      if (cut.tool > cut.authored) expired.rows += this.evictToolBand(cut.authored, cut.tool, start);
+      // One batch allowance for both age phases (#302): the tool band gets only the pages the authored range left.
+      const budget = { batches: CAPTURE_EVICT_MAX_BATCHES };
+      expired = this.evictWhere("at < ?", [cut.authored], start, budget);
+      if (cut.tool > cut.authored) expired.rows += this.evictToolBand(cut.authored, cut.tool, start, budget);
     }
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
@@ -775,15 +780,18 @@ export class CaptureStore {
     return Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
   }
 
-  private evictToolBand(from: string, to: string, start: number): number {
-    let removed = 0, after: { at: string; id: number } | undefined;
-    for (let page = 0; page < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; page++) {
+  private evictToolBand(from: string, to: string, start: number, budget: { batches: number }): number {
+    // The cursor persists in meta, so a prefix of retained authored rows longer than one invocation's pages cannot starve
+    // the expired tool rows after it: each append resumes where the last one stopped, and wraps once the band is walked.
+    let removed = 0, after = this.toolBandCursor(from);
+    for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
       const scanned = (after
         ? this.db.query("SELECT id, bytes, event, at FROM rows WHERE at < ? AND (at > ? OR (at = ? AND id > ?)) ORDER BY at, id LIMIT ?").all(to, after.at, after.at, after.id, CAPTURE_EVICT_BATCH_ROWS)
         : this.db.query("SELECT id, bytes, event, at FROM rows WHERE at >= ? AND at < ? ORDER BY at, id LIMIT ?").all(from, to, CAPTURE_EVICT_BATCH_ROWS)) as { id: number; bytes: number; event: string; at: string }[];
-      if (!scanned.length) break;
+      if (!scanned.length) { this.setToolBandCursor(undefined); break; }
       const last = scanned[scanned.length - 1]!;
       after = { at: last.at, id: last.id };
+      this.setToolBandCursor(scanned.length < CAPTURE_EVICT_BATCH_ROWS ? undefined : after);
       const doomed = scanned.filter(row => !isAuthoredEvent(row.event)).map(({ id, bytes, event }) => ({ id, bytes, event }));
       if (doomed.length) {
         const { briefThrough } = this.db.transaction(() => deleteCaptureRows(this.db, this.dir, this.key, doomed)).immediate();
@@ -791,14 +799,28 @@ export class CaptureStore {
         this.briefCommitId = Math.max(this.briefCommitId, briefThrough);
         removed += doomed.length;
       }
-      if (scanned.length < CAPTURE_EVICT_BATCH_ROWS) break;
+      if (scanned.length < CAPTURE_EVICT_BATCH_ROWS) { budget.batches--; break; }
     }
     return removed;
   }
 
-  private evictWhere(where: string, bind: string[], start: number): { rows: number; bytes: number } {
+  private toolBandCursor(from: string): { at: string; id: number } | undefined {
+    const raw = (this.db.query("SELECT value FROM meta WHERE key = ?").get(TOOL_BAND_CURSOR) as { value: string } | null)?.value;
+    if (!raw) return undefined;
+    try {
+      const cursor = JSON.parse(raw) as { at?: unknown; id?: unknown };
+      return typeof cursor.at === "string" && typeof cursor.id === "number" && cursor.at >= from ? { at: cursor.at, id: cursor.id } : undefined;
+    } catch { return undefined; }
+  }
+
+  private setToolBandCursor(cursor: { at: string; id: number } | undefined): void {
+    if (cursor) this.db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(TOOL_BAND_CURSOR, JSON.stringify(cursor));
+    else this.db.query("DELETE FROM meta WHERE key = ?").run(TOOL_BAND_CURSOR);
+  }
+
+  private evictWhere(where: string, bind: string[], start: number, budget = { batches: CAPTURE_EVICT_MAX_BATCHES }): { rows: number; bytes: number } {
     let rows = 0, bytes = 0;
-    for (let batch = 0; batch < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; batch++) {
+    for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
       const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
       if (!old.length) break;
       const { bytes: removedBytes, briefThrough: removedThrough } =
@@ -808,7 +830,7 @@ export class CaptureStore {
       this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
       rows += old.length;
       bytes += removedBytes;
-      if (old.length < CAPTURE_EVICT_BATCH_ROWS) break;
+      if (old.length < CAPTURE_EVICT_BATCH_ROWS) { budget.batches--; break; }
     }
     return { rows, bytes };
   }
@@ -1006,6 +1028,9 @@ export class CaptureStore {
   readPage(window: ReadWindow & { query?: string; match?: "substring" }, search?: CaptureSearchWindow): { rows: CaptureRow[]; next?: ReadRef; engine?: "fts5" | "substring" } {
     this.checkReadBinding();
     const { columns, where, bind } = readWindowSql(window, "id", "integer");
+    // #1104: MCP search, show and timeline observe both class cutoffs before eviction, like the CLI and brief readers.
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.retentionDays);
+    if (cut) { where.push(`(rows.at >= ? OR (rows.at >= ? AND ${authoredEventSql("rows.event")}))`); bind.push(cut.tool, cut.authored); }
     if (this.recentReadIds) {
       if (window.query !== undefined) throw new Error("recent capture brief does not support query indexes");
       where.push("id IN (SELECT value FROM json_each(?))"); bind.push(JSON.stringify(this.recentReadIds));
