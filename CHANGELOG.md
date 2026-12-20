@@ -2,11 +2,24 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.64.1
+
+`v0.64.0` was tagged but never published because the release gate had a flaky SessionStart warm-up check. This release includes its changes.
+
+### Added
+
+- Hook setup on macOS arm64 and Linux x64 builds and verifies a local executable shared by the hook and its worker. Plugin users can run `amem setup hook-runtime --apply` from the plugin installation. Existing hook commands keep working from source when the build is missing or stale. Setup JSON adds `hookRuntimeStatus` alongside the message so automation can detect an unavailable build even when host setup succeeds. Refs #1076, Refs #1068.
 
 ### Fixed
 
+- In its private qualification fixture, setup drains a queued first capture once before deciding whether to activate the compiled hook. Activation requires the expected rows exactly once and an empty spool. A failed qualification identifies the process, metric, spool or row check. Refs #1076.
 - A writer that stops between writing its private temp file and unlinking it no longer leaves `<file>.<pid>.<hex8>.tmp` beside `machine.json` or a shard's `project.json`. Opening a work list for writing, which no hook path reaches, retires only exact temp names of those files whose process is gone, or that are older than 24 hours. It keeps the canonical file, a live writer's temp file and every other name, and reads at most 64 directory entries per sweep. Refs #1085.
+- The release check still runs and logs seeded warm-ups (-3 through -1) to fill caches and compares every measured seeded call. If a JIT host reference reports a work deadline, the check reruns that reference once and compares the rerun strictly. Refs #1093.
+
+### Performance
+
+- The release owner accepted two macOS arm64 limitations of the compiled hook. One of six preparation calls, the first PreToolUse with a cold project cache, queued its event for later replay. With a warm project cache, UserPromptSubmit reduced median time by 24.28%, short of the 25% target (80.44 ms to 60.91 ms). All 90 timed compiled calls completed on each platform. The release owner chose to warn on missed p50 and p95 targets, calls over 300 ms, and captures verified after replay. An unconfirmed bounded reap warns only after the check proves worker exit by PID and process identity and confirms the capture was saved exactly once with no pending records. Under the release owner's Q2 ruling, either runtime may leave the PID-tagged `project.json` or `machine.json` temporary file beside its valid canonical file after verified replay. Surviving workers, unverified identity, failed kills and capture errors still block PR, main and release checks. Refs #1076.
+- The first hook capture in a new project shard now creates the capture database schema in one transaction, reducing the time spent on setup before the first event can be saved. Refs #1076.
 
 ## 0.64.0
 
