@@ -202,7 +202,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
     return { project, fileBytes: Number(regular(file)?.size ?? 0n) };
   } catch (error) {
     if (error instanceof CaptureMaintenanceRefusal) return { project, reason: error.reason };
-    if (isBusy(error) || error instanceof Error && /reader is live|reader liveness|reader lease|reader admission/i.test(error.message))
+    if (isBusy(error) || error instanceof Error && /reader is live|reader liveness|reader lease/i.test(error.message))
       return { project, reason: "busy" };
     throw error;
   } finally { db?.close(); }

@@ -138,7 +138,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
       args: [{ name: "project" }] },
     prune: { description: "Preview or prune selected machine-local capture rows", mutates: "confirm",
       examples: ["amem capture prune --class claude-mem-import", "amem capture prune --class exact-duplicate --all --json"],
-      options: { ...json("the preview or prune receipt"), "--class": text("Class (repeatable): claude-mem-import, pre-tool-covered, exact-duplicate"),
+      options: { ...json("the preview or prune receipt"), "--class": text("Select a prune class (repeatable)", "Classes: claude-mem-import, pre-tool-covered, exact-duplicate."),
         "--project": text("Project key; defaults to the current project"), "--all": flag("Select every capture shard on this machine"),
         "--before": text("Select rows strictly before this UTC timestamp"), "--confirm": flag("Apply the reviewed preview"),
         "--fingerprint": text("Fingerprint printed by the preview") } },

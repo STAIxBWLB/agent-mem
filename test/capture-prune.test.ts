@@ -202,6 +202,17 @@ test("compaction refuses live SQLite readers and registered leases without chang
   } finally { release(); }
 });
 
+test("compaction preserves the repair message for a malformed reader admission fence", () => {
+  const f = fragmented(), preview = previewCaptureMaintenance(f.base, compact);
+  const fence = join(f.base, "reader-admission.db");
+  fs.mkdirSync(fence);
+  const files = snapshots(f.base);
+  expect(() => confirmCaptureMaintenance(f.base, compact, preview.fingerprint))
+    .toThrow("requires a regular reader admission fence; inspect the memory home");
+  expect(fs.lstatSync(fence).isDirectory()).toBe(true);
+  expect(snapshots(f.base)).toEqual(files);
+});
+
 test("compaction rechecks free disk at confirmation and reclaims the previewed pages", () => {
   const f = fragmented(), preview = previewCaptureMaintenance(f.base, compact), shard = preview.shards[0];
   if (!shard || !("freelistPages" in shard)) throw new Error("expected a compaction preview");
