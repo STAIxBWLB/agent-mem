@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
-import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, captureToolSweepPending, readToolRetentionFile, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
+import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, captureToolSweepPending, readToolRetentionFile, shardWindowDays, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { planGc, runGc, type GcResult } from "../src/memory/gc.ts";
 import { gcText } from "../src/memory/gc-text.ts";
@@ -62,13 +62,14 @@ test("gc plans the same per-class expiry without writing", () => {
 test("the tool window never exceeds the authored one, and a capacity rewrite keeps the tool key", () => {
   const dir = home(), file = join(dir, "memory", "capture-config.json");
   writeToolRetentionFile(file, 60);
-  writeCaptureConfigFile(file, { capMb: 64, retentionDays: 30 });
+  expect(() => writeCaptureConfigFile(file, { capMb: 64, retentionDays: 30 })).toThrow("at least 37 days while tool_retention_days is set");
+  writeCaptureConfigFile(file, { capMb: 64, retentionDays: 40 });
   expect(readToolRetentionFile(file)).toBe(60);   // AC4: the writer keeps the tool key exactly as found; readers bound it by the authored window
-  expect(readCaptureConfigFile(file)).toEqual({ capMb: 64, retentionDays: 30 });
-  seedAt(dir, [{ event: "PostToolUse", daysAgo: 40 }]);
+  expect(readCaptureConfigFile(file)).toEqual({ capMb: 64, retentionDays: 40 });
+  seedAt(dir, [{ event: "PostToolUse", daysAgo: 45 }]);
   const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => store.close());
-  expect(store.evict().expired).toBe(1);   // the 30-day authored window bounds the 60-day tool setting
+  expect(store.evict().expired).toBe(1);   // the 40-day authored window bounds the 60-day tool setting
 });
 function seedAt(dir: string, rows: { event: string; daysAgo: number }[]): void {
   const file = join(dir, "memory", "capture-config.json"), before = readToolRetentionFile(file), config = readCaptureConfigFile(file);
@@ -383,4 +384,74 @@ test("two-window configs read the authored window as at least 37 days; a retenti
   store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => store.close());
   expect(store.evict().expired).toBe(1);   // legacy single window: the 30-day Record goes at 20 days
+});
+
+test("AC1: per-class eviction leaves fts, mcp_fts and meta.bytes exactly matching the surviving rows", () => {
+  const dir = home();
+  seed(dir, [
+    { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 5 },
+    { event: "Record", daysAgo: 20 }, { event: "Recap", daysAgo: 40 }, { event: "Compact", daysAgo: 50 }, { event: "Record", daysAgo: 60 },
+  ]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  store.readPage({ project: "proj", query: "row", limit: 1 });   // builds mcp_fts before eviction
+  expect(store.evict().expired).toBe(3);
+  const db = (store as unknown as { db: { query: (sql: string) => { get: () => Record<string, number> } } }).db;
+  const rows = db.query("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes FROM rows").get();
+  expect(rows.n).toBe(3);
+  expect(db.query("SELECT COUNT(*) AS n FROM fts_docsize").get().n).toBe(rows.n);
+  expect(db.query("SELECT COUNT(*) AS n FROM mcp_fts").get().n).toBe(rows.n);
+  expect(db.query("SELECT CAST(value AS INTEGER) AS n FROM meta WHERE key = 'bytes'").get().n).toBe(rows.bytes);
+});
+
+test("the tool-band cursor is read and the page selected inside the same writer transaction that deletes and publishes it", () => {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 300 }, () => ({ event: "Record", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 16 }]);
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  const db = (store as unknown as { db: { inTransaction: boolean; query: (sql: string) => unknown } }).db, original = db.query.bind(db);
+  const outside: string[] = [];
+  db.query = (sql: string) => {
+    if ((sql.includes("tool-band") || sql.includes("key = ?") || /FROM rows WHERE \(?at/.test(sql)) && sql.startsWith("SELECT") && !db.inTransaction) outside.push(sql);
+    return original(sql);
+  };
+  store.evict(); store.evict();
+  db.query = original;
+  expect(outside.filter(sql => sql.includes("ORDER BY at, id LIMIT") || sql.includes("SELECT value FROM meta WHERE key = ?"))).toEqual([]);
+  expect(store.rows({ limit: 5000 }).filter(row => row.event === "PostToolUse")).toEqual([]);
+});
+
+test("the SessionStart cache and CaptureStore resolve the same floored windows through one resolver", () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  seed(dir, [{ event: "Record", daysAgo: 30 }]);
+  const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW }), shard = probe.dir; probe.close();
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20, tool_retention_days: 7 }) + "\n");
+  expect(shardWindowDays(shard, base)).toEqual({ tool: 7, authored: 37 });
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20 }) + "\n");
+  expect(shardWindowDays(shard, base)).toEqual({ tool: 20, authored: 20 });
+  const brief = readFileSync(join(import.meta.dir, "../src/session-brief.ts"), "utf8");
+  expect(brief).toContain("shardWindowDays(binding!.directory, base)");
+  expect(brief).not.toContain("CAPTURE_AUTHORED_FLOOR_DAYS");   // no copied clamp
+});
+
+test("a confirmed write that would persist a two-window config below the 37-day floor is refused; single-window writes are unchanged", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  mkdirSync(join(dir, "memory"), { recursive: true });
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }) + "\n");
+  const before = readFileSync(file, "utf8");
+  expect(() => writeCaptureConfigFile(file, { retentionDays: 20 })).toThrow("capture.retention_days must be at least 37 days while tool_retention_days is set; amem capacity apply proposes valid windows");
+  expect(readFileSync(file, "utf8")).toBe(before);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45 }) + "\n");
+  writeCaptureConfigFile(file, { retentionDays: 20 });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 512, retention_days: 20 });
+});
+
+test("a symlinked capture config is written through to its target, keeping the link", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json"), target = join(dir, "shared-capture.json");
+  mkdirSync(join(dir, "memory"), { recursive: true });
+  writeFileSync(target, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }) + "\n");
+  symlinkSync(target, file);
+  writeCaptureConfigFile(file, { capMb: 64 });
+  expect(lstatSync(file).isSymbolicLink()).toBe(true);
+  expect(JSON.parse(readFileSync(target, "utf8"))).toEqual({ cap_mb: 64, retention_days: 45, tool_retention_days: 14 });
 });

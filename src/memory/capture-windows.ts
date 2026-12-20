@@ -1,7 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
+import { realPath } from "./platform.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -39,8 +40,10 @@ export function writeToolRetentionFile(path: string, days: number): void {
   replaceAtomically(path, { ...rawConfig(path), tool_retention_days: days });
 }
 
-function replaceAtomically(path: string, value: Record<string, unknown>): void {
-  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+function replaceAtomically(requested: string, value: Record<string, unknown>): void {
+  mkdirSync(join(requested, ".."), { recursive: true, mode: 0o700 });
+  // A symlinked config file is written through to its target, so the rename never replaces the link itself (#1104).
+  const path = lstatSync(requested, { throwIfNoEntry: false })?.isSymbolicLink() ? realPath(requested) : requested;
   const tmp = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     writeFileSync(tmp, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx" });
@@ -72,15 +75,25 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
   const raw = rawConfig(path), next: Record<string, unknown> = { ...raw, cap_mb: config.capMb ?? positive(raw.cap_mb) ?? defaults.capMb };
   if (config.retentionDays !== undefined) next.retention_days = config.retentionDays;
   if (config.toolRetentionDays !== undefined) next.tool_retention_days = config.toolRetentionDays;
+  // #1104: older writers and readers use the persisted retention_days, so a two-window file never persists an authored window below
+  // the candidate lifecycle. A retention_days-only (single-window) file is written as before; readers also clamp as a backstop.
+  const persistedAuthored = positive(next.retention_days);
+  if (positive(next.tool_retention_days) !== undefined && persistedAuthored !== undefined && persistedAuthored < CAPTURE_AUTHORED_FLOOR_DAYS) {
+    throw new Error(`capture.retention_days must be at least ${CAPTURE_AUTHORED_FLOOR_DAYS} days while tool_retention_days is set; amem capacity apply proposes valid windows`);
+  }
   replaceAtomically(path, next);
   const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = positive(next.tool_retention_days);
   return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), ...(toolRetentionDays === undefined ? {} : { toolRetentionDays }) };
 }
 
-/** The effective authored window for a shard directory without opening a store (shard file, home default, machine config, built-in). */
-export function authoredRetentionDays(dir: string, base: string): number {
-  return positive(rawConfig(join(dir, "config.json")).retention_days) ?? positive(rawConfig(join(base, "capture-config.json")).retention_days)
+/**
+ * Both effective windows for a shard directory without opening a store (shard file, home default, machine config, built-in),
+ * through the same resolver CaptureStore uses, so the SessionStart cache and the store agree on the floored authored window.
+ */
+export function shardWindowDays(dir: string, base: string): { tool: number; authored: number } {
+  const authored = positive(rawConfig(join(dir, "config.json")).retention_days) ?? positive(rawConfig(join(base, "capture-config.json")).retention_days)
     ?? loadAmemConfig(base).config.capture.retentionDays ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
+  return captureWindowDays(dir, base, authored);
 }
 
 /** Whether one config file sets `retention_days` (a valid value), the key every release reads. */

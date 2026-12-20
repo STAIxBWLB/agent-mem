@@ -889,6 +889,8 @@ export class CaptureStore {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
     for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
+      // A cheap probe keeps an empty range from opening a writer transaction; the batch itself is selected under the lock.
+      if (!this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind)) return { rows, bytes, exhausted: true };
       const { bytes: removedBytes, briefThrough: removedThrough, deleted, selected } = this.db.transaction(() => {
         const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
         if (!old.length) return { bytes: 0, briefThrough: 0, deleted: 0, selected: 0 };
