@@ -47,7 +47,7 @@ export interface AmemConfig {
   /** Capture path-count cap; the built-in cap is the ceiling. */
   capturePaths?: number;
   /** The capture tier's own R6 bounds. Machine file only (a repository cannot widen the machine's disk use). */
-  capture: { capMb?: number; retentionDays?: number; /** #1104: the shorter window for tool and other hook events; never longer than `retentionDays`. */ toolRetentionDays?: number };
+  capture: { capMb?: number; retentionDays?: number };
   /** Explicit machine-only project allowlist for portable session capture export. */
   captureExportProjects?: string[];
   /** Exact non-GitHub remote URLs the person attests are private (#420). A statement, not a check. Machine file only. */
@@ -141,14 +141,12 @@ function parseFile(raw: unknown, label: string, keys: readonly string[]): Partia
     out.captureExportProjects = listOf(body.captureExportProjects, "captureExportProjects", label);
   if (body.capture !== undefined) {
     const capture = body.capture;
-    if (!capture || typeof capture !== "object" || Array.isArray(capture) || Object.keys(capture).some(key => !["capMb", "retentionDays", "toolRetentionDays"].includes(key))) return fail(label, "capture takes only capMb, retentionDays and toolRetentionDays");
+    if (!capture || typeof capture !== "object" || Array.isArray(capture) || Object.keys(capture).some(key => !["capMb", "retentionDays"].includes(key))) return fail(label, "capture takes only capMb and retentionDays");
     const c = capture as Record<string, unknown>;
     out.capture = {};
     const capMb = countOf(c.capMb, "capture.capMb", label, 1_048_576), retentionDays = countOf(c.retentionDays, "capture.retentionDays", label, 36_500);
     if (capMb !== undefined) out.capture.capMb = capMb;
     if (retentionDays !== undefined) out.capture.retentionDays = retentionDays;
-    const toolRetentionDays = countOf(c.toolRetentionDays, "capture.toolRetentionDays", label, 36_500);
-    if (toolRetentionDays !== undefined) out.capture.toolRetentionDays = toolRetentionDays;
   }
   if (body.syncPlacement !== undefined) {
     const value = body.syncPlacement;

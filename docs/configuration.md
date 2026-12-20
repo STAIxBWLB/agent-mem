@@ -6,6 +6,10 @@ The machine's memory home contains `amem.config.json`. A repository's `.amem/con
 
 The machine's `amem.config.json` can opt in up to 64 canonical project keys through `captureExportProjects`. It defaults to an empty list. Repository configuration cannot enable capture export and continues to narrow the configured privacy policy. Run the export from the opted-in project so its repository policy applies. See [the finished-session contract](contracts.md#finished-session-capture-export-772).
 
+## Capture windows
+
+Capture is short-term memory (#1104). Authored rows (Record, Recap, Compact) keep `retention_days` (default 45 days) and tool and other hook events keep `tool_retention_days` (default 14 days, never longer than `retention_days`). `tool_retention_days` lives only in `capture-config.json`, in a shard's machine directory (`config.json`) or the home default. It is not an `amem.config.json` key, because older amem rejects unknown `capture` keys and would refuse the whole machine configuration. An older `amem capacity apply` rewrites the file without the key, so the tool window falls back to the built-in 14 days.
+
 ## Record-kind shadow
 
 Record-kind shadowing starts off. To enable it, add this machine-only setting to the configuration inside the memory home.

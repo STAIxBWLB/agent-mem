@@ -1,6 +1,5 @@
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { loadAmemConfig } from "./config.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -42,13 +41,12 @@ export function writeToolRetentionFile(path: string, days: number): void {
 }
 
 /**
- * The tool window for a shard directory, resolved like the authored one (shard, home default, machine config, built-in) and
+ * The tool window for a shard directory, resolved from the shard then the home default `capture-config.json`, then the built-in (#1104 Decision 1 as amended: never in amem.config.json, whose capture section rejects unknown keys in older amem) and
  * never longer than `authoredDays`, the shard's effective `retention_days`.
  */
 export function toolRetentionDays(dir: string, base: string | undefined, authoredDays: number): number {
   const configured = readToolRetentionFile(join(dir, "config.json"))
     ?? (base === undefined ? undefined : readToolRetentionFile(join(base, "capture-config.json")))
-    ?? (base === undefined ? undefined : loadAmemConfig(base).config.capture.toolRetentionDays)
     ?? CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
   return Math.min(configured, authoredDays);
 }
