@@ -12,7 +12,7 @@ import { CandidateStore } from "../src/memory/candidates.ts";
 import { recordCandidates, recordCaptureLookup, recordSourceCheck } from "../src/memory/record-candidates.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { runCli } from "../src/cli.ts";
-import { memoryProjectKey } from "../src/memory/project.ts";
+import * as projectIdentity from "../src/memory/project.ts";
 
 const temporary: string[] = [];
 const now = Date.parse("2026-12-20T00:00:00.000Z");
@@ -27,7 +27,7 @@ function fixture() {
   fs.mkdirSync(cwd);
   expect(Bun.spawnSync(["git", "init", "-q"], { cwd }).exitCode).toBe(0);
   expect(Bun.spawnSync(["git", "remote", "add", "origin", "https://github.com/amem-fixtures/capture-maintenance.git"], { cwd }).exitCode).toBe(0);
-  const base = join(root, "memory"), project = memoryProjectKey(cwd);
+  const base = join(root, "memory"), project = projectIdentity.memoryProjectKey(cwd);
   const open = () => new CaptureStore({ memoryDir: base, project, cwd, now: () => now });
   const store = open(), file = join(store.dir, "capture.db");
   return { root, base, cwd, project, open, store, file };
@@ -259,6 +259,19 @@ test("a concurrent hook spools under the exclusive compaction lock and drains ex
   const reader = f.open();
   try { expect(reader.rows().filter(row => row.excerpt.includes("concurrent hook fixture"))).toHaveLength(1); }
   finally { reader.close(); }
+});
+
+test("capture maintenance refuses invalid arguments before resolving the default project", async () => {
+  const f = fixture();
+  f.store.close();
+  const resolveProject = spyOn(projectIdentity, "memoryProjectKey");
+  try {
+    const context = { cwd: f.cwd };
+    await expect(runCli(["capture", "prune"], context)).rejects.toThrow("--class");
+    await expect(runCli(["capture", "prune", "--class", "exact-duplicate", "--before", "yesterday"], context)).rejects.toThrow("--before");
+    await expect(runCli(["capture", "compact", "--confirm"], context)).rejects.toThrow("--fingerprint");
+    expect(resolveProject).not.toHaveBeenCalled();
+  } finally { resolveProject.mockRestore(); }
 });
 
 test("CLI accepts repeatable classes and requires the matching preview fingerprint", async () => {

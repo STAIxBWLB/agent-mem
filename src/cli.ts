@@ -2007,7 +2007,6 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const { captureMaintenanceText } = await import("./memory/capture-prune-text.ts");
       const selected = options["--project"];
       if (options["--all"] && selected !== undefined) throw new CommandUsageError("For amem capture prune or amem capture compact, choose either --project or --all.");
-      const scope = options["--all"] ? {} : { project: typeof selected === "string" ? selected : boundProject() };
       const classes = [...new Set(repeated(args, "--class"))].sort();
       const isClass = (value: string): value is typeof CAPTURE_PRUNE_CLASSES[number] => CAPTURE_PRUNE_CLASSES.some(kind => kind === value);
       if (action === "prune" && (!classes.length || !classes.every(isClass)))
@@ -2020,6 +2019,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const confirm = options["--confirm"] === true;
       if (confirm !== (typeof fingerprint === "string" && /^[a-f0-9]{64}$/.test(fingerprint)) || !confirm && fingerprint !== undefined)
         throw new CommandUsageError("Preview with amem capture prune or amem capture compact, then repeat with --confirm and --fingerprint from that preview.");
+      const scope = options["--all"] ? {} : { project: typeof selected === "string" ? selected : boundProject() };
       const request = action === "compact" ? { action, ...scope } as const : {
         action, ...scope, classes: classes.filter(isClass), ...(cutoff ? { before: cutoff.toISOString() } : {}),
       } as const;
