@@ -2,7 +2,8 @@ import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
-import { assertFormatFloor } from "./memory/formats.ts";
+import { compiledBuild, RELEASE_NPM_REMEDY } from "./compiled-build.ts";
+import { assertFormatFloor, compiledPackageVersion } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./memory/sync-placement-active.ts";
 import { activatePublicPruneView } from "./memory/public-prune-activation.ts";
@@ -99,7 +100,7 @@ import { asciiMarkers, errorLine, errorSpans, EXIT, markerCell, paint, Report, r
 import { style, facts, label, memoryRecordText, memoryScoresText, memoryTableText, PLAIN, singleLine, wordedKey, type Style } from "./memory/style.ts";
 import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncCliWriterRefused, syncDueResume, syncStopCause, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
 
-const VERSION = (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+const VERSION = compiledPackageVersion() ?? (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 export interface CliOutputReceipt { project: string; ids: readonly string[]; rendered(): boolean }
 export interface CliContext {
   /** Prepared output metadata only. Invoke rendered only after the output writer succeeds. */
@@ -720,6 +721,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
 
 async function runParsedCommand(argv: readonly string[], context: CliContext, parsed: ReturnType<typeof parseCommand>): Promise<string> {
   const { definition, options, rawArgs: args } = parsed;
+  if (compiledBuild()) {
+    const [command, action] = parsed.path;
+    const setup = command === "setup" && (["console", "hook-runtime"].includes(parsed.positionals[0] ?? "")
+      || options["--root"] !== undefined || options["--retire-receipt"] === true);
+    const placement = command === "migrate" && options["--sync-placement"] === true
+      && options["--list-remote"] !== true && options["--checkpoint-on-bound"] === undefined;
+    if (setup || placement || command === "formats" && action === "raise" || command === "skills" && action === "status"
+      || command === "purge" && action === "remote" && options["--delete"] !== true && options["--peer"] !== true) {
+      // refusal-by-design: world-action The release executable cannot attest or supply a physical npm install root.
+      throw new Error("This command needs a physical agent-mem npm install for its writer evidence or package files. " + RELEASE_NPM_REMEDY);
+    }
+  }
   const identity = cliAttribution() ?? { actor: "person" as const, peer: "person" }, actor = identity.actor;
   if (parsed.path[0] === "migrate" && options["--sync-placement"] === true) {
     const modes = ["--dry-run","--apply","--resume","--abandon","--deactivate"].filter(key=>options[key]===true);
@@ -779,7 +792,9 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (parsed.positionals.length !== 1) throw new CommandUsageError("usage: amem skills export <dir> [--json]");
     const { exportSkills } = await import("./skills-install.ts");
     const destination = parsed.positionals[0]!;
-    const report = exportSkills(destination.trim() ? resolve(context.cwd ?? process.cwd(), destination) : destination, { env: context.env ?? process.env });
+    const report = exportSkills(destination.trim() ? resolve(context.cwd ?? process.cwd(), destination) : destination, {
+      env: context.env ?? process.env, ...(compiledBuild() ? { packageVersion: VERSION } : {}),
+    });
     if (report.actions.some(a => ["refused", "foreign", "modified"].includes(a.change)) && !report.actions.some(a => a.change === "install" || a.change === "replace")) context.onExitCode?.(1);
     if (options["--json"] === true) return JSON.stringify(report, null, 2);
     return [`amem skills export: ${report.root}${report.linkedFrom ? ` (linked from ${report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)].join("\n");
@@ -1150,7 +1165,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     return rendered;
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
-    const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots } = await import("./memory/formats-raise.ts");
+    const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots, unrecognizedAmemProcess } = await import("./memory/formats-raise.ts");
     const { readSetupWriterRoots } = await import("./setup.ts"), { readEffectiveSyncPlacementWriterRoots } = await import("./memory/sync-placement-effective-writers.ts");
     const [surface, minReader] = parsed.positionals;
     if (!surface || !minReader || parsed.positionals.length !== 2) throw new CommandUsageError("formats raise requires a surface and minimum reader version");
@@ -1173,6 +1188,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         // Unlike placement suggestions, the floor must account for possibly loaded, now absent preloads too.
         const running = runningAmemRoots(() => rows, context.embeddedAmem, () => incomplete.push("running writer limit exceeded"));
         for (const { pid, root, host } of running) add(host ? "library-host" : "running", root, pid, host);
+        const names = context.processTable ? undefined : readProcessTable("pid=,comm=");
+        if (unrecognizedAmemProcess(rows, running, names)) incomplete.push("an amem executable is running; stop it before retrying amem formats raise");
         processArgs = rows.split("\n");
       } catch { incomplete.push("running processes could not be listed"); }
       return { writers: writers.sort((a, b) => a.source.localeCompare(b.source) || a.root.localeCompare(b.root) || (a.pid ?? 0) - (b.pid ?? 0)), incomplete, ...(processArgs ? { processArgs } : {}) };
@@ -1270,7 +1287,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const out = options["--out"], saved = options["--plan"], confirm = options["--confirm"] === true;
       if (peer === rebind || (confirm ? typeof saved !== "string" || out !== undefined : typeof out !== "string" || saved !== undefined))
         throw new Error("Use amem purge remote --peer --out or amem purge remote --rebind --out to preview, then confirm the exact saved plan with --confirm --plan.");
-      const home = memoryHome(), ownRoot = fileURLToPath(new URL("..", import.meta.url)), env = context.env ?? process.env;
+      const home = memoryHome(), env = context.env ?? process.env;
       const { readConfiguredPendingPurge } = await import("./memory/purge-peer-configured.ts");
       const { confirmConfiguredPeerPurge, previewPeerPurge, previewPeerPurgeChain } = await import("./memory/purge-peer-cut.ts");
       const { confirmConfiguredSuccessorRebind, previewConfiguredSuccessorRebind } = await import("./memory/purge-rebind-configured.ts");
@@ -1282,13 +1299,13 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         catch { throw new Error("The saved peer purge or rebind plan is unreadable; run amem purge remote --peer --out or amem purge remote --rebind --out with a new file."); }
         administrative(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
         const done = peer ? await confirmConfiguredPeerPurge(home, bytes, read)
-          : await confirmConfiguredSuccessorRebind(home, ownRoot, bytes, read);
+          : await confirmConfiguredSuccessorRebind(home, fileURLToPath(new URL("..", import.meta.url)), bytes, read);
         return JSON.stringify(done, null, 2);
       }
       const peerProof = peer ? await read() : undefined;
       const plan = administrative(peerProof ? peerProof.chain && peerProof.chain.length > 1
         ? previewPeerPurgeChain(home, peerProof.chain) : previewPeerPurge(home, peerProof.pending)
-        : await previewConfiguredSuccessorRebind(home, ownRoot, read));
+        : await previewConfiguredSuccessorRebind(home, fileURLToPath(new URL("..", import.meta.url)), read));
       const path = resolve(context.cwd ?? process.cwd(), String(out));
       administrative({ destination: path, plan });
       writePrivatePlan(path, canonicalPurgeBytes(plan).toString("utf8"), "purge");
@@ -2361,6 +2378,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   const stop = ifDue ? stopSignal(context.syncDeadlineMs ?? SYNC_IF_DUE_DEADLINE_MS, process) : undefined;
   try {
     if (sub === "sync" && (readPlacementRuntimeMarkers(syncHome).profile as { publicationFormat?:string } | undefined)?.publicationFormat === "agent-mem.sync-placement/v1") {
+      if (compiledBuild()) throw new Error("amem sync needs a physical npm install to attest the placement writer. " + RELEASE_NPM_REMEDY);
       const { activePlacementWriterContext, placementWriterRefusalDetail, placementWriterRefusalText } = await import("./sync-placement-writer-context.ts");
       progress = await placementProgress(syncHome, typeof options["--progress"] === "string" ? options["--progress"] as string : "auto", context, () => writerRefusal);
       try { placementWriters = activePlacementWriterContext(syncHome,fileURLToPath(new URL("..",import.meta.url))); }
@@ -2469,7 +2487,12 @@ function writePrivatePlan(file: string, text: string, kind: "checkpoint" | "purg
 const shellQuoteArg = (value: string) => /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 /** The `pid args` process table `formats raise` and `--writers` read; `context.processTable` is the test seam. */
 function processTable(context: CliContext): () => string {
-  return context.processTable ?? (() => require("node:child_process").execFileSync("ps", ["-axo", "pid=,args="], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" } }) as string);
+  return context.processTable ?? (() => readProcessTable("pid=,args="));
+}
+function readProcessTable(fields: "pid=,args=" | "pid=,comm="): string {
+  return require("node:child_process").execFileSync("ps", ["-axo", fields], {
+    encoding: "utf8", timeout: 3000, maxBuffer: 4 * 1024 * 1024, env: { ...process.env, LC_ALL: "C" },
+  }) as string;
 }
 /** #660: what `--writers` and `--discovered-writers` search for library hosts: live processes and ahub/vmem on PATH. */
 function placementDiscovery(context: CliContext): import("./memory/sync-placement-writer-listing.ts").PlacementWriterDiscovery {

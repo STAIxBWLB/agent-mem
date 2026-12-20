@@ -312,6 +312,17 @@ export function mcpLauncher(value: unknown, target?: string): { bun: string; ent
     && args[0] === "--smol" && typeof args[1] === "string" && isAbsolute(args[1]) && args[2] === "mcp" ? { bun: server.command, entry: args[1] } : undefined;
 }
 
+/** Direct MCP launch used by the relocatable release executable. It cannot attest an npm writer root. */
+export function compiledMcpLauncher(value: unknown, target?: string): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const server = value as Record<string, unknown>;
+  const args = target === "opencode" && server.type === "local" && Array.isArray(server.command)
+    ? server.command : Array.isArray(server.args) ? [server.command, ...server.args] : [];
+  const [command, verb] = args;
+  if (args.length === 2 && verb === "mcp" && typeof command === "string" && command.length <= 4096
+    && !command.includes("\0") && isAbsolute(command)) return command;
+}
+
 /** Every amem capture hook of `target` in a hook surface image, with its event, in file order (#512). */
 export function amemCaptureHooks(target: string, image: ConfigImage): { event: string; command: string }[] {
   if (target === "pi") { const command = piExtensionCommand(image); return command ? [{ event: "session_shutdown", command }] : []; }

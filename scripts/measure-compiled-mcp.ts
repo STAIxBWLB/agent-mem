@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -24,8 +24,7 @@ const count = 5001;
 const envFor = (memory: string) => ({ PATH: process.env.PATH ?? "", HOME: home, AMEM_HOME: memory, TMPDIR: root, LANG: "C", NO_COLOR: "1" });
 const digest = (value: unknown) => createHash("sha256").update(canonicalJSON(value)).digest("hex");
 const jit = [process.execPath, "--smol", join(repo, "bin/amem.js")];
-const stage = join(root, "stage");
-const binary = join(root, "moved", "amem");
+const binary = join(root, "moved executable", "amem");
 const v2Meta = { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} };
 const initialize = { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "compiled-proof", version: "1" } };
 
@@ -35,27 +34,10 @@ function command(argv: string[], cwd: string, env: NodeJS.ProcessEnv = envFor(or
   return stdout.trim();
 }
 
-// The T1-only fallback patches a disposable copy at the same two sites as the original Linux experiment.
 function buildCandidate() {
-  mkdirSync(join(root, "moved"));
+  mkdirSync(join(root, "moved executable"));
   const candidate = join(root, "amem");
-  if (existsSync(join(repo, "src/cli-entry.ts"))) {
-    command([process.execPath, "compile", "src/cli-entry.ts", "--define", 'AMEM_VERSION:' + JSON.stringify(version), "--asset", "skills", "--outfile", candidate], repo);
-  } else {
-    mkdirSync(stage);
-    for (const name of ["src", "skills", "instructions", "package.json", "tsconfig.json"]) cpSync(join(repo, name), join(stage, name), { recursive: true });
-    symlinkSync(join(repo, "node_modules"), join(stage, "node_modules"), "dir");
-    const patch = (path: string, before: string, after: string) => {
-      const file = join(stage, path), content = readFileSync(file, "utf8");
-      assert.equal(content.split(before).length, 2, "T1 staging anchor must occur once in " + path);
-      writeFileSync(file, content.replace(before, after));
-    };
-    patch("src/cli.ts", '(JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version', JSON.stringify(version));
-    patch("src/memory/formats.ts", 'const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version?: unknown };', 'const version: unknown = ' + JSON.stringify(version) + ";");
-    writeFileSync(join(stage, "src/t1-entry.ts"), 'const { main } = await import("./cli.ts"); await main();\n');
-    command([process.execPath, "check", "--aot", "src/t1-entry.ts"], stage);
-    command([process.execPath, "compile", "src/t1-entry.ts", "--asset", "skills", "--outfile", candidate], stage);
-  }
+  command([process.execPath, "scripts/build-amem-executable.ts", candidate], repo);
   renameSync(candidate, binary);
 }
 
@@ -269,7 +251,65 @@ async function equivalence(label: string, argv: string[], cwd: string, fixture: 
   await record("version", () => command([...argv, "--version"], cwd, envFor(memory)));
   await record("read-cli", () => ["show", "search"].map(action => JSON.parse(command(
     [...argv, action, action === "show" ? fixture.anchor : "t1needle", "--json"], cwd, envFor(memory)))));
+  await record("eval-assets", () => [[], ["--set", "ko"]].map(args =>
+    JSON.parse(command([...argv, "eval", ...args, "--json"], cwd, envFor(memory)))));
   return results;
+}
+
+function expectRefusal(argv: string[], cwd: string, env: NodeJS.ProcessEnv, message: RegExp) {
+  const result = spawnSync(argv[0]!, argv.slice(1), { cwd, env, encoding: "utf8", timeout: 30_000 });
+  assert(!result.error && result.status !== null && result.status !== 0, argv.slice(1).join(" ") + " did not refuse");
+  assert.match(result.stderr + result.stdout, message);
+}
+
+async function releaseContract() {
+  const host = join(root, "host"), memory = join(host, "memory"), fakeBin = join(host, "bin"), kimi = join(host, ".kimi");
+  mkdirSync(memory, { recursive: true, mode: 0o700 });
+  mkdirSync(fakeBin);
+  mkdirSync(kimi);
+  writeFileSync(join(fakeBin, "kimi"), "#!/bin/sh\nprintf '%s\\n' 'kimi 1.0.0'\n", { mode: 0o700 });
+  const env = { ...envFor(memory), HOME: host, KIMI_CODE_HOME: kimi, PATH: [fakeBin, process.env.PATH ?? ""].join(":") };
+  const mcp = join(kimi, "mcp.json"), hooks = join(kimi, "config.toml");
+  const original = '{"mcpServers":{"fixture":{"command":"fixture"}}}\n', hookBytes = "# Preserve existing hook configuration.\n";
+  writeFileSync(mcp, original);
+  writeFileSync(hooks, hookBytes);
+  const installed = JSON.parse(command([binary, "setup", "kimi", "--apply", "--json"], relocatedCwd, env));
+  assert.deepEqual(installed.applied, ["kimi"]);
+  assert.deepEqual(JSON.parse(readFileSync(mcp, "utf8")).mcpServers.amem, { command: binary, args: ["mcp"] });
+  assert.equal(readFileSync(hooks, "utf8"), hookBytes);
+  const doctor = JSON.parse(command([binary, "doctor", "--json"], relocatedCwd, env));
+  assert.equal(doctor.sections.setup.status, "ok", JSON.stringify(doctor.sections.setup));
+  command([...jit, "setup", "kimi", "--undo", "--json"], relocatedCwd, env);
+  assert.equal(readFileSync(mcp, "utf8"), original);
+  assert.equal(readFileSync(hooks, "utf8"), hookBytes);
+
+  const absent = join(root, "refusal only"), refusalEnv = { ...envFor(absent), HOME: absent };
+  const npm = /bun <root>\/bin\/amem\.js/;
+  for (const args of [
+    ["hook", "SessionStart"], ["ingest", "kimi"], ["setup", "hook-runtime", "--apply"], ["setup", "console", "--apply"],
+    ["formats", "raise", "home", "0.1.0", "--confirm"], ["skills", "status"],
+    ["migrate", "--sync-placement", "--writers"], ["migrate", "--sync-placement", "--admit", "github.com/fixture/realm", "--apply"],
+  ]) expectRefusal([binary, ...args], relocatedCwd, refusalEnv, npm);
+  assert(!existsSync(absent), "a refused operation created state");
+
+  const missing = join(root, "missing-version");
+  command([process.execPath, "compile", "src/cli-entry.ts", "--outfile", missing], repo);
+  expectRefusal([missing, "--version"], relocatedCwd, refusalEnv, /no valid package version/);
+
+  const highFloor = join(root, "high-floor");
+  cpSync(originalMemory, highFloor, { recursive: true });
+  writeFileSync(join(highFloor, "formats.json"), '[{"surface":"home","minReader":"99.0.0","since":"2026-12-20"}]\n');
+  for (const argv of [jit, [binary]]) expectRefusal([...argv, "search", "fixture", "--json"], relocatedCwd, envFor(highFloor),
+    new RegExp("amem " + version.replaceAll(".", "\\.") + " is below the curated format floor 99\\.0\\.0"));
+
+  const server = childFor([binary, "mcp"], relocatedCwd, originalMemory);
+  try {
+    await new Rpc(server.child.stdout, server.child.stdin).start();
+    expectRefusal([...jit, "formats", "raise", "home", "0.1.0", "--confirm"], relocatedCwd, env, /writer inventory is incomplete.*an amem executable is running/i);
+    assert(!existsSync(join(memory, "formats.json")), "the live writer guard must leave the floor unchanged");
+    await stop(server, true);
+  } finally { await stop(server, false); }
+  console.log(JSON.stringify({ kind: "release-contract", setup: true, refusals: true, version: true, liveWriter: true }));
 }
 
 try {
@@ -277,8 +317,9 @@ try {
   buildCandidate();
   const aot = [binary];
   const fixture = await seed();
+  await releaseContract();
   console.log(JSON.stringify({ kind: "fixture", os: process.platform, arch: process.arch, bun: Bun.version, rowsPerTier: count,
-    rounds, sequential, batches, width, binaryBytes: statSync(binary).size, version, staged: existsSync(stage) }));
+    rounds, sequential, batches, width, binaryBytes: statSync(binary).size, version }));
   const base: Awaited<ReturnType<typeof samples>>[] = [], compiled: Awaited<ReturnType<typeof samples>>[] = [];
   for (let i = 0; i < rounds; i++) {
     if (i % 2) {

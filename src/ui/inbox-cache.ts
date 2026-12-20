@@ -2,6 +2,7 @@ import { fork } from "node:child_process";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
+import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { configuredPolicy } from "../memory/config.ts";
 import { processGroupLiveness, processSignatureAsync, realPath, type Liveness } from "../memory/platform.ts";
 import { INBOX_MAX_BYTES, INBOX_MAX_ITEMS, boundedInboxRows, inboxPolicyDefaults, inboxPolicyVersion, inboxSourceChange, type CapacityMemo, type InboxComputation, type InboxItem, type InboxSources } from "./inbox.ts";
@@ -35,6 +36,7 @@ async function waitForGroupGone(group: number | undefined): Promise<void> {
 }
 /** Native child handle plus verified detached group: no retired group is ever signalled. */
 export const runInboxJob: InboxRunner = (base, capacity) => {
+  if (compiledBuild()) throw new InboxRuntimeError("The inbox worker needs the npm console plugin. " + RELEASE_NPM_REMEDY);
   if (!existsSync(process.execPath)) throw new InboxRuntimeError("bun moved; restart acon serve");
   if (!INBOX_WORKER_HASH || inboxWorkerHash() !== INBOX_WORKER_HASH) throw new InboxRuntimeError("inbox worker changed; restart acon serve");
   const defaults = inboxPolicyDefaults();

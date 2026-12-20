@@ -1,4 +1,5 @@
 import { prepareHookRuntime } from "./setup-hook-runtime.ts";
+import { compiledBuild } from "./compiled-build.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
@@ -8,7 +9,7 @@ import { Report, cellWidth } from "@staix/cli-output";
 import { cliAttribution } from "./memory/cli-attribution.ts";
 import { configuredPolicy } from "./memory/config.ts";
 import { SETUP_CONFIG_BYTES, updateTomlArray } from "./setup-toml.ts";
-import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
+import { amemBeforeAgentCommand, amemCaptureCommand, amemCaptureHooks, amemSessionStartCommand, compiledMcpLauncher, managedAfter, mcpLauncher, mcpRecord, putMcpRecord, restoreOwned, retiresOriginalHook, sameImage, setupCommandTokens, setupHookCommands, type ConfigImage } from "./setup-owned.ts";
 import { opencodeServer } from "./setup-opencode.ts";
 import { assertGeminiHome, assertGeminiRuntime, GEMINI_REMOVE, geminiAddCommand } from "./setup-gemini.ts";
 import { resolveSetupPaths, opencodeConfigRoot } from "./setup-paths.ts";
@@ -158,17 +159,18 @@ export function setupMemoryHome(env: NodeJS.ProcessEnv, home = realPath(resolve(
 function context(options: SetupContext, workspace?: WorkspaceBinding) {
   const env = options.env ?? process.env, home = realPath(resolve(env.HOME?.trim() || homedir()));
   const { paths, legacyPaths, redirects } = resolveSetupPaths(env, home, workspace?.root);
-  const requestedBun = options.bun ?? "bun", bun = requestedBun === "bun" ? Bun.which("bun", { PATH: env.PATH ?? process.env.PATH }) : requestedBun;
+  const executable = compiledBuild() && options.entry === undefined && options.root === undefined ? process.execPath : undefined;
+  const requestedBun = executable ?? options.bun ?? "bun", bun = requestedBun === "bun" ? Bun.which("bun", { PATH: env.PATH ?? process.env.PATH }) : requestedBun;
   const install = options.entry === undefined && options.root !== undefined ? installRoot(options.root) : undefined;
-  const entry = options.entry ?? (install ? join(install.path, "bin", "amem.js") : fileURLToPath(new URL("../bin/amem.js", import.meta.url)));
+  const entry = executable ?? options.entry ?? (install ? join(install.path, "bin", "amem.js") : fileURLToPath(new URL("../bin/amem.js", import.meta.url)));
   if (!bun || !isAbsolute(bun) || !isAbsolute(entry)) throw Error("setup needs a PATH-resolved absolute Bun runtime and an absolute installed entry");
   // The trusted native fixture may use a temporary package; ordinary CLI installation must outlive bunx's cache.
-  if (!options.native) {
+  if (!options.native && !executable) {
     const roots = [resolve(tmpdir()), realPath(tmpdir())], entries = [resolve(entry), realPath(entry)];
     if (roots.some(root => entries.some(file => { const part = relative(root, file); return part !== ".." && !part.startsWith("../") && !isAbsolute(part); }))) throw Error("setup refuses a temporary package entry; install amem in a persistent location first");
   }
   let geminiHook: boolean | undefined;
-  return { env, home, paths, legacyPaths, redirects, bun, entry, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
+  return { env, home, paths, legacyPaths, redirects, bun, entry, executable, root: install, workspace, state: join(setupMemoryHome(env, home), "setup"),
     /** Gemini CLI 0.67.0 gates both SessionEnd ingest and BeforeAgent context hooks; older versions get MCP only. Probed once, lazily. */
     geminiHook(): boolean {
       if (geminiHook === undefined) geminiHook = geminiHookSupported(options.geminiVersion !== undefined ? options.geminiVersion : options.native ? null : probeGeminiVersion(env));
@@ -224,11 +226,14 @@ export function installRoot(root: string): InstallRoot {
   if (!lstatSync(join(path, "bin", "amem.js"), { throwIfNoEntry: false })?.isFile()) throw refused("no regular bin/amem.js");
   return { path, version };
 }
-function command(target: SetupTarget, bun: string, entry: string): string[] | null {
+function mcpArgs(c: ReturnType<typeof context>): string[] {
+  return c.executable ? ["mcp"] : ["--smol", c.entry, "mcp"];
+}
+function command(target: SetupTarget, c: ReturnType<typeof context>): string[] | null {
   if (target === "kimi" || target === "jcode" || target === "opencode" || target === "agy") return null;
-  if (target === "qwen") return [target, "mcp", "add", "--scope", "user", "--transport", "stdio", "amem", bun, "--", "--smol", entry, "mcp"];
-  if (target === "gemini") return geminiAddCommand(bun, entry);
-  return [target, "mcp", "add", ...(target === "claude" ? ["--scope", "user", "--transport", "stdio"] : []), "amem", "--", bun, "--smol", entry, "mcp"];
+  if (target === "qwen") return [target, "mcp", "add", "--scope", "user", "--transport", "stdio", "amem", c.bun, "--", ...mcpArgs(c)];
+  if (target === "gemini") return geminiAddCommand(c.bun, mcpArgs(c));
+  return [target, "mcp", "add", ...(target === "claude" ? ["--scope", "user", "--transport", "stdio"] : []), "amem", "--", c.bun, ...mcpArgs(c)];
 }
 /**
  * OpenCode 1.18.35 resolves its config root with xdg-basedir 5.1.0, which uses XDG_CONFIG_HOME verbatim when set
@@ -267,6 +272,7 @@ function receipt(c: ReturnType<typeof context>, target: SetupTarget, requireRunt
   return value;
 }
 function plannedHooks(c: ReturnType<typeof context>, target: SetupTarget): PlannedHook[] {
+  if (c.executable) return [];
   if (target === "gemini") {
     if (!c.geminiHook()) return [];
     const launch = `${quote(c.bun)} --smol ${quote(c.entry)}`;
@@ -394,20 +400,21 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   // #551: the root this plan registers may not be in the home's active placement inventory, which stops sync in writer verification.
   let repairing = false;
   try { repairing = mode !== "undo" ? readSetupWriterLaunchers(dirname(c.state), { recordedOnly: true }).some(row => row.state === "missing" && targets.includes(row.target)) : false; } catch { repairing = false; }
-  const placementWriter = targets.some(target => !suite.get(target) && available(c, target, options))
+  const placementWriter = !c.executable && targets.some(target => !suite.get(target) && available(c, target, options))
     ? placementWriterInventoryNote(c.root?.path ?? fileURLToPath(new URL("..", import.meta.url)), dirname(c.state), repairing)
     : undefined;
   if (placementWriter) pluginNotes.push(placementWriter);
   if (target === "all") pluginNotes.push("Antigravity is repository-scoped and excluded from all; run amem setup agy explicitly inside its repository.");
   if (targets.includes("jcode")) pluginNotes.push("Launch Jcode with JCODE_DISABLE_CLAUDE_MCP=1 and without a same-name project override: imported Claude stdio entries can replace this private amem binding with a shared daemon-cwd server. Use a new workspace-bound session when changing projects.");
-  const skills = mode === "undo" ? [] : skillResults(c, targets.filter(target => !suite.get(target) && available(c, target, options)), "preview", mode);
+  if (c.executable) pluginNotes.push("This executable registers MCP. Run setup from the npm install (bun <root>/bin/amem.js setup) for hooks and skills.");
+  const skills = mode === "undo" || c.executable ? [] : skillResults(c, targets.filter(target => !suite.get(target) && available(c, target, options)), "preview", mode);
   return { targets, mode, ...(skills.length ? { skills } : {}), ...(c.root ? { root: c.root } : {}), ...(placementWriter ? { placementWriter } : {}), actions: targets.map(target => {
     const managed = suite.get(target);
     if (managed) {
       const files = c.paths[target], availableClient = available(c, target, options);
       const hooks = managed.entry && mode !== "undo" ? plannedHooks({ ...c, entry: managed.entry }, target) : [];
-      const prepared = managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
-      const hooksCurrent = !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
+      const prepared = !c.executable && managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
+      const hooksCurrent = !!c.executable || !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
       const state = !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
         : hooksCurrent ? "current (agent-suite manages MCP and skills)" : "hook changes needed (agent-suite manages MCP and skills)";
       const receiptUpdate = !!prepared && !prepared.unchanged;
@@ -437,7 +444,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
         const server = mcpRecord(target, original);
         const sameBinding = server && typeof server === "object" && !Array.isArray(server)
           && (server as Record<string, unknown>).command === c.bun
-          && isDeepStrictEqual((server as Record<string, unknown>).args, ["--smol", c.entry, "mcp"])
+          && isDeepStrictEqual((server as Record<string, unknown>).args, mcpArgs(c))
           && (server as Record<string, unknown>).enabled !== false;
         const hookFile = json(read(c.paths[target][1]!)), groups = record(hookFile.hooks ?? {});
         const sameHook = hooks.some(row => Array.isArray(groups[row.event]) && hasHook(groups[row.event] as unknown[], row.command, row.timeout));
@@ -447,7 +454,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
     const surface = HOOK_SURFACE[target], planned = hooks[0];
     const removes = mode === "undo" || surface === undefined || !planned ? [] : strayCaptures(target, read(c.paths[target][surface]!), planned.command).filter((row, index, all) => row.command !== planned.command || all.findIndex(other => other.command === planned.command) !== index).map(row => ({ file: c.paths[target][surface]!, ...row }));
     const unchanged = !!prior && prior.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => { try { const live = read(change.path); restoreChange(prior, change, index, live); return managedAfter(target, index, change.before, change.after, live); } catch { return false; } }) && !removes.length;
-    const add = command(target, c.bun, c.entry), remove = target === "gemini" ? [...GEMINI_REMOVE] : [target, "mcp", "remove", ...(target === "claude" || target === "qwen" ? ["--scope", "user"] : []), "amem"];
+    const add = command(target, c), remove = target === "gemini" ? [...GEMINI_REMOVE] : [target, "mcp", "remove", ...(target === "claude" || target === "qwen" ? ["--scope", "user"] : []), "amem"];
     const installed = available(c, target, options), version = installed && target !== "agy" && mode !== "undo" ? probeClientVersion(c, target, options) : undefined;
     if (version?.matches === false) pluginNotes.push(`WARNING: ${target} version ${version.output}; layout verified on ${version.verified}. Apply remains guarded by native configuration validation.`);
     return { target, available: installed, ...(version ? { version } : {}), files, receipt: journal(c, target), ...(target === "agy" ? { cwd: c.workspace!.root } : {}), registration: mode === "undo" ? null : add, lifecycle: mode === "undo" ? "restore original MCP/hook files" : lifecycle(target, hooks), hooks: mode === "undo" || unchanged ? [] : hooks, ...(removes.length ? { removes } : {}), mcpChange: mode === "undo" ? prior ? "restore" : "unchanged" : unchanged ? "unchanged" : hasAmem ? "replace" : "add", commands: mode === "undo" || prior?.intent === intent(c, target) || !add || !installed ? [] : [...(hasAmem ? [remove] : []), add], state: stale ? options.adoptCurrent ? "stale receipt; current wiring will be adopted" : "stale receipt; apply needs --adopt-current" : prior && prior.intent !== intent(c, target) ? "runtime changed; managed entries will update" : prior?.phase ?? "not installed" };
@@ -564,11 +571,15 @@ function staleReceipt(target: SetupTarget, prior: Receipt): boolean {
   let files: Image[];
   try {
     files = prior.changes.map(change => read(change.path));
-    const owned = mcpLauncher(mcpRecord(target, prior.changes[0]!.after)), live = mcpLauncher(mcpRecord(target, files[0]!));
-    if (!owned || !live || live.entry === owned.entry) return false;
+    const installedEntry = (image: Image) => {
+      const record = mcpRecord(target, image);
+      return mcpLauncher(record, target)?.entry ?? compiledMcpLauncher(record, target);
+    };
+    const owned = installedEntry(prior.changes[0]!.after), live = installedEntry(files[0]!);
+    if (!owned || !live || live === owned) return false;
     // Raw and shell-quoted entry, searched in the raw text (with JSON escaping, for the Pi extension source)
     // and in every decoded JSON/TOML string value, so escapes such as `\/` cannot hide a live entry.
-    const traces = [owned.entry, quote(owned.entry)], escaped = traces.map(value => JSON.stringify(value).slice(1, -1));
+    const traces = [owned, quote(owned)], escaped = traces.map(value => JSON.stringify(value).slice(1, -1));
     if (files.some(file => file.bytes !== null && decodedTexts(Buffer.from(file.bytes, "base64").toString("utf8"))
       .some((value, index) => (index === 0 ? [...traces, ...escaped] : traces).some(trace => value.includes(trace))))) return false;
   } catch { return false; }
@@ -592,6 +603,8 @@ function setReceiptAside(file: string): void {
 }
 interface Prepared { value: Receipt; expected: Image[]; publish: Image[]; unchanged: boolean; setAside?: string }
 function restoreChange(value: Receipt, change: Change, index: number, live: Image): Image {
+  if (index > 0 && sameImage(change.before, change.after)
+    && compiledMcpLauncher(mcpRecord(value.target, value.changes[0]!.after), value.target)) return live;
   const suiteOwnsMcp = index === 0 && !!suiteReceiptRuntime(value.target, value.changes[0]!);
   const restore = (before: Image, after: Image, current: Image) =>
     restoreOwned(value.target, index, before, after, current, suiteOwnsMcp);
@@ -628,11 +641,11 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     return prior && change && change.path === path ? restoreChange(prior, change, index, expected[index]!) : expected[index]!; });
   const surface = HOOK_SURFACE[target], currentCapture = plannedHooks(c, target)[0]?.command ?? "";
   // The restored baseline can carry an orphan back from the prior receipt's before-image: retire strays from both images (#512).
-  const strays = surface === undefined ? [] : [...new Set([...strayCaptures(target, expected[surface]!, currentCapture), ...strayCaptures(target, restored[surface]!, currentCapture)].map(row => row.command))];
+  const strays = c.executable || surface === undefined ? [] : [...new Set([...strayCaptures(target, expected[surface]!, currentCapture), ...strayCaptures(target, restored[surface]!, currentCapture)].map(row => row.command))];
   if (!suiteEntry && !strays.length && prior?.phase === "applied" && prior.intent === intent(c, target) && prior.changes.every((change, index) => managedAfter(target, index, change.before, change.after, expected[index]!))) return { value: prior, expected, publish: expected, unchanged: true };
-  const changes: Change[] = c.paths[target].map((path, i) => ({ key: `${target}:${i}`, path, before: restored[i]!, after: restored[i]!, start: expected[i]! }));
+  const changes: Change[] = c.paths[target].map((path, i) => ({ key: `${target}:${i}`, path, before: restored[i]!, after: c.executable ? expected[i]! : restored[i]!, start: expected[i]! }));
   const previousMcp = (suiteEntry ? recorded : prior)?.changes[0];
-  const previous = previousRuntimes(target, [expected[0]!, ...(previousMcp && previousMcp.path === c.paths[target][0] ? [previousMcp.before, previousMcp.after, ...(previousMcp.start ? [previousMcp.start] : [])] : [])], c.bun, c.entry);
+  const previous = c.executable ? [] : previousRuntimes(target, [expected[0]!, ...(previousMcp && previousMcp.path === c.paths[target][0] ? [previousMcp.before, previousMcp.after, ...(previousMcp.start ? [previousMcp.start] : [])] : [])], c.bun, c.entry);
   if (suiteEntry && (target === "claude" || target === "jcode")) {
     const hooks = [expected[1]!, restored[1]!].flatMap(image =>
       target === "jcode" ? jcodeHookCommands(image) : setupHookCommands(target, image));
@@ -646,7 +659,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     }
   }
   const oldLaunches = previous.map(runtime => `${quote(runtime.bun)} --smol ${quote(runtime.entry)}`);
-  const sessionStartTarget = target === "codex" || target === "qwen" || target === "kimi";
+  const sessionStartTarget = !c.executable && (target === "codex" || target === "qwen" || target === "kimi");
   const sessionStartIndex = target === "qwen" ? 0 : 1;
   const previousSessionStarts = sessionStartTarget ? [...new Set([expected[sessionStartIndex]!, restored[sessionStartIndex]!]
     .flatMap(image => setupHookCommands(target, image).filter(row => row.event === "SessionStart").map(row => row.command))
@@ -656,7 +669,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     ...(target === "codex" ? [`${launch} hook SessionStart`] : []),
   ]) : [];
   const previousStarts = [...previousSessionStarts, ...previousLaunchStarts];
-  const previousGeminiBeforeAgents = target === "gemini" ? [...new Set([expected[0]!, restored[0]!]
+  const previousGeminiBeforeAgents = !c.executable && target === "gemini" ? [...new Set([expected[0]!, restored[0]!]
     .flatMap(image => setupHookCommands("gemini", image).filter(row => row.event === "BeforeAgent").map(row => row.command))
     .filter(command => {
       const runtime = amemBeforeAgentCommand(command);
@@ -666,7 +679,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
   const previousBeforeAgents = [...previousGeminiBeforeAgents, ...previousLaunchBeforeAgents];
   let staging: string | undefined;
   try {
-    const argv = suiteEntry ? null : command(target, c.bun, c.entry);
+    const argv = suiteEntry ? null : command(target, c);
     if (suiteEntry) {
       // Suite owns MCP, including when a hook shares this file. Only reapply hook edits to the live record.
       if (target === "qwen" || target === "gemini") {
@@ -677,7 +690,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       } else changes[0]!.after = changes[0]!.before = expected[0]!;
     }
     else if (argv && prior?.intent === intent(c, target)) {
-      changes[0]!.after = putMcpRecord(target, changes[0]!.before, mcpRecord(target, prior.changes[0]!.after));
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, mcpRecord(target, prior.changes[0]!.after));
     } else if (argv) {
       staging = mkdtempSync(join(realPath(tmpdir()), "amem-setup-"));
       const { env, staged } = stagingEnvironment(c, target, options, staging);
@@ -696,7 +709,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
         installed = target === "codex" ? toml(installedText) : json(changes[0]!.after);
         installedServer = record(record(installed[target === "codex" ? "mcp_servers" : "mcpServers"]).amem);
       } catch { throw Error(`${target} native registration produced invalid configuration; no configuration published`); }
-      if (installedServer.command !== c.bun || JSON.stringify(installedServer.args) !== JSON.stringify(["--smol", c.entry, "mcp"]) || installedServer.enabled === false) throw Error(`${target} native registration did not produce the planned amem server`);
+      if (installedServer.command !== c.bun || !isDeepStrictEqual(installedServer.args, mcpArgs(c)) || installedServer.enabled === false) throw Error(`${target} native registration did not produce the planned amem server`);
       if (target === "claude") installedServer.env = { AMEM_ORIGIN_HOST: "claude" };
       const serverKey = target === "codex" ? "mcp_servers" : "mcpServers";
       const withoutAmem = (value: Record<string, unknown>) => { const copy = { ...value }, servers = { ...record(value[serverKey] ?? {}) }; delete servers.amem; copy[serverKey] = servers; return copy; };
@@ -720,76 +733,76 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       } else {
         // Keep all unrelated JSON settings from the original; use only the CLI-generated server record.
         // Qwen's restored image also retires its previous managed hook on a runtime upgrade.
-        const kept = target === "qwen" ? json(changes[0]!.before) : document;
+        const kept = target === "qwen" && !c.executable ? json(changes[0]!.before) : document;
         kept.mcpServers = { ...record(kept.mcpServers ?? {}), amem: installedServer };
         changes[0]!.after = objectImage(kept, changes[0]!.before);
       }
     } else if (target === "agy") {
-      changes[0]!.after = putMcpRecord(target, changes[0]!.before, { command: c.bun, args: ["--smol", c.entry, "mcp"], cwd: c.workspace!.root });
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, { command: c.bun, args: mcpArgs(c), cwd: c.workspace!.root });
     } else if (target === "jcode") {
       // Shared native pools use the daemon cwd; amem must bind the calling session's project.
-      changes[0]!.after = putMcpRecord(target, changes[0]!.before, { command: c.bun, args: ["--smol", c.entry, "mcp"], shared: false });
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, { command: c.bun, args: mcpArgs(c), shared: false });
 
     } else if (target === "opencode") {
       // `opencode mcp add` is interactive for local servers and has no remove; edit the owned entry directly.
-      changes[0]!.after = putMcpRecord(target, changes[0]!.before, opencodeServer(c.bun, c.entry));
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, opencodeServer(c.bun, mcpArgs(c)));
     } else {
-      const document = json(changes[0]!.before), servers = document.mcpServers === undefined ? {} : record(document.mcpServers);
-      servers.amem = { command: c.bun, args: ["--smol", c.entry, "mcp"] }; document.mcpServers = servers;
-      changes[0]!.after = objectImage(document, changes[0]!.before);
+      changes[0]!.after = putMcpRecord(target, changes[0]!.after, { command: c.bun, args: mcpArgs(c) });
     }
-    if (target === "jcode") changes[1]!.after = putJcodeHooks(changes[1]!.before, jcodeHookCommand(c.bun, c.entry), previous.map(runtime => jcodeHookCommand(runtime.bun, runtime.entry)));
-    const capture = (kind: string) => `${quote(c.bun)} --smol ${quote(c.entry)} ingest ${kind} --json`;
-    if (target === "claude") changes[1]!.after = hookDocument(changes[1]!.before, HOOK_EVENTS, event => `${quote(c.bun)} --smol ${quote(c.entry)} hook ${event}`, 1, event => oldLaunches.map(launch => `${launch} hook ${event}`));
-    if (target === "codex") {
-      changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
-      changes[1]!.after = hookDocument(changes[1]!.after, ["SessionStart"], () => plannedHooks(c, "codex")[1]!.command, 1, () => [
-        ...previousStarts,
-      ]);
-    }
-    // Qwen's user MCP and hooks share settings.json: publish and journal one combined image.
-    if (target === "qwen") {
-      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
-      const start = plannedHooks(c, "qwen").find(hook => hook.event === "SessionStart")!;
-      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
-    }
-    // Gemini's MCP entry and hooks share settings.json; one combined image is journaled.
-    if (target === "gemini" && c.geminiHook()) {
-      const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, beforeAgent = hooks.find(hook => hook.event === "BeforeAgent")!;
-      changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => end.command, end.timeout,
-        () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
-      changes[0]!.after = hookDocument(changes[0]!.after, ["BeforeAgent"], () => beforeAgent.command, beforeAgent.timeout, () => previousBeforeAgents);
-    }
-    if (target === "kimi") {
-      const old = changes[1]!.before.bytes === null ? "" : Buffer.from(changes[1]!.before.bytes!, "base64").toString("utf8");
-      const parsed = toml(old), rawHooks = parsed.hooks ?? [];
-      if (!Array.isArray(rawHooks)) throw Error("Kimi hooks must be an array");
-      let hooks: unknown[] = rawHooks;
-      const retireCaptures = [...priorCaptures(oldLaunches, "kimi"), ...strays];
-      const start = plannedHooks(c, "kimi").find(hook => hook.event === "SessionStart")!;
-      if (retireCaptures.length || previousStarts.length) hooks = hooks.filter(h => {
-        const row = record(h);
-        const retiringCapture = row.event === "SessionEnd" && retireCaptures.includes(String(row.command));
-        const retiringStart = row.event === "SessionStart" && previousStarts.includes(String(row.command));
-        if (!retiringCapture && !retiringStart) return true;
-        if ((retiringStart ? row.matcher !== start.matcher : ![undefined, "", "*"].includes(row.matcher as string | undefined))
-          || row.timeout !== (retiringStart ? start.timeout : 3)
-          || Object.keys(row).some(key => !["event", "command", "matcher", "timeout"].includes(key)))
-          throw Error("previous-runtime hook settings are customized; review hook configuration before retrying setup");
-        return false;
-      });
-      const retired = updateTomlArray(old, ["hooks"], hooks);
-      if (!hooks.some(h => record(h).event === "SessionEnd" && record(h).command === capture("kimi"))) hooks.push({ event: "SessionEnd", command: capture("kimi"), timeout: 3 });
-      if (!hooks.some(h => { const row = record(h); return row.event === start.event && row.command === start.command && row.matcher === start.matcher && row.timeout === start.timeout; }))
-        hooks.push({ event: start.event, command: start.command, matcher: start.matcher, timeout: start.timeout });
-      changes[1]!.after = image(updateTomlArray(retired, ["hooks"], hooks), changes[1]!.before.mode);
-    }
-    if (target === "pi") {
-      const content = piExtension(c.bun, c.entry);
-      if (!prior && changes[1]!.before.bytes !== null && changes[1]!.before.bytes !== image(content).bytes
-        && !previous.some(runtime => changes[1]!.before.bytes === image(piExtension(runtime.bun, runtime.entry)).bytes)
-        && !strays.length) throw Error("Pi amem-session extension already exists and is not this setup's file; inspect it, move your changes to another extension file or remove it, then rerun setup");
-      changes[1]!.after = image(content, changes[1]!.before.mode);
+    if (!c.executable) {
+      if (target === "jcode") changes[1]!.after = putJcodeHooks(changes[1]!.before, jcodeHookCommand(c.bun, c.entry), previous.map(runtime => jcodeHookCommand(runtime.bun, runtime.entry)));
+      const capture = (kind: string) => `${quote(c.bun)} --smol ${quote(c.entry)} ingest ${kind} --json`;
+      if (target === "claude") changes[1]!.after = hookDocument(changes[1]!.before, HOOK_EVENTS, event => `${quote(c.bun)} --smol ${quote(c.entry)} hook ${event}`, 1, event => oldLaunches.map(launch => `${launch} hook ${event}`));
+      if (target === "codex") {
+        changes[1]!.after = hookDocument(changes[1]!.before, ["SessionEnd"], () => capture("codex"), 3, () => [...priorCaptures(oldLaunches, "codex"), ...strays]);
+        changes[1]!.after = hookDocument(changes[1]!.after, ["SessionStart"], () => plannedHooks(c, "codex")[1]!.command, 1, () => [
+          ...previousStarts,
+        ]);
+      }
+      // Qwen's user MCP and hooks share settings.json: publish and journal one combined image.
+      if (target === "qwen") {
+        changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => capture("qwen"), 3, () => [...priorCaptures(oldLaunches, "qwen"), ...strays]);
+        const start = plannedHooks(c, "qwen").find(hook => hook.event === "SessionStart")!;
+        changes[0]!.after = hookDocument(changes[0]!.after, ["SessionStart"], () => start.command, start.timeout, () => previousStarts);
+      }
+      // Gemini's MCP entry and hooks share settings.json; one combined image is journaled.
+      if (target === "gemini" && c.geminiHook()) {
+        const hooks = plannedHooks(c, "gemini"), end = hooks.find(hook => hook.event === "SessionEnd")!, beforeAgent = hooks.find(hook => hook.event === "BeforeAgent")!;
+        changes[0]!.after = hookDocument(changes[0]!.after, ["SessionEnd"], () => end.command, end.timeout,
+          () => [...oldLaunches.map(launch => `${launch} ingest gemini --hook-input --json`), ...strays]);
+        changes[0]!.after = hookDocument(changes[0]!.after, ["BeforeAgent"], () => beforeAgent.command, beforeAgent.timeout, () => previousBeforeAgents);
+      }
+      if (target === "kimi") {
+        const old = changes[1]!.before.bytes === null ? "" : Buffer.from(changes[1]!.before.bytes!, "base64").toString("utf8");
+        const parsed = toml(old), rawHooks = parsed.hooks ?? [];
+        if (!Array.isArray(rawHooks)) throw Error("Kimi hooks must be an array");
+        let hooks: unknown[] = rawHooks;
+        const retireCaptures = [...priorCaptures(oldLaunches, "kimi"), ...strays];
+        const start = plannedHooks(c, "kimi").find(hook => hook.event === "SessionStart")!;
+        if (retireCaptures.length || previousStarts.length) hooks = hooks.filter(h => {
+          const row = record(h);
+          const retiringCapture = row.event === "SessionEnd" && retireCaptures.includes(String(row.command));
+          const retiringStart = row.event === "SessionStart" && previousStarts.includes(String(row.command));
+          if (!retiringCapture && !retiringStart) return true;
+          if ((retiringStart ? row.matcher !== start.matcher : ![undefined, "", "*"].includes(row.matcher as string | undefined))
+            || row.timeout !== (retiringStart ? start.timeout : 3)
+            || Object.keys(row).some(key => !["event", "command", "matcher", "timeout"].includes(key)))
+            throw Error("previous-runtime hook settings are customized; review hook configuration before retrying setup");
+          return false;
+        });
+        const retired = updateTomlArray(old, ["hooks"], hooks);
+        if (!hooks.some(h => record(h).event === "SessionEnd" && record(h).command === capture("kimi"))) hooks.push({ event: "SessionEnd", command: capture("kimi"), timeout: 3 });
+        if (!hooks.some(h => { const row = record(h); return row.event === start.event && row.command === start.command && row.matcher === start.matcher && row.timeout === start.timeout; }))
+          hooks.push({ event: start.event, command: start.command, matcher: start.matcher, timeout: start.timeout });
+        changes[1]!.after = image(updateTomlArray(retired, ["hooks"], hooks), changes[1]!.before.mode);
+      }
+      if (target === "pi") {
+        const content = piExtension(c.bun, c.entry);
+        if (!prior && changes[1]!.before.bytes !== null && changes[1]!.before.bytes !== image(content).bytes
+          && !previous.some(runtime => changes[1]!.before.bytes === image(piExtension(runtime.bun, runtime.entry)).bytes)
+          && !strays.length) throw Error("Pi amem-session extension already exists and is not this setup's file; inspect it, move your changes to another extension file or remove it, then rerun setup");
+        changes[1]!.after = image(content, changes[1]!.before.mode);
+      }
     }
     if (suiteEntry) {
       for (const [i, change] of changes.entries()) {
@@ -807,7 +820,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
     if (suiteEntry) {
       // The strict placement receipt reader expects a generated launcher in after. Keep that
       // compatibility image separate from the live bytes, which keep the suite shim.
-      const launcher = target === "opencode" ? opencodeServer(c.bun, suiteEntry)
+      const launcher = target === "opencode" ? opencodeServer(c.bun, ["--smol", suiteEntry, "mcp"])
         : { command: c.bun, args: ["--smol", suiteEntry, "mcp"] };
       changes[0]!.after = putMcpRecord(target, changes[0]!.after, launcher);
     }
@@ -815,7 +828,7 @@ function prepare(c: ReturnType<typeof context>, target: SetupTarget, options: Se
       throw Error("planned setup configuration exceeds the size bound; no configuration published");
     // Never publish an image that this installer's own read/undo boundary cannot reopen.
     if (changes.some(change => change.after.bytes !== null && Buffer.from(change.after.bytes, "base64").byteLength > MAX)) throw Error("planned setup configuration exceeds the size bound; no configuration published");
-    return { value: { version: (previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after)) ? 2 : 1, target, intent: intent(c, target, !!suiteEntry), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
+    return { value: { version: (c.executable ? prior?.version === 2 : !!(previous.length || strays.length) && changes.some((change, index) => retiresOriginalHook(target, index, change.before, change.after))) ? 2 : 1, target, intent: intent(c, target, !!suiteEntry), phase: "prepared", changes, ...(prior?.createdDirectory ? { createdDirectory: prior.createdDirectory } : {}) }, expected, publish, unchanged: false, ...(setAside ? { setAside } : {}) };
   } finally { if (staging) rmSync(staging, { recursive: true, force: true }); }
 }
 function save(c: ReturnType<typeof context>, value: Receipt): void { write(journal(c, value.target), image(JSON.stringify(value) + "\n")); }
@@ -870,20 +883,21 @@ function publishGuard(c: ReturnType<typeof context>, target: SetupTarget, option
 function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyResult {
   const c = contextForPlan(plan, options), skipped: { target: SetupTarget; reason: string }[] = [];
   const targets = plan.targets.filter(target => { if (available(c, target, options)) return true; if (plan.targets.length === 1) throw Error(`${target} CLI is not installed`); skipped.push({ target, reason: "CLI not installed" }); return false; });
-  const managed = new Set<SetupTarget>();
-  const prepared = targets.map(target => {
+  const managed = new Set<SetupTarget>(), suiteUnchanged: SetupTarget[] = [];
+  const prepared = targets.flatMap(target => {
     const live = suiteBinding(c, target);
     const planned = plan.actions.find(action => action.target === target)?.suiteManaged;
     if (!!live !== !!planned) throw Error("setup configuration changed during preparation");
-    if (!live) return prepare(c, target, options);
+    if (!live) return [prepare(c, target, options)];
+    if (c.executable) { suiteUnchanged.push(target); return []; }
     if (!live.entry) throw Error(UNVERIFIED_SUITE);
     managed.add(target);
     const item = prepare(c, target, options, live.entry);
     if (!isDeepStrictEqual(suiteBinding(c, target, item.expected[0]), live)) throw Error("setup configuration changed during preparation");
-    return item;
+    return [item];
   });
   for (const item of prepared) if (!item.unchanged) for (let i = 0; i < item.value.changes.length; i++) if (!sameImage(read(item.value.changes[i]!.path), item.expected[i]!)) throw Error("setup configuration changed during preparation");
-  const applied: SetupTarget[] = [], unchanged: SetupTarget[] = [];
+  const applied: SetupTarget[] = [], unchanged: SetupTarget[] = suiteUnchanged;
   for (const item of prepared) {
     const value = item.value;
     if (value.target === "agy") c.workspace!.assertCurrent();
@@ -894,7 +908,7 @@ function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyR
     for (let i = 0; i < value.changes.length; i++) { const change = value.changes[i]!; if (!sameImage(item.expected[i]!, item.publish[i]!)) write(change.path, item.publish[i]!, item.expected[i]!, publishGuard(c, value.target, options)); }
     value.phase = "applied"; save(c, value); applied.push(value.target);
   }
-  const skills = skillResults(c, targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "apply", "apply", plan.skills);
+  const skills = c.executable ? [] : skillResults(c, targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "apply", "apply", plan.skills);
   return { applied, unchanged, ...(skills.length ? { skills } : {}), ...(skipped.length ? { skipped } : {}) };
 }
 /** Byte-exact for untouched files, otherwise remove/restore only this installer's owned entries. */
@@ -912,7 +926,7 @@ function undoUnlocked(plan: SetupPlan, options: SetupContext = {}): { restored: 
   const pending = receipts.map(value => ({ value, files: value.changes.map((change, index) => { const expected = read(change.path); return { change, expected, restored: restoreChange(value, change, index, expected) }; }) }));
   for (const item of pending) for (const file of item.files) if (!sameImage(read(file.change.path), file.expected)) throw Error("setup configuration changed during undo preparation");
   for (const item of pending) { if (item.value.target === "agy") c.workspace!.assertCurrent(); for (const file of item.files) if (!sameImage(file.expected, file.restored)) write(file.change.path, file.restored, file.expected, publishGuard(c, item.value.target, options)); removeCreatedDirectory(c, item.value); rmSync(journal(c, item.value.target)); }
-  const skills = skillResults(c, plan.targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "undo");
+  const skills = c.executable ? [] : skillResults(c, plan.targets.filter(target => !managed.has(target) && !suiteBinding(c, target)), "undo");
   return { restored: receipts.map(value => value.target), ...(skills.length ? { skills } : {}) };
 }
 
@@ -1196,7 +1210,7 @@ export function agyRefreshText(result: ReturnType<typeof refreshAgyWorkspaces>, 
 }
 
 function usesRunningInstall(options: SetupContext): boolean {
-  return !options.native && !options.entry && (!options.env || options.env === process.env);
+  return !compiledBuild() && !options.native && !options.entry && (!options.env || options.env === process.env);
 }
 
 // Undo still releases the owner's reference after the host is uninstalled. A no-change
@@ -1232,7 +1246,7 @@ export async function runSetup(target: string, mode: SetupPlan["mode"], options:
   // creates one, and undo leaves it to `setup console --undo`. A refresh error after setup applied is a note, never a throw.
   function withConsole(output: string): string {
     const env = options.env ?? process.env;
-    if (target !== "all" || mode === "undo") return output;
+    if (compiledBuild() || target !== "all" || mode === "undo") return output;
     let plugin: ConsoleSetup | { error: string };
     // The inspection is part of the optional refresh: any error here, after native setup may have applied, is a note.
     try {

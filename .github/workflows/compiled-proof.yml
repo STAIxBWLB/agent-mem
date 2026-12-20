@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/compiled-proof.yml
       - scripts/measure-compiled-mcp.ts
+      - scripts/build-amem-executable.ts
+      - scripts/package-amem-executable.sh
       - src/cli-entry.ts
       - src/compiled-build.ts
 permissions:
@@ -25,6 +27,7 @@ jobs:
           bun-version-file: .bun-version
       - run: test "$(uname -m)" = arm64
       - run: bun install --frozen-lockfile
+      - run: bash scripts/package-amem-executable.sh aarch64-apple-darwin "$RUNNER_TEMP/amem-assets"
       - name: Compare native and JIT MCP sessions
         shell: bash
         run: |
