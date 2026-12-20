@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -16,7 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
-import { authoredEventSql, captureCutoffs, captureWindowDays, toolSweepsPending, isAuthoredEvent, writeCaptureWindowsFile } from "./capture-windows.ts";
+import { authoredEventSql, captureCutoffs, captureWindowDays, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -63,8 +63,6 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
   invalidateBriefCache(binding, 2);
 }
 const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
-const TOOL_BAND_CURSOR = "tool-band-cursor";
-const TOOL_BAND_BEHIND = "tool-band-behind";
 
 
 function addCaptureBytes(db: Database, delta: number): void {
@@ -756,7 +754,6 @@ export class CaptureStore {
         .run(row.at, row.project, row.agent, row.event, row.tool, JSON.stringify(row.paths), row.status, row.excerpt, row.bytes, spoolId, row.session ?? null, row.subagent ? 1 : null).lastInsertRowid);
       this.addBytes(row.bytes);
       if (row.event === "Record" || row.event === "Recap" || row.event === "Compact") invalidateCaptureBriefCaches(this.dir, this.key);
-      else this.noteBackdatedToolRow(row.at);
       return id;
     } catch (error) {
       if (String((error as Error)?.message ?? "").includes("UNIQUE")) return undefined; // a racing drain won this line
@@ -774,37 +771,38 @@ export class CaptureStore {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
     const start = performance.now();
-    // #1104: past the authored cutoff every row has expired (the tool window is never longer), so that range deletes on the `at`
-    // index like before. Between the two cutoffs only tool rows go; that band is walked by a bounded scan, never a whole range.
-    // #1105: under an offload hold, age eviction takes only rows at or below the offload watermark.
+    // #1104 Design 2: append-time eviction keeps one cutoff, the authored window, so every row of either class past it goes. Tool
+    // rows between the tool and authored cutoffs are drained by `amem gc --confirm` (drainToolRows) off the hook path; readers hide
+    // them meanwhile. #1105: under an offload hold, age eviction takes only rows at or below the offload watermark.
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
     const watermark = this.offloadHold ? this.offloadWatermark() : undefined;
     const held = this.offloadHold && (!watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark));
-    let expired = 0, ageComplete = true;
-    if (cut && !held) {
-      // One batch allowance for both age phases (#302): the tool band gets only the pages the authored range left.
-      const budget = { batches: CAPTURE_EVICT_MAX_BATCHES };
-      const authored = this.offloadHold
-        ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start, { budget })
-        : this.evictWhere("at < ?", [cut.authored], start, { budget });
-      expired = authored.rows;
-      ageComplete = authored.exhausted;
-      if (ageComplete && cut.tool > cut.authored) {
-        const band = this.evictToolBand(cut.authored, cut.tool, start, budget, this.offloadHold ? watermark : undefined);
-        expired += band.removed; ageComplete = band.complete;
-      }
-    }
-    // #1104: cap trimming runs only after age eviction completed in this invocation, so it never deletes retained rows (oldest
-    // first) that expired rows still waiting for the age sweep would have made unnecessary.
-    if (ageComplete) toolSweepsPending.delete(this); else toolSweepsPending.add(this);
+    const expired = !cut || held ? 0
+      : this.offloadHold ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start).rows
+      : this.evictWhere("at < ?", [cut.authored], start).rows;
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
-    while (ageComplete && this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
+    while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
       const removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold });
       if (!removed.rows) break;
       trimmed += removed.rows;
     }
     return { expired, trimmed };
+  }
+
+  /**
+   * #1104 Design 6, gc only (never the hook path): delete tool rows past the tool window in the same bounded batches as evict(),
+   * under the offload watermark when a hold is on. Authored rows are untouched here; evict() owns the authored window.
+   */
+  [DRAIN_CAPTURE_TOOL_ROWS](): number {
+    this.writable();
+    if (this.contended) return 0;
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
+    if (!cut || cut.tool <= cut.authored) return 0;
+    const start = performance.now(), tool = `at < ? AND NOT ${authoredEventSql()}`;
+    if (!this.offloadHold) return this.evictWhere(tool, [cut.tool], start).rows;
+    const watermark = this.offloadWatermark();
+    return watermark ? this.evictWhere(`${tool} AND id <= ?`, [cut.tool, watermark], start).rows : 0;
   }
 
   private offloadWatermark(): number | undefined {
@@ -816,71 +814,6 @@ export class CaptureStore {
   private authoredCutoff(): string | undefined {
     const at = new Date(this.now() - this.authoredDays * 24 * 3600_000);
     return Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
-  }
-
-  /**
-   * Tool rows in [authored, tool): pages of at most CAPTURE_EVICT_BATCH_ROWS scanned rows, resuming after the cursor (at, id) kept in
-   * meta, at most the shared page allowance and within the time budget. Each page reads the cursor, selects, deletes and publishes
-   * the next cursor inside one BEGIN IMMEDIATE, so two writers never sweep from the same stale cursor. The sweep is complete only
-   * when a lap reaches the band's end with no tool row inserted behind the cursor meanwhile (insertRow marks such a row; the next
-   * lap restarts at it), so cap trimming and gc never treat skipped expired rows as done. Under an offload hold only rows at or
-   * below the watermark go.
-   */
-  private evictToolBand(from: string, to: string, start: number, budget: { batches: number }, watermark?: number): { removed: number; complete: boolean } {
-    let removed = 0;
-    for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
-      const page = this.db.transaction(() => {
-        const after = this.toolBandCursor(from);
-        const scanned = (after
-          ? this.db.query("SELECT id, bytes, event, at FROM rows WHERE (at, id) > (?, ?) AND at < ? ORDER BY at, id LIMIT ?").all(after.at, after.id, to, CAPTURE_EVICT_BATCH_ROWS)
-          : this.db.query("SELECT id, bytes, event, at FROM rows WHERE at >= ? AND at < ? ORDER BY at, id LIMIT ?").all(from, to, CAPTURE_EVICT_BATCH_ROWS)) as { id: number; bytes: number; event: string; at: string }[];
-        const end = scanned.length < CAPTURE_EVICT_BATCH_ROWS, last = scanned.at(-1);
-        const doomed = scanned.filter(row => !isAuthoredEvent(row.event) && (watermark === undefined || row.id <= watermark)).map(({ id, bytes, event }) => ({ id, bytes, event }));
-        const result = doomed.length ? deleteCaptureRows(this.db, this.dir, this.key, doomed) : { bytes: 0, briefThrough: 0 };
-        const deleted = doomed.length ? lastDeletedCount : 0;
-        // At the band's end a lap closes. A tool row inserted behind the cursor during the lap reopens it from that row.
-        const behind = end ? this.takeBackdatedMark() : undefined;
-        this.setToolBandCursor(end ? (behind === undefined ? undefined : { at: behind, id: 0 }) : { at: last!.at, id: last!.id });
-        return { ...result, deleted, end, scanned: scanned.length, reopened: behind !== undefined };
-      }).immediate();
-      if (page.briefThrough) pendingBriefEvictions.add(this);
-      this.briefCommitId = Math.max(this.briefCommitId, page.briefThrough);
-      removed += page.deleted;
-      if (page.end) {
-        if (page.scanned) budget.batches--;
-        if (!page.reopened) return { removed, complete: true };
-      }
-    }
-    return { removed, complete: false };
-  }
-
-  /** insertRow: a tool row older than the tool cutoff may land behind the sweep cursor; remember the oldest such time. */
-  private noteBackdatedToolRow(at: string): void {
-    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
-    if (!cut || at >= cut.tool) return;
-    const cursor = this.toolBandCursor("");
-    if (!cursor || at > cursor.at) return;
-    this.db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = min(value, excluded.value)").run(TOOL_BAND_BEHIND, at);
-  }
-
-  private takeBackdatedMark(): string | undefined {
-    const row = this.db.query("SELECT value FROM meta WHERE key = ?").get(TOOL_BAND_BEHIND) as { value: string } | null;
-    if (row) this.db.query("DELETE FROM meta WHERE key = ?").run(TOOL_BAND_BEHIND);
-    return row?.value;
-  }
-
-  private toolBandCursor(from: string): { at: string; id: number } | undefined {
-    const raw = (this.db.query("SELECT value FROM meta WHERE key = ?").get(TOOL_BAND_CURSOR) as { value: string } | null)?.value;
-    if (!raw) return undefined;
-    try {
-      const cursor = JSON.parse(raw) as { at?: unknown; id?: unknown };
-      return typeof cursor.at === "string" && typeof cursor.id === "number" && cursor.at >= from ? { at: cursor.at, id: cursor.id } : undefined;
-    } catch { return undefined; }
-  }
-
-  private setToolBandCursor(cursor: { at: string; id: number } | undefined): void {
-    if (cursor) this.db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(TOOL_BAND_CURSOR, JSON.stringify(cursor));
-    else this.db.query("DELETE FROM meta WHERE key = ?").run(TOOL_BAND_CURSOR);
   }
 
   /** Batches select and delete inside one BEGIN IMMEDIATE, so no batch acts on rows another writer already removed (#1104). */

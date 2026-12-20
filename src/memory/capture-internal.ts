@@ -8,6 +8,8 @@ import { join } from "node:path";
  */
 export const APPEND_CLAUDE_MEM_IMPORT: unique symbol = Symbol("amem capture claude-mem import");
 export const PRUNE_CAPTURE_BATCH: unique symbol = Symbol("amem capture prune batch");
+/** #1104: gc-only drain of tool rows past the tool window; off the host API like the prune batch. */
+export const DRAIN_CAPTURE_TOOL_ROWS: unique symbol = Symbol("amem capture tool drain");
 export const ADVANCE_CAPTURE_OFFLOAD: unique symbol = Symbol("amem capture offload watermark");
 export const CAPTURE_OFFLOAD_WATERMARK = "offload-through-id";
 export const CAPTURE_OFFLOAD_CAP_LOSS = "offload-cap-loss";

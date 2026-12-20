@@ -75,12 +75,6 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
   const raw = rawConfig(path), next: Record<string, unknown> = { ...raw, cap_mb: config.capMb ?? positive(raw.cap_mb) ?? defaults.capMb };
   if (config.retentionDays !== undefined) next.retention_days = config.retentionDays;
   if (config.toolRetentionDays !== undefined) next.tool_retention_days = config.toolRetentionDays;
-  // #1104: older writers and readers use the persisted retention_days, so a two-window file never persists an authored window below
-  // the candidate lifecycle. A retention_days-only (single-window) file is written as before; readers also clamp as a backstop.
-  const persistedAuthored = positive(next.retention_days);
-  if (positive(next.tool_retention_days) !== undefined && persistedAuthored !== undefined && persistedAuthored < CAPTURE_AUTHORED_FLOOR_DAYS) {
-    throw new Error(`capture.retention_days must be at least ${CAPTURE_AUTHORED_FLOOR_DAYS} days while tool_retention_days is set; amem capacity apply proposes valid windows`);
-  }
   replaceAtomically(path, next);
   const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = positive(next.tool_retention_days);
   return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), ...(toolRetentionDays === undefined ? {} : { toolRetentionDays }) };
@@ -154,6 +148,3 @@ export function captureCutoffs(now: number, toolDays: number, authoredDays: numb
   return Number.isFinite(tool.getTime()) && Number.isFinite(authored.getTime()) ? { tool: tool.toISOString(), authored: authored.toISOString() } : undefined;
 }
 
-/** Stores whose last eviction left the tool-band sweep unfinished, so more invocations can still expire rows (#1104). */
-export const toolSweepsPending = new WeakSet<object>();
-export function captureToolSweepPending(store: object): boolean { return toolSweepsPending.has(store); }

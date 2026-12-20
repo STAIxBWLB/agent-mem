@@ -3,10 +3,10 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { authoredEventSql, captureCutoffs, captureToolSweepPending, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
+import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
 
 /**
  * #15 T5 / D3: `amem gc`. Applies each shard's own R6 bounds (its retention window and size cap, the shard config over the home default) across every
@@ -21,7 +21,7 @@ import { authoredEventSql, captureCutoffs, captureToolSweepPending, captureWindo
 /** `trimRows`: rows kept by age eviction, oldest first, that must go for the shard to fit its cap once the expired ones are gone. `evict()` removes them in whole batches. */
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number }
 /** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
-export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number }
+export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number; /** #1104: the remainder count itself failed; never reported as zero. */ remainingUnknown?: true }
 export interface GcSkip { key: string; reason: string }
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
@@ -51,7 +51,7 @@ export function planGc(base: string, opts: { now?: () => number } = {}): GcShard
 const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
 
 /** Read-only: rows age eviction would take (per class, behind the offload watermark under a hold) and the cap trim after them. */
-function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean): { expiredRows: number; trimRows: number } {
+function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean): { expiredRows: number; trimRows: number; failed?: true } {
   const empty = { expiredRows: 0, trimRows: 0 };
   const file = join(dir, "capture.db");
   if (!existsSync(file)) return empty;
@@ -78,7 +78,7 @@ function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: 
         return { expiredRows, trimRows };
       })();
     } finally { db.close(); }
-  } catch { return empty; }
+  } catch { return { ...empty, failed: true }; }
 }
 
 export function runGc(base: string, opts: GcOptions = {}): GcResult {
@@ -94,7 +94,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   }
   for (const shard of walkShards(base)) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
-    let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0;
+    let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0, unknown = false;
     try {
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
@@ -102,17 +102,18 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
         const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore" });
         try {
           for (let call = 0; call < maxBatches; call++) {
-            const done = store.evict();
-            expired += done.expired; trimmed += done.trimmed; batches++;
-            if (done.expired + done.trimmed === 0 && !captureToolSweepPending(store)) break; // a sweep still walking retained rows is progress (#1104)
+            // #1104 Design 6: the append-time pass (authored window, cap), then the gc-only drain of tool rows past the tool window.
+            const done = store.evict(), drained = store[DRAIN_CAPTURE_TOOL_ROWS]();
+            expired += done.expired + drained; trimmed += done.trimmed; batches++;
+            if (done.expired + done.trimmed + drained === 0) break;
           }
           const stats = store.stats();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
           const config = readCaptureConfig(dir, base), w = captureWindowDays(dir, base, config.retentionDays), cut = captureCutoffs(now(), w.tool, w.authored);
-          if (cut) remaining += planEviction(dir, cut, 0, captureOffloadHold(dir, base)).expiredRows;
+          if (cut) { const left = planEviction(dir, cut, 0, captureOffloadHold(dir, base)); if (left.failed) unknown = true; else remaining += left.expiredRows; }
         } finally { store.close(); }
       }
-      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}) });
+      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown ? { remainingUnknown: true as const } : {}) });
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // A locked, corrupt or unreadable shard is reported and never stops the others; the message carries no row text.

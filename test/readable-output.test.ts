@@ -585,5 +585,5 @@ test("#1023 enabled unbound recap reports unknown without hiding existing warnin
 test("#1104: the capture age-out finding points to consolidation, review and vault promotion", () => {
   const text = strip(statusText(status({ captureAgeOut: { authoredDueWithin7Days: 2, authoredDays: 45, toolDays: 14 } } as never), COLOR));
   expect(text).toContain("promote durable lessons to the vault");
-  for (const command of ["amem consolidate", "amem review walk", "amem vault-candidates"]) expect(text).toContain(command);
+  for (const command of ["amem consolidate", "amem review walk", "amem vault-candidates", "amem capture offload"]) expect(text).toContain(command);
 });
