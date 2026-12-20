@@ -316,7 +316,7 @@ function pendingMatch(ref: Call, native: Call) {
   return stable(ref.metric, true) === stable(native.metric, false);
 }
 
-export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[] }, notices = warnings) {
+export function attributeComparison(ref: Call, native: Call, verdict: { equal: boolean; differing: string[]; incomplete?: string[] }, notices = warnings) {
   ref = effective.get(ref) ?? ref;
   native = effective.get(native) ?? native;
   if (abandoned(ref.metric) || abandoned(native.metric)) return { side: "unresolved", reason: "worker-exit-unproved", excepted: false };
@@ -329,7 +329,10 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
   const referenceSound = ref.outcome === "complete" && ref.exit === 0 && ref.signal === null && ref.hookRuntime === undefined &&
     cleanMetric(ref.metric) && validWarmupReference(ref);
   if (!valid && warmupFailOpen(native) && ref.run === native.run) {
-    if (referenceSound && failOpenHome(ref, native)) return { side: "compiled", reason: "warmup-deadline", excepted: true };
+    // compareCalls names each side it could not read (arm#run or arm@event#run). The reference must not be one of them.
+    const arm = "arm" in ref ? ref.arm : "jit";
+    const referenceNamed = (verdict.incomplete ?? []).some(note => note.includes(`${arm}#${ref.run}`) || note.includes(`${arm}@${ref.event}#${ref.run}`));
+    if (referenceSound && !referenceNamed && failOpenHome(ref, native)) return { side: "compiled", reason: "warmup-deadline", excepted: true };
     // Both arms failed open in the same warmup. Only the brief's own side files may differ.
     const sideFiles = new Set(["roots.jsonl"]);
     if (warmupFailOpen(ref) && verdict.differing.every(key => key === "home paths") && JSON.stringify(ref.rows) === JSON.stringify(native.rows) &&

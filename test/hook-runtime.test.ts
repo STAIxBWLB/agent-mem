@@ -384,6 +384,9 @@ test("#1093 a cold compiled SessionStart that fails open at the deadline is a wa
     expect(warmupFailOpen(row)).toBeFalse();
     expect(attributeComparison(ref, row, compareCalls([ref], [row]), [])).toMatchObject({ side: "compiled", excepted: false });
   }
+  // A reference that compareCalls itself reports as incomplete is never excused.
+  expect(attributeComparison(reference, failOpen, { ...compareCalls([reference], [failOpen]), incomplete: ["jit#-2 missing seeded context"] }, []))
+    .toMatchObject({ excepted: false });
   // An unexpected compiled path, or a missing one beyond the fail-open cache, is still a difference.
   for (const home of [["machine.json", "projects", "unexpected.json"], ["machine.json"]])
     expect(attributeComparison(reference, { ...failOpen, home }, compareCalls([reference], [{ ...failOpen, home }]), [])).toMatchObject({ excepted: false });
