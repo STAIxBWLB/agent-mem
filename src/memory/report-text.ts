@@ -10,7 +10,7 @@ import type { View } from "./store.ts";
 import type { SyncResult } from "./sync.ts";
 import { renderSyncProgress, type SyncStatusReport } from "./sync-progress.ts";
 import { writerRefusalText } from "./sync-progress-text.ts";
-import type { UsageReport } from "./usage.ts";
+import { incompleteCuratedLines, type UsageReport } from "./usage.ts";
 import { humanBytes, PLAIN, relativeTime, singleLine, wordedKey, type Style } from "./style.ts";
 
 /**
@@ -190,6 +190,12 @@ export function projectsReportText(rows: readonly CatalogProject[], split: boole
   report.table(["Key", "State", "Capture", "Curated", "Disk", "Last"], rows.map(p => [
     `${p.key}${p.local ? " (local)" : ""}${p.aliases.length ? ` +${p.aliases.length}` : ""}`, p.state, `${p.captureRows} rows`,
     split ? p.curatedEntries === null ? "?" : String(p.curatedEntries) : "-", humanBytes(p.diskBytes), relativeTime(p.captureLastAt, opts.now ?? Date.now())]), 0);
+  const unadmitted = rows.filter(p => p.curatedUnavailable);
+  if (unadmitted.length) {
+    report.section("Curated unavailable", String(unadmitted.length));
+    report.kv(unadmitted.map(p => [p.key, p.curatedUnavailable!]));
+    report.note("Outside the activated sync placement inventory. To include one, review amem migrate --sync-placement --admit <project> --dry-run, then --apply.");
+  }
   const aliased = rows.filter(p => p.aliases.length);
   if (aliased.length) { report.section("Aliases"); report.kv(aliased.map(p => [p.key, p.aliases.join(", ")])); }
   return done(report, s);
@@ -199,8 +205,9 @@ export function projectsReportText(rows: readonly CatalogProject[], split: boole
 export function usageReportText(report_: UsageReport, s: Style = PLAIN, opts: RenderOptions = {}): string {
   const t = report_.totals, report = frame(s, "Usage", plural(t.shards, "project shard"), opts);
   report.section("Totals").kv([["Capture", `${t.captureRows} rows, ${humanBytes(t.captureBytes)}`],
-    ["Curated", t.curatedEntries === null ? report_.curatedSplit ? "unavailable" : "unavailable until amem migrate --shards" : `${t.curatedEntries} entries`],
+    ["Curated", t.curatedEntries === null ? report_.incompleteCurated?.length ? `incomplete (${report_.incompleteCurated.length} shard(s) unavailable)` : report_.curatedSplit ? "unavailable" : "unavailable until amem migrate --shards" : `${t.curatedEntries} entries`],
     ["Disk", humanBytes(t.diskBytes)]]);
+  for (const line of incompleteCuratedLines(report_.incompleteCurated)) report.note(line.trim());
   for (const line of retiredIndexLines(report_.retiredIndexes)) report.note(line);
   if (report_.largest.length) {
     report.section("Largest", String(report_.largest.length));

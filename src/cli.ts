@@ -1940,7 +1940,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "projects") {
     // Archived projects stay listed (the person must see what is cold); a forgotten one is out of the default view, and --all brings it back with its state.
-    const rows = readCatalogFresh(memoryHome()).filter(project => options["--all"] === true || project.state !== "forgotten");
+    const rows = readCatalogFresh(memoryHome(), { unadmitted: "inspect" }).filter(project => options["--all"] === true || project.state !== "forgotten");
     if (options["--json"]) return JSON.stringify(rows, null, 2);
     if (!rows.length) return screenedReadPair("no project shards yet", reports.projectsReportText(rows, false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
     const mb = (n: number) => `${(n / 1048576).toFixed(1)} MB`;
@@ -1951,7 +1951,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "usage") {
     const limit = options["--limit"] === undefined ? undefined : Number(options["--limit"]);
-    const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true });
+    const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true, unadmitted: "inspect" });
     return options["--json"] ? JSON.stringify(report, null, 2) : screenedReadPair(usageText(report), reports.usageReportText(report, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
   }
   if (sub === "gc" && options["--empty-shards"] === true) {

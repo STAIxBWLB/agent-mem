@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runCli } from "../src/cli.ts";
@@ -122,4 +123,74 @@ test("#525: a restored curated realm and an unreadable scaffold are each classif
   // #448 keeps its shape: listing still refuses this home rather than opening either realm, and nothing is written.
   expect(() => readCatalogFresh(f.home)).toThrow("admit");
   expect(inspectionFilesystemSnapshot(f.home)).toEqual(before);
+}, 120_000);
+
+test("#1098: usage and projects stay inspectable when a local shard lacks placement admission", async () => {
+  const inside = "example.test/catalog/inside", restored = "example.test/catalog/restored", local = "scratch@0123abcd";
+  const f = await inventoryFixture(1, [inside], true);
+  const generation = JSON.parse(readFileSync(join(f.home, "profile.json"), "utf8")).generation;
+  installSyntheticRealm(f.home, generation, restored);
+  ensureShardDescriptor(f.home, local);
+  // AC2: refused shards stay byte-identical; elsewhere only reader leases and SQLite shared-memory files of admitted reads may appear.
+  const refused = [restored, local].map(key => shardDir(f.home, key)), before = refused.map(dir => inspectionFilesystemSnapshot(dir)), files = homeFiles(f.home);
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const rows = JSON.parse(await runCli(["projects", "--json"], { cwd: f.root }));
+    expect(rows.map((row: { key: string }) => row.key)).toEqual([inside, restored, local].sort((a, b) => a.localeCompare(b)));
+    const byKey = (key: string) => rows.find((row: { key: string }) => row.key === key);
+    expect(byKey(inside)).toMatchObject({ curatedAvailable: true });
+    expect(byKey(inside).curatedUnavailable).toBeUndefined();
+    expect(byKey(restored)).toMatchObject({ curatedEntries: null, curatedLastAt: null, curatedAvailable: false, curatedUnavailable: "placement-curated-unadmitted" });
+    expect(byKey(local)).toMatchObject({ curatedEntries: null, curatedAvailable: false, curatedUnavailable: "placement-local-key" });
+    expect(typeof byKey(restored).diskBytes).toBe("number");
+    const usage = JSON.parse(await runCli(["usage", "--limit", "5", "--json"], { cwd: f.root }));
+    expect(usage.totals).toMatchObject({ shards: 3, curatedEntries: null });
+    expect(usage.incompleteCurated).toEqual([{ key: local, reason: "placement-local-key" }, { key: restored, reason: "placement-curated-unadmitted" }].sort((a, b) => a.key.localeCompare(b.key)));
+    const text = await runCli(["usage", "--limit", "5"], { cwd: f.root });
+    expect(text).toContain("curated count incomplete");
+    expect(text).toContain("amem migrate --sync-placement --admit");
+    // Marked callers get the same bounded facts; diagnostics name a reason code, never a path.
+    for (const args of [["projects", "--json"], ["usage", "--json"], ["projects", "--all", "--json"], ["usage", "--all"]]) {
+      const out = await runCli(args, { cwd: f.root, env: { AGENTHUB_PEER_ID: "test" } });
+      expect(out).not.toContain(f.home);
+      expect(out).not.toContain("keyHash");
+    }
+    const projectsText = await runCli(["projects"], { cwd: f.root });
+    expect(projectsText).toContain(restored);
+    // The default catalog scan (pickers, Recap, rebuild) keeps its strict refusal.
+    expect(() => readCatalogFresh(f.home)).toThrow("admit");
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+  expect(refused.map(dir => inspectionFilesystemSnapshot(dir))).toEqual(before);
+  expect(homeFiles(f.home)).toEqual(files);
+}, 120_000);
+
+/** Regular files under the home with their bytes, leaving out reader leases and SQLite shared-memory/WAL files that admitted reads touch. */
+function homeFiles(dir: string, prefix = ""): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+    const rel = join(prefix, entry.name);
+    if (/(^|\/)(readers|shard-readers|reader-leases|leases)$/.test(rel) || /-(shm|wal)$/.test(entry.name)) continue;
+    if (entry.isDirectory()) Object.assign(out, homeFiles(dir, rel));
+    else out[rel] = entry.isFile() ? createHash("sha256").update(readFileSync(join(dir, rel))).digest("hex") : "link";
+  }
+  return out;
+}
+
+test("#1098: inspection still refuses unverified shards and damaged selectors", async () => {
+  const inside = "example.test/catalog/inside", shadow = "example.test/catalog/shadow";
+  const f = await inventoryFixture(1, [inside], true);
+  ensureShardDescriptor(f.home, shadow);
+  const shadowDir = shardDir(f.home, shadow);
+  symlinkSync(join(shadowDir, "project.json"), join(shadowDir, "generation.json"));
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.home;
+  try {
+    const before = inspectionFilesystemSnapshot(f.home);
+    await expect(runCli(["projects", "--json"], { cwd: f.root })).rejects.toThrow();
+    await expect(runCli(["usage", "--json"], { cwd: f.root })).rejects.toThrow();
+    rmSync(shadowDir, { recursive: true });
+    rmSync(join(f.home, "sync-placement", "active.json"));
+    await expect(runCli(["projects", "--json"], { cwd: f.root })).rejects.toThrow();
+    await expect(runCli(["usage", "--json"], { cwd: f.root })).rejects.toThrow();
+    expect(before).toBeDefined();
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
 }, 120_000);

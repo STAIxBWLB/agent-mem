@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Fixed
+
+- `amem usage` and `amem projects` no longer stop at a local shard outside the activated sync placement inventory. The affected entry keeps its capture and disk facts and reports unavailable curated counts with a bounded reason (`placement-local-key` or `placement-curated-unadmitted`). The `usage` curated total becomes `null` and `incompleteCurated` names the affected keys. Selector damage, unverified shards and every other refusal still fail the command, and nothing is admitted or written. Refs #1098.
+
 ## 0.64.1
 
 `v0.64.0` was tagged but never published because the release gate had a flaky SessionStart warm-up check. This release includes its changes.
