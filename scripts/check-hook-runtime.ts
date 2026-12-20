@@ -58,6 +58,17 @@ export function referenceDeadline(row: Call): boolean {
       ("cache" in row && row.ownRow === undefined && !!row.captureUnreadable?.length));
 }
 
+// #1093: a cold SessionStart may fail open at the 140 ms handler deadline before it resolves the project.
+// That prints no brief by contract. Excuse it only for the warmups (run < 0) and only with an intact seed, a clean
+// exit, no output, no capture drop or abandoned child, and no project identity written. Warm runs stay strict.
+export function warmupFailOpen(row: Call): boolean {
+  const output = "masked" in row ? row.masked : row;
+  return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && row.hookRuntime !== undefined &&
+    row.exit === 0 && row.signal === null && output.stdout === "" && output.stderr === "" &&
+    !!row.rows?.includes(seedRow) && !!row.home && !row.home.some(path => hookProjectPaths.has(path) || path.endsWith("-journal")) &&
+    !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"');
+}
+
 function pendingKind(row: Call) {
   if (row.ownRow === "exactly-one") return "pending-after-row";
   if (!row.home?.includes(machine + "/capture.db")) return "pending-no-store";
@@ -281,6 +292,7 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
     reason: recovered.has(ref) || recovered.has(native) ? "queued-capture-verified" : "capture-and-reap-verified", excepted: true };
   if (recovered.has(ref) || recovered.has(native) || lateReap.has(ref) || lateReap.has(native))
     return { side: "unresolved", reason: "recovered-call-mismatch", excepted: false };
+  if (!valid && warmupFailOpen(native)) return { side: "compiled", reason: "warmup-deadline", excepted: true };
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
     && pendingMatch(ref, native);
@@ -430,6 +442,23 @@ export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
   return JSON.stringify(normalize(candidate, reference)) === JSON.stringify(normalize(reference, candidate));
 }
 
+// #1093: a JIT reference whose work section hit its deadline prints a shorter brief. A valid compiled call
+// is then the stronger observation. Everything but stdout and the reference's missing derived cache must match.
+function hostReferenceDeadline(candidate: HostSnapshot, reference: HostSnapshot) {
+  const c = candidate.view, r = reference.view;
+  return r.stdout.includes("work: deadline exhausted") && !c.stdout.includes("deadline exhausted") &&
+    r.exit === c.exit && r.signal === c.signal && r.stderr === c.stderr && r.spool === c.spool &&
+    JSON.stringify(r.rows) === JSON.stringify(c.rows) && r.paths.every(path => c.paths.includes(path)) &&
+    c.paths.every(path => r.paths.includes(path) || hookProjectPaths.has(path));
+}
+
+export function hostComparison(valid: boolean, candidate: HostSnapshot, reference: HostSnapshot, referenceClean = true) {
+  if (!valid) return { side: "compiled", reason: "host-mismatch", excepted: false };
+  if (referenceClean && sameHostView(candidate, reference)) return { side: "equal", reason: "equal", excepted: true };
+  if (referenceClean && hostReferenceDeadline(candidate, reference)) return { side: "jit", reason: "reference-deadline", excepted: true };
+  return { side: "unresolved", reason: "host-mismatch", excepted: false };
+}
+
 // Cover the remaining host transports without installing any real client configuration.
 async function hostMatrix(root: string, home: string, jitHome: string): Promise<string[]> {
   const problems: string[] = [];
@@ -515,9 +544,10 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         view.rows.includes(seedRow) && (managed ? view.stdout.includes("p3-work-marker") : !view.stdout) &&
         (!capture || view.rows.includes(own));
       if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
-      if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
-      difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
-      problems.push(name);
+      const clean = (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime;
+      const verdict = hostComparison(valid, candidate, reference, clean);
+      if (verdict.side === "equal") return;
+      if (difference({ name }, verdict.side, verdict.reason, verdict.excepted)) problems.push(name);
     };
     if (compiled.complete || jit.complete) comparisonsAtEnd.push(check);
     else await check();
