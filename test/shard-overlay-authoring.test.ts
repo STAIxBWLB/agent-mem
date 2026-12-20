@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrateShards } from "../src/memory/shard-migration.ts";
+import { shardDir, userShardDir } from "../src/memory/shard.ts";
 import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
 const closes: (() => void)[] = [];
 afterEach(() => { for (const close of closes.splice(0).reverse()) close(); });
@@ -40,6 +42,66 @@ test("#15 shared task settlement and promotion remain visible through every proj
   expect(author.settled(task)).toBe(true);
   expect(reader.get(id, B)?.tier).toBe("long");
   expect(reader.get(id.slice(0, 8), B)?.tier).toBe("long");
+});
+
+test.each(["project", "user"] as const)("#1106 the same %s lock error can leave different settlement evidence", async scope => {
+  const { author, home } = await fixture();
+  const task = `${A}#16@1`, classified = `${A}#17@1`;
+  author.note({ ...note("project fixture"), scope: "project", tier: "short", task });
+  author.note({ ...note("user fixture"), tier: "short", task });
+  author.note({ ...note("project fixture"), scope: "project", tier: "short", task: classified });
+  author.note({ ...note("user fixture"), tier: "short", task: classified });
+  const base = join(home, "memory");
+  const lock = new Database(join(scope === "project" ? shardDir(base, A) : userShardDir(base), "mutation-lock.db"));
+  try {
+    lock.run("BEGIN IMMEDIATE");
+    expect(() => author.settle(task, "person")).toThrow("database is locked");
+    expect(author.settleWithOutcome(classified, "person")).toEqual(scope === "project"
+      ? { status: "not-written", stage: "primary-append" } : { status: "unresolved", stage: "overlay-append" });
+  } finally { lock.close(); }
+  const reopened = openShardStore({ home, project: A, deferPromotions: true });
+  const user = openShardStore({ home, user: true, deferPromotions: true });
+  try {
+    expect(user.settled(task)).toBe(false);
+    expect(reopened.settled(task)).toBe(scope === "user");
+    expect(reopened.unsettledTaskKeys(A).keys).toEqual(scope === "project" ? [task, classified] : []);
+    expect(reopened.settlementStatus(classified)).toEqual(scope === "project"
+      ? { status: "none" } : { status: "unresolved", reason: "transition" });
+    expect(reopened.unresolvedSettlementKeys(A)).toEqual({ keys: scope === "project" ? [] : [task, classified] });
+    if (scope === "user") {
+      expect(user.settle(classified, "different-actor")).toBe(0);
+      expect(user.settled(classified)).toBe(true);
+      expect(reopened.settlementStatus(classified)).toEqual({ status: "unresolved", reason: "transition" });
+    }
+  } finally { user.close(); reopened.close(); }
+}, 25_000);
+
+test("#1106 restart distinguishes completed promotion from an interrupted promotion", async () => {
+  const { author, home } = await fixture();
+  const complete = `${A}#20@1`, interrupted = `${A}#21@1`, otherIncarnation = `${A}#21@2`;
+  for (const task of [complete, interrupted, otherIncarnation]) {
+    author.note({ ...note("held project decision"), scope: "project", tier: "short", kind: "decision", task });
+    author.note({ ...note("held overlay decision"), tier: "short", kind: "decision", task });
+  }
+  expect(author.settleWithOutcome(complete, "person")).toEqual({ status: "complete", promoted: 2 });
+  const promote = author.promote.bind(author);
+  author.promote = () => { throw Error("fixture interrupted promotion"); };
+  try {
+    expect(author.settleWithOutcome(interrupted, "person")).toEqual({ status: "unresolved", stage: "promotion" });
+  } finally { author.promote = promote; }
+
+  const reopened = openShardStore({ home, project: A, deferPromotions: true });
+  const user = openShardStore({ home, user: true, deferPromotions: true });
+  try {
+    expect(user.settled(interrupted)).toBe(true);
+    expect(reopened.settlementStatus(complete)).toEqual({ status: "complete" });
+    expect(reopened.settlementStatus(interrupted)).toEqual({ status: "unresolved", reason: "promotion" });
+    expect(reopened.settlementStatus(otherIncarnation)).toEqual({ status: "none" });
+    expect(reopened.unsettledTaskKeys(A)).toEqual({ keys: [otherIncarnation] });
+    expect(reopened.unresolvedSettlementKeys(A, { limit: 1 })).toEqual({ keys: [], next: complete });
+    expect(reopened.unresolvedSettlementKeys(A, { after: complete, limit: 1 })).toEqual({ keys: [interrupted] });
+    expect(reopened.unresolvedSettlementKeys(B)).toEqual({ keys: [] });
+  } finally { user.close(); reopened.close(); }
 });
 
 test("#15 opening an unseen project refuses a symlinked curated destination before creating metadata", async () => {

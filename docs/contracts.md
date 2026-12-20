@@ -117,6 +117,16 @@ Discovery throws if a readable store's index is still stale after refresh, inclu
 
 Pages are live. A write behind the cursor appears on a later sweep starting from the beginning. Restart from the beginning with a newly bound store if the profile, project or aliases change. Before acting, the host rechecks board identity, approval, privacy, entry presence and settlement. The host decides whether to settle each key.
 
+### Task settlement outcomes (#1106)
+
+On host API v1, feature-detect `settleWithOutcome`, `settlementStatus` and `unresolvedSettlementKeys` on the store before using them. Pass the original task key, including its incarnation. `settleWithOutcome(task, actor)` uses the same writer path as `settle`. It returns `complete` with the promotion count, `not-written` when the call failed before attempting the primary append, or `unresolved` with the stage where the call stopped. The stages are `primary-append`, `overlay-append` and `promotion`. A call returning `not-written` says nothing about earlier attempts. `settle` retains its numeric return and error behavior.
+
+`settlementStatus(task)` inspects the bound store after refresh. It reports `none` when it finds no native settlement, `complete` when the newest native transition is present in every expected shard and promotion evidence is present for the held notes it examined, or `unresolved` with reason `transition`, `promotion` or `unavailable`. A bridged legacy settlement remains visible through `settled(task, { includeLegacy: true })`. Recovery requires the original project binding for split stores. A policy skip or other lifecycle outcome may leave no durable promotion receipt and therefore remain unresolved after restart. Per-shard evidence is capped at 256 settlement rows and 256 task notes. More evidence than that also leaves the task unresolved.
+
+`unresolvedSettlementKeys(project, { after?, limit? })` pages attempted settlements with unresolved durable evidence, including keys already hidden by `unsettledTaskKeys`. Pass each opaque `next` back with the same binding and project, even when a page has no keys. The limit defaults to 64 and accepts integers from 1 to 256. Each page examines at most that many distinct candidate keys, and a failed refresh aborts the sweep. Start a new sweep after a binding change or to see writes behind the cursor.
+
+Recovery reads never append settlements or promote notes. An unresolved outcome calls for host reconciliation. The API supplies no automatic replay of failed transitions.
+
 ### Finished-session capture export (#772)
 
 `amem capture export <project> --session <hash> --format jsonl --read-only` emits one session from the current machine's canonical project shard. Run from that project with its key listed in the home configuration's `captureExportProjects`. Only the machine configuration can opt in. The command preserves the machine and repository privacy screens and does not read other machines, other projects or archived alias shards.

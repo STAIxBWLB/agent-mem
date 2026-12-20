@@ -9,7 +9,7 @@ export {
   type GoalEntry, type Entry, type GoalState, type Suggested, type Suggestion, type NoteInput, type OpInput,
   type GoalInput, type Extract, type View, type VaultEntry, type RecallStateOptions, type RecallRelation,
   type RetainedRecallState, type GoalView, type Filter, type SearchFilter, type SearchHit, type SearchResult,
-  type Graph, type PromotionScreen, type StoreOptions,
+  type Graph, type PromotionScreen, type StoreOptions, type TaskSettlementOutcome, type TaskSettlementStatus,
 } from "./memory/store.ts";
 // #431 / agent-hub#1522: hosts that run amem on an agent's behalf attribute its writes to that agent.
 export { withCliAttribution, cliAttribution, noteDisplayActor, type CliAttribution } from "./memory/cli-attribution.ts";

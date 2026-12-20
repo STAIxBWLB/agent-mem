@@ -47,6 +47,8 @@ test("legacy settlement is opt-in for reconciliation and does not settle generat
   expect(store.hasTask(TASK)).toBe(true);
   expect(store.settled(TASK)).toBe(false);
   expect(store.settled(TASK, { includeLegacy: true })).toBe(true);
+  expect(store.settlementStatus(TASK)).toEqual({ status: "none" });
+  expect(store.unresolvedSettlementKeys("agent-hub")).toEqual({ keys: [] });
   expect(store.settled("unknown", { includeLegacy: true })).toBe(false);
   expect(store.unsettledTaskKeys("agent-hub")).toEqual({ keys: [] });
   expect(bytes(store)).toEqual(before);

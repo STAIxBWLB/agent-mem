@@ -32,6 +32,25 @@ function fixture() {
   return { store, clock, segment, append };
 }
 
+test("recovery seeks distinct settlement keys and advances across empty pages", () => {
+  const { store, append } = fixture();
+  const early = key(1), unresolved = key(3);
+  const repeated = Array.from({ length: 260 }, (_, actor) => ({ ...settle(early), actor: String(actor) }));
+  append([settle(key(1, project + "#other")), ...repeated, settle(key(2)), settle(unresolved),
+    { ...note(unresolved), tier: "short", kind: "decision" }]);
+  let cursor: string | undefined;
+  const keys: string[] = [];
+  for (let page = 1; page <= 4; page++) {
+    const result = store.unresolvedSettlementKeys(project, { after: cursor, limit: 1 });
+    keys.push(...result.keys);
+    cursor = result.next;
+    if (page < 4) expect(cursor).toBeDefined();
+  }
+  expect(cursor).toBeUndefined();
+  expect(keys).toEqual([early, unresolved]);
+  expect(store.settlementStatus(key(2))).toEqual({ status: "complete" });
+});
+
 // Count rows returned by the real keyset query. Its query plan must seek the
 // project index, so LIMIT cannot hide a scan of historical settlements.
 function measuredPage(store: MemoryStore, limit: number, after?: string, readableStores = 1) {

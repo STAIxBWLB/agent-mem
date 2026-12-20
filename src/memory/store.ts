@@ -165,6 +165,18 @@ const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim().slice
 
 /** A board task's key in hub memory: unique across `ahub reset --all`, which restarts the ids. */
 export const taskKey = (project: string, task: { id: number; created: number }): string => `${project}#${task.id}@${task.created}`;
+
+type SettlementStage = "primary-append" | "overlay-append" | "promotion";
+
+export type TaskSettlementOutcome =
+  | { status: "complete"; promoted: number }
+  | { status: "not-written"; stage: "primary-append" }
+  | { status: "unresolved"; stage: SettlementStage };
+
+export type TaskSettlementStatus =
+  | { status: "none" | "complete" }
+  | { status: "unresolved"; reason: "transition" | "promotion" | "unavailable" };
+
 /** The board namespace in a task key can itself contain '#'. */
 function taskProject(task: string): string | null {
   const separator = task.lastIndexOf("#");
@@ -881,12 +893,12 @@ export class MemoryStore {
   private until(): string { return new Date(this.now() + this.ttl).toISOString(); }
 
   /** Append one entry to this machine's long-term (synced) or local segment and index it. Returns its id. */
-  private append(entry: NoteInput | OpInput | GoalInput, local: boolean, at = new Date(this.now()).toISOString(), machine = this.machine.id): string {
+  private append(entry: NoteInput | OpInput | GoalInput, local: boolean, at = new Date(this.now()).toISOString(), machine = this.machine.id, beforeWrite?: () => void): string {
     // `<private>` spans are never stored, whoever writes (note, goal, promotion): dropped before the cap, the hash and the log line.
     const capped = entry.op === "note" ? normalizeNoteInput(entry)
       : entry.op === "goal" ? stripPrivateDeep(entry) : entry;
     const body = { schema: MEMORY_SCHEMA, at, machine, ...capped } as Omit<Entry, "id">;
-    return this.appendBody(body, local);
+    return this.appendBody(body, local, beforeWrite);
   }
 
   /**
@@ -900,11 +912,11 @@ export class MemoryStore {
     throw new Error(`a preference note needs a curated or home format floor of at least ${PREFERENCE_MIN_READER} on this memory home: an older amem reader sharing it drops the row and refuses its whole sync publish over one. Upgrade every host that shares this home, then ${floorRaiseHint(this.profile.home, "curated", PREFERENCE_MIN_READER)}; see docs/contracts.md, "Versions on one machine (#199)".`);
   }
 
-  private appendBody(body: Omit<Entry, "id">, local: boolean): string {
+  private appendBody(body: Omit<Entry, "id">, local: boolean, beforeWrite?: () => void): string {
     if (this.bootstrapOnly) throw new Error("migration bootstrap cannot author memory");
     this.assertPreferenceWritable(body);
-    if (this.userOverlay && (body.op === "note" || body.op === "goal") && "scope" in body && body.scope === "shared") return this.userOverlay.appendBody(body, local);
-    if ("target" in body && body.op !== "settle") { const owner = this.ownerOf(body.target as string); if (owner) return owner.appendBody(body, local); }
+    if (this.userOverlay && (body.op === "note" || body.op === "goal") && "scope" in body && body.scope === "shared") return this.userOverlay.appendBody(body, local, beforeWrite);
+    if ("target" in body && body.op !== "settle") { const owner = this.ownerOf(body.target as string); if (owner) return owner.appendBody(body, local, beforeWrite); }
     if (this.profile.sharded && (body.op === "note" || body.op === "goal") && "scope" in body && "project" in body) {
       if (this.profile.shardUser ? body.scope !== "shared" : body.scope !== "project" || body.project !== this.profile.shardKey) throw new Error("entry does not belong to this curated shard");
     }
@@ -929,6 +941,7 @@ export class MemoryStore {
         }
         this.markCuratedChange(affected, localChange);
       }
+      beforeWrite?.();
       appendFileSync(join(this.dir, local ? "local" : "log", `${this.machine.id}.jsonl`), JSON.stringify({ ...body, id }) + "\n", { mode: 0o600 });
       // The line is durable even if indexing fails; the next refresh catches up from the authoritative log.
       try { this.refresh(); } catch (e) { this.stale = true; this.log(`hub memory index not updated yet: ${(e as Error).message}`); }
@@ -1112,6 +1125,34 @@ export class MemoryStore {
    * long-term. Returns how many moved.
    */
   settle(task: string, actor: string): number {
+    return this.runSettlement(task, actor);
+  }
+
+  /** Stage evidence from this call only. An unresolved result is not permission to replay. */
+  settleWithOutcome(task: string, actor: string): TaskSettlementOutcome {
+    const progress: { stage: SettlementStage; startedWrite: boolean } = { stage: "primary-append", startedWrite: false };
+    try {
+      if (!this.hasSettlementBinding(task)) return { status: "not-written", stage: "primary-append" };
+      const promoted = this.runSettlement(task, actor, progress);
+      return this.readStores().some(store => store.stale) ? { status: "unresolved", stage: progress.stage }
+        : { status: "complete", promoted };
+    } catch {
+      return progress.startedWrite ? { status: "unresolved", stage: progress.stage }
+        : { status: "not-written", stage: "primary-append" };
+    }
+  }
+
+  private settlementOwner(task: string): MemoryStore {
+    // #27: a reconciled task key may belong to an alias shard.
+    return this.aliasStores.find(store => store.profile.shardKey !== undefined && task.startsWith(`${store.profile.shardKey}#`)) ?? this;
+  }
+
+  private hasSettlementBinding(task: string): boolean {
+    const { profile } = this.settlementOwner(task);
+    return !profile.sharded || !!this.userOverlay && profile.shardKey === taskProject(task);
+  }
+
+  private runSettlement(task: string, actor: string, progress?: { stage: SettlementStage; startedWrite: boolean }): number {
     // #466: the settle rows and every promotion they release land before one publication runs, and `promoting` covers
     // this handle, its user overlay and its alias shards for the whole call.
     return this.withDeferredPromotions(() => {
@@ -1119,10 +1160,14 @@ export class MemoryStore {
       try {
         const entry = { op: "settle", target: task, actor, by: this.until() } as const;
         const at = new Date(this.now()).toISOString();
-        // #27: a task key `<key>#...` belongs to the shard of `<key>`. In a reconciled sharded store that can be an aliased key's shard, which refuses a settlement of any other key.
-        const owner = this.aliasStores.find(store => store.profile.shardKey !== undefined && task.startsWith(`${store.profile.shardKey}#`));
-        (owner ?? this).append(entry, true, at, owner ? this.machine.id : undefined);
-        if (this.userOverlay) this.userOverlay.append(entry, true, at, this.machine.id);
+        const owner = this.settlementOwner(task);
+        const beforeWrite = progress && (() => { progress.startedWrite = true; });
+        owner.append(entry, true, at, owner === this ? undefined : this.machine.id, beforeWrite);
+        if (this.userOverlay) {
+          if (progress) progress.stage = "overlay-append";
+          this.userOverlay.append(entry, true, at, this.machine.id, beforeWrite);
+        }
+        if (progress) progress.stage = "promotion";
         return this.promoteSettled(task, actor) + (this.userOverlay?.promoteSettled(task, actor) ?? 0) + this.aliasStores.reduce((n, store) => n + store.promoteSettled(task, actor), 0);
       } finally { release(); }
     });
@@ -1131,6 +1176,80 @@ export class MemoryStore {
     // Only the notes held for promotion (no deadline): one saved short-term after the settlement stays short-term.
     const moving = this.views().filter((v) => (!this.generationIndex || this.generationIndex.own(v.id)) && v.task === task && v.tier === "short" && v.local && !v.supersededBy && v.expiresAt === null && PROMOTED_KINDS.includes(v.kind));
     return moving.filter((v) => this.promote(v.id, actor, undefined, true) !== undefined).length;
+  }
+
+  /** Current durable evidence from the bound profile, with no promotion or settlement side effects. */
+  settlementStatus(task: string): TaskSettlementStatus {
+    try {
+      this.withDeferredPromotions(() => this.ensureFresh());
+      return this.indexedSettlementStatus(task);
+    } catch { return { status: "unresolved", reason: "unavailable" }; }
+  }
+
+  private indexedSettlementStatus(task: string): TaskSettlementStatus {
+    const owner = this.settlementOwner(task), stores = this.readStores();
+    if (stores.some(store => store.stale) || !this.hasSettlementBinding(task))
+      return { status: "unresolved", reason: "unavailable" };
+
+    const targets = this.userOverlay ? [owner, this.userOverlay] : [owner];
+    const receipts = targets.map(store => {
+      // Read a bounded tail of exact-key evidence. A bridged legacy row did not execute this generation's promotions.
+      const rows = store.db.query(`SELECT ops.id, ops.at, ${store.generationIndex
+        ? "EXISTS (SELECT 1 FROM generation_rows WHERE id=ops.id AND own=1)" : "1"} AS native FROM ops
+        WHERE op='settle' AND target=? LIMIT 257`).all(task) as { id: string; at: string; native: number }[];
+      if (rows.length > 256) return undefined;
+      return rows.filter(row => row.native).sort((a, b) => b.at.localeCompare(a.at) || b.id.localeCompare(a.id))[0]?.id ?? null;
+    });
+    if (receipts.every(id => id === null)) return { status: "none" };
+    if (!receipts[0] || receipts.some(id => id !== receipts[0])) return { status: "unresolved", reason: "transition" };
+
+    // Only direct promotion-copy evidence is conclusive after restart. A held note may also have been skipped
+    // by policy or lifecycle, which leaves no durable proof of completion for that note.
+    for (const store of stores) {
+      const rows = store.db.query(`SELECT entries.id, tier, kind, expires, promoted_from AS source, ${store.generationIndex
+        ? "EXISTS (SELECT 1 FROM generation_rows WHERE id=entries.id AND own=1)" : "1"} AS native FROM entries
+        WHERE task=? LIMIT 257`).all(task) as { id: string; tier: Tier; kind: Kind; expires: string | null; source: string | null; native: number }[];
+      if (rows.length > 256) return { status: "unresolved", reason: "promotion" };
+      const native = rows.filter(row => row.native);
+      const promoted = new Set(native.map(row => row.source));
+      if (native.some(row => row.tier === "short" && !row.expires && PROMOTED_KINDS.includes(row.kind) && !promoted.has(row.id)))
+        return { status: "unresolved", reason: "promotion" };
+    }
+    return { status: "complete" };
+  }
+
+  /** A bounded page of attempted settlements whose transition or promotion cannot be confirmed. */
+  unresolvedSettlementKeys(project: string, options: { after?: string; limit?: number } = {}): { keys: string[]; next?: string } {
+    const { after, limit = 64 } = options;
+    if (typeof project !== "string" || !project.trim())
+      // refusal-by-design: operator-knowledge only the host knows the board project.
+      throw Error("Task settlement recovery needs a non-empty project key. Pass the board's project key.");
+    const prefix = `${project}#`;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 256)
+      // refusal-by-design: operator-knowledge the host chooses the recovery page size.
+      throw Error("Task settlement recovery limit must be an integer from 1 to 256. Omit limit to use 64.");
+    if (after !== undefined && (typeof after !== "string" || !after.startsWith(prefix)))
+      // refusal-by-design: operator-knowledge the host holds the continuation for its sweep.
+      throw Error("Invalid task settlement recovery cursor. Use the next cursor returned for the same project, or omit after to start a new sweep.");
+    this.withDeferredPromotions(() => this.ensureFresh());
+    const stores = this.readStores(), candidates = new Set<string>();
+    for (const store of stores) {
+      if (store.stale) throw Error("Task settlement recovery could not refresh a readable store. Retry the sweep later. If this persists, run amem doctor.");
+      // Seek past each distinct target so repeated receipts for a single task cannot consume the page scan.
+      const nextTarget = store.db.query("SELECT target FROM ops WHERE op='settle' AND target > ? AND target < ? ORDER BY target LIMIT 1");
+      let cursor = after ?? prefix;
+      for (let i = 0; i <= limit; i++) {
+        const row = nextTarget.get(cursor, `${project}$`) as { target: string } | null;
+        if (!row) break;
+        cursor = row.target;
+        candidates.add(cursor);
+      }
+    }
+    const ordered = [...candidates].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    const examined = ordered.slice(0, limit);
+    const next = ordered.length > limit ? examined.at(-1) : undefined;
+    const keys = examined.filter(key => taskProject(key) === project && this.indexedSettlementStatus(key).status === "unresolved");
+    return { keys, ...(next ? { next } : {}) };
   }
   /** Whether a task was settled in this profile. Reconciliation may opt into bridged legacy settlements. */
   settled(task: string, options: { includeLegacy?: boolean } = {}): boolean {
