@@ -1802,7 +1802,7 @@ export class MemoryStore {
       const since = f.since && Number.isFinite(Date.parse(f.since)) ? new Date(Date.parse(f.since)).toISOString() : undefined;
       captureNotBefore = since && (!retained || since > retained) ? since : retained;
       // #1104: tool and other hook events are recalled only within the shorter tool window.
-      const toolCutoff = Number.isFinite(days) ? new Date(now - toolRetentionDays(shard, this.memoryBaseDir, days) * 24 * 3600_000) : undefined;
+      const toolCutoff = Number.isFinite(days) ? new Date(now - toolRetentionDays(shard, this.memoryBaseDir, days, typeof override === "number" && Number.isFinite(override) && override > 0) * 24 * 3600_000) : undefined;
       captureToolNotBefore = toolCutoff && Number.isFinite(toolCutoff.getTime()) ? toolCutoff.toISOString() : undefined;
       // First reproduce the old unweighted BM25 candidate window. Only these baseline capture slots may change;
       // curated membership and positions are not affected by conversational weighting or session collapse.

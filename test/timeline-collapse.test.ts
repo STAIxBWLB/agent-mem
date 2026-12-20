@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +16,7 @@ type Row = { minute: number; event: string; session?: string; agent?: string; to
 function fixture(rows: Row[], notes: { minute: number; text: string }[] = []) {
   const root = mkdtempSync(join(tmpdir(), "timeline-collapse-")); roots.push(root);
   const base = join(root, "memory"), project = "project-a";
+  keepFixtureCapture(base);
   let clock = t0;
   const store = new MemoryStore({ home: root, deferPromotions: true, now: () => clock });
   const ids = notes.map(note => { clock = Date.parse(at(note.minute)); return store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", text: note.text, about: [] }); });

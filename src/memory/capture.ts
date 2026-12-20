@@ -292,7 +292,7 @@ export class CaptureStore {
     const config = readCaptureConfig(this.dir, this.base); // each invocation: a config change applies at the next hook
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
-    this.toolRetentionDays = toolRetentionDays(this.dir, this.base, this.retentionDays);
+    this.toolRetentionDays = toolRetentionDays(this.dir, this.base, this.retentionDays, opts.retentionDays !== undefined);
     this.now = opts.now ?? Date.now;
     const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
     // F4: the person's PII patterns screen every excerpt and their deny paths filter every path, whoever appends (hook, ingest or library). A host's own `screen` replaces only the secret part.

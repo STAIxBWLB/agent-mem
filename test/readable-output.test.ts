@@ -479,7 +479,7 @@ test("capacity apply CLI has readable two-step plans and indented JSON", async (
   const json = await readableCommand(h, [...args, "--json"], true), preview = JSON.parse(readFileSync(join(h.memory, "capture-config.preview.json"), "utf8"));
   expect(json).toBe(JSON.stringify({ preview, confirm: "re-run with --confirm to write" }, null, 2));
   const written = await readableCommand(h, [...args, "--confirm", "--json"], true), result = JSON.parse(written);
-  expect(written).toBe(JSON.stringify({ preview: result.preview, written: { cap_mb: 64, retention_days: 7 } }, null, 2)); expect(written).not.toMatch(ANSI);
+  expect(written).toBe(JSON.stringify({ preview: result.preview, written: { cap_mb: 64, retention_days: 7, tool_retention_days: 7 } }, null, 2)); expect(written).not.toMatch(ANSI);
 }, 30_000);
 
 test("generation/prune CLI keeps sealed JSON artifacts and a readable apply receipt", async () => {

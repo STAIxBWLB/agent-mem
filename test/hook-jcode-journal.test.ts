@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { appendFileSync, existsSync, linkSync, mkdirSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -16,6 +17,7 @@ afterEach(() => { for (const f of fixtures.splice(0)) f.close(); });
 const SESSION = "session_fixture_1700000000000_abcdef0123456789";
 function rig() {
   const f = hookFixture(); fixtures.push(f);
+  keepFixtureCapture(f.base);   // #1104: journal rows carry fixed November dates
   const jhome = join(f.root, "jcode-home"), sessions = join(jhome, "sessions"); mkdirSync(sessions, { recursive: true });
   const journal = join(sessions, `${SESSION}.journal.jsonl`);
   const project = memoryProjectKey(realPath(f.cwd));

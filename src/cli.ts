@@ -52,6 +52,7 @@ import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
+import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, readCaptureConfigFile, writeCaptureConfigFile, type CaptureConfig } from "./memory/capture.ts";
 
 import { COMMANDS, CommandUsageError, commandHelp, commandPath, parseCommand, usageLine } from "./commands-table.ts";
@@ -1940,7 +1941,6 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     };
     if (!Number.isFinite(target.capMb) || target.capMb <= 0 || !Number.isFinite(target.retentionDays) || target.retentionDays <= 0) throw new Error("capacity apply needs positive --cap-mb and --retention-days");
     // #1104 AC4: the preview carries both windows; the tool window follows the proposal and never exceeds the authored one.
-    const { readToolRetentionFile, writeCaptureWindowsFile } = await import("./memory/capture-windows.ts");
     const currentTool = readToolRetentionFile(file), toolTarget = Math.min(report.proposal.toolRetentionDays, target.retentionDays);
     const preview = administrative({ file, current: { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) },
       target: { ...target, toolRetentionDays: toolTarget }, reason: report.proposal.reason });

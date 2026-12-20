@@ -259,7 +259,7 @@ export function capacityReport(opts: {
   const currentToolRetentionDays = toolRetentionDays(join(base, "capture-config.json", ".."), base, current.retentionDays);
   // Shards with their own settings above the windows are named too; the home proposal does not change them (`--split` writes shard files).
   let excessShards = 0;
-  for (const shard of walkShards(base)) for (const dir of shard.machineDirs) {
+  for (const shard of shards) for (const dir of shard.machineDirs) {
     try {
       const own = readCaptureConfigFile(join(dir, "config.json"));
       if (own.retentionDays === undefined && readToolRetentionFile(join(dir, "config.json")) === undefined) continue;

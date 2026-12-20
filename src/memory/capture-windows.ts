@@ -97,7 +97,13 @@ function setsRetention(path: string): boolean {
  * whose capture section rejects unknown keys in older amem). AC2: the first file that sets either key decides. A file with only
  * `retention_days`, written by an older release, keeps that single window for every row. With neither key the built-in applies.
  */
-export function toolRetentionDays(dir: string, base: string | undefined, authoredDays: number): number {
+export function toolRetentionDays(dir: string, base: string | undefined, authoredDays: number, explicitAuthored = false): number {
+  // A host or library caller that names retentionDays explicitly asks for one window, as every earlier release gave it (AC2),
+  // unless a capture config file sets the tool window.
+  if (explicitAuthored) {
+    const tool = readToolRetentionFile(join(dir, "config.json")) ?? (base === undefined ? undefined : readToolRetentionFile(join(base, "capture-config.json")));
+    return Math.min(tool ?? authoredDays, authoredDays);
+  }
   for (const file of [join(dir, "config.json"), ...(base === undefined ? [] : [join(base, "capture-config.json")])]) {
     const tool = readToolRetentionFile(file);
     if (tool !== undefined) return Math.min(tool, authoredDays);
