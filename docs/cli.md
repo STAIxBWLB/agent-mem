@@ -125,6 +125,8 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 `amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Setup can finish successfully even if the optional build fails. Check `hookRuntimeStatus` in JSON for the result and `hookRuntime` for the explanation and next step. Host setup includes both fields when it prepares the running installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
 
+`amem setup hook-runtime --list [--json]` reports a bounded, read-only cache inventory with counts and reasons for incomplete inspection. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for the inspection limit and how to interpret the result.
+
 | `hookRuntimeStatus` | Meaning |
 |---|---|
 | `build` | Preview would build and verify an executable. |

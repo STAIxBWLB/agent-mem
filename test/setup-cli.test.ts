@@ -70,6 +70,34 @@ test("#1079 hook-runtime --list previews without writes and refuses incompatible
   expect(snapshot(f.root)).toEqual(before);
 });
 
+test("#1079 hook-runtime --list resolves a HOME alias and refuses a linked cache", async () => {
+  const f = fixture(), home = join(f.root, "home-alias"), cache = join(f.home, ".amem-hooks");
+  const context = { ...f.context, env: { ...f.env, HOME: home } };
+  symlinkSync(f.home, home);
+  mkdirSync(cache, { mode: 0o700 });
+  put(join(cache, "staging"), "");
+  const args = ["setup", "hook-runtime", "--list", "--json"];
+  const before = snapshot(f.home);
+  expect(JSON.parse(await runCli(args, context))).toMatchObject({
+    inspected: 1, issues: [], counts: { "unknown-entry": 1 },
+  });
+  const linkedHome = join(f.root, "linked-home");
+  mkdirSync(linkedHome);
+  symlinkSync(cache, join(linkedHome, ".amem-hooks"));
+  const linkedContext = { ...f.context, env: { ...f.env, HOME: linkedHome } };
+  expect(JSON.parse(await runCli(args, linkedContext))).toMatchObject({
+    inspected: 0, complete: false, issues: ["cache-unavailable"],
+  });
+  const danglingHome = join(f.root, "dangling-home");
+  symlinkSync(join(f.root, "missing"), danglingHome);
+  const danglingContext = { ...f.context, env: { ...f.env, HOME: danglingHome } };
+  expect(JSON.parse(await runCli(args, danglingContext))).toMatchObject({
+    inspected: 0, complete: false, issues: ["home-unavailable"],
+  });
+  expect(snapshot(f.home)).toEqual(before);
+  expect(f.calls()).toEqual([]);
+});
+
 test("#1076 host preview includes the local runtime status in JSON without changing wiring", () => {
   const f = fixture(), before = snapshot(f.root);
   const result = Bun.spawnSync([process.execPath, "--smol", fileURLToPath(new URL("../bin/amem.js", import.meta.url)), "setup", "claude", "--json"], {

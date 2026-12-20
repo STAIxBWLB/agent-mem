@@ -75,7 +75,7 @@ Undo removes the requesting target's registration from this cache. It removes th
 
 Each physical install path has its own directory under `$HOME/.amem-hooks/<install-root-hash>/`. Changing paths can leave another 65-95 MB executable behind on each upgrade. Setup never removes another installation's image. Before removing an old installation, run undo for its registered targets from that installation if you also want to remove those registrations. For a plugin-only build, use `bun --smol bin/amem.js setup hook-runtime --undo` there. Once that installation is gone, the new one cannot retire its image.
 
-`amem setup hook-runtime --list` inspects up to 64 immediate cache entries and reports counts and fixed reasons. The preview is read-only and reports no package paths or file names. An extra entry, a failed check or unverified registrations make the result incomplete (`complete: false` in JSON). An absent install root or offline volume remains unresolved. Existing receipts record setup targets, and older launchers or plugin registrations may still refer to the cache. Use the counts for manual review.
+`amem setup hook-runtime --list` inspects up to 64 immediate cache entries and reports counts and fixed reasons. It resolves the configured HOME to the same physical directory as setup and inspects the cache without following links. The preview is read-only and reports no package paths or file names. An extra entry, a failed check or unverified registrations make the result incomplete (`complete: false` in JSON). An absent install root or offline volume remains unresolved. Existing receipts record setup targets, and older launchers or plugin registrations may still refer to the cache. Use the counts for manual review.
 
 ## MCP session attribution
 

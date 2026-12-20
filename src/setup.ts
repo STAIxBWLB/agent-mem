@@ -1224,7 +1224,13 @@ export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): Setu
 }
 
 export function listHookRuntimeCache(env: NodeJS.ProcessEnv, json: boolean) {
-  const result = previewHookRuntimeRetirement(env.HOME ?? "");
+  let home = "";
+  // Resolve the configured HOME as setup does. The scan checks descendants without following links.
+  if (env.HOME && isAbsolute(env.HOME)) {
+    try { home = realPath(env.HOME); }
+    catch { /* Report an unavailable HOME without exposing its configured path. */ }
+  }
+  const result = previewHookRuntimeRetirement(home);
   const lines = [`Compiled hook cache: ${result.inspected} entries inspected (${result.complete ? "complete" : "incomplete"}).`];
   if (!result.complete) lines.push("Manual review is needed for unresolved entries or checks.");
   for (const [reason, count] of Object.entries(result.counts)) if (count) lines.push(`  ${reason}: ${count}`);
