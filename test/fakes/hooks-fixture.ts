@@ -77,7 +77,16 @@ export function hookFixture(remote?: string) {
       for (;;) {
         try {
           const capture = new CaptureStore({ home: root, project });
-          try { return capture.rows({ project }); } finally { capture.close(); }
+          // #1091: page by id; one rows() call is the oldest 1,000 rows only.
+          try {
+            const all: ReturnType<typeof capture.rows> = [];
+            for (let sinceId: number | undefined; ;) {
+              const page = capture.rows({ project, sinceId, limit: 1000 });
+              all.push(...page);
+              if (page.length < 1000) return all;
+              sinceId = page.at(-1)!.id;
+            }
+          } finally { capture.close(); }
         } catch (error) {
           if (!/no such table: rows|lock|busy/i.test((error as Error)?.message ?? "") || performance.now() >= deadline) throw error;
           Bun.sleepSync(20);
