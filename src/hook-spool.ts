@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { CaptureAppend, CaptureInput } from "./memory/capture.ts";
 import { parseRecordLines, type ParsedRecord, type RecordDropReason } from "./hook-record.ts";
-import { captureSessionKey, CAPTURE_MAX_EXCERPT, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputLine, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
+import { captureSessionKey, CAPTURE_MAX_EXCERPT, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputFields, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions, loadAmemConfig, repoConfigRoot } from "./memory/config.ts";
@@ -748,7 +748,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const toolEvent = event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
   const contentText = typeof content === "string" ? content : JSON.stringify(content) ?? "";
   const excerpt = toolEvent
-    ? clipCaptureUtf8(toolCaptureExcerpt(toolInputLine(tool), contentText), Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT))
+    ? toolCaptureExcerpt(toolInputFields(tool), contentText, Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT))
     : contentText;
   // #173: attribution. Only a fixed-width hash of the native session id is kept, never the id or transcript path;
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.

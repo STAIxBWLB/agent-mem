@@ -204,24 +204,27 @@ export function withholdToolArguments(argumentsText: string): string {
   return changed ? JSON.stringify(holder.value) : withholdUnparsedArguments(argumentsText);
 }
 
-/** Deterministic, value-only summary of Claude tool_input. Strip private spans before clipping. */
-export function toolInputLine(input: unknown): string {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return "";
-  const fields = Object.entries(input as Record<string, unknown>)
-    .filter(([key, value]) => typeof value === "string" && !TOOL_INPUT_OMIT.has(key.toLowerCase()) && value.length > 0);
-  const byKey = new Map(fields);
-  const known = TOOL_INPUT_ORDER.filter(key => byKey.has(key));
-  const other = fields.map(([key]) => key).filter(key => !(TOOL_INPUT_ORDER as readonly string[]).includes(key)).sort();
-  const values = [...known, ...other].map(key => clipCaptureUtf8(
-    withholdAnswerCommand(stripPrivateSpans(byKey.get(key) as string)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "), TOOL_INPUT_LINE_BYTES,
-  )).filter(Boolean);
-  return clipCaptureUtf8(values.join(" | "), TOOL_INPUT_LINE_BYTES).trimEnd();
+export function toolInputFields(input: unknown): string[] {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return [];
+  const byKey = new Map(Object.entries(input).filter(([k, v]) => typeof v === "string" && !TOOL_INPUT_OMIT.has(k.toLowerCase()) && v.length > 0));
+  const out: string[] = [];
+  for (const key of [...TOOL_INPUT_ORDER.filter(k => byKey.has(k)), ...[...byKey.keys()].filter(k => !(TOOL_INPUT_ORDER as readonly string[]).includes(k)).sort()]) {
+    const value = clipCaptureUtf8(withholdAnswerCommand(stripPrivateSpans(byKey.get(key) as string)).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " "), TOOL_INPUT_LINE_BYTES);
+    if (value && !(/^(description|prompt|subject|title|summary)$/i.test(key) && out.includes(value))) out.push(value);
+  }
+  return out;
 }
 
-/** Remove private content before joining tool input and content into the persisted excerpt. */
-export function toolCaptureExcerpt(inputLine: string, content: string): string {
-  const visibleContent = stripPrivateSpans(content);
-  return inputLine ? visibleContent ? `${inputLine}\n${visibleContent}` : inputLine : visibleContent;
+const joinInput = (fields: readonly string[]) => clipCaptureUtf8(fields.join(" | "), TOOL_INPUT_LINE_BYTES).trimEnd();
+export const toolInputLine = (input: unknown): string => joinInput(toolInputFields(input));
+
+/** #1100: exact first-line echo kept once; outcome keeps 3/4 of max. */
+export function toolCaptureExcerpt(fields: readonly string[], content: string, max = 1e9): string {
+  const text = stripPrivateSpans(content), echo = (head: string) => !!text && (text === head || text.startsWith(head + "\n"));
+  let line = joinInput(fields);
+  line = !line || echo(line) ? "" : joinInput(fields.filter(f => !echo(f)));
+  if (line && text) line = clipCaptureUtf8(line, Math.max(max >> 2, max - Buffer.byteLength(text) - 1)).trimEnd();
+  return clipCaptureUtf8(line && text ? `${line}\n${text}` : line || text, max);
 }
 
 /** Pure capture shaping; no store, project lookup or filesystem operation is loaded or invoked here. */

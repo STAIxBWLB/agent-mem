@@ -2,7 +2,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { stageHookCapture } from "../src/hook-spool.ts";
-import { toolInputLine } from "../src/memory/capture-input.ts";
+import { toolCaptureExcerpt, toolInputFields, toolInputLine } from "../src/memory/capture-input.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 
 const fixtures: ReturnType<typeof hookFixture>[] = [];
@@ -103,4 +103,64 @@ test("#399: Claude capture withholds instructed/other values before durable spoo
   expect(row.value.capture.excerpt).toBe('cd /x && ahub answer qs-1 q=a --instructed [withheld] --other [withheld]\nok');
   expect(JSON.stringify(row.value)).not.toContain("person-quote-canary");
   expect(JSON.stringify(row.value)).not.toContain("free-text-canary");
+});
+
+test("#1100: an exact input echo at a line boundary is stored once with the distinct result", () => {
+  expect(toolCaptureExcerpt(["check parser"], "check parser\nfailed at line 8")).toBe("check parser\nfailed at line 8");
+  expect(toolCaptureExcerpt(["check parser"], "check parser")).toBe("check parser");
+  // One field of a multi-field input echoed: the other field stays, the echo is the searchable copy.
+  expect(toolCaptureExcerpt(["bun test a.ts", "run the suite"], "bun test a.ts\n3 pass")).toBe("run the suite\nbun test a.ts\n3 pass");
+});
+
+test("#1100: near matches, changed arguments and echoes elsewhere keep both copies", () => {
+  expect(toolCaptureExcerpt(["check parser"], "check parser2\nok")).toBe("check parser\ncheck parser2\nok");
+  expect(toolCaptureExcerpt(["check parser --fast"], "check parser\nok")).toBe("check parser --fast\ncheck parser\nok");
+  expect(toolCaptureExcerpt(["check parser"], "Check parser\nok")).toBe("check parser\nCheck parser\nok");
+  expect(toolCaptureExcerpt(["check parser"], "ok\ncheck parser")).toBe("check parser\nok\ncheck parser");
+  expect(toolCaptureExcerpt(["check parser"], "check parser exited 1")).toBe("check parser\ncheck parser exited 1");
+  // Authored repetition inside the result is never stripped.
+  expect(toolCaptureExcerpt(["cat log"], "a\na\na")).toBe("cat log\na\na\na");
+});
+
+test("#1100: only restating display roles drop an exact copy; other roles keep equal values", () => {
+  expect(toolInputFields({ command: "make", description: "make" })).toEqual(["make"]);
+  expect(toolInputFields({ command: "make", description: "make it" })).toEqual(["make", "make it"]);
+  expect(toolInputFields({ pattern: "foo", query: "foo" })).toEqual(["foo", "foo"]);
+  expect(toolInputFields({ pattern: "foo", path: "foo" })).toEqual(["foo", "foo"]);
+});
+
+test("#1100: the outcome keeps its budget before a long input and clipping is stable for Korean and emoji", () => {
+  const input = "명령".repeat(80), failure = "실패 🚨 ".repeat(40);
+  const excerpt = toolCaptureExcerpt([input], failure, 300);
+  expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(300);
+  expect(excerpt.slice(excerpt.indexOf("\n") + 1).startsWith("실패 🚨")).toBe(true);
+  expect(Buffer.byteLength(excerpt.slice(excerpt.indexOf("\n") + 1))).toBeGreaterThanOrEqual(225 - 4);
+  expect(() => new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(excerpt))).not.toThrow();
+  // Re-shaping the stored text with no input is a fixed point.
+  expect(toolCaptureExcerpt([], excerpt, 300)).toBe(excerpt);
+  const echoed = toolCaptureExcerpt(["🙂 검사"], "🙂 검사\n" + "끝".repeat(200), 100);
+  expect(echoed.startsWith("🙂 검사\n끝")).toBe(true);
+  expect(toolCaptureExcerpt([], echoed, 100)).toBe(echoed);
+});
+
+test("#1100: staged excerpts shrink on echoed input; failure, success and Pre stay distinct and the secret screen still applies", async () => {
+  const f = fixture(), options = { cwd: f.cwd, base: f.base };
+  const excerptOf = async (event: string, value: Record<string, unknown>) => {
+    const staged = await stageHookCapture(event, { cwd: f.cwd, hook_event_name: event, tool_name: "Bash", ...value }, options);
+    return staged ? pending(f).find(row => row.name === staged.name)!.value.capture.excerpt : undefined;
+  };
+  const command = "bun test test/parser.test.ts --bail", output = `${command}\n` + "(pass) parser case\n".repeat(30) + "1 fail at line 8";
+  const before = Buffer.byteLength(`${command}\n${output}`);
+  const ok = await excerptOf("PostToolUse", { tool_input: { command, description: command }, tool_response: output });
+  expect(ok).toBe(output);
+  expect(Buffer.byteLength(ok!)).toBeLessThan(before);
+  const pre = await excerptOf("PreToolUse", { tool_input: { command } });
+  expect(pre).toBe(command);
+  const failed = await excerptOf("PostToolUseFailure", { tool_input: { command }, error: `${command}\nexit 1` });
+  expect(failed).toBe(`${command}\nexit 1`);
+  // Interleaved calls never borrow another call's input.
+  const other = await excerptOf("PostToolUse", { tool_input: { command: "git status" }, tool_response: `${command}\nunrelated` });
+  expect(other).toBe(`git status\n${command}\nunrelated`);
+  const secret = await excerptOf("PostToolUse", { tool_input: { command: "echo AKIAABCDEFGHIJKLMNOP" }, tool_response: "echo AKIAABCDEFGHIJKLMNOP\nAKIAABCDEFGHIJKLMNOP" });
+  expect(secret === undefined || !secret.includes("AKIA")).toBe(true);
 });

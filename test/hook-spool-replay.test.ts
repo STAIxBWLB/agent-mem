@@ -464,3 +464,21 @@ for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a
     expect(JSON.stringify(cache?.rows)).toContain("replayed summary marker");
   } finally { store.close(); }
 });
+
+test("#1100: an echoed tool call is staged once and replays idempotently; a legacy duplicated excerpt replays byte-identical", async () => {
+  const f = fixture(); await f.seed();
+  const command = "bun run check-1100";
+  await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command }, tool_response: `${command}\nfailed at line 8` }, { cwd: f.cwd, base: f.base });
+  // The shape an older writer staged: input prepended to an output that echoed it. Replay must not reshape it.
+  const legacy = `${command}-legacy\n${command}-legacy\nok`;
+  await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: {}, tool_response: legacy }, { cwd: f.cwd, base: f.base });
+  const plan = await planHookSpoolReplay({ base: f.base });
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 2, retired: 2 });
+  const excerpts = f.rows().map(row => row.excerpt);
+  expect(excerpts).toContain(`${command}\nfailed at line 8`);
+  expect(excerpts).toContain(legacy);
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 0 });
+  expect(f.rows().filter(row => row.excerpt.includes(command))).toHaveLength(2);
+  // The FTS body is the excerpt itself, so the single kept copy keeps input and outcome searchable.
+  expect(excerpts.filter(text => text.includes(command) && text.includes("failed at line 8"))).toHaveLength(1);
+});

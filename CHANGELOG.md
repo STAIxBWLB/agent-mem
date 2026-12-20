@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Changed
+
+- Hook tool captures store an exact input echo once. When a tool's output repeats its input on a complete line, the excerpt keeps that copy and the distinct result or failure. Near matches, changed arguments and repeated output lines stay as they were. Under a byte cap the outcome keeps its space before a long input, and clipping stays on UTF-8 boundaries. Every screen still applies, and older spool records replay unchanged. Refs #1100.
+
 ## 0.64.1
 
 `v0.64.0` was tagged but never published because the release gate had a flaky SessionStart warm-up check. This release includes its changes.
