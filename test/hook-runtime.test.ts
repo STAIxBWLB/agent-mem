@@ -356,3 +356,33 @@ cp.execFile = function(file, args, ...rest) {
     expect(await Bun.file(started).text()).toBe("unexpected");
   } finally { f.close(); }
 });
+
+// #1093: the seeded warmups (-3..-1) warm the caches and are never compared, as in measure-hook-aot.ts. Warm runs stay strict.
+test("#1093 seeded warmups are not compared, every warm run is", async () => {
+  const { seededDifference } = await import("../scripts/check-hook-runtime.ts");
+  const seed = comparableRow({ project: "project@<hex8>", paths: [], agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture", tool: null, status: null });
+  const reference: CallResult = { arm: "jit", event: "SessionStart", run: -2, exit: 0, signal: null, wallMs: 104.9, rssMB: 34.3, handlerMs: 92.7,
+    stdoutBytes: 861, home: ["hook-project", "machine.json", "projects", "roots.jsonl"], rows: [seed], ownRow: "none", spoolAfter: 1,
+    metric: '[["recapShown",0],["recapSkip","off"]]', outcome: "complete", transpilerFiles: 2,
+    masked: { stdout: JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "p3-work-marker" } }), stderr: "" } };
+  const failOpen: CallResult = { ...reference, arm: "compiled", hookRuntime: "parent", wallMs: 134.4, rssMB: 26.6, handlerMs: 122.65,
+    stdoutBytes: 0, home: ["machine.json", "projects"], masked: { stdout: "", stderr: "" } };
+  for (const run of [-1, -2, -3]) expect(seededDifference("SessionStart", run, { ...reference, run }, { ...failOpen, run })).toBeUndefined();
+  for (const run of [0, 1, 2]) expect(seededDifference("SessionStart", run, { ...reference, run }, { ...failOpen, run })).toBe(`seeded SessionStart ${run}`);
+});
+
+// #1093: a JIT host reference whose work section hit its deadline is retaken once, then compared strictly.
+test("#1093 a deadline-exhausted host reference is retaken once and never excused", async () => {
+  const { hostReference } = await import("../scripts/check-hook-runtime.ts");
+  const exhausted = { view: { stdout: "coverage work=unavailable. work: deadline exhausted; use amem_work_state_read." }, id: 1 };
+  const fresh = { view: { stdout: "coverage work=complete." }, id: 2 };
+  let retakes = 0;
+  expect(await hostReference(exhausted, async () => { retakes++; return fresh; })).toBe(fresh);
+  expect(retakes).toBe(1);
+  // A second deadline is returned as is, so the strict comparison reports it.
+  const again = { ...exhausted, id: 3 };
+  expect(await hostReference(exhausted, async () => { retakes++; return again; })).toBe(again);
+  expect(retakes).toBe(2);
+  expect(await hostReference(fresh, async () => { retakes++; return again; })).toBe(fresh);
+  expect(retakes).toBe(2);
+});

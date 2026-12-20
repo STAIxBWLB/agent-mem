@@ -297,6 +297,16 @@ function difference(details: object, side: string, reason: string, excepted: boo
   return !excepted;
 }
 
+// #1093: the warmups (-3..-1) fill the caches and are never compared, as in measure-hook-aot.ts.
+// A cold call may fail open at the handler deadline by contract. Every warm run is compared strictly.
+export function seededDifference(event: string, run: number, reference: CallResult, candidate: CallResult): string | undefined {
+  if (run < 0) return;
+  const verdict = compareCalls([reference], [candidate]);
+  const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
+  if ((side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) ||
+      (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
+}
+
 async function seeded(root: string, jitHome: string, home: string): Promise<string[]> {
   const native = arm(root, "compiled"), jit = arm(root, "jit");
   const attempts = await seededPreToolUse(native, home);
@@ -318,10 +328,9 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
     for (const [i, run] of [-1, -2, -3, 0, 1, 2].entries()) {
       const candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
       const reference = await take(jit, event, run, jitHome);
-      const verdict = compareCalls([reference], [candidate]);
       const check = () => {
-        const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
-        if ((side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) || (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) errors.push("seeded " + event + " " + run);
+        const error = seededDifference(event, run, reference, candidate);
+        if (error) errors.push(error);
       };
       if (abandoned(reference.metric) || abandoned(candidate.metric)) comparisonsAtEnd.push(check);
       else check();
@@ -430,6 +439,13 @@ export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
   return JSON.stringify(normalize(candidate, reference)) === JSON.stringify(normalize(reference, candidate));
 }
 
+// #1093: a JIT reference whose work section exhausted its deadline is retaken once. The retake is compared strictly.
+export async function hostReference<T extends { view: { stdout: string } }>(first: T, retake: () => Promise<T>): Promise<T> {
+  if (!first.view.stdout.includes("work: deadline exhausted")) return first;
+  log("host-reference-retake", { reason: "reference-deadline" });
+  return retake();
+}
+
 // Cover the remaining host transports without installing any real client configuration.
 async function hostMatrix(root: string, home: string, jitHome: string): Promise<string[]> {
   const problems: string[] = [];
@@ -508,7 +524,10 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
     const compiled = await take(home), jit = await take(jitHome);
     const check = async () => {
       const candidate = compiled.observed ?? await compiled.complete!();
-      const reference = jit.observed ?? await jit.complete!();
+      const reference = await hostReference(jit.observed ?? await jit.complete!(), async () => {
+        const retake = await take(jitHome);
+        return retake.observed ?? await retake.complete!();
+      });
       const view = candidate.view;
       const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
         view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
