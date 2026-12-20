@@ -89,11 +89,12 @@ test("with room to spare the split gives every shard at least what it uses and g
   expect(rows.find(row => row.key === "a")!.capMb).toBeGreaterThan(rows.find(row => row.key === "b")!.capMb);
 });
 
-test("retention follows activity: a cold shard keeps a shorter window, an active one a longer one, within bounds", () => {
+test("retention follows activity within the short-term windows (#1104): an active shard gets the 45-day ceiling, a cold one only its idle floor", () => {
   const rows = split([shard("active", 50, 3, 0), shard("cold", 50, 0, 200)], 1000);
   const active = rows.find(row => row.key === "active")!, cold = rows.find(row => row.key === "cold")!;
-  expect(active.retentionDays).toBeGreaterThan(cold.retentionDays);
-  for (const row of rows) { expect(row.retentionDays).toBeGreaterThanOrEqual(30); expect(row.retentionDays).toBeLessThanOrEqual(365); }
+  expect(active.retentionDays).toBe(45);
+  expect(cold.retentionDays).toBe(200 + 37);                                       // the idle floor, never a window that empties it
+  for (const row of rows) expect(row.retentionDays).toBeGreaterThanOrEqual(37);   // the candidate lifecycle (#368) stays inside the window
 });
 
 test("the split is deterministic and independent of input order, and an empty or all-zero input is well defined", () => {

@@ -275,7 +275,8 @@ test("claude-mem capture import follows capture cap and retention on every appen
   f.addObservation("old/app", "retention-expired", CAPTURE_NOW - 3 * CAPTURE_DAY);
   for (let index = 0; index < 8; index++) f.addObservation("old/app", `recent-${index}-${"x".repeat(1400)}`);
   f.db.close(); writeFileSync(join(f.base, "capture-config.json"), JSON.stringify({ cap_mb: 0.004, retention_days: 1 }), { mode: 0o600 });
-  expect(await importClaudeMemCapture(f.opts)).toMatchObject({ read: 9, added: 9 });
+  // #1104: a row older than the tool window (here bounded by the 1-day retention) is not read at all.
+  expect(await importClaudeMemCapture(f.opts)).toMatchObject({ read: 8, added: 8 });
   const store = f.openCapture();
   try {
     const rows = store.rows(), stats = store.stats();

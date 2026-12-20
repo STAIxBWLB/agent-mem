@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -120,6 +121,7 @@ test("store keeps the legacy curated position when the conversational weight wou
 test("a current tool row beats aged Stop rows in the same session in capture and store search", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-recency-session-")); roots.push(root);
   const base = join(root, "memory"), oldAt = new Date(now - 60 * 86400_000).toISOString(), session = "9".repeat(16);
+  writeToolRetentionFile(join(base, "capture-config.json"), 90); // #1104: aged Stop rows stay inside the tool window
   const capture = new CaptureStore({ memoryDir: base, project, now: () => now, retentionDays: 90 });
   const dir = capture.dir;
   let current: number;

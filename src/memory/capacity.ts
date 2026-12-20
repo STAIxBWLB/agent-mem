@@ -147,7 +147,8 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
     const base = Math.max(1, Math.ceil(useMb)), need = Math.max(base, Math.ceil(useMb + growthMb * SPLIT_HORIZON_DAYS * activity));
     const windowDays = Math.round(SPLIT_RETENTION_FLOOR_DAYS + (RETENTION_CEILING_DAYS - SPLIT_RETENTION_FLOOR_DAYS) * activity);
     // A shard with no capture time holds no row to protect; the idle floor applies to a known last capture only.
-    const retentionDays = Math.min(RETENTION_CEILING_DAYS, Math.max(windowDays, known ? Math.ceil(days) + SPLIT_RETENTION_FLOOR_DAYS : 0));
+    // The idle floor stays above the ceiling: a split never empties a quiet project (#15 D7), whatever the short-term windows.
+    const retentionDays = Math.max(windowDays, known ? Math.ceil(days) + SPLIT_RETENTION_FLOOR_DAYS : 0);
     return { key: shard.key, useMb, activity, weight, base, need, retentionDays, cap: 1 };
   });
   const totalNeed = rows.reduce((sum, row) => sum + row.need, 0), totalBase = rows.reduce((sum, row) => sum + row.base, 0);
@@ -248,38 +249,38 @@ export function capacityReport(opts: {
   // The single proposal below is one shard's bounds (the home default). #15 T5 (D7): `split` shares the machine-wide budget across the shards, so a
   // home with N shards no longer holds N x cap once `amem capacity apply --split --confirm` writes it.
   const budgetBytes = diskShare * disk.freeBytes;
-  // #1104: the proposal is the short-term windows, cut further only when the disk share or a performance budget binds.
-  // The cap is projected over the tool window, where nearly all bytes live, and never exceeds the disk-share bound.
-  const currentToolRetentionDays = Math.min(readToolRetentionFile(join(base, "capture-config.json")) ?? CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, current.retentionDays);
-  const diskShareCap = Math.max(1, Math.floor(budgetBytes / MB));
-  let toolRetentionDays = CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
-  let retentionDays = RETENTION_CEILING_DAYS;
+  // Growth (owner decision 2026-10-17, item 2): propose the largest cap and retention that fit the disk share, above the current values when there is room.
+  // #1104: the retention ceiling is the short-term authored window. A person's own setting above it is flagged, never proposed down for the ceiling alone.
+  const retentionCeiling = Math.max(RETENTION_CEILING_DAYS, current.retentionDays);
+  const configuredTool = readToolRetentionFile(join(base, "capture-config.json")) ?? CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  const currentToolRetentionDays = Math.min(configuredTool, current.retentionDays);
+  let capMb = Math.max(1, Math.floor(budgetBytes / MB));
+  let retentionDays = retentionCeiling;
   const binding: string[] = [];
   const reasons: CapacityReport["proposal"]["reasons"] = { disk: [], performance: [], performanceOnlyCuts: [] };
-  if (current.retentionDays > RETENTION_CEILING_DAYS || currentToolRetentionDays > CAPTURE_DEFAULT_TOOL_RETENTION_DAYS) {
-    reasons.disk.push("retention-above-short-term-window");
-    binding.push(`retention above short-term window: ${currentToolRetentionDays} days for tool events and ${current.retentionDays} for authored rows exceed ${CAPTURE_DEFAULT_TOOL_RETENTION_DAYS} and ${RETENTION_CEILING_DAYS}`);
-  }
   const fitDays = bytesPerDay > 0 ? Math.floor(budgetBytes / bytesPerDay) : Infinity;
-  if (fitDays < toolRetentionDays) {
-    toolRetentionDays = Math.max(1, fitDays);
+  if (fitDays < retentionCeiling) {
+    retentionDays = Math.max(1, fitDays);
     reasons.disk.push("disk-share-retention");
-    binding.push("disk-share retention: steady-state capture at the current growth fills the disk-share bound within the tool window");
+    binding.push("disk-share retention: steady-state capture at the current growth fills the disk-share bound");
   } else {
     reasons.disk.push("retention-ceiling");
-    binding.push(`short-term window: ${toolRetentionDays} days for tool events and ${retentionDays} for authored rows fit the disk share`);
+    binding.push(`retention ceiling: ${retentionCeiling} days fit the disk share, so the ceiling stops growth`);
   }
-  let capMb = bytesPerDay > 0 ? Math.min(diskShareCap, Math.max(Math.min(diskShareCap, CAPTURE_DEFAULT_CAP_MB), Math.ceil(2 * bytesPerDay * toolRetentionDays / MB))) : diskShareCap;
   reasons.disk.push("disk-share-cap");
-  binding.push("disk-share cap: the cap covers twice the growth over the tool window, within the disk-share bound");
+  binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
+  if (current.retentionDays > RETENTION_CEILING_DAYS || currentToolRetentionDays > CAPTURE_DEFAULT_TOOL_RETENTION_DAYS) {
+    reasons.disk.push("retention-above-short-term-window");
+    binding.push(`above the short-term windows: ${currentToolRetentionDays} days for tool events and ${current.retentionDays} for authored rows (defaults ${CAPTURE_DEFAULT_TOOL_RETENTION_DAYS} and ${RETENTION_CEILING_DAYS})`);
+  }
   if (metrics.searchRssMB !== null && metrics.searchRssMB > LIVE_MCP_SEARCH_RSS_MB) {
-    // Tool rows carry the search volume; the authored window stays above the candidate lifecycle.
-    const reducedDays = Math.max(1, Math.floor(toolRetentionDays / 2));
-    if (toolRetentionDays >= currentToolRetentionDays && reducedDays < currentToolRetentionDays) reasons.performanceOnlyCuts.push("retention");
-    toolRetentionDays = reducedDays;
+    const reducedDays = Math.max(1, Math.floor(retentionDays / 2));
+    if (retentionDays >= current.retentionDays && reducedDays < current.retentionDays) reasons.performanceOnlyCuts.push("retention");
+    retentionDays = reducedDays;
     reasons.performance.push("r3-search-rss");
     binding.push(`R3 search RSS: measured MCP search process peak exceeds ${LIVE_MCP_SEARCH_RSS_MB} MB`);
   }
+  const toolRetentionDays = Math.min(configuredTool, retentionDays);
   if ((metrics.hookRssMB !== null && metrics.hookRssMB > 100) || (metrics.hookP95Ms !== null && metrics.hookP95Ms > 150)) {
     const reducedCap = Math.max(1, Math.floor(capMb / 2));
     if (capMb >= current.capMb && reducedCap < current.capMb) reasons.performanceOnlyCuts.push("cap");

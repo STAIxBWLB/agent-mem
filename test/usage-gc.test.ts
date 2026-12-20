@@ -13,6 +13,7 @@ import { PURGE_INTENT_FILE } from "../src/memory/purge-intent.ts";
 import { collectRetiredIndexes, planRetiredIndexes, retiredIndexEligible } from "../src/memory/retired-indexes.ts";
 import { gcText } from "../src/memory/gc-text.ts";
 import { planGc, runGc } from "../src/memory/gc.ts";
+import { writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { usageReport, usageText } from "../src/memory/usage.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { runCli } from "../src/cli.ts";
@@ -28,6 +29,7 @@ function home(): { dir: string; base: string } {
   return { dir, base: join(dir, "memory") };
 }
 function fill(dir: string, project: string, rows: { daysAgo: number; excerpt?: string }[], config?: { capMb?: number; retentionDays?: number }): void {
+  writeToolRetentionFile(join(dir, "memory", "capture-config.json"), 100_000); // #1104: appends keep every row; gc applies the windows under test
   const store = new CaptureStore({ home: dir, project, now: () => NOW, retentionDays: 100_000, capMb: 100_000 });
   for (const [i, r] of rows.entries()) store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: r.excerpt ?? `row ${i} ${"x".repeat(200)}`, at: new Date(NOW - r.daysAgo * DAY).toISOString() });
   const machineDir = store.dir; store.close();

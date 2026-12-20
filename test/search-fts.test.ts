@@ -257,7 +257,7 @@ test("#165 a host's capture retention override reaches search", () => {
   if (!fts5Available()) return;
   const dir = home(), at = Date.parse("2026-06-01T00:00:00.000Z");
   const capture = new CaptureStore({ home: dir, project, now: () => at, retentionDays: 365 });
-  capture.append({ project, agent: "codex", event: "Stop", excerpt: "override window excerpt" }); capture.close();
+  capture.append({ project, agent: "codex", event: "Compact", excerpt: "override window excerpt" }); capture.close(); // #1104: an authored row, so the authored window applies
   const s = store(dir, () => at + 100 * 24 * 3600_000);
   expect(s.search("override window", { project }).hits.some((h) => h.capture)).toBe(false);
   expect(s.search("override window", { project, captureRetentionDays: 365 }).hits.some((h) => h.capture?.excerpt === "override window excerpt")).toBe(true);
