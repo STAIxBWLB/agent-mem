@@ -836,7 +836,7 @@ test("Codex P2 (plugin.ts:338): a gc preview of a shard over its cap names the r
   expect(trimmed).toBeGreaterThan(0);
   expect(trimmed).toBeLessThan(1000);
   expect(preview.changes[0]).toMatchObject({ op: "delete" });
-  expect(preview.preview[0]).toContain(`${trimmed} oldest unexpired row(s) over the 1 MB cap`);
+  expect(preview.preview[0]).toContain(`${trimmed} oldest remaining row(s) over the 1 MB cap`);
   expect(preview.warnings?.[0]).toContain("whole batches of 256");
   expect(tree(f.base)).toEqual(before);
 });

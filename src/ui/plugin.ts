@@ -384,12 +384,12 @@ export const plugin = {
       if (!existsSync(base)) return { ok: false, error: "no memory home yet" };
       switch (input.action) {
         case "gc": {
-          // gc both expires rows and trims the oldest unexpired rows of a shard over its cap: the preview names both.
+          // gc both expires rows and trims the oldest remaining rows of a shard over its cap: the preview names both.
           const plan = planGc(base), acting = plan.filter(s => s.expiredRows > 0 || s.trimRows > 0);
           const blocked = gate(input, sha(plan), { verb: "Evict capture rows",
-            preview: acting.length ? acting.map(s => `${s.key}: ${s.expiredRows} expired row(s)${s.trimRows ? `, ${s.trimRows} oldest unexpired row(s) over the ${s.capMb} MB cap` : ""}`) : ["nothing to evict"],
+            preview: acting.length ? acting.map(s => `${s.key}: ${s.expiredRows} expired row(s)${s.trimRows ? `, ${s.trimRows} oldest remaining row(s) over the ${s.capMb} MB cap` : ""}`) : ["nothing to evict"],
             changes: acting.map(s => ({ op: "delete", target: `capture rows of ${s.key}`, note: [s.expiredRows ? `${s.expiredRows} expired` : "", s.trimRows ? `${s.trimRows} trimmed to fit ${s.capMb} MB` : ""].filter(Boolean).join(", ") })),
-            ...(acting.some(s => s.trimRows) ? { warnings: ["Trimming removes unexpired capture rows, oldest first, in whole batches of 256; one run may stop before the shard fits."] } : {}) });
+            ...(acting.some(s => s.trimRows) ? { warnings: ["Trimming removes the oldest capture rows left after age eviction, in whole batches of 256. One run may stop before the shard fits."] } : {}) });
           return blocked ?? { ok: true, message: gcText(runGc(base)).split("\n").slice(0, 3).join("; ") };
         }
         case "capacity_apply": {

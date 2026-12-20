@@ -2025,7 +2025,9 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "capture") {
     const action = parsed.path[1];
     if (action === "offload") {
-      const { confirmCaptureOffload, previewCaptureOffload } = await import("./memory/capture-offload.ts");
+      const { CaptureOffloadConflict, confirmCaptureOffload, previewCaptureOffload } = await import("./memory/capture-offload.ts");
+      const { CaptureMaintenanceRefusal } = await import("./memory/capture-prune.ts");
+      const { captureMaintenanceText } = await import("./memory/capture-prune-text.ts");
       const to = options["--to"], project = options["--project"], fingerprint = options["--confirm"];
       if (typeof to !== "string") throw new CommandUsageError("amem capture offload needs --to <dir> outside the memory home.");
       if (options["--all"] === true && project !== undefined)
@@ -2035,18 +2037,31 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       const request = { to: resolve(policyCwd, to), policy: policyOf(),
         ...(options["--all"] === true ? {} : { project: typeof project === "string" ? project : boundProject() }) };
       if (actor === "agent") administrative({ command: parsed.path, arguments: args });
-      const preview = actor === "agent" || fingerprint === undefined
-        ? administrative(await previewCaptureOffload(memoryHome(), request)) : undefined;
-      const receipt = fingerprint === undefined ? preview! : await confirmCaptureOffload(memoryHome(), request, fingerprint);
-      const json = JSON.stringify(receipt, null, 2);
-      if (options["--json"]) return fingerprint === undefined ? json : screenedReceipt(json, json);
-      const rows = receipt.shards.reduce((count, shard) => count + shard.rows, 0);
-      const withheld = receipt.shards.reduce((count, shard) => count + shard.withheld, 0);
-      const text = [receipt.preview ? "Preview of capture offload" : "Capture offload complete", receipt.target,
-        ...receipt.shards.flatMap(shard => [`${shard.project}  ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes, ${shard.withheld} withheld`,
-          ...(shard.archiveFile ? [`  ${shard.archiveFile}`] : [])]),
-        `${rows} rows, ${withheld} withheld`, ...(receipt.preview ? [`Repeat with --confirm ${receipt.fingerprint}`] : receipt.manifest ? [receipt.manifest] : [])].join("\n");
-      return receipt.preview ? screenedReadPair(json, text) : screenedReceipt(json, text);
+      try {
+        const preview = actor === "agent" || fingerprint === undefined
+          ? administrative(await previewCaptureOffload(memoryHome(), request)) : undefined;
+        const receipt = fingerprint === undefined ? preview! : await confirmCaptureOffload(memoryHome(), request, fingerprint);
+        const json = JSON.stringify(receipt, null, 2);
+        if (options["--json"]) return fingerprint === undefined ? json : screenedReceipt(json, json);
+        const rows = receipt.shards.reduce((count, shard) => count + shard.rows, 0);
+        const withheld = receipt.shards.reduce((count, shard) => count + shard.withheld, 0);
+        const text = [receipt.preview ? "Preview of capture offload" : "Capture offload complete", receipt.target,
+          ...receipt.shards.flatMap(shard => [`${shard.project}  ${shard.rows} rows, ${shard.excerptBytes} excerpt bytes, ${shard.withheld} withheld`,
+            ...(shard.archiveFile ? [`  ${shard.archiveFile}`] : [])]),
+          `${rows} rows, ${withheld} withheld`, ...(receipt.preview ? [`Repeat with --confirm ${receipt.fingerprint}`] : receipt.manifest ? [receipt.manifest] : [])].join("\n");
+        return receipt.preview ? screenedReadPair(json, text) : screenedReceipt(json, text);
+      } catch (error) {
+        if (error instanceof CaptureMaintenanceRefusal) {
+          context.onExitCode?.(EXIT.fail);
+          const message = captureMaintenanceText({ reason: error.reason });
+          return options["--json"] ? JSON.stringify({ reason: error.reason, message }) : message;
+        }
+        if (!(error instanceof CaptureOffloadConflict)) throw error;
+        context.onExitCode?.(EXIT.fail);
+        const file = actor === "agent" ? undefined : singleLine(error.file);
+        return options["--json"] ? JSON.stringify({ reason: "conflict", message: error.message, file })
+          : file === undefined ? error.message : error.message + "\n" + file;
+      }
     }
     if (action === "prune" || action === "compact") {
       const { CAPTURE_PRUNE_CLASSES, CaptureMaintenanceRefusal, confirmCaptureMaintenance, previewCaptureMaintenance } = await import("./memory/capture-prune.ts");

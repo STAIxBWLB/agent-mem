@@ -1,11 +1,11 @@
 import { constants as sqlite, Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CaptureStore, captureOffloadHold } from "./capture.ts";
 import { ADVANCE_CAPTURE_OFFLOAD, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, captureMetaCount } from "./capture-internal.ts";
-import { captureMaintenanceVersion, localCaptureMaintenanceShards } from "./capture-prune.ts";
+import { CaptureMaintenanceRefusal, captureMaintenanceVersion, localCaptureMaintenanceShards } from "./capture-prune.ts";
 import { amemReaderVersion, assertFormatFloor } from "./formats.ts";
 import { fsyncDirectory } from "./generation.ts";
 import { projectState } from "./lifecycle.ts";
@@ -33,7 +33,11 @@ export const captureOffloadHooks: { link?: typeof linkSync; afterArchivePublishe
 
 const changed = () => new Error("Capture or its destination changed. Preview amem capture offload again.");
 const targetError = () => new Error("Capture offload needs a directory outside the memory home. Choose a local directory with amem capture offload --to.");
-const conflict = () => new Error("An existing archive file does not match the pending capture range. Keep the archive and reconcile the named file with its manifest before previewing amem capture offload again.");
+export class CaptureOffloadConflict extends Error {
+  constructor(readonly file: string) {
+    super("An existing archive file does not match the pending capture range. Keep the archive and reconcile the file with its manifest before previewing amem capture offload again.");
+  }
+}
 
 function destination(base: string, option: string): { path: string; stamp: string } {
   if (!option.trim()) throw targetError();
@@ -140,7 +144,7 @@ function publish(temp: string, final: string, temporaries: Set<string>) {
   try { (captureOffloadHooks.link ?? linkSync)(temp, final); }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === "EEXIST") throw conflict();
+    if (code === "EEXIST") throw new CaptureOffloadConflict(final);
     if (code && ["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EPERM"].includes(code))
       throw new Error("The archive filesystem refused a hard link. Use amem capture offload --to on a local filesystem that supports hard links.");
     throw error;
@@ -150,35 +154,39 @@ function publish(temp: string, final: string, temporaries: Set<string>) {
   fsyncDirectory(dirname(final));
 }
 
-function overlappingRange(dir: string, first: number, through: number, exact: string): boolean {
-  return readdirSync(dir).some(name => {
+function overlappingRange(dir: string, first: number, through: number, exact: string): string | undefined {
+  return readdirSync(dir).find(name => {
     if (name === exact) return false;
     const match = /^(\d+)-(\d+)\.jsonl$/.exec(name);
     return match && Number(match[1]) <= through && Number(match[2]) >= first;
   });
 }
 
-/** Recovery reads only the bytes needed to verify a pending file before moving the watermark. */
-function matchesPublished(path: string, bytes: number, digest: string): boolean {
+function fileStamp(stat: BigIntStats | undefined): string | undefined {
+  if (stat?.isFile()) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+}
+
+/** Hash outside the writer lock. The returned identity binds the verified bytes for the locked recheck. */
+function matchesPublished(path: string, bytes: number, digest: string): string | undefined {
   const existing = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-  if (!existing) return false;
-  if (!existing.isFile() || existing.size !== BigInt(bytes)) throw conflict();
+  if (!existing) return undefined;
+  if (!existing.isFile() || existing.size !== BigInt(bytes)) throw new CaptureOffloadConflict(path);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
-    if (before.ino !== existing.ino || before.dev !== existing.dev || before.size !== existing.size) throw conflict();
+    if (before.ino !== existing.ino || before.dev !== existing.dev || before.size !== existing.size) throw new CaptureOffloadConflict(path);
     const hash = createHash("sha256"), chunk = Buffer.allocUnsafe(64 * 1024);
     for (let offset = 0; offset < bytes;) {
       const read = readSync(fd, chunk, 0, Math.min(chunk.length, bytes - offset), offset);
-      if (!read) throw conflict();
+      if (!read) throw new CaptureOffloadConflict(path);
       hash.update(chunk.subarray(0, read));
       offset += read;
     }
     const after = fstatSync(fd, { bigint: true });
     const named = lstatSync(path, { throwIfNoEntry: false, bigint: true });
     if (hash.digest("hex") !== digest || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
-      || named?.ino !== before.ino || named.dev !== before.dev || named.ctimeNs !== before.ctimeNs) throw conflict();
-    return true;
+      || named?.ino !== before.ino || named.dev !== before.dev || named.ctimeNs !== before.ctimeNs) throw new CaptureOffloadConflict(path);
+    return fileStamp(before);
   } finally { closeSync(fd); }
 }
 
@@ -194,6 +202,25 @@ async function stageShard(shard: ShardPlan, temp: { path: string; fd: number }, 
   } finally { closeSync(temp.fd); }
 }
 
+function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typeof projectExportScreen>, action: (db: Database) => void): void {
+  try {
+    const writer = new Database(shard.file, WRITE);
+    try {
+      writer.run("PRAGMA busy_timeout = 0");
+      writer.transaction(() => {
+        assertFormatFloor(base, "capture");
+        screen.assertCurrent();
+        if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
+        action(writer);
+      }).immediate();
+    } finally { writer.close(); }
+  } catch (error) {
+    if (/^SQLITE_(BUSY|LOCKED)(_|$)/.test((error as NodeJS.ErrnoException).code ?? ""))
+      throw new CaptureMaintenanceRefusal("busy");
+    throw error;
+  }
+}
+
 /** CLI callers supply the fingerprint from a write-free preview. */
 export async function confirmCaptureOffload(base: string, request: CaptureOffloadRequest, fingerprint: string): Promise<CaptureOffloadResult> {
   const result = await plan(base, request);
@@ -203,7 +230,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
   if (!pending.length) return { preview: false, target, fingerprint, shards: facts };
   assertDirectory(target);
   fsyncDirectory(dirname(target));
-  const staged: { shard: ShardPlan; temporary?: string; final: string }[] = [];
+  const staged: { shard: ShardPlan; temporary?: string; verified?: string; final: string }[] = [];
   const temporaries = new Set<string>();
   try {
     for (const shard of pending) {
@@ -214,9 +241,11 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       assertDirectory(dir);
       fsyncDirectory(target);
       fsyncDirectory(dirname(dir));
-      if (overlappingRange(dir, first, through, basename(final))) throw conflict();
-      if (matchesPublished(final, shard.facts.bytes, shard.facts.sha256)) {
-        staged.push({ shard, final });
+      const overlap = overlappingRange(dir, first, through, basename(final));
+      if (overlap) throw new CaptureOffloadConflict(join(dir, overlap));
+      const verified = matchesPublished(final, shard.facts.bytes, shard.facts.sha256);
+      if (verified) {
+        staged.push({ shard, final, verified });
         continue;
       }
       const temp = newTemporary(dir);
@@ -224,7 +253,21 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       staged.push({ shard, temporary: temp.path, final });
       await stageShard(shard, temp, result.screen);
     }
-    for (const { shard } of staged) if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
+    for (const { shard, temporary, verified, final } of staged) {
+      withCurrentShard(shard, result.base, result.screen, () => {
+        if (temporary) publish(temporary, final, temporaries);
+        else {
+          if (fileStamp(lstatSync(final, { bigint: true, throwIfNoEntry: false })) !== verified) throw new CaptureOffloadConflict(final);
+          fsyncDirectory(dirname(final));
+        }
+        captureOffloadHooks.afterArchivePublished?.();
+      });
+    }
+    const published = staged.map(({ shard, final }) => {
+      const stamp = matchesPublished(final, shard.facts.bytes, shard.facts.sha256);
+      if (!stamp) throw new CaptureOffloadConflict(final);
+      return { shard, final, stamp };
+    });
     const manifest = join(target, "offload-" + fingerprint + ".json");
     const receipt = JSON.stringify({ schema: MANIFEST_SCHEMA, version: amemReaderVersion(),
       files: staged.map(({ shard: { facts: { archiveFile, ...fileFacts } }, final }) =>
@@ -235,24 +278,12 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       try { writeFileSync(temp.fd, receipt); fsyncSync(temp.fd); } finally { closeSync(temp.fd); }
       publish(temp.path, manifest, temporaries);
     }
-    for (const { shard, temporary, final } of staged) {
-      const writer = new Database(shard.file, WRITE);
-      try {
-        writer.run("PRAGMA busy_timeout = 0");
-        writer.transaction(() => {
-          assertFormatFloor(result.base, "capture");
-          result.screen.assertCurrent();
-          if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
-          if (temporary) publish(temporary, final, temporaries);
-          else {
-            if (!matchesPublished(final, shard.facts.bytes, shard.facts.sha256)) throw conflict();
-            fsyncDirectory(dirname(final));
-          }
-          captureOffloadHooks.afterArchivePublished?.();
-          result.screen.assertCurrent();
-          CaptureStore[ADVANCE_CAPTURE_OFFLOAD](writer, shard.watermark, shard.facts.through);
-        }).immediate();
-      } finally { writer.close(); }
+    fsyncDirectory(target);
+    for (const { shard, final, stamp } of published) {
+      withCurrentShard(shard, result.base, result.screen, writer => {
+        if (fileStamp(lstatSync(final, { bigint: true, throwIfNoEntry: false })) !== stamp) throw new CaptureOffloadConflict(final);
+        CaptureStore[ADVANCE_CAPTURE_OFFLOAD](writer, shard.watermark, shard.facts.through);
+      });
     }
     return { preview: false, target, fingerprint, manifest, shards: facts };
   } finally { for (const temporary of temporaries) unlinkSync(temporary); }

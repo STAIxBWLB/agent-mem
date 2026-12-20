@@ -3,9 +3,10 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CaptureStore, writeCaptureConfigFile } from "../src/memory/capture.ts";
 import { captureOffloadHooks, captureOffloadStatus, confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
+import { planGc, runGc } from "../src/memory/gc.ts";
 import { realPath } from "../src/memory/platform.ts";
 
 const roots: string[] = [];
@@ -145,6 +146,58 @@ test.each(["EEXIST", "ENOTSUP"])("offload refuses a hard link failure (%s) witho
   else expect(existsSync(final)).toBe(false);
 });
 
+test("a failed second shard leaves no manifest and retry reuses the first archive", async () => {
+  const { base, to, add } = fixture();
+  add("github.com/fixture/offload-first", "first fixture");
+  add("github.com/fixture/offload-second", "second fixture");
+  const request = { to };
+  const preview = await previewCaptureOffload(base, request);
+  let archives = 0;
+  captureOffloadHooks.link = (temporary, destination) => {
+    if (String(destination).endsWith(".jsonl") && ++archives === 2)
+      throw Object.assign(new Error("fixture second link failed"), { code: "ENOTSUP" });
+    linkSync(temporary, destination);
+  };
+  await expect(confirmCaptureOffload(base, request, preview.fingerprint)).rejects.toThrow("supports hard links");
+  const files = archiveFiles(to);
+  expect(files).toHaveLength(1);
+  expect(files[0]).toEndWith(".jsonl");
+  const saved = readFileSync(files[0]!, "utf8");
+  const retry = await previewCaptureOffload(base, request);
+  expect(retry.shards.map(shard => shard.rows)).toEqual([1, 1]);
+  delete captureOffloadHooks.link;
+  const result = await confirmCaptureOffload(base, request, retry.fingerprint);
+  expect(archiveFiles(to)).toHaveLength(3);
+  expect(readFileSync(files[0]!, "utf8")).toBe(saved);
+  const manifest = JSON.parse(readFileSync(result.manifest!, "utf8"));
+  expect(manifest.files).toHaveLength(2);
+  for (const file of manifest.files) expect(existsSync(join(to, file.file))).toBe(true);
+});
+
+test("GC preview counts archived expiry and includes held rows in the cap estimate", async () => {
+  const { base, to } = fixture(), project = "github.com/fixture/offload-gc";
+  mkdirSync(base);
+  const config = join(base, "capture-config.json");
+  writeFileSync(config, '{"offload_hold":true,"retention_days":1}\n');
+  const now = () => Date.parse("2026-12-20T00:00:00.000Z");
+  function add(day: number, excerpt: string) {
+    // Keep all rows until the explicitly timed GC pass.
+    const store = new CaptureStore({ memoryDir: base, project, now, retentionDays: 100 });
+    try { store.append({ project, agent: "claude", event: "PostToolUse", at: `2026-12-${day}T00:00:00.000Z`, excerpt }); }
+    finally { store.close(); }
+  }
+  add(10, "archive before GC");
+  const request = { to, project };
+  await confirmCaptureOffload(base, request, (await previewCaptureOffload(base, request)).fingerprint);
+  add(11, "held by age");
+  add(20, "young capture");
+  expect(planGc(base, { now })[0]).toMatchObject({ expiredRows: 1, trimRows: 0 });
+  expect(runGc(base, { now }).shards[0]).toMatchObject({ expired: 1, trimmed: 0 });
+  writeCaptureConfigFile(config, { capMb: 0.00001 });
+  expect(planGc(base, { now })[0]).toMatchObject({ expiredRows: 0, trimRows: 2 });
+  expect(runGc(base, { now }).shards[0]).toMatchObject({ expired: 0, trimmed: 2 });
+});
+
 test("hold protects unarchived rows from age and counts unarchived cap deletions", async () => {
   const { base, to } = fixture(), project = "github.com/fixture/offload-hold";
   mkdirSync(base);
@@ -192,8 +245,31 @@ test("capture offload CLI accepts the preview fingerprint as the value of --conf
   const preview = invoke();
   expect(preview.exitCode, preview.stderr.toString()).toBe(0);
   expect(archiveFiles(to)).toEqual([]);
-  const applied = invoke("--confirm", JSON.parse(preview.stdout.toString()).fingerprint);
+  const { fingerprint, shards } = JSON.parse(preview.stdout.toString());
+  const archive = shards[0].archiveFile;
+  mkdirSync(dirname(archive), { recursive: true });
+  writeFileSync(archive, "conflicting fixture archive");
+  const refused = invoke("--confirm", fingerprint);
+  expect(refused.exitCode).not.toBe(0);
+  expect(JSON.parse(refused.stdout.toString())).toMatchObject({ reason: "conflict", file: archive });
+  expect(readFileSync(archive, "utf8")).toBe("conflicting fixture archive");
+  rmSync(archive);
+  const applied = invoke("--confirm", fingerprint);
   expect(applied.exitCode, applied.stderr.toString()).toBe(0);
   expect(JSON.parse(applied.stdout.toString())).toMatchObject({ preview: false, target: realPath(to) });
   expect(archiveFiles(to).filter(file => file.endsWith(".jsonl"))).toHaveLength(1);
+});
+
+test("offload CLI reports a busy shard and the recovery step", () => {
+  const { root, base, to, add } = fixture();
+  const row = add("github.com/fixture/offload-busy", "pending fixture");
+  writeFileSync(row.file + "-journal", "synthetic busy journal");
+  const result = Bun.spawnSync(
+    [process.execPath, join(import.meta.dir, "../bin/amem.js"), "capture", "offload", "--all", "--to", to, "--json"],
+    { cwd: to, env: { HOME: root, AMEM_HOME: base, PATH: process.env.PATH }, stderr: "pipe" },
+  );
+  expect(result.exitCode).not.toBe(0);
+  expect(result.stdout.toString()).toContain("close capture readers and writers");
+  expect(JSON.parse(result.stdout.toString())).toMatchObject({ reason: "busy" });
+  expect(archiveFiles(to)).toEqual([]);
 });
