@@ -6,6 +6,7 @@ import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCapture
 import { CAPTURE_OFFLOAD_WATERMARK, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { authoredEventSql, captureCutoffs, captureToolSweepPending, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
 
 /**
  * #15 T5 / D3: `amem gc`. Applies each shard's own R6 bounds (its retention window and size cap, the shard config over the home default) across every
@@ -19,7 +20,8 @@ import { lifecycleResolver } from "./lifecycle.ts";
 
 /** `trimRows`: rows kept by age eviction, oldest first, that must go for the shard to fit its cap once the expired ones are gone. `evict()` removes them in whole batches. */
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number }
-export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean }
+/** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
+export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number }
 export interface GcSkip { key: string; reason: string }
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
@@ -34,9 +36,10 @@ export function planGc(base: string, opts: { now?: () => number } = {}): GcShard
     for (const dir of shard.machineDirs) {
       const config = readCaptureConfig(dir, base);
       capMb = config.capMb; retentionDays = config.retentionDays;
-      const stats = captureShardStats(dir), cutoff = new Date(now() - config.retentionDays * 24 * 3600_000).toISOString();
+      const stats = captureShardStats(dir), w = captureWindowDays(dir, base, config.retentionDays), cut = captureCutoffs(now(), w.tool, w.authored);
       rows += stats.rows; bytes += stats.bytes;
-      const eviction = planEviction(dir, cutoff, config.capMb * 1024 * 1024, captureOffloadHold(dir, base));
+      if (!cut) continue;
+      const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base));
       expiredRows += eviction.expiredRows; trimRows += eviction.trimRows;
     }
     out.push({ key: shard.key, state, rows, bytes, capMb, retentionDays, expiredRows, overCap: capMb > 0 && bytes > capMb * 1024 * 1024, trimRows });
@@ -44,7 +47,11 @@ export function planGc(base: string, opts: { now?: () => number } = {}): GcShard
   return out.sort((a, b) => a.key.localeCompare(b.key));
 }
 
-function planEviction(dir: string, cutoff: string, capBytes: number, hold: boolean): { expiredRows: number; trimRows: number } {
+/** #1104: past its window, per class. The tool cutoff is the later one. */
+const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+
+/** Read-only: rows age eviction would take (per class, behind the offload watermark under a hold) and the cap trim after them. */
+function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean): { expiredRows: number; trimRows: number } {
   const empty = { expiredRows: 0, trimRows: 0 };
   const file = join(dir, "capture.db");
   if (!existsSync(file)) return empty;
@@ -61,8 +68,8 @@ function planEviction(dir: string, cutoff: string, capBytes: number, hold: boole
             // Invalid hold metadata protects every row from age eviction.
           }
         }
-        const expired = hold ? "at < ? AND id <= ?" : "at < ?";
-        const bindings = hold ? [cutoff, watermark] : [cutoff];
+        const expired = hold ? `(${EXPIRED}) AND id <= ?` : EXPIRED;
+        const bindings: (string | number)[] = hold ? [cut.tool, cut.authored, watermark] : [cut.tool, cut.authored];
         const expiredRows = db.query<{ n: number }, (string | number)[]>(`SELECT COUNT(*) AS n FROM rows WHERE ${expired}`).get(...bindings)!.n;
         if (capBytes <= 0) return { expiredRows, trimRows: 0 };
         const kept = db.query<{ bytes: number }, (string | number)[]>(`SELECT bytes FROM rows WHERE NOT (${expired}) ORDER BY at, id`).all(...bindings);
@@ -87,7 +94,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   }
   for (const shard of walkShards(base)) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
-    let expired = 0, trimmed = 0, batches = 0, over = false;
+    let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0;
     try {
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
@@ -97,13 +104,15 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
           for (let call = 0; call < maxBatches; call++) {
             const done = store.evict();
             expired += done.expired; trimmed += done.trimmed; batches++;
-            if (done.expired + done.trimmed === 0) break;
+            if (done.expired + done.trimmed === 0 && !captureToolSweepPending(store)) break; // a sweep still walking retained rows is progress (#1104)
           }
           const stats = store.stats();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
+          const config = readCaptureConfig(dir, base), w = captureWindowDays(dir, base, config.retentionDays), cut = captureCutoffs(now(), w.tool, w.authored);
+          if (cut) remaining += planEviction(dir, cut, 0, captureOffloadHold(dir, base)).expiredRows;
         } finally { store.close(); }
       }
-      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over });
+      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}) });
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // A locked, corrupt or unreadable shard is reported and never stops the others; the message carries no row text.

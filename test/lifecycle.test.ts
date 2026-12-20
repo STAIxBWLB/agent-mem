@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,6 +14,7 @@ afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function home(): { dir: string; base: string } {
   const dir = mkdtempSync(join(tmpdir(), "amem-lifecycle-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  keepFixtureCapture(join(dir, "memory"));
   return { dir, base: join(dir, "memory") };
 }
 function shard(dir: string, project: string): void {

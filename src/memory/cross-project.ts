@@ -1,6 +1,7 @@
 import { readDeadline, withReadDeadline } from "./read-deadline.ts";
 import { bindHostPolicyFloor, HostPolicyFloorError } from "./host-policy-floor.ts";
-import { captureSearch } from "./search-fts.ts";
+import { captureSearchWindows } from "./search-fts.ts";
+import { captureCutoffs, captureWindowDays } from "./capture-windows.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
 import { assertCuratedCatalogReadable, openCuratedForRead } from "./curated-read.ts";
@@ -66,8 +67,9 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
     if (opts.includeCapture !== false) {
       // #196 fixes selected-project store/MCP capture slots; this separate cross-project merge keeps its legacy cohort.
       for (const dir of shard.machineDirs) {
-        const days = readCaptureConfig(dir, base).retentionDays, cutoff = new Date(now - days * 24 * 3600_000);
-        for (const { row, rank } of captureSearch(dir, query, Math.max(limit * 4, 32), Number.isFinite(cutoff.getTime()) ? cutoff.toISOString() : undefined, { weightEvents: false, onePerSession: false })) {
+        // #1104: authored rows within the authored window, tool and other hook events within the shorter tool window.
+        const w = captureWindowDays(dir, base, readCaptureConfig(dir, base).retentionDays), cut = captureCutoffs(now, w.tool, w.authored);
+        for (const { row, rank } of captureSearchWindows(dir, query, Math.max(limit * 4, 32), cut?.authored, cut?.tool, { weightEvents: false, onePerSession: false })) {
           hits.push({ source: "capture", score: -rank * 0.5, capture: row as CaptureRow, project: shard.key });
         }
       }

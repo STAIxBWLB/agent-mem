@@ -1170,7 +1170,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
-      sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true) };
+      sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true),
+      // #1104: present only when authored capture rows of this project leave their window within 7 days, so the default shape is unchanged.
+      ...await (async () => { try { const bound = boundProject(), ageOut = (await import("./memory/capture-age-out.ts")).captureAgeOut(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now());
+        return ageOut?.authoredDueWithin7Days ? { captureAgeOut: ageOut } : {}; } catch { return {}; } })() };
     const human = { ...status, recordKindShadow } as unknown as StatusView;
     const rendered = options["--json"] ? JSON.stringify(status, null, 2) : statusText(human, outputStyle(context, options), reportOptions(context, options));
     // #1022: the report is administrative metadata, so a marked session is screened twice over the built report, never field by field.

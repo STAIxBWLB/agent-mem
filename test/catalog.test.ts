@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
 function home(): string {
   const dir = mkdtempSync(join(tmpdir(), "amem-catalog-test-"));
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  keepFixtureCapture(join(dir, "memory"));
   return dir;
 }
 function capture(dir: string, project: string, rows: [string, string][]): void {
@@ -27,7 +29,7 @@ test("catalog.db is derived only from the shards and rebuilds to the same rows (
   const first = rebuildCatalog({ home: dir });
   expect(first).toHaveLength(2);
   const alpha = first.find((p) => p.key === "github.com/owner/a")!;
-  expect(alpha).toMatchObject({ local: false, aliases: ["old-a"], captureRows: 2, captureLastAt: "2026-10-17T00:00:00.000Z", capMb: 512, retentionDays: 90 });
+  expect(alpha).toMatchObject({ local: false, aliases: ["old-a"], captureRows: 2, captureLastAt: "2026-10-17T00:00:00.000Z", capMb: 512, retentionDays: 36500 });
   expect(alpha.captureBytes).toBeGreaterThan(0);
   expect(first.find((p) => p.key === "local-project@a1b2c3d4")).toMatchObject({ local: true, captureRows: 1 });
   // The stored read matches the scan, and a rebuild after deleting the database reproduces it exactly.

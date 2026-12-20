@@ -11,7 +11,9 @@ import { processSignature } from "../src/memory/platform.ts";
 function fixture(count = 140) {
   const root = mkdtempSync(join(tmpdir(), "amem-brief-capture-window-")), base = join(root, "memory"), project = "capture-window";
   const writer = new CaptureStore({ memoryDir: base, project });
-  for (let n = 0; n < count; n++) writer.append({ project, agent: "fixture", event: "PostToolUse", at: new Date(Date.UTC(2026, 9, 23, 0, 0, n)).toISOString(), excerpt: `public row ${n}` });
+  // #1104: inside the 14-day tool window of the wall clock, so the writer's own eviction keeps every fixture row.
+  const start = Math.floor(Date.now() / 86_400_000) * 86_400_000 - 86_400_000;
+  for (let n = 0; n < count; n++) writer.append({ project, agent: "fixture", event: "PostToolUse", at: new Date(start + n * 1000).toISOString(), excerpt: `public row ${n}` });
   const dir = writer.dir; writer.close();
   return { root, base, project, dir, close: () => rmSync(root, { recursive: true, force: true }) };
 }

@@ -4,6 +4,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { readBriefCache } from "./brief-cache.ts";
+import { authoredRetentionDays } from "./memory/capture-windows.ts";
 import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-curated.ts";
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
@@ -278,9 +279,14 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         coverage.capture = cache.partial || staleLegacy ? "partial" : "complete";
         const candidates = [...cache.rows, ...(staleLegacy && witness ? witness.rows : [])];
         const seen = new Set<string>();
+        // #1104: cached rows observe the authored cutoff too, so a row past its window never shows before eviction runs.
+        let cutoff: string | undefined;
+        try { const at = new Date((options.now ?? Date.now)() - authoredRetentionDays(binding!.directory, base) * 86_400_000); if (Number.isFinite(at.getTime())) cutoff = at.toISOString(); }
+        catch { /* a malformed configuration keeps the released behavior */ }
         for (const row of candidates) {
           if (!validCachedCapture(row, project) || !await screen(row.source) || !await screen(row.data)) { coverage.capture = "partial"; continue; }
           const source = row.source as CaptureRow;
+          if (cutoff !== undefined && typeof source.at === "string" && source.at < cutoff) continue;
           const rowKey = source.event === "Record" ? `record:${source.id}` : `${source.session ?? `row:${source.id}`}:${source.at}:${source.event}`;
           if (seen.has(rowKey)) continue;
           seen.add(rowKey);
