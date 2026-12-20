@@ -2,16 +2,15 @@ import { measuredBudgetHookRss } from "./hook-rss-check.ts";
 /** Every real hook call, including bounded resumptions, is an R2 sample. */
 import { readTranscriptCursorOffset } from "./transcript-cursor-read.ts";
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
-import { CaptureStore } from "../src/memory/capture.ts";
-import { drainHookCaptures, hookCaptureScope } from "../src/hook-spool.ts";
 import { HOOK_TRANSCRIPT_BYTES } from "../src/hook-transcript.ts";
 import { stallAdvisory, budgetFailureAdvisory, reportBudgetAdvisory, notDurableFailureReceipt } from "./hook-timing-check.ts";
 import { budgetGroup, R2_WALL_MAX_MS, r2Verdict, runnerFingerprint, TRANSCRIPT_WALL_MAX_ENFORCED, transcriptWallLimit } from "./budget-attempt.ts";
 import { transcriptTiming } from "./transcript-timing.ts";
+import { durable, summaryKey, verifyReplay } from "./transcript-replay-read.ts";
 
 const RUNS = 40, MAX_FOLLOW_UPS = 64;
 /** #226 ruling (Q1): R1 judges the hook's owned children after a fixed post-exit window. Within it a SIGKILLed child still
@@ -40,43 +39,7 @@ async function judgeR1(aliveAtExit: number, diagnostic: Record<string, unknown>)
   if (alive.length) throw new Error(`R1 owned hook children retained ${alive.length} processes after the ${R1_POST_EXIT_WINDOW_MS} ms post-exit window`);
 }
 const p95 = (values: number[]) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1]!;
-const key = (row: { event: string; excerpt: string }) => JSON.stringify([row.event, row.excerpt]);
-const summary = (row: { event: string }) => ["Title", "Recap", "Compact"].includes(row.event);
-function durable(f: ReturnType<typeof hookFixture>, digest: string) {
-  const stored = f.rows().filter(row => row.session === digest && summary(row));
-  if (new Set(stored.map(key)).size !== stored.length) throw Error("duplicate stored transcript summary");
-  const pending = [join(f.base, "hook-spool"), join(f.base, "hook-spool", ".capacity")].flatMap(dir => existsSync(dir) ? readdirSync(dir)
-    .filter(name => /^hook-(?:v[23]-)?[a-f0-9]{64}-[a-f0-9]{64}-[a-f0-9]{32}\.json(?:\.draining-[a-f0-9]{24})?$/.test(name))
-    .flatMap(name => {
-      const value = JSON.parse(readFileSync(join(dir, name), "utf8"));
-      return value.capture?.session === digest && summary(value.capture) ? [value.capture as { event: string; excerpt: string }] : [];
-    }) : []);
-  return new Set([...stored, ...pending].map(key));
-}
-async function verifyReplay(f: ReturnType<typeof hookFixture>, digest: string, expected: ReadonlySet<string>) {
-  const previousHome = process.env.HOME;
-  // Replay under the same HOME binding that admitted this fixture's real CLI records.
-  let closeStore: (() => void) | undefined;
-  try {
-    process.env.HOME = f.env.HOME;
-    const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.cwd });
-    closeStore = () => store.close();
-    // No additional hook calls: replay only already-durable receipts to verify idempotence.
-    for (let pass = 0; pass < Math.ceil(expected.size / 32) + 1; pass++) await drainHookCaptures({
-      cwd: f.cwd, base: f.base, project: f.project, expectedScope: hookCaptureScope(f.cwd, f.base), timeRemaining: () => 2000,
-    }, (row, receipt) => store.append(row, { receipt }));
-    const rows = store.rows({ project: f.project, limit: 1000 }).filter(row => row.session === digest && summary(row));
-    if (rows.length !== expected.size || new Set(rows.map(key)).size !== expected.size || rows.some(row => !expected.has(key(row)))) {
-      const counts = new Map<string, number>(); for (const row of rows) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
-      throw Error("transcript summary replay lost or duplicated a row: " + JSON.stringify({ stored: rows.length, unique: counts.size, expected: expected.size,
-        duplicateCounts: [...counts].filter(([, count]) => count > 1).map(([value, count]) => ({ key: createHash("sha256").update(value).digest("hex"), count })),
-        missingCount: [...expected].filter(value => !counts.has(value)).length, durable: durable(f, digest).size }));
-    }
-  } finally {
-    try { closeStore?.(); }
-    finally { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; }
-  }
-}
+const key = summaryKey;
 async function measure() {
   let f = hookFixture();
   runnerFingerprint();
