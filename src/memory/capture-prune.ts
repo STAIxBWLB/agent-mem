@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertFormatFloor } from "./formats.ts";
-import { CAPTURE_EVICT_BATCH_ROWS, CAPTURE_EVICT_MAX_BATCHES, CAPTURE_EVICT_MAX_MS, pruneCaptureBatch, type CaptureDeletionRow } from "./capture.ts";
+import { CAPTURE_EVICT_BATCH_ROWS, CAPTURE_EVICT_MAX_BATCHES, CAPTURE_EVICT_MAX_MS, CaptureStore } from "./capture.ts";
+import { PRUNE_CAPTURE_BATCH, type CaptureDeletionRow } from "./capture-internal.ts";
 import { readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { realPath } from "./platform.ts";
@@ -166,6 +167,8 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
   let db: Database | undefined;
   try {
     if (version(file) !== shard.version) throw changed();
+    // A registered reader refuses compaction before the capture database is opened, so closing it cannot touch its sidecars.
+    if (!("rows" in facts)) withNoLiveReaderAdmission(base, () => undefined, { includeShards: true, preserveFilesOnBusy: true, leasesOnly: true });
     db = new Database(file, SQLITE_WRITE);
     db.run("PRAGMA busy_timeout = 0");
     if ("rows" in facts) {
@@ -177,7 +180,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
         const deadline = performance.now() + CAPTURE_EVICT_MAX_MS;
         while (removedRows < ids.length && performance.now() < deadline) {
           const batch = ids.slice(removedRows, removedRows + CAPTURE_EVICT_BATCH_ROWS);
-          removedBytes += pruneCaptureBatch(writer, dirname(file), project, batch);
+          removedBytes += CaptureStore[PRUNE_CAPTURE_BATCH](writer, dirname(file), project, batch);
           removedRows += batch.length;
         }
         return facts.rows - removedRows;

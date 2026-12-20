@@ -1,4 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
+import { APPEND_CLAUDE_MEM_IMPORT, PRUNE_CAPTURE_BATCH, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -60,7 +61,6 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
   invalidateBriefCache(binding, 2);
 }
 const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
-export interface CaptureDeletionRow { id: number; at: string; agent: string; event: string; bytes: number }
 
 function addCaptureBytes(db: Database, delta: number): void {
   db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?")
@@ -78,7 +78,7 @@ function deleteCaptureRows(db: Database, dir: string, key: string, rows: readonl
   return { bytes, briefThrough };
 }
 
-export function pruneCaptureBatch(db: Database, dir: string, key: string, rows: readonly CaptureDeletionRow[]): number {
+function pruneCaptureBatch(db: Database, dir: string, key: string, rows: readonly CaptureDeletionRow[]): number {
   const bytes = deleteCaptureRows(db, dir, key, rows).bytes;
   const latest = rows.reduce((at, row) => row.agent === "claude-mem" && row.at > at ? row.at : at, "");
   if (latest) db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)")
@@ -236,6 +236,8 @@ export interface CaptureSearchWindow {
 }
 
 export class CaptureStore {
+  /** #1097: the prune batch deleter, reachable only through the internal symbol so it stays off the host API. */
+  static [PRUNE_CAPTURE_BATCH] = pruneCaptureBatch;
   readonly dir: string;
   /** Highest Record or summary id inserted, replayed or evicted by a committed write on this instance. */
   briefCommitId = 0;
@@ -563,7 +565,7 @@ export class CaptureStore {
   }
 
   /** Imported rows need a watermark check under the same writer lock as the insert. A busy import retries from its cursor. */
-  appendClaudeMemImport(input: CaptureInput, receipt: string): "added" | "skipped" {
+  [APPEND_CLAUDE_MEM_IMPORT](input: CaptureInput, receipt: string): "added" | "skipped" {
     this.writable();
     // refusal-by-design: operator-knowledge the library caller owns the project identity and stable source receipt.
     if (input.project !== this.key || input.agent !== "claude-mem" || !input.at || !isDigest(receipt))

@@ -204,7 +204,7 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
 
 /** Default migration checks legacy readers only; v2 activation opts into both
  * namespaces under the same root admission fence. Scope is cooperation, not authentication. */
-type ReaderCheck = { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void; preserveFilesOnBusy?: true };
+type ReaderCheck = { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void; preserveFilesOnBusy?: true; leasesOnly?: true };
 type ReaderCheckResult = { removed: number };
 export function assertNoLiveReaders(memoryDir: string, options: ReaderCheck = {}): ReaderCheckResult {
   return withNoLiveReaderAdmission(memoryDir, counts => counts, options);
@@ -237,6 +237,8 @@ export function withNoLiveReaderAdmission<T>(memoryDir: string, work: (counts: R
     return { removed };
   };
   if (!options.preserveFilesOnBusy) return withFence(memoryDir, () => work(check()));
+  // A no-write probe of registered leases only, for a caller that rechecks under the fence before any effect.
+  if (options.leasesOnly) return work(check());
   // Refuse an already-registered reader before opening a fence at all. Recheck under the same fence that registers new readers.
   check();
   const fence = join(memoryDir, "reader-admission.db");
