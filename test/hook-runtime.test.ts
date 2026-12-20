@@ -416,3 +416,26 @@ test("#1093 a JIT host reference that exhausted its deadline does not fail a val
       .toMatchObject({ reason: "host-mismatch", excepted: false });
   expect(hostComparison(true, candidate, candidate)).toEqual({ side: "equal", reason: "equal", excepted: true });
 });
+
+// Release run 50564429146, gate (macos-latest): on warmup -1 both arms failed open; only roots.jsonl differed.
+test("#1093 both arms failing open in the same warmup is excused, a reference failure is not", async () => {
+  const { warmupFailOpen } = await import("../scripts/check-hook-runtime.ts");
+  const seed = comparableRow({ project: "project@<hex8>", paths: [], agent: "fixture", event: "PostToolUse", excerpt: "p3 public capture fixture", tool: null, status: null });
+  const p = "projects/<hex16>", m = p + "/machine/<hex16>";
+  const home = ["index-v6.db", "local", "log", "log/<hex16>.jsonl", "machine.json", "metrics.jsonl", "mutation-lock.db", "projects", p, p + "/machine", m,
+    m + "/brief-curated.json", m + "/brief-preferences.json", m + "/brief-work.json", m + "/capture.db", m + "/spool", p + "/project.json", p + "/work",
+    p + "/work/index.db", p + "/work/log", p + "/work/log/<hex16>.jsonl", p + "/work/mutation-lock.db", "reader-admission.db", "readers", "record-variants.jsonl", "search-s3.db"];
+  const metric = '[["recapShown",0],["recapSkip","off"],["rssScope","owned-images"],["rssSources",{"vmhwm":0,"vmpeakBound":0,"platformRusage":4,"rawFallback":0,"unavailable":0}]]';
+  const compiled: CallResult = { arm: "compiled", event: "SessionStart", run: -1, exit: 0, signal: null, wallMs: 143.42, rssMB: 20.5, hookRuntime: "parent",
+    handlerMs: 124.41, stdoutBytes: 0, home, rows: [seed], ownRow: "none", spoolAfter: 1, metric, transpilerFiles: 2, masked: { stdout: "", stderr: "" }, outcome: "complete" };
+  const jit: CallResult = { ...compiled, arm: "jit", wallMs: 167.76, rssMB: 35.3, hookRuntime: undefined, handlerMs: 147.6,
+    home: [...home.slice(0, -1), "roots.jsonl", "search-s3.db"], transpilerFiles: 67 };
+  expect(warmupFailOpen(compiled)).toBeTrue();
+  expect(warmupFailOpen(jit)).toBeTrue();
+  const judge = (ref: CallResult, native = compiled) => attributeComparison(ref, native, compareCalls([ref], [native]), []);
+  expect(judge(jit)).toMatchObject({ side: "both", reason: "warmup-deadline-both", excepted: true });
+  for (const change of [{ exit: 1 }, { signal: "SIGKILL" }, { masked: { stdout: "", stderr: "boom" } }, { home: [...jit.home!, "hook-project"] },
+    { home: [...jit.home!, "unrelated.json"] }, { rows: [] }, { handlerMs: 20 }, { run: -2 }])
+    expect(judge({ ...jit, ...change } as CallResult)).not.toMatchObject({ excepted: true });
+  expect(judge(jit, { ...compiled, run: 0 })).not.toMatchObject({ excepted: true });
+});

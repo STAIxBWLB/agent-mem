@@ -7,6 +7,7 @@ import { captureBriefNeedsRefresh } from "../src/brief-cache.ts";
 import { drainHookCaptures, readHookSpoolStatus } from "../src/hook-spool.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
+import { HANDLER_MS } from "../src/hooks.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
@@ -61,10 +62,12 @@ export function referenceDeadline(row: Call): boolean {
 // #1093: a cold SessionStart may fail open at the 140 ms handler deadline before it resolves the project.
 // That prints no brief by contract. Excuse it only for the warmups (run < 0) and only with an intact seed, a clean
 // exit, no output, the deferred capture still pending (spoolAfter 1, no own row), no capture drop or abandoned child, and no project identity written. Warm runs stay strict.
+// The handler budget less the cleanup reserve, the startup slack and the minimum drain window (see pendingDeadline).
+const WARMUP_DEADLINE_MS = HANDLER_MS - 25 - 3 - 8;
 export function warmupFailOpen(row: Call): boolean {
   const output = "masked" in row ? row.masked : row;
-  return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && row.hookRuntime === "parent" &&
-    Number.isFinite(row.handlerMs) && row.handlerMs! >= 140 - 3 - 25 - 8 && Number.isFinite(row.wallMs) && row.wallMs >= row.handlerMs! &&
+  return row.event === "SessionStart" && (row.run ?? 0) < 0 && !("cache" in row) && (row.hookRuntime === "parent" || row.hookRuntime === undefined && row.arm === "jit") &&
+    Number.isFinite(row.handlerMs) && row.handlerMs! >= WARMUP_DEADLINE_MS && Number.isFinite(row.wallMs) && row.wallMs >= row.handlerMs! &&
     row.exit === 0 && row.signal === null && output.stdout === "" && output.stderr === "" &&
     row.spoolAfter === 1 && row.ownRow === "none" && row.rows?.length === 1 && row.rows[0] === seedRow && !!row.home && !row.home.some(path => hookProjectPaths.has(path) || path.endsWith("-journal")) &&
     !row.metric?.includes('"abandonedChildren"') && !row.metric?.includes('"captureDrops"');
@@ -302,7 +305,14 @@ export function attributeComparison(ref: Call, native: Call, verdict: { equal: b
     return { side: "unresolved", reason: "recovered-call-mismatch", excepted: false };
   const referenceSound = ref.outcome === "complete" && ref.exit === 0 && ref.signal === null && ref.hookRuntime === undefined &&
     cleanMetric(ref.metric) && validWarmupReference(ref);
-  if (!valid && referenceSound && warmupFailOpen(native) && ref.run === native.run) return { side: "compiled", reason: "warmup-deadline", excepted: true };
+  if (!valid && warmupFailOpen(native) && ref.run === native.run) {
+    if (referenceSound) return { side: "compiled", reason: "warmup-deadline", excepted: true };
+    // Both arms failed open in the same warmup. Only the brief's own side files may differ.
+    const sideFiles = new Set(["roots.jsonl"]);
+    if (warmupFailOpen(ref) && verdict.differing.every(key => key === "home paths") && JSON.stringify(ref.rows) === JSON.stringify(native.rows) &&
+        [...ref.home!.filter(path => !native.home!.includes(path)), ...native.home!.filter(path => !ref.home!.includes(path))].every(path => sideFiles.has(path)))
+      return { side: "both", reason: "warmup-deadline-both", excepted: true };
+  }
   const jit = ref.hookRuntime !== undefined || ref.outcome !== "complete" || !cleanMetric(ref.metric);
   const excepted = !!valid && !verdict.equal && !verdict.differing.some(key => ["stdout","stderr","signal","exit"].includes(key))
     && pendingMatch(ref, native);
