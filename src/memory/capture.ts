@@ -1,11 +1,11 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { boundWal } from "./sqlite-wal.ts";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { looksSecret } from "./screen.ts";
 import { outsideCountPlanIsBounded } from "./capture-plan.ts";
@@ -169,13 +169,6 @@ const configValues = (parsed: Record<string, unknown>): Partial<CaptureConfig> =
   };
 };
 
-function readCaptureConfigObject(path: string): Record<string, unknown> {
-  try {
-    const value: unknown = JSON.parse(readFileSync(path, "utf8"));
-    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  } catch { return {}; }
-}
-
 /** The R6 settings one config file holds; absent or invalid keys are simply not set. */
 export function readCaptureConfigFile(path: string): Partial<CaptureConfig> {
   return configValues(readCaptureConfigObject(path));
@@ -205,26 +198,6 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
  */
 export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
   return effectiveCaptureConfig(dir, base).config;
-}
-
-/** Archive hold uses the same home layer, with an optional shard-local hold file. */
-export function captureOffloadHold(dir: string, base: string, home = readCaptureConfigObject(join(base, "capture-config.json"))): boolean {
-  try {
-    const path = join(dir, "capture-config.json");
-    const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.size > 64 * 1024) return home.offload_hold === true;
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const opened = fstatSync(fd);
-      if (opened.dev !== stat.dev || opened.ino !== stat.ino || opened.size !== stat.size) return home.offload_hold === true;
-      const buffer = Buffer.alloc(opened.size + 1);
-      const size = readSync(fd, buffer, 0, buffer.length, 0);
-      if (size !== opened.size) return home.offload_hold === true;
-      const local = JSON.parse(buffer.subarray(0, size).toString("utf8"))?.offload_hold;
-      if (typeof local === "boolean") return local;
-    } finally { closeSync(fd); }
-  } catch { /* An invalid shard override does not replace the home setting. */ }
-  return home.offload_hold === true;
 }
 
 function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {

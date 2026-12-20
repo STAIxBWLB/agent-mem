@@ -2,8 +2,8 @@ import { collectRetiredIndexes, planRetiredIndexes } from "./retired-indexes.ts"
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureOffloadHold, captureShardStats, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, captureMetaCount } from "./capture-internal.ts";
+import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCaptureConfig } from "./capture.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 
