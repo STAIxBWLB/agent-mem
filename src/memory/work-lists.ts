@@ -12,7 +12,7 @@ import { looksSecret } from "./screen.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { ensureShardDescriptor, resolveAlias, shardDir } from "./shard.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
-import { machineId } from "./machine.ts";
+import { machineId, retireAbandonedTempFiles } from "./machine.ts";
 import type { WorkBrief, WorkBriefBinding, WorkSegment } from "../brief-work.ts";
 import { WORK_BRIEF_BYTES, WORK_BRIEF_VIEWS, pruneWorkBriefs, readWorkBrief, reserveWorkBriefSlot, workLogSegments, workPolicyRevision, writeWorkBrief } from "../brief-work.ts";
 import { configuredPolicyOptions } from "./config.ts";
@@ -238,6 +238,8 @@ export class WorkListStore {
     this.dir = join(shardDir(base, this.project), "work");
     regular(this.dir, true); regular(join(this.dir, "log"), true);
     if (!this.existingOnly) {
+      // #1085: a writer's open is the first non-hook point that sees the shard record, so an interrupted writer's temp file retires here.
+      retireAbandonedTempFiles(join(shardDir(base, this.project), "project.json"));
       mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
       mkdirSync(join(this.dir, "log"), { recursive: true, mode: 0o700 });
     }
@@ -245,6 +247,8 @@ export class WorkListStore {
     if (!this.ephemeral) this.directoryIdentity = workDirIdentity(this.dir);
     this.checkBudget();
     this.machine = machineId(base).id;
+    // #1085: machine.json is swept only after machineId made or found it, so a fresh home retires the residue of a writer that died before linking.
+    if (!this.existingOnly) retireAbandonedTempFiles(join(base, "machine.json"));
     this.policy = options.policy; this.briefPolicyOptions = options.briefPolicyOptions; this.now = options.now ?? Date.now;
     if (!this.ephemeral) for (const name of ["mutation-lock.db", "index.db", "index.db-wal", "index.db-shm"]) regular(join(this.dir, name));
     let openedMutation: Database | undefined, openedDb: Database | undefined;
