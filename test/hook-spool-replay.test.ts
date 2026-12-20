@@ -10,6 +10,9 @@ import { CaptureStore } from "../src/memory/capture.ts";
 import { appendLifecycle } from "../src/memory/lifecycle.ts";
 import { createHash } from "node:crypto";
 import { runCli } from "../src/cli.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { clipCaptureUtf8 } from "../src/memory/capture-input.ts";
+import * as toolExcerptModule from "../src/memory/tool-excerpt.ts";
 
 // #217 PR2: fixture homes only. These tests never read or write a live or parked spool.
 const clean: (() => void)[] = [];
@@ -465,20 +468,30 @@ for (const event of ["Recap", "Compact"] as const) test(`spool replay prepares a
   } finally { store.close(); }
 });
 
-test("#1100: an echoed tool call is staged once and replays idempotently; a legacy duplicated excerpt replays byte-identical", async () => {
+test("#1100: an echoed call is staged once, a base-writer record replays byte-identical, and CLI and MCP search find input and outcome", async () => {
   const f = fixture(); await f.seed();
-  const command = "bun run check-1100";
-  await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command }, tool_response: `${command}\nfailed at line 8` }, { cwd: f.cwd, base: f.base });
-  // The shape an older writer staged: input prepended to an output that echoed it. Replay must not reshape it.
-  const legacy = `${command}-legacy\n${command}-legacy\nok`;
-  await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: {}, tool_response: legacy }, { cwd: f.cwd, base: f.base });
+  const command = "bun run parsermarker", options = { cwd: f.cwd, base: f.base };
+  await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command }, tool_response: `${command}\nfailed at line 8` }, options);
+  // A record as the base writer staged it: the same call through the pre-#1100 join, so the input is stored twice.
+  const legacyCommand = "bun run legacymarker", legacy = `${legacyCommand}\n${legacyCommand}\nfailed at line 9`;
+  const shaping = spyOn(toolExcerptModule, "toolCaptureExcerpt").mockImplementation((fields, content, max) =>
+    clipCaptureUtf8(`${fields.join(" | ")}\n${typeof content === "string" ? content : JSON.stringify(content)}`, max ?? Number.MAX_SAFE_INTEGER));
+  try { await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command: legacyCommand }, tool_response: `${legacyCommand}\nfailed at line 9` }, options); }
+  finally { shaping.mockRestore(); }
+  const staged = f.pending().map(name => JSON.parse(readFileSync(join(f.spool, name), "utf8")) as { capture: { excerpt: string } });
+  expect(staged.map(record => record.capture.excerpt).sort()).toEqual([`${command}\nfailed at line 8`, legacy].sort());
   const plan = await planHookSpoolReplay({ base: f.base });
-  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 2, retired: 2 });
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 2, retired: 2, retained: 0 });
   const excerpts = f.rows().map(row => row.excerpt);
   expect(excerpts).toContain(`${command}\nfailed at line 8`);
   expect(excerpts).toContain(legacy);
-  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 0 });
-  expect(f.rows().filter(row => row.excerpt.includes(command))).toHaveLength(2);
-  // The FTS body is the excerpt itself, so the single kept copy keeps input and outcome searchable.
-  expect(excerpts.filter(text => text.includes(command) && text.includes("failed at line 8"))).toHaveLength(1);
+  // Replaying the same plan again appends nothing.
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 0, absent: 2 });
+  expect(f.rows()).toHaveLength(excerpts.length);
+  const marked = { cwd: f.cwd, env: { ...f.env, CODEX_THREAD_ID: "fixture", AMEM_HOME: f.base, COLUMNS: "200" }, stdinTTY: false };
+  for (const term of ["parsermarker", "failed"]) expect(await runCli(["search", term], marked)).toContain("parsermarker");
+  const mcp = createMemoryMcp({ cwd: f.cwd, base: f.base, project: f.project });
+  try {
+    for (const term of ["parsermarker", "failed"]) expect(JSON.stringify(await mcp.tools.amem_search({ query: term }))).toContain("failed at line 8");
+  } finally { mcp.close(); }
 });

@@ -750,7 +750,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const configured = loadAmemConfig(base, repoConfigRoot(cwd)).config;   // the repository's .amem/config narrows here too
   const toolEvent = event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
   const contentText = typeof content === "string" ? content : JSON.stringify(content) ?? "";
-  const cap = Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT), excerpt = toolEvent ? toolExcerpt().toolCaptureExcerpt(toolExcerpt().toolInputFields(tool), contentText, cap) : contentText;
+  const cap = Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT), excerpt = toolEvent ? toolExcerpt().toolCaptureExcerpt(toolExcerpt().toolInputFields(tool), content, cap) : contentText;
   // #173: attribution. Only a fixed-width hash of the native session id is kept, never the id or transcript path;
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.
   const session = captureSessionKey(value.session_id);
@@ -768,9 +768,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
   // #1100: the uncompacted pre-#1100 excerpt passes the same screens, so compaction never admits what the joined text refused.
   if (toolEvent) {
-    const all = toolExcerpt().toolInputFields(tool, true);
-    all.whole = all.map(() => false);
-    const full = clipCaptureUtf8(toolExcerpt().toolCaptureExcerpt(all, contentText), cap);
+    const full = toolExcerpt().legacyToolExcerpt(tool, contentText, cap);
     if (full !== excerpt) {
       if (screen(full)) return undefined;
       if (!await policy.screen({ cwd, capture: { ...capture, excerpt: full } })) return refusedByPolicy(options);

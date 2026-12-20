@@ -192,3 +192,35 @@ test("#1100 review: compaction never admits text the uncompacted join refuses", 
   expect(await stageHookCapture("PostToolUse", { cwd: f.cwd, tool_input: { command: "make", description: "make" }, tool_response: "ok" }, options)).toBeUndefined();
   expect(pending(f)).toEqual([]);
 });
+
+test("#1100 review 2: an outcome at or one byte below the cap is kept whole, and an echoed long input never crowds out the failure", () => {
+  for (const size of [100, 99]) expect(toolCaptureExcerpt(["run"], "r".repeat(size - 1) + "!", 100)).toBe("r".repeat(size - 1) + "!");
+  const command = "c".repeat(90), excerpt = toolCaptureExcerpt(toolInputFields({ command }), `${command}\nfailed: exit 2`, 90);
+  expect(excerpt.endsWith("\nfailed: exit 2")).toBe(true);
+  expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(90);
+});
+
+test("#1100 review 2: a structured Bash result is checked on stdout and keeps its other fields", () => {
+  const fields = toolInputFields({ command: "make check" });
+  const excerpt = toolCaptureExcerpt(fields, { stdout: "make check\nall passed", stderr: "", interrupted: false, isImage: false });
+  expect(excerpt).toBe(`make check\n${JSON.stringify({ stdout: "all passed", stderr: "", interrupted: false, isImage: false })}`);
+  expect(excerpt.match(/make check/g)).toHaveLength(1);
+  // A structured result that does not echo keeps its serialized form unchanged.
+  expect(toolCaptureExcerpt(fields, { stdout: "make checks\nok" })).toBe(`make check\n${JSON.stringify({ stdout: "make checks\nok" })}`);
+});
+
+test("#1100 review 2: the whole joined line is an exact echo only when every field is unchanged", () => {
+  expect(toolCaptureExcerpt(toolInputFields({ command: "grep x", path: "src" }), "grep x | src\n3 hits")).toBe("grep x | src\n3 hits");
+  const clipped = toolInputFields({ command: "y".repeat(600), path: "src" });
+  expect(toolCaptureExcerpt(clipped, `${clipped.join(" | ")}\nok`)).toBe(`${"y".repeat(512)}\n${clipped.join(" | ")}\nok`);
+});
+
+test("#1100 review 2: a staged structured Bash result stores the command once and still faces the legacy screen", async () => {
+  const f = fixture(), options = { cwd: f.cwd, base: f.base };
+  const response = { stdout: "make check\nall passed", stderr: "", interrupted: false, isImage: false };
+  const staged = await stageHookCapture("PostToolUse", { cwd: f.cwd, tool_name: "Bash", tool_input: { command: "make check" }, tool_response: response }, options);
+  expect(pending(f).find(row => row.name === staged!.name)!.value.capture.excerpt.match(/make check/g)).toHaveLength(1);
+  mkdirSync(f.base, { recursive: true });
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["make check\n{\"stdout\":\"make check"] }));
+  expect(await stageHookCapture("PostToolUse", { cwd: f.cwd, tool_name: "Bash", tool_input: { command: "make check" }, tool_response: response }, options)).toBeUndefined();
+});

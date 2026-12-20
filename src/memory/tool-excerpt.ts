@@ -34,16 +34,59 @@ const joinInput = (fields: readonly string[]): string => clipCaptureUtf8(fields.
 /** Deterministic, value-only summary of tool_input. */
 export const toolInputLine = (input: unknown): string => joinInput(toolInputFields(input));
 
+/** The excerpt the pre-#1100 writer stored, kept only so compaction can be held to the same screens. */
+export function legacyToolExcerpt(input: unknown, contentText: string, max: number): string {
+  const line = joinInput(toolInputFields(input, true)), text = stripPrivateSpans(contentText);
+  return clipCaptureUtf8(line ? text ? `${line}\n${text}` : line : text, max);
+}
+
+/** Split an exact echo off the start of `text`: the index of the echoed field (-2 for the whole joined line) and the rest. */
+function splitEcho(fields: readonly string[] & { whole?: boolean[] }, text: string): { hit: number; rest: string } {
+  const at = (head: string) => text === head ? "" : text.startsWith(head + "\n") ? text.slice(head.length + 1) : undefined;
+  const joined = fields.join(" | ");
+  // The whole joined line proves an echo only when every field is unchanged and the join was not clipped.
+  if (fields.length > 1 && fields.every((_, i) => fields.whole?.[i] !== false) && Buffer.byteLength(joined) <= TOOL_INPUT_LINE_BYTES) {
+    const rest = at(joined);
+    if (rest !== undefined) return { hit: -2, rest };
+  }
+  for (let i = 0; i < fields.length; i++) {
+    if (fields.whole?.[i] === false) continue;
+    const rest = at(fields[i]!);
+    if (rest !== undefined) return { hit: i, rest };
+  }
+  return { hit: -1, rest: text };
+}
+
 /**
- * Join tool input and private-span-stripped content into the persisted excerpt. The first unchanged field that the content
- * repeats exactly, as all of it or as its first complete line, is stored once (in the content); every other field stays,
- * even an equal value in another role. Under `max` bytes an outcome that fits is kept whole and the input takes the rest;
- * a larger outcome leaves the input a quarter. The result is clipped on a UTF-8 boundary.
+ * Join tool input and private-span-stripped content into the persisted excerpt. An unchanged field (or the whole joined line)
+ * that the content repeats exactly, as all of it or as its first complete line, is stored once; for a structured result the
+ * check reads its `stdout` and `stderr` strings and keeps every other field. Only the first such field is removed; an equal
+ * value in another role stays. Budgeting puts the distinct outcome first: when it fits `max` it is kept whole and the input
+ * (the echoed line included) takes only what remains, with its separator only when some input fits; a larger outcome leaves
+ * the input a quarter. The result is clipped on a UTF-8 boundary.
  */
-export function toolCaptureExcerpt(fields: readonly string[] & { whole?: boolean[] }, content: string, max = Number.MAX_SAFE_INTEGER): string {
-  const text = stripPrivateSpans(content), size = Buffer.byteLength(text) + 1;
-  const hit = text ? fields.findIndex((field, i) => fields.whole?.[i] !== false && (text === field || text.startsWith(field + "\n"))) : -1;
-  let line = joinInput(fields.filter((_, i) => i !== hit));
-  if (line && text) line = clipCaptureUtf8(line, size < max ? max - size : max >> 2).trimEnd();
-  return clipCaptureUtf8(line && text ? `${line}\n${text}` : line || text, max);
+export function toolCaptureExcerpt(fields: readonly string[] & { whole?: boolean[] }, content: unknown, max = Number.MAX_SAFE_INTEGER): string {
+  let hit = -1, outcome: string;
+  if (content && typeof content === "object" && !Array.isArray(content)) {
+    const value = { ...content as Record<string, unknown> };
+    for (const key of ["stdout", "stderr"]) {
+      if (typeof value[key] !== "string") continue;
+      const split = splitEcho(fields, stripPrivateSpans(value[key] as string));
+      if (split.hit !== -1) { hit = split.hit; value[key] = split.rest; break; }
+    }
+    outcome = stripPrivateSpans(JSON.stringify(value) ?? "");
+  } else {
+    const split = splitEcho(fields, stripPrivateSpans(typeof content === "string" ? content : JSON.stringify(content) ?? ""));
+    hit = split.hit; outcome = split.rest;
+  }
+  const kept = hit === -2 ? [] : fields.filter((_, i) => i !== hit), echoed = hit === -2 ? fields.join(" | ") : hit >= 0 ? fields[hit]! : "";
+  const input = [joinInput(kept), echoed].filter(Boolean).join("\n");
+  if (!input || !outcome) return clipCaptureUtf8(input || outcome, max);
+  const size = Buffer.byteLength(outcome);
+  if (size <= max) {
+    const head = size + 1 < max ? clipCaptureUtf8(input, max - size - 1).trimEnd() : "";
+    return head ? `${head}\n${outcome}` : outcome;
+  }
+  const head = clipCaptureUtf8(input, max >> 2).trimEnd();
+  return clipCaptureUtf8(head ? `${head}\n${outcome}` : outcome, max);
 }
