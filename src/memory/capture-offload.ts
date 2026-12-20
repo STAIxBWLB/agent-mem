@@ -29,7 +29,7 @@ interface ShardPlan { file: string; stamp: string; watermark: number; facts: Sha
 export interface CaptureOffloadPreview { preview: true; target: string; fingerprint: string; shards: ShardReceipt[] }
 export interface CaptureOffloadResult { preview: false; target: string; fingerprint: string; manifest?: string; shards: ShardReceipt[] }
 export type CaptureOffloadStatus = { rows: number; oldestDays: number | null; capLoss: number; hold: boolean } | { unavailable: true };
-export const captureOffloadHooks: { afterArchivePublished?: () => void } = {};
+export const captureOffloadHooks: { link?: typeof linkSync; afterArchivePublished?: () => void } = {};
 
 const changed = () => new Error("Capture or its destination changed. Preview amem capture offload again.");
 const targetError = () => new Error("Capture offload needs a directory outside the memory home. Choose a local directory with amem capture offload --to.");
@@ -136,9 +136,17 @@ function newTemporary(dir: string): { path: string; fd: number } {
   return { path, fd };
 }
 
-function publish(temp: string, final: string) {
-  // Same-filesystem linking publishes a complete file without the overwrite behavior of portable rename.
-  linkSync(temp, final);
+function publish(temp: string, final: string, temporaries: Set<string>) {
+  try { (captureOffloadHooks.link ?? linkSync)(temp, final); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "EEXIST") throw conflict();
+    if (code && ["ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EPERM"].includes(code))
+      throw new Error("The archive filesystem refused a hard link. Use amem capture offload --to on a local filesystem that supports hard links.");
+    throw error;
+  }
+  unlinkSync(temp);
+  temporaries.delete(temp);
   fsyncDirectory(dirname(final));
 }
 
@@ -196,6 +204,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
   assertDirectory(target);
   fsyncDirectory(dirname(target));
   const staged: { shard: ShardPlan; temporary?: string; final: string }[] = [];
+  const temporaries = new Set<string>();
   try {
     for (const shard of pending) {
       const { archiveFile: final, first, through } = shard.facts;
@@ -211,6 +220,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
         continue;
       }
       const temp = newTemporary(dir);
+      temporaries.add(temp.path);
       staged.push({ shard, temporary: temp.path, final });
       await stageShard(shard, temp, result.screen);
     }
@@ -221,10 +231,9 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
         ({ ...fileFacts, file: final.slice(target.length + 1) })) }) + "\n";
     if (!matchesPublished(manifest, Buffer.byteLength(receipt), createHash("sha256").update(receipt).digest("hex"))) {
       const temp = newTemporary(target);
-      try {
-        try { writeFileSync(temp.fd, receipt); fsyncSync(temp.fd); } finally { closeSync(temp.fd); }
-        publish(temp.path, manifest);
-      } finally { unlinkSync(temp.path); }
+      temporaries.add(temp.path);
+      try { writeFileSync(temp.fd, receipt); fsyncSync(temp.fd); } finally { closeSync(temp.fd); }
+      publish(temp.path, manifest, temporaries);
     }
     for (const { shard, temporary, final } of staged) {
       const writer = new Database(shard.file, WRITE);
@@ -234,7 +243,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
           assertFormatFloor(result.base, "capture");
           result.screen.assertCurrent();
           if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
-          if (temporary) publish(temporary, final);
+          if (temporary) publish(temporary, final, temporaries);
           else {
             if (!matchesPublished(final, shard.facts.bytes, shard.facts.sha256)) throw conflict();
             fsyncDirectory(dirname(final));
@@ -246,5 +255,5 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       } finally { writer.close(); }
     }
     return { preview: false, target, fingerprint, manifest, shards: facts };
-  } finally { for (const { temporary } of staged) if (temporary) unlinkSync(temporary); }
+  } finally { for (const temporary of temporaries) unlinkSync(temporary); }
 }

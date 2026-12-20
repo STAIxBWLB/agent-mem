@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore, writeCaptureConfigFile } from "../src/memory/capture.ts";
@@ -11,6 +11,7 @@ import { realPath } from "../src/memory/platform.ts";
 const roots: string[] = [];
 afterEach(() => {
   delete captureOffloadHooks.afterArchivePublished;
+  delete captureOffloadHooks.link;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -94,7 +95,10 @@ test("offload reuses an exact durable file after interruption and refuses change
   const first = add(project, "first archived fixture");
   const request = { to, project };
   const preview = await previewCaptureOffload(base, request);
-  captureOffloadHooks.afterArchivePublished = () => { throw new Error("fixture interruption"); };
+  captureOffloadHooks.afterArchivePublished = () => {
+    expect(archiveFiles(to).some(path => path.includes(".amem-offload-"))).toBe(false);
+    throw new Error("fixture interruption");
+  };
   await expect(confirmCaptureOffload(base, request, preview.fingerprint)).rejects.toThrow("fixture interruption");
   delete captureOffloadHooks.afterArchivePublished;
   const [file] = archiveFiles(to).filter(path => path.endsWith(".jsonl"));
@@ -113,6 +117,32 @@ test("offload reuses an exact durable file after interruption and refuses change
   await confirmCaptureOffload(base, request, next.fingerprint);
   expect(archiveFiles(to).filter(path => path.endsWith(".jsonl"))).toHaveLength(2);
   expect(readFileSync(file!, "utf8")).toBe(saved);
+});
+
+test.each(["EEXIST", "ENOTSUP"])("offload refuses a hard link failure (%s) without moving the watermark", async code => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-link";
+  const row = add(project, "pending archive fixture");
+  const before = captureSnapshot(row.file);
+  const request = { to, project };
+  const preview = await previewCaptureOffload(base, request);
+  const final = preview.shards[0]!.archiveFile!;
+  captureOffloadHooks.link = (temporary, destination) => {
+    if (destination !== final) return linkSync(temporary, destination);
+    if (code === "EEXIST") {
+      writeFileSync(final, "competing archive file\n", { flag: "wx" });
+      return linkSync(temporary, destination);
+    }
+    throw Object.assign(new Error("fixture filesystem has no hard links"), { code });
+  };
+  await expect(confirmCaptureOffload(base, request, preview.fingerprint)).rejects.toThrow(
+    code === "EEXIST" ? "does not match" : "supports hard links",
+  );
+  // The failed writer transaction can touch SQLite shared-memory lock bookkeeping.
+  expect(captureSnapshot(row.file).slice(0, 2)).toEqual(before.slice(0, 2));
+  expect((await previewCaptureOffload(base, request)).shards[0]).toMatchObject({ first: row.id, rows: 1 });
+  expect(archiveFiles(to).some(path => path.includes(".amem-offload-"))).toBe(false);
+  if (code === "EEXIST") expect(readFileSync(final, "utf8")).toBe("competing archive file\n");
+  else expect(existsSync(final)).toBe(false);
 });
 
 test("hold protects unarchived rows from age and counts unarchived cap deletions", async () => {
