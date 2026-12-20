@@ -1,4 +1,5 @@
 import { memorySessionProcessOptions } from "./platform.ts";
+import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SHORT_TERM_AUTHORED_DAYS, readToolRetentionFile } from "./capture-windows.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -60,11 +61,15 @@ export interface CapacityReport {
   metrics: { samples: number; hookP95Ms: number | null; hookRssMB: number | null; searchP95Ms: number | null; searchRssMB: number | null; mcpPhasePeak: { phase: string; wallMs: number; rssMB: number; peakRaised: boolean; shared?: boolean } | null };
   projected: { days: number; bytes: number };
   current: CaptureConfig;
+  /** #1104: the home default tool-event window in effect (the built-in when unset), never longer than `current.retentionDays`. */
+  currentToolRetentionDays: number;
   diskShare: number;
   proposal: {
     capMb: number; retentionDays: number; reason: string;
+    /** #1104: the proposed tool-event window (`tool_retention_days`), never longer than `retentionDays`. */
+    toolRetentionDays: number;
     reasons: {
-      disk: ("disk-share-retention" | "retention-ceiling" | "disk-share-cap")[];
+      disk: ("disk-share-retention" | "retention-ceiling" | "disk-share-cap" | "retention-above-short-term-window")[];
       performance: ("r3-search-rss" | "r2-hook-cost")[];
       performanceOnlyCuts: ("retention" | "cap")[];
     };
@@ -86,7 +91,8 @@ export interface SplitInput {
 const ACTIVITY_HALF_LIFE_DAYS = 14, ACTIVITY_FLOOR = 0.02, SPLIT_HORIZON_DAYS = 30;
 // ponytail: a quiet shard keeps its last month of rows, counted from its last capture, so a proposal never empties a shard that merely went quiet (gc evicts by
 // age from now). That floor is the one case allowed above the year ceiling: a shard idle for more than 335 days keeps idle days plus the floor. The upgrade path is a configured floor.
-const SPLIT_RETENTION_FLOOR_DAYS = 30;
+// #1104: a shard's authored window never falls below the candidate lifecycle (30 days plus a 7-day shown grace, #368).
+const SPLIT_RETENTION_FLOOR_DAYS = CAPTURE_AUTHORED_FLOOR_DAYS;
 
 /** Share `amount` whole MB over `items` in proportion to weight x want, no item above its want (a bounded water-fill); the shares sum to at most `amount`. */
 function waterFill(items: { key: string; weight: number; want: number }[], amount: number): Map<string, number> {
@@ -141,7 +147,7 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
     const base = Math.max(1, Math.ceil(useMb)), need = Math.max(base, Math.ceil(useMb + growthMb * SPLIT_HORIZON_DAYS * activity));
     const windowDays = Math.round(SPLIT_RETENTION_FLOOR_DAYS + (RETENTION_CEILING_DAYS - SPLIT_RETENTION_FLOOR_DAYS) * activity);
     // A shard with no capture time holds no row to protect; the idle floor applies to a known last capture only.
-    const retentionDays = Math.max(windowDays, known ? Math.ceil(days) + SPLIT_RETENTION_FLOOR_DAYS : 0);
+    const retentionDays = Math.min(RETENTION_CEILING_DAYS, Math.max(windowDays, known ? Math.ceil(days) + SPLIT_RETENTION_FLOOR_DAYS : 0));
     return { key: shard.key, useMb, activity, weight, base, need, retentionDays, cap: 1 };
   });
   const totalNeed = rows.reduce((sum, row) => sum + row.need, 0), totalBase = rows.reduce((sum, row) => sum + row.base, 0);
@@ -184,8 +190,9 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
 const MB = 1048576, GROWTH_DAYS = 7, PROJECT_DAYS = 30;
 // #565: accepted live amem mcp lifetime maxRSS. The CI fixture peak gate stays at 200 MB.
 const LIVE_MCP_SEARCH_RSS_MB = 320;
-// ponytail: the advisor never proposes more than a year of retention. The ceiling keeps a quiet home's proposal finite; the upgrade path is a person setting (a configured ceiling) once someone wants longer.
-const RETENTION_CEILING_DAYS = 365;
+// #1104: capture is short-term memory, so the advisor never proposes more than the short-term windows (ruled 2026-12-20: 14 days for
+// tool events, 45 for authored rows). It replaces the 365-day ceiling of the 2026-10-17 decision. A longer setting is named, never kept by the advisor.
+const RETENTION_CEILING_DAYS = CAPTURE_SHORT_TERM_AUTHORED_DAYS;
 
 export function capacityReport(opts: {
   home?: string; memoryDir?: string; diskShare?: number; now?: () => number;
@@ -241,28 +248,35 @@ export function capacityReport(opts: {
   // The single proposal below is one shard's bounds (the home default). #15 T5 (D7): `split` shares the machine-wide budget across the shards, so a
   // home with N shards no longer holds N x cap once `amem capacity apply --split --confirm` writes it.
   const budgetBytes = diskShare * disk.freeBytes;
-  // Growth (owner decision 2026-10-17, item 2): propose the largest cap and retention that fit the disk share, above the current values when there is room.
-  // The cap's ceiling is the disk-share bound itself. A person's own setting above the retention ceiling is never proposed down for the ceiling alone.
-  const retentionCeiling = Math.max(RETENTION_CEILING_DAYS, current.retentionDays);
-  let capMb = Math.max(1, Math.floor(budgetBytes / MB));
-  let retentionDays = retentionCeiling;
+  // #1104: the proposal is the short-term windows, cut further only when the disk share or a performance budget binds.
+  // The cap is projected over the tool window, where nearly all bytes live, and never exceeds the disk-share bound.
+  const currentToolRetentionDays = Math.min(readToolRetentionFile(join(base, "capture-config.json")) ?? CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, current.retentionDays);
+  const diskShareCap = Math.max(1, Math.floor(budgetBytes / MB));
+  let toolRetentionDays = CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  let retentionDays = RETENTION_CEILING_DAYS;
   const binding: string[] = [];
   const reasons: CapacityReport["proposal"]["reasons"] = { disk: [], performance: [], performanceOnlyCuts: [] };
+  if (current.retentionDays > RETENTION_CEILING_DAYS || currentToolRetentionDays > CAPTURE_DEFAULT_TOOL_RETENTION_DAYS) {
+    reasons.disk.push("retention-above-short-term-window");
+    binding.push(`retention above short-term window: ${currentToolRetentionDays} days for tool events and ${current.retentionDays} for authored rows exceed ${CAPTURE_DEFAULT_TOOL_RETENTION_DAYS} and ${RETENTION_CEILING_DAYS}`);
+  }
   const fitDays = bytesPerDay > 0 ? Math.floor(budgetBytes / bytesPerDay) : Infinity;
-  if (fitDays < retentionCeiling) {
-    retentionDays = Math.max(1, fitDays);
+  if (fitDays < toolRetentionDays) {
+    toolRetentionDays = Math.max(1, fitDays);
     reasons.disk.push("disk-share-retention");
-    binding.push("disk-share retention: steady-state capture at the current growth fills the disk-share bound");
+    binding.push("disk-share retention: steady-state capture at the current growth fills the disk-share bound within the tool window");
   } else {
     reasons.disk.push("retention-ceiling");
-    binding.push(`retention ceiling: ${retentionCeiling} days fit the disk share, so the ceiling stops growth`);
+    binding.push(`short-term window: ${toolRetentionDays} days for tool events and ${retentionDays} for authored rows fit the disk share`);
   }
+  let capMb = bytesPerDay > 0 ? Math.min(diskShareCap, Math.max(Math.min(diskShareCap, CAPTURE_DEFAULT_CAP_MB), Math.ceil(2 * bytesPerDay * toolRetentionDays / MB))) : diskShareCap;
   reasons.disk.push("disk-share-cap");
-  binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
+  binding.push("disk-share cap: the cap covers twice the growth over the tool window, within the disk-share bound");
   if (metrics.searchRssMB !== null && metrics.searchRssMB > LIVE_MCP_SEARCH_RSS_MB) {
-    const reducedDays = Math.max(1, Math.floor(retentionDays / 2));
-    if (retentionDays >= current.retentionDays && reducedDays < current.retentionDays) reasons.performanceOnlyCuts.push("retention");
-    retentionDays = reducedDays;
+    // Tool rows carry the search volume; the authored window stays above the candidate lifecycle.
+    const reducedDays = Math.max(1, Math.floor(toolRetentionDays / 2));
+    if (toolRetentionDays >= currentToolRetentionDays && reducedDays < currentToolRetentionDays) reasons.performanceOnlyCuts.push("retention");
+    toolRetentionDays = reducedDays;
     reasons.performance.push("r3-search-rss");
     binding.push(`R3 search RSS: measured MCP search process peak exceeds ${LIVE_MCP_SEARCH_RSS_MB} MB`);
   }
@@ -287,7 +301,8 @@ export function capacityReport(opts: {
     projected: { days: PROJECT_DAYS, bytes: Math.round(bytes + bytesPerDay * PROJECT_DAYS) },
     current,
     diskShare,
-    proposal: { capMb, retentionDays, reason, reasons },
+    currentToolRetentionDays,
+    proposal: { capMb, retentionDays, toolRetentionDays, reason, reasons },
     split,
     ...(splitRefused ? { splitRefused } : {}),
   };

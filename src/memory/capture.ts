@@ -16,6 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
+import { authoredEventSql, captureCutoffs, readToolRetentionFile, toolRetentionDays } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -46,7 +47,8 @@ import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Av
  */
 
 export const CAPTURE_DEFAULT_CAP_MB = 512;
-export const CAPTURE_DEFAULT_RETENTION_DAYS = 90;
+/** #1104 option A: capture is short-term memory. This is the authored-row window (Record, Recap, Compact); tool events use `tool_retention_days` (14). */
+export const CAPTURE_DEFAULT_RETENTION_DAYS = 45;
 /** Well under the 150 ms R2 wall budget even with process startup: contention spools instead of waiting. */
 export const CAPTURE_BUSY_TIMEOUT_MS = 25;
 /** Eviction and drain work per invocation, so a shrunk cap or a long outage is worked off over many hooks. */
@@ -186,7 +188,8 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
     next.retentionDays = config.retentionDays;
   }
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS }) + "\n", { mode: 0o600 });
+  const tool = readToolRetentionFile(path); // #1104: a tool window set beside these keys survives the rewrite
+  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS, ...(tool === undefined ? {} : { tool_retention_days: tool }) }) + "\n", { mode: 0o600 });
   return next;
 }
 
@@ -253,6 +256,8 @@ export class CaptureStore {
   private readonly caps: import("./capture-input.ts").CaptureCaps;
   private readonly capMb: number;
   private readonly retentionDays: number;
+  /** #1104: tool-event window, never longer than `retentionDays` (the authored window). */
+  private readonly toolRetentionDays: number;
   /** Set when the schema setup itself met the lock: appends spool without touching the database again. */
   private contended = false;
   private readonly readOnly: boolean;
@@ -296,6 +301,7 @@ export class CaptureStore {
     const config = readCaptureConfig(this.dir, this.base); // each invocation: a config change applies at the next hook
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
+    this.toolRetentionDays = toolRetentionDays(this.dir, this.base, this.retentionDays);
     this.now = opts.now ?? Date.now;
     const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
     // F4: the person's PII patterns screen every excerpt and their deny paths filter every path, whoever appends (hook, ingest or library). A host's own `screen` replaces only the secret part.
@@ -749,7 +755,9 @@ export class CaptureStore {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
     const start = performance.now();
-    const expired = this.evictWhere("at < ?", [new Date(this.now() - this.retentionDays * 24 * 3600_000).toISOString()], start);
+    // #1104: one bounded pass over both classes. A tool row leaves after the tool window, an authored row after the authored one.
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.retentionDays);
+    const expired = cut ? this.evictWhere(`at < ? AND (NOT ${authoredEventSql()} OR at < ?)`, [cut.tool, cut.authored], start) : { rows: 0, bytes: 0 };
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {

@@ -25,7 +25,8 @@ import { assertProjectActive, lifecycleResolver } from "./lifecycle.ts";
 export { machineId, type Machine } from "./machine.ts";
 import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";
-import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, searchFileName } from "./search-fts.ts";
+import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, captureSearchWindows, searchFileName } from "./search-fts.ts";
+import { toolRetentionDays } from "./capture-windows.ts";
 import { assertCuratedShardPaths, ensureShardDescriptor, PlacementRealmRefusal, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveStrictShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
 import { SESSION_KEY } from "./capture-input.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
@@ -1760,7 +1761,7 @@ export class MemoryStore {
     for (const store of this.readStores()) store.syncSearchIndex();
     const now = this.now();
     const hits: SearchHit[] = [];
-    let captureShard: string | undefined, captureNotBefore: string | undefined;
+    let captureShard: string | undefined, captureNotBefore: string | undefined, captureToolNotBefore: string | undefined;
     // The project filter runs inside the FTS query (its rows plus shared ones), so a busy sibling project can never
     // starve this project's LIMIT.
     // Superseded, forgotten, expired and `since` rows are filtered after FTS, so a fixed candidate cap could be filled
@@ -1800,9 +1801,12 @@ export class MemoryStore {
       const retained = Number.isFinite(cutoff.getTime()) ? cutoff.toISOString() : undefined;
       const since = f.since && Number.isFinite(Date.parse(f.since)) ? new Date(Date.parse(f.since)).toISOString() : undefined;
       captureNotBefore = since && (!retained || since > retained) ? since : retained;
+      // #1104: tool and other hook events are recalled only within the shorter tool window.
+      const toolCutoff = Number.isFinite(days) ? new Date(now - toolRetentionDays(shard, this.memoryBaseDir, days) * 24 * 3600_000) : undefined;
+      captureToolNotBefore = toolCutoff && Number.isFinite(toolCutoff.getTime()) ? toolCutoff.toISOString() : undefined;
       // First reproduce the old unweighted BM25 candidate window. Only these baseline capture slots may change;
       // curated membership and positions are not affected by conversational weighting or session collapse.
-      for (const { row, rank } of captureSearch(shard, q, Math.max(limit * 4, 32), captureNotBefore, { weightEvents: false, onePerSession: false })) {
+      for (const { row, rank } of captureSearchWindows(shard, q, Math.max(limit * 4, 32), captureNotBefore, captureToolNotBefore, { weightEvents: false, onePerSession: false })) {
         const selected: SearchHit = { source: "capture", score: rankedScore(rank, "capture", row.at, now), capture: row };
         if (f.explain) selected.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, selected.score);
         hits.push(selected);
@@ -1823,7 +1827,7 @@ export class MemoryStore {
     if (!captureSlots || !captureShard) return { engine: "fts5", hits: baseline };
     // Stream session representatives in complete weighted-score order; the legacy
     // baseline above still owns noncapture slots and exposed scores remain unweighted.
-    const weighted = captureSearch(captureShard, q, captureSlots, captureNotBefore,
+    const weighted = captureSearchWindows(captureShard, q, captureSlots, captureNotBefore, captureToolNotBefore,
       { weightEvents: true, onePerSession: true, now });
     const replacements = weighted.map(({ row, rank }) => {
       const score = rankedScore(rank, "capture", row.at, now), hit: SearchHit = { source: "capture", score, capture: row };

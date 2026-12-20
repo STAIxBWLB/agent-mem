@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCaptureConfig } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
+import { authoredEventSql, captureCutoffs, toolRetentionDays, type CaptureCutoffs } from "./capture-windows.ts";
 
 /**
  * #15 T5 / D3: `amem gc`. Applies each shard's own R6 bounds (its retention window and size cap, the shard config over the home default) across every
@@ -18,7 +19,8 @@ import { lifecycleResolver } from "./lifecycle.ts";
 
 /** `trimRows`: unexpired rows, oldest first, that must go for the shard to fit its cap once the expired ones are gone. `evict()` removes them in whole batches. */
 export interface GcShardPlan { key: string; state: "active" | "archived"; rows: number; bytes: number; capMb: number; retentionDays: number; expiredRows: number; overCap: boolean; trimRows: number }
-export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean }
+/** `remainingExpired` (#1104): rows still past their window after this run's bounded batches; the next `gc --confirm` continues. */
+export interface GcShardResult { key: string; expired: number; trimmed: number; batches: number; remainingOverCap: boolean; remainingExpired?: number }
 export interface GcSkip { key: string; reason: string }
 export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: GcSkip[]; retiredIndexes?: ReturnType<typeof collectRetiredIndexes> }
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
@@ -33,33 +35,37 @@ export function planGc(base: string, opts: { now?: () => number } = {}): GcShard
     for (const dir of shard.machineDirs) {
       const config = readCaptureConfig(dir, base);
       capMb = config.capMb; retentionDays = config.retentionDays;
-      const stats = captureShardStats(dir), cutoff = new Date(now() - config.retentionDays * 24 * 3600_000).toISOString();
+      const stats = captureShardStats(dir), cut = captureCutoffs(now(), toolRetentionDays(dir, base, config.retentionDays), config.retentionDays);
       rows += stats.rows; bytes += stats.bytes;
-      expiredRows += expiredIn(dir, cutoff);
-      trimRows += trimIn(dir, cutoff, config.capMb * 1024 * 1024);
+      if (!cut) continue;
+      expiredRows += expiredIn(dir, cut);
+      trimRows += trimIn(dir, cut, config.capMb * 1024 * 1024);
     }
     out.push({ key: shard.key, state, rows, bytes, capMb, retentionDays, expiredRows, overCap: capMb > 0 && bytes > capMb * 1024 * 1024, trimRows });
   }
   return out.sort((a, b) => a.key.localeCompare(b.key));
 }
 
-function expiredIn(dir: string, cutoff: string): number {
+/** #1104: past its window, per class. The tool cutoff is the later one. */
+const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+
+function expiredIn(dir: string, cut: CaptureCutoffs): number {
   if (!existsSync(join(dir, "capture.db"))) return 0;
   try {
     const db = new Database(join(dir, "capture.db"), { readonly: true });
-    try { db.run("PRAGMA busy_timeout = 3000"); return (db.query("SELECT COUNT(*) AS n FROM rows WHERE at < ?").get(cutoff) as { n: number }).n; }
+    try { db.run("PRAGMA busy_timeout = 3000"); return (db.query(`SELECT COUNT(*) AS n FROM rows WHERE ${EXPIRED}`).get(cut.tool, cut.authored) as { n: number }).n; }
     finally { db.close(); }
   } catch { return 0; }
 }
 
 /** Each machine directory has its own cap (evict() runs per store): the unexpired rows, oldest first, that must go to fit it. Read-only. */
-function trimIn(dir: string, cutoff: string, capBytes: number): number {
+function trimIn(dir: string, cut: CaptureCutoffs, capBytes: number): number {
   if (capBytes <= 0 || !existsSync(join(dir, "capture.db"))) return 0;
   try {
     const db = new Database(join(dir, "capture.db"), { readonly: true });
     try {
       db.run("PRAGMA busy_timeout = 3000");
-      const kept = db.query("SELECT bytes FROM rows WHERE at >= ? ORDER BY at, id").all(cutoff) as { bytes: number }[];
+      const kept = db.query(`SELECT bytes FROM rows WHERE NOT (${EXPIRED}) ORDER BY at, id`).all(cut.tool, cut.authored) as { bytes: number }[];
       let left = kept.reduce((sum, row) => sum + row.bytes, 0), n = 0;
       for (const row of kept) { if (left <= capBytes) break; left -= row.bytes; n++; }
       return n;
@@ -80,7 +86,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
   }
   for (const shard of walkShards(base)) {
     if (stateOf(shard.key) === "forgotten") { result.skipped.push({ key: shard.key, reason: "forgotten" }); continue; }
-    let expired = 0, trimmed = 0, batches = 0, over = false;
+    let expired = 0, trimmed = 0, batches = 0, over = false, remaining = 0;
     try {
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
@@ -94,9 +100,11 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
           }
           const stats = store.stats();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
+          const config = readCaptureConfig(dir, base), cut = captureCutoffs(now(), toolRetentionDays(dir, base, config.retentionDays), config.retentionDays);
+          if (cut) remaining += expiredIn(dir, cut);
         } finally { store.close(); }
       }
-      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over });
+      result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}) });
     } catch (error) {
       const message = String((error as Error)?.message ?? error);
       // A locked, corrupt or unreadable shard is reported and never stops the others; the message carries no row text.
