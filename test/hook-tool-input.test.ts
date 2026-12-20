@@ -200,6 +200,21 @@ test("#1100 review 2: an outcome at or one byte below the cap is kept whole, and
   expect(Buffer.byteLength(excerpt)).toBeLessThanOrEqual(90);
 });
 
+test("#1100 keeps a proven echoed command ahead of a description's byte budget", () => {
+  const command = "make check", description = "a long description ".repeat(20);
+  const fields = toolInputFields({ command, description });
+  const outcome = "failed: " + "x".repeat(80);
+  const cap = Buffer.byteLength(outcome) + Buffer.byteLength(command) + 1;
+  expect(toolCaptureExcerpt(fields, `${command}\n${outcome}`, cap)).toBe(`${command}\n${outcome}`);
+  expect(toolCaptureExcerpt(fields, `${command}\n${outcome}`, Buffer.byteLength(outcome))).toBe(outcome);
+
+  const result = { stdout: outcome, stderr: "", interrupted: false };
+  const serialized = JSON.stringify(result);
+  const structuredCap = Buffer.byteLength(serialized) + Buffer.byteLength(command) + 1;
+  expect(toolCaptureExcerpt(fields, { ...result, stdout: `${command}\n${outcome}` }, structuredCap))
+    .toBe(`${command}\n${serialized}`);
+});
+
 test("#1100 review 2: a structured Bash result is checked on stdout and keeps its other fields", () => {
   const fields = toolInputFields({ command: "make check" });
   const excerpt = toolCaptureExcerpt(fields, { stdout: "make check\nall passed", stderr: "", interrupted: false, isImage: false });
@@ -211,6 +226,8 @@ test("#1100 review 2: a structured Bash result is checked on stdout and keeps it
 
 test("#1100 review 2: the whole joined line is an exact echo only when every field is unchanged", () => {
   expect(toolCaptureExcerpt(toolInputFields({ command: "grep x", path: "src" }), "grep x | src\n3 hits")).toBe("grep x | src\n3 hits");
+  const withTrailingSpace = toolInputFields({ command: "make check", description: "run the suite " });
+  expect(toolCaptureExcerpt(withTrailingSpace, "make check | run the suite\n3 pass")).toBe("make check | run the suite\n3 pass");
   const clipped = toolInputFields({ command: "y".repeat(600), path: "src" });
   expect(toolCaptureExcerpt(clipped, `${clipped.join(" | ")}\nok`)).toBe(`${"y".repeat(512)}\n${clipped.join(" | ")}\nok`);
 });

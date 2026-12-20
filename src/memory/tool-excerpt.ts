@@ -46,7 +46,7 @@ function splitEcho(fields: readonly string[] & { whole?: boolean[] }, text: stri
   const joined = fields.join(" | ");
   // The whole joined line proves an echo only when every field is unchanged and the join was not clipped.
   if (fields.length > 1 && fields.every((_, i) => fields.whole?.[i] !== false) && Buffer.byteLength(joined) <= TOOL_INPUT_LINE_BYTES) {
-    const rest = at(joined);
+    const rest = at(joined.trimEnd());
     if (rest !== undefined) return { hit: -2, rest };
   }
   for (let i = 0; i < fields.length; i++) {
@@ -62,8 +62,8 @@ function splitEcho(fields: readonly string[] & { whole?: boolean[] }, text: stri
  * that the content repeats exactly, as all of it or as its first complete line, is stored once; for a structured result the
  * check reads its `stdout` and `stderr` strings and keeps every other field. Only the first such field is removed; an equal
  * value in another role stays. Budgeting puts the distinct outcome first: when it fits `max` it is kept whole and the input
- * (the echoed line included) takes only what remains, with its separator only when some input fits; a larger outcome leaves
- * the input a quarter. The result is clipped on a UTF-8 boundary.
+ * takes only what remains; a larger outcome leaves the input a quarter. If the proved echo fits that input budget,
+ * optional fields can only use what remains after it. The result is clipped on a UTF-8 boundary.
  */
 export function toolCaptureExcerpt(fields: readonly string[] & { whole?: boolean[] }, content: unknown, max = Number.MAX_SAFE_INTEGER): string {
   let hit = -1, outcome: string;
@@ -79,14 +79,17 @@ export function toolCaptureExcerpt(fields: readonly string[] & { whole?: boolean
     const split = splitEcho(fields, stripPrivateSpans(typeof content === "string" ? content : JSON.stringify(content) ?? ""));
     hit = split.hit; outcome = split.rest;
   }
-  const kept = hit === -2 ? [] : fields.filter((_, i) => i !== hit), echoed = hit === -2 ? fields.join(" | ") : hit >= 0 ? fields[hit]! : "";
-  const input = [joinInput(kept), echoed].filter(Boolean).join("\n");
-  if (!input || !outcome) return clipCaptureUtf8(input || outcome, max);
-  const size = Buffer.byteLength(outcome);
-  if (size <= max) {
-    const head = size + 1 < max ? clipCaptureUtf8(input, max - size - 1).trimEnd() : "";
-    return head ? `${head}\n${outcome}` : outcome;
-  }
-  const head = clipCaptureUtf8(input, max >> 2).trimEnd();
-  return clipCaptureUtf8(head ? `${head}\n${outcome}` : outcome, max);
+  const other = hit === -2 ? "" : joinInput(fields.filter((_, i) => i !== hit));
+  const echoed = hit === -2 ? joinInput(fields) : hit >= 0 ? fields[hit]! : "";
+  const input = [other, echoed].filter(Boolean).join("\n");
+  if (!input) return clipCaptureUtf8(outcome, max);
+  const outcomeBytes = Buffer.byteLength(outcome);
+  const inputBudget = !outcome ? max : outcomeBytes <= max ? Math.max(0, max - outcomeBytes - 1) : Math.floor(max / 4);
+  const echoBytes = Buffer.byteLength(echoed);
+  const head = other && echoed && echoBytes <= inputBudget && Buffer.byteLength(input) > inputBudget
+    ? [clipCaptureUtf8(other, Math.max(0, inputBudget - echoBytes - 1)).trimEnd(), echoed].filter(Boolean).join("\n")
+    : clipCaptureUtf8(input, inputBudget);
+  if (!outcome) return head;
+  const trimmed = head.trimEnd();
+  return clipCaptureUtf8(trimmed ? `${trimmed}\n${outcome}` : outcome, max);
 }
