@@ -59,11 +59,11 @@ test("growth is capped by the disk share: the proposal never projects past it, a
   const freeBytes = Math.ceil((probe.capture.bytesPerDay * 30) / 0.02);
   const grown = capacityReport({ home: dir, ...readings({ freeBytes }) });
   const budget = 0.02 * freeBytes;
-  expect(grown.proposal.retentionDays).toBe(Math.floor(budget / grown.capture.bytesPerDay));
-  expect(grown.proposal.retentionDays).toBeGreaterThan(14);
-  expect(grown.proposal.retentionDays).toBeLessThan(45);
+  // #1104: the authored window keeps the 37-day candidate floor; the tool window, where the bytes live, fits the share.
+  expect(Math.floor(budget / grown.capture.bytesPerDay)).toBeLessThan(37);
+  expect(grown.proposal.retentionDays).toBe(37);
   expect(grown.proposal.toolRetentionDays).toBe(14);
-  expect(grown.proposal.retentionDays * grown.capture.bytesPerDay).toBeLessThanOrEqual(budget); // and still inside the share
+  expect(grown.proposal.toolRetentionDays * grown.capture.bytesPerDay).toBeLessThanOrEqual(budget); // and the tool window inside the share
   expect(grown.proposal.reason).toContain("disk-share retention");
   expect(grown.proposal.capMb * MB).toBeLessThanOrEqual(Math.max(MB, budget)); // a 30-day share is under 1 MB here, and the cap floor is 1 MB
 });
@@ -85,7 +85,8 @@ test("R2/R3 halving applies to the grown proposal", () => {
   expect(r2.proposal.capMb).toBe(Math.floor(grownCap / 2));
   expect(r2.proposal.reason).toContain("R2 hook cost");
   const r3 = capacityReport({ home: dir, ...readings({ metrics: [{ at: iso(NOW), kind: "search", rssMB: 321 }] }) });
-  expect(r3.proposal.retentionDays).toBe(Math.floor(45 / 2));
+  expect(r3.proposal.retentionDays).toBe(45);          // #1104: R3 halves the tool window; authored rows keep the candidate floor and more
+  expect(r3.proposal.toolRetentionDays).toBe(7);
   expect(r3.proposal.reason).toContain("R3 search RSS");
 });
 
@@ -98,9 +99,10 @@ test("a tight disk share binds retention, and a smaller cap binds the cap", () =
   const freeBytes = Math.ceil((probe.capture.bytesPerDay * 4.5) / 0.02); // the share holds about four days
   const bound = capacityReport({ home: dir, ...readings({ freeBytes }) });
   const budget = 0.02 * freeBytes;
-  expect(bound.proposal.retentionDays).toBe(Math.max(1, Math.floor(budget / bound.capture.bytesPerDay)));
-  expect(bound.proposal.retentionDays).toBeLessThan(45);
-  expect(bound.proposal.retentionDays * bound.capture.bytesPerDay).toBeLessThanOrEqual(budget);
+  expect(bound.proposal.toolRetentionDays).toBe(Math.max(1, Math.floor(budget / bound.capture.bytesPerDay)));
+  expect(bound.proposal.retentionDays).toBe(37);   // #1104: never below the candidate floor, and the reason says the share holds less
+  expect(bound.proposal.reason).toContain("37-day candidate floor, above what the share holds");
+  expect(bound.proposal.toolRetentionDays * bound.capture.bytesPerDay).toBeLessThanOrEqual(budget);
   expect(bound.proposal.reason).toContain("disk-share retention");
   // 2% of 5 GB free is about 102 MB: under the 512 MB default cap.
   const capped = capacityReport({ home: dir, ...readings({ freeBytes: 5 * 1024 * MB }) });
@@ -154,8 +156,8 @@ test("amem capacity reports, previews, and applies only with --confirm from a ma
   const preview = JSON.parse(await runCli(["capacity", "apply", "--cap-mb", "64", "--json"], agent)) as { preview: { target: { capMb: number } } };
   expect(preview.preview.target).toMatchObject({ capMb: 64, retentionDays: 45 });   // the unset retention falls to the proposal: no growth is measured here, so the ceiling
   expect(readCaptureConfigFile(file)).toEqual({});
-  const written = JSON.parse(await runCli(["capacity", "apply", "--cap-mb", "64", "--confirm", "--json"], agent)) as { written: { cap_mb: number; retention_days: number } };
-  expect(written.written).toEqual({ cap_mb: 64, retention_days: 45 }); // the unset value falls to the proposal
+  const written = JSON.parse(await runCli(["capacity", "apply", "--cap-mb", "64", "--confirm", "--json"], agent)) as { written: { cap_mb: number; retention_days: number; tool_retention_days: number } };
+  expect(written.written).toEqual({ cap_mb: 64, retention_days: 45, tool_retention_days: 14 }); // the unset values fall to the proposal, both windows (#1104)
   expect(readCaptureConfigFile(file)).toEqual({ capMb: 64, retentionDays: 45 });
 });
 
@@ -196,18 +198,20 @@ test("#733: capacity distinguishes disk cuts, performance-only cuts and joint co
   const enoughDisk = 75_000 * MB;
   for (const rssMB of [290, 320]) {
     const withinLiveBound = capacityReport({ home: dir, ...readings({ freeBytes: enoughDisk, metrics: [{ at: iso(NOW), kind: "search", rssMB }] }) });
-    expect(withinLiveBound.proposal.retentionDays).toBe(365);
+    expect(withinLiveBound.proposal.retentionDays).toBe(45);   // #1104 AC4: a 365-day home is offered the short-term windows
     expect(withinLiveBound.proposal.reasons.performance).toEqual([]);
     expect(withinLiveBound.proposal.reasons.performanceOnlyCuts).toEqual([]);
   }
   const measured = capacityReport({ home: dir, ...readings({ freeBytes: enoughDisk, metrics: performance }) });
   expect(measured.proposal).toEqual({
-    capMb: 750, retentionDays: 182, toolRetentionDays: 14,
-    reason: "retention ceiling: 365 days fit the disk share, so the ceiling stops growth; disk-share cap: the cap is the largest size the disk-share bound allows; above the short-term windows: 14 days for tool events and 365 for authored rows (defaults 14 and 45); R3 search RSS: measured MCP search process peak exceeds 320 MB; R2 hook cost: measured hook latency or RSS exceeds the budget",
-    reasons: { disk: ["retention-ceiling", "disk-share-cap", "retention-above-short-term-window"], performance: ["r3-search-rss", "r2-hook-cost"], performanceOnlyCuts: ["retention", "cap"] },
+    // #1104: the 365-day single window is named and the windows are proposed; R3 then halves the tool window. The tool cut comes from
+    // the windows, not from performance alone, so only the cap is a performance-only cut.
+    capMb: 750, retentionDays: 45, toolRetentionDays: 7,
+    reason: "retention ceiling: 45 days fit the disk share, so the ceiling stops growth; disk-share cap: the cap is the largest size the disk-share bound allows; retention above short-term window: 365 days for tool events and 365 for authored rows exceed 14 and 45; R3 search RSS: measured MCP search process peak exceeds 320 MB; R2 hook cost: measured hook latency or RSS exceeds the budget",
+    reasons: { disk: ["retention-ceiling", "disk-share-cap", "retention-above-short-term-window"], performance: ["r3-search-rss", "r2-hook-cost"], performanceOnlyCuts: ["cap"] },
   });
   for (const rendered of [capacityText(measured), capacityText(measured, { columns: 80 })])
-    expect(rendered).toContain("Performance-only cuts: retention, capture cap.");
+    expect(rendered).toContain("Performance-only cuts: capture cap.");
 
   const both = capacityReport({ home: dir, ...readings({ freeBytes: tightDisk, metrics: performance }) });
   expect(both.proposal.reasons).toEqual({

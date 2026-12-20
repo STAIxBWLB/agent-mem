@@ -79,8 +79,12 @@ async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: 
 
 /** Import only reviewed aliases into machine-local capture. ponytail: --limit is per source table; a merged cursor could add one combined ceiling. */
 /** #1104: imported claude-mem rows are tool-class capture, so a row older than the shard's tool window would be evicted by the next append. */
+/** Reads an existing machine identity only: a filtered import that adds nothing must not create machine.json. Without one, the home default applies. */
 function toolWindowDays(base: string, project: string): number {
-  const dir = shardMachineDir(base, project, machineId(canonicalPath(base)).id);
+  let machine: string | undefined;
+  try { const id = (JSON.parse(readFileSync(join(canonicalPath(base), "machine.json"), "utf8")) as { id?: unknown }).id; if (typeof id === "string" && /^[0-9a-f]{16}$/.test(id)) machine = id; }
+  catch { /* no identity yet */ }
+  const dir = machine === undefined ? join(base, "no-machine-scope-yet") : shardMachineDir(base, project, machine);
   return toolRetentionDays(dir, base, readCaptureConfig(dir, base).retentionDays);
 }
 

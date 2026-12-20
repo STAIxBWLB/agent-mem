@@ -1,5 +1,6 @@
 import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { loadAmemConfig } from "./config.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -40,15 +41,30 @@ export function writeToolRetentionFile(path: string, days: number): void {
   writeFileSync(path, JSON.stringify({ ...current, tool_retention_days: days }) + "\n", { mode: 0o600 });
 }
 
+/** Whether one config file sets `retention_days` (a valid value), the key every release reads. */
+function setsRetention(path: string): boolean {
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat || !stat.isFile() || stat.size > 64 * 1024) return false;
+    return positive((JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null)?.retention_days) !== undefined;
+  } catch { return false; }
+}
+
 /**
- * The tool window for a shard directory, resolved from the shard then the home default `capture-config.json`, then the built-in (#1104 Decision 1 as amended: never in amem.config.json, whose capture section rejects unknown keys in older amem) and
- * never longer than `authoredDays`, the shard's effective `retention_days`.
+ * The tool window for a shard directory, never longer than `authoredDays` (the shard's effective `retention_days`). The key lives
+ * only in `capture-config.json` files, the shard's then the home default (#1104 Decision 1 as amended: never in amem.config.json,
+ * whose capture section rejects unknown keys in older amem). AC2: the first file that sets either key decides. A file with only
+ * `retention_days`, written by an older release, keeps that single window for every row. With neither key the built-in applies.
  */
 export function toolRetentionDays(dir: string, base: string | undefined, authoredDays: number): number {
-  const configured = readToolRetentionFile(join(dir, "config.json"))
-    ?? (base === undefined ? undefined : readToolRetentionFile(join(base, "capture-config.json")))
-    ?? CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
-  return Math.min(configured, authoredDays);
+  for (const file of [join(dir, "config.json"), ...(base === undefined ? [] : [join(base, "capture-config.json")])]) {
+    const tool = readToolRetentionFile(file);
+    if (tool !== undefined) return Math.min(tool, authoredDays);
+    if (setsRetention(file)) return authoredDays;
+  }
+  // A machine configuration that sets capture.retentionDays is an explicit single window too: that file cannot carry the tool key.
+  if (base !== undefined && loadAmemConfig(base).config.capture.retentionDays !== undefined) return authoredDays;
+  return Math.min(CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, authoredDays);
 }
 
 export interface CaptureCutoffs { tool: string; authored: string }

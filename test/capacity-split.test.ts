@@ -152,7 +152,7 @@ test("the split reads capture only: it names no curated, goal or work-list quant
   const dir = home();
   seed(dir, "github.com/o/a", 5, new Date(NOW - DAY).toISOString());
   const report = capacityReport({ home: dir, now: () => NOW, ...readings });
-  for (const row of report.split) expect(Object.keys(row).sort()).toEqual(["capMb", "key", "reason", "retentionDays"]);
+  for (const row of report.split) expect(Object.keys(row).sort()).toEqual(["capMb", "key", "reason", "retentionDays", "toolRetentionDays"]);
 });
 
 // ---- the activity weight itself, pinned (a rule that only shows in the tight and the surplus case) ----

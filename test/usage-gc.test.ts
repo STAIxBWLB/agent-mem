@@ -34,6 +34,8 @@ function fill(dir: string, project: string, rows: { daysAgo: number; excerpt?: s
   for (const [i, r] of rows.entries()) store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: r.excerpt ?? `row ${i} ${"x".repeat(200)}`, at: new Date(NOW - r.daysAgo * DAY).toISOString() });
   const machineDir = store.dir; store.close();
   if (config) writeCaptureConfig(machineDir, config);
+  // These fixtures test one window per shard (#1104 AC2: an explicit single window keeps every row class on it).
+  if (config?.retentionDays !== undefined) writeToolRetentionFile(join(machineDir, "config.json"), config.retentionDays);
 }
 const machineDirOf = (base: string, key: string) => shardMachineDir(base, key, machineId(base).id);
 const rowsOf = (base: string, key: string) => captureShardStats(machineDirOf(base, key)).rows;

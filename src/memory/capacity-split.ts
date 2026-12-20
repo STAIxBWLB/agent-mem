@@ -1,4 +1,5 @@
 import { assertCliPolicy } from "./cli-attribution.ts";
+import { readToolRetentionFile, writeToolRetentionFile } from "./capture-windows.ts";
 import { lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { capacityReport, type ShardSplit } from "./capacity.ts";
@@ -17,7 +18,8 @@ import { machineId } from "./store.ts";
  * batches (R2); nothing is evicted here, and no curated note, goal or work list is read or written.
  */
 
-export interface SplitTarget { key: string; dir: string; current: Partial<CaptureConfig>; target: CaptureConfig; reason: string }
+/** #1104: `toolRetentionDays` is bound with the preview and written with the target, so the confirmed file carries both windows. */
+export interface SplitTarget { key: string; dir: string; current: Partial<CaptureConfig> & { toolRetentionDays?: number }; target: CaptureConfig & { toolRetentionDays: number }; reason: string }
 export interface SplitPreview { at: number; split: SplitTarget[]; skipped: string[] }
 /** A preview older than this is refused: the person saw those values, but the readings behind them are stale. */
 export const PREVIEW_MAX_AGE_MS = 3600_000;
@@ -28,6 +30,11 @@ const previewPath = (base: string): string => join(base, "capacity-split.preview
  * One target per non-forgotten shard that has a directory of this machine. A shard that only another machine has (a synced home) is never written here: that
  * machine's config is its own, so the shard is left out and named in `skipped`. The directory is matched by its name, which is portable, not by a path suffix.
  */
+function currentOf(file: string): SplitTarget["current"] {
+  const tool = readToolRetentionFile(file);
+  return { ...readCaptureConfigFile(file), ...(tool === undefined ? {} : { toolRetentionDays: tool }) };
+}
+
 function targets(base: string, split: ShardSplit[]): { targets: SplitTarget[]; skipped: string[] } {
   const dirs = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs]));
   const stateOf = lifecycleResolver(base);
@@ -37,7 +44,7 @@ function targets(base: string, split: ShardSplit[]): { targets: SplitTarget[]; s
     if (stateOf(row.key) === "forgotten") continue;
     const dir = (dirs.get(row.key) ?? []).find(candidate => basename(candidate) === machine);
     if (!dir) { skipped.push(row.key); continue; }
-    out.push({ key: row.key, dir, current: readCaptureConfigFile(join(dir, "config.json")), target: { capMb: row.capMb, retentionDays: row.retentionDays }, reason: row.reason });
+    out.push({ key: row.key, dir, current: currentOf(join(dir, "config.json")), target: { capMb: row.capMb, retentionDays: row.retentionDays, toolRetentionDays: row.toolRetentionDays }, reason: row.reason });
   }
   return { targets: out, skipped };
 }
@@ -52,7 +59,7 @@ export function previewSplit(base: string, opts: { diskShare?: number; now?: () 
   return { ...preview, confirm: "re-run with --confirm to write each shard's share" };
 }
 
-export function applySplit(base: string, opts: { diskShare?: number; now?: () => number } = {}): { split: SplitTarget[]; written: { key: string; cap_mb: number; retention_days: number }[] } {
+export function applySplit(base: string, opts: { diskShare?: number; now?: () => number } = {}): { split: SplitTarget[]; written: { key: string; cap_mb: number; retention_days: number; tool_retention_days: number }[] } {
   const file = previewPath(base);
   let approved: SplitPreview;
   try {
@@ -70,8 +77,9 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   if (!Array.isArray(approved.split) || identity(approved.split) !== identity(live)) throw new Error("capacity preview changed (a shard appeared or went, or a shard's config moved); re-run without --confirm");
   assertCliPolicy({ approved, live });
   const written = approved.split.map(row => {
-    const next = writeCaptureConfigFile(join(row.dir, "config.json"), row.target);
-    return { key: row.key, cap_mb: next.capMb ?? row.target.capMb, retention_days: next.retentionDays ?? row.target.retentionDays };
+    const file = join(row.dir, "config.json"), next = writeCaptureConfigFile(file, { capMb: row.target.capMb, retentionDays: row.target.retentionDays });
+    writeToolRetentionFile(file, row.target.toolRetentionDays);
+    return { key: row.key, cap_mb: next.capMb ?? row.target.capMb, retention_days: next.retentionDays ?? row.target.retentionDays, tool_retention_days: row.target.toolRetentionDays };
   });
   rmSync(file, { force: true });
   return { split: approved.split, written };

@@ -19,7 +19,7 @@ export interface StatusView {
   projectTransition?: { previousKey: string; key: string; previousCuratedNotes: number | null; aliasCommand: string; keepCommand: string };
   sessionRecap?: SessionRecapStatus;
   /** #1104: authored capture rows leaving their window within 7 days; absent when none. */
-  captureAgeOut?: { authoredDueWithin7Days: number; authoredDays: number; toolDays: number };
+  captureAgeOut?: { authoredDueWithin7Days: number; authoredDays?: number; toolDays?: number };
 }
 
 /** Human rendering options (#590): `--verbose` history lines, the wrap width and the version in the context line. */
@@ -104,7 +104,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
       fact: (recap.enabled ? "on" : "off") + ", capture cache " + recap.captureBriefCache + (unbound ? ". Check Git and the project directory." : "") }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     ...(status.captureAgeOut ? [{ state: "ok" as const, name: "capture age-out",
-      fact: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored row")} leave within 7 days (windows: ${status.captureAgeOut.toolDays} d tool events, ${status.captureAgeOut.authoredDays} d authored)` }] : []),
+      fact: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored row")} leave within 7 days${status.captureAgeOut.authoredDays !== undefined && status.captureAgeOut.toolDays !== undefined ? ` (windows: ${status.captureAgeOut.toolDays} d tool events, ${status.captureAgeOut.authoredDays} d authored)` : " (windows differ by machine)"}` }] : []),
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);
   report.note("Run amem doctor for note session coverage");

@@ -1,11 +1,21 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
 import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
-import { planGc } from "../src/memory/gc.ts";
+import { planGc, type GcResult } from "../src/memory/gc.ts";
+import { gcText } from "../src/memory/gc-text.ts";
+import { capacityReport, capacitySplit } from "../src/memory/capacity.ts";
+import type { MetricSample } from "../src/memory/metrics.ts";
+import { runCli } from "../src/cli.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
+import { CandidateStore } from "../src/memory/candidates.ts";
+import { proposeConsolidation } from "../src/memory/consolidate.ts";
+import { createStandalonePolicy } from "../src/memory/policy.ts";
+import { recordCaptureLookup, recordSourceCheck } from "../src/memory/record-candidates.ts";
+import { MemoryStore } from "../src/memory/store.ts";
 
 // #1104 option A: tool events keep 14 days, authored rows (Record, Recap, Compact) 45, and the authored window covers the candidate lifecycle.
 const cleanup: (() => void)[] = [];
@@ -77,4 +87,122 @@ test("status age-out counts only authored rows within 7 days of their window", (
   seed(dir, [{ event: "Record", daysAgo: 40 }, { event: "Recap", daysAgo: 30 }, { event: "PostToolUse", daysAgo: 13 }]);
   expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)).toEqual({ authoredDueWithin7Days: 1, authoredDays: 45, toolDays: 14 });
   expect(captureAgeOut(join(dir, "memory"), ["other"], NOW)).toBeUndefined();
+});
+
+test("AC2: a config with only retention_days, as an older release writes it, evicts every row on that single window", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 35 }, { event: "Record", daysAgo: 35 }]);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30 }) + "\n", { mode: 0o600 });   // the older writer's whole file
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(2);   // both 35-day rows, whatever their class; the 20-day tool row stays
+  expect(store.rows().map(row => row.event)).toEqual(["PostToolUse"]);
+  // This version's writer keeps both keys, so the previous release still reads retention_days and evicts nothing newer than it.
+  writeCaptureConfigFile(file, { capMb: 64 });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 30, tool_retention_days: 14 });
+});
+
+test("AC3: a 36-day-old pending Record-derived candidate keeps its quoted row through eviction and review accept verifies it", async () => {
+  const root = home(), project = "proj";
+  writeFileSync(join(root, "machine.json"), JSON.stringify({ id: "a".repeat(16), label: "fixture" }), { mode: 0o600 });
+  const queuedAt = NOW - 36 * DAY, session = captureSessionKey("session-ac3")!;
+  const writer = new CaptureStore({ memoryDir: root, project, now: () => queuedAt });
+  const record = writer.append({ project, agent: "claude", event: "Record", excerpt: "amem: decision | src/writer.ts | bounded writer lease avoids contention", paths: ["src/writer.ts"], at: new Date(queuedAt).toISOString(), session });
+  writer.append({ project, agent: "claude", event: "PostToolUse", excerpt: "tool output of the same turn", at: new Date(queuedAt).toISOString(), session });
+  writer.close();
+  expect("id" in record).toBe(true);
+  let clock = queuedAt;
+  const store = new MemoryStore({ memoryDir: root, deferPromotions: true, screen: () => "promote", now: () => clock++ });
+  const candidates = new CandidateStore({ memoryDir: root, now: () => clock });
+  cleanup.push(() => store.close(), () => candidates.close());
+  const reader = new CaptureStore({ memoryDir: root, project, now: () => queuedAt });
+  const report = await proposeConsolidation(store, candidates, { project, actor: "person", policy: () => createStandalonePolicy(), policyVersion: () => "fixed", records: () => reader.readBriefRecords() });
+  reader.close();
+  const queued = report.candidates.find(row => row.action.startsWith("record:"))!;
+  expect(queued).toBeDefined();
+  // Thirty-six days later, the next invocation evicts under the default windows: the tool row goes, the quoted Record stays.
+  clock = NOW;
+  const later = new CaptureStore({ memoryDir: root, project, now: () => NOW });
+  expect(later.evict().expired).toBe(1);
+  expect(later.rows().map(row => row.event)).toEqual(["Record"]);
+  later.close();
+  expect(candidates.get(queued.id, project)!.status).toBe("pending");
+  const accepted = candidates.accept(queued.id, { project, actor: "person", verdict: "public", store, policy: () => true, recordSource: recordSourceCheck(recordCaptureLookup(root, root)) });
+  expect(store.get(accepted.noteId, project)!.text).toContain("bounded writer lease avoids contention");
+});
+
+const advisorReadings = (over: { freeBytes?: number; metrics?: MetricSample[] } = {}) => ({
+  inject: { disk: { freeBytes: over.freeBytes ?? 500 * 1024 * 1024 * 1024, totalBytes: 1024 * 1024 * 1024 * 1024 }, memoryPressure: null, metrics: over.metrics ?? [] },
+  now: () => NOW,
+});
+
+test("AC2: a machine configuration that sets capture.retentionDays is one window for every row", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }]);
+  writeFileSync(join(dir, "memory", "capture-config.json"), "{}\n", { mode: 0o600 });
+  writeFileSync(join(dir, "memory", "amem.config.json"), JSON.stringify({ capture: { retentionDays: 30 } }), { mode: 0o600 });
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(0);
+});
+
+test("AC4: a 365-day home is named and offered both windows; preview writes nothing and --confirm writes both to the home default only", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 1 }]);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 365 }) + "\n", { mode: 0o600 });
+  const report = capacityReport({ home: dir, ...advisorReadings() });
+  expect(report.proposal).toMatchObject({ retentionDays: 45, toolRetentionDays: 14 });
+  expect(report.currentToolRetentionDays).toBe(365);
+  expect(report.proposal.reasons.disk).toContain("retention-above-short-term-window");
+  expect(report.proposal.reason).toContain("retention above short-term window");
+  process.env.AMEM_HOME = base; cleanup.push(() => { delete process.env.AMEM_HOME; });
+  const context = { cwd: dir, env: {}, stdinTTY: true };
+  const before = readFileSync(file, "utf8");
+  const preview = JSON.parse(await runCli(["capacity", "apply", "--cap-mb", "64", "--json"], context)) as { preview: { target: Record<string, number> } };
+  expect(preview.preview.target).toMatchObject({ capMb: 64, retentionDays: 45, toolRetentionDays: 14 });
+  expect(readFileSync(file, "utf8")).toBe(before);
+  await runCli(["capacity", "apply", "--cap-mb", "64", "--confirm", "--json"], context);
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 45, tool_retention_days: 14 });
+});
+
+test("the advisor never proposes an authored window below the candidate floor, under R3 or a tight disk", () => {
+  const dir = home();
+  seed(dir, Array.from({ length: 40 }, (_, i) => ({ event: "PostToolUse", daysAgo: i % 10 })));
+  const r3 = capacityReport({ home: dir, ...advisorReadings({ metrics: [{ at: new Date(NOW).toISOString(), kind: "search", rssMB: 400 }] }) });
+  expect(r3.proposal.retentionDays).toBeGreaterThanOrEqual(37);
+  expect(r3.proposal.toolRetentionDays).toBe(7);
+  const tight = capacityReport({ home: dir, ...advisorReadings({ freeBytes: 1024 }) });
+  expect(tight.proposal.retentionDays).toBe(37);
+  expect(tight.proposal.toolRetentionDays).toBeLessThan(14);
+});
+
+test("split's idle floor covers tool rows: a quiet shard written by apply --split keeps its recent tool history through eviction", () => {
+  const [row] = capacitySplit({ budgetBytes: 1024 * 1024 * 1024, now: NOW, shards: [{ key: "quiet", useBytes: 1024, growthBytesPerDay: 0, lastAt: at(20) }] });
+  expect(row!.toolRetentionDays).toBeGreaterThanOrEqual(20 + 14);
+  expect(row!.toolRetentionDays).toBeLessThanOrEqual(row!.retentionDays);
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 25 }]);
+  const writer = new CaptureStore({ home: dir, project: "proj", now: () => NOW }), shardFile = join(writer.dir, "config.json");
+  writer.close();
+  writeCaptureConfigFile(shardFile, { capMb: row!.capMb, retentionDays: row!.retentionDays });
+  writeToolRetentionFile(shardFile, row!.toolRetentionDays);   // what applySplit writes
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.evict().expired).toBe(0);
+  expect(store.rows()).toHaveLength(2);
+});
+
+test("gc text names the expired backlog a bounded run leaves and the next commands", () => {
+  const result = { dryRun: false, shards: [{ key: "proj", expired: 1024, trimmed: 0, batches: 4, remainingOverCap: false, remainingExpired: 300 }], skipped: [] } as unknown as GcResult;
+  expect(gcText(result)).toContain("300 expired left, run gc again");
+  const styled = gcText(result, { columns: 100, next: "amem gc --confirm" });
+  expect(styled).toContain("300 expired capture rows left after this bounded run");
+  expect(styled).toContain("amem capture compact");
+  expect(styled).toContain("amem gc --confirm");
+});
+
+test("status age-out leaves out rows already past their window", () => {
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 60 }, { event: "Record", daysAgo: 40 }]);
+  expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
 });

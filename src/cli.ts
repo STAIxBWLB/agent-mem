@@ -1939,23 +1939,29 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       retentionDays: options["--retention-days"] ? Number(options["--retention-days"]) : report.proposal.retentionDays,
     };
     if (!Number.isFinite(target.capMb) || target.capMb <= 0 || !Number.isFinite(target.retentionDays) || target.retentionDays <= 0) throw new Error("capacity apply needs positive --cap-mb and --retention-days");
-    const preview = administrative({ file, current: readCaptureConfigFile(file), target, reason: report.proposal.reason });
+    // #1104 AC4: the preview carries both windows; the tool window follows the proposal and never exceeds the authored one.
+    const { readToolRetentionFile, writeToolRetentionFile } = await import("./memory/capture-windows.ts");
+    const currentTool = readToolRetentionFile(file), toolTarget = Math.min(report.proposal.toolRetentionDays, target.retentionDays);
+    const preview = administrative({ file, current: { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) },
+      target: { ...target, toolRetentionDays: toolTarget }, reason: report.proposal.reason });
     const previewFile = join(memoryHome(), "capture-config.preview.json");
     if (options["--confirm"] !== true) {
       writeFileSync(previewFile, JSON.stringify(preview) + "\n", { mode: 0o600 });
       const result = { preview, confirm: "re-run with --confirm to write" };
       return options["--json"] ? JSON.stringify(result, null, 2) : capacityApplyText(result, capacityStyle, { ...capacityRender, next: confirmation });
     }
-    let approved: { file?: string; current?: unknown; target?: CaptureConfig };
+    let approved: { file?: string; current?: unknown; target?: CaptureConfig & { toolRetentionDays?: number } };
     try { approved = JSON.parse(readFileSync(previewFile, "utf8")) as typeof approved; }
     catch { throw new Error("capacity apply needs a preview first; re-run without --confirm"); }
     if (approved.file !== file || JSON.stringify(approved.current) !== JSON.stringify(preview.current)
-      || approved.target?.capMb !== target.capMb || approved.target?.retentionDays !== target.retentionDays) {
+      || approved.target?.capMb !== target.capMb || approved.target?.retentionDays !== target.retentionDays || approved.target?.toolRetentionDays !== toolTarget) {
       throw new Error("capacity preview changed; re-run without --confirm");
     }
     const written = writeCaptureConfigFile(file, target);
+    writeToolRetentionFile(file, toolTarget);
+    const toolDays = toolTarget;
     rmSync(previewFile, { force: true });
-    const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays } };
+    const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays, tool_retention_days: toolDays } };
     return options["--json"] ? JSON.stringify(result, null, 2) : capacityApplyText(result, capacityStyle, { ...capacityRender, next: confirmation });
   }
   if (sub === "projects") {

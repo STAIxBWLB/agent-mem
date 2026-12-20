@@ -16,7 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
-import { authoredEventSql, captureCutoffs, readToolRetentionFile, toolRetentionDays } from "./capture-windows.ts";
+import { authoredEventSql, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, captureCutoffs, readToolRetentionFile, toolRetentionDays } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -188,8 +188,10 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
     next.retentionDays = config.retentionDays;
   }
   mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  const tool = readToolRetentionFile(path); // #1104: a tool window set beside these keys survives the rewrite
-  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS, ...(tool === undefined ? {} : { tool_retention_days: tool }) }) + "\n", { mode: 0o600 });
+  // #1104 AC2: this version writes both windows, keeping a tool window already set. A file with only retention_days reads as one
+  // window for every row, so the built-in tool window is written explicitly rather than left implied.
+  const retention = next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS, tool = readToolRetentionFile(path) ?? Math.min(CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, retention);
+  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: retention, tool_retention_days: tool }) + "\n", { mode: 0o600 });
   return next;
 }
 

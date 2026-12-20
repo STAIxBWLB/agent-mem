@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { readToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -44,7 +45,9 @@ test("confirm writes exactly the previewed values, even when the readings behind
   const seen = Object.fromEntries(preview.split.map(row => [row.key, row.target]));
   const result = applySplit(w.base, { diskShare: 0.0001, now: () => t0 + 1000 });
   for (const key of [A, B]) {
-    expect(readCaptureConfigFile(w.configOf(key))).toEqual(seen[key]!);
+    const { toolRetentionDays, ...windows } = seen[key]!;
+    expect(readCaptureConfigFile(w.configOf(key))).toEqual(windows);
+    expect(readToolRetentionFile(w.configOf(key))).toBe(toolRetentionDays);   // #1104: both previewed windows are written
     expect(result.written.find(row => row.key === key)).toMatchObject({ cap_mb: seen[key]!.capMb, retention_days: seen[key]!.retentionDays });
   }
 });

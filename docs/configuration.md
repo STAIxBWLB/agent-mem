@@ -8,7 +8,7 @@ The machine's `amem.config.json` can opt in up to 64 canonical project keys thro
 
 ## Capture windows
 
-Capture is short-term memory (#1104). Authored rows (Record, Recap, Compact) keep `retention_days` (default 45 days) and tool and other hook events keep `tool_retention_days` (default 14 days, never longer than `retention_days`). `tool_retention_days` lives only in `capture-config.json`, in a shard's machine directory (`config.json`) or the home default. It is not an `amem.config.json` key, because older amem rejects unknown `capture` keys and would refuse the whole machine configuration. An older `amem capacity apply` rewrites the file without the key, so the tool window falls back to the built-in 14 days.
+Capture is short-term memory (#1104). Authored rows (Record, Recap, Compact) keep `retention_days` (default 45 days) and tool and other hook events keep `tool_retention_days` (default 14 days, never longer than `retention_days`). `tool_retention_days` lives only in the capture config files: a shard's machine-directory `config.json`, then the home default `capture-config.json`. The first file that sets either key decides. A file with only `retention_days`, as an older release writes it, keeps that one window for every row, and so does a machine configuration that sets `capture.retentionDays`. Without any setting the built-in 14 and 45 days apply. This version always writes both keys. It is not an `amem.config.json` key, because older amem rejects unknown `capture` keys and would refuse the whole machine configuration. An older `amem capacity apply` rewrites the file without the key, so that file then holds a single `retention_days` window.
 
 ## Record-kind shadow
 
