@@ -1,3 +1,4 @@
+import { constants, Database } from "bun:sqlite";
 import { readDeadline, remainingReadMs } from "./read-deadline.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { lstatSync, mkdirSync, readdirSync, rmSync, type BigIntStats } from "node:fs";
@@ -203,7 +204,7 @@ export function registerReaderLease(memoryDir: string, options: { busyTimeoutMs?
 
 /** Default migration checks legacy readers only; v2 activation opts into both
  * namespaces under the same root admission fence. Scope is cooperation, not authentication. */
-type ReaderCheck = { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void };
+type ReaderCheck = { includeShards?: boolean; onDeadLeaseRemoved?: (event: { pid: number; lease: string }) => void; preserveFilesOnBusy?: true; leasesOnly?: true };
 type ReaderCheckResult = { removed: number };
 export function assertNoLiveReaders(memoryDir: string, options: ReaderCheck = {}): ReaderCheckResult {
   return withNoLiveReaderAdmission(memoryDir, counts => counts, options);
@@ -211,7 +212,7 @@ export function assertNoLiveReaders(memoryDir: string, options: ReaderCheck = {}
 
 /** Publish a synchronous admission barrier before reopening reader registration. */
 export function withNoLiveReaderAdmission<T>(memoryDir: string, work: (counts: ReaderCheckResult) => T, options: ReaderCheck = {}): T {
-  return withFence(memoryDir, () => {
+  const check = () => {
     let removed = 0;
     const scopes: LeaseScope[] = options.includeShards === true ? ["legacy", "shard"] : ["legacy"];
     for (const scope of scopes) {
@@ -227,11 +228,31 @@ export function withNoLiveReaderAdmission<T>(memoryDir: string, work: (counts: R
         const liveness = processLiveness(lease.pid, lease.signature);
         if (liveness === "live") throw new Error(`legacy reader is live (pid ${lease.pid}); close it before migration`);
         if (liveness === "unknown") throw new Error(`legacy reader liveness is unknown (pid ${lease.pid})`);
+        if (options.preserveFilesOnBusy) continue;
         rmSync(file);
         removed++;
         options.onDeadLeaseRemoved?.({ pid: lease.pid, lease: name });
       }
     }
-    return work({ removed });
-  });
+    return { removed };
+  };
+  if (!options.preserveFilesOnBusy) return withFence(memoryDir, () => work(check()));
+  // A no-write probe of registered leases only, for a caller that rechecks under the fence before any effect.
+  if (options.leasesOnly) return work(check());
+  // Refuse an already-registered reader before opening a fence at all. Recheck under the same fence that registers new readers.
+  check();
+  const fence = join(memoryDir, "reader-admission.db");
+  const stat = lstatSync(fence, { throwIfNoEntry: false });
+  if (!stat) return withFence(memoryDir, () => work(check()), 0);
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const entry = lstatSync(fence + suffix, { throwIfNoEntry: false });
+    // refusal-by-design: world-action the local reader-admission file or sidecar must be inspected before compaction.
+    if (entry && (!entry.isFile() || entry.nlink !== 1)) throw new Error("amem capture compact requires a regular reader admission fence; inspect the memory home before retrying");
+  }
+  // The normal opener chmods the fence unconditionally. This path leaves an existing fence and stale leases alone.
+  const db = new Database(fence, constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_NOFOLLOW);
+  try {
+    db.run("PRAGMA busy_timeout = 0");
+    return db.transaction(() => work(check())).immediate();
+  } finally { db.close(); }
 }

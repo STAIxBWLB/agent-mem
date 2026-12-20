@@ -4,6 +4,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ## Unreleased
 
+### Added
+
+- Preview and prune local capture by class, including claude-mem imports, covered PreToolUse and exact duplicates. Pruned imports cannot be restored by restarting the import cursor. A separate previewed compact command reclaims space with SQLite VACUUM when the shard is idle and disk space permits. Refs #1097.
+
 ### Fixed
 
 - `amem usage` and `amem projects` no longer stop at a local shard outside the activated sync placement inventory. The affected entry keeps its capture and disk facts and reports unavailable curated counts with a bounded reason (`placement-local-key` or `placement-curated-unadmitted`). The `usage` curated total becomes `null` and `incompleteCurated` names the affected keys. Selector damage, unverified shards and every other refusal still fail the command, and nothing is admitted or written. Refs #1098.

@@ -1,4 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
+import { APPEND_CLAUDE_MEM_IMPORT, PRUNE_CAPTURE_BATCH, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -59,6 +60,32 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
   invalidateBriefCache(binding);
   invalidateBriefCache(binding, 2);
 }
+const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
+
+function addCaptureBytes(db: Database, delta: number): void {
+  db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?")
+    .run(String(Math.max(0, delta)), delta);
+}
+
+/** Shared deletion path. The caller holds the capture database's writer transaction. */
+function deleteCaptureRows(db: Database, dir: string, key: string, rows: readonly Pick<CaptureDeletionRow, "id" | "bytes" | "event">[]): { bytes: number; briefThrough: number } {
+  const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
+  const briefThrough = rows.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
+    ? Math.max(id, row.id) : id, 0);
+  for (const { id } of rows) db.query("DELETE FROM rows WHERE id = ?").run(id);
+  if (briefThrough) invalidateCaptureBriefCaches(dir, key);
+  if (bytes) addCaptureBytes(db, -bytes);
+  return { bytes, briefThrough };
+}
+
+function pruneCaptureBatch(db: Database, dir: string, key: string, rows: readonly CaptureDeletionRow[]): number {
+  const bytes = deleteCaptureRows(db, dir, key, rows).bytes;
+  const latest = rows.reduce((at, row) => row.agent === "claude-mem" && row.at > at ? row.at : at, "");
+  if (latest) db.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = max(value, excluded.value)")
+    .run(CLAUDE_MEM_PRUNED_THROUGH, latest);
+  return bytes;
+}
+
 export const CAPTURE_DRAIN_MAX_LINES = 1000;
 const BRIEF_SUMMARY_CANDIDATES = 32;
 const SPOOL = "spool.jsonl";
@@ -209,6 +236,8 @@ export interface CaptureSearchWindow {
 }
 
 export class CaptureStore {
+  /** #1097: the prune batch deleter, reachable only through the internal symbol so it stays off the host API. */
+  static [PRUNE_CAPTURE_BATCH] = pruneCaptureBatch;
   readonly dir: string;
   /** Highest Record or summary id inserted, replayed or evicted by a committed write on this instance. */
   briefCommitId = 0;
@@ -470,7 +499,7 @@ export class CaptureStore {
     return Number((this.db.query("SELECT value FROM meta WHERE key = 'bytes'").get() as { value: string } | null)?.value ?? "0");
   }
   private addBytes(delta: number): void {
-    this.db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?").run(String(Math.max(0, delta)), delta);
+    addCaptureBytes(this.db, delta);
   }
 
   /**
@@ -533,6 +562,24 @@ export class CaptureStore {
       this.spool(row, receipt, legacySpoolId);
       return { spooled: true };
     }
+  }
+
+  /** Imported rows need a watermark check under the same writer lock as the insert. A busy import retries from its cursor. */
+  [APPEND_CLAUDE_MEM_IMPORT](input: CaptureInput, receipt: string): "added" | "skipped" {
+    this.writable();
+    // refusal-by-design: operator-knowledge the library caller owns the project identity and stable source receipt.
+    if (input.project !== this.key || input.agent !== "claude-mem" || !input.at || !isDigest(receipt))
+      throw new Error("amem import claude-mem --capture-days requires a capture row bound to the project and a stable source receipt");
+    const row = this.normalize(input);
+    const spoolId = createHash("sha256").update(this.spoolLine(row, receipt)).digest("hex");
+    const added = this.db.transaction(() => {
+      const mark = this.db.query("SELECT value FROM meta WHERE key = ?").get(CLAUDE_MEM_PRUNED_THROUGH) as { value: string } | null;
+      return (!mark || row.at > mark.value) && this.insertRow(row, spoolId) !== undefined;
+    }).immediate();
+    if (added) {
+      try { this.evict(); } catch (error) { if (!lockError(error)) throw error; }
+    }
+    return added ? "added" : "skipped";
   }
 
   /** The one place input becomes a row: caps fields, deny-filters paths, screens the excerpt, counts its bytes. */
@@ -718,15 +765,8 @@ export class CaptureStore {
     for (let batch = 0; batch < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; batch++) {
       const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
       if (!old.length) break;
-      const removedBytes = old.reduce((sum, r) => sum + r.bytes, 0);
-      const removedThrough = old.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
-        ? Math.max(id, row.id) : id, 0);
-      // Deleting rows and adjusting the running size is atomic too; a lock cannot leave a permanently stale counter.
-      this.db.transaction(() => {
-        for (const { id } of old) this.db.query("DELETE FROM rows WHERE id = ?").run(id);
-        if (removedThrough) invalidateCaptureBriefCaches(this.dir, this.key);
-        if (removedBytes) this.addBytes(-removedBytes);
-      }).immediate();
+      const { bytes: removedBytes, briefThrough: removedThrough } =
+        this.db.transaction(() => deleteCaptureRows(this.db, this.dir, this.key, old)).immediate();
       // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
       if (removedThrough) pendingBriefEvictions.add(this);
       this.briefCommitId = Math.max(this.briefCommitId, removedThrough);

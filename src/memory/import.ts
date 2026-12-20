@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { APPEND_CLAUDE_MEM_IMPORT } from "./capture-internal.ts";
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { realPath } from "./platform.ts";
@@ -53,8 +54,7 @@ async function appendClaudeMemCapture(row: ClaudeMemCaptureRow, kind: ClaudeMemC
   input.excerpt = text.slice(0, CAPTURE_MAX_EXCERPT);
   const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
   const receipt = createHash("sha256").update(JSON.stringify(["claude-mem", kind.table, synced ? row.origin_device_id : context.sourceMachine, synced ? row.origin_local_id : String(row.id)])).digest("hex");
-  const appended = context.ensureStore().append(input, { receipt });
-  return "spooled" in appended ? "spooled" : appended.already ? "skipped" : "added";
+  return context.ensureStore()[APPEND_CLAUDE_MEM_IMPORT](input, receipt);
 }
 
 async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: ClaudeMemCaptureContext, initial: number, onCursor: (cursor: number) => void): Promise<CaptureImportResult> {
