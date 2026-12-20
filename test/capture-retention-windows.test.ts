@@ -1,11 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
+const originalReadFileSync = fs.readFileSync, originalWriteFileSync = fs.writeFileSync;
 import { Database } from "bun:sqlite";
 import { DRAIN_CAPTURE_TOOL_ROWS } from "../src/memory/capture-internal.ts";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
-import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, shardWindowDays, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
+import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, shardWindowDays, CAPTURE_MAX_WINDOW_DAYS, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { planGc, runGc, type GcResult } from "../src/memory/gc.ts";
 import { gcText } from "../src/memory/gc-text.ts";
@@ -331,4 +333,49 @@ test("AC5: a failed remainder count is reported as a failure, never as zero", ()
     expect(gcText(failed, { columns: 100 })).toContain("Could not count the expired rows left in 1 shard"); }
   finally { Database.prototype.query = original; }
   expect(db).toContain("capture.db");
+});
+
+test("gc --confirm removes expired tool rows before the cap trim, keeping an oldest 35-day Record", () => {
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 35 }, ...Array.from({ length: 40 }, () => ({ event: "PostToolUse", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 1 }]);
+  const file = join(dir, "memory", "capture-config.json"), probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const kept = probe.rows({ limit: 100 }).filter(row => row.event === "Record" || row.at >= at(14)).reduce((sum, row) => sum + Buffer.byteLength(row.excerpt), 0);
+  const total = probe.stats().bytes; probe.close();
+  // Over cap until the expired tool rows go; the remaining Record and fresh tool row fit.
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), cap_mb: Math.max(kept + 1, Math.floor((kept + total) / 2)) / (1024 * 1024) }) + "\n");
+  const result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW });
+  expect(result.shards[0]).toMatchObject({ expired: 40, trimmed: 0 });
+  const after = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => after.close());
+  expect(after.rows({ limit: 100 }).map(row => row.event).sort()).toEqual(["PostToolUse", "Record"]);
+});
+
+test("CaptureStore takes the cap, both windows and the floor from one read of each config file, even if the file changes mid-open", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "Record", daysAgo: 30 }]);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }) + "\n");
+  let reads = 0;
+  const spy = spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+    const value = (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(path, options);
+    if (path === file) { reads++; originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20 }) + "\n"); }   // a single-window file after the first read
+    return value;
+  }) as typeof fs.readFileSync);
+  let store: CaptureStore;
+  try { store = new CaptureStore({ home: dir, project: "proj", now: () => NOW }); } finally { spy.mockRestore(); }
+  cleanup.push(() => store.close());
+  expect(reads).toBe(1);
+  // Windows from the first (two-window) read: the 30-day Record stays, the 20-day tool row is hidden; no mix with the later single window.
+  expect(store.readPage({ project: "proj", limit: 10 }).rows.map(row => row.event)).toEqual(["Record"]);
+  expect(store.evict().expired).toBe(0);
+});
+
+test("a huge retention_days never disables the 14-day tool cutoff", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 1e12, tool_retention_days: 14 }) + "\n");
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => store.close());
+  expect(store.readPage({ project: "proj", limit: 10 }).rows).toHaveLength(1);
+  expect((store as unknown as Record<symbol, () => number>)[DRAIN_CAPTURE_TOOL_ROWS]!()).toBe(1);
+  expect(shardWindowDays(store.dir, join(dir, "memory"))).toEqual({ tool: 14, authored: CAPTURE_MAX_WINDOW_DAYS });
 });

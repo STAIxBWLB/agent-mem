@@ -16,7 +16,7 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
-import { authoredEventSql, captureCutoffs, captureWindowDays, writeCaptureWindowsFile } from "./capture-windows.ts";
+import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -201,9 +201,10 @@ export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
 function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {
   const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
   const homeDefault = configValues(home);
-  const shard = readCaptureConfigFile(join(dir, "config.json"));
+  const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   return {
+    sources: { shard: shardRaw, home, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
       capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? CAPTURE_DEFAULT_CAP_MB,
       retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
@@ -312,11 +313,12 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const { config, offloadHold } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
+    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;
-    const windows = captureWindowDays(this.dir, this.base, this.retentionDays, opts.retentionDays !== undefined);
+    // One read of each config file decides the cap, both windows and the floor (#1104).
+    const windows = captureWindowDays(this.dir, this.base, this.retentionDays, opts.retentionDays !== undefined, sources);
     this.toolRetentionDays = windows.tool; this.authoredDays = windows.authored;
     this.now = opts.now ?? Date.now;
     const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
@@ -791,18 +793,19 @@ export class CaptureStore {
   }
 
   /**
-   * #1104 Design 6, gc only (never the hook path): delete tool rows past the tool window in the same bounded batches as evict(),
-   * under the offload watermark when a hold is on. Authored rows are untouched here; evict() owns the authored window.
+   * #1104 Design 6, gc only (never the hook path): age eviction of both classes, each past its own window, in the same bounded
+   * batches as evict() and under the offload watermark when a hold is on. runGc calls it before evict(), so the cap trim never
+   * removes retained rows that expired rows would have made unnecessary, matching the preview plan's order.
    */
   [DRAIN_CAPTURE_TOOL_ROWS](): number {
     this.writable();
     if (this.contended) return 0;
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
-    if (!cut || cut.tool <= cut.authored) return 0;
-    const start = performance.now(), tool = `at < ? AND NOT ${authoredEventSql()}`;
-    if (!this.offloadHold) return this.evictWhere(tool, [cut.tool], start).rows;
+    if (!cut) return 0;
+    const start = performance.now(), expired = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+    if (!this.offloadHold) return this.evictWhere(expired, [cut.tool, cut.authored], start).rows;
     const watermark = this.offloadWatermark();
-    return watermark ? this.evictWhere(`${tool} AND id <= ?`, [cut.tool, watermark], start).rows : 0;
+    return watermark ? this.evictWhere(`${expired} AND id <= ?`, [cut.tool, cut.authored, watermark], start).rows : 0;
   }
 
   private offloadWatermark(): number | undefined {

@@ -115,15 +115,35 @@ export function toolRetentionDays(dir: string, base: string | undefined, authore
  * `tool_retention_days` key or the built-in defaults) the resolver clamps the authored window to at least
  * CAPTURE_AUTHORED_FLOOR_DAYS, so Record-derived candidates keep their quoted rows (#1104, #368); writers never rewrite it.
  */
-export function captureWindowDays(dir: string, base: string | undefined, authoredDays: number, explicitAuthored = false): { tool: number; authored: number } {
-  const tool = twoWindowTool(dir, base, explicitAuthored);
-  if (tool === undefined) return { tool: authoredDays, authored: authoredDays };
-  const authored = Math.max(authoredDays, CAPTURE_AUTHORED_FLOOR_DAYS);
-  return { tool: Math.min(tool, authored), authored };
+export function captureWindowDays(dir: string, base: string | undefined, authoredDays: number, explicitAuthored = false,
+  sources?: CaptureConfigSources): { tool: number; authored: number } {
+  const tool = twoWindowTool(dir, base, explicitAuthored, sources);
+  const safe = (days: number) => Math.min(days, CAPTURE_MAX_WINDOW_DAYS);
+  if (tool === undefined) return { tool: safe(authoredDays), authored: safe(authoredDays) };
+  const authored = safe(Math.max(authoredDays, CAPTURE_AUTHORED_FLOOR_DAYS));
+  return { tool: Math.min(safe(tool), authored), authored };
 }
 
+/**
+ * The config objects one decision reads, each file read once (#1104): CaptureStore takes its cap, both windows and the floor
+ * decision from the same read, so a file changing between reads can never mix versions.
+ */
+export interface CaptureConfigSources { shard: Record<string, unknown>; home: Record<string, unknown>; machineRetentionDays?: number }
+/** A window this large still yields a valid Date (about 27,000 years), so one huge value never disables the other cutoff. */
+export const CAPTURE_MAX_WINDOW_DAYS = 10_000_000;
+
 /** The configured or built-in tool window when the configuration has two windows; undefined for a single window. */
-function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: boolean): number | undefined {
+function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: boolean, sources?: CaptureConfigSources): number | undefined {
+  if (sources) {
+    const objects = [sources.shard, sources.home];
+    if (explicitAuthored) { for (const o of objects) { const tool = positive(o.tool_retention_days); if (tool !== undefined) return tool; } return undefined; }
+    for (const o of objects) {
+      const tool = positive(o.tool_retention_days);
+      if (tool !== undefined) return tool;
+      if (positive(o.retention_days) !== undefined) return undefined;
+    }
+    return sources.machineRetentionDays !== undefined ? undefined : CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  }
   const files = [join(dir, "config.json"), ...(base === undefined ? [] : [join(base, "capture-config.json")])];
   // A host or library caller that names retentionDays explicitly asks for one window, as every earlier release gave it (AC2),
   // unless a capture config file sets the tool window.

@@ -102,8 +102,8 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
         const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore" });
         try {
           for (let call = 0; call < maxBatches; call++) {
-            // #1104 Design 6: the append-time pass (authored window, cap), then the gc-only drain of tool rows past the tool window.
-            const done = store.evict(), drained = store[DRAIN_CAPTURE_TOOL_ROWS]();
+            // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).
+            const drained = store[DRAIN_CAPTURE_TOOL_ROWS](), done = store.evict();   // expiry first, then the cap trim
             expired += done.expired + drained; trimmed += done.trimmed; batches++;
             if (done.expired + done.trimmed + drained === 0) break;
           }
