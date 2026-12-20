@@ -1,6 +1,6 @@
 import { constants as sqlite, Database } from "bun:sqlite";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CaptureStore, captureOffloadHold } from "./capture.ts";
@@ -12,6 +12,7 @@ import { projectState } from "./lifecycle.ts";
 import { realPath } from "./platform.ts";
 import type { MemoryPolicy } from "./policy.ts";
 import { captureExportRows, projectExportScreen } from "./project-export.ts";
+import { assertNoPendingPurge } from "./purge-intent.ts";
 import { shardKeyHash } from "./shard.ts";
 
 const ROW_SCHEMA = "agent-mem.capture-offload/v1";
@@ -51,11 +52,12 @@ function destination(base: string, option: string): { path: string; stamp: strin
   return { path, stamp: [parent.dev, parent.ino, stat?.dev, stat?.ino].join(":") };
 }
 
-function openSnapshot(file: string) {
+function openSnapshot(base: string, file: string) {
+  assertNoPendingPurge(base);
   return new Database(pathToFileURL(file).href + "?immutable=1", READ);
 }
 
-async function screenRange(db: Database, project: string, watermark: number, screen: ReturnType<typeof projectExportScreen>, emit?: (line: string) => void): Promise<ShardFacts> {
+async function screenRange(base: string, db: Database, project: string, watermark: number, screen: ReturnType<typeof projectExportScreen>, emit?: (line: string) => void): Promise<ShardFacts> {
   const hash = createHash("sha256");
   const max = db.query("SELECT max(id) AS id FROM rows").get() as { id: number | null };
   const through = Math.max(watermark, max.id ?? 0);
@@ -65,7 +67,9 @@ async function screenRange(db: Database, project: string, watermark: number, scr
     rows++;
     first ??= id;
     excerptBytes += Buffer.byteLength(row.excerpt);
-    if (!await screen.allowed(row)) { withheld++; continue; }
+    const allowed = await screen.allowed(row);
+    assertNoPendingPurge(base);
+    if (!allowed) { withheld++; continue; }
     const line = JSON.stringify({ schema: ROW_SCHEMA, project, id, ...row }) + "\n";
     bytes += Buffer.byteLength(line);
     hash.update(line);
@@ -77,6 +81,7 @@ async function screenRange(db: Database, project: string, watermark: number, scr
 
 async function plan(base: string, request: CaptureOffloadRequest) {
   base = realPath(base);
+  assertNoPendingPurge(base);
   assertFormatFloor(base, "capture");
   const target = destination(base, request.to), screen = projectExportScreen(base, request.policy);
   const bound = createHash("sha256").update(JSON.stringify([base, target, request.project ?? null]));
@@ -86,10 +91,10 @@ async function plan(base: string, request: CaptureOffloadRequest) {
       if (request.project !== undefined) throw new Error("A forgotten project cannot be archived. Choose an active or archived project with amem capture offload --project.");
       continue;
     }
-    const stamp = captureMaintenanceVersion(file), db = openSnapshot(file);
+    const stamp = captureMaintenanceVersion(file), db = openSnapshot(base, file);
     try {
       const watermark = captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK) ?? 0;
-      const screened = await screenRange(db, project, watermark, screen);
+      const screened = await screenRange(base, db, project, watermark, screen);
       const archiveFile = screened.first === null ? null : join(target.path, shardKeyHash(project),
         basename(dirname(file)), screened.first + "-" + screened.through + ".jsonl");
       const facts = { ...screened, archiveFile };
@@ -98,6 +103,7 @@ async function plan(base: string, request: CaptureOffloadRequest) {
     } finally { db.close(); }
     if (captureMaintenanceVersion(file) !== stamp) throw changed();
   }
+  assertNoPendingPurge(base);
   if (destination(base, request.to).stamp !== target.stamp) throw changed();
   return { base, screen, target, shards, fingerprint: bound.digest("hex") };
 }
@@ -112,10 +118,11 @@ export function captureOffloadStatus(base: string, project: string, now = Date.n
   try {
     if (!lstatSync(base, { throwIfNoEntry: false })) return;
     base = realPath(base);
+    assertNoPendingPurge(base);
     assertFormatFloor(base, "capture");
     const shard = localCaptureMaintenanceShards(base, project)[0];
     if (!shard) return;
-    const stamp = captureMaintenanceVersion(shard.file), db = openSnapshot(shard.file);
+    const stamp = captureMaintenanceVersion(shard.file), db = openSnapshot(base, shard.file);
     try {
       const watermark = captureMetaCount(db, CAPTURE_OFFLOAD_WATERMARK) ?? 0;
       const { rows, oldest } = db.query("SELECT count(*) AS rows, min(at) AS oldest FROM rows WHERE id > ?")
@@ -137,6 +144,8 @@ function assertDirectory(path: string) {
 function newTemporary(dir: string): { path: string; fd: number } {
   const path = join(dir, ".amem-offload-" + randomBytes(16).toString("hex"));
   const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { fchmodSync(fd, 0o600); }
+  catch (error) { closeSync(fd); unlinkSync(path); throw error; }
   return { path, fd };
 }
 
@@ -163,18 +172,18 @@ function overlappingRange(dir: string, first: number, through: number, exact: st
 }
 
 function fileStamp(stat: BigIntStats | undefined): string | undefined {
-  if (stat?.isFile()) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  if (stat?.isFile() && (stat.mode & 0o7777n) === 0o600n) return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
 }
 
 /** Hash outside the writer lock. The returned identity binds the verified bytes for the locked recheck. */
 function matchesPublished(path: string, bytes: number, digest: string): string | undefined {
   const existing = lstatSync(path, { throwIfNoEntry: false, bigint: true });
   if (!existing) return undefined;
-  if (!existing.isFile() || existing.size !== BigInt(bytes)) throw new CaptureOffloadConflict(path);
+  const stamp = fileStamp(existing);
+  if (!stamp || existing.size !== BigInt(bytes)) throw new CaptureOffloadConflict(path);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const before = fstatSync(fd, { bigint: true });
-    if (before.ino !== existing.ino || before.dev !== existing.dev || before.size !== existing.size) throw new CaptureOffloadConflict(path);
+    if (fileStamp(fstatSync(fd, { bigint: true })) !== stamp) throw new CaptureOffloadConflict(path);
     const hash = createHash("sha256"), chunk = Buffer.allocUnsafe(64 * 1024);
     for (let offset = 0; offset < bytes;) {
       const read = readSync(fd, chunk, 0, Math.min(chunk.length, bytes - offset), offset);
@@ -184,17 +193,16 @@ function matchesPublished(path: string, bytes: number, digest: string): string |
     }
     const after = fstatSync(fd, { bigint: true });
     const named = lstatSync(path, { throwIfNoEntry: false, bigint: true });
-    if (hash.digest("hex") !== digest || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs
-      || named?.ino !== before.ino || named.dev !== before.dev || named.ctimeNs !== before.ctimeNs) throw new CaptureOffloadConflict(path);
-    return fileStamp(before);
+    if (hash.digest("hex") !== digest || fileStamp(after) !== stamp || fileStamp(named) !== stamp) throw new CaptureOffloadConflict(path);
+    return stamp;
   } finally { closeSync(fd); }
 }
 
-async function stageShard(shard: ShardPlan, temp: { path: string; fd: number }, screen: ReturnType<typeof projectExportScreen>) {
+async function stageShard(base: string, shard: ShardPlan, temp: { path: string; fd: number }, screen: ReturnType<typeof projectExportScreen>) {
   try {
-    const db = openSnapshot(shard.file);
+    const db = openSnapshot(base, shard.file);
     try {
-      const facts = await screenRange(db, shard.facts.project, shard.watermark, screen, line => writeFileSync(temp.fd, line));
+      const facts = await screenRange(base, db, shard.facts.project, shard.watermark, screen, line => writeFileSync(temp.fd, line));
       if (JSON.stringify({ ...facts, archiveFile: shard.facts.archiveFile }) !== JSON.stringify(shard.facts)
         || captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
       fsyncSync(temp.fd);
@@ -203,11 +211,13 @@ async function stageShard(shard: ShardPlan, temp: { path: string; fd: number }, 
 }
 
 function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typeof projectExportScreen>, action: (db: Database) => void): void {
+  assertNoPendingPurge(base);
   try {
     const writer = new Database(shard.file, WRITE);
     try {
       writer.run("PRAGMA busy_timeout = 0");
       writer.transaction(() => {
+        assertNoPendingPurge(base);
         assertFormatFloor(base, "capture");
         screen.assertCurrent();
         if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
@@ -224,6 +234,7 @@ function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typ
 /** CLI callers supply the fingerprint from a write-free preview. */
 export async function confirmCaptureOffload(base: string, request: CaptureOffloadRequest, fingerprint: string): Promise<CaptureOffloadResult> {
   const result = await plan(base, request);
+  assertNoPendingPurge(result.base);
   if (result.fingerprint !== fingerprint) throw changed();
   const target = result.target.path, facts = result.shards.map(shard => shard.facts);
   const pending = result.shards.filter(shard => shard.facts.first !== null);
@@ -234,6 +245,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
   const temporaries = new Set<string>();
   try {
     for (const shard of pending) {
+      assertNoPendingPurge(result.base);
       const { archiveFile: final, first, through } = shard.facts;
       if (final === null || first === null) throw changed();
       const dir = dirname(final);
@@ -251,7 +263,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       const temp = newTemporary(dir);
       temporaries.add(temp.path);
       staged.push({ shard, temporary: temp.path, final });
-      await stageShard(shard, temp, result.screen);
+      await stageShard(result.base, shard, temp, result.screen);
     }
     for (const { shard, temporary, verified, final } of staged) {
       withCurrentShard(shard, result.base, result.screen, () => {
@@ -263,6 +275,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
         captureOffloadHooks.afterArchivePublished?.();
       });
     }
+    assertNoPendingPurge(result.base);
     const published = staged.map(({ shard, final }) => {
       const stamp = matchesPublished(final, shard.facts.bytes, shard.facts.sha256);
       if (!stamp) throw new CaptureOffloadConflict(final);
@@ -276,6 +289,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       const temp = newTemporary(target);
       temporaries.add(temp.path);
       try { writeFileSync(temp.fd, receipt); fsyncSync(temp.fd); } finally { closeSync(temp.fd); }
+      assertNoPendingPurge(result.base);
       publish(temp.path, manifest, temporaries);
     }
     fsyncDirectory(target);

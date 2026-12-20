@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CaptureStore, writeCaptureConfigFile } from "../src/memory/capture.ts";
 import { captureOffloadHooks, captureOffloadStatus, confirmCaptureOffload, previewCaptureOffload } from "../src/memory/capture-offload.ts";
 import { planGc, runGc } from "../src/memory/gc.ts";
 import { realPath } from "../src/memory/platform.ts";
+import { PURGE_INTENT_FILE, PURGE_PENDING } from "../src/memory/purge-intent.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -61,6 +62,7 @@ test("offload preview leaves both shards and the target byte-identical, and conf
   const result = await confirmCaptureOffload(base, request, preview.fingerprint);
   expect(result.shards.filter(shard => shard.rows)).toHaveLength(2);
   const files = archiveFiles(to);
+  for (const file of files) expect(statSync(file).mode & 0o7777).toBe(0o600);
   const rows = files.filter(path => path.endsWith(".jsonl"));
   expect(rows).toHaveLength(2);
   const payload = rows.map(path => readFileSync(path, "utf8"));
@@ -272,4 +274,60 @@ test("offload CLI reports a busy shard and the recovery step", () => {
   expect(result.stdout.toString()).toContain("close capture readers and writers");
   expect(JSON.parse(result.stdout.toString())).toMatchObject({ reason: "busy" });
   expect(archiveFiles(to)).toEqual([]);
+});
+
+test("pending purge blocks offload preview, confirmation and status before touching either store", async () => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-purge";
+  const row = add(project, "capture pending purge");
+  const request = { to, project };
+  const { fingerprint } = await previewCaptureOffload(base, request);
+  const before = captureSnapshot(row.file);
+  writeFileSync(join(base, PURGE_INTENT_FILE), "malformed fixture still blocks access");
+  await expect(previewCaptureOffload(base, request)).rejects.toThrow(PURGE_PENDING);
+  await expect(confirmCaptureOffload(base, request, fingerprint)).rejects.toThrow(PURGE_PENDING);
+  expect(captureOffloadStatus(base, project)).toEqual({ unavailable: true });
+  expect(captureSnapshot(row.file)).toEqual(before);
+  expect(archiveFiles(to)).toEqual([]);
+});
+
+test.each([".jsonl", ".json"])("offload rechecks purge when publishing %s", async extension => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-purge-between";
+  const row = add(project, "interrupted by purge");
+  const before = captureSnapshot(row.file);
+  const request = { to, project };
+  const { fingerprint } = await previewCaptureOffload(base, request);
+  captureOffloadHooks.link = (temporary, destination) => {
+    linkSync(temporary, destination);
+    if (String(destination).endsWith(extension)) writeFileSync(join(base, PURGE_INTENT_FILE), "{}");
+  };
+  await expect(confirmCaptureOffload(base, request, fingerprint)).rejects.toThrow(PURGE_PENDING);
+  expect(captureSnapshot(row.file).slice(0, 2)).toEqual(before.slice(0, 2));
+  expect(archiveFiles(to).map(file => file.endsWith(".jsonl") ? ".jsonl" : ".json").sort())
+    .toEqual(extension === ".jsonl" ? [".jsonl"] : [".json", ".jsonl"]);
+});
+
+test.each([".jsonl", ".json"])("offload refuses recovery from a nonprivate %s", async extension => {
+  const { base, to, add } = fixture(), project = "github.com/fixture/offload-permissions";
+  const row = add(project, "archive permission fixture");
+  const before = captureSnapshot(row.file);
+  const request = { to, project };
+  const { fingerprint } = await previewCaptureOffload(base, request);
+  let final = "";
+  captureOffloadHooks.link = (temporary, destination) => {
+    linkSync(temporary, destination);
+    if (!String(destination).endsWith(extension)) return;
+    final = String(destination);
+    throw new Error("interrupt after link");
+  };
+  await expect(confirmCaptureOffload(base, request, fingerprint)).rejects.toThrow("interrupt after link");
+  delete captureOffloadHooks.link;
+  const saved = readFileSync(final, "utf8");
+  chmodSync(final, 0o644);
+  await expect(confirmCaptureOffload(base, request, fingerprint)).rejects.toThrow("does not match");
+  expect(statSync(final).mode & 0o7777).toBe(0o644);
+  expect(readFileSync(final, "utf8")).toBe(saved);
+  expect(captureSnapshot(row.file).slice(0, 2)).toEqual(before.slice(0, 2));
+  chmodSync(final, 0o600);
+  await confirmCaptureOffload(base, request, fingerprint);
+  expect((await previewCaptureOffload(base, request)).shards[0]?.rows).toBe(0);
 });
