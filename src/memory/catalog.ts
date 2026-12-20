@@ -2,8 +2,9 @@ import { Database } from "bun:sqlite";
 import { indexFileName } from "./index-file.ts";
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { memoryBase } from "./home.ts";
-import { effectiveAliases, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
+import { effectiveAliases, PlacementRealmRefusal, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
 import { readProfileJSON, validGeneration } from "./generation.ts";
 import { captureShardStats, readCaptureConfig } from "./capture.ts";
 import { openCuratedForRead } from "./curated-read.ts";
@@ -27,7 +28,14 @@ export interface CatalogProject {
   state: LifecycleState;
   /** Bytes the shard directory holds on disk (its logs, indexes, capture and work lists), counting files and never following a link. */
   diskBytes: number;
+  /** #1098: set only by the inspection scan when this shard's curated store is refused because its realm is outside the activated placement inventory. Absent on healthy entries. */
+  curatedUnavailable?: CuratedUnavailableReason;
 }
+
+/** #1098: bounded reason codes for a curated count the inspection scan could not read. */
+export type CuratedUnavailableReason = "placement-local-key" | "placement-curated-unadmitted";
+/** #1098: `inspect` reports a per-shard admission refusal for local-key or curated-unadmitted realms instead of failing; every other refusal stays fatal. */
+export interface CatalogScanOptions { unadmitted?: "refuse" | "inspect" }
 
 interface CatalogRow { hash: string; key: string; local: number; aliases: string; capture_rows: number; capture_bytes: number; capture_last_at: string | null; curated_entries: number | null; curated_last_at: string | null; cap_mb: number; retention_days: number; state: string; disk_bytes: number }
 
@@ -51,14 +59,20 @@ function capturedSelection(base: string): boolean {
 }
 
 /** Refresh the disposable curated index from its sealed logs before deriving an own-project receipt. */
-function curatedStats(base: string, key: string, captured: boolean): { entries: number | null; lastAt: string | null } {
+function curatedStats(base: string, key: string, captured: boolean, inspect = false): { entries: number | null; lastAt: string | null; unavailable?: CuratedUnavailableReason } {
   if (captured) return { entries: null, lastAt: null };
   const dir = join(base, "projects", shardKeyHash(key));
   // Before curated sharding, capture-only project descriptors coexist with the shared curated home.
   // In an active shard inventory, openExistingShardStore performs the stricter damaged-shard check.
   if (!existsSync(join(base, "shards.json")) && !existsSync(join(dir, "generation.json")) && !existsSync(join(dir, "generation-seal.json"))) return { entries: 0, lastAt: null };
   // A capture-only descriptor is not permission to initialize a curated store while listing the catalog.
-  const store = openCuratedForRead(base, key);
+  let store: ReturnType<typeof openCuratedForRead>;
+  try { store = openCuratedForRead(base, key); }
+  catch (error) {
+    const unavailable = inspect ? admissionGap(error, key) : undefined;
+    if (unavailable) return { entries: null, lastAt: null, unavailable };
+    throw error;
+  }
   if (!store) return { entries: 0, lastAt: null };
   try {
     const db = new Database(join(store.profile.dir, indexFileName(!!store.profile.foreignPruneFormat)), { readonly: true });
@@ -68,6 +82,12 @@ function curatedStats(base: string, key: string, captured: boolean): { entries: 
       return { entries: row.n, lastAt: row.last };
     } finally { db.close(); }
   } finally { store.close(); }
+}
+
+/** #1098: only this shard's own project-realm admission refusal, classified from its evidence as local-key or curated-unadmitted. Unverified, user-realm and selector refusals return undefined and stay fatal. */
+function admissionGap(error: unknown, key: string): CuratedUnavailableReason | undefined {
+  if (!(error instanceof PlacementRealmRefusal) || error.scope !== "project" || error.origin !== "local binding" || error.keyHash !== createHash("sha256").update(key).digest("hex")) return undefined;
+  return error.gap === "local-key" ? "placement-local-key" : error.gap === "curated-unadmitted" ? "placement-curated-unadmitted" : undefined;
 }
 
 /** Bytes of regular files under a shard directory. A link is not followed (counted as nothing), an unreadable entry as nothing: the figure is a lower bound, never a guess. */
@@ -133,7 +153,7 @@ export function catalogKeys(base: string): string[] {
 const absent = (e: unknown): boolean => (e as NodeJS.ErrnoException)?.code === "ENOENT" || (e as NodeJS.ErrnoException)?.code === "ENOTDIR";
 
 /** What the shards and the alias log say, before anything is persisted. */
-export function scanCatalog(base: string): CatalogProject[] {
+export function scanCatalog(base: string, opts: CatalogScanOptions = {}): CatalogProject[] {
   const captured = capturedSelection(base);
   // The latest op per alias (a removal included): an alias lists only under the key it currently points at, never under a past target or after `alias remove`.
   const latest = effectiveAliases(base);
@@ -148,18 +168,18 @@ export function scanCatalog(base: string): CatalogProject[] {
       if (stats.lastAt && (lastAt === null || stats.lastAt > lastAt)) lastAt = stats.lastAt;
     }
     const config = readCaptureConfig(shard.machineDirs[shard.machineDirs.length - 1] ?? join(base, "projects", shard.hash, "machine", "_"), base);
-    const curated = curatedStats(base, shard.key, captured);
+    const curated = curatedStats(base, shard.key, captured, opts.unadmitted === "inspect");
     out.push({ hash: shard.hash, key: shard.key, local: shard.local,
       aliases: [...latest.entries()].filter(([, key]) => key === shard.key).map(([alias]) => alias).sort(),
       captureRows: rows, captureBytes: bytes, captureLastAt: lastAt, curatedEntries: curated.entries, curatedLastAt: curated.lastAt, curatedAvailable: curated.entries !== null, capMb: config.capMb, retentionDays: config.retentionDays,
-      state: stateOf(shard.key), diskBytes: directoryBytes(join(base, "projects", shard.hash)) });
+      state: stateOf(shard.key), diskBytes: directoryBytes(join(base, "projects", shard.hash)), ...(curated.unavailable ? { curatedUnavailable: curated.unavailable } : {}) });
   }
   return out.sort((a, b) => a.key.localeCompare(b.key));
 }
 
 /** A fresh scan of the shards for a read-only command (`amem usage`, `amem projects`): it writes nothing, `catalog.db` included. */
-export function readCatalogFresh(base: string): CatalogProject[] {
-  return scanCatalog(base);
+export function readCatalogFresh(base: string, opts: CatalogScanOptions = {}): CatalogProject[] {
+  return scanCatalog(base, opts);
 }
 
 /** Rewrite `catalog.db` from the shards in one transaction: the same shards always reproduce the same rows. */
