@@ -207,3 +207,12 @@ test("parity with resolveSetting: the hook-path reader accepts exactly the files
       if (body[key] !== undefined) expect(light[field]).toBe(resolveSetting(key, { base }).value);
   }
 });
+
+test("bugs:inherited-settings-keys: names inherited from Object.prototype are unknown keys for both readers", () => {
+  const { base } = home();
+  for (const key of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
+    writeFileSync(join(base, "settings.json"), `{${JSON.stringify(key)}: 1, "capture.tool_retention_days": 9}`);
+    expect(() => loadSettings(base), key).toThrow(`unknown key ${JSON.stringify(key)}`);
+    expect(readCaptureSettings(base), key).toEqual({});
+  }
+});

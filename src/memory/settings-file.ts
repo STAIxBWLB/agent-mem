@@ -95,6 +95,8 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "sqlite.busy_timeout_ms": { min: 1, max: 3000, integer: true }, // group B: max is the built-in
   "candidates.busy_timeout_ms": { min: 1, max: 3000, integer: true }, // group B: max is the built-in
 };
+/** Own keys only: `constructor` or `__proto__` in a file must be an unknown key, not an inherited member of the table. */
+const boundsOf = (key: string) => Object.hasOwn(SETTING_BOUNDS, key) ? SETTING_BOUNDS[key] : undefined;
 /** Group B keys: configurable downward only; their max is the built-in. */
 const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes", "hook.handler_ms", "capture.busy_timeout_ms",
   "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms"]);
@@ -107,7 +109,7 @@ export function settingRangeText(key: string): string {
 }
 /** One value checked against its bounds; throws MemoryConfigError naming the file, key and range. */
 export function checkedSetting(key: string, value: unknown, file: string): number {
-  const b = SETTING_BOUNDS[key];
+  const b = boundsOf(key);
   if (!b) return fail(file, `unknown key ${JSON.stringify(key)}`);
   if (typeof value !== "number" || !Number.isFinite(value) || (b.integer && !Number.isSafeInteger(value)) || value < b.min || value > b.max)
     return fail(file, `${key} is ${JSON.stringify(value)}; allowed: ${settingRangeText(key)}`);
@@ -119,7 +121,7 @@ export function validateSettingsObject(raw: unknown, file: string, allowed?: (ke
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(file, "is not a JSON object");
   const out = new Map<string, number>();
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!SETTING_BOUNDS[key]) return fail(file, `unknown key ${JSON.stringify(key)}`);
+    if (!boundsOf(key)) return fail(file, `unknown key ${JSON.stringify(key)}`);
     const refused = allowed?.(key);
     if (refused) return fail(file, refused);
     out.set(key, checkedSetting(key, value, file));
