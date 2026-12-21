@@ -2,7 +2,7 @@ import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
-import { compiledBuild, npmRemedy, RELEASE_NPM_REMEDY } from "./compiled-build.ts";
+import { commandFirst, compiledBuild, npmRemedy, RELEASE_NPM_REMEDY } from "./compiled-build.ts";
 import { assertFormatFloor, compiledPackageVersion } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./memory/sync-placement-active.ts";
@@ -504,18 +504,7 @@ function compiledRefusal(argv: readonly string[]): string | undefined {
 
 export async function runCli(argv: readonly string[], context: CliContext = {}): Promise<string> {
   if (argv.includes("-h")) argv = argv.map(arg => arg === "-h" ? "--help" : arg);
-  // The output flags may precede the command, but capture and MCP dispatch still need the command first.
-  const leading: string[] = [];
-  let offset = 0;
-  while (offset < argv.length) {
-    const token = argv[offset]!;
-    if (token === "--ascii" || token.startsWith("--color=")) { leading.push(token); offset++; continue; }
-    if (token === "--color" && argv[offset + 1] !== undefined && !argv[offset + 1]!.startsWith("--")) {
-      leading.push(token, argv[offset + 1]!); offset += 2; continue;
-    }
-    break;
-  }
-  if (leading.length && argv[offset] !== undefined && !argv[offset]!.startsWith("--")) argv = [...argv.slice(offset), ...leading];
+  argv = commandFirst(argv);
   if (compiledBuild()) {
     const refusal = compiledRefusal(argv);
     if (refusal) throw new Error(/* refusal-by-design: world-action Install the versioned npm package named in the remedy. */ refusal);

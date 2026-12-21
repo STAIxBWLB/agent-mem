@@ -35,26 +35,36 @@ test("#1138 release image routes only a verified pair and screens refusal detail
     writeFileSync(entry, `#!/usr/bin/env bun
 console.log(JSON.stringify([process.pid, process.cwd(), process.env.CODEX_THREAD_ID, ...process.argv.slice(2)]));
 process.exit(37);`, { mode: 0o700 });
-    expect(run(image, "--version").stdout.toString().trim()).toBe("amem " + version);
+    const checkNative = () => {
+      for (const flags of [[], ["--ascii"], ["--color=never"], ["--ascii", "--color", "never"]]) {
+        expect(run(image, ...flags, "--version").stdout.toString().trim()).toBe("amem " + version);
+        const mcp = run(image, ...flags, "mcp", "--help");
+        expect(mcp.exitCode, mcp.stderr.toString()).toBe(0);
+        expect(mcp.stdout.toString()).toContain("amem mcp");
+      }
+    };
+    checkNative();
     const invalid = run(image, "setup", "secret").stderr.toString();
     expect(invalid).toContain("receipt");
+    expect(invalid).toContain("asuite doctor --read-only");
     expect(invalid).toContain("amem doctor");
+    expect(run(image, "doctor").stderr.toString()).toContain("asuite doctor --read-only");
     expect(invalid).not.toContain(store);
     expect(invalid).not.toContain("secret");
     writeFileSync(join(install, ".suite.json"), JSON.stringify({ version, source: "npm", tree_sha256: "a".repeat(64),
       compiled_sha256: "b".repeat(64), binaries: { amem: "compiled/amem" }, resolved_versions: { [relative]: version } }));
     for (const args of [["setup", "claude", "--apply"], ["ingest", "kimi"], ["hook", "SessionStart"], ["sync"],
-      ["setup", "console"], ["skills", "status"], ["version"], ["future", "a b", ""]]) {
+      ["setup", "console"], ["skills", "status"], ["version"], ["--ascii", "setup", "claude"], ["future", "a b", ""]]) {
       const result = run(image, ...args);
       expect(result.exitCode, result.stderr.toString()).toBe(37);
       expect(JSON.parse(result.stdout.toString())).toEqual([result.pid, store, "marked", ...args]);
     }
-    expect(run(image, "--version").stdout.toString().trim()).toBe("amem " + version);
-    expect(run(image, "mcp", "--help").exitCode).toBe(0);
+    checkNative();
     writeFileSync(entry, "#!/missing-interpreter\n");
     const failed = run(image, "version");
     expect(failed.exitCode).toBe(1);
     expect(failed.stderr.toString()).toContain("ENOENT");
+    expect(failed.stderr.toString()).toContain("asuite doctor --read-only");
     expect(failed.stderr.toString()).not.toContain(store);
     expect(failed.stdout.length).toBe(0);
   } finally { rmSync(store, { recursive: true, force: true }); }
