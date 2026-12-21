@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { markShown, pendingSummary } from "../src/memory/candidate-pending.ts";
 import { CandidateQueueFull, CandidateStore, withPendingCandidates } from "../src/memory/candidates.ts";
 import { shardWindowDays } from "../src/memory/capture-windows.ts";
-import { loadSettings, resolveSetting } from "../src/memory/settings.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { applySettingUpdate, loadSettings, previewSettingUpdate, resolveSetting } from "../src/memory/settings.ts";
 
 const DAY = 86400_000, project = "candidate-fixture";
 const clean: (() => void)[] = [];
@@ -146,4 +147,44 @@ test("readonly snapshots apply age and per-project caps before filtering citatio
   configure({});
   expect(snapshot().decided).toHaveLength(4);
   expect(snapshot().counters).toHaveLength(4);
+});
+
+test("an open candidate store reloads admission and retention before the next operation", () => {
+  const { configure, open, now } = fixture();
+  const store = open();
+  try {
+    const put = (text: string) => store.put({ project, kind: "memory", text }, "public");
+    const id = put("first");
+    configure({ "candidates.retention_count": 1 });
+    expect(() => put("second")).toThrow(CandidateQueueFull);
+    configure({ "candidates.retention_count": 2 });
+    put("second");
+    store.reject(id, { project, actor: "person", verdict: "public" });
+    store.recordCounter({ project, entryId: "a".repeat(32), deliveryId: "delivery" }, { rendered: 1 }, "public");
+    now.at += 100 * DAY;
+    configure({ "candidates.retention_days": 120, "counters.retention_days": 120 });
+    expect(store.get(id, project)?.status).toBe("rejected");
+    expect(store.counters(project)).toHaveLength(1);
+    configure({ "candidates.retention_count": 501 });
+    expect(() => store.list({ project })).toThrow("candidates.retention_count");
+    configure({});
+    expect(store.get(id, project)).toBeUndefined();
+    expect(store.counters(project)).toHaveLength(0);
+  } finally { store.close(); }
+});
+
+test("MCP admission follows confirmed changes without reopening the session", async () => {
+  const { base } = fixture(), key = "candidates.retention_count";
+  const mcp = createMemoryMcp({ base, project, cwd: base });
+  const setLimit = async (limit: string) => {
+    const { fingerprint } = previewSettingUpdate({ base }, key, limit);
+    await applySettingUpdate({ base }, key, limit, fingerprint, () => {});
+  };
+  try {
+    await mcp.tools.amem_remember({ text: "First synthetic proposal" });
+    await setLimit("1");
+    await expect(mcp.tools.amem_remember({ text: "Second synthetic proposal" })).rejects.toThrow(CandidateQueueFull);
+    await setLimit("2");
+    expect(await mcp.tools.amem_remember({ text: "Second synthetic proposal" })).toHaveProperty("id");
+  } finally { mcp.close(); }
 });

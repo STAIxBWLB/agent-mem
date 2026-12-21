@@ -312,7 +312,6 @@ export class CandidateStore {
   readonly path: string;
   private readonly db: Database;
   private readonly now: () => number;
-  private readonly timing: ReturnType<typeof candidateLifecycle>;
   /** #27: the keys aliased to the canonical project; its candidates read, accept and reject under the canonical key. Absent in the library default. */
   private readonly reconcile?: { canonical: string; aliases: readonly string[] };
   private scope(project: string): string { return JSON.stringify(this.reconcile && project === this.reconcile.canonical ? [project, ...this.reconcile.aliases] : [project]); }
@@ -324,7 +323,7 @@ export class CandidateStore {
     if (options.memoryDir !== undefined && options.home !== undefined) throw new Error("choose a home or an exact memory directory");
     this.dir = options.memoryDir ?? (options.home === undefined ? memoryHome() : join(options.home, "memory"));
     assertFormatFloor(this.dir, "candidates");
-    this.timing = candidateLifecycle(readSettingValues(this.dir));
+    const timing = this.lifecycle();
     this.now = options.now ?? Date.now;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
     this.path = join(this.dir, "candidates.db");
@@ -347,7 +346,7 @@ export class CandidateStore {
       if (!withReadWait(this.db, () => hasColumn(this.db, "origin"), deadline)) immediate(this.db, () => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }, deadline);
       run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
       run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
-      this.prune(deadline);
+      this.prune(timing, deadline);
     } catch (error) { this.db.close(); throw error; }
   }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */
@@ -368,16 +367,18 @@ export class CandidateStore {
       ON CONFLICT(id) DO UPDATE SET status = excluded.status, note_id = excluded.note_id
       WHERE consolidation_reviews.status IS NOT excluded.status OR consolidation_reviews.note_id IS NOT excluded.note_id`);
   }
-  private prune(deadline = readDeadline()): void {
+  // MCP keeps this store open. Read once for each operation, sharing the snapshot across both prunes.
+  private lifecycle(): Timing { return candidateLifecycle(readSettingValues(this.dir)); }
+  private prune(timing = this.lifecycle(), deadline = readDeadline()): void {
     immediate(this.db, () => {
       const now = this.now();
       this.retainConsolidationReviews();
       // Candidates (AC4, no candidate expires unshown): by age only a decided one, or a pending one that was shown and has had its grace period, goes. By count three tiers decide who is
       // kept: unshown pending first, then shown pending, then decided, so a cap eviction takes decided rows before a shown one (which is owed its grace) and unshown rows are never evicted, even after lowering the count.
-      this.db.query(`DELETE FROM candidates WHERE ${CANDIDATE_EXPIRED_SQL}`).run(now - this.timing.decidedMs, now - this.timing.ageMs, now - this.timing.graceMs);
-      this.db.query(`DELETE FROM candidates WHERE NOT (${PROTECTED_SQL}) AND rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(this.timing.count);
-      this.db.query("DELETE FROM counters WHERE at <= ?").run(now - this.timing.counterMs);
-      this.db.query(`DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ${COUNTER_RANK} AS rank FROM counters) WHERE rank > ?)`).run(this.timing.counterCount);
+      this.db.query(`DELETE FROM candidates WHERE ${CANDIDATE_EXPIRED_SQL}`).run(now - timing.decidedMs, now - timing.ageMs, now - timing.graceMs);
+      this.db.query(`DELETE FROM candidates WHERE NOT (${PROTECTED_SQL}) AND rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(timing.count);
+      this.db.query("DELETE FROM counters WHERE at <= ?").run(now - timing.counterMs);
+      this.db.query(`DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ${COUNTER_RANK} AS rank FROM counters) WHERE rank > ?)`).run(timing.counterCount);
     }, deadline);
   }
   /** #199: rows of a kind this version does not know (a newer writer's) are skipped and counted here, never thrown. */
@@ -395,12 +396,13 @@ export class CandidateStore {
     if (origin && screen && screen(origin) !== true) throw new Error("candidate origin refused by the configured privacy policy; remove the declined id or review the current policy");
     // Prune, count, insert and prune again are ONE immediate transaction: concurrent proposers (several agents) cannot all pass the count and then let the cap evict an unseen candidate.
     return this.db.transaction((): string => {
-      this.prune();
+      const timing = this.lifecycle();
+      this.prune(timing);
       if (input.kind === "consolidation" && this.reviewedConsolidation(id, input.project)) return id;
       // AC4: a new candidate never pushes an unshown one out. With the cap's worth waiting the person has to review first, and the refusal says so (a named error an MCP tool can map).
       const waiting = (this.db.query("SELECT COUNT(*) AS n FROM candidates WHERE project = ? AND status IN ('pending', 'accepting') AND shown_at IS NULL").get(input.project) as { n: number }).n;
       const known = this.db.query("SELECT 1 FROM candidates WHERE id = ?").get(id);
-      if (!known && waiting >= this.timing.count) throw new CandidateQueueFull(waiting);
+      if (!known && waiting >= timing.count) throw new CandidateQueueFull(waiting);
       if (!known && input.kind === "consolidation") {
         const allocated = this.db.query(`SELECT (SELECT count(*) FROM consolidation_reviews WHERE project = ?) +
           (SELECT count(*) FROM candidates c WHERE project = ? AND kind = 'consolidation' AND status IN ('pending', 'accepting')
@@ -411,7 +413,7 @@ export class CandidateStore {
       }
       // A re-proposal of the same content keeps its first origin: the id is content-addressed, and the first proposer is the one to re-check.
       this.db.query("INSERT OR IGNORE INTO candidates (id, project, kind, payload, at, status, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?)").run(id, input.project, input.kind, payload, this.now(), JSON.stringify(origin ?? {}));
-      this.prune();
+      this.prune(timing);
       return id;
     }).immediate();
   }
@@ -448,11 +450,12 @@ export class CandidateStore {
     assertNoPendingPurge(this.dir);
     publicOnly(verdict); const normalized = counterKey(key);
     for (const value of [values.rendered, values.delivered, values.cited]) if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new Error("counter values must be nonnegative integers or unknown");
-    this.prune(); const id = hash({ schema: "agent-mem.counter/v1", key: normalized });
+    const timing = this.lifecycle();
+    this.prune(timing); const id = hash({ schema: "agent-mem.counter/v1", key: normalized });
     this.db.query(`INSERT INTO counters (id, project, payload, at, rendered, delivered, cited) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET rendered = coalesce(excluded.rendered, counters.rendered), delivered = coalesce(excluded.delivered, counters.delivered), cited = coalesce(excluded.cited, counters.cited)`)
       .run(id, normalized.project, canonical(normalized), this.now(), values.rendered ?? null, values.delivered ?? null, values.cited ?? null);
-    this.prune(); return id;
+    this.prune(timing); return id;
   }
   counters(project: string, entry?: string): Counter[] {
     assertNoPendingPurge(this.dir);
