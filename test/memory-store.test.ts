@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { entryId, extractNodes, looksSecret, MemoryStore, type NoteInput, type PromotionScreen } from "../src/memory/store.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
+import { MemoryConfigError } from "../src/memory/config.ts";
+import { resolveSetting } from "../src/memory/settings.ts";
 import { memoryCommand } from "./core-test-support.ts";
 
 // #258: the hub's own memory store: tiers, promotion, expiry, a graph rebuilt from append-only logs.
@@ -64,16 +66,30 @@ test("machine goal lease applies to new claims without changing an existing dead
   const clock = { t: Date.parse("2026-10-01T00:00:00Z") };
   const s = store(temp("goal-lease-settings"), clock);
   const goal = (title: string) => s.goal({ project: "work/app", scope: "project", title, milestones: [], dependsOn: [], actor: "person" });
-  const settings = join(s.profile.home, "settings.json");
+  const base = s.profile.home, settings = join(base, "settings.json");
   const first = goal("first claim"), second = goal("second claim"), third = goal("third claim");
-  writeFileSync(settings, JSON.stringify({ "goal.lease_ms": 60_000 }), { mode: 0o600 });
-  const firstDeadline = new Date(clock.t + 60_000).toISOString();
+  const expectedDeadline = () => new Date(clock.t + resolveSetting("goal.lease_ms", { base }).value).toISOString();
+  const firstDeadline = expectedDeadline();
+  expect(firstDeadline).toBe(new Date(clock.t + 4 * 3_600_000).toISOString());
   expect(s.take(first, "person")).toEqual({ ok: true, until: firstDeadline });
-  writeFileSync(settings, JSON.stringify({ "goal.lease_ms": 120_000 }));
-  expect(s.take(second, "person")).toEqual({ ok: true, until: new Date(clock.t + 120_000).toISOString() });
+  writeFileSync(settings, JSON.stringify({ "goal.lease_ms": 120_000 }), { mode: 0o600 });
+  expect(s.take(second, "person")).toEqual({ ok: true, until: expectedDeadline() });
   expect(s.goals().find(row => row.id === first)?.lease.until).toBe(firstDeadline);
-  writeFileSync(settings, JSON.stringify({ "goal.lease_ms": 59_999 }));
-  expect(() => s.take(third, "person")).toThrow("goal.lease_ms must be an integer from 60000 to 604800000");
+  const segment = join(base, "log", `${s.machine.id}.jsonl`);
+  const before = readFileSync(segment, "utf8");
+  for (const invalid of [
+    { "goal.leas_ms": 60_000 },
+    { "goal.lease_ms": 59_999 },
+    { "goal.lease_ms": 60_000, "decay.days": 0 },
+    { "goal.lease_ms": 60_000, "capture.tool_retention_days": 80 },
+  ]) {
+    writeFileSync(settings, JSON.stringify(invalid));
+    let refusal: unknown;
+    try { expectedDeadline(); } catch (error) { refusal = error; }
+    expect(refusal).toBeInstanceOf(MemoryConfigError);
+    expect(() => s.take(third, "person")).toThrow((refusal as Error).message);
+    expect(readFileSync(segment, "utf8")).toBe(before);
+  }
   expect(s.goals().find(row => row.id === third)?.lease.until).toBeNull();
   expect(s.take(third, "person", { ms: 180_000 })).toEqual({ ok: true, until: new Date(clock.t + 180_000).toISOString() });
 });
