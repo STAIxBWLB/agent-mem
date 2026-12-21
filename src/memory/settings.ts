@@ -15,8 +15,9 @@ import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
 import { checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
-export const SETTINGS_FILE = "settings.json";
-export const REPO_SETTINGS_FILE = join(".amem", "settings.json");
+import { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
+export { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
+export const REPO_SETTINGS_FILE = join(".amem", SETTINGS_FILE);
 export type SettingSource = "built-in" | "home" | "shard" | "repository" | "cli";
 
 export interface SettingsContext {
@@ -29,8 +30,6 @@ export interface SettingsContext {
   cli?: Readonly<Record<string, number>>;
 }
 export interface ResolvedSetting { value: number | null; source: SettingSource }
-
-export function settingsPath(base: string): string { return join(base, SETTINGS_FILE); }
 
 const checked = (def: SettingDef, value: unknown, source: ValidationSource): number => checkedSetting(def.key, value, source);
 

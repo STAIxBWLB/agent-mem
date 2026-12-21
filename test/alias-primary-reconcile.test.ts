@@ -291,8 +291,11 @@ test("onlyWithProjectRows counts reconciled alias rows in the shared user shard"
   expect(existsSync(f.currentDir)).toBe(false);
 });
 
-test("confirmed decay reads an existing shared store and never creates a missing project shard", async () => {
+test("decay uses the fixed deadline and can apply against the shared store without creating a project shard", async () => {
   const empty = await absentProject();
+  const preview = JSON.parse(await runCli(["decay", "--json"], empty.context));
+  expect(preview.entries).toEqual([]);
+  expect(Date.parse(preview.demoteExpiresAt) - Date.parse(preview.at)).toBe(14 * 86_400_000);
   expect(JSON.parse(await runCli(["decay", "--days", "1", "--apply", "--confirm", "--json"], empty.context)))
     .toEqual({ action: "demote", ids: [] });
   expect(existsSync(empty.currentDir)).toBe(false);

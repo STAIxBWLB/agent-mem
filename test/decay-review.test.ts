@@ -47,6 +47,7 @@ test("decay preview keeps exact age/project/goal selection and authors no rows",
   const task = f.note({ task: "project#1@1" }), about = f.note({ about: [`goal:${goal}`] }), viaTask = f.note({ about: ["task:project#1@1"] });
   f.advance(90); expect(decayPreview(f.store, f.project, { now: f.clock }).entries).toHaveLength(0); f.advance(1);
   const recent = f.note(), before = f.bytes(), plan = decayPreview(f.store, f.project, { now: f.clock });
+  expect(plan.demoteExpiresAt).toBe(new Date(f.clock() + 14 * 86_400_000).toISOString());
   expect(plan.entries.map(row => row.target.id)).toEqual([old]); expect(f.bytes()).toEqual(before); expect(plan.citationHistory).toBe("unknown"); expect(plan.citedExemptions).toBeNull();
   for (const id of [foreign, task, about, viaTask, recent]) expect(plan.entries.some(row => row.target.id === id)).toBe(false);
   f.store.goalState(goal, "done", "person"); expect(decayPreview(f.store, f.project, { now: f.clock }).entries.map(row => row.target.id)).toEqual(expect.arrayContaining([old, task, about, viaTask]));
