@@ -89,6 +89,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
+import { reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -1504,7 +1505,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     try {
       const assertCurrent = commandBinding(store.profile.home, project);
       if (options["--propose"] === true) {
-        const { readReviewSnapshot, reviewSettings } = await import("./memory/review-targets.ts");
+        const { readReviewSnapshot } = await import("./memory/review-targets.ts");
         const settings = reviewSettings(base, loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review);
         const candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
         try {
@@ -1557,7 +1558,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (review) {
     if (sub === "targets") {
-      const { reviewTargets, readReviewSnapshot, reviewUse, noRecentReview, reviewSettings } = await import("./memory/review-targets.ts");
+      const { reviewTargets, readReviewSnapshot, reviewUse, noRecentReview } = await import("./memory/review-targets.ts");
       const base = memoryHome(), bound = boundProject(), project = options["--project"] === undefined ? bound : resolveAlias(base, String(options["--project"]));
       if (project !== bound) throw Error("review targets can screen only the current project's policy; run it from that project's checkout");
       const rawLimit = options["--limit"] === undefined ? "50" : String(options["--limit"]);
@@ -1879,7 +1880,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
           // rather than the brief window a candidate can outlive.
           recordSource: recordSourceCheck(recordCaptureLookup(realPath(store.profile.home), policyCwd)),
           unusedEligible: view => {
-            const { readReviewSnapshot, reviewSettings } = require("./memory/review-targets.ts") as typeof import("./memory/review-targets.ts");
+            const { readReviewSnapshot } = require("./memory/review-targets.ts") as typeof import("./memory/review-targets.ts");
             const { unusedInjectionTargets } = require("./memory/decay-review.ts") as typeof import("./memory/decay-review.ts");
             const settings = reviewSettings(store.profile.home, loadAmemConfig(store.profile.home, repoConfigRoot(policyCwd)).config.review);
             return unusedInjectionTargets(store, project, readReviewSnapshot(store.profile.home, [project, ...aliases]), { now: store.readNow(), days: settings.unused_days, threshold: settings.unused_rendered, aliases, id: view.id, screen: row => policyOf().screenStandalone(row) }).some(entry => entry.target.id === view.id);

@@ -17,7 +17,7 @@ export interface ReviewTargetOptions {
   eligibleForRecheck: (view: View, cutoff: number) => boolean;
 }
 
-export { REVIEW_DEFAULTS, reviewSettings } from "./settings-file.ts";
+export { REVIEW_DEFAULTS } from "./settings-file.ts";
 export interface ReviewSnapshot { counters: Counter[]; decided: { at: number; targets: string[] }[] }
 /** Read the sidecar without opening the writer, pruning, or altering the schema. */
 export function readReviewSnapshot(home: string, projects: readonly string[]): ReviewSnapshot {

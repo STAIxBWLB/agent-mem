@@ -1,5 +1,6 @@
 import { readDecayCounters } from "../src/memory/decay-review.ts";
-import { readReviewSnapshot, reviewSettings } from "../src/memory/review-targets.ts";
+import { reviewSettings } from "../src/memory/settings-file.ts";
+import { readReviewSnapshot } from "../src/memory/review-targets.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
