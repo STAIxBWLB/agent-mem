@@ -7,12 +7,8 @@ export interface Machine { id: string; label: string }
 
 /** Temp-file candidates one sweep inspects, so a directory full of abandoned temp files cannot make a write unbounded. */
 const TEMP_SCAN_LIMIT = 64;
-/**
- * Names one sweep reads at most. It is larger than the candidate bound because every unrelated name beside the record
- * costs a read, and #1090 records what followed from one bound serving both: a root holding more than 64 other entries
- * kept a stale temp file listed behind them unretired on every write. A root with more names than this still bounds one
- * sweep, and its window does not move between writes.
- */
+/** Names one sweep reads at most, including unrelated entries (#1090). */
+// ponytail: Each write scans the same first 1024 names. Reaching later entries requires a cursor across sweeps.
 const TEMP_SCAN_ENTRIES = 1024;
 /** Past this age a temp file is not in flight, whatever pid it names: a reused pid can be a live, unrelated process. */
 const TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;

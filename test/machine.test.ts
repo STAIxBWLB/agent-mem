@@ -191,20 +191,23 @@ function spawnWriter(root: string, name: string, body: string, loader: string, a
   return Bun.spawn([process.execPath, "--preload", loader, script, ...args], { stdout: "pipe", stderr: "pipe" });
 }
 
-test("a stale temp file behind more than 64 other names is retired by one write-side open", async () => {
+test("one write-side open retires a stale temp behind more than 64 names within the first 1024", async () => {
   const base = join(scratch(), "memory"), file = join(base, "machine.json");
   mkdirSync(base);
   writeFileSync(file, JSON.stringify({ id: "d".repeat(16) }) + "\n");
+  writer(base).close();
   const abandoned = residue(file, await gonePid()); writeFileSync(abandoned, "{}\n");
-  // Fix the readdir position the spec allows: pad unrelated names until readdir lists the temp file after the first 64
-  // entries, so the arm is not one order-dependent draw but the starvation itself.
+  // Pad with unrelated names, then verify the actual readdir position before opening the writer.
   const name = abandoned.slice(base.length + 1);
-  for (let index = 0; readdirSync(base).indexOf(name) < 64; index++) {
-    if (index > 4096) throw Error("could not place the temp file past 64 entries");
+  for (let index = 0; index < 1000 && readdirSync(base).indexOf(name) <= 64; index++) {
     writeFileSync(join(base, `pad-${index}.json`), "x\n");
   }
-  expect(readdirSync(base).indexOf(name)).toBeGreaterThanOrEqual(64);
-  expect(retireAbandonedTempFiles(file)).toBe(1);
+  const position = readdirSync(base).indexOf(name);
+  expect(position).toBeGreaterThan(64);
+  expect(position).toBeLessThan(1024);
+  expect(retireAbandonedTempFiles(file, { entries: 2 })).toBe(0);
+  expect(existsSync(abandoned)).toBe(true);
+  writer(base).close();
   expect(existsSync(abandoned)).toBe(false);
   expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ id: "d".repeat(16) });
 });
