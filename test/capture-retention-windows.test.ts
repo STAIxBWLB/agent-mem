@@ -483,3 +483,37 @@ test("gc drains an aliased old shard's own expired tool rows and reports them ag
   expect(result.shards.find(row => row.key === "next")).toMatchObject({ expired: 1 });
   expect(planGc(base, { now: () => NOW }).every(row => row.expiredRows === 0)).toBe(true);   // each physical shard drained once
 });
+
+test("MCP never pairs a config replaced during the store's open with the windows that open read", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json"), now = Date.now();
+  mkdirSync(base, { recursive: true });
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 100_000 }) + "\n");
+  const writer = new CaptureStore({ home: dir, project: "proj" });
+  writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "twenty day tool event", at: new Date(now - 20 * DAY).toISOString() });
+  writer.close();
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30 }) + "\n");
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true });
+  try {
+    expect(JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }))).toContain("twenty day tool event");
+    // Swap the file to 7 days right after the next open reads its settings (the old 30-day windows), before the signature is taken.
+    let swapped = false;
+    const spy = spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
+      const value = (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(path, options);
+      if (path === file && !swapped) { swapped = true; originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 7 }) + "\n"); }
+      return value;
+    }) as typeof fs.readFileSync);
+    originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30, pad: 1 }) + "\n");   // a change forces the reopen
+    try { await mcp.tools.amem_timeline({ limit: 20 }); } finally { spy.mockRestore(); }
+    expect(swapped).toBe(true);
+    // The next request must see the 7-day file, not reuse the store that read 30 days.
+    expect(JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }))).not.toContain("twenty day tool event");
+  } finally { mcp.close(); }
+});
+
+test("the cached SessionStart brief withholds capture rows when the windows cannot be resolved; the age-out notice names offload's --to", () => {
+  const brief = readFileSync(join(import.meta.dir, "../src/session-brief.ts"), "utf8");
+  expect(brief).toContain('for (const row of cutoff ? candidates : [])');
+  expect(brief).toContain("capture windows unavailable; use amem_search");
+  const text = readFileSync(join(import.meta.dir, "../src/memory/status-text.ts"), "utf8");
+  expect(text).toContain('"amem capture offload --to <dir>"');
+});

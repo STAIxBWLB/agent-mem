@@ -234,7 +234,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     let capture: CaptureStore | undefined;
     // #1104: the cached store keeps the windows of its open; a changed capture config (shard, home default or machine file)
     // reopens it, so each request reads with the windows in effect when it starts.
-    let captureConfigSignature = "";
+    let captureConfigSignature = "", lastCaptureDir: string | undefined;
     const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json")]
       .map(file => { try { const st = statSync(file, { throwIfNoEntry: false }); return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "-"; } catch { return "?"; } }).join("|");
     const currentCapture = (): CaptureStore | undefined => {
@@ -242,8 +242,17 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         if (captureConfigNow(capture.dir) === captureConfigSignature) return capture;
         const stale = capture; capture = undefined; stale.close();
       }
+      // The signature is taken before the store reads its settings and again after; a file replaced in between could pair the
+      // new signature with the old windows, so the store is reused only when both reads agree (otherwise the next request reopens).
+      // The shard directory is known from an earlier open; the first open has no pre-read signature, so the next request reopens once.
+      const before = lastCaptureDir === undefined ? undefined : captureConfigNow(lastCaptureDir);
       capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd });
-      if (capture) { const opened = capture; captureConfigSignature = captureConfigNow(opened.dir); closers.push(() => opened.close()); }
+      if (capture) {
+        const opened = capture, after = captureConfigNow(opened.dir), sameDir = lastCaptureDir === opened.dir;
+        lastCaptureDir = opened.dir;
+        captureConfigSignature = sameDir && before === after ? after : "";
+        closers.push(() => opened.close());
+      }
       return capture;
     };
     const capturePage = (window: ReadWindow) => currentCapture()?.readPage(window) ?? { rows: [] };

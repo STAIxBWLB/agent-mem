@@ -286,8 +286,10 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           const windows = shardWindowDays(binding!.directory, base), now = (options.now ?? Date.now)();
           const tool = new Date(now - windows.tool * 86_400_000), authored = new Date(now - windows.authored * 86_400_000);
           if (Number.isFinite(tool.getTime()) && Number.isFinite(authored.getTime())) cutoff = { tool: tool.toISOString(), authored: authored.toISOString() };
-        } catch { /* a malformed configuration keeps the released behavior */ }
-        for (const row of candidates) {
+        } catch { /* below: windows that cannot be resolved hold every cached row */ }
+        // #1104: without resolved windows the cache cannot tell expired rows apart, so its rows are withheld, never shown unfiltered.
+        if (!cutoff) { coverage.capture = "unavailable"; reasons.capture = "capture windows unavailable; use amem_search"; }
+        for (const row of cutoff ? candidates : []) {
           if (!validCachedCapture(row, project) || !await screen(row.source) || !await screen(row.data)) { coverage.capture = "partial"; continue; }
           const source = row.source as CaptureRow;
           if (cutoff !== undefined && typeof source.at === "string" && source.at < (typeof source.event === "string" && isAuthoredEvent(source.event) ? cutoff.authored : cutoff.tool)) continue;
