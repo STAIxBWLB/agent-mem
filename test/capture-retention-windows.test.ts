@@ -131,7 +131,7 @@ test("AC3: a 36-day-old pending Record-derived candidate keeps its quoted row th
   clock = NOW;
   const later = new CaptureStore({ memoryDir: root, project, now: () => NOW });
   expect(later.evict().expired).toBe(0);
-  expect((later as unknown as Record<symbol, () => number>)[DRAIN_CAPTURE_TOOL_ROWS]!()).toBe(1);
+  expect((later as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(1);
   expect(later.rows().map(row => row.event)).toEqual(["Record"]);
   later.close();
   expect(candidates.get(queued.id, project)!.status).toBe("pending");
@@ -276,7 +276,7 @@ test("AC1: per-class eviction leaves fts, mcp_fts and meta.bytes exactly matchin
   cleanup.push(() => store.close());
   store.readPage({ project: "proj", query: "row", limit: 1 });   // builds mcp_fts before eviction
   expect(store.evict().expired).toBe(2);
-  expect((store as unknown as Record<symbol, () => number>)[DRAIN_CAPTURE_TOOL_ROWS]!()).toBe(1);   // the gc drain
+  expect((store as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(1);   // the gc drain
   const db = (store as unknown as { db: { query: (sql: string) => { get: () => Record<string, number> } } }).db;
   const rows = db.query("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS bytes FROM rows").get();
   expect(rows.n).toBe(3);
@@ -376,6 +376,63 @@ test("a huge retention_days never disables the 14-day tool cutoff", () => {
   const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
   cleanup.push(() => store.close());
   expect(store.readPage({ project: "proj", limit: 10 }).rows).toHaveLength(1);
-  expect((store as unknown as Record<symbol, () => number>)[DRAIN_CAPTURE_TOOL_ROWS]!()).toBe(1);
+  expect((store as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(1);
   expect(shardWindowDays(store.dir, join(dir, "memory"))).toEqual({ tool: 14, authored: CAPTURE_MAX_WINDOW_DAYS });
+});
+
+test("gc defers the cap trim while a bounded age pass leaves expired rows: an oldest 35-day Record survives a 1,025-row backlog", () => {
+  const dir = home();
+  seed(dir, [{ event: "Record", daysAgo: 35 }, ...Array.from({ length: 1025 }, () => ({ event: "PostToolUse", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 1 }]);
+  const file = join(dir, "memory", "capture-config.json"), probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const shardDb = join(probe.dir, "capture.db"); probe.close();
+  const raw = new Database(shardDb, { readonly: true });
+  const kept = raw.query<{ n: number }, [string]>("SELECT SUM(bytes) AS n FROM rows WHERE event = 'Record' OR at >= ?").get(at(14))!.n; raw.close();
+  // The cap fits exactly the Record and the fresh tool row, so even one expired row left over the bounded pass puts the shard over it.
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), cap_mb: kept / (1024 * 1024) }) + "\n");
+  expect(planGc(join(dir, "memory"), { now: () => NOW })[0]).toMatchObject({ expiredRows: 1025, trimRows: 0 });   // the preview plan trims nothing
+  let trimmed = 0, expired = 0;
+  for (let run = 0; run < 10; run++) {
+    const result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW });
+    trimmed += result.shards[0]!.trimmed; expired += result.shards[0]!.expired;
+    if (run === 0) expect(result.shards[0]!.remainingExpired).toBeGreaterThan(0);   // the first run is bounded below 1,025
+    if (!result.shards[0]!.remainingExpired) break;
+  }
+  expect({ expired, trimmed }).toEqual({ expired: 1025, trimmed: 0 });   // the confirmed runs agree with the preview
+  const after = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  cleanup.push(() => after.close());
+  expect(after.rows({ limit: 2000 }).map(row => row.event).sort()).toEqual(["PostToolUse", "Record"]);
+});
+
+test("the gc remainder is counted with the windows captured at open, even if the config is replaced during the run", () => {
+  const dir = home(), file = join(dir, "memory", "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }]);
+  const proto = CaptureStore.prototype as unknown as Record<symbol, unknown>, drain = proto[DRAIN_CAPTURE_TOOL_ROWS], evict = CaptureStore.prototype.evict;
+  // The run deletes nothing, and the config becomes a 100,000-day single window after the writer opened with the 14-day tool window.
+  proto[DRAIN_CAPTURE_TOOL_ROWS] = () => ({ rows: 0, more: false });
+  CaptureStore.prototype.evict = () => { writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 100_000 }) + "\n"); return { expired: 0, trimmed: 0 }; };
+  try { expect(runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }).shards[0]!.remainingExpired).toBe(2); }
+  finally { proto[DRAIN_CAPTURE_TOOL_ROWS] = drain; CaptureStore.prototype.evict = evict; }
+});
+
+test("a confirmed gc whose remainder count fails exits non-zero without the OK banner", async () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 1 }]);
+  const original = Database.prototype.query, codes: number[] = [];
+  Database.prototype.query = function (this: Database, sql: string) { if (sql.startsWith("SELECT COUNT(*) AS n FROM rows WHERE at < ?")) throw new Error("count failed"); return original.call(this, sql); } as typeof original;
+  let out = "";
+  process.env.AMEM_HOME = join(dir, "memory"); cleanup.push(() => { delete process.env.AMEM_HOME; });
+  try { out = await runCli(["gc", "--confirm"], { cwd: dir, env: {}, stdinTTY: true, onExitCode: (code: number) => codes.push(code) }); }
+  finally { Database.prototype.query = original; }
+  expect(codes).toContain(1);
+  expect(out).not.toContain("Cleanup completed.");
+  expect(out).toContain("could not be verified");
+});
+
+test("the SessionStart window resolver skips a capture config over 64 KiB without reading it", () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  mkdirSync(base, { recursive: true });
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20, tool_retention_days: 7, pad: "x".repeat(70 * 1024) }) + "\n");
+  const spy = spyOn(fs, "readFileSync");
+  try { expect(shardWindowDays(join(base, "x"), base)).toEqual({ tool: CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, authored: 45 }); expect(spy.mock.calls.some(call => call[0] === file)).toBe(false); }
+  finally { spy.mockRestore(); }
 });

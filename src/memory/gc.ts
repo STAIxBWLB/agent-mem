@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
@@ -103,14 +103,15 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
         try {
           for (let call = 0; call < maxBatches; call++) {
             // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).
-            const drained = store[DRAIN_CAPTURE_TOOL_ROWS](), done = store.evict();   // expiry first, then the cap trim
-            expired += done.expired + drained; trimmed += done.trimmed; batches++;
-            if (done.expired + done.trimmed + drained === 0) break;
+            // While the bounded age pass leaves expired rows, the cap trim waits: they free space before any in-window row goes.
+            const drained = store[DRAIN_CAPTURE_TOOL_ROWS](), done = drained.more ? { expired: 0, trimmed: 0 } : store.evict();
+            expired += done.expired + drained.rows; trimmed += done.trimmed; batches++;
+            if (done.expired + done.trimmed + drained.rows === 0) break;
           }
           const stats = store.stats();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
-          const config = readCaptureConfig(dir, base), w = captureWindowDays(dir, base, config.retentionDays), cut = captureCutoffs(now(), w.tool, w.authored);
-          if (cut) { const left = planEviction(dir, cut, 0, captureOffloadHold(dir, base)); if (left.failed) unknown = true; else remaining += left.expiredRows; }
+          // Counted by the writer itself, with the windows, hold and directory it captured at open (no config re-read).
+          try { remaining += store[COUNT_EXPIRED_CAPTURE_ROWS](); } catch { unknown = true; }
         } finally { store.close(); }
       }
       result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown ? { remainingUnknown: true as const } : {}) });

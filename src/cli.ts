@@ -2011,6 +2011,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const batches = options["--batches"] === undefined ? undefined : Number(options["--batches"]);
     if (actor === "agent") administrative(runGc(memoryHome(), { retiredIndexes: true, dryRun: true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) }));
     const result = runGc(memoryHome(), { retiredIndexes: true, dryRun: options["--confirm"] !== true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) });
+    // #1104 Design 6: a failed remainder count is a failure; the partial receipt is still printed.
+    if (result.shards.some(row => row.remainingUnknown)) context.onExitCode?.(1);
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedLegacy(`${result.dryRun ? "preview (nothing evicted; add --confirm):\n" : ""}${gcText(result)}`, gcText(result, { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), next: `amem gc --confirm${batches === undefined ? "" : ` --batches ${batches}`}` }));
   }
   if (sub === "import" && ["claude-auto", "codex"].includes(parsed.path[1] ?? "")) {

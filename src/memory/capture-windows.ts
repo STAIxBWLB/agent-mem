@@ -85,9 +85,20 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
  * through the same resolver CaptureStore uses, so the SessionStart cache and the store agree on the floored authored window.
  */
 export function shardWindowDays(dir: string, base: string): { tool: number; authored: number } {
-  const authored = positive(rawConfig(join(dir, "config.json")).retention_days) ?? positive(rawConfig(join(base, "capture-config.json")).retention_days)
-    ?? loadAmemConfig(base).config.capture.retentionDays ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
-  return captureWindowDays(dir, base, authored);
+  // The SessionStart hook path: each file read once and bounded like the live store's 64 KiB check, so an oversized file
+  // or symlink target cannot spend the hook budget; it counts as unset here (the store refuses it on open).
+  const shard = boundedConfig(join(dir, "config.json")), home = boundedConfig(join(base, "capture-config.json"));
+  const machine = loadAmemConfig(base).config.capture.retentionDays;
+  const authored = positive(shard.retention_days) ?? positive(home.retention_days) ?? machine ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
+  return captureWindowDays(dir, base, authored, false, { shard, home, ...(machine === undefined ? {} : { machineRetentionDays: machine }) });
+}
+
+/** A config object read only when the regular file (a symlink target included) is at most 64 KiB. */
+function boundedConfig(path: string): Record<string, unknown> {
+  try {
+    const stat = statSync(path, { throwIfNoEntry: false });
+    return stat?.isFile() && stat.size <= 64 * 1024 ? rawConfig(path) : {};
+  } catch { return {}; }
 }
 
 /** Whether one config file sets `retention_days` (a valid value), the key every release reads. */

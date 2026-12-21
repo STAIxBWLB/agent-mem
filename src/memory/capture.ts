@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -797,15 +797,30 @@ export class CaptureStore {
    * batches as evict() and under the offload watermark when a hold is on. runGc calls it before evict(), so the cap trim never
    * removes retained rows that expired rows would have made unnecessary, matching the preview plan's order.
    */
-  [DRAIN_CAPTURE_TOOL_ROWS](): number {
+  [DRAIN_CAPTURE_TOOL_ROWS](): { rows: number; more: boolean } {
     this.writable();
-    if (this.contended) return 0;
+    if (this.contended) return { rows: 0, more: false };
+    const age = this.expiredPredicate();
+    if (!age) return { rows: 0, more: false };
+    const rows = this.evictWhere(age.where, age.bindings, performance.now()).rows;
+    // A bounded batch can stop with expired rows left; runGc then skips the cap trim so it never removes in-window rows.
+    return { rows, more: this.db.query<unknown, (string | number)[]>(`SELECT 1 FROM rows WHERE ${age.where} LIMIT 1`).get(...age.bindings) !== null };
+  }
+
+  /** #1104 AC5: rows past their class window (under the hold watermark) left, counted with the windows and hold captured at open. */
+  [COUNT_EXPIRED_CAPTURE_ROWS](): number {
+    const age = this.expiredPredicate();
+    return age ? this.db.query<{ n: number }, (string | number)[]>(`SELECT COUNT(*) AS n FROM rows WHERE ${age.where}`).get(...age.bindings)!.n : 0;
+  }
+
+  /** The gc age predicate: each class past its own window, and at or below the offload watermark when a hold is on. */
+  private expiredPredicate(): { where: string; bindings: (string | number)[] } | undefined {
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
-    if (!cut) return 0;
-    const start = performance.now(), expired = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
-    if (!this.offloadHold) return this.evictWhere(expired, [cut.tool, cut.authored], start).rows;
+    if (!cut) return undefined;
+    const where = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+    if (!this.offloadHold) return { where, bindings: [cut.tool, cut.authored] };
     const watermark = this.offloadWatermark();
-    return watermark ? this.evictWhere(`${expired} AND id <= ?`, [cut.tool, cut.authored, watermark], start).rows : 0;
+    return watermark ? { where: `${where} AND id <= ?`, bindings: [cut.tool, cut.authored, watermark] } : undefined;
   }
 
   private offloadWatermark(): number | undefined {

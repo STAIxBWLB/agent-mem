@@ -14,7 +14,8 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
   if (render) {
     const s = render.style ?? PLAIN, out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
     out.header("amem", retired ? "Memory cleanup" : "Capture cleanup"); out.section(result.dryRun ? "Preview" : "Results");
-    out.bullet(result.dryRun ? "pending" : "ok", result.dryRun ? "Review the cleanup before confirming." : "Cleanup completed.");
+    const countFailed = result.shards.some(row => row.remainingUnknown);
+    out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
     if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown ? ["remainder count failed"] : [])].join(", ")]), 0);
     else out.note("No project shards.");
     for (const row of result.skipped) out.bullet("absent", `${row.key}: skipped (${row.reason})`);
