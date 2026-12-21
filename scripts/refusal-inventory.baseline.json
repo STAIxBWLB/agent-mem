@@ -73,8 +73,6 @@
   {"file":"src/cli.ts","message":"--n must be an integer from 1 to <dynamic:98617d0e783f8474>"},
   {"file":"src/cli.ts","message":"--seed is required: 1 to 64 letters, digits, '.', '_' or '-', so the same seed and store draw the same sample"},
   {"file":"src/cli.ts","message":"--disk-share must be a number in (0, 1]"},
-  {"file":"src/cli.ts","message":"--split computes each shard's values; do not combine it with --cap-mb or --retention-days"},
-  {"file":"src/cli.ts","message":"capacity apply needs positive --cap-mb and --retention-days"},
   {"file":"src/cli.ts","message":"capacity apply needs a preview first; re-run without --confirm"},
   {"file":"src/cli.ts","message":"capacity preview changed; re-run without --confirm"},
   {"file":"src/cli.ts","message":"<dynamic:807d0fbcae7c4b20> only applies to import claude-mem"},

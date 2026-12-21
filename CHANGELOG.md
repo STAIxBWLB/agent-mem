@@ -2,6 +2,12 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
+## Unreleased
+
+### Added
+
+- Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
+
 ## 0.65.0
 
 ### Added

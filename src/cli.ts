@@ -52,7 +52,7 @@ import { projectComparisonText } from "./memory/project-compare-text.ts";
 import { curatedCount, projectTransition, recordKeepSeparate, rootsLogPath, transitionKey } from "./memory/roots.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { capacityText, capacityApplyText, capacitySplitText } from "./memory/capacity-text.ts";
-import { CaptureStore, readCaptureConfigFile, writeCaptureConfigFile, type CaptureConfig } from "./memory/capture.ts";
+import { CaptureStore, readCaptureConfigFile, type CaptureConfig } from "./memory/capture.ts";
 
 import { COMMANDS, CommandUsageError, commandHelp, commandPath, parseCommand, usageLine } from "./commands-table.ts";
 import { completionScript } from "./completion.ts";
@@ -83,6 +83,7 @@ import { searchAllProjects, vaultCandidatesAll } from "./memory/cross-project.ts
 import { requireShard } from "./memory/curated-read.ts";
 import { appendGitattributes, appendRepoLine, boundRepoRoot, planGitattributes, planRepoPromotion, readRepoScope, repoLogIgnored, repoLogPath, repoReadPolicy, repoVisibility } from "./memory/repo-scope.ts";
 import type { Visibility } from "./memory/sync.ts";
+import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { applySplit, previewSplit } from "./memory/capacity-split.ts";
 import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
@@ -637,14 +638,27 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
 export const MCP_PRELOAD = ["./memory/read-deadline.ts", "./memory/store.ts", "./memory/capture.ts", "./memory/capture-open.ts", "./memory/sync.ts", "./memory/shard-sync.ts", "./memory/public-prune-advance.ts", "./memory/search-fts.ts", "./memory/sync-placement-active.ts", "./memory/sync-placement-realm-effective.ts", "./memory/profile-lock-inspection.ts"] as const;
 // The boundary check admits only literal specifiers, so the list above is spelled out again here; the test compares the two.
 const preloadMcp = () => Promise.all([import("./memory/read-deadline.ts"), import("./memory/store.ts"), import("./memory/capture.ts"), import("./memory/capture-open.ts"), import("./memory/sync.ts"), import("./memory/shard-sync.ts"), import("./memory/public-prune-advance.ts"), import("./memory/search-fts.ts"), import("./memory/sync-placement-active.ts"), import("./memory/sync-placement-realm-effective.ts"), import("./memory/profile-lock-inspection.ts")]);
+// Apply only configured flags. With no setting, retain the handler's own defaults (including marked reads).
+const limitKeys = new Map([
+  ["list", "list.limit"], ["search", "search.limit"], ["usage", "usage.limit"],
+  ["vault-candidates", "vault_candidates.limit"], ["review targets", "review.targets_limit"],
+  ["review list", "review.list_limit"], ["import claude-mem", "import.claude_mem_limit"],
+]);
+
+async function configuredFlag(key: string): Promise<number | undefined> {
+  const { resolveSetting } = await import("./memory/settings.ts");
+  const resolved = resolveSetting(key, { base: memoryHome() });
+  return resolved.source === "built-in" ? undefined : resolved.value ?? undefined;
+}
+
 async function runCliCommand(argv: readonly string[], context: CliContext): Promise<string> {
   if (argv[0] === "mcp" && !argv.includes("--help")) {
     const parsed = parseCommand(argv);
     const socket = parsed.options["--listen"], idle = parsed.options["--idle-exit-ms"];
     if (typeof socket === "string" && !isAbsolute(socket)) throw new Error("MCP socket path is relative. Run amem mcp --listen with an absolute socket path.");
     if (idle !== undefined && socket === undefined) throw new Error("--idle-exit-ms requires a socket listener. Run amem mcp --listen with an absolute socket path, or omit --idle-exit-ms.");
-    const idleExitMs = idle === undefined ? undefined : Number(idle);
-    if (idleExitMs !== undefined && (!/^[0-9]+$/.test(String(idle)) || !Number.isSafeInteger(idleExitMs) || idleExitMs > 2_147_483_647)) {
+    const idleExitMs = idle === undefined ? (socket === undefined ? undefined : await configuredFlag("mcp.idle_exit_ms")) : Number(idle);
+    if (idle !== undefined && idleExitMs !== undefined && (!/^[0-9]+$/.test(String(idle)) || !Number.isSafeInteger(idleExitMs) || idleExitMs > 2_147_483_647)) {
       throw new Error("MCP idle exit is outside the timer range. Run amem mcp --listen with --idle-exit-ms set to an integer from 0 to 2147483647.");
     }
     const server = { version: VERSION, skills: parsed.options["--skills"] === true, preload: preloadMcp };
@@ -711,6 +725,18 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   } catch (error) {
     if (argv.find(arg => !arg.startsWith("--")) === "completion") Object.assign(error as Error, { exitCode: 2 });
     throw error;
+  }
+  const limitKey = limitKeys.get(parsed.path.join(" "));
+  if (limitKey && parsed.options["--limit"] === undefined) {
+    const limit = await configuredFlag(limitKey);
+    if (limit !== undefined) {
+      parsed.options["--limit"] = String(limit);
+      parsed.rawArgs.push("--limit", String(limit));
+    }
+  }
+  if (parsed.path[0] === "capacity" && parsed.options["--disk-share"] === undefined) {
+    const share = await configuredFlag("capacity.disk_share");
+    if (share !== undefined) parsed.options["--disk-share"] = String(share);
   }
   const dispatch = () => runParsedCommand(argv, context, parsed);
   // Cross-project listings budget each shard separately. Fenced history,
@@ -991,7 +1017,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const intent = options["--for"]; if (typeof intent !== "string" || !intent.trim() || intent.length > 1000 || parsed.positionals.length) throw new CommandUsageError("usage: amem brief --for <intent> [--paths <path>] [--symbols <symbol>] [--bytes N] [--json]");
     const rawBytes = options["--bytes"];
     if (rawBytes !== undefined && !/^[1-9][0-9]*$/.test(String(rawBytes))) throw Error("brief bytes must be a positive decimal integer");
-    const maxBytes = rawBytes === undefined ? 2048 : Number(rawBytes); if (!Number.isSafeInteger(maxBytes) || maxBytes > 8192) throw Error("brief bytes must be 1..8192");
+    const maxBytes = rawBytes === undefined ? (await import("./memory/settings.ts")).resolveSetting("brief.bytes", { base: memoryHome() }).value : Number(rawBytes); if (!Number.isSafeInteger(maxBytes) || maxBytes > 8192) throw Error("brief bytes must be 1..8192");
     const project = boundProject(), base = realPath(memoryHome()), paths = repeated(argv, "--paths"), symbols = repeated(argv, "--symbols");
     if (paths.length > 150 || symbols.length > 150 || [...paths, ...symbols].some(value => value.length > 512)) throw Error("brief paths and symbols exceed the input bound");
     // #887: brief stays fail-open: a store it cannot open within the read budget gives an unknown brief, not an error.
@@ -1452,12 +1478,12 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "decay") {
     const applying = options["--apply"] === true && options["--confirm"] === true;
     if (options["--confirm"] === true && options["--apply"] !== true) throw new Error("decay --confirm requires --apply");
-    const { decayPreview, applyDecay, readDecayCounters, DECAY_DEFAULT_DAYS, assertExactDecayForget, unusedInjectionTargets } = await import("./memory/decay-review.ts");
+    const { decayPreview, applyDecay, readDecayCounters, assertExactDecayForget, unusedInjectionTargets } = await import("./memory/decay-review.ts");
     const project = boundProject(), base = memoryHome(), aliases = aliasedKeys(base, project);
     if (options["--propose"] === true && (options["--apply"] || options["--confirm"] || options["--forget"] || options["--days"] || parsed.positionals.length)) throw Error("decay --propose cannot be combined with apply, age or ids; run it alone to queue candidates");
     assertProjectActive(base, project);
     if (options["--days"] !== undefined && !/^[1-9][0-9]*$/.test(String(options["--days"]))) throw new Error("decay days must be a positive decimal integer");
-    const days = options["--days"] === undefined ? DECAY_DEFAULT_DAYS : Number(options["--days"]);
+    const days = options["--days"] === undefined ? (await import("./memory/settings.ts")).resolveSetting("decay.days", { base: memoryHome() }).value : Number(options["--days"]);
     const now = Date.now(), cutoff = now - days * 86400_000;
     if (!validDecayWindow(days, now)) throw Error(DECAY_DAYS_ERROR);
     const selected = parsed.positionals.length ? normalizeDecayIds(parsed.positionals) : undefined;
@@ -1948,11 +1974,27 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       : `replayed ${receipt.applied} (${receipt.spooled} via the capture spool), retired ${receipt.retired}, retained ${receipt.retained}, ${receipt.absent} absent (completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it); ${receipt.outcomes.filter(o => o.outcome === "skipped").length} skipped by the plan`;
   }
   if (sub === "config") {
-    // #1129 T1: read-only; resolves every registry key the way readers will (repository narrowing from the current directory).
     // Loaded on demand: the registry imports every defining module, which other commands (and the hook path) must not pay for.
-    const { settingsReport, settingsReportText, settingsRepoRoot } = await import("./memory/settings.ts");
+    const { applySettingUpdate, previewSettingUpdate, settingsReport, settingsReportText, settingsRepoRoot } = await import("./memory/settings.ts");
     const cwd = context.cwd ?? process.cwd(), repoRoot = settingsRepoRoot(cwd);
-    const report = settingsReport({ base: memoryHome(), ...(repoRoot === undefined ? {} : { repoRoot }) });
+    const ctx = { base: memoryHome(), ...(repoRoot === undefined ? {} : { repoRoot }) };
+    if (parsed.path[1] === "set") {
+      const [key, value] = parsed.positionals;
+      if (!key || value === undefined || parsed.positionals.length !== 2)
+        throw new CommandUsageError("usage: amem config set <key> <value> [--confirm --fingerprint <hex>] [--json]");
+      const confirm = options["--confirm"] === true, fingerprint = options["--fingerprint"];
+      if (confirm ? typeof fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(fingerprint) : fingerprint !== undefined)
+        throw new CommandUsageError("run amem config set without --confirm to preview, then pass --confirm --fingerprint with the printed fingerprint");
+      const preview = confirm
+        ? await applySettingUpdate(ctx, key, value, fingerprint as string, administrative)
+        : administrative(previewSettingUpdate(ctx, key, value));
+      const result = { ...preview, written: confirm };
+      if (options["--json"] === true) return JSON.stringify(result, null, 2);
+      const summary = `${key}: ${preview.current.value ?? "unset"} (${preview.current.source}) -> ${preview.proposed.value} (${preview.proposed.source})`;
+      return confirm ? `wrote ${key} = ${preview.value}\n${summary}`
+        : `${summary}\nproposed file value: ${preview.value}\nnext: amem config set ${key} ${preview.value} --confirm --fingerprint ${preview.fingerprint}`;
+    }
+    const report = settingsReport(ctx);
     assertAgentAdministrative(report, configuredPolicy(memoryHome(), cwd));
     return options["--json"] === true ? JSON.stringify(report, null, 2) : settingsReportText(report);
   }
@@ -1962,38 +2004,48 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const report = administrative(capacityReport({ ...(share !== undefined ? { diskShare: Number(share) } : {}) }));
     const capacityStyle = options["--json"] === true ? PLAIN : outputStyle(context, options), capacityRender = { columns: reportWidth(context) ?? 80, style: capacityStyle };
     if (parsed.path[1] !== "apply") return options["--json"] ? JSON.stringify(report, null, 2) : capacityText(report, capacityRender);
-    const confirmation = ["amem", "capacity", "apply", ...(options["--split"] === true ? ["--split"] : []), ...(["--disk-share", "--cap-mb", "--retention-days"] as const).flatMap(flag => typeof options[flag] === "string" && options[flag] !== "" ? [flag, String(Number(options[flag]))] : []), "--confirm"].join(" ");
+    const confirmation = ["amem", "capacity", "apply", ...(options["--split"] === true ? ["--split"] : []), ...(["--disk-share", "--cap-mb", "--retention-days", "--tool-retention-days"] as const).flatMap(flag => typeof options[flag] === "string" && options[flag] !== "" ? [flag, String(Number(options[flag]))] : []), "--confirm"].join(" ");
     if (options["--split"] === true) {
       // #15 D7: each shard's own share of the global budget, written to its own config. The same two steps as the home default below, bound to the shards it was made for.
-      if (options["--cap-mb"] !== undefined || options["--retention-days"] !== undefined) throw new Error("--split computes each shard's values; do not combine it with --cap-mb or --retention-days");
+      if (["--cap-mb", "--retention-days", "--tool-retention-days"].some(flag => options[flag] !== undefined))
+        throw new Error("amem capacity apply --split computes each shard's values; omit --cap-mb, --retention-days and --tool-retention-days");
       const diskShare = share !== undefined ? { diskShare: Number(share) } : {};
       const result = options["--confirm"] === true ? applySplit(memoryHome(), diskShare) : previewSplit(memoryHome(), diskShare);
       return options["--json"] ? JSON.stringify(result, null, 2) : capacitySplitText(result, capacityStyle, { ...capacityRender, next: confirmation });
     }
     // Preview first; --confirm writes the bound home default config.
     const file = join(memoryHome(), "capture-config.json");
-    const target: CaptureConfig = {
+    const currentTool = readToolRetentionFile(file);
+    const tool = options["--tool-retention-days"];
+    const target: CaptureConfig & { toolRetentionDays?: number } = {
+      ...(tool === undefined ? {} : { toolRetentionDays: Number(tool) }),
       capMb: options["--cap-mb"] ? Number(options["--cap-mb"]) : report.proposal.capMb,
       retentionDays: options["--retention-days"] ? Number(options["--retention-days"]) : report.proposal.retentionDays,
     };
-    if (!Number.isFinite(target.capMb) || target.capMb <= 0 || !Number.isFinite(target.retentionDays) || target.retentionDays <= 0) throw new Error("capacity apply needs positive --cap-mb and --retention-days");
-    const preview = administrative({ file, current: readCaptureConfigFile(file), target, reason: report.proposal.reason });
+    const { loadSettings, validateCaptureUpdate } = await import("./memory/settings.ts");
+    validateCaptureUpdate(loadSettings(memoryHome()), file, {
+      ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }), ...target,
+    });
+    const current = { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) };
+    const preview = administrative({ file, current, target, reason: report.proposal.reason });
     const previewFile = join(memoryHome(), "capture-config.preview.json");
     if (options["--confirm"] !== true) {
       writeFileSync(previewFile, JSON.stringify(preview) + "\n", { mode: 0o600 });
       const result = { preview, confirm: "re-run with --confirm to write" };
       return options["--json"] ? JSON.stringify(result, null, 2) : capacityApplyText(result, capacityStyle, { ...capacityRender, next: confirmation });
     }
-    let approved: { file?: string; current?: unknown; target?: CaptureConfig };
+    let approved: { file?: string; current?: unknown; target?: typeof target };
     try { approved = JSON.parse(readFileSync(previewFile, "utf8")) as typeof approved; }
     catch { throw new Error("capacity apply needs a preview first; re-run without --confirm"); }
     if (approved.file !== file || JSON.stringify(approved.current) !== JSON.stringify(preview.current)
-      || approved.target?.capMb !== target.capMb || approved.target?.retentionDays !== target.retentionDays) {
+      || approved.target?.capMb !== target.capMb || approved.target?.retentionDays !== target.retentionDays
+      || approved.target?.toolRetentionDays !== target.toolRetentionDays) {
       throw new Error("capacity preview changed; re-run without --confirm");
     }
-    const written = writeCaptureConfigFile(file, target);
+    const written = writeCaptureWindowsFile(file, target, { capMb: target.capMb });
     rmSync(previewFile, { force: true });
-    const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays } };
+    const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays,
+      ...(written.toolRetentionDays === undefined ? {} : { tool_retention_days: written.toolRetentionDays }) } };
     return options["--json"] ? JSON.stringify(result, null, 2) : capacityApplyText(result, capacityStyle, { ...capacityRender, next: confirmation });
   }
   if (sub === "projects") {
@@ -2030,7 +2082,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "gc") {
     // A preview reads; only explicit --confirm evicts, after the administrative preflight.
-    const batches = options["--batches"] === undefined ? undefined : Number(options["--batches"]);
+    const batches = options["--batches"] === undefined ? await configuredFlag("gc.batches") : Number(options["--batches"]);
     if (actor === "agent") administrative(runGc(memoryHome(), { retiredIndexes: true, dryRun: true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) }));
     const result = runGc(memoryHome(), { retiredIndexes: true, dryRun: options["--confirm"] !== true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) });
     // #1104 Design 6: a failed remainder count is a failure; the partial receipt is still printed.
@@ -2169,7 +2221,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         const lines = await readOnlyProjectExportLines(memoryHome(), requested, policyOf(), {
           ...(typeof cursor === "string" ? { after: cursor } : {}),
           ...(typeof since === "string" ? { since: new Date(since).toISOString() } : {}),
-          ...(typeof limit === "string" ? { limit: Number(limit) } : {}),
+          limit: typeof limit === "string" ? Number(limit) : (await import("./memory/settings.ts")).resolveSetting("project.export_page_limit", { base: memoryHome() }).value,
         });
         if (!context.writeProjectExportLine) return lines.join("\n") + "\n";
         for (const line of lines) await context.writeProjectExportLine(line + "\n");

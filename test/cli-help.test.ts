@@ -113,3 +113,8 @@ test.each([
   expect(result.exitCode).toBe(2);
   expect(result.stderr.toString()).toBe(`amem: usage: ${usage}\nRun 'amem help ${help}' for details.\n`);
 });
+
+test("settings help shows confirmation and the separate tool window", () => {
+  expect(commandHelp(["config", "set"])).toContain("--fingerprint");
+  expect(commandHelp(["capacity", "apply"])).toContain("--tool-retention-days");
+});

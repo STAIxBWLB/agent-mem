@@ -23,6 +23,7 @@ const refusal = (fn: () => unknown): MemoryConfigError => {
 test("registry: every key is unique, ranged, and its built-in default lies in range", () => {
   expect(new Set(SETTINGS.map(s => s.key)).size).toBe(SETTINGS.length);
   for (const def of SETTINGS) {
+    if (def.default === null) { expect(def.key).toBe("mcp.idle_exit_ms"); continue; }
     expect(def.min).toBeLessThanOrEqual(def.default);
     expect(def.default).toBeLessThanOrEqual(def.max);
     if (def.group === "B") expect(def.max).toBe(def.default);

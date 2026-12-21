@@ -236,6 +236,13 @@ test("#779: after pages join to legacy output and since has an inclusive authore
     expect(await runCli([...args, "--limit", "2"], { ...ctx, async writeProjectExportLine(line) { stream.push(line); } })).toBe("");
     expect(decode(stream.join("")).rows.map(row => row.id)).toEqual(all.slice(0, 2));
     expect(tree(base)).toEqual(before);
+    writeFileSync(join(base, "settings.json"), JSON.stringify({ "project.export_page_limit": 1 }));
+    const configured = decode(await runCli([...args, "--since", since], ctx));
+    expect(configured.rows).toHaveLength(1);
+    expect(configured.trailer.next).toBe(configured.rows[0]!.id);
+    expect(decode(await runCli([...args, "--since", since, "--limit", "2"], ctx)).rows).toHaveLength(2);
+    expect(decode(await runCli(args, ctx)).rows.map(row => row.id)).toEqual(all);
+    rmSync(join(base, "settings.json"));
     const writer = openShardStore({ memoryDir: base, project, deferPromotions: true });
     try { writer.forget(all[0]!, "person", project); } finally { writer.close(); }
     const resumed = decode(await runCli([...args, "--after", all[0]!], ctx));

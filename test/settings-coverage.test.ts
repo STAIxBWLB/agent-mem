@@ -7,7 +7,6 @@ import { SETTINGS } from "../src/memory/settings-registry.ts";
 // removes their lines from ALLOWED; the closing task (T13) leaves it empty. A new direct read fails until it goes through
 // resolveSetting. The defining module's own declaration does not count; any further use there does.
 const ALLOWED: readonly string[] = [
-  "cli.ts:DECAY_DEFAULT_DAYS",
   "cli.ts:READ_BUDGET_MS",
   "cli.ts:SYNC_IF_DUE_DEADLINE_MS",
   "hook-spool.ts:CAPTURE_MAX_EXCERPT",
