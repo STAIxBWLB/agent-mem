@@ -36,7 +36,7 @@ function fixture() {
 test("setup command table, parser and actual help expose the same targets and apply/undo/list options", async () => {
   const f = fixture(), before = snapshot(f.root), help = await runCli(["setup", "--help"], f.context);
   expect(help).toContain("amem setup <target> [options]"); expect(help).toContain("\n  --apply "); expect(help).toContain("\n  --undo "); expect(help).toContain("\n  --list "); expect(help).toContain("amem setup agy --list");
-  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console", "hook-runtime"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
+  expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console", "hook-runtime"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--fingerprint", "--json", "--list", "--refresh", "--retire", "--retire-receipt", "--root", "--undo", "--verbose"]);
   for (const target of targets) expect(parseCommand(["setup", target])).toMatchObject({ path: ["setup"], positionals: [target] });
   for (const args of [["--root", f.root], ["--adopt-current"], ["--refresh"], ["--retire-receipt"], ["--confirm"]])
     expect(() => parseCommand(["setup", "hook-runtime", ...args])).toThrow("amem setup hook-runtime");
@@ -94,8 +94,34 @@ test("#1079 hook-runtime --list resolves a HOME alias and refuses a linked cache
   expect(JSON.parse(await runCli(args, danglingContext))).toMatchObject({
     inspected: 0, complete: false, issues: ["home-unavailable"],
   });
+  const linkedText = await runCli(args.slice(0, -1), linkedContext);
+  expect(linkedText).toContain("Check the hook cache ownership, private permissions and links, then rerun amem setup hook-runtime --list.");
+  expect(linkedText).not.toContain(linkedHome);
+  const danglingText = await runCli(args.slice(0, -1), danglingContext);
+  expect(danglingText).toContain("Set HOME to an absolute path to an existing directory you own, then rerun amem setup hook-runtime --list.");
+  expect(danglingText).not.toContain(danglingHome);
   expect(snapshot(f.home)).toEqual(before);
   expect(f.calls()).toEqual([]);
+});
+
+test("#1079 retirement confirmation is bound to a preview and an empty cache stays empty", async () => {
+  const f = fixture(), before = snapshot(f.home);
+  const args = ["setup", "hook-runtime", "--retire"];
+  const preview = JSON.parse(await runCli([...args, "--json"], f.context));
+  expect(preview).toMatchObject({ inspected: 0, complete: true, bytes: 0 });
+  expect(preview.fingerprint).toMatch(/^[a-f0-9]{64}$/);
+  for (const extra of [["--apply"], ["--confirm"], ["--undo"], ["--list"], ["--fingerprint", preview.fingerprint]]) {
+    await expect(runCli([...args, ...extra], f.context)).rejects.toThrow("amem setup hook-runtime --retire");
+  }
+  const confirm = [...args, "--confirm", "--fingerprint"];
+  expect(JSON.parse(await runCli([...confirm, preview.fingerprint, "--json"], f.context))).toEqual({
+    status: "unchanged", removed: 0, bytes: 0,
+  });
+  const exitCodes: number[] = [];
+  const refused = await runCli([...confirm, "0".repeat(64), "--json"], { ...f.context, onExitCode: code => exitCodes.push(code) });
+  expect(JSON.parse(refused)).toMatchObject({ status: "refused" });
+  expect(exitCodes).toEqual([1]);
+  expect(snapshot(f.home)).toEqual(before);
 });
 
 test("#1076 host preview includes the local runtime status in JSON without changing wiring", () => {

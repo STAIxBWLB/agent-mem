@@ -48,11 +48,13 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     options: { ...json("the queued candidates"), "--project": text("This project's key", "Another project is refused; run from its directory.") } },
   setup: { group: "setup", description: "Preview or apply MCP setup and capture hooks",
     details: "Covers native coding CLIs, or the acon console plugin manifest (console). Use hook-runtime to prepare just the local compiled hook for a plugin. Apply and undo use explicit flags.",
-    examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup hook-runtime --list", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
+    examples: ["amem setup claude", "amem setup all --apply", "amem setup agy --list", "amem setup hook-runtime --list", "amem setup hook-runtime --retire", "amem setup agy --refresh --apply", "amem setup codex --retire-receipt"],
     options: { ...json("the setup plan or inventory"), "--list": flag("List agy receipts or the compiled hook cache", "Use with the agy or hook-runtime target."),
       "--refresh": flag("Refresh every receipted agy workspace", "Use only with the agy target. Previews without --apply; touches only workspaces that already have a receipt."), "--apply": flag("Apply the previewed setup"), "--undo": flag("Restore the original configuration", "Applies at once without a preview: restores the MCP entries, removes the capture hooks and removes verified skills. To remove only the skills, use amem skills remove <host>."),
       "--retire-receipt": flag("Preview retiring a stale receipt (suite takeover)"),
-      "--confirm": flag("Remove the verified stale receipt", "Use with --retire-receipt."),
+      "--retire": flag("Preview compiled hook image retirement", "Use with the hook-runtime target."),
+      "--fingerprint": text("Confirm this hook retirement preview", "Use with hook-runtime --retire --confirm."),
+      "--confirm": flag("Apply verified retirement", "Use with --retire-receipt or hook-runtime --retire."),
       "--verbose": flag("Show static notes and history lines (human output only)"),
       "--root": path("Register this absolute install root", "Such as <install>/releases/<version>/, resolved to its real path, instead of the running one."),
       "--adopt-current": flag("With --apply: adopt the current wiring", "Keeps a stale setup receipt aside (its entries were replaced at another install root) and adopts the current wiring, which --undo restores.") },
@@ -408,8 +410,16 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     if (argument?.values && !argument.values.includes(positionals[i]!)) throw new CommandUsageError(`${argument.name} takes ${argument.values.join(" or ")}`);
   }
   if (path[0] === "setup" && options["--help"] !== true) {
-    if (positionals[0] === "hook-runtime") {
-      const runtimeFlags = ["--refresh", "--root", "--adopt-current", "--retire-receipt", "--confirm"];
+    const retireRuntime = options["--retire"] === true;
+    if (retireRuntime || options["--fingerprint"] !== undefined && !(positionals[0] === "hook-runtime" && options["--list"] === true)) {
+      const supplied = options["--fingerprint"];
+      if (!retireRuntime || positionals[0] !== "hook-runtime"
+        || ["--list", "--refresh", "--root", "--adopt-current", "--retire-receipt", "--apply", "--undo", "--verbose"].some(flag => options[flag] !== undefined)
+        || (options["--confirm"] === true ? typeof supplied !== "string" || !/^[a-f0-9]{64}$/.test(supplied) : supplied !== undefined))
+        throw new CommandUsageError("usage: amem setup hook-runtime --retire [--confirm --fingerprint <hex>] [--json]");
+    }
+    if (positionals[0] === "hook-runtime" && !retireRuntime) {
+      const runtimeFlags = ["--refresh", "--root", "--adopt-current", "--retire-receipt", "--confirm", "--fingerprint"];
       if (options["--list"] === true) {
         const incompatible = [...runtimeFlags, "--apply", "--undo", "--verbose"].find(flag => options[flag] !== undefined);
         if (incompatible) throw new CommandUsageError(`hook-runtime --list does not accept ${incompatible}.\nusage: amem setup hook-runtime --list [--json]`);
@@ -420,8 +430,8 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
     if (options["--retire-receipt"] === true && (positionals.length !== 1 || ["all", "console"].includes(positionals[0]!)
       || ["--apply", "--undo", "--list", "--refresh", "--root", "--adopt-current", "--verbose"].some(flag => options[flag] !== undefined)))
       throw new CommandUsageError("usage: amem setup <native target> --retire-receipt [--confirm] [--json]");
-    if (options["--confirm"] === true && options["--retire-receipt"] !== true)
-      throw new CommandUsageError("setup --confirm requires --retire-receipt. Run amem help setup for usage.");
+    if (options["--confirm"] === true && options["--retire-receipt"] !== true && !retireRuntime)
+      throw new CommandUsageError("setup --confirm requires --retire-receipt or hook-runtime --retire. Run amem help setup for usage.");
   }
   if (path[0] === "setup" && options["--list"] === true && options["--help"] !== true
     && positionals[0] !== "hook-runtime"

@@ -8,6 +8,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - `amem setup hook-runtime --list` previews up to 64 compiled hook cache entries with read-only counts and reasons for incomplete inspection. Refs #1079.
 
+- `amem setup hook-runtime --retire` previews and confirms retirement of one verified stale compiled hook image and its receipt. Active and uncertain entries stay in the private cache. Refs #1079.
+
 - Release assets now offer a standalone `amem` CLI and MCP executable for macOS arm64 and Linux x64. The npm entry continues to handle hook and console setup and commands that require npm writer evidence. Refs #1108.
 
 - Preview and prune local capture by class, including claude-mem imports, covered PreToolUse and exact duplicates. Pruned imports cannot be restored by restarting the import cursor. A separate previewed compact command reclaims space with SQLite VACUUM when the shard is idle and disk space permits. Refs #1097.
