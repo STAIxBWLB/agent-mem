@@ -48,9 +48,11 @@ test("D5 the image comes from the kernel even for a fabricated argv[0] and a del
     formatProcessTable("args", starts);
     formatProcessTable("comm", starts);
     const { dev, ino } = statSync(exe, { bigint: true });
-    const identity = () => processImageIdentity(pid, performance.now() + 3000);
+    const trace: string[] = [];
+    const identity = () => processImageIdentity(pid, performance.now() + 3000, trace);
     expect(starts.get(pid)).toBeTruthy();
-    expect(identity()).toEqual({ path: exe, start: starts.get(pid)!, dev, ino });
+    const live = identity();
+    expect(live, "image probe stopped at " + trace.at(-1)).toEqual({ path: exe, start: starts.get(pid)!, dev, ino });
     if (process.platform !== "linux") return;
     unlinkSync(copy);
     expect(identity()).toBeUndefined();

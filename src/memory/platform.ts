@@ -236,7 +236,7 @@ export function formatProcessTable(field: "args" | "comm", starts: Map<number, s
   }).join("\n");
 }
 
-export function processImageIdentity(pid: number, deadline: number) {
+export function processImageIdentity(pid: number, deadline: number, trace?: string[]) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return;
   const read = (file: string, args: string[]) => {
     const timeout = Math.min(500, Math.floor(deadline - performance.now()));
@@ -247,12 +247,19 @@ export function processImageIdentity(pid: number, deadline: number) {
   };
   try {
     const start = () => read("/bin/ps", ["-p", String(pid), "-o", "lstart="])?.trim();
+    trace?.push("initial ps");
     const before = start();
     if (!before) return;
     if (process.platform === "linux") {
+      trace?.push("image stat");
       const exe = "/proc/" + pid + "/exe", { dev, ino, nlink } = statSync(exe, { bigint: true });
+      trace?.push("image link");
       const path = readlinkSync(exe);
-      if (nlink && !path.endsWith(" (deleted)") && start() === before) return { path, dev, ino, start: before };
+      if (!nlink || path.endsWith(" (deleted)")) { trace?.push("deleted"); return; }
+      trace?.push("final ps");
+      const after = start();
+      if (after === before) return { path, dev, ino, start: before };
+      if (after) trace?.push("start changed");
     } else if (process.platform === "darwin") {
       // Only the leading executable txt record counts. Later txt records include mapped libraries.
       const records = read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-d", "txt", "-FpfDin"]);
