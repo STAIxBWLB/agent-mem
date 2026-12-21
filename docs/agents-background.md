@@ -6,6 +6,8 @@
 
 Draft PRs defer macOS tests and measurements to the ready-for-review run. The required macOS aggregate fails with `macOS deferred` while deferred, preventing a draft run from satisfying the merge gate. This follows the owner-approved #402 contract of 2026-11-14 to reduce macOS runner demand.
 
+Since #1122 the PR stays a draft through CI, the AREV record and the hub approval, and the configured conductor or the person readies it at the approved head. `.agenthub/sdlc.toml` does not set `github_review = "arev"`, so a PR readied before the approval also asks for a separate GitHub approval, and AREV is a record rather than a session that can merge. Setting `github_review` is a person decision.
+
 ## Commands and verification
 
 Agents working in this repository run only the typecheck, boundary check, the test files their change affects and `npm pack --dry-run` before reporting a change (#502). The full suite is about 365 files and roughly 43 minutes serial on Linux, and CI already runs it on both operating systems as a merge gate. In one test-only PR, a local full run held this repository's heavy slot for over 30 minutes while other heavy work waited. A local or remote full run is kept for when CI cannot run or a reviewer asks for it. Implement tasks that touch the CLI and policy boundary, a privacy screen or a storage format have their plan reviewed before code is written. Of 34 recently approved board tasks, 14 needed rework over 25 change-request rounds, and most review-loop time went to three tasks whose findings were acceptance-criteria readings and privacy-boundary gaps a plan review catches early. Each rejected round also costs an Ubuntu CI run of about 60 runner minutes.
@@ -22,7 +24,7 @@ The 2026-10-25 owner decision gave this repository its own hub at its real path.
 
 ## Merging
 
-The 2026-10-25 owner decision delegated the merge to the approving reviewer (agent-hub#786). Automatic branch deletion was off here (`delete_branch_on_merge`).
+The 2026-10-25 owner decision delegated the merge to the approving reviewer (agent-hub#786). With AREV as the reviewer the approver is a review record, not a session, so #1122 moved the duty to the configured conductor or the person and added the `arev gate` condition; the codex-connector review source is no longer part of the gate. Automatic branch deletion was off here (`delete_branch_on_merge`).
 
 ## Releasing
 
@@ -36,6 +38,7 @@ The tag workflow rejects stale documentation stamps.
 
 ## 변경 이력
 
+- 2026-12-21: #1122 aligned §Pull requests and §Merging with the AREV review flow. A PR is readied at the approved head, and the configured conductor or the person merges once both required checks and the `arev gate` pass; the `github_review` setting stayed a person decision.
 - 2026-12-17: #952 moved procedures, including the refusal baseline check, to [contributing.md](contributing.md) and the history here. Review clarified the merge duty and the instruction budget check. Both managed blocks stayed unchanged.
 - 2026-11-27: #587 added the exact mcp-stdio pin at the stdio transport boundary. Writer pins continue to cover only agent-mem source.
 
