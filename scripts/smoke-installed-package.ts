@@ -374,7 +374,7 @@ require('node:net').Socket.prototype.connect=function(){return trip('Socket.conn
       const args = ["ingest", kind, "--json"]; assertSmokeCliArgs(args); assertInstalledEntry(realPath(entry), realPath(installed), checkout, env.TMPDIR!); assertInstalledAlias(executable!, realPath(executable!), entry, appBin);
       return ownedCommand(bun, [bun, "--smol", "--preload", networkTripwire, entry, ...args], projectDir, installedEnv);
     };
-    const at = "2026-10-23T01:00:00.000Z", nativeLine = (value: unknown) => JSON.stringify(value) + "\n";
+    const at = new Date(Date.now() - 60 * 60 * 1000).toISOString(), nativeLine = (value: unknown) => JSON.stringify(value) + "\n";
     for (const kind of ["codex", "kimi", "pi", "qwen"] as const) {
       const marker = `installed-${kind}-ingest-marker`, nativeRoot = kind === "codex" ? env.CODEX_HOME! : kind === "kimi" ? env.KIMI_CODE_HOME! : kind === "qwen" ? env.QWEN_RUNTIME_DIR! : env.PI_CODING_AGENT_DIR!;
       const sessions = kind === "qwen" ? join(nativeRoot, "projects", projectDir.replace(/[^a-zA-Z0-9]/g, "-"), "chats") : join(nativeRoot, "sessions");

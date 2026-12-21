@@ -325,6 +325,14 @@ export interface CaptureSearchOptions { weightEvents?: boolean; onePerSession?: 
  * row is not recalled before a later append evicts it.
  */
 export function captureSearch(dir: string, q: string, limit: number, notBefore?: string, options: CaptureSearchOptions = {}): { row: CaptureRow; rank: number }[] {
+  return captureSearchWindows(dir, q, limit, notBefore, undefined, options);
+}
+
+/**
+ * #1104: the same search with a second, later cutoff for tool and other hook events; authored rows (Record, Recap, Compact)
+ * keep `notBefore`. Not exported by src/index.ts: the host `captureSearch` signature is unchanged.
+ */
+export function captureSearchWindows(dir: string, q: string, limit: number, notBefore: string | undefined, toolNotBefore: string | undefined, options: CaptureSearchOptions = {}): { row: CaptureRow; rank: number }[] {
   const match = ftsTerms(q);
   if (!match || !Number.isSafeInteger(limit) || limit < 1 || !fts5Available() || !existsSync(join(dir, "capture.db"))) return [];
   const weightEvents = options.weightEvents !== false, onePerSession = options.onePerSession ?? weightEvents;
@@ -338,8 +346,9 @@ export function captureSearch(dir: string, q: string, limit: number, notBefore?:
     if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'fts' AND type = 'table'").get()) return [];
     // Filter first, then sort once. In the grouped path the first row of each session is
     // its best complete-score match, so stopping at limit cannot hide a better unread row.
-    const matchWhere = notBefore === undefined ? "fts MATCH ?" : "fts MATCH ? AND r.at >= ?";
-    const args: (string | number)[] = notBefore === undefined ? [match] : [match, notBefore];
+    const matchWhere = (notBefore === undefined ? "fts MATCH ?" : "fts MATCH ? AND r.at >= ?")
+      + (toolNotBefore === undefined ? "" : " AND (r.event IN ('Record', 'Recap', 'Compact') OR r.at >= ?)");
+    const args: (string | number)[] = [match, ...(notBefore === undefined ? [] : [notBefore]), ...(toolNotBefore === undefined ? [] : [toolNotBefore])];
     const order = onePerSession
       ? `${rankedScoreSql("bm25(fts)")} * ${weightEvents ? eventWeight : "1.0"} DESC, r.id`
       : weightEvents ? weightedOrder : "rank";

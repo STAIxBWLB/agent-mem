@@ -1,8 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
+import { writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { captureSearch } from "../src/memory/search-fts.ts";
@@ -13,7 +15,7 @@ const roots: string[] = [], now = Date.parse("2026-11-01T00:00:00.000Z"), projec
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(event: "Stop" | "UserPromptSubmit") {
   const root = mkdtempSync(join(tmpdir(), "amem-event-ranking-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now });
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now });
   const append = (event: string, session?: string, excerpt = text, at?: string) => {
     const result = capture.append({ project, agent: "claude", event, excerpt, paths: [], ...(session ? { session } : {}), ...(at ? { at } : {}) });
     if (!("id" in result)) throw Error("fixture capture unexpectedly spooled");
@@ -47,7 +49,7 @@ test("library and MCP prefer conversational capture while retaining the curated 
 
 test("one-per-session fill widens past a full 32-row prefix from one session", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-session-fill-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now });
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now });
   const sessionA = "a".repeat(16), sessionB = "b".repeat(16), ids: number[] = [];
   try {
     for (let i = 0; i < 33; i++) {
@@ -70,7 +72,7 @@ test("one-per-session fill widens past a full 32-row prefix from one session", (
 
 test("rows without a valid session hash remain independent groups", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-sessionless-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now });
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now });
   try {
     const first = capture.append({ project, agent: "claude", event: "PostToolUse", excerpt: text, paths: [] });
     const second = capture.append({ project, agent: "claude", event: "PostToolUse", excerpt: text, paths: [], session: "invalid" });
@@ -81,7 +83,7 @@ test("rows without a valid session hash remain independent groups", () => {
 
 test("library and MCP fill two capture slots with the best of three same-session rows and the next session", async () => {
   const root = mkdtempSync(join(tmpdir(), "amem-two-sessions-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now });
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now });
   const ids: number[] = [];
   try {
     for (const [event, session] of [["PostToolUse", "a"], ["Stop", "a"], ["PostToolUseFailure", "a"], ["PostToolUse", "b"]]) {
@@ -101,7 +103,7 @@ test("library and MCP fill two capture slots with the best of three same-session
 
 test("store keeps the legacy curated position when the conversational weight would cross it", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-curated-slot-")); roots.push(root);
-  const base = join(root, "memory"); let clock = now - 20 * 86400_000;
+  const base = join(root, "memory"); keepFixtureCapture(base); let clock = now - 20 * 86400_000;
   const store = new MemoryStore({ memoryDir: base, deferPromotions: true, now: () => clock });
   const curated = store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", peer: "person", source: "person", text, about: [] });
   clock = now;
@@ -120,6 +122,7 @@ test("store keeps the legacy curated position when the conversational weight wou
 test("a current tool row beats aged Stop rows in the same session in capture and store search", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-recency-session-")); roots.push(root);
   const base = join(root, "memory"), oldAt = new Date(now - 60 * 86400_000).toISOString(), session = "9".repeat(16);
+  writeToolRetentionFile(join(base, "capture-config.json"), 90); // #1104: aged Stop rows stay inside the tool window
   const capture = new CaptureStore({ memoryDir: base, project, now: () => now, retentionDays: 90 });
   const dir = capture.dir;
   let current: number;
@@ -147,7 +150,7 @@ test("a current tool row beats aged Stop rows in the same session in capture and
 
 test("10,000 same-session matches return one best row within a bounded query interval", () => {
   const root = mkdtempSync(join(tmpdir(), "amem-duplicate-heavy-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now }), dir = capture.dir;
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now }), dir = capture.dir;
   capture.close(); // Create the owned schema/triggers before seeding, outside the timed query.
   const db = new Database(join(dir, "capture.db")), session = "8".repeat(16), bulk = "bulk-session-needle";
   try {
@@ -163,7 +166,7 @@ test("10,000 same-session matches return one best row within a bounded query int
 
 test("exhausted sessions shorten library and MCP results without padding or changing the curated cohort", async () => {
   const root = mkdtempSync(join(tmpdir(), "amem-exhausted-sessions-")); roots.push(root);
-  const base = join(root, "memory"); let clock = now - 365 * 86400_000;
+  const base = join(root, "memory"); keepFixtureCapture(base); let clock = now - 365 * 86400_000;
   const store = new MemoryStore({ memoryDir: base, deferPromotions: true, now: () => clock });
   const curated = ["first", "second"].map(suffix => store.note({ op: "note", project, scope: "project", tier: "long", kind: "finding", peer: "person", source: "person", text: `${text} ${suffix}`, about: [] })).sort();
   clock = now;
@@ -192,7 +195,7 @@ test("exhausted sessions shorten library and MCP results without padding or chan
 
 test("MCP screens captures before grouping so a refused row cannot hide its public same-session row", async () => {
   const root = mkdtempSync(join(tmpdir(), "amem-screened-session-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now }), session = "d".repeat(16);
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now }), session = "d".repeat(16);
   let hidden: number, safe: number, other: number;
   try {
     const privateRow = capture.append({ project, agent: "claude", event: "Stop", excerpt: `${text} private-codename`, paths: [], session });
@@ -212,7 +215,7 @@ test("MCP screens captures before grouping so a refused row cannot hide its publ
 
 test("collapsed capture rows remain reachable through timeline and show", async () => {
   const root = mkdtempSync(join(tmpdir(), "amem-timeline-sessions-")); roots.push(root);
-  const base = join(root, "memory"), capture = new CaptureStore({ memoryDir: base, project, now: () => now }), session = "f".repeat(16);
+  const base = join(root, "memory"); keepFixtureCapture(base); const capture = new CaptureStore({ memoryDir: base, project, now: () => now }), session = "f".repeat(16);
   const ids: number[] = [];
   try {
     for (const event of ["PostToolUse", "Stop", "PostToolUseFailure"]) {

@@ -1035,3 +1035,17 @@ test("#846 review: a small directory whose listing stalls past half the budget s
   expect(truncated).toBe(1);
   expect(cut.map(item => item.session_id)).not.toContain(long.newestId);
 });
+
+test("#1104: SessionStart sibling recaps observe the authored window; an expired one stays out and one inside it appears", async () => {
+  const f = fixture(), missingCurrent = f.transcript;
+  rmSync(missingCurrent);
+  const now = Date.parse(at) + 1000, day = 86_400_000;
+  writeFileSync(join(dirname(missingCurrent), "expired-sibling.jsonl"), recapLine(f.cwd, "expired sibling recap", new Date(now - 50 * day).toISOString()) + "\n");
+  const options = { cwd: f.cwd, base: f.base, project: f.project, maxTokens: 1200, measureOnly: {}, timeRemaining: () => 2000, now: () => now,
+    transcript: { path: missingCurrent, sessionId: f.id, source: "startup" as const } };
+  expect((await sessionStartBrief(options)).context).not.toContain("expired sibling recap");   // 50 days > the 45-day authored window
+  writeFileSync(join(dirname(missingCurrent), "retained-sibling.jsonl"), recapLine(f.cwd, "retained sibling recap", new Date(now - 10 * day).toISOString()) + "\n");
+  const brief = (await sessionStartBrief(options)).context;
+  expect(brief).toContain("retained sibling recap");
+  expect(brief).not.toContain("expired sibling recap");
+});

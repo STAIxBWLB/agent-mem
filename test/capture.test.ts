@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -62,6 +63,7 @@ test("cap eviction removes the oldest capture rows first and stays under the cap
 test("retention eviction removes rows older than the window", () => {
   const dir = home();
   const now = Date.parse("2026-10-17T00:00:00.000Z");
+  writeToolRetentionFile(join(dir, "memory", "capture-config.json"), 36500); // #1104: the tool window never exceeds retentionDays, which binds below
   const writer = capture(dir, { now: () => now, retentionDays: 36500 }); // appends keep every row
   writer.append(input({ excerpt: "ancient row", at: "2026-08-01T00:00:00.000Z" }));
   writer.append(input({ excerpt: "recent row", at: "2026-10-10T00:00:00.000Z" }));
@@ -84,7 +86,7 @@ test("shard config applies at the next invocation, the home default fills in, an
   // The home default applies to shards without their own override.
   writeCaptureConfigFile(join(dir, "memory", "capture-config.json"), { capMb: 0.5 });
   const other = capture(dir, { project: "other-proj" });
-  expect(other.stats()).toMatchObject({ capMb: 0.5, retentionDays: 90 });
+  expect(other.stats()).toMatchObject({ capMb: 0.5, retentionDays: 45 });
   const kept = capture(dir); // this shard's own file still wins over the home default
   expect(kept.stats()).toMatchObject({ capMb: 0.25, retentionDays: 7 });
   expect(() => writeCaptureConfig(probe.dir, { capMb: 0 })).toThrow();

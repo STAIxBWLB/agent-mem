@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -12,10 +12,11 @@ import { outsideCountPlanIsBounded } from "./capture-plan.ts";
 import { captureAttribution, legacySummaryReceipt, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, TRANSCRIPT_CAPTURE_EVENTS, type CaptureFields } from "./capture-input.ts";
 export { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
 import { memoryBase } from "./home.ts";
-import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
+import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir } from "./shard.ts";
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
+import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
 
@@ -46,7 +47,8 @@ import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Av
  */
 
 export const CAPTURE_DEFAULT_CAP_MB = 512;
-export const CAPTURE_DEFAULT_RETENTION_DAYS = 90;
+/** #1104 option A: capture is short-term memory. This is the authored-row window (Record, Recap, Compact); tool events use `tool_retention_days` (14). */
+export const CAPTURE_DEFAULT_RETENTION_DAYS = 45;
 /** Well under the 150 ms R2 wall budget even with process startup: contention spools instead of waiting. */
 export const CAPTURE_BUSY_TIMEOUT_MS = 25;
 /** Eviction and drain work per invocation, so a shrunk cap or a long outage is worked off over many hooks. */
@@ -62,17 +64,23 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
 }
 const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
 
+
 function addCaptureBytes(db: Database, delta: number): void {
   db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?")
     .run(String(Math.max(0, delta)), delta);
 }
 
 /** Shared deletion path. The caller holds the capture database's writer transaction. */
+/** Rows the last deleteCaptureRows call actually deleted; read right after it, inside the same synchronous step. */
+let lastDeletedCount = 0;
 function deleteCaptureRows(db: Database, dir: string, key: string, rows: readonly Pick<CaptureDeletionRow, "id" | "bytes" | "event">[]): { bytes: number; briefThrough: number } {
-  const bytes = rows.reduce((sum, row) => sum + row.bytes, 0);
-  const briefThrough = rows.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
+  // #1104: a row selected before this transaction may already be gone (another hook or GC); only rows this call deleted
+  // count toward meta.bytes and the brief signal.
+  const gone = rows.filter(({ id }) => db.query("DELETE FROM rows WHERE id = ?").run(id).changes > 0);
+  const bytes = gone.reduce((sum, row) => sum + row.bytes, 0);
+  lastDeletedCount = gone.length;
+  const briefThrough = gone.reduce((id, row) => row.event === "Record" || row.event === "Recap" || row.event === "Compact"
     ? Math.max(id, row.id) : id, 0);
-  for (const { id } of rows) db.query("DELETE FROM rows WHERE id = ?").run(id);
   if (briefThrough) invalidateCaptureBriefCaches(dir, key);
   if (bytes) addCaptureBytes(db, -bytes);
   return { bytes, briefThrough };
@@ -176,19 +184,9 @@ export function readCaptureConfigFile(path: string): Partial<CaptureConfig> {
 
 /** Merge `config` into one config file; only given keys change. The person (or R7's apply) writes these, never an agent. */
 export function writeCaptureConfigFile(path: string, config: Partial<CaptureConfig>): Partial<CaptureConfig> {
-  const saved = readCaptureConfigObject(path);
-  const next = configValues(saved);
-  if (config.capMb !== undefined) {
-    if (!Number.isFinite(config.capMb) || config.capMb <= 0) throw new Error("capture.cap_mb must be a positive number");
-    next.capMb = config.capMb;
-  }
-  if (config.retentionDays !== undefined) {
-    if (!Number.isFinite(config.retentionDays) || config.retentionDays <= 0) throw new Error("capture.retention_days must be a positive number");
-    next.retentionDays = config.retentionDays;
-  }
-  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
-  writeFileSync(path, JSON.stringify({ cap_mb: next.capMb ?? CAPTURE_DEFAULT_CAP_MB, retention_days: next.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
-    ...(typeof saved.offload_hold === "boolean" ? { offload_hold: saved.offload_hold } : {}) }) + "\n", { mode: 0o600 });
+  // #1104: one atomic write of both windows; an existing single legacy window is kept (capture-windows.ts).
+  const { toolRetentionDays: _tool, ...next } = writeCaptureWindowsFile(path, { ...(config.capMb === undefined ? {} : { capMb: config.capMb }), ...(config.retentionDays === undefined ? {} : { retentionDays: config.retentionDays }) },
+    { capMb: CAPTURE_DEFAULT_CAP_MB });
   return next;
 }
 
@@ -203,9 +201,10 @@ export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
 function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {
   const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
   const homeDefault = configValues(home);
-  const shard = readCaptureConfigFile(join(dir, "config.json"));
+  const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   return {
+    sources: { shard: shardRaw, home, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
       capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? CAPTURE_DEFAULT_CAP_MB,
       retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
@@ -270,6 +269,10 @@ export class CaptureStore {
   private readonly capMb: number;
   private readonly retentionDays: number;
   private readonly offloadHold: boolean;
+  /** #1104: tool-event window, never longer than `retentionDays` (the authored window). */
+  private readonly toolRetentionDays: number;
+  /** #1104: effective authored window, at least CAPTURE_AUTHORED_FLOOR_DAYS in a two-window configuration. */
+  private readonly authoredDays: number;
   /** Set when the schema setup itself met the lock: appends spool without touching the database again. */
   private contended = false;
   private readonly readOnly: boolean;
@@ -294,14 +297,15 @@ export class CaptureStore {
     const machine = opts.machine ?? (this.readOnly ? this.existingMachine() : machineId(this.base).id);
     if (this.readOnly && !/^[a-f0-9]{16}$/.test(machine)) throw new Error("capture machine identity unavailable");
     this.requestedKey = opts.project;
-    this.key = resolveAlias(this.base, opts.project);
+    const physical = (opts as { [CAPTURE_PHYSICAL_SHARD]?: true })[CAPTURE_PHYSICAL_SHARD] === true && !this.readOnly;
+    this.key = physical ? opts.project : resolveAlias(this.base, opts.project);
     if (!this.readOnly && opts.lifecycle !== "ignore") assertProjectActive(this.base, this.key);
     if (this.readOnly) {
       const descriptor = lstatSync(join(this.base, "projects", shardKeyHash(this.key), "project.json"));
       if (!descriptor.isFile() || descriptor.isSymbolicLink() || descriptor.size > 4096
         || readShardDescriptor(this.base, shardKeyHash(this.key))?.key !== this.key) throw new Error("capture shard identity unavailable");
     } else ensureShardDescriptor(this.base, this.key);
-    this.dir = captureShardDir(this.base, opts.project, machine);
+    this.dir = physical ? shardMachineDir(this.base, this.key, machine) : captureShardDir(this.base, opts.project, machine);
     if (!this.readOnly) {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       chmodSync(this.dir, 0o700); // mkdir's mode applies only when it creates the directory
@@ -310,10 +314,13 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const { config, offloadHold } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
+    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;
+    // One read of each config file decides the cap, both windows and the floor (#1104).
+    const windows = captureWindowDays(this.dir, this.base, this.retentionDays, opts.retentionDays !== undefined, sources);
+    this.toolRetentionDays = windows.tool; this.authoredDays = windows.authored;
     this.now = opts.now ?? Date.now;
     const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
     // F4: the person's PII patterns screen every excerpt and their deny paths filter every path, whoever appends (hook, ingest or library). A host's own `screen` replaces only the secret part.
@@ -763,23 +770,72 @@ export class CaptureStore {
    * size in `meta.bytes` is adjusted by the removed rows' own bytes; no SUM rescan. Only capture rows are ever
    * deleted; the curated store is a different file this class never opens (AC5).
    */
-  evict(): { expired: number; trimmed: number } {
+  evict(): { expired: number; trimmed: number } { const { expired, trimmed } = this.evictCounting(false); return { expired, trimmed }; }
+
+  /** gc only (#1104 AC5): evict(), but a failure after a committed batch returns the committed counts with failed. */
+  [EVICT_CAPTURE_KEEPING_COUNT](): { expired: number; trimmed: number; failed?: true } { return this.evictCounting(true); }
+
+  private evictCounting(keepCount: boolean): { expired: number; trimmed: number; failed?: true } {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
+    const keep = keepCount ? { keepCountOnLock: true as const } : {};
     const start = performance.now();
-    const cutoff = new Date(this.now() - this.retentionDays * 24 * 3600_000).toISOString();
+    // #1104 Design 2: append-time eviction keeps one cutoff, the authored window, so every row of either class past it goes. Tool
+    // rows between the tool and authored cutoffs are drained by `amem gc --confirm` (drainToolRows) off the hook path; readers hide
+    // them meanwhile. #1105: under an offload hold, age eviction takes only rows at or below the offload watermark.
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
     const watermark = this.offloadHold ? this.offloadWatermark() : undefined;
-    const expired = !this.offloadHold ? this.evictWhere("at < ?", [cutoff], start).rows
-      : !watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark) ? 0
-      : this.evictWhere("at < ? AND id <= ?", [cutoff, watermark], start).rows;
+    const held = this.offloadHold && (!watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark));
+    const aged = !cut || held ? { rows: 0 }
+      : this.offloadHold ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start, keep)
+      : this.evictWhere("at < ?", [cut.authored], start, keep);
+    const expired = aged.rows;
+    if ("failed" in aged && aged.failed) return { expired, trimmed: 0, failed: true };
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
-      const removed = this.evictWhere("1 = 1", [], start, this.offloadHold);
-      if (!removed.rows) break;
+      let removed;
+      try { removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, ...keep }); }
+      catch (error) { if (keepCount && expired + trimmed > 0) return { expired, trimmed, failed: true }; throw error; }
       trimmed += removed.rows;
+      if (removed.failed) return { expired, trimmed, failed: true };
+      if (!removed.rows) break;
     }
     return { expired, trimmed };
+  }
+
+  /**
+   * #1104 Design 6, gc only (never the hook path): age eviction of both classes, each past its own window, in the same bounded
+   * batches as evict() and under the offload watermark when a hold is on. runGc calls it before evict(), so the cap trim never
+   * removes retained rows that expired rows would have made unnecessary, matching the preview plan's order.
+   */
+  [DRAIN_CAPTURE_TOOL_ROWS](): { rows: number; more: boolean; unknown?: true } {
+    this.writable();
+    if (this.contended) return { rows: 0, more: false };
+    const age = this.expiredPredicate();
+    if (!age) return { rows: 0, more: false };
+    const drained = this.evictWhere(age.where, age.bindings, performance.now(), { keepCountOnLock: true }), rows = drained.rows;
+    if (drained.failed) return { rows, more: true, unknown: true };
+    // A bounded batch can stop with expired rows left; runGc then skips the cap trim so it never removes in-window rows.
+    // The deletions above are committed; a failed probe keeps their count and reports the remainder as unknown (#1104 AC5).
+    try { return { rows, more: this.db.query<unknown, (string | number)[]>(`SELECT 1 FROM rows WHERE ${age.where} LIMIT 1`).get(...age.bindings) !== null }; }
+    catch { return { rows, more: true, unknown: true }; }
+  }
+
+  /** #1104 AC5: rows past their class window (under the hold watermark) left, counted with the windows and hold captured at open. */
+  [COUNT_EXPIRED_CAPTURE_ROWS](): number {
+    const age = this.expiredPredicate();
+    return age ? this.db.query<{ n: number }, (string | number)[]>(`SELECT COUNT(*) AS n FROM rows WHERE ${age.where}`).get(...age.bindings)!.n : 0;
+  }
+
+  /** The gc age predicate: each class past its own window, and at or below the offload watermark when a hold is on. */
+  private expiredPredicate(): { where: string; bindings: (string | number)[] } | undefined {
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
+    if (!cut) return undefined;
+    const where = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
+    if (!this.offloadHold) return { where, bindings: [cut.tool, cut.authored] };
+    const watermark = this.offloadWatermark();
+    return watermark ? { where: `${where} AND id <= ?`, bindings: [cut.tool, cut.authored, watermark] } : undefined;
   }
 
   private offloadWatermark(): number | undefined {
@@ -787,32 +843,52 @@ export class CaptureStore {
     catch (error) { if (lockError(error)) throw error; return undefined; }
   }
 
-  private evictWhere(where: string, bind: (string | number)[], start: number, offloadCapLoss = false): { rows: number; bytes: number } {
+  /** ISO time before which authored rows are past their window; undefined for an unrepresentable window. */
+  private authoredCutoff(): string | undefined {
+    const at = new Date(this.now() - this.authoredDays * 24 * 3600_000);
+    return Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
+  }
+
+  /** Batches select and delete inside one BEGIN IMMEDIATE, so no batch acts on rows another writer already removed (#1104). */
+  private evictWhere(where: string, bind: (string | number)[], start: number,
+    opts: { budget?: { batches: number }; offloadCapLoss?: boolean; keepCountOnLock?: true } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
+    const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
-    const select = () => this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`)
-      .all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
-    for (let batch = 0; batch < CAPTURE_EVICT_MAX_BATCHES && performance.now() - start < CAPTURE_EVICT_MAX_MS; batch++) {
-      const old = offloadCapLoss ? undefined : select();
-      if (old?.length === 0) break;
-      const { bytes: removedBytes, briefThrough: removedThrough, count } = this.db.transaction(() => {
-        const selected = old ?? select();
-        if (!selected.length) return { bytes: 0, briefThrough: 0, count: 0 };
-        if (offloadCapLoss) {
-          const through = this.offloadWatermark();
-          const loss = through === undefined ? 0 : selected.filter(row => row.id > through).length;
-          if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
-            DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
-        }
-        return { ...deleteCaptureRows(this.db, this.dir, this.key, selected), count: selected.length };
-      }).immediate();
-      // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
-      if (removedThrough) pendingBriefEvictions.add(this);
-      this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
-      rows += count;
-      bytes += removedBytes;
-      if (count < CAPTURE_EVICT_BATCH_ROWS) break;
+    for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
+      const committed = rows > 0;
+      let phase: "probe" | "batch" = "probe", step: { done: boolean };
+      try {
+        // A cheap probe keeps an empty range from opening a writer transaction; the batch itself is selected under the lock.
+        if (!this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind)) return { rows, bytes, exhausted: true };
+        phase = "batch";
+        const { bytes: removedBytes, briefThrough: removedThrough, deleted, selected } = this.db.transaction(() => {
+          const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
+          if (!old.length) return { bytes: 0, briefThrough: 0, deleted: 0, selected: 0 };
+          if (opts.offloadCapLoss) {
+            const through = this.offloadWatermark();
+            const loss = through === undefined ? 0 : old.filter(row => row.id > through).length;
+            if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
+              DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
+          }
+          return { ...deleteCaptureRows(this.db, this.dir, this.key, old), deleted: lastDeletedCount, selected: old.length };
+        }).immediate();
+        if (!selected) return { rows, bytes, exhausted: true };
+        // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
+        if (removedThrough) pendingBriefEvictions.add(this);
+        this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
+        rows += deleted;   // rows this call actually deleted, not rows it selected (#1104)
+        bytes += removedBytes;
+        step = { done: selected < CAPTURE_EVICT_BATCH_ROWS };
+      } catch (error) {
+        // #1104 AC5: once a batch has committed, the gc drain (keepCountOnLock) keeps that count for ANY later error in this
+        // iteration (probe, BEGIN IMMEDIATE, delete, commit) and the caller reports the remainder as unknown. Append and evict
+        // keep their paths: only a non-lock probe error returns the count; lock and batch errors reach their lock handling.
+        if (committed && (opts.keepCountOnLock || (phase === "probe" && !lockError(error)))) return { rows, bytes, exhausted: false, failed: true };
+        throw error;
+      }
+      if (step.done) { budget.batches--; return { rows, bytes, exhausted: true }; }
     }
-    return { rows, bytes };
+    return { rows, bytes, exhausted: false };
   }
 
   rows(f: { project?: string; sinceId?: number; limit?: number } = {}): CaptureRow[] {
@@ -890,6 +966,9 @@ export class CaptureStore {
         .all(this.key, limit + 1) as RawRow[];
       partial = this.db.query("SELECT id FROM rows INDEXED BY rows_at ORDER BY at DESC,id DESC LIMIT 129").all().length > 128;
     }
+    // #1104: the brief observes the authored cutoff before eviction runs. Rows are newest first, so the expired ones are the tail.
+    const cutoff = this.authoredCutoff();
+    if (cutoff !== undefined) rows = rows.filter(row => row.at >= cutoff);
     return { rows: rows.slice(0, limit).map(toRow), partial: partial || rows.length > limit };
   }
 
@@ -995,6 +1074,9 @@ export class CaptureStore {
         .all(this.key, limit + 1) as RawRow[];
       partial = this.db.query("SELECT id FROM rows INDEXED BY rows_at ORDER BY at DESC,id DESC LIMIT 129").all().length > 128;
     }
+    // #1104: the brief observes the authored cutoff before eviction runs. Rows are newest first, so the expired ones are the tail.
+    const cutoff = this.authoredCutoff();
+    if (cutoff !== undefined) rows = rows.filter(row => row.at >= cutoff);
     return { rows: rows.slice(0, limit).map(toRow), partial: partial || rows.length > limit };
   }
 
@@ -1002,6 +1084,9 @@ export class CaptureStore {
   readPage(window: ReadWindow & { query?: string; match?: "substring" }, search?: CaptureSearchWindow): { rows: CaptureRow[]; next?: ReadRef; engine?: "fts5" | "substring" } {
     this.checkReadBinding();
     const { columns, where, bind } = readWindowSql(window, "id", "integer");
+    // #1104: MCP search, show and timeline observe both class cutoffs before eviction, like the CLI and brief readers.
+    const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
+    if (cut) { where.push(`(rows.at >= ? OR (rows.at >= ? AND ${authoredEventSql("rows.event")}))`); bind.push(cut.tool, cut.authored); }
     if (this.recentReadIds) {
       if (window.query !== undefined) throw new Error("recent capture brief does not support query indexes");
       where.push("id IN (SELECT value FROM json_each(?))"); bind.push(JSON.stringify(this.recentReadIds));
