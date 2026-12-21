@@ -196,13 +196,22 @@ test("one write-side open retires a stale temp behind more than 64 names within 
   mkdirSync(base);
   writeFileSync(file, JSON.stringify({ id: "d".repeat(16) }) + "\n");
   writer(base).close();
-  const abandoned = residue(file, await gonePid()); writeFileSync(abandoned, "{}\n");
-  // Pad with unrelated names, then verify the actual readdir position before opening the writer.
-  const name = abandoned.slice(base.length + 1);
-  for (let index = 0; index < 1000 && readdirSync(base).indexOf(name) <= 64; index++) {
-    writeFileSync(join(base, `pad-${index}.json`), "x\n");
+  // APFS lists a directory in name-hash order, not in creation order, so padding cannot lift a temp whose hash sorts
+  // among the first names (#797: one residue name stayed at 59 after 1000 pad files on hosted macOS). Each attempt
+  // measures its own name, keeps the first one readdir lists past the 64-name window and otherwise removes it for
+  // another hex8, which names the same exact temp shape and asks the liveness probe about the same gone pid.
+  let abandoned = "", position = -1;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    abandoned = residue(file, await gonePid(), (0x10000000 + attempt).toString(16));
+    writeFileSync(abandoned, "{}\n");
+    const name = abandoned.slice(base.length + 1);
+    for (let pad = readdirSync(base).length; pad < 1000 && readdirSync(base).indexOf(name) <= 64; pad++) {
+      writeFileSync(join(base, `pad-${pad}.json`), "x\n");
+    }
+    position = readdirSync(base).indexOf(name);
+    if (position > 64) break;
+    rmSync(abandoned);                                                     // this name sorts inside the first 64: try another
   }
-  const position = readdirSync(base).indexOf(name);
   expect(position).toBeGreaterThan(64);
   expect(position).toBeLessThan(1024);
   expect(retireAbandonedTempFiles(file, { entries: 2 })).toBe(0);
