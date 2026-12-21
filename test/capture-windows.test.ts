@@ -10,7 +10,7 @@ import { loadSettings, resolveSetting, settingsReport } from "../src/memory/sett
 import { MemoryConfigError } from "../src/memory/config.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { SETTINGS } from "../src/memory/settings-registry.ts";
-import { SETTING_BOUNDS } from "../src/memory/settings-file.ts";
+import { RELATION_BUILT_INS, SETTING_BOUNDS } from "../src/memory/settings-file.ts";
 
 // #1129 T5: the capture windows, the cap and the age-out notice window read the settings file below amem.config.json capture.*
 // and above the built-ins, with the #1104 precedence and read-ups unchanged. Temporary homes only.
@@ -181,4 +181,8 @@ test("bugs:capture-tool-source-uses-unvalidated-key: a non-positive tool key doe
   settings(base, { "capture.tool_retention_days": 9 });
   expect(shardWindowDays(shard, base).tool).toBe(9);
   expect(resolveSetting("capture.tool_retention_days", { base, shardDir: shard })).toEqual({ value: 9, source: "home" });
+});
+
+test("the dependency-free relation built-ins match the registry defaults", () => {
+  for (const [key, value] of Object.entries(RELATION_BUILT_INS)) expect(value, key).toBe(SETTINGS.find(def => def.key === key)!.default);
 });

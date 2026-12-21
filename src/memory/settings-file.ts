@@ -9,8 +9,6 @@
  */
 import { join } from "node:path";
 import { MemoryConfigError, readPlain } from "./config.ts";
-import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
-import { RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS } from "./capacity-bounds.ts";
 
 /** Built-in tool window (#1104). */
 export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
@@ -129,12 +127,13 @@ export function validateSettingsObject(raw: unknown, file: string, allowed?: (ke
   return out;
 }
 
-const DAY_MS = 86_400_000;
-/** Built-ins the relations need, from leaf modules only (the hook path loads this file). */
-const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
-  "capture.tool_retention_days": CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, "capture.retention_days": CAPTURE_SHORT_TERM_AUTHORED_DAYS,
-  "candidates.age_days": CANDIDATE_AGE_MS / DAY_MS, "candidates.due_days": CANDIDATE_DUE_MS / DAY_MS,
-  "capacity.retention_ceiling_days": RETENTION_CEILING_DAYS, "capacity.split_retention_floor_days": SPLIT_RETENTION_FLOOR_DAYS,
+/**
+ * Built-ins the relations need, as literals so this hook-path module stays dependency-free (#809 ruling). settings.test.ts
+ * (capture-windows.test.ts) checks each against the registry default, so a changed constant fails a test instead of drifting.
+ */
+export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
+  "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": 30, "candidates.due_days": 7,
+  "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
