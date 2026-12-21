@@ -595,3 +595,61 @@ test("a loop probe that fails with SQLITE_BUSY after a committed batch keeps the
   expect(result.skipped).toEqual([]);
   expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
 });
+
+test("outside the gc drain, a lock error on the probe after a committed batch still reaches the caller's lock handling", () => {
+  const dir = home();
+  seed(dir, Array.from({ length: 300 }, () => ({ event: "PostToolUse", daysAgo: 100 })));   // past the authored window: evict() takes them
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });
+  const original = Database.prototype.query;
+  let probes = 0;
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (/^SELECT 1 FROM rows WHERE at < \? LIMIT 1$/.test(sql) && ++probes === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    return original.call(this, sql);
+  } as typeof original;
+  try { expect(() => store.evict()).toThrow(/locked/); } finally { Database.prototype.query = original; store.close(); }
+});
+
+function drainWithFailure(inject: (original: typeof Database.prototype) => () => void): GcResult {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 300 }, () => ({ event: "PostToolUse", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 1 }]);
+  const restore = inject(Database.prototype);
+  try { return runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { restore(); }
+}
+
+test("gc keeps a committed batch count when the next batch's BEGIN IMMEDIATE fails with SQLITE_BUSY", () => {
+  const result = drainWithFailure(proto => {
+    const original = proto.transaction;
+    let batches = 0;
+    proto.transaction = function (this: Database, fn: (...args: never[]) => unknown) {
+      const wrapped = original.call(this, fn as never) as ReturnType<typeof original>;
+      if (!String(fn).includes("ORDER BY at, id LIMIT")) return wrapped;   // only the eviction batch
+      const immediate = (...args: never[]) => {   // BEGIN IMMEDIATE of the second batch fails
+        if (++batches === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+        return (wrapped.immediate as (...a: never[]) => unknown)(...args);
+      };
+      const w = wrapped as unknown as Record<string, unknown>;
+      return Object.assign((...args: never[]) => (wrapped as unknown as (...a: never[]) => unknown)(...args), { deferred: w.deferred, exclusive: w.exclusive, immediate }) as unknown as ReturnType<typeof original>;
+    } as typeof original;
+    return () => { proto.transaction = original; };
+  });
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
+});
+
+test("gc keeps a committed batch count when the next batch's delete throws", () => {
+  const result = drainWithFailure(proto => {
+    const original = proto.query;
+    let deletes = 0;
+    const wrapped = new WeakSet<object>();   // db.query caches statements: wrap each one once
+    proto.query = function (this: Database, sql: string) {
+      const statement = original.call(this, sql);
+      if (sql !== "DELETE FROM rows WHERE id = ?" || wrapped.has(statement)) return statement;
+      wrapped.add(statement);
+      const run = statement.run.bind(statement);
+      return Object.assign(statement, { run: (...args: never[]) => { if (++deletes === 257) throw new Error("disk I/O error"); return run(...args); } });
+    } as typeof original;
+    return () => { proto.query = original; };
+  });
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
+});

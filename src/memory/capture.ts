@@ -803,7 +803,7 @@ export class CaptureStore {
     if (this.contended) return { rows: 0, more: false };
     const age = this.expiredPredicate();
     if (!age) return { rows: 0, more: false };
-    const drained = this.evictWhere(age.where, age.bindings, performance.now()), rows = drained.rows;
+    const drained = this.evictWhere(age.where, age.bindings, performance.now(), { keepCountOnLock: true }), rows = drained.rows;
     if (drained.failed) return { rows, more: true, unknown: true };
     // A bounded batch can stop with expired rows left; runGc then skips the cap trim so it never removes in-window rows.
     // The deletions above are committed; a failed probe keeps their count and reports the remainder as unknown (#1104 AC5).
@@ -840,38 +840,42 @@ export class CaptureStore {
 
   /** Batches select and delete inside one BEGIN IMMEDIATE, so no batch acts on rows another writer already removed (#1104). */
   private evictWhere(where: string, bind: (string | number)[], start: number,
-    opts: { budget?: { batches: number }; offloadCapLoss?: boolean } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
+    opts: { budget?: { batches: number }; offloadCapLoss?: boolean; keepCountOnLock?: true } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
     for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
-      // A cheap probe keeps an empty range from opening a writer transaction; the batch itself is selected under the lock.
-      let more: unknown;
-      try { more = this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind); }
-      catch (error) {
-        // #1104 AC5: after a committed batch, a failed probe (SQLITE_BUSY/LOCKED included) keeps that batch's count; the caller
-        // reports the remainder as unknown. Before the first commit, every error keeps today's path (a lock error skips the shard).
-        if (rows === 0) throw error;
-        return { rows, bytes, exhausted: false, failed: true };
+      const committed = rows > 0;
+      let phase: "probe" | "batch" = "probe", step: { done: boolean };
+      try {
+        // A cheap probe keeps an empty range from opening a writer transaction; the batch itself is selected under the lock.
+        if (!this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind)) return { rows, bytes, exhausted: true };
+        phase = "batch";
+        const { bytes: removedBytes, briefThrough: removedThrough, deleted, selected } = this.db.transaction(() => {
+          const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
+          if (!old.length) return { bytes: 0, briefThrough: 0, deleted: 0, selected: 0 };
+          if (opts.offloadCapLoss) {
+            const through = this.offloadWatermark();
+            const loss = through === undefined ? 0 : old.filter(row => row.id > through).length;
+            if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
+              DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
+          }
+          return { ...deleteCaptureRows(this.db, this.dir, this.key, old), deleted: lastDeletedCount, selected: old.length };
+        }).immediate();
+        if (!selected) return { rows, bytes, exhausted: true };
+        // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
+        if (removedThrough) pendingBriefEvictions.add(this);
+        this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
+        rows += deleted;   // rows this call actually deleted, not rows it selected (#1104)
+        bytes += removedBytes;
+        step = { done: selected < CAPTURE_EVICT_BATCH_ROWS };
+      } catch (error) {
+        // #1104 AC5: once a batch has committed, the gc drain (keepCountOnLock) keeps that count for ANY later error in this
+        // iteration (probe, BEGIN IMMEDIATE, delete, commit) and the caller reports the remainder as unknown. Append and evict
+        // keep their paths: only a non-lock probe error returns the count; lock and batch errors reach their lock handling.
+        if (committed && (opts.keepCountOnLock || (phase === "probe" && !lockError(error)))) return { rows, bytes, exhausted: false, failed: true };
+        throw error;
       }
-      if (!more) return { rows, bytes, exhausted: true };
-      const { bytes: removedBytes, briefThrough: removedThrough, deleted, selected } = this.db.transaction(() => {
-        const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
-        if (!old.length) return { bytes: 0, briefThrough: 0, deleted: 0, selected: 0 };
-        if (opts.offloadCapLoss) {
-          const through = this.offloadWatermark();
-          const loss = through === undefined ? 0 : old.filter(row => row.id > through).length;
-          if (loss) this.db.run(`INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key)
-            DO UPDATE SET value = CAST(value AS INTEGER) + excluded.value`, [CAPTURE_OFFLOAD_CAP_LOSS, loss]);
-        }
-        return { ...deleteCaptureRows(this.db, this.dir, this.key, old), deleted: lastDeletedCount, selected: old.length };
-      }).immediate();
-      if (!selected) return { rows, bytes, exhausted: true };
-      // Even the last summary leaving the shard needs an empty snapshot. Publish the signal only after commit.
-      if (removedThrough) pendingBriefEvictions.add(this);
-      this.briefCommitId = Math.max(this.briefCommitId, removedThrough);
-      rows += deleted;   // rows this call actually deleted, not rows it selected (#1104)
-      bytes += removedBytes;
-      if (selected < CAPTURE_EVICT_BATCH_ROWS) { budget.batches--; return { rows, bytes, exhausted: true }; }
+      if (step.done) { budget.batches--; return { rows, bytes, exhausted: true }; }
     }
     return { rows, bytes, exhausted: false };
   }
