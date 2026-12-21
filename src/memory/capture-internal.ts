@@ -12,6 +12,8 @@ export const PRUNE_CAPTURE_BATCH: unique symbol = Symbol("amem capture prune bat
 export const DRAIN_CAPTURE_TOOL_ROWS: unique symbol = Symbol("amem capture tool drain");
 /** gc only: open the enumerated physical shard of this exact key, never its alias destination (#1104). */
 export const CAPTURE_PHYSICAL_SHARD: unique symbol = Symbol("amem capture physical shard");
+/** gc only: evict() that keeps committed counts when a later batch fails (#1104 AC5). */
+export const EVICT_CAPTURE_KEEPING_COUNT: unique symbol = Symbol("amem capture evict keeping count");
 export const COUNT_EXPIRED_CAPTURE_ROWS: unique symbol = Symbol("amem capture expired count");
 export const ADVANCE_CAPTURE_OFFLOAD: unique symbol = Symbol("amem capture offload watermark");
 export const CAPTURE_OFFLOAD_WATERMARK = "offload-through-id";

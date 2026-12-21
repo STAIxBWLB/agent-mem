@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -770,9 +770,15 @@ export class CaptureStore {
    * size in `meta.bytes` is adjusted by the removed rows' own bytes; no SUM rescan. Only capture rows are ever
    * deleted; the curated store is a different file this class never opens (AC5).
    */
-  evict(): { expired: number; trimmed: number } {
+  evict(): { expired: number; trimmed: number } { const { expired, trimmed } = this.evictCounting(false); return { expired, trimmed }; }
+
+  /** gc only (#1104 AC5): evict(), but a failure after a committed batch returns the committed counts with failed. */
+  [EVICT_CAPTURE_KEEPING_COUNT](): { expired: number; trimmed: number; failed?: true } { return this.evictCounting(true); }
+
+  private evictCounting(keepCount: boolean): { expired: number; trimmed: number; failed?: true } {
     this.writable();
     if (this.contended) return { expired: 0, trimmed: 0 };
+    const keep = keepCount ? { keepCountOnLock: true as const } : {};
     const start = performance.now();
     // #1104 Design 2: append-time eviction keeps one cutoff, the authored window, so every row of either class past it goes. Tool
     // rows between the tool and authored cutoffs are drained by `amem gc --confirm` (drainToolRows) off the hook path; readers hide
@@ -780,15 +786,20 @@ export class CaptureStore {
     const cut = captureCutoffs(this.now(), this.toolRetentionDays, this.authoredDays);
     const watermark = this.offloadHold ? this.offloadWatermark() : undefined;
     const held = this.offloadHold && (!watermark || !this.db.query("SELECT 1 FROM rows WHERE id <= ? LIMIT 1").get(watermark));
-    const expired = !cut || held ? 0
-      : this.offloadHold ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start).rows
-      : this.evictWhere("at < ?", [cut.authored], start).rows;
+    const aged = !cut || held ? { rows: 0 }
+      : this.offloadHold ? this.evictWhere("at < ? AND id <= ?", [cut.authored, watermark!], start, keep)
+      : this.evictWhere("at < ?", [cut.authored], start, keep);
+    const expired = aged.rows;
+    if ("failed" in aged && aged.failed) return { expired, trimmed: 0, failed: true };
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
     while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
-      const removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold });
-      if (!removed.rows) break;
+      let removed;
+      try { removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, ...keep }); }
+      catch (error) { if (keepCount && expired + trimmed > 0) return { expired, trimmed, failed: true }; throw error; }
       trimmed += removed.rows;
+      if (removed.failed) return { expired, trimmed, failed: true };
+      if (!removed.rows) break;
     }
     return { expired, trimmed };
   }

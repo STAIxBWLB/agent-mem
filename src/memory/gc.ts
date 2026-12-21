@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
@@ -105,9 +105,12 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
           for (let call = 0; call < maxBatches; call++) {
             // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).
             // While the bounded age pass leaves expired rows, the cap trim waits: they free space before any in-window row goes.
-            const drained = store[DRAIN_CAPTURE_TOOL_ROWS](), done = drained.more ? { expired: 0, trimmed: 0 } : store.evict();
-            expired += done.expired + drained.rows; trimmed += done.trimmed; batches++;
+            const drained = store[DRAIN_CAPTURE_TOOL_ROWS]();
+            expired += drained.rows; batches++;   // counted before anything else can fail
             if (drained.unknown) { unknown = true; break; }   // the committed count stays in the receipt; no trim on an unknown backlog
+            const done: { expired: number; trimmed: number; failed?: true } = drained.more ? { expired: 0, trimmed: 0 } : store[EVICT_CAPTURE_KEEPING_COUNT]();
+            expired += done.expired; trimmed += done.trimmed;
+            if (done.failed) { unknown = true; break; }
             if (done.expired + done.trimmed + drained.rows === 0) break;
           }
           const stats = store.stats();
@@ -118,6 +121,9 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
       }
       result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown ? { remainingUnknown: true as const } : {}) });
     } catch (error) {
+      // #1104 AC5: rows already deleted in this shard (any call, any machine directory) stay in the receipt, with the remainder
+      // unknown; only a shard that committed nothing is reported as skipped.
+      if (expired + trimmed > 0) { result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, remainingUnknown: true }); continue; }
       const message = String((error as Error)?.message ?? error);
       // A locked, corrupt or unreadable shard is reported and never stops the others; the message carries no row text.
       result.skipped.push({ key: shard.key, reason: /lock|busy/i.test(message) ? "locked" : "unreadable" });

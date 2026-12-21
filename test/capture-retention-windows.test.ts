@@ -653,3 +653,29 @@ test("gc keeps a committed batch count when the next batch's delete throws", () 
   expect(result.skipped).toEqual([]);
   expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
 });
+
+test("gc keeps a shard's committed counts when a later machine database of the same project fails", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  const probe = new CaptureStore({ home: dir, project: "proj", now: () => NOW }), machineDir = probe.dir; probe.close();
+  const later = join(machineDir, "..", "ffffffffffffffff");   // sorts after the real machine directory
+  mkdirSync(later, { recursive: true, mode: 0o700 });
+  writeFileSync(join(later, "capture.db"), "not a database\n".repeat(64));
+  const result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW });
+  expect(result.skipped).toEqual([]);
+  expect(result.shards.find(row => row.key === "proj")).toMatchObject({ expired: 2, remainingUnknown: true });
+});
+
+test("gc keeps the drained count when the authored/cap evict after a committed drain throws SQLITE_BUSY", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  const busy = () => { throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" }); };
+  const proto = CaptureStore.prototype as unknown as Record<string | symbol, unknown>;
+  const keys = [ "evict", ...Object.getOwnPropertySymbols(CaptureStore.prototype).filter(key => String(key).includes("evict keeping count")) ];
+  const saved = keys.map(key => [key, proto[key]] as const);
+  for (const key of keys) proto[key] = busy;
+  let result: GcResult;
+  try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { for (const [key, value] of saved) proto[key] = value; }
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 2, trimmed: 0, remainingUnknown: true });
+});
