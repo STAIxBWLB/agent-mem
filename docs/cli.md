@@ -9,6 +9,8 @@ The macOS arm64 and Linux x64 release archives include a standalone `amem` execu
 1. If you use hooks or skills, run `bun <root>/bin/amem.js setup <client> --apply` from the npm installation first.
 2. Run `amem setup <client> --apply` using the release executable. It registers its absolute path for MCP and keeps the hooks and skills already installed. For MCP alone, use this step. Repeat it after moving the executable or applying npm setup again, since npm setup registers the Bun entry for MCP.
 
+Where agent-suite manages a client's MCP entry, the executable cannot check or install that client's hooks. `amem setup <client>` then reports `hooks not checked by this executable` and prints the npm command to run instead. `--apply` exits non-zero and changes nothing, and `setup all --apply` refuses as a whole if any installed client is in this state.
+
 For console registration, run `bun <root>/bin/amem.js setup console --apply` separately.
 
 The executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers.
