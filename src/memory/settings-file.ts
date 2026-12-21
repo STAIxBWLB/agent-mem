@@ -222,7 +222,11 @@ export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
-/** Recall and brief sizes. They live here because their reader modules are re-exported whole by the public index. */
+/**
+ * Recall and brief sizes. They live here because their reader modules are re-exported whole by the public index. In order: rows of
+ * `amem_evidence` (`packEvidence`, a pure host helper, keeps its own default of 8), body bytes of an intent brief, and the rows a
+ * read tool returns without `limit` and at most.
+ */
 export const EVIDENCE_DEFAULT_LIMIT = 10, INTENT_BRIEF_BYTES = 2048, RECALL_DEFAULT_LIMIT = 20, RECALL_MAX_LIMIT = 100;
 
 /**

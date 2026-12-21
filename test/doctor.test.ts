@@ -325,6 +325,14 @@ test("the policy section names what is in effect and the brief reports its budge
   expect(report.sections.brief.budget).toBe(900);
 });
 
+test("#1129 a raised brief.session_tokens never makes doctor measure a brief above the hook's own budget", async () => {
+  const r = rig(); for (let i = 0; i < 12; i++) r.note(`note ${i} ${"brief filler words ".repeat(12)}`);
+  writeFileSync(join(r.memory, "settings.json"), JSON.stringify({ "brief.session_tokens": 8192 }));
+  const report = await doctor(r);
+  expect(report.sections.brief.budget).toBe(1200);
+  expect(report.sections.brief.tokens).toBeGreaterThan(0); expect(report.sections.brief.tokens).toBeLessThanOrEqual(1200);
+});
+
 test("the human report names every section, marks attention and shows the hint", async () => {
   const r = rig(); r.note("n");
   const text = await doctor(r, ["doctor"]);

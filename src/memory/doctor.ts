@@ -507,7 +507,7 @@ async function briefSection(options: DoctorOptions, curated: MemoryStore | undef
   try { configured = loadAmemConfig(options.home, repoConfigRoot(options.cwd)).config.briefBytes; } catch { /* the policy section reports it */ }
   const setting = machineSettings(options.home), budget = Math.min(DEFAULT_BRIEF_TOKENS, setting("brief.session_tokens", SESSION_BRIEF_TOKENS), configured ?? Number.MAX_SAFE_INTEGER);
   try {
-    const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now,
+    const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now, maxTokens: budget,
       measureOnly: { ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) } });
     if (result.context === "") return unavailable("the brief is empty for this project (archived, forgotten or its binding changed)");
     const tight = result.tokens > budget * 0.9;

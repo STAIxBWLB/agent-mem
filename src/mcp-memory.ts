@@ -27,7 +27,7 @@ import { isPublicPruneLock } from "./memory/profile-lock-diagnostic.ts";
 import { livePlacementAdvance, settledPlacementAdvance } from "./memory/public-prune-advance.ts";
 import { PendingPruneIntent } from "./memory/public-prune-view.ts";
 import { rankingWeights } from "./memory/search-score.ts";
-import { EVIDENCE_DEFAULT_LIMIT, INTENT_BRIEF_BYTES, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, machineSettings, type SettingReader } from "./memory/settings-file.ts";
+import { EVIDENCE_DEFAULT_LIMIT, INTENT_BRIEF_BYTES, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, SETTING_BOUNDS, machineSettings, type SettingReader } from "./memory/settings-file.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
@@ -75,8 +75,9 @@ export interface MemoryMcp { tools: McpHandlers; close(): void; onEmitted: NonNu
 export class McpCallBusyError extends Error { constructor() { super("mcp call busy"); this.name = "McpCallBusyError"; } }
 const unavailable = (): never => { throw new Error("memory operation unavailable"); };
 const bound = (args: Record<string, unknown>, keys: string[]) => { if (Object.keys(args).some(key => !keys.includes(key))) unavailable(); };
+/** The tool schema is static, so a limit it allows is lowered to the configured maximum, never refused. */
 const limitOf = (args: Record<string, unknown>, setting: SettingReader): number => args.limit === undefined ? setting("recall.default_limit", RECALL_DEFAULT_LIMIT)
-  : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= setting("recall.max_limit", RECALL_MAX_LIMIT) ? Number(args.limit) : unavailable();
+  : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= SETTING_BOUNDS["recall.max_limit"]!.max ? Math.min(Number(args.limit), setting("recall.max_limit", RECALL_MAX_LIMIT)) : unavailable();
 const textOf = (args: Record<string, unknown>, key: string, optional = false): string | undefined => {
   const value = args[key]; if (value === undefined && optional) return undefined;
   return typeof value === "string" && value.trim() && !value.includes("\0") ? value : unavailable();

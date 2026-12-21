@@ -24,7 +24,6 @@ export interface IntentBriefOptions {
   stale?: (view: View) => boolean | undefined; now?: () => number;
 }
 export interface IntentBriefResult { text: string; items: View[]; bytes: number; truncated: boolean; state: "known" | "unknown" }
-/** Default body bytes of an intent brief. */
 export const INTENT_BRIEF_SCAN_LIMIT = 5000, INTENT_BRIEF_ITEM_LIMIT = 64;
 /**
  * #316: rows that reach the host screen per call. A row pays it only when it can reach the brief (it is about a plan node, it

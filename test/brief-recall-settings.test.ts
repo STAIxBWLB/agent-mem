@@ -70,7 +70,7 @@ test("recall: MCP and library default limits, the MCP maximum and their relation
   const hits = async (args = {}) => (await f.mcp("amem_search", { query: "limit canary", ...args })).hits.length;
   expect(await hits()).toBe(5); expect(f.use(store => store.list({ project: f.project })).length).toBe(5);
   f.set({ "recall.default_limit": 2, "recall.max_limit": 3, "store.list_limit": 4, "evidence.default_limit": 1 });
-  expect(await hits()).toBe(2); expect(await hits({ limit: 3 })).toBe(3); await expect(hits({ limit: 4 })).rejects.toThrow();
+  expect(await hits()).toBe(2); expect(await hits({ limit: 3 })).toBe(3); expect(await hits({ limit: 4 })).toBe(3); expect(await hits({ limit: 100 })).toBe(3); await expect(hits({ limit: 101 })).rejects.toThrow();
   expect(f.use(store => store.list({ project: f.project })).length).toBe(4);
   expect(f.use(store => store.search("limit canary", { project: f.project })).hits.length).toBe(4);
   expect(f.use(store => store.list({ project: f.project, limit: 5 })).length).toBe(5); // an explicit limit still wins

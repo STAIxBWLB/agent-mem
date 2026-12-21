@@ -1,7 +1,5 @@
 import type { MemoryStore, RecallStateOptions, RetainedRecallState, Graph, View } from "./store.ts";
 
-/** Rows a read tool returns without `limit`, and the most a caller may ask for (the tool schema's maximum). */
-
 export interface RecallOptions extends RecallStateOptions { query?: string; limit?: number }
 /** Only public read semantics; mutation and exact-revision callers continue to use Store.get directly. */
 export function recallViewIsLive(view: View, now: number): boolean {
