@@ -2,8 +2,8 @@ import { collectRetiredIndexes, planRetiredIndexes } from "./retired-indexes.ts"
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions, readCaptureConfig } from "./capture.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
@@ -99,7 +99,8 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
       for (const dir of shard.machineDirs) {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
         // `ignore`: gc must reach an archived shard, and it never appends.
-        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore" });
+        // The enumerated physical shard exactly once, as planGc reads it, never an alias destination (#1104).
+        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true } as CaptureOptions);
         try {
           for (let call = 0; call < maxBatches; call++) {
             // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).

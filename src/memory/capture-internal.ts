@@ -10,6 +10,8 @@ export const APPEND_CLAUDE_MEM_IMPORT: unique symbol = Symbol("amem capture clau
 export const PRUNE_CAPTURE_BATCH: unique symbol = Symbol("amem capture prune batch");
 /** #1104: gc-only drain of tool rows past the tool window; off the host API like the prune batch. */
 export const DRAIN_CAPTURE_TOOL_ROWS: unique symbol = Symbol("amem capture tool drain");
+/** gc only: open the enumerated physical shard of this exact key, never its alias destination (#1104). */
+export const CAPTURE_PHYSICAL_SHARD: unique symbol = Symbol("amem capture physical shard");
 export const COUNT_EXPIRED_CAPTURE_ROWS: unique symbol = Symbol("amem capture expired count");
 export const ADVANCE_CAPTURE_OFFLOAD: unique symbol = Symbol("amem capture offload watermark");
 export const CAPTURE_OFFLOAD_WATERMARK = "offload-through-id";

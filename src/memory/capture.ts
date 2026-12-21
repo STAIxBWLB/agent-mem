@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -12,7 +12,7 @@ import { outsideCountPlanIsBounded } from "./capture-plan.ts";
 import { captureAttribution, legacySummaryReceipt, normalizeCaptureFields, RecordNormalizationRefusal, SESSION_KEY, TRANSCRIPT_CAPTURE_EVENTS, type CaptureFields } from "./capture-input.ts";
 export { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
 import { memoryBase } from "./home.ts";
-import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
+import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAlias, shardKeyHash, shardMachineDir } from "./shard.ts";
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
@@ -297,14 +297,15 @@ export class CaptureStore {
     const machine = opts.machine ?? (this.readOnly ? this.existingMachine() : machineId(this.base).id);
     if (this.readOnly && !/^[a-f0-9]{16}$/.test(machine)) throw new Error("capture machine identity unavailable");
     this.requestedKey = opts.project;
-    this.key = resolveAlias(this.base, opts.project);
+    const physical = (opts as { [CAPTURE_PHYSICAL_SHARD]?: true })[CAPTURE_PHYSICAL_SHARD] === true && !this.readOnly;
+    this.key = physical ? opts.project : resolveAlias(this.base, opts.project);
     if (!this.readOnly && opts.lifecycle !== "ignore") assertProjectActive(this.base, this.key);
     if (this.readOnly) {
       const descriptor = lstatSync(join(this.base, "projects", shardKeyHash(this.key), "project.json"));
       if (!descriptor.isFile() || descriptor.isSymbolicLink() || descriptor.size > 4096
         || readShardDescriptor(this.base, shardKeyHash(this.key))?.key !== this.key) throw new Error("capture shard identity unavailable");
     } else ensureShardDescriptor(this.base, this.key);
-    this.dir = captureShardDir(this.base, opts.project, machine);
+    this.dir = physical ? shardMachineDir(this.base, this.key, machine) : captureShardDir(this.base, opts.project, machine);
     if (!this.readOnly) {
       mkdirSync(this.dir, { recursive: true, mode: 0o700 });
       chmodSync(this.dir, 0o700); // mkdir's mode applies only when it creates the directory

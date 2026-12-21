@@ -1,4 +1,5 @@
 import { readCandidates } from "./candidate-pending.ts";
+import { assertFormatFloor } from "./formats.ts";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { readCaptureConfig } from "./capture.ts";
@@ -19,6 +20,8 @@ export interface CaptureAgeOut { authoredDueWithin7Days: number; authoredDays?: 
  * that is not a regular file is skipped. Unreadable or busy stores count as zero; this never writes or waits on a writer.
  */
 export function captureAgeOut(base: string, keys: readonly string[], now: number, withinDays = 7): CaptureAgeOut | undefined {
+  // The format-floor contract: check the capture surface before discovery; a refusal withholds the count.
+  try { assertFormatFloor(base, "capture"); } catch { return undefined; }
   const wanted = new Set(keys);
   let due = 0, seen = false;
   const authored = new Set<number>(), tool = new Set<number>();

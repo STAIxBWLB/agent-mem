@@ -6,7 +6,7 @@ import { buildIntentBrief } from "./memory/intent-brief.ts";
 import { createIntentBriefSource, recallViewIsLive } from "./memory/recall.ts";
 import { createRecallStalenessProbe } from "./memory/recall-staleness.ts";
 import { recordMemoryUse } from "./memory/use-telemetry.ts";
-import { lstatSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 import type { McpHandlers, McpOptions } from "./mcp.ts";
@@ -232,10 +232,18 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const readNow = () => currentStore()?.readNow() ?? Date.now();
     const curatedNotice = placementRefusal ? { curatedUnavailable: placementRefusal.message } : {};
     let capture: CaptureStore | undefined;
+    // #1104: the cached store keeps the windows of its open; a changed capture config (shard, home default or machine file)
+    // reopens it, so each request reads with the windows in effect when it starts.
+    let captureConfigSignature = "";
+    const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json")]
+      .map(file => { try { const st = statSync(file, { throwIfNoEntry: false }); return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "-"; } catch { return "?"; } }).join("|");
     const currentCapture = (): CaptureStore | undefined => {
-      if (capture) return capture;
+      if (capture) {
+        if (captureConfigNow(capture.dir) === captureConfigSignature) return capture;
+        const stale = capture; capture = undefined; stale.close();
+      }
       capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd });
-      if (capture) { const opened = capture; closers.push(() => opened.close()); }
+      if (capture) { const opened = capture; captureConfigSignature = captureConfigNow(opened.dir); closers.push(() => opened.close()); }
       return capture;
     };
     const capturePage = (window: ReadWindow) => currentCapture()?.readPage(window) ?? { rows: [] };

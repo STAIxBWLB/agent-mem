@@ -18,6 +18,9 @@ import { proposeConsolidation } from "../src/memory/consolidate.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { recordCaptureLookup, recordSourceCheck } from "../src/memory/record-candidates.ts";
 import { MemoryStore } from "../src/memory/store.ts";
+import * as catalog from "../src/memory/catalog.ts";
+import { appendAlias } from "../src/memory/shard.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
 
 // #1104 option A: tool events keep 14 days, authored rows (Record, Recap, Compact) 45, and the authored window covers the candidate lifecycle.
 const cleanup: (() => void)[] = [];
@@ -435,4 +438,48 @@ test("the SessionStart window resolver skips a capture config over 64 KiB withou
   const spy = spyOn(fs, "readFileSync");
   try { expect(shardWindowDays(join(base, "x"), base)).toEqual({ tool: CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, authored: 45 }); expect(spy.mock.calls.some(call => call[0] === file)).toBe(false); }
   finally { spy.mockRestore(); }
+});
+
+test("status age-out checks the capture format floor before discovery and withholds the count on refusal", () => {
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [{ event: "Record", daysAgo: 40 }]);
+  expect(captureAgeOut(base, ["proj"], NOW)?.authoredDueWithin7Days).toBe(1);
+  writeFileSync(join(base, "formats.json"), JSON.stringify([{ surface: "capture", minReader: "999.0.0", since: "2026-12-21" }]) + "\n", { mode: 0o600 });
+  const walk = spyOn(catalog, "walkShards");
+  try { expect(captureAgeOut(base, ["proj"], NOW)).toBeUndefined(); expect(walk).not.toHaveBeenCalled(); }
+  finally { walk.mockRestore(); }
+});
+
+test("MCP reads with the capture windows in effect at each request, after a confirmed window change", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json"), now = Date.now();
+  mkdirSync(base, { recursive: true });
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 100_000 }) + "\n");
+  const writer = new CaptureStore({ home: dir, project: "proj" });
+  writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "twenty day tool event", at: new Date(now - 20 * DAY).toISOString() });
+  writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh tool event", at: new Date(now - DAY).toISOString() });
+  writer.close();
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30 }) + "\n");   // a legacy single 30-day window
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true });
+  try {
+    expect(JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }))).toContain("twenty day tool event");
+    writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 7 }) + "\n");   // shortened, before any gc
+    const after = JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }));
+    expect(after).not.toContain("twenty day tool event");
+    expect(after).toContain("fresh tool event");
+  } finally { mcp.close(); }
+});
+
+test("gc drains an aliased old shard's own expired tool rows and reports them against that shard only", () => {
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  const next = new CaptureStore({ home: dir, project: "next", now: () => NOW });
+  next.append({ project: "next", agent: "codex", event: "PostToolUse", excerpt: "destination row", at: at(20) }); next.close();
+  appendAlias(base, { alias: "proj", key: "next", actor: "person", machine: "m1" });
+  const plan = planGc(base, { now: () => NOW });
+  expect(plan.find(row => row.key === "proj")?.expiredRows).toBe(2);
+  const result = runGc(base, { dryRun: false, now: () => NOW });
+  expect(result.shards.find(row => row.key === "proj")).toMatchObject({ expired: 2 });
+  expect(result.shards.find(row => row.key === "proj")?.remainingExpired).toBeUndefined();
+  expect(result.shards.find(row => row.key === "next")).toMatchObject({ expired: 1 });
+  expect(planGc(base, { now: () => NOW }).every(row => row.expiredRows === 0)).toBe(true);   // each physical shard drained once
 });
