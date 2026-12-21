@@ -1,8 +1,9 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { hookSettings } from "./lazy-module.ts";
 
 /**
- * The lifecycle log and its pure reading: a leaf with no import beyond `node:fs` and `node:path`, so the alias writer can refuse an alias to or from a forgotten
+ * The lifecycle log and its pure reading: a leaf that imports only node built-ins and `lazy-module.ts`, so the alias writer can refuse an alias to or from a forgotten
  * key without loading a store or the shard machinery (the alias leaf is held to that by test/hook-project.test.ts). The ops themselves, their
  * authority and the alias-aware state live in `lifecycle.ts`.
  */
@@ -25,7 +26,9 @@ export function listLifecycle(base: string): LifecycleOp[] {
   let text = "";
   try {
     const file = lifecyclePath(base);
-    if (statSync(file).size > MAX_LOG_BYTES) throw new Error("lifecycle log is larger than its read bound");
+    const { size } = statSync(file);
+    // 64 KiB is the lowest settable bound, so a small log never reads the settings file.
+    if (size > 64 * 1024 && size > hookSettings(base)("lifecycle_log.max_bytes", MAX_LOG_BYTES)) throw new Error("lifecycle log is larger than its read bound");
     text = readFileSync(file, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];

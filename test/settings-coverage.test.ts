@@ -42,32 +42,18 @@ const ALLOWED: readonly string[] = [
   "memory/consolidate.ts:CANDIDATE_RETENTION",
   "memory/cross-project.ts:READ_BUDGET_MS",
   "memory/decay-review.ts:DECAY_DEFAULT_DAYS",
-  "memory/doctor.ts:CAPTURE_STALE_MS",
-  "memory/doctor.ts:OLD_SCRATCH_AGE_MS",
-  "memory/doctor.ts:SESSION_COVERAGE_DAYS",
-  "memory/doctor.ts:SYNC_STALE_MS",
   "memory/empty-shards.ts:CAPTURE_BUSY_TIMEOUT_MS",
-  "memory/empty-shards.ts:EMPTY_SHARD_IDLE_MS",
-  "memory/empty-shards.ts:RETIRED_GRACE_MS",
   "memory/external-import.ts:EXTERNAL_IMPORT_LIMITS",
   "memory/import.ts:CAPTURE_MAX_EXCERPT",
-  "memory/lifecycle-log.ts:MAX_LOG_BYTES",
   "memory/machine.ts:HANDLER_MS",
-  "memory/metrics.ts:METRICS_MAX_BYTES",
   "memory/mutation.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/read-deadline.ts:READ_BUDGET_MS",
-  "memory/record-variant-log.ts:RECORD_VARIANTS_DAYS",
-  "memory/record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES",
   "memory/search-score.ts:CAPTURE_CONVERSATION_WEIGHT",
   "memory/search-score.ts:CAPTURE_RECORD_WEIGHT",
   "memory/search-score.ts:MONTH_DAYS",
   "memory/store.ts:DEFAULT_LEASE_MS",
   "memory/store.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/store.ts:READ_BUDGET_MS",
-  "memory/sync-cadence.ts:MAX_FAILURES",
-  "memory/sync-cadence.ts:SYNC_BACKOFF_BASE_MS",
-  "memory/sync-cadence.ts:SYNC_BACKOFF_CAP_MS",
-  "memory/sync-cadence.ts:SYNC_INTERVAL_MS",
   "memory/sync-placement-activation-locks.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/sync-placement-transport.ts:MUTATION_BUSY_TIMEOUT_MS",
   "session-recap.ts:HOOK_CONTEXT_BYTES",
@@ -84,6 +70,8 @@ function sources(dir: string, out: string[] = []): string[] {
 }
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
 const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts"]);
+// `setting("key", CONSTANT)` is a resolver read (settings-file.ts, lazy-module.ts); the pairing test below checks each one.
+const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z_.]+)", ([A-Z_]+)\)/g;
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {
@@ -94,7 +82,7 @@ export function directReads(): string[] {
     const pattern = new RegExp(`\\b${symbol}\\b`, "g");
     for (const file of files) {
       if (resolverFiles.has(file.rel)) continue;
-      const uses = file.text.replace(reexports, "").match(pattern)?.length ?? 0;
+      const uses = file.text.replace(reexports, "").replace(settingCalls, "").match(pattern)?.length ?? 0;
       if (uses > (basename(file.rel) === module ? 1 : 0)) found.add(`${file.rel}:${symbol}`);
     }
   }
@@ -113,4 +101,14 @@ test("registry constants are read only through the resolver, apart from the shri
   const reads = directReads();
   expect(reads.filter(read => !ALLOWED.includes(read)), "new direct reads: route them through resolveSetting").toEqual([]);
   expect(ALLOWED.filter(read => !reads.includes(read)), "converted reads: remove them from ALLOWED").toEqual([]);
+});
+
+test("every setting(key, constant) read names a registry key and that key's own constant", () => {
+  let calls = 0;
+  for (const path of sources(root)) for (const [call, key, symbol] of readFileSync(path, "utf8").matchAll(settingCalls)) {
+    calls++;
+    const def = SETTINGS.find(entry => entry.key === key);
+    expect(def?.constants.map(constant => constant.split(":")[1]), `${relative(root, path)}: ${call}`).toContain(symbol);
+  }
+  expect(calls).toBeGreaterThan(0);
 });

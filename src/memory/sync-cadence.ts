@@ -1,6 +1,8 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generationDir, readSelector } from "./generation.ts";
+import { hookSettings } from "./lazy-module.ts";
+import { builtInSettings, machineSettings, type SettingReader } from "./settings-file.ts";
 
 /**
  * F16, `amem sync --if-due`: the person's own shell (an EXIT trap) asks amem to sync when it is due; amem itself runs nothing between sessions and never
@@ -27,30 +29,41 @@ const MAX_BYTES = 4096;
 const EMPTY: SyncState = { lastAttemptAt: null, lastOkAt: null, failures: 0 };
 const iso = (value: unknown): string | null => typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value ? value : null;
 
+/**
+ * #1129 T7: the home a state was read from, so the schedule uses that home's settings without a field in the stamp. A state built
+ * by hand has no home and uses the built-ins. Reading and stamping never fail on an invalid settings file; the schedule refuses it.
+ */
+const homes = new WeakMap<SyncState, string>();
+const of = (home: string | undefined, state: SyncState): SyncState => { if (home !== undefined) homes.set(state, home); return state; };
+const maxFailures = (home: string): number => { const setting = hookSettings(home); return setting("sync.max_failures", MAX_FAILURES); };
+
 /** Never throws: a missing, oversized or malformed stamp is "no history", which makes a sync due. */
 export function readSyncState(home: string): SyncState {
   let fd: number | undefined;
   try {
     fd = openSync(join(home, SYNC_STATE_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > MAX_BYTES) return { ...EMPTY };
+    if (!stat.isFile() || stat.size > MAX_BYTES) return of(home, { ...EMPTY });
     const buffer = Buffer.alloc(stat.size), size = readSync(fd, buffer, 0, buffer.length, 0);
     const value = JSON.parse(buffer.subarray(0, size).toString("utf8")) as Record<string, unknown>;
-    const failures = Number.isSafeInteger(value.failures) && (value.failures as number) >= 0 ? Math.min(value.failures as number, MAX_FAILURES) : 0;
+    const failures = Number.isSafeInteger(value.failures) && (value.failures as number) >= 0 ? Math.min(value.failures as number, maxFailures(home)) : 0;
     const nextPair = typeof value.nextPair === "string" && NEXT_PAIR.test(value.nextPair) ? value.nextPair : undefined;
-    return { lastAttemptAt: iso(value.lastAttemptAt), lastOkAt: iso(value.lastOkAt), failures, ...(nextPair === undefined ? {} : { nextPair }) };
-  } catch { return { ...EMPTY }; }
+    return of(home, { lastAttemptAt: iso(value.lastAttemptAt), lastOkAt: iso(value.lastOkAt), failures, ...(nextPair === undefined ? {} : { nextPair }) });
+  } catch { return of(home, { ...EMPTY }); }
   finally { if (fd !== undefined) try { closeSync(fd); } catch { /* nothing to close */ } }
 }
 
 /** The wait after the last attempt: the plain interval after a success, 15 minutes doubling to a day after failures. */
-export function syncWaitMs(failures: number): number {
-  return failures <= 0 ? SYNC_INTERVAL_MS : Math.min(SYNC_BACKOFF_BASE_MS * 2 ** (failures - 1), SYNC_BACKOFF_CAP_MS);
+export function syncWaitMs(failures: number): number { return waitMs(failures, builtInSettings); }
+function waitMs(failures: number, setting: SettingReader): number {
+  return failures <= 0 ? setting("sync.interval_ms", SYNC_INTERVAL_MS)
+    : Math.min(setting("sync.backoff_base_ms", SYNC_BACKOFF_BASE_MS) * 2 ** (failures - 1), setting("sync.backoff_cap_ms", SYNC_BACKOFF_CAP_MS));
 }
 
-/** The earliest next attempt, or null when none was recorded (due now). */
+/** The earliest next attempt, or null when none was recorded (due now). Throws MemoryConfigError on an invalid settings file. */
 export function nextSyncAt(state: SyncState): number | null {
-  return state.lastAttemptAt === null ? null : Date.parse(state.lastAttemptAt) + syncWaitMs(state.failures);
+  const home = homes.get(state), setting = home === undefined ? builtInSettings : machineSettings(home);
+  return state.lastAttemptAt === null ? null : Date.parse(state.lastAttemptAt) + waitMs(state.failures, setting);
 }
 
 /** `force` (`--force`) ignores the schedule and the backoff. */
@@ -127,8 +140,9 @@ export function remoteConfigured(home: string): boolean {
 export function usableState(state: SyncState, now: number): SyncState {
   const future = (value: string | null) => value !== null && Date.parse(value) > now;
   // #878: the resume hint is carried; it is not a time and grants nothing.
-  if (future(state.lastAttemptAt)) return { lastAttemptAt: null, lastOkAt: future(state.lastOkAt) ? null : state.lastOkAt, failures: 0, ...(state.nextPair === undefined ? {} : { nextPair: state.nextPair }) };
-  return future(state.lastOkAt) ? { ...state, lastOkAt: null } : state;
+  const home = homes.get(state);
+  if (future(state.lastAttemptAt)) return of(home, { lastAttemptAt: null, lastOkAt: future(state.lastOkAt) ? null : state.lastOkAt, failures: 0, ...(state.nextPair === undefined ? {} : { nextPair: state.nextPair }) });
+  return future(state.lastOkAt) ? of(home, { ...state, lastOkAt: null }) : state;
 }
 
 /** Library-only opt-in. Invalid windows and future clock stamps are treated as no recent success. */
@@ -172,10 +186,10 @@ export function syncOutcome(error: string | undefined, cause?: StopCause): SyncO
  */
 export function recordSyncAttempt(home: string, ok: boolean, at: number, hold = false, nextPair?: string | null): SyncState {
   const prior = readSyncState(home), when = new Date(at).toISOString();
-  const failures = ok ? 0 : hold ? Math.max(prior.failures, 1) : Math.min(prior.failures + 1, MAX_FAILURES);
+  const failures = ok ? 0 : hold ? Math.max(prior.failures, 1) : Math.min(prior.failures + 1, maxFailures(home));
   // #878: a success clears the resume hint; null clears it; undefined keeps the prior one; a valid string sets it.
   const hint = ok || nextPair === null ? undefined : nextPair === undefined ? prior.nextPair : NEXT_PAIR.test(nextPair) ? nextPair : prior.nextPair;
-  const next: SyncState = { lastAttemptAt: when, lastOkAt: ok ? when : prior.lastOkAt, failures, ...(hint === undefined ? {} : { nextPair: hint }) };
+  const next = of(home, { lastAttemptAt: when, lastOkAt: ok ? when : prior.lastOkAt, failures, ...(hint === undefined ? {} : { nextPair: hint }) });
   const file = join(home, SYNC_STATE_FILE), temp = `${file}.${process.pid}.tmp`;
   try {
     mkdirSync(home, { recursive: true, mode: 0o700 });

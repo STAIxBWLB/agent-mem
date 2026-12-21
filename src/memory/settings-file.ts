@@ -161,18 +161,33 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: string
     fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
 }
 
+/** Every value the settings file sets, validated as `loadSettings` does; empty without a file. Throws MemoryConfigError. */
+export function readSettingValues(base: string): Map<string, number> {
+  const path = join(base, "settings.json"), raw = readPlain(path, path);
+  if (raw === undefined) return new Map();
+  const values = validateSettingsObject(raw, path);
+  checkRelations(values, path);
+  return values;
+}
+/**
+ * #1129 T7: `setting(key, BUILT_IN)` over one read of the settings file, so one operation never mixes two versions of it.
+ * settings-coverage.test.ts checks that each call pairs a key with that key's registry constant.
+ */
+export type SettingReader = (key: string, builtIn: number) => number;
+export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
+/** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (lazy-module.ts). */
+export function machineSettings(base: string): SettingReader {
+  const values = readSettingValues(base);
+  return (key, builtIn) => values.get(key) ?? builtIn;
+}
+
 /**
  * The capture keys of the settings file; `{}` when the file is missing or when `loadSettings` would refuse it (an unknown key,
  * a value out of range or a broken relation anywhere in the file). Never throws.
  */
 export function readCaptureSettings(base: string): CaptureSettings {
   let values: Map<string, number>;
-  try {
-    const path = join(base, "settings.json"), raw = readPlain(path, path);
-    if (raw === undefined) return {};
-    values = validateSettingsObject(raw, path);
-    checkRelations(values, path);
-  } catch { return {}; }
+  try { values = readSettingValues(base); } catch { return {}; }
   const out: CaptureSettings = {};
   const fields = [
     ["capture.tool_retention_days", "toolRetentionDays"], ["capture.retention_days", "retentionDays"], ["capture.cap_mb", "capMb"],
