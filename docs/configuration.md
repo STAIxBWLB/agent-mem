@@ -28,7 +28,9 @@ Set `candidates.retention_count` to 1 through 500 in the memory home's `settings
 
 Pending and accepting candidates have an age window (`candidates.age_days`, default 30) and a grace period after first display (`candidates.shown_grace_days`, default 7). The warning window (`candidates.due_days`, default 7) must be shorter than the age window. Status and doctor retain the JSON key `dueWithin7Days` for the configured warning count. Decided candidates use `candidates.retention_days` and imported decisions use `review_import.decided_days`, both 30 by default. Counter retention defaults to 10,000 entries and 90 days through `counters.retention_count` and `counters.retention_days`.
 
-Explicit `review` fields in `amem.config.json` override the corresponding `review.recheck_days`, `review.unused_rendered` and `review.unused_days` settings individually. Their defaults are 30 days, 20 renderings and 30 days.
+Explicit `review` fields in `amem.config.json` override the corresponding `review.recheck_days`, `review.unused_rendered` and `review.unused_days` settings individually. Their defaults are 30 days, 20 renderings and 30 days. The respective ranges are 1 to 36,500 days, 1 to 1,000,000 renderings and 1 to 90 days.
+
+The decay preview uses `decay.days` (default 90) unless you supply `--days`. The decay, candidate, imported decision and counter windows accept 1 to 3,650 days, subject to the warning and capture window rules. The counter count accepts 1 to 1,000,000.
 
 ## Capture windows
 
