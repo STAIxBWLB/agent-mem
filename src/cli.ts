@@ -825,6 +825,17 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       return output;
     }
     if (options["--list"] === true) {
+      if (parsed.positionals[0] === "hook-runtime") {
+        const { listHookRuntimeCache, setupMemoryHome } = await import("./setup.ts");
+        const env = context.env ?? process.env;
+        const { result, output } = listHookRuntimeCache(env, options["--json"] === true);
+        if (actor === "agent") {
+          const policy = configuredPolicy(setupMemoryHome(env), context.cwd ?? process.cwd());
+          assertAgentAdministrative(result, policy);
+          assertAgentAdministrative(output, policy);
+        }
+        return output;
+      }
       const { setupMemoryHome } = await import("./setup.ts");
       const home = setupMemoryHome(context.env ?? process.env);
       const result = listAgyReceiptLocations(home);

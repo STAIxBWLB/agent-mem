@@ -38,7 +38,7 @@ test("setup command table, parser and actual help expose the same targets and ap
   expect(help).toContain("amem setup <target> [options]"); expect(help).toContain("\n  --apply "); expect(help).toContain("\n  --undo "); expect(help).toContain("\n  --list "); expect(help).toContain("amem setup agy --list");
   expect(COMMANDS.setup?.args?.[0]?.values).toEqual([...targets, "console", "hook-runtime"]); expect(Object.keys(COMMANDS.setup?.options ?? {}).sort()).toEqual(["--adopt-current", "--apply", "--confirm", "--json", "--list", "--refresh", "--retire-receipt", "--root", "--undo", "--verbose"]);
   for (const target of targets) expect(parseCommand(["setup", target])).toMatchObject({ path: ["setup"], positionals: [target] });
-  for (const args of [["--root", f.root], ["--adopt-current"], ["--list"], ["--refresh"], ["--retire-receipt"], ["--confirm"]])
+  for (const args of [["--root", f.root], ["--adopt-current"], ["--refresh"], ["--retire-receipt"], ["--confirm"]])
     expect(() => parseCommand(["setup", "hook-runtime", ...args])).toThrow("amem setup hook-runtime");
   expect(parseCommand(["setup", "agy", "--list", "--json"]).options).toMatchObject({ "--list": true, "--json": true });
   for (const args of [["--list"], ["codex", "--list"], ["agy", "--list", "--apply"], ["agy", "--list", "--undo"], ["agy", "--list", "--root", f.root]]) {
@@ -52,6 +52,50 @@ test("setup command table, parser and actual help expose the same targets and ap
     expect(() => parseCommand(["setup", ...args])).toThrow("--retire-receipt");
   }
   expect(f.calls()).toEqual([]); expect(snapshot(f.root)).toEqual(before);
+});
+
+test("#1079 hook-runtime --list previews without writes and refuses incompatible flags", async () => {
+  const f = fixture(), before = snapshot(f.root);
+  const args = ["setup", "hook-runtime", "--list"];
+  const output = await runCli(args, f.context);
+  expect(output).toBe("Compiled hook cache: 0 entries inspected (complete).");
+  expect(JSON.parse(await runCli([...args, "--json"], f.context))).toMatchObject({ complete: true, inspected: 0, issues: [] });
+  for (const flag of ["--apply", "--undo", "--refresh", "--root", "--adopt-current", "--retire-receipt", "--confirm", "--verbose"]) {
+    const incompatible = flag === "--root" ? [flag, f.root] : [flag];
+    await expect(runCli([...args, ...incompatible], f.context)).rejects.toThrow(
+      `hook-runtime --list does not accept ${flag}.\nusage: amem setup hook-runtime --list [--json]`,
+    );
+  }
+  expect(f.calls()).toEqual([]);
+  expect(snapshot(f.root)).toEqual(before);
+});
+
+test("#1079 hook-runtime --list resolves a HOME alias and refuses a linked cache", async () => {
+  const f = fixture(), home = join(f.root, "home-alias"), cache = join(f.home, ".amem-hooks");
+  const context = { ...f.context, env: { ...f.env, HOME: home } };
+  symlinkSync(f.home, home);
+  mkdirSync(cache, { mode: 0o700 });
+  put(join(cache, "staging"), "");
+  const args = ["setup", "hook-runtime", "--list", "--json"];
+  const before = snapshot(f.home);
+  expect(JSON.parse(await runCli(args, context))).toMatchObject({
+    inspected: 1, issues: [], counts: { "unknown-entry": 1 },
+  });
+  const linkedHome = join(f.root, "linked-home");
+  mkdirSync(linkedHome);
+  symlinkSync(cache, join(linkedHome, ".amem-hooks"));
+  const linkedContext = { ...f.context, env: { ...f.env, HOME: linkedHome } };
+  expect(JSON.parse(await runCli(args, linkedContext))).toMatchObject({
+    inspected: 0, complete: false, issues: ["cache-unavailable"],
+  });
+  const danglingHome = join(f.root, "dangling-home");
+  symlinkSync(join(f.root, "missing"), danglingHome);
+  const danglingContext = { ...f.context, env: { ...f.env, HOME: danglingHome } };
+  expect(JSON.parse(await runCli(args, danglingContext))).toMatchObject({
+    inspected: 0, complete: false, issues: ["home-unavailable"],
+  });
+  expect(snapshot(f.home)).toEqual(before);
+  expect(f.calls()).toEqual([]);
 });
 
 test("#1076 host preview includes the local runtime status in JSON without changing wiring", () => {
