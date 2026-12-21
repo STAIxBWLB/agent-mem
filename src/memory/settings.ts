@@ -12,7 +12,7 @@ import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoCon
 import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
 import { canonicalPath } from "./platform.ts";
 import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
-import { checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
+import { captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 import { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
@@ -90,8 +90,7 @@ function captureLayer(key: string, ctx: SettingsContext, snapshot: SettingsSnaps
   const shard = ctx.shardDir === undefined ? {} : captureFile(join(ctx.shardDir, "config.json"));
   const home = captureFile(join(ctx.base, "capture-config.json"));
   const machine = loadAmemConfig(ctx.base).config.capture;
-  const settings = { ...(snapshot.home.has("capture.tool_retention_days") ? { toolRetentionDays: snapshot.home.get("capture.tool_retention_days")! } : {}),
-    ...(snapshot.home.has("capture.retention_days") ? { retentionDays: snapshot.home.get("capture.retention_days")! } : {}) };
+  const settings = captureSettingsFrom(snapshot.home);
   const layer = (field: "cap_mb" | "retention_days", fromMachine: number | undefined, fromSettings: number | undefined, builtIn: number): ResolvedSetting & { value: number } => {
     const fromShard = captureConfigNumber(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
     const fromHome = captureConfigNumber(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
@@ -117,6 +116,11 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
   if (flag !== undefined) return { value: checked(def, flag, why => {
     throw new Error(`${why}; retry with a value in the range shown by amem config show`);
   }), source: "cli" };
+  if (key === "review.recheck_days" || key === "review.unused_days" || key === "review.unused_rendered") {
+    const review = loadAmemConfig(ctx.base).config.review;
+    const legacy = review?.[key.slice("review.".length) as keyof typeof review];
+    if (legacy !== undefined) return { value: legacy, source: "home" };
+  }
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
   const narrowed = snapshot.repo.get(key);

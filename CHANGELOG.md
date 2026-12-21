@@ -8,6 +8,10 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
 
+### Changed
+
+- Candidate admission now accepts `candidates.retention_count` from 1 to 500. Older writers can discard unseen candidates above 500. Lowering the limit keeps existing unseen candidates available for review. Refs #1129.
+
 ## 0.65.0
 
 ### Added

@@ -2,31 +2,32 @@ import { constants, Database } from "bun:sqlite";
 import { existsSync, lstatSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
 import { realPath } from "./platform.ts";
 
 /**
- * F7 (agent-mem#40): pending-review visibility. This leaf imports only `bun:sqlite`, node built-ins and the built-in-only `platform.ts`, so the SessionStart hook can read it without loading the
- * candidate store (no create, no prune, no schema change on that path).
- *
- * AC4, "no candidate expires without having been shown": a candidate's age expiry (30 days from creation) only deletes it once it was SHOWN, and not before a grace period after
- * it was first shown, or once the person decided it (accepted or rejected). Only `amem review walk` stamps `shown_at`, after it has written the candidate to the terminal. The
- * brief line and `amem review list` print no candidate content, and the SessionStart hook cannot know the context was read, so none of them stamps: the brief line informs, it does
- * not count as showing. An unshown pending candidate stays however old it is. The 500-per-project count cap keeps unshown pending rows first, then shown pending rows (owed their
- * grace), then decided ones, so it only reaches an unshown candidate when 500 of them wait.
+ * F7 (agent-mem#40): SessionStart reads the bounded settings file and the sidecar without loading the
+ * candidate store, creating a database, pruning or stamping rows. The brief never counts as showing a candidate.
+ * Pending and accepting rows without that stamp stay protected at every age and count.
  */
-export const CANDIDATE_AGE_MS = 30 * 86400_000;
-/** After a candidate is first shown it stays at least this long, so the person has a real chance to act on what the brief said. */
-export const CANDIDATE_SHOWN_GRACE_MS = 7 * 86400_000;
-/** A candidate this close to expiry is flagged in `amem status`. */
-export const CANDIDATE_DUE_MS = 7 * 86400_000;
+export { CANDIDATE_AGE_MS, CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_DUE_MS } from "./settings-file.ts";
 const DAY_MS = 86400_000;
 
+// Carry the window through report spreads without adding a JSON field or rereading the file during rendering.
+const dueWindow = Symbol("candidate due days");
+const defaults = candidateLifecycle(new Map());
+export function candidateDueWindow(summary: object): string {
+  const days = dueWindow in summary && typeof summary[dueWindow] === "number" ? summary[dueWindow] : defaults.dueMs / DAY_MS;
+  return `${days} day${days === 1 ? "" : "s"}`;
+}
+
 export interface PendingSummary {
+  [dueWindow]?: number;
   /** Candidates waiting for the person (status pending or an interrupted accepting). */
   count: number;
   /** Whole days until the soonest of them can expire, counting an unshown one as shown now (so at least the grace period). 0 when it may go today. Null with nothing pending. */
   oldestExpiresInDays: number | null;
-  /** How many are within CANDIDATE_DUE_MS of their 30-day age expiry (an unshown one is protected beyond it, shown or not it is flagged so the person acts). */
+  /** Legacy field name: how many are within the configured warning window of age expiry (an unshown one is protected beyond it, shown or not it is flagged so the person acts). */
   dueWithin7Days: number;
   /** How many were never shown. */
   unshown: number;
@@ -123,8 +124,8 @@ export function hasShownColumn(db: Database): boolean {
 }
 
 /** The instant a pending candidate becomes deletable: the later of its age expiry and the end of its grace period (counted from `now` while it is unshown). */
-export function expiresAt(createdAt: number, shownAt: number | null, now: number): number {
-  return Math.max(createdAt + CANDIDATE_AGE_MS, (shownAt ?? now) + CANDIDATE_SHOWN_GRACE_MS);
+export function expiresAt(createdAt: number, shownAt: number | null, now: number, timing = defaults): number {
+  return Math.max(createdAt + timing.ageMs, (shownAt ?? now) + timing.graceMs);
 }
 
 /**
@@ -148,15 +149,16 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
     const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"} FROM candidates WHERE status IN ('pending', 'accepting')${where}`)
       .all(...(projects === undefined ? [] : [JSON.stringify(projects)])) as { at: number; shown_at: number | null }[];
     if (!rows.length) return { summary: EMPTY_PENDING };
+    const timing = candidateLifecycle(readSettingValues(base));
     let soonest = Infinity, due = 0, unshown = 0;
     for (const row of rows) {
-      const at = expiresAt(row.at, row.shown_at, now);
+      const at = expiresAt(row.at, row.shown_at, now, timing);
       soonest = Math.min(soonest, at);
-      if (row.at + CANDIDATE_AGE_MS - now <= CANDIDATE_DUE_MS) due++;   // by age: an unshown row is protected past it, but the person should hear it is old
+      if (row.at + timing.ageMs - now <= timing.dueMs) due++;   // by age: an unshown row is protected past it, but the person should hear it is old
       if (row.shown_at === null) unshown++;
     }
     const oldestExpiresInDays = Math.max(0, Math.ceil((soonest - now) / DAY_MS));
-    return { summary: { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown }, ...(oldestExpiresInDays > 0 ? { bound: soonest - (oldestExpiresInDays - 1) * DAY_MS } : {}) };
+    return { summary: { count: rows.length, oldestExpiresInDays, dueWithin7Days: due, unshown, ...(timing.dueMs === defaults.dueMs ? {} : { [dueWindow]: timing.dueMs / DAY_MS }) }, ...(oldestExpiresInDays > 0 ? { bound: soonest - (oldestExpiresInDays - 1) * DAY_MS } : {}) };
   });
   // fail open: a locked or unreadable sidecar costs the brief this line, never the brief
   if (!result.ok) return unreadable;

@@ -167,3 +167,12 @@ test("an overlong displayed expiry refuses the entire decay batch before any dem
   let refusal: unknown; try { applyDecay(f.store, forged, { actor: "person", confirmed: true, now: f.clock }); } catch (error) { refusal = error; }
   expect(calls).toBe(0); expect(f.bytes()).toEqual(before); expect(refusal).toBeInstanceOf(Error); expect((refusal as Error).message).toContain("expiry");
 });
+
+test("decay uses the selected home default unless a run supplies days", () => {
+  const f = fixture();
+  const id = f.note();
+  f.advance(20);
+  writeFileSync(join(f.store.profile.home, "settings.json"), JSON.stringify({ "decay.days": 10 }));
+  expect(decayPreview(f.store, f.project, { now: f.clock }).entries.map(row => row.target.id)).toContain(id);
+  expect(decayPreview(f.store, f.project, { now: f.clock, days: 30 }).entries).toEqual([]);
+});

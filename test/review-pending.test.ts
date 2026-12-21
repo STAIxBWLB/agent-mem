@@ -212,6 +212,23 @@ test("amem status reports the pending candidates and warns within 7 days of expi
   expect(due.candidates).toMatchObject({ count: 1, dueWithin7Days: 1 }); expect(due.candidates.warning).toContain("within 7 days of expiry");
 });
 
+test("status and doctor report the configured warning window with the original JSON key", async () => {
+  const r = rig();
+  r.clock.now = Date.now() - 29.5 * DAY;
+  r.put("due in half a day");
+  r.candidates.close();
+  writeFileSync(join(r.memory, "settings.json"), JSON.stringify({ "candidates.due_days": 1 }));
+  const { candidates } = JSON.parse(await cli(r, ["status", "--json"]));
+  expect(Object.keys(candidates).sort()).toEqual(["count", "dueWithin7Days", "oldestExpiresInDays", "unshown", "warning"]);
+  expect(candidates.dueWithin7Days).toBe(1);
+  expect(candidates.warning).toContain("within 1 day of expiry");
+  for (const command of ["status", "doctor"]) {
+    const text = await cli(r, [command]);
+    expect(text).toContain("within 1 day");
+    expect(text).not.toContain("within 7 days");
+  }
+});
+
 // ---- amem review walk ----
 
 /** A person at the keyboard: `events` records, in order, every line printed (`out:`) and every question asked (`ask:`), so a test can assert what was on screen when a decision was requested. */

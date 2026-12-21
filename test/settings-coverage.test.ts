@@ -14,11 +14,7 @@ const ALLOWED: readonly string[] = [
   "hooks.ts:HOOK_CONTEXT_BYTES",
   "mcp-memory.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
   "mcp-memory.ts:READ_BUDGET_MS",
-  "memory/candidate-pending.ts:CANDIDATE_AGE_MS",
-  "memory/candidate-pending.ts:CANDIDATE_DUE_MS",
   "memory/candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
-  "memory/candidates.ts:CANDIDATE_RETENTION",
-  "memory/candidates.ts:COUNTER_RETENTION",
   "memory/capacity.ts:ACTIVITY_FLOOR",
   "memory/capacity.ts:ACTIVITY_HALF_LIFE_DAYS",
   "memory/capacity.ts:CAPTURE_DEFAULT_CAP_MB",
@@ -38,9 +34,7 @@ const ALLOWED: readonly string[] = [
   "memory/capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS",
   "memory/capture.ts:CAPTURE_EVICT_MAX_MS",
   "memory/capture.ts:SPOOL_MAX_MS",
-  "memory/consolidate.ts:CANDIDATE_RETENTION",
   "memory/cross-project.ts:READ_BUDGET_MS",
-  "memory/decay-review.ts:DECAY_DEFAULT_DAYS",
   "memory/doctor.ts:CAPTURE_STALE_MS",
   "memory/doctor.ts:OLD_SCRATCH_AGE_MS",
   "memory/doctor.ts:SESSION_COVERAGE_DAYS",
@@ -69,7 +63,6 @@ const ALLOWED: readonly string[] = [
   "memory/sync-placement-activation-locks.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/sync-placement-transport.ts:MUTATION_BUSY_TIMEOUT_MS",
   "session-recap.ts:HOOK_CONTEXT_BYTES",
-  "ui/plugin.ts:DECAY_DEFAULT_DAYS",
 ];
 
 const root = resolve(import.meta.dir, "../src");

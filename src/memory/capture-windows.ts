@@ -3,7 +3,7 @@ import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, write
 import { join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
-import { captureSetting, readCaptureSettings, type CaptureSettings } from "./settings-file.ts";
+import { authoredFloorDays, captureSetting, readCaptureSettings, type CaptureSettings } from "./settings-file.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -12,7 +12,7 @@ import { captureSetting, readCaptureSettings, type CaptureSettings } from "./set
  * than the authored window. This module is not exported by src/index.ts, so the host API is unchanged.
  */
 export { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SHORT_TERM_AUTHORED_DAYS } from "./settings-file.ts";
-export const CAPTURE_AUTHORED_FLOOR_DAYS = 37;
+export const CAPTURE_AUTHORED_FLOOR_DAYS = authoredFloorDays({});
 export const CAPTURE_AUTHORED_EVENTS = ["Record", "Recap", "Compact"] as const;
 /** SQL membership test for authored rows; the event names are fixed literals, never input. */
 export const authoredEventSql = (column = "event"): string => `${column} IN ('Record', 'Recap', 'Compact')`;
@@ -134,14 +134,15 @@ export function toolRetentionDays(dir: string, base: string | undefined, authore
  * Both effective windows for a shard directory. A single window (a legacy `retention_days`-only file, a machine
  * `capture.retentionDays`, or an explicit host option) applies to every row unchanged. In a two-window configuration (a
  * `tool_retention_days` key or the built-in defaults) the resolver clamps the authored window to at least
- * CAPTURE_AUTHORED_FLOOR_DAYS, so Record-derived candidates keep their quoted rows (#1104, #368); writers never rewrite it.
+ * the candidate age plus shown grace, so Record-derived candidates keep their quoted rows (#1104, #368); writers never rewrite it.
  */
 export function captureWindowDays(dir: string, base: string | undefined, authoredDays: number, explicitAuthored = false,
   sources?: CaptureConfigSources): { tool: number; authored: number } {
-  const tool = twoWindowTool(dir, base, explicitAuthored, sources);
+  const settings = sources?.settings ?? (base === undefined ? {} : readCaptureSettings(base));
+  const tool = twoWindowTool(dir, base, explicitAuthored, settings, sources);
   const safe = (days: number) => Math.min(days, CAPTURE_MAX_WINDOW_DAYS);
   if (tool === undefined) return { tool: safe(authoredDays), authored: safe(authoredDays) };
-  const authored = safe(Math.max(authoredDays, CAPTURE_AUTHORED_FLOOR_DAYS));
+  const authored = safe(Math.max(authoredDays, authoredFloorDays(settings)));
   return { tool: Math.min(safe(tool), authored), authored };
 }
 
@@ -154,7 +155,7 @@ export interface CaptureConfigSources { shard: Record<string, unknown>; home: Re
 export const CAPTURE_MAX_WINDOW_DAYS = 10_000_000;
 
 /** The configured or built-in tool window when the configuration has two windows; undefined for a single window. */
-function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: boolean, sources?: CaptureConfigSources): number | undefined {
+function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: boolean, settings: CaptureSettings, sources?: CaptureConfigSources): number | undefined {
   if (sources) {
     const objects = [sources.shard, sources.home];
     if (explicitAuthored) { for (const o of objects) { const tool = toolDays(o.tool_retention_days); if (tool !== undefined) return tool; } return undefined; }
@@ -164,7 +165,7 @@ function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: 
       if (positive(o.retention_days) !== undefined) return undefined;
     }
     // The settings file is new, so it always means two windows: its tool window, or the built-in one.
-    return sources.machineRetentionDays !== undefined ? undefined : captureSetting(sources.settings ?? {}, "toolRetentionDays");
+    return sources.machineRetentionDays !== undefined ? undefined : captureSetting(settings, "toolRetentionDays");
   }
   const files = [join(dir, "config.json"), ...(base === undefined ? [] : [join(base, "capture-config.json")])];
   // A host or library caller that names retentionDays explicitly asks for one window, as every earlier release gave it (AC2),
@@ -180,7 +181,7 @@ function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: 
   }
   // A machine configuration that sets capture.retentionDays is an explicit single window too: that file cannot carry the tool key.
   if (base !== undefined && loadAmemConfig(base).config.capture.retentionDays !== undefined) return undefined;
-  return captureSetting(base === undefined ? {} : readCaptureSettings(base), "toolRetentionDays");
+  return captureSetting(settings, "toolRetentionDays");
 }
 
 export interface CaptureCutoffs { tool: string; authored: string }

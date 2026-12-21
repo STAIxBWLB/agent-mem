@@ -6,7 +6,8 @@ import { boundWal, closeWal } from "./sqlite-wal.ts";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { CANDIDATE_SHOWN_GRACE_MS, hasShownColumn } from "./candidate-pending.ts";
+import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
+import { hasShownColumn } from "./candidate-pending.ts";
 import { oneLine } from "./note-add.ts";
 import { cliAttribution } from "./cli-attribution.ts";
 import { memoryHome } from "./home.ts";
@@ -20,7 +21,9 @@ import { MemoryStore, type GoalView, type NoteInput, type View } from "./store.t
 export const CANDIDATE_DB_BUSY_TIMEOUT_MS = 3000;
 /** First line of every note written by accepting a consolidation candidate; `consolidationClusters` reads it to avoid proposing summaries of its own summaries. */
 export const ACCEPTED_CONSOLIDATION_PREFIX = "Accepted consolidation candidate: ";
-export const CANDIDATE_RETENTION = { count: 500, ageMs: 30 * 86400_000 } as const;
+export { CANDIDATE_RETENTION, COUNTER_RETENTION } from "./settings-file.ts";
+// The public list bound is independent of a lower admission cap. Previously admitted rows remain reviewable.
+const LIST_LIMIT = 500;
 export const CONSOLIDATION_REVIEW_LIMIT = 10_000;
 export class ConsolidationReviewLimit extends Error {
   readonly code = "consolidation_review_limit";
@@ -30,7 +33,6 @@ export class ConsolidationReviewLimit extends Error {
     this.name = "ConsolidationReviewLimit";
   }
 }
-export const COUNTER_RETENTION = { count: 10_000, ageMs: 90 * 86400_000 } as const;
 export const UNUSED_INJECTION_REASON = "Unused injection: frequent rendered or delivered notes have no reported citations in the review window.";
 export type CandidateVerdict = "public" | "private" | "pii" | "unknown";
 export interface CandidateTarget { id: string; revision: string }
@@ -204,8 +206,36 @@ function decodeCandidate(row: CandidateRow, unknownKind: () => void): Candidate 
   if (hash({ schema: "agent-mem.candidate/v1", input }) !== row.id) throw new Error("candidate content hash mismatch");
   return { id: row.id, createdAt: new Date(row.at).toISOString(), status: row.status, input, acceptedNoteId: row.note_id, ...decodeOrigin(row.origin) };
 }
-const CANDIDATE_EXPIRED_SQL = "at <= ? AND (status IN ('accepted', 'rejected') OR (shown_at IS NOT NULL AND shown_at <= ?))";
-const CANDIDATE_PRIORITY_SQL = "CASE WHEN status IN ('pending', 'accepting') AND shown_at IS NULL THEN 2 WHEN status IN ('pending', 'accepting') THEN 1 ELSE 0 END DESC, at DESC";
+const CANDIDATE_EXPIRED_SQL = "(status IN ('accepted', 'rejected') AND at <= ?) OR (status NOT IN ('accepted', 'rejected') AND at <= ? AND shown_at IS NOT NULL AND shown_at <= ?)";
+const PROTECTED_SQL = "status IN ('pending', 'accepting') AND shown_at IS NULL";
+const RETAINED_SQL = `(retention_rank <= ? OR (${PROTECTED_SQL}))`;
+const CANDIDATE_PRIORITY_SQL = `CASE WHEN ${PROTECTED_SQL} THEN 2 WHEN status IN ('pending', 'accepting') THEN 1 ELSE 0 END DESC, at DESC`;
+type Timing = ReturnType<typeof candidateLifecycle>;
+function candidateSelection(shown: boolean, origins: boolean, timing: Timing, now: number) {
+  const cutoffs = [now - timing.decidedMs, now - timing.ageMs, now - timing.graceMs] as const;
+  const live = (scope: boolean) => `WITH raw AS (SELECT rowid AS candidate_rowid, id, project, kind, payload, at, status, note_id, ${shown ? "shown_at" : "NULL AS shown_at"}, ${origins ? "origin" : "NULL AS origin"} FROM candidates${scope ? " WHERE project IN (SELECT value FROM json_each(?))" : ""}),
+    live AS (SELECT * FROM raw WHERE NOT (${CANDIDATE_EXPIRED_SQL})),
+    retained AS (SELECT *, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, candidate_rowid DESC) AS retention_rank FROM live)`;
+  return { cutoffs, live };
+}
+
+// Rank the full live queue first. Pending rows consume slots even when only decisions are requested.
+export function retainedDecisions(db: Database, scope: string, timing: Timing, now: number) {
+  const { cutoffs, live } = candidateSelection(hasShownColumn(db), false, timing, now);
+  return db.query(`${live(true)} SELECT at,payload FROM retained WHERE ${RETAINED_SQL} AND status IN ('accepted','rejected') ORDER BY at,id`)
+    .all(scope, ...cutoffs, timing.count) as { at: number; payload: string }[];
+}
+
+const COUNTER_RANK = "row_number() OVER (PARTITION BY project ORDER BY at DESC, rowid DESC)";
+export function retainedCounters(db: Database, scope: string, timing: Timing, now: number, citedOnly: boolean): Counter[] {
+  // A newer uncited delivery can evict an older citation.
+  const rows = db.query(`WITH ranked AS (SELECT id,payload,at,rendered,delivered,cited, ${COUNTER_RANK} AS rank
+    FROM counters WHERE project IN (SELECT value FROM json_each(?)) AND at > ?)
+    SELECT * FROM ranked WHERE rank <= ? ${citedOnly ? "AND cited > 0 ORDER BY at DESC" : "ORDER BY id"}`)
+    .all(scope, now - timing.counterMs, timing.counterCount) as { id: string; payload: string; at: number; rendered: number | null; delivered: number | null; cited: number | null }[];
+  return rows.map(row => ({ id: row.id, key: JSON.parse(row.payload), createdAt: new Date(row.at).toISOString(), rendered: row.rendered, delivered: row.delivered, cited: row.cited }));
+}
+
 export interface PendingCandidateReader { projects(): string[]; list(projects: readonly string[]): Candidate[]; nextExpiry(): number | null }
 /** Internal inbox read port. It neither creates/migrates a database nor prunes or stamps any row.
  * The port is valid only during the synchronous callback. No immutable fallback may hide current WAL frames. */
@@ -224,25 +254,24 @@ export function withPendingCandidates<T>(memoryDir: string, run: (reader: Pendin
   try {
     assertNoPendingPurge(memoryDir);
     const shown = hasShownColumn(db), origins = hasColumn(db, "origin"), now = Date.now();
-    const live = (scope: boolean) => `WITH raw AS (SELECT rowid AS candidate_rowid, id, project, kind, payload, at, status, note_id, ${shown ? "shown_at" : "NULL AS shown_at"}, ${origins ? "origin" : "NULL AS origin"} FROM candidates${scope ? " WHERE project IN (SELECT value FROM json_each(?))" : ""}),
-      live AS (SELECT * FROM raw WHERE NOT (${CANDIDATE_EXPIRED_SQL})),
-      retained AS (SELECT *, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, candidate_rowid DESC) AS retention_rank FROM live)`;
+    const timing = candidateLifecycle(readSettingValues(memoryDir));
+    const { cutoffs, live } = candidateSelection(shown, origins, timing, now);
     const assertOpen = () => { if (closed) throw new Error("pending candidate reader is closed"); };
     return run({
       nextExpiry() {
         assertOpen(); if (!shown) return null;
         const row = db.query(`${live(false)} SELECT min(expiry) AS expiry FROM (
-          SELECT max(at + ?, shown_at + ?) AS expiry FROM retained WHERE retention_rank <= ? AND status = 'pending'
+          SELECT max(at + ?, shown_at + ?) AS expiry FROM retained WHERE ${RETAINED_SQL} AND status = 'pending'
             AND shown_at IS NOT NULL AND kind IN (SELECT value FROM json_each(?))) WHERE expiry > ?`)
-          .get(now - CANDIDATE_RETENTION.ageMs, now - CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_RETENTION.ageMs,
-            CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_RETENTION.count, JSON.stringify(KINDS), now) as { expiry: number | null };
+          .get(...cutoffs, timing.ageMs,
+            timing.graceMs, timing.count, JSON.stringify(KINDS), now) as { expiry: number | null };
         if (row.expiry !== null && (!Number.isFinite(row.expiry) || row.expiry <= now)) throw new Error("pending candidate expiry unavailable");
         return row.expiry;
       },
       projects() {
         assertOpen();
-        const rows = db.query(`${live(false)} SELECT DISTINCT project FROM retained WHERE retention_rank <= ? AND status = 'pending' AND kind IN (SELECT value FROM json_each(?)) ORDER BY project`)
-          .all(now - CANDIDATE_RETENTION.ageMs, now - CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_RETENTION.count, JSON.stringify(KINDS)) as { project: string }[];
+        const rows = db.query(`${live(false)} SELECT DISTINCT project FROM retained WHERE ${RETAINED_SQL} AND status = 'pending' AND kind IN (SELECT value FROM json_each(?)) ORDER BY project`)
+          .all(...cutoffs, timing.count, JSON.stringify(KINDS)) as { project: string }[];
         if (rows.some(row => !text(row.project, 400))) throw new Error("pending candidate project unavailable");
         return rows.map(row => row.project);
       },
@@ -250,8 +279,8 @@ export function withPendingCandidates<T>(memoryDir: string, run: (reader: Pendin
         assertOpen();
         if (!Array.isArray(projects) || projects.some(project => !text(project, 400))) throw new Error("invalid candidate project scope");
         if (!projects.length) return [];
-        const rows = db.query(`${live(true)} SELECT * FROM retained WHERE retention_rank <= ? AND status = 'pending' AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, candidate_rowid DESC LIMIT ?`)
-          .all(JSON.stringify([...new Set(projects)]), now - CANDIDATE_RETENTION.ageMs, now - CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_RETENTION.count, JSON.stringify(KINDS), CANDIDATE_RETENTION.count) as (CandidateRow & { project: string })[];
+        const rows = db.query(`${live(true)} SELECT * FROM retained WHERE ${RETAINED_SQL} AND status = 'pending' AND kind IN (SELECT value FROM json_each(?)) ORDER BY at DESC, candidate_rowid DESC LIMIT ?`)
+          .all(JSON.stringify([...new Set(projects)]), ...cutoffs, timing.count, JSON.stringify(KINDS), LIST_LIMIT) as (CandidateRow & { project: string })[];
         return rows.flatMap(row => {
           const candidate = decodeCandidate(row, () => {});
           if (candidate && candidate.input.project !== row.project) throw new Error("candidate project binding mismatch");
@@ -294,6 +323,7 @@ export class CandidateStore {
     if (options.memoryDir !== undefined && options.home !== undefined) throw new Error("choose a home or an exact memory directory");
     this.dir = options.memoryDir ?? (options.home === undefined ? memoryHome() : join(options.home, "memory"));
     assertFormatFloor(this.dir, "candidates");
+    const timing = this.lifecycle();
     this.now = options.now ?? Date.now;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
     this.path = join(this.dir, "candidates.db");
@@ -316,7 +346,7 @@ export class CandidateStore {
       if (!withReadWait(this.db, () => hasColumn(this.db, "origin"), deadline)) immediate(this.db, () => { if (!hasColumn(this.db, "origin")) this.db.run("ALTER TABLE candidates ADD COLUMN origin TEXT"); }, deadline);
       run("CREATE TABLE IF NOT EXISTS consolidation_reviews (id TEXT PRIMARY KEY, project TEXT NOT NULL, status TEXT NOT NULL, note_id TEXT)");
       run("CREATE TABLE IF NOT EXISTS counters (id TEXT PRIMARY KEY, project TEXT NOT NULL, payload TEXT NOT NULL, at INTEGER NOT NULL, rendered INTEGER, delivered INTEGER, cited INTEGER)");
-      this.prune(deadline);
+      this.prune(timing, deadline);
     } catch (error) { this.db.close(); throw error; }
   }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */
@@ -337,16 +367,18 @@ export class CandidateStore {
       ON CONFLICT(id) DO UPDATE SET status = excluded.status, note_id = excluded.note_id
       WHERE consolidation_reviews.status IS NOT excluded.status OR consolidation_reviews.note_id IS NOT excluded.note_id`);
   }
-  private prune(deadline = readDeadline()): void {
+  // MCP keeps this store open. Read once for each operation, sharing the snapshot across both prunes.
+  private lifecycle(): Timing { return candidateLifecycle(readSettingValues(this.dir)); }
+  private prune(timing = this.lifecycle(), deadline = readDeadline()): void {
     immediate(this.db, () => {
       const now = this.now();
       this.retainConsolidationReviews();
       // Candidates (AC4, no candidate expires unshown): by age only a decided one, or a pending one that was shown and has had its grace period, goes. By count three tiers decide who is
-      // kept: unshown pending first, then shown pending, then decided, so a cap eviction takes decided rows before a shown one (which is owed its grace) and shown ones before an unseen one.
-      this.db.query(`DELETE FROM candidates WHERE ${CANDIDATE_EXPIRED_SQL}`).run(now - CANDIDATE_RETENTION.ageMs, now - CANDIDATE_SHOWN_GRACE_MS);
-      this.db.query(`DELETE FROM candidates WHERE rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(CANDIDATE_RETENTION.count);
-      this.db.query("DELETE FROM counters WHERE at <= ?").run(now - COUNTER_RETENTION.ageMs);
-      this.db.query("DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY at DESC, rowid DESC) AS rank FROM counters) WHERE rank > ?)").run(COUNTER_RETENTION.count);
+      // kept: unshown pending first, then shown pending, then decided, so a cap eviction takes decided rows before a shown one (which is owed its grace) and unshown rows are never evicted, even after lowering the count.
+      this.db.query(`DELETE FROM candidates WHERE ${CANDIDATE_EXPIRED_SQL}`).run(now - timing.decidedMs, now - timing.ageMs, now - timing.graceMs);
+      this.db.query(`DELETE FROM candidates WHERE NOT (${PROTECTED_SQL}) AND rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(timing.count);
+      this.db.query("DELETE FROM counters WHERE at <= ?").run(now - timing.counterMs);
+      this.db.query(`DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ${COUNTER_RANK} AS rank FROM counters) WHERE rank > ?)`).run(timing.counterCount);
     }, deadline);
   }
   /** #199: rows of a kind this version does not know (a newer writer's) are skipped and counted here, never thrown. */
@@ -364,12 +396,13 @@ export class CandidateStore {
     if (origin && screen && screen(origin) !== true) throw new Error("candidate origin refused by the configured privacy policy; remove the declined id or review the current policy");
     // Prune, count, insert and prune again are ONE immediate transaction: concurrent proposers (several agents) cannot all pass the count and then let the cap evict an unseen candidate.
     return this.db.transaction((): string => {
-      this.prune();
+      const timing = this.lifecycle();
+      this.prune(timing);
       if (input.kind === "consolidation" && this.reviewedConsolidation(id, input.project)) return id;
       // AC4: a new candidate never pushes an unshown one out. With the cap's worth waiting the person has to review first, and the refusal says so (a named error an MCP tool can map).
       const waiting = (this.db.query("SELECT COUNT(*) AS n FROM candidates WHERE project = ? AND status IN ('pending', 'accepting') AND shown_at IS NULL").get(input.project) as { n: number }).n;
       const known = this.db.query("SELECT 1 FROM candidates WHERE id = ?").get(id);
-      if (!known && waiting >= CANDIDATE_RETENTION.count) throw new CandidateQueueFull(waiting);
+      if (!known && waiting >= timing.count) throw new CandidateQueueFull(waiting);
       if (!known && input.kind === "consolidation") {
         const allocated = this.db.query(`SELECT (SELECT count(*) FROM consolidation_reviews WHERE project = ?) +
           (SELECT count(*) FROM candidates c WHERE project = ? AND kind = 'consolidation' AND status IN ('pending', 'accepting')
@@ -380,7 +413,7 @@ export class CandidateStore {
       }
       // A re-proposal of the same content keeps its first origin: the id is content-addressed, and the first proposer is the one to re-check.
       this.db.query("INSERT OR IGNORE INTO candidates (id, project, kind, payload, at, status, origin) VALUES (?, ?, ?, ?, ?, 'pending', ?)").run(id, input.project, input.kind, payload, this.now(), JSON.stringify(origin ?? {}));
-      this.prune();
+      this.prune(timing);
       return id;
     }).immediate();
   }
@@ -401,8 +434,8 @@ export class CandidateStore {
   list(filter: CandidateFilter): Candidate[] {
     assertNoPendingPurge(this.dir);
     if (!text(filter.project, 400) || filter.status !== undefined && !["pending", "accepting", "accepted", "rejected", "all"].includes(filter.status) || filter.kind !== undefined && !KINDS.includes(filter.kind)) throw new Error("invalid candidate filter");
-    const limit = filter.limit ?? CANDIDATE_RETENTION.count;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > CANDIDATE_RETENTION.count) throw new Error("candidate limit must be 1..500");
+    const limit = filter.limit ?? LIST_LIMIT;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > LIST_LIMIT) throw new Error("candidate limit must be 1..500");
     this.prune();
     const where = ["project IN (SELECT value FROM json_each(?))"], bind: (string | number)[] = [this.scope(filter.project)];
     if (filter.status === undefined) where.push("status IN ('pending', 'accepting')"); else if (filter.status !== "all") { where.push("status = ?"); bind.push(filter.status); }
@@ -417,11 +450,12 @@ export class CandidateStore {
     assertNoPendingPurge(this.dir);
     publicOnly(verdict); const normalized = counterKey(key);
     for (const value of [values.rendered, values.delivered, values.cited]) if (value !== undefined && value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new Error("counter values must be nonnegative integers or unknown");
-    this.prune(); const id = hash({ schema: "agent-mem.counter/v1", key: normalized });
+    const timing = this.lifecycle();
+    this.prune(timing); const id = hash({ schema: "agent-mem.counter/v1", key: normalized });
     this.db.query(`INSERT INTO counters (id, project, payload, at, rendered, delivered, cited) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET rendered = coalesce(excluded.rendered, counters.rendered), delivered = coalesce(excluded.delivered, counters.delivered), cited = coalesce(excluded.cited, counters.cited)`)
       .run(id, normalized.project, canonical(normalized), this.now(), values.rendered ?? null, values.delivered ?? null, values.cited ?? null);
-    this.prune(); return id;
+    this.prune(timing); return id;
   }
   counters(project: string, entry?: string): Counter[] {
     assertNoPendingPurge(this.dir);

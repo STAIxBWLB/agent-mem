@@ -8,7 +8,7 @@
  * authored window) counts as unset for capture, as an oversized capture config already does on the hook path.
  */
 import { join } from "node:path";
-import { MemoryConfigError, readPlain } from "./config.ts";
+import { type AmemConfig, MemoryConfigError, readPlain } from "./config.ts";
 
 /** Built-in tool window (#1104). */
 export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
@@ -61,8 +61,13 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "capture.cap_mb": { min: 1, max: 1048576, integer: true },
   "capture.age_out_notice_days": { min: 1, max: 365, integer: true },
   "candidates.age_days": { min: 1, max: 3650, integer: true },
+  "candidates.shown_grace_days": { min: 1, max: 3650, integer: true },
+  "review.recheck_days": { min: 1, max: 36500, integer: true },
+  "review.unused_days": { min: 1, max: 90, integer: true },
+  "review.unused_rendered": { min: 1, max: 1000000, integer: true },
+  "review_import.decided_days": { min: 1, max: 3650, integer: true },
   "candidates.due_days": { min: 1, max: 3650, integer: true },
-  "candidates.retention_count": { min: 1, max: 100000, integer: true },
+  "candidates.retention_count": { min: 1, max: 500, integer: true },
   "candidates.retention_days": { min: 1, max: 3650, integer: true },
   "counters.retention_count": { min: 1, max: 1000000, integer: true },
   "counters.retention_days": { min: 1, max: 3650, integer: true },
@@ -147,12 +152,53 @@ export function validateSettingsObject(raw: unknown, file: string, allowed?: (ke
   return out;
 }
 
+const DAY = 86400_000;
+export const CANDIDATE_AGE_MS = 30 * DAY;
+export const CANDIDATE_SHOWN_GRACE_MS = 7 * DAY;
+export const CANDIDATE_DUE_MS = 7 * DAY;
+export const CANDIDATE_RETENTION = { count: 500, ageMs: 30 * DAY } as const;
+export const COUNTER_RETENTION = { count: 10_000, ageMs: 90 * DAY } as const;
+export const REVIEW_DEFAULTS = { recheck_days: 30, unused_rendered: 20, unused_days: 30 } as const;
+export const REVIEW_IMPORT_DECIDED_DAYS = 30;
+export const DECAY_DEFAULT_DAYS = 90;
+
+export function candidateLifecycle(values: ReadonlyMap<string, number>) {
+  const days = (key: string, builtInMs: number) => (values.get(key) ?? builtInMs / DAY) * DAY;
+  return {
+    ageMs: days("candidates.age_days", CANDIDATE_AGE_MS),
+    graceMs: days("candidates.shown_grace_days", CANDIDATE_SHOWN_GRACE_MS),
+    dueMs: days("candidates.due_days", CANDIDATE_DUE_MS),
+    decidedMs: days("candidates.retention_days", CANDIDATE_RETENTION.ageMs),
+    count: values.get("candidates.retention_count") ?? CANDIDATE_RETENTION.count,
+    counterMs: days("counters.retention_days", COUNTER_RETENTION.ageMs),
+    counterCount: values.get("counters.retention_count") ?? COUNTER_RETENTION.count,
+  };
+}
+
+/** Explicit legacy review fields override machine settings, one field at a time. */
+export function reviewSettings(base: string, legacy: AmemConfig["review"]) {
+  const values = readSettingValues(base);
+  return {
+    recheck_days: legacy?.recheck_days ?? values.get("review.recheck_days") ?? REVIEW_DEFAULTS.recheck_days,
+    unused_days: legacy?.unused_days ?? values.get("review.unused_days") ?? REVIEW_DEFAULTS.unused_days,
+    unused_rendered: legacy?.unused_rendered ?? values.get("review.unused_rendered") ?? REVIEW_DEFAULTS.unused_rendered,
+  };
+}
+
+export const decidedReviewDays = (base: string) => readSettingValues(base).get("review_import.decided_days") ?? REVIEW_IMPORT_DECIDED_DAYS;
+export const decayDays = (base: string) => readSettingValues(base).get("decay.days") ?? DECAY_DEFAULT_DAYS;
+
+export function authoredFloorDays(settings: CaptureSettings): number {
+  return (settings.candidateAgeDays ?? CANDIDATE_AGE_MS / DAY) + (settings.shownGraceDays ?? CANDIDATE_SHOWN_GRACE_MS / DAY);
+}
+
 /**
  * Built-ins the relations need, as literals so this hook-path module stays dependency-free (#809 ruling). settings.test.ts
  * (capture-windows.test.ts) checks each against the registry default, so a changed constant fails a test instead of drifting.
  */
 export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
-  "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": 30, "candidates.due_days": 7,
+  "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
+  "candidates.due_days": CANDIDATE_DUE_MS / DAY,
   "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
@@ -167,11 +213,13 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
   const named = (...keys: string[]) => keys.some(key => values.has(key));
   if (named("capture.tool_retention_days", "capture.retention_days") && v("capture.tool_retention_days") > v("capture.retention_days"))
     fail(file, `capture.tool_retention_days (${v("capture.tool_retention_days")}) must be at most capture.retention_days (${v("capture.retention_days")})`);
-  // D3: the authored floor is derived from the candidate lifecycle (age plus due window, 37 days built in), so no candidate
+  if (named("candidates.age_days", "candidates.due_days") && v("candidates.due_days") >= v("candidates.age_days"))
+    fail(file, `candidates.due_days (${v("candidates.due_days")}) must be shorter than candidates.age_days (${v("candidates.age_days")})`);
+  // D3: the authored floor is derived from the candidate lifecycle (age plus shown grace, 37 days built in), so no candidate
   // can outlive the capture rows it quotes before it has been shown (AC4).
-  const floor = v("candidates.age_days") + v("candidates.due_days");
-  if (named("capture.retention_days", "candidates.age_days", "candidates.due_days") && v("capture.retention_days") < floor)
-    fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.due_days (${floor})`);
+  const floor = v("candidates.age_days") + v("candidates.shown_grace_days");
+  if (named("capture.retention_days", "candidates.age_days", "candidates.shown_grace_days") && v("capture.retention_days") < floor)
+    fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
   if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
     fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
   const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
@@ -179,18 +227,25 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
     fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
 }
 
+/** Every value the settings file sets, validated as `loadSettings` does; empty without a file. Throws MemoryConfigError. */
+export function readSettingValues(base: string): Map<string, number> {
+  const path = join(base, "settings.json"), raw = readPlain(path, path);
+  if (raw === undefined) return new Map();
+  const values = validateSettingsObject(raw, path);
+  checkRelations(values, path);
+  return values;
+}
 /**
  * The capture keys of the settings file; `{}` when the file is missing or when `loadSettings` would refuse it (an unknown key,
  * a value out of range or a broken relation anywhere in the file). Never throws.
  */
 export function readCaptureSettings(base: string): CaptureSettings {
   let values: Map<string, number>;
-  try {
-    const path = join(base, "settings.json"), raw = readPlain(path, path);
-    if (raw === undefined) return {};
-    values = validateSettingsObject(raw, path);
-    checkRelations(values, path);
-  } catch { return {}; }
+  try { values = readSettingValues(base); } catch { return {}; }
+  return captureSettingsFrom(values);
+}
+
+export function captureSettingsFrom(values: ReadonlyMap<string, number>): CaptureSettings {
   const out: CaptureSettings = {};
   const fields = [
     ["capture.tool_retention_days", "toolRetentionDays"], ["capture.retention_days", "retentionDays"], ["capture.cap_mb", "capMb"],
