@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { DRAIN_CAPTURE_TOOL_ROWS } from "../src/memory/capture-internal.ts";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
 import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, shardWindowDays, CAPTURE_MAX_WINDOW_DAYS, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
@@ -499,7 +499,8 @@ test("MCP never pairs a config replaced during the store's open with the windows
     let swapped = false;
     const spy = spyOn(fs, "readFileSync").mockImplementation(((path: fs.PathOrFileDescriptor, options?: unknown) => {
       const value = (originalReadFileSync as (p: fs.PathOrFileDescriptor, o?: unknown) => string | Buffer)(path, options);
-      if (path === file && !swapped) { swapped = true; originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 7 }) + "\n"); }
+      if (String(path).endsWith(`${sep}memory${sep}capture-config.json`) && !swapped) {   // realpath-insensitive (/var vs /private/var)
+        swapped = true; originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 7 }) + "\n"); }
       return value;
     }) as typeof fs.readFileSync);
     originalWriteFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 30, pad: 1 }) + "\n");   // a change forces the reopen
