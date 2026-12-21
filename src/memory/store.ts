@@ -42,7 +42,7 @@ import { recordBriefPublicationFailure } from "./metrics.ts";
 import { groupByTask, taskGroupKey } from "./task-group.ts";
 import { foldLiveState } from "./live-state.ts";
 import { NOTE_EXPIRY } from "./note-expiry.ts";
-import { GOAL_LEASE, goalLeaseMs } from "./goal-lease-settings.ts";
+import { goalLeaseMs } from "./goal-lease-settings.ts";
 import { boundWal, closeWal, truncateWal } from "./sqlite-wal.ts";
 import { bindStoreProjectScope, projectScopeMatches } from "./store-project-scope.ts";
 
@@ -102,7 +102,7 @@ export interface GoalEntry {
 export type Entry = NoteEntry | OpEntry | GoalEntry;
 export const GOAL_STATES = ["open", "active", "blocked", "done", "dropped"] as const;
 export type GoalState = (typeof GOAL_STATES)[number];
-export const DEFAULT_LEASE_MS: number = GOAL_LEASE.defaultMs;
+export { DEFAULT_LEASE_MS } from "./goal-lease-settings.ts";
 export const SUGGESTED = ["contradicts", "same_topic"] as const;
 export type Suggested = (typeof SUGGESTED)[number];
 export interface Suggestion { id: string; at: string; from: string; to: string; rel: Suggested; status: "suggested" | "confirmed" | "rejected" }

@@ -5,7 +5,7 @@
  */
 import { MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
 import { NOTE_EXPIRY } from "./note-expiry.ts";
-import { GOAL_LEASE } from "./goal-lease-settings.ts";
+import { DEFAULT_LEASE_MS, GOAL_LEASE } from "./goal-lease-settings.ts";
 import { CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
 import { CAPTURE_AGE_OUT_NOTICE_DAYS, CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SETTING_RANGES as CR } from "./settings-file.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
@@ -88,7 +88,7 @@ export const SETTINGS: readonly SettingDef[] = [
   a("import.claude_mem_limit", "cli", "count", CLI_DEFAULTS["import.claude_mem_limit"], 1, Number.MAX_SAFE_INTEGER, ["settings-registry.ts:CLI_DEFAULTS"]),
   a("project.export_page_limit", "cli", "count", CLI_DEFAULTS["project.export_page_limit"], 1, READ_ONLY_PROJECT_EXPORT_MAX_ROWS, ["settings-registry.ts:CLI_DEFAULTS"]),
   // Note lifecycle. TTL and UNSETTLED stay fixed (D2 fallback, #806): see GROUP_C.
-  a(GOAL_LEASE.key, "note-lifecycle", "ms", GOAL_LEASE.defaultMs, GOAL_LEASE.min, GOAL_LEASE.max, []),
+  a(GOAL_LEASE.key, "note-lifecycle", "ms", DEFAULT_LEASE_MS, GOAL_LEASE.min, GOAL_LEASE.max, ["goal-lease-settings.ts:DEFAULT_LEASE_MS"]),
   // Capture windows (#1104). Precedence: shard config.json > home capture-config.json > amem.config.json capture.* > settings file.
   a("capture.tool_retention_days", "capture-windows", "days", CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CR["capture.tool_retention_days"].min, CR["capture.tool_retention_days"].max,
     ["settings-file.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS"]),

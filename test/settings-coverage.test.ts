@@ -12,9 +12,6 @@ const ALLOWED: readonly string[] = [
   "hook-spool.ts:CAPTURE_MAX_EXCERPT",
   "hooks.ts:HANDLER_MS",
   "hooks.ts:HOOK_CONTEXT_BYTES",
-  "index.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
-  "index.ts:CANDIDATE_RETENTION",
-  "index.ts:COUNTER_RETENTION",
   "mcp-memory.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
   "mcp-memory.ts:READ_BUDGET_MS",
   "memory/candidate-pending.ts:CANDIDATE_AGE_MS",
@@ -84,7 +81,7 @@ function sources(dir: string, out: string[] = []): string[] {
   return out;
 }
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
-const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts"]);
+const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {
