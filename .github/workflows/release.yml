@@ -78,6 +78,8 @@ jobs:
         run: npx -y npm@11.20.0 pkg fix && git diff --exit-code package.json
       - run: bun x tsc --noEmit
       - run: bun scripts/check-boundary.ts
+      - run: bun scripts/check-compiled-paths.ts
+      - run: bun check --aot src/cli-entry.ts
       - run: bun scripts/readme-facts.ts
       - name: Documentation stamps are fresh
         run: bun run check:docs --require-fresh

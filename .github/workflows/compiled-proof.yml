@@ -6,9 +6,13 @@ on:
       - .github/workflows/compiled-proof.yml
       - scripts/measure-compiled-mcp.ts
       - scripts/build-amem-executable.ts
+      - scripts/check-compiled-paths.ts
       - scripts/package-amem-executable.sh
       - src/cli-entry.ts
+      - src/cli.ts
       - src/compiled-build.ts
+      - 'src/setup*.ts'
+      - 'src/memory/formats*.ts'
 permissions:
   contents: read
 concurrency:

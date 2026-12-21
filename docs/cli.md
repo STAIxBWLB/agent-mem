@@ -4,7 +4,12 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 ## Release executable
 
-The macOS arm64 and Linux x64 release archives include a standalone `amem` executable for the CLI and MCP server. Move it to a directory on your PATH and run `amem --version`. `amem setup <client> --apply` registers the executable's absolute path for MCP. If you move it again, rerun setup. For hook, skills and console registration, use `bun <root>/bin/amem.js setup <client>` from the npm install.
+The macOS arm64 and Linux x64 release archives include a standalone `amem` executable for the CLI and MCP server. Move it to a directory on your PATH and run `amem --version`.
+
+1. If you use hooks or skills, run `bun <root>/bin/amem.js setup <client> --apply` from the npm installation first.
+2. Run `amem setup <client> --apply` using the release executable. It registers its absolute path for MCP and keeps the hooks and skills already installed. For MCP alone, use this step. Repeat it after moving the executable or applying npm setup again, since npm setup registers the Bun entry for MCP.
+
+For console registration, run `bun <root>/bin/amem.js setup console --apply` separately.
 
 The executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers. A format-floor raise through the npm entry refuses if a running `amem` executable has no installed writer evidence. Close the executable and preview the raise again.
 
