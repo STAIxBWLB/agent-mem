@@ -282,6 +282,13 @@ test("#1138 setup all still previews every host, and a changed plan cannot slip 
   expect(plan.actions.length).toBe(SETUP_TARGETS.length - 1);
   const text = await withCompiled(f.executable, () => runSetup("all", "preview", f.options));
   expect(text).toContain("1 not checked"); expect(text).toContain(`${plan.actions.length - 1} to change`);
+  // `all --apply` would refuse here, so the preview names each other client's own command instead.
+  const next = text.replace(/\s+/g, " ");
+  expect(next).not.toContain("amem setup all --apply"); expect(next).not.toContain("amem setup kimi --apply");
+  for (const action of plan.actions) if (action.target !== "kimi") expect(next).toContain(`amem setup ${action.target} --apply`);
+  const refused = await message(() => withCompiled(f.executable, () => runSetup("all", "apply", f.options)));
+  expect(refused).toContain("amem setup <client> --apply");
+  expect(await message(() => withCompiled(f.executable, () => runSetup("kimi", "apply", f.options)))).not.toContain("<client>");
   // Planned while the host had no MCP record; the shim appears before apply.
   const g = fixture(), stale = await withCompiled(g.executable, () => planSetup("kimi", "apply", g.options));
   suiteHost(g, ["kimi"]); const before = tree(g.root);

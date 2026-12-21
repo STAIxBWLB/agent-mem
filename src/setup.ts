@@ -387,7 +387,7 @@ function refuseUncheckedSuite(c: ReturnType<typeof context>, targets: readonly S
   });
   if (hosts.length) {
     // refusal-by-design: world-action Only the npm entry can install hooks; the message names its command for each host.
-    throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}`);
+    throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}${targets.length > 1 ? ". Set up any other client on its own with amem setup <client> --apply" : ""}`);
   }
 }
 
@@ -1187,7 +1187,14 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
   if (!result && plan.mode === "preview" && actionable) {
     if (plan.root && /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(plan.root.path)) {
       warningCount++; report.bullet("warn", "The install root contains control characters; inspect it with --json before rerunning setup.");
-    } else report.next(`amem setup ${plan.targets.length === 1 ? plan.targets[0] : "all"} --apply${plan.actions.some(action => action.state.includes("apply needs --adopt-current")) ? " --adopt-current" : ""}${plan.root ? ` --root ${quote(plan.root.path)}` : ""}`);
+    } else {
+      const apply = (target: string, actions: SetupPlan["actions"]) => report.next(`amem setup ${target} --apply${actions.some(action => action.state.includes("apply needs --adopt-current")) ? " --adopt-current" : ""}${plan.root ? ` --root ${quote(plan.root.path)}` : ""}`);
+      // `all --apply` refuses while a host's hooks cannot be checked, so name each client that this executable can set up.
+      if (plan.targets.length > 1 && counts.notChecked) {
+        for (const action of plan.actions) if (action.available && action.suiteManaged?.hooksChecked !== false && (changed.has(action.target)
+          || skills.some(row => row.target === action.target && row.report?.actions.some(item => ["install", "replace", "remove"].includes(item.change))))) apply(action.target, [action]);
+      } else apply(plan.targets.length === 1 ? plan.targets[0]! : "all", plan.actions);
+    }
   }
   const outcomes = plan.mode === "undo" ? `${counts.restored} restored, ${counts.nothing} nothing to restore`
     : result ? `${counts.applied} applied, ${counts.unchanged} unchanged, ${counts.skipped} skipped`
