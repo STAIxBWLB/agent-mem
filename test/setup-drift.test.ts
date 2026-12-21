@@ -535,3 +535,11 @@ test("an unresolved suite shim is unavailable and keeps its ownership", () => {
     expect.objectContaining({ entry: "mcpServers.amem", kind: "unavailable", reason: expect.stringContaining("agent-suite manages MCP") }),
   ] });
 });
+
+test("#1138 a suite shim with missing hooks is never reported as healthy, with or without a receipt", async () => {
+  const { f, config } = suiteFixture();
+  put(config.settingsPath, json({ hooks: {} }));
+  expect(inspect(f).status).toBe("attention"); expect((await suiteDoctor(f)).sections.setup?.status).toBe("attention");
+  rmSync(join(f.memory, "setup", "claude.json"));
+  expect(inspect(f)).toMatchObject({ status: "skipped", checked: 0 }); expect((await suiteDoctor(f)).sections.setup?.status).toBe("skipped");
+});

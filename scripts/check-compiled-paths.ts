@@ -11,7 +11,7 @@ const installedPaths: Record<string, [string, number, string][]> = {
   ],
   "hooks.ts": [["./session-brief-worker.ts", 1, "npm hook worker only"]],
   "mcp.ts": [["../skills/", 1, "embedded assets"]],
-  "setup.ts": [["../bin/amem.js", 1, "npm setup entry"], ["..", 2, "npm setup writer evidence"]],
+  "setup.ts": [["../bin/amem.js", 1, "npm setup entry"], ["..", 3, "npm setup writer evidence, and a build-time version with an npm fallback"]],
   "setup-drift.ts": [["..", 1, "package version display"]],
   "setup-console.ts": [["./ui/plugin.ts", 1, "npm console registration"]],
   "setup-hook-runtime.ts": [["./hook-spool.ts", 1, "local hook build"], ["./memory/capture.ts", 1, "local hook build"]],

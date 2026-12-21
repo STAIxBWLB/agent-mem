@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,7 +10,7 @@ import { realPath } from "../src/memory/platform.ts";
 import { readSetupDrift } from "../src/setup-drift.ts";
 import { compiledMcpLauncher, mcpLauncher, mcpRecord, putMcpRecord, type ConfigImage } from "../src/setup-owned.ts";
 import { resolveSetupPaths } from "../src/setup-paths.ts";
-import { planSetup, runSetup, SETUP_TARGETS, type SetupContext, type SetupTarget } from "../src/setup.ts";
+import { applySetup, planSetup, runSetup, SETUP_TARGETS, type SetupContext, type SetupTarget } from "../src/setup.ts";
 
 const roots: string[] = [];
 const bun = process.execPath;
@@ -215,4 +215,95 @@ test("#1113 compiled CLI refuses npm-only setup and format writes before dispatc
   });
   expect(existsSync(join(f.memory, "setup"))).toBe(false);
   expect(existsSync(join(f.memory, "formats.json"))).toBe(false);
+});
+
+/** An agent-suite store under a path with a space and a single quote, whose shim is the host's MCP record; no hooks, no receipt. */
+function suiteHost(f: ReturnType<typeof fixture>, targets: SetupTarget[]) {
+  const store = join(f.root, "it's a suite"), launcher = join(store, "bin", "asuite"), pkgs = join(store, "pkgs", "amem");
+  put(join(store, "bin", ".asuite-launcher"), "#!/bin/sh\nexit 99\n", 0o700);
+  symlinkSync(".asuite-launcher", launcher);
+  const install = join(pkgs, "0.65.0", "node_modules", "@staix", "agent-mem"), entry = join(install, "bin", "amem.js");
+  put(join(install, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: "0.65.0" }));
+  put(entry, "console.log(JSON.stringify(process.argv.slice(2)));\n");
+  symlinkSync("0.65.0", join(pkgs, "current"));
+  for (const target of targets) put(f.files[target][0]!, JSON.stringify({ mcpServers: { amem: { command: launcher, args: ["mcp-shim", "amem"] } } }));
+  return { entry, unresolve: () => rmSync(join(pkgs, "current")) };
+}
+/** Every path under the root with its bytes, so a refused apply is shown to leave nothing behind. */
+function tree(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap(item => { const path = join(dir, item.name);
+    return item.isDirectory() ? [path, ...tree(path)] : [`${path} ${item.isFile() ? readFileSync(path).toString("base64") : "link"}`]; }).sort();
+}
+const NOT_CHECKED = "hooks not checked by this executable (agent-suite manages MCP and skills)";
+const message = async (run: () => Promise<unknown>): Promise<string> => { try { await run(); } catch (error) { return (error as Error).message; } throw Error("expected a refusal"); };
+
+test("#1138 an executable behind a suite shim reports hooks as not checked and prints a command that runs", async () => {
+  const f = fixture(), suite = suiteHost(f, ["kimi"]);
+  const run = (options: object = {}) => withCompiled(f.executable, () => runSetup("kimi", "preview", { ...f.options, ...options }));
+  const text = await run(), plan = JSON.parse(await run({ json: true })), action = plan.actions[0];
+  expect(action).toMatchObject({ state: NOT_CHECKED, hooks: [], mcpChange: "unchanged", suiteManaged: { hooksCurrent: false, hooksChecked: false } });
+  const command = action.suiteManaged.next as string;
+  expect(command).toEndWith("setup kimi --json");
+  expect(text).toContain(NOT_CHECKED); expect(text).toContain("1 not checked");
+  expect(text).toContain(command.replace(" --json", ""));
+  for (const output of [text, JSON.stringify(plan)]) {
+    expect(output).not.toContain("<root>"); expect(output).not.toContain("0 to change"); expect(output).not.toMatch(/\bcurrent \(agent-suite/);
+  }
+  // The printed command survives the space and the single quote in the store's path.
+  const shell = Bun.spawnSync(["/bin/sh", "-c", command], { env: { PATH: `${dirname(bun)}:/usr/bin:/bin` } });
+  expect(shell.stderr.toString()).toBe(""); expect(JSON.parse(shell.stdout.toString())).toEqual(["setup", "kimi", "--json"]);
+  expect(command).toContain(suite.entry.replaceAll("'", "'\\''"));
+});
+
+test("#1138 an unresolved suite install names the package and version instead of a placeholder", async () => {
+  const f = fixture(); suiteHost(f, ["kimi"]).unresolve();
+  const version = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
+  const text = await withCompiled(f.executable, () => runSetup("kimi", "preview", f.options));
+  expect(text.replace(/\s+/g, " ")).toContain(`@staix/agent-mem@${version}`); expect(text).toContain(NOT_CHECKED);
+  expect(text).not.toContain("<root>"); expect(text).not.toContain("0 to change");
+  const refusal = await message(() => withCompiled(f.executable, () => runSetup("kimi", "apply", f.options)));
+  expect(refusal).toContain(`@staix/agent-mem@${version}`); expect(refusal).toContain("setup kimi --apply"); expect(refusal).not.toContain("<root>");
+});
+
+test.each(["kimi", "all"])("#1138 setup %s --apply refuses before any write when a suite-managed host's hooks cannot be checked", async target => {
+  const f = fixture(), suite = suiteHost(f, ["kimi", "claude"]), before = tree(f.root);
+  const refusal = await message(() => withCompiled(f.executable, () => runSetup(target, "apply", f.options)));
+  expect(refusal).toContain("nothing was changed");
+  for (const host of target === "all" ? ["kimi", "claude"] : ["kimi"])
+    expect(refusal).toContain(`${host}: bun '${suite.entry.replaceAll("'", "'\\''")}' setup ${host} --apply`);
+  expect(refusal).not.toContain("codex: ");
+  expect(tree(f.root)).toEqual(before); expect(existsSync(join(f.memory, "setup"))).toBe(false);
+});
+
+test("#1138 setup all still previews every host, and a changed plan cannot slip past the refusal", async () => {
+  const f = fixture(); suiteHost(f, ["kimi"]);
+  const plan = await withCompiled(f.executable, () => planSetup("all", "apply", f.options));
+  expect(plan.actions.map(action => [action.target, action.state === NOT_CHECKED]).filter(row => row[1])).toEqual([["kimi", true]]);
+  expect(plan.actions.length).toBe(SETUP_TARGETS.length - 1);
+  const text = await withCompiled(f.executable, () => runSetup("all", "preview", f.options));
+  expect(text).toContain("1 not checked"); expect(text).toContain(`${plan.actions.length - 1} to change`);
+  // `all --apply` would refuse here, so the preview names each other client's own command instead.
+  const next = text.replace(/\s+/g, " ");
+  expect(next).not.toContain("amem setup all --apply"); expect(next).not.toContain("amem setup kimi --apply");
+  for (const action of plan.actions) if (action.target !== "kimi") expect(next).toContain(`amem setup ${action.target} --apply`);
+  const refused = await message(() => withCompiled(f.executable, () => runSetup("all", "apply", f.options)));
+  expect(refused).toContain("amem setup <client> --apply");
+  expect(await message(() => withCompiled(f.executable, () => runSetup("kimi", "apply", f.options)))).not.toContain("<client>");
+  // Planned while the host had no MCP record; the shim appears before apply.
+  const g = fixture(), stale = await withCompiled(g.executable, () => planSetup("kimi", "apply", g.options));
+  suiteHost(g, ["kimi"]); const before = tree(g.root);
+  expect(await message(() => withCompiled(g.executable, async () => applySetup(stale, g.options)))).toContain("nothing was changed");
+  expect(tree(g.root)).toEqual(before);
+  const undo = await withCompiled(f.executable, () => planSetup("kimi", "undo", f.options));
+  expect(undo.actions[0]).toMatchObject({ state: "agent-suite manages MCP and skills", suiteManaged: { hooksCurrent: true } });
+});
+
+test.each(["kimi", "all"])("#1138 a marked session sees a fixed cause for setup %s --apply without a path or a partial-change claim", async target => {
+  const f = fixture(); suiteHost(f, ["kimi"]);
+  put(join(f.bin, "kimi"), "#!/bin/sh\nexit 99\n", 0o700);
+  const before = tree(f.root);
+  const refusal = await message(() => withCompiled(f.executable, () => runCli(["setup", target, "--apply"], { cwd: f.cwd, env: { ...f.env, PATH: f.bin, AGENTHUB_PEER_ID: "codex" }, stdinTTY: false })));
+  expect(refusal).toContain("cause: setup_hooks_unchecked"); expect(refusal).toContain(`amem setup ${target} --json`);
+  expect(refusal).not.toContain(f.root); expect(refusal).not.toContain("may already be applied");
+  expect(tree(f.root)).toEqual(before);
 });

@@ -2,6 +2,7 @@ import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRunti
 import { compiledBuild } from "./compiled-build.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
+import { compiledPackageVersion } from "./memory/formats.ts";
 import { resolveSuiteWriterRoot } from "./setup-suite-writer-root.ts";
 import { isAdmittedPlacementWriter, isAdmittedSuitePlacementWriter } from "./sync-placement-writer-context.ts";
 import { installSkills, skillRoot, type SkillInstallReport } from "./skills-install.ts";
@@ -65,7 +66,7 @@ export type SetupSkillResult = { target: SetupTarget; report?: SkillInstallRepor
 export interface SetupPlan {
   skills?: SetupSkillResult[];
   targets: SetupTarget[]; mode: "preview" | "apply" | "undo"; root?: InstallRoot;
-  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string; suiteManaged?: { hooksCurrent: boolean; receiptUpdate?: true } }[];
+  actions: { target: SetupTarget; version?: ClientVersion; files: string[]; receipt: string; cwd?: string; registration: string[] | null; lifecycle: string; available: boolean; hooks: PlannedHook[]; removes?: { file: string; event: string; command: string }[]; mcpChange: "add" | "replace" | "restore" | "unchanged"; commands: string[][]; state: string; suiteManaged?: { hooksCurrent: boolean; receiptUpdate?: true; /** #1138: set when this executable could not check hooks; `next` is the npm call that can. */ hooksChecked?: false; next?: string } }[];
   notes: string[];
   /** #551, additive: the placement-inventory warning, repeated on the apply receipt so `--apply` shows it too. */
   placementWriter?: string;
@@ -365,6 +366,31 @@ export function skillHostSuiteBound(target: SetupTarget, env: NodeJS.ProcessEnv 
 // refusal-by-design: world-action The active shim must resolve to an installed package before setup can plan safe hook commands.
 const UNVERIFIED_SUITE = "agent-suite manages MCP and skills, but its active amem install could not be verified. Run amem doctor to inspect it";
 
+/** #1138 D4: the executable can neither inspect nor install hooks, so behind a suite shim it never calls them current. */
+const UNCHECKED_SUITE = "hooks not checked by this executable (agent-suite manages MCP and skills)";
+// src/cli.ts matches this fixed prefix for marked sessions.
+const UNCHECKED_SUITE_REFUSED = "this amem executable cannot check or install hooks for a host whose MCP agent-suite manages; nothing was changed. Run setup from the npm install.";
+/** The same setup call through the suite's npm entry, quoted for a shell; without a resolved entry, the package to install. */
+function suiteNpmCommand(entry: string | undefined, target: SetupTarget, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; verbose?: boolean }): string {
+  const args = ["setup", target, ...(mode === "apply" ? ["--apply", ...(options.adoptCurrent ? ["--adopt-current"] : [])] : []),
+    ...(options.json ? ["--json"] : []), ...(options.verbose ? ["--verbose"] : [])].join(" ");
+  if (entry) return `bun ${quote(realPath(entry))} ${args}`;
+  const version = compiledPackageVersion() ?? installVersion(fileURLToPath(new URL("..", import.meta.url)));
+  return `install @staix/agent-mem${version ? `@${version}` : ""} with npm, then run its bin/amem.js with the arguments: ${args}`;
+}
+/** Refuse the whole apply, `setup all` included, before the setup lock or any staging. */
+function refuseUncheckedSuite(c: ReturnType<typeof context>, targets: readonly SetupTarget[], options: SetupContext): void {
+  if (!c.executable) return;
+  const hosts = targets.flatMap(target => {
+    const managed = available(c, target, options) ? suiteBinding(c, target) : undefined;
+    return managed ? [`${target}: ${suiteNpmCommand(managed.entry, target, "apply", options)}`] : [];
+  });
+  if (hosts.length) {
+    // refusal-by-design: world-action Only the npm entry can install hooks; the message names its command for each host.
+    throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}${targets.length > 1 ? ". Set up any other client on its own with amem setup <client> --apply" : ""}`);
+  }
+}
+
 export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", options: SetupContext = {}): SetupPlan {
   if (target !== "all" && !SETUP_TARGETS.includes(target as SetupTarget)) throw Error("usage: amem setup claude|codex|kimi|pi|qwen|jcode|opencode|gemini|agy|all [--apply|--undo]");
   const targets: SetupTarget[] = target === "all" ? [...SETUP_ALL_TARGETS] : [target as SetupTarget];
@@ -406,7 +432,7 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
   if (placementWriter) pluginNotes.push(placementWriter);
   if (target === "all") pluginNotes.push("Antigravity is repository-scoped and excluded from all; run amem setup agy explicitly inside its repository.");
   if (targets.includes("jcode")) pluginNotes.push("Launch Jcode with JCODE_DISABLE_CLAUDE_MCP=1 and without a same-name project override: imported Claude stdio entries can replace this private amem binding with a shared daemon-cwd server. Use a new workspace-bound session when changing projects.");
-  if (c.executable) pluginNotes.push("For hooks and skills, apply npm setup first (bun <root>/bin/amem.js setup <client> --apply). Then run this executable's amem setup <client> --apply for MCP only. Repeat the executable step after applying npm setup again.");
+  if (c.executable && (mode === "undo" || targets.some(target => !suite.get(target)))) pluginNotes.push("For hooks and skills, apply npm setup first (bun <root>/bin/amem.js setup <client> --apply). Then run this executable's amem setup <client> --apply for MCP only. Repeat the executable step after applying npm setup again.");
   const skills = mode === "undo" || c.executable ? [] : skillResults(c, targets.filter(target => !suite.get(target) && available(c, target, options)), "preview", mode);
   return { targets, mode, ...(skills.length ? { skills } : {}), ...(c.root ? { root: c.root } : {}), ...(placementWriter ? { placementWriter } : {}), actions: targets.map(target => {
     const managed = suite.get(target);
@@ -414,15 +440,17 @@ export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", o
       const files = c.paths[target], availableClient = available(c, target, options);
       const hooks = managed.entry && mode !== "undo" ? plannedHooks({ ...c, entry: managed.entry }, target) : [];
       const prepared = !c.executable && managed.entry && mode !== "undo" ? prepare(c, target, options, managed.entry) : undefined;
-      const hooksCurrent = !!c.executable || !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
-      const state = !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
+      const unchecked = !!c.executable && mode !== "undo";
+      const hooksCurrent = !!c.executable && mode === "undo" || !!prepared && prepared.publish.every((after, i) => sameImage(after, prepared.expected[i]!));
+      const state = unchecked ? UNCHECKED_SUITE : !managed.entry ? UNVERIFIED_SUITE : mode === "undo" ? "agent-suite manages MCP and skills"
         : hooksCurrent ? "current (agent-suite manages MCP and skills)" : "hook changes needed (agent-suite manages MCP and skills)";
       const receiptUpdate = !!prepared && !prepared.unchanged;
       if (receiptUpdate) pluginNotes.push(`${target}: apply records the suite-managed wiring in the setup receipt.`);
       return { target, available: availableClient, files, receipt: journal(c, target), ...(target === "agy" ? { cwd: c.workspace!.root } : {}),
         registration: null, lifecycle: mode === "undo" ? "restore setup-owned hooks" : lifecycle(target, hooks),
-        hooks: hooksCurrent ? [] : hooks,
-        mcpChange: "unchanged" as const, commands: [], state, suiteManaged: { hooksCurrent, ...(receiptUpdate ? { receiptUpdate: true as const } : {}) } };
+        hooks: hooksCurrent || unchecked ? [] : hooks,
+        mcpChange: "unchanged" as const, commands: [], state, suiteManaged: { hooksCurrent, ...(receiptUpdate ? { receiptUpdate: true as const } : {}),
+          ...(unchecked ? { hooksChecked: false as const, next: suiteNpmCommand(managed.entry, target, mode, options) } : {}) } };
     }
     const receipted = receipt(c, target, false), files = mode === "undo" && receipted ? receipted.changes.map(change => change.path) : c.paths[target];
     for (const file of files) read(file);
@@ -883,13 +911,13 @@ function publishGuard(c: ReturnType<typeof context>, target: SetupTarget, option
 function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyResult {
   const c = contextForPlan(plan, options), skipped: { target: SetupTarget; reason: string }[] = [];
   const targets = plan.targets.filter(target => { if (available(c, target, options)) return true; if (plan.targets.length === 1) throw Error(`${target} CLI is not installed`); skipped.push({ target, reason: "CLI not installed" }); return false; });
-  const managed = new Set<SetupTarget>(), suiteUnchanged: SetupTarget[] = [];
+  refuseUncheckedSuite(c, targets, options); // Again under the lock: the host's MCP record may have changed since the first check.
+  const managed = new Set<SetupTarget>();
   const prepared = targets.flatMap(target => {
     const live = suiteBinding(c, target);
     const planned = plan.actions.find(action => action.target === target)?.suiteManaged;
     if (!!live !== !!planned) throw Error("setup configuration changed during preparation");
     if (!live) return [prepare(c, target, options)];
-    if (c.executable) { suiteUnchanged.push(target); return []; }
     if (!live.entry) throw Error(UNVERIFIED_SUITE);
     managed.add(target);
     const item = prepare(c, target, options, live.entry);
@@ -897,7 +925,7 @@ function applyUnlocked(plan: SetupPlan, options: SetupContext = {}): SetupApplyR
     return [item];
   });
   for (const item of prepared) if (!item.unchanged) for (let i = 0; i < item.value.changes.length; i++) if (!sameImage(read(item.value.changes[i]!.path), item.expected[i]!)) throw Error("setup configuration changed during preparation");
-  const applied: SetupTarget[] = [], unchanged: SetupTarget[] = suiteUnchanged;
+  const applied: SetupTarget[] = [], unchanged: SetupTarget[] = [];
   for (const item of prepared) {
     const value = item.value;
     if (value.target === "agy") c.workspace!.assertCurrent();
@@ -1017,7 +1045,7 @@ export function retireSetupReceipt(target: SetupTarget, options: Omit<SetupConte
 
 export function applySetup(plan: SetupPlan, options: SetupContext = {}): SetupApplyResult {
   if (plan.targets.includes("jcode")) assertJcodeHome(options.env ?? process.env);
-  if (plan.targets.includes("agy")) contextForPlan(plan, options);
+  if (plan.targets.includes("agy") || compiledBuild()) refuseUncheckedSuite(contextForPlan(plan, options), plan.targets, options);
   const result = withSetupLock(options, () => applyUnlocked(plan, options));
   // #551 AC2: `--apply` prints only this result, so the plan's placement warning is repeated on the receipt.
   return plan.placementWriter ? { ...result, warnings: [plan.placementWriter] } : result;
@@ -1096,7 +1124,7 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
   const skipped = new Map<SetupTarget, string>(result && "skipped" in result ? result.skipped?.map(row => [row.target, row.reason]) : !result && plan.mode !== "undo" ? plan.actions.filter(action => !action.available).map(action => [action.target, "CLI not installed"]) : []);
   const skills = result?.skills ?? plan.skills ?? [], warnings = plan.notes.filter(note => (note.startsWith("WARNING:") || note.includes("detected:") || note.includes("version-specific") && changed.size > 0) && note !== plan.placementWriter);
   let warningCount = 0;
-  const counts = { toChange: 0, applied: 0, unchanged: 0, skipped: 0, restored: 0, nothing: 0 };
+  const counts = { notChecked: 0, toChange: 0, applied: 0, unchanged: 0, skipped: 0, restored: 0, nothing: 0 };
   report.header("amem", "Setup"); report.line(`${verb}: ${plan.targets.length} target${plan.targets.length === 1 ? "" : "s"}`);
   if ((plan.mode !== "undo" && plan.placementWriter) || warnings.length) {
     report.section("Attention");
@@ -1132,7 +1160,9 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
     }
     const skill = skills.find(row => row.target === action.target);
     const skillChanged = skill?.report?.actions.some(item => ["install", "replace", "remove"].includes(item.change)) === true;
+    const unchecked = !reason && action.suiteManaged?.hooksChecked === false;
     if (reason) counts.skipped++;
+    else if (unchecked) counts.notChecked++;
     else if (plan.mode === "undo") { if (changed.has(action.target) || skillChanged) counts.restored++; else counts.nothing++; }
     else if (result) { if (changed.has(action.target) || skillChanged) counts.applied++; else counts.unchanged++; }
     else if (changed.has(action.target) || skillChanged) counts.toChange++; else counts.unchanged++;
@@ -1143,6 +1173,7 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
       rows.push(["Skills", summary.join(", ") || "no changes"]);
     } else if (skill?.reason) rows.push(["Skills", skill.refused ? "refused" : "unavailable"]);
     report.kv(rows);
+    if (unchecked && action.suiteManaged?.next) report.next(action.suiteManaged.next);
     if (options.verbose) for (const hook of action.hooks) report.note(singleLine(`${hook.event}: ${hook.command} (timeout ${hook.timeout})`));
     if (skill?.reason) { warningCount++; report.bullet("warn", singleLine(skill.reason)); }
     for (const item of skill?.report?.actions ?? []) if (item.reason) { warningCount++; report.bullet("warn", singleLine(`${item.name}: ${item.reason}`)); }
@@ -1156,11 +1187,18 @@ function renderSetup(plan: SetupPlan, result: SetupResult | undefined, s: Style,
   if (!result && plan.mode === "preview" && actionable) {
     if (plan.root && /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(plan.root.path)) {
       warningCount++; report.bullet("warn", "The install root contains control characters; inspect it with --json before rerunning setup.");
-    } else report.next(`amem setup ${plan.targets.length === 1 ? plan.targets[0] : "all"} --apply${plan.actions.some(action => action.state.includes("apply needs --adopt-current")) ? " --adopt-current" : ""}${plan.root ? ` --root ${quote(plan.root.path)}` : ""}`);
+    } else {
+      const apply = (target: string, actions: SetupPlan["actions"]) => report.next(`amem setup ${target} --apply${actions.some(action => action.state.includes("apply needs --adopt-current")) ? " --adopt-current" : ""}${plan.root ? ` --root ${quote(plan.root.path)}` : ""}`);
+      // `all --apply` refuses while a host's hooks cannot be checked, so name each client that this executable can set up.
+      if (plan.targets.length > 1 && counts.notChecked) {
+        for (const action of plan.actions) if (action.available && action.suiteManaged?.hooksChecked !== false && (changed.has(action.target)
+          || skills.some(row => row.target === action.target && row.report?.actions.some(item => ["install", "replace", "remove"].includes(item.change))))) apply(action.target, [action]);
+      } else apply(plan.targets.length === 1 ? plan.targets[0]! : "all", plan.actions);
+    }
   }
   const outcomes = plan.mode === "undo" ? `${counts.restored} restored, ${counts.nothing} nothing to restore`
     : result ? `${counts.applied} applied, ${counts.unchanged} unchanged, ${counts.skipped} skipped`
-    : `${counts.toChange} to change, ${counts.unchanged} unchanged, ${counts.skipped} skipped`;
+    : [...(counts.notChecked ? [`${counts.notChecked} not checked`] : []), ...(counts.toChange || !counts.notChecked ? [`${counts.toChange} to change`] : []), `${counts.unchanged} unchanged`, `${counts.skipped} skipped`].join(", ");
   report.line("");
   report.line(`Summary: ${outcomes}${warningCount ? `, ${warningCount} warning${warningCount === 1 ? "" : "s"}` : ""}`);
   return report.render(s.color).join("\n");
