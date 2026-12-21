@@ -88,7 +88,9 @@ export function shardWindowDays(dir: string, base: string): { tool: number; auth
   // The SessionStart hook path: each file read once and bounded like the live store's 64 KiB check, so an oversized file
   // or symlink target cannot spend the hook budget; it counts as unset here (the store refuses it on open).
   const shard = boundedConfig(join(dir, "config.json")), home = boundedConfig(join(base, "capture-config.json"));
-  const machine = loadAmemConfig(base).config.capture.retentionDays;
+  // The machine file matters only when neither capture file sets retention_days; the hook path skips loading it otherwise.
+  const set = positive(shard.retention_days) ?? positive(home.retention_days);
+  const machine = set !== undefined ? undefined : loadAmemConfig(base).config.capture.retentionDays;
   const authored = positive(shard.retention_days) ?? positive(home.retention_days) ?? machine ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
   return captureWindowDays(dir, base, authored, false, { shard, home, ...(machine === undefined ? {} : { machineRetentionDays: machine }) });
 }
