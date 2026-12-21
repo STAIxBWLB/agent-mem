@@ -5,8 +5,8 @@ import { mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareTimed, type CallSample } from "../scripts/measure-hook-calls.ts";
-import { attributeComparison, installedVerdict, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, speedWarnings } from "../scripts/check-hook-runtime.ts";
-import { captureRows, comparableRow, compareCalls, descriptorFixture, homePaths, hookProgress, reapProof, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
+import { attributeComparison, hostCallDiagnostics, hostComparisonDiagnostics, installedVerdict, referenceDeadline, recoverCall, replayQueued, reportReapAtEnd, requireRecoveredRows, sameHostView, speedWarnings } from "../scripts/check-hook-runtime.ts";
+import { captureRows, comparableRow, compareCalls, descriptorFixture, fixturePathDelta, fixtureStopPhase, homePaths, hookProgress, reapProof, transpilerCacheFiles, type CallResult } from "../scripts/measure-hook-aot.ts";
 import { processSignature } from "../src/memory/platform.ts";
 import { readMetrics } from "../src/memory/metrics.ts";
 
@@ -23,6 +23,35 @@ test("#1076 host comparison tolerates only a replayed peer's missing derived cac
   expect(sameHostView(cached, { ...recovered, view: { ...view, paths: [] } })).toBe(false);
   expect(sameHostView(cached, { ...recovered, view: { ...view, rows: ["seed"] } })).toBe(false);
   expect(sameHostView(cached, { ...recovered, view: { ...view, spool: 1 } })).toBe(false);
+});
+
+test("#1126 diagnostic path deltas stay separate from stdout and redact unknown names", () => {
+  const view = { exit: 0, signal: null, stdout: "seeded context", stderr: "", paths: ["machine.json"], spool: 0, rows: ["seed"] };
+  const reference = { view, saved: false };
+  const candidate = { saved: false, view: { ...view, paths: [...view.paths, "hook-project", "hook-project/<hex64>.json", "private/user-name"] } };
+  expect(sameHostView(candidate, reference)).toBe(false);
+  expect(hostComparisonDiagnostics(candidate, reference)).toEqual({
+    stdoutDiffers: false,
+    pathDelta: { jitOnly: { paths: [], omitted: 0 }, compiledOnly: { paths: ["hook-project", "hook-project/<hex64>.json"], omitted: 1 } },
+  });
+  expect(hostComparisonDiagnostics({ ...reference, view: { ...view, stdout: "" } }, reference))
+    .toEqual({ stdoutDiffers: true, pathDelta: fixturePathDelta(view.paths, view.paths) });
+  expect(fixtureStopPhase("SessionStart", "work: deadline exhausted; use amem_work_state_read")).toBe("brief");
+  expect(fixtureStopPhase("BeforeAgent", "")).toBeNull();
+});
+
+test("#1126 no-metric host rows still report wall time and raw UTF-8 byte count", () => {
+  const stdout = Buffer.from("띄어쓰기");
+  expect(hostCallDiagnostics("BeforeAgent", undefined, 152.25, stdout)).toEqual({
+    mode: "no-metric", ms: undefined, wallMs: 152.25, stdoutBytes: 12, stopPhase: null,
+  });
+  expect(hostCallDiagnostics("BeforeAgent", undefined, 150, Buffer.alloc(0))).toMatchObject({
+    wallMs: 150, stdoutBytes: 0, stopPhase: null,
+  });
+  expect(hostCallDiagnostics("SessionStart", { dispatchMs: 40, wallMs: 90 }, 100, Buffer.alloc(0)))
+    .toMatchObject({ ms: 90, wallMs: 100, stdoutBytes: 0, stopPhase: "intake" });
+  expect(fixtureStopPhase("SessionStart", "", { dispatchMs: 40, intakeMs: 41, projectStartMs: 45 })).toBe("native-metadata");
+  expect(fixtureStopPhase("SessionStart", "", { dispatchMs: 40, intakeMs: 41, wallMs: 150 })).toBeNull();
 });
 
 test("#1076 stage evidence distinguishes a missing receipt from a drain that started", () => {

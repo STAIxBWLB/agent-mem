@@ -48,6 +48,36 @@ type EquivalenceEvent = typeof equivalenceEvents[number];
 type Fixture = ReturnType<typeof hookFixture>;
 type Metric = Record<string, unknown>;
 
+type HookStopPhase = "intake" | "native-metadata" | "brief";
+
+const fixturePathParts = new Set(["hook-project", "projects", "machine", "machine.json", "project.json", "local",
+  "log", "readers", "spool", "work", "capture.db", "index.db", "metrics.jsonl", "roots.jsonl", "record-variants.jsonl",
+  "reader-admission.db", "mutation-lock.db", "brief-work.json", "brief-curated.json", "brief-capture.json", "brief-preferences.json"]);
+
+function pathDeltaSide(paths: readonly string[], peer: readonly string[]) {
+  const peerPaths = new Set(peer);
+  const delta = [...new Set(paths)].filter(path => !peerPaths.has(path)).sort();
+  const visible = delta.filter(path => path.split("/").every(part => fixturePathParts.has(part)
+    || /^(?:<hex(?:8|16|64)>(?:\.jsonl?)?|(?:index-v|search-s)\d+\.db)$/.test(part)));
+  return { paths: visible.slice(0, 24), omitted: delta.length - Math.min(visible.length, 24) };
+}
+
+/** Call after comparison. Never mask or remove a path from the inputs to the verdict. */
+export function fixturePathDelta(reference: readonly string[], candidate: readonly string[]) {
+  return { jitOnly: pathDeltaSide(reference, candidate), compiledOnly: pathDeltaSide(candidate, reference) };
+}
+
+/** Report only phases supported by the hook's existing metric or context envelope. */
+export function fixtureStopPhase(event: string, stdout: string, metric?: Metric): HookStopPhase | null {
+  if (stdout.includes("work: deadline exhausted; use amem_work_state_read")) return "brief";
+  if (event === "SessionStart" && !stdout && metric) {
+    const progress = hookProgress(metric);
+    if (progress.dispatchMs !== undefined && progress.intakeMs === undefined) return "intake";
+    if (progress.projectStartMs !== undefined && progress.projectEndMs === undefined) return "native-metadata";
+  }
+  return null;
+}
+
 export const reapFixtureEnv = { AMEM_REAP_DIAGNOSTIC: "1" };
 
 export interface ReapProof { pid: number; signature: string; groupKill: true }
@@ -234,7 +264,7 @@ export function reviewAot(stage: string, entry: string): AotReview {
     lines: summary ? Number(summary[2]!.replaceAll(",", "")) : undefined, runTimeRegex: regex, output: text.trim() };
 }
 
-export interface Arm { name: string; argv: string[]; env: Record<string, string> }
+export interface Arm { name: string; argv: string[]; env: Record<string, string>; stopDiagnostics?: boolean }
 /** The three cells of #1068 T2: the installed JIT command line, then the compiled pair in two steps. */
 export function stageArms(root: string, stage: Stage): Arm[] {
   const worker = JSON.stringify([process.execPath, "--smol", join(stage.dir, "src/session-brief-worker.ts")]);
@@ -396,7 +426,7 @@ export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
     && row.ownRow === (deferred ? "none" : "exactly-one") ? "complete" : "unfinished";
 }
 
-export interface CallResult { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+export interface CallResult { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
@@ -422,7 +452,7 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
     hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
     ...hookProgress(metric),
     handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
-    stdoutBytes: result.stdout.byteLength, home: homeFiles, descriptor: descriptorFixture(f.base), rows: written.map(comparableRow).sort(), ownRow,
+    stdoutBytes: result.stdout.byteLength, ...(arm.stopDiagnostics ? { stopPhase: fixtureStopPhase(event, result.stdout.toString(), metric) } : {}), home: homeFiles, descriptor: descriptorFixture(f.base), rows: written.map(comparableRow).sort(), ownRow,
     spoolAfter: pending, metric: comparableMetric(metric), reap: reapProof(metric),
     transpilerFiles: transpilerCacheFiles(home),
     masked: { stdout: maskVolatile(result.stdout.toString(), f.root), stderr: maskVolatile(result.stderr.toString(), f.root) },
