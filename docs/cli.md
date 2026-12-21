@@ -4,7 +4,13 @@ Moved from the README (#514). The [README](../README.md) keeps the overview and 
 
 ## Release executable
 
-The macOS arm64 and Linux x64 release archives include a standalone `amem` executable for the CLI and MCP server. Move it to a directory on your PATH and run `amem --version`.
+The macOS arm64 and Linux x64 archives contain the same CLI and MCP server. Run `amem --version` to check the version, even before installation is complete.
+
+**With agent-suite.** When the executable and npm package form a verified pair, run `amem setup <client> --apply` once. The npm entry installs hooks and preserves the suite MCP shim. Only `mcp` and `--version` run natively in the pair. For every other command the executable replaces itself with the paired `bin/amem.js`, preserving arguments, environment and working directory.
+
+The executable selects the installation from its real path under `pkgs/amem/<version>/compiled/`. PATH, `AGENT_SUITE_HOME` and the `current` link cannot select a different pair. It checks the private store (owned by the user, mode 0700), launcher and receipt ownership and permissions, package path, receipt source, digest field formats (`tree_sha256`, `compiled_sha256`), resolved package version, `binaries.amem` target and executable npm entry. The path, receipt, package and built-in versions must agree. These checks validate receipt metadata without rehashing the installation. If a check fails, a command that needs the npm entry stops and names the failed check. Run `asuite doctor --read-only` to inspect the installation.
+
+**Standalone.** Move the executable outside a suite installation to a directory on your PATH.
 
 1. If you use hooks or skills, run `bun <root>/bin/amem.js setup <client> --apply` from the npm installation first.
 2. Run `amem setup <client> --apply` using the release executable. It registers its absolute path for MCP and keeps the hooks and skills already installed. For MCP alone, use this step. Repeat it after moving the executable or applying npm setup again, since npm setup registers the Bun entry for MCP.
@@ -13,7 +19,7 @@ Where agent-suite manages a client's MCP entry, the executable cannot check or i
 
 For console registration, run `bun <root>/bin/amem.js setup console --apply` separately.
 
-The executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers.
+The standalone executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers.
 
 Before raising a format floor, stop any running release executables, including MCP servers started by clients. A compiled MCP setup receipt also blocks the writer inventory because it cannot identify an npm install root. For each client with a compiled receipt, run `bun <root>/bin/amem.js setup <client> --apply` to register the npm install and its receipt. For Antigravity, run this in each affected workspace. Preview the intended `formats raise` command through the npm entry and review the writer inventory before confirming. After the raise, you can register MCP again with a release executable that supports the new floor.
 

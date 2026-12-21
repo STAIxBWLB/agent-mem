@@ -34,10 +34,16 @@ function command(argv: string[], cwd: string, env: NodeJS.ProcessEnv = envFor(or
   return stdout.trim();
 }
 
+const archiveIndex = process.argv.indexOf("--archive");
+const archive = archiveIndex < 0 ? undefined : process.argv[archiveIndex + 1];
+
 function buildCandidate() {
   mkdirSync(join(root, "moved executable"));
   const candidate = join(root, "amem");
-  command([process.execPath, "scripts/build-amem-executable.ts", candidate], repo);
+  if (archiveIndex >= 0) {
+    assert(archive, "Expected --archive <file>");
+    command(["tar", "-xzf", archive, "-C", root, "amem"], repo);
+  } else command([process.execPath, "scripts/build-amem-executable.ts", candidate], repo);
   renameSync(candidate, binary);
 }
 
@@ -318,6 +324,8 @@ try {
   const aot = [binary];
   const fixture = await seed();
   await releaseContract();
+  const { proveCompiledPair } = await import("./compiled-pair-proof.ts");
+  await proveCompiledPair(binary, join(root, "pair-proof"), version, archive);
   console.log(JSON.stringify({ kind: "fixture", os: process.platform, arch: process.arch, bun: Bun.version, rowsPerTier: count,
     rounds, sequential, batches, width, binaryBytes: statSync(binary).size, version }));
   const base: Awaited<ReturnType<typeof samples>>[] = [], compiled: Awaited<ReturnType<typeof samples>>[] = [];
