@@ -11,7 +11,9 @@ The macOS arm64 and Linux x64 release archives include a standalone `amem` execu
 
 For console registration, run `bun <root>/bin/amem.js setup console --apply` separately.
 
-The executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers. A format-floor raise through the npm entry refuses if a running `amem` executable has no installed writer evidence. Close the executable and preview the raise again.
+The executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers.
+
+Before raising a format floor, stop any running release executables, including MCP servers started by clients. A compiled MCP setup receipt also blocks the writer inventory because it cannot identify an npm install root. For each client with a compiled receipt, run `bun <root>/bin/amem.js setup <client> --apply` to register the npm install and its receipt. For Antigravity, run this in each affected workspace. Preview the intended `formats raise` command through the npm entry and review the writer inventory before confirming. After the raise, you can register MCP again with a release executable that supports the new floor.
 
 ## CLI
 

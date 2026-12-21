@@ -33,7 +33,7 @@ function fixture() {
   const root = realPath(mkdtempSync(join(tmpdir(), "amem-compiled-setup-")));
   roots.push(root);
   const home = join(root, "home"), memory = join(home, "memory"), cwd = join(root, "project"), bin = join(root, "bin");
-  mkdirSync(memory, { recursive: true });
+  mkdirSync(memory, { recursive: true, mode: 0o700 });
   mkdirSync(cwd);
   const executable = join(root, "relocated executable", "amem");
   put(executable, "fixture executable", 0o700);
@@ -166,6 +166,43 @@ esac
   expect(JSON.parse(result.stdout.toString()).incomplete).toContain("an amem executable is running; stop it before retrying amem formats raise");
   expect(readFileSync(calls, "utf8")).toBe("-axo pid=,args=\n-axo pid=,comm=\n");
   expect(existsSync(join(f.memory, "formats.json"))).toBe(false);
+});
+
+test("#1113 a quiescent compiled receipt still blocks format raise until npm setup restores writer evidence", async () => {
+  const f = fixture(), mcp = f.files.kimi[0]!, floors = join(f.memory, "formats.json");
+  const npmSetup = () => runSetup("kimi", "apply", { ...f.options, entry: npmEntry });
+  const compiledSetup = () => withCompiled(f.executable, () => runSetup("kimi", "apply", f.options));
+  const raise = (...flags: string[]) => {
+    const result = Bun.spawnSync([bun, "--smol", npmEntry, "formats", "raise", "home", "0.1.0", "--json", ...flags], {
+      cwd: f.cwd, env: f.env, stdout: "pipe", stderr: "pipe", timeout: 8000,
+    });
+    expect(result.stderr.toString()).toBe("");
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout.toString());
+  };
+  put(join(f.bin, "ps"), `#!/bin/sh
+case "$*" in
+  '-axo pid=,args='|'-axo pid=,comm=') exit 0 ;;
+  *) exit 2 ;;
+esac
+`, 0o700);
+
+  await npmSetup();
+  await compiledSetup();
+  expect(compiledMcpLauncher(mcpRecord("kimi", image(mcp)), "kimi")).toBe(f.executable);
+  expect(raise()).toMatchObject({
+    ready: false, incomplete: [expect.stringContaining("setup receipts: Setup writer inventory unsupported")],
+  });
+  expect(existsSync(floors)).toBe(false);
+
+  await npmSetup();
+  expect(mcpLauncher(mcpRecord("kimi", image(mcp)), "kimi")).toEqual({ bun, entry: npmEntry });
+  expect(raise()).toMatchObject({
+    ready: true, incomplete: [], refusal: null, writers: expect.arrayContaining([expect.objectContaining({ source: "setup" })]),
+  });
+  expect(existsSync(floors)).toBe(false);
+  expect(raise("--confirm")).toMatchObject({ appended: { surface: "home", minReader: "0.1.0" } });
+  expect(JSON.parse(readFileSync(floors, "utf8"))).toEqual([expect.objectContaining({ surface: "home", minReader: "0.1.0" })]);
 });
 
 test("#1113 compiled CLI refuses npm-only setup and format writes before dispatch", async () => {
