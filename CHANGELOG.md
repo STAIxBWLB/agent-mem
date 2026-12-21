@@ -15,6 +15,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- A stale `machine.json` or shard `project.json` temp file no longer survives a sweep because the directory listed it after 64 other names. One sweep now reads up to 1024 names and counts only exact temp names of the record toward its 64-candidate bound, so a write-side open retires the file wherever readdir lists it. The ownership checks, the 24-hour age rule and the hook path are unchanged. Refs #1090.
+
 - `amem usage` and `amem projects` no longer stop at a local shard outside the activated sync placement inventory. The affected entry keeps its capture and disk facts and reports unavailable curated counts with a bounded reason (`placement-local-key` or `placement-curated-unadmitted`). The `usage` curated total becomes `null` and `incompleteCurated` names the affected keys. Selector damage, unverified shards and every other refusal still fail the command, and nothing is admitted or written. Refs #1098.
 
 ## 0.64.1
