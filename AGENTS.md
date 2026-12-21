@@ -21,11 +21,11 @@
 
 ## Pull requests
 
-- Use `gh pr create --draft`, then `gh pr ready` just before `hub_task_done`. Small review fixes may use `gh pr ready --undo`. Restore ready before reporting.
+- Keep the PR a draft through CI, the AREV record and hub approval; a small review fix may use `gh pr ready --undo`. The configured conductor or the person readies it at the approved head.
 
 ## Merging
 
-- The head's `hub_review` approver merges via `gh pr merge <pr> --squash --match-head-commit <head>` once `check (ubuntu-latest)` and `check (macos-latest)` pass on that head, threads are resolved, no change request is pending and no bot review (codex-connector included) is pending or running. Name blockers and stop. Never `--admin`. After merge delete remote branch and remove worktree.
+- The configured conductor or the person merges via `gh pr merge <pr> --squash --match-head-commit <head>` once `check (ubuntu-latest)` and `check (macos-latest)` pass on that head, `arev gate` passes for it, threads are resolved and no change request is pending. Name blockers and stop. Never `--admin`. After merge delete remote branch and remove worktree.
 
 ## Releasing
 
