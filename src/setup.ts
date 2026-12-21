@@ -1,4 +1,4 @@
-import { prepareHookRuntime, previewHookRuntimeRetirement } from "./setup-hook-runtime.ts";
+import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRuntime, previewHookRuntimeRetirement } from "./setup-hook-runtime.ts";
 import { compiledBuild } from "./compiled-build.ts";
 import { suiteAmemCurrentEntry, suiteAmemShim, suiteReceiptRuntime } from "./setup-suite-wiring.ts";
 import { installVersion } from "./memory/formats-raise.ts";
@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual, types } from "node:util";
 import { HOOK_EVENTS } from "./hook-contract.ts";
@@ -1223,19 +1223,78 @@ export function hookRuntimeTargets(plan: SetupPlan, options: SetupContext): Setu
         action.lifecycle.startsWith("BeforeAgent ")))).map(action => action.target);
 }
 
-export function listHookRuntimeCache(env: NodeJS.ProcessEnv, json: boolean) {
+function hookCacheHome(env: NodeJS.ProcessEnv): string {
   let home = "";
   // Resolve the configured HOME as setup does. The scan checks descendants without following links.
   if (env.HOME && isAbsolute(env.HOME)) {
     try { home = realPath(env.HOME); }
     catch { /* Report an unavailable HOME without exposing its configured path. */ }
   }
-  const result = previewHookRuntimeRetirement(home);
+  return home;
+}
+
+export function listHookRuntimeCache(env: NodeJS.ProcessEnv, json: boolean) {
+  const result = previewHookRuntimeRetirement(hookCacheHome(env));
   const lines = [`Compiled hook cache: ${result.inspected} entries inspected (${result.complete ? "complete" : "incomplete"}).`];
   if (!result.complete) lines.push("Manual review is needed for unresolved entries or checks.");
   for (const [reason, count] of Object.entries(result.counts)) if (count) lines.push(`  ${reason}: ${count}`);
-  for (const issue of result.issues) lines.push(`  ${issue}`);
+  for (const issue of result.issues) {
+    lines.push(`  ${issue}`);
+    if (issue === "home-unavailable") lines.push("Set HOME to an absolute path to an existing directory you own, then rerun amem setup hook-runtime --list.");
+    if (issue === "cache-unavailable") lines.push("Check the hook cache ownership, private permissions and links, then rerun amem setup hook-runtime --list.");
+  }
   return { result, output: json ? JSON.stringify(result, null, 2) : lines.join("\n") };
+}
+
+function hookInstallInUse(image: string, root: string): boolean {
+  const name = basename(image);
+  for (const field of ["comm", "args"]) {
+    const result = spawnSync("/bin/ps", ["-axww", "-o", `pid=,${field}=`], {
+      encoding: "utf8", timeout: 1000, maxBuffer: 1024 * 1024,
+    });
+    if (result.status !== 0 || !result.stdout?.trim()) return true;
+    for (const line of result.stdout.trimEnd().split("\n")) {
+      const row = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (!row) return true;
+      const pid = Number(row[1]);
+      if (pid === process.pid) continue;
+      const command = row[2]!.trim();
+      const comm = field === "comm" ? basename(command) : "";
+      // Linux may show a truncated kernel command name. The argument list
+      // also catches a launcher still running from the now missing install.
+      const matches = comm === name || comm === name.slice(0, 15)
+        || field === "args" && (command.includes(root + sep) || command.includes(image));
+      if (matches && processLiveness(pid) !== "gone") return true;
+    }
+  }
+  return false;
+}
+
+export function runHookRuntimeRetirement(env: NodeJS.ProcessEnv, json: boolean, fingerprint?: string) {
+  const home = hookCacheHome(env);
+  const retry = "Run amem setup hook-runtime --retire to preview again.";
+  if (fingerprint !== undefined) {
+    const result = applyHookRuntimeRetirement(home, fingerprint, withDirectoryLock, hookInstallInUse);
+    const output = {
+      retired: `Retired one compiled hook image and reclaimed ${result.bytes} bytes. ${retry}`,
+      unchanged: "No compiled hook images retired.",
+      refused: `Compiled hook retirement could not be verified. ${retry}`,
+      // refusal-by-design: operator-knowledge A partly removed pair cannot establish ownership of its surviving image.
+      partial: `The receipt was removed and the image needs manual review. ${retry}`,
+    }[result.status];
+    return { result, output: json ? JSON.stringify(result, null, 2) : output,
+      ok: result.status === "retired" || result.status === "unchanged" };
+  }
+  const result = planHookRuntimeRetirement(home);
+  const eligible = result.counts["root-removed"] + result.counts["runtime-mismatch"];
+  const lines = [
+    `Compiled hook retirement: ${result.inspected} inspected (${result.complete ? "complete" : "incomplete"}).`,
+    `${eligible} eligible, ${result.counts.active} active, ${result.counts.manual} for manual review.`,
+  ];
+  if (result.fingerprint) lines.push(`Next confirmation retires at most one image (${result.bytes} bytes).`,
+    `Confirm with amem setup hook-runtime --retire --confirm --fingerprint ${result.fingerprint}.`);
+  else lines.push(...result.issues, "Check the cache with amem setup hook-runtime --list, then rerun amem setup hook-runtime --retire.");
+  return { result, output: json ? JSON.stringify(result, null, 2) : lines.join("\n"), ok: result.complete };
 }
 
 export async function runSetup(target: string, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; style?: Style; columns?: number; verbose?: boolean } = {}): Promise<string> {

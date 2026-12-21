@@ -1,5 +1,5 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomUUID } from "node:crypto";
+import { accessSync, chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, opendirSync, readFileSync, readSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readHookSpoolStatus } from "./hook-spool.ts";
@@ -55,53 +55,220 @@ function inspectRuntimeEntry(home: string, dir: string): keyof HookRuntimeRetire
   return rootAvailable ? "references-unverified" : "root-unavailable";
 }
 
-export function previewHookRuntimeRetirement(home: string): HookRuntimeRetirementPreview {
-  const report: HookRuntimeRetirementPreview = { complete: false, inspected: 0, issues: [], counts: {
-    "unknown-entry": 0, "unsafe-directory": 0, "receipt-unavailable": 0, "foreign-receipt": 0,
-    "image-unverified": 0, "root-unavailable": 0, "references-unverified": 0, "changed-entry": 0,
-  } };
+function scanRuntimeCache(home: string, visit: (dir: string) => void) {
+  const scan: Pick<HookRuntimeRetirementPreview, "inspected" | "issues"> & { cacheStamp?: string } = { inspected: 0, issues: [] };
   try {
     if (!isPhysicalDirectory(home) || !ownedUnwritableDirectory(home)) {
-      report.issues.push("home-unavailable");
-      return report;
+      scan.issues.push("home-unavailable");
+      return scan;
     }
   } catch {
-    report.issues.push("home-unavailable");
-    return report;
+    scan.issues.push("home-unavailable");
+    return scan;
   }
   const cache = join(home, ".amem-hooks");
   try {
     const start = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
-    if (!start) { report.complete = true; return report; }
-    if (!privateDir(cache)) { report.issues.push("cache-unavailable"); return report; }
+    if (!start) return scan;
+    if (!privateDir(cache)) {
+      scan.issues.push("cache-unavailable");
+      return scan;
+    }
     const stamp = fileStamp(start);
+    scan.cacheStamp = stamp;
     const cacheUnchanged = () => {
       const current = lstatSync(cache, { bigint: true, throwIfNoEntry: false });
       return current && fileStamp(current) === stamp;
     };
     const reader = opendirSync(cache, { bufferSize: 1 });
     try {
-      while (report.inspected < inventoryLimit) {
+      while (scan.inspected < inventoryLimit) {
         if (!cacheUnchanged()) break;
         const entry = reader.readSync();
         if (!entry) break;
-        report.inspected++;
-        if (!/^[a-f0-9]{64}$/.test(entry.name)) { report.counts["unknown-entry"]++; continue; }
-        let status: keyof HookRuntimeRetirementPreview["counts"];
-        try { status = inspectRuntimeEntry(home, join(cache, entry.name)); }
-        catch { status = "changed-entry"; }
-        report.counts[status]++;
+        scan.inspected++;
+        visit(join(cache, entry.name));
       }
-      if (report.inspected === inventoryLimit && cacheUnchanged() && reader.readSync()) report.issues.push("entry-limit");
+      if (scan.inspected === inventoryLimit && cacheUnchanged() && reader.readSync()) scan.issues.push("entry-limit");
     } finally { reader.closeSync(); }
-    if (!cacheUnchanged()) report.issues.push("cache-changed");
-    // Every nonempty classification still needs manual review, including valid receipts.
-    report.complete = report.issues.length === 0 && report.inspected === 0;
-  } catch { report.issues.push("cache-unavailable"); }
-  return report;
+    if (!cacheUnchanged()) scan.issues.push("cache-changed");
+  } catch {
+    scan.issues.push("cache-unavailable");
+  }
+  return scan;
+}
+
+export function previewHookRuntimeRetirement(home: string): HookRuntimeRetirementPreview {
+  const counts: HookRuntimeRetirementPreview["counts"] = {
+    "unknown-entry": 0, "unsafe-directory": 0, "receipt-unavailable": 0, "foreign-receipt": 0,
+    "image-unverified": 0, "root-unavailable": 0, "references-unverified": 0, "changed-entry": 0,
+  };
+  const scan = scanRuntimeCache(home, dir => {
+    if (!cacheEntryName(dir)) { counts["unknown-entry"]++; return; }
+    try { counts[inspectRuntimeEntry(home, dir)]++; }
+    catch { counts["changed-entry"]++; }
+  });
+  return { inspected: scan.inspected, issues: scan.issues, counts, complete: scan.issues.length === 0 && scan.inspected === 0 };
 }
 
 type Lock = <T>(dir: string, run: () => T) => T;
+type RetirementReason = "root-removed" | "runtime-mismatch";
+type RetirementEntry = {
+  state: RetirementReason | "active" | "manual";
+  key: string;
+  evidence?: string[];
+  pair?: { dir: string; root: string; image: string; receiptStamp: string; imageStamp: string; sha256: string; bytes: number };
+};
+export interface HookRuntimeRetirementPlan {
+  complete: boolean;
+  inspected: number;
+  issues: HookRuntimeRetirementPreview["issues"];
+  counts: Record<RetirementEntry["state"], number>;
+  bytes: number;
+  fingerprint: string | null;
+}
+type HookRuntimeRetirementResult = { status: "retired" | "unchanged" | "refused" | "partial"; removed: number; bytes: number };
+
+const cacheEntryName = (dir: string) => /^[a-f0-9]{64}$/.test(dir.slice(dir.lastIndexOf(sep) + 1));
+const dirIdentity = (dir: string) => {
+  const s = lstatSync(dir, { bigint: true });
+  return `${s.dev}:${s.ino}:${s.mode}:${s.uid}`;
+};
+
+const versionTag = /^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$/;
+
+function retirementEntry(home: string, dir: string): RetirementEntry {
+  const key = dir.slice(dir.lastIndexOf(sep) + 1);
+  const manual: RetirementEntry = { key, state: "manual" };
+  try {
+    if (!cacheEntryName(dir) || !privateDir(dir) || !supportedRuntime()) return manual;
+    const identity = dirIdentity(dir);
+    const receiptPath = join(dir, "active.json");
+    const receiptStamp = fileStamp(lstatSync(receiptPath, { bigint: true }));
+    const receipt = readRuntime(dir);
+    if (!receipt || typeof receipt.root !== "string" || !isAbsolute(receipt.root)
+      || resolve(receipt.root) !== receipt.root || runtimeDirectory(home, receipt.root) !== dir
+      || typeof receipt.version !== "string" || !versionTag.test(receipt.version)
+      || typeof receipt.bun !== "string" || !versionTag.test(receipt.bun)
+      || typeof receipt.platform !== "string" || !/^[a-z]+-[a-z0-9]+$/.test(receipt.platform) || typeof receipt.fingerprint !== "string"
+      || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)) return manual;
+    const cache = dirname(dir);
+    if (receipt.root === cache || receipt.root.startsWith(cache + sep) || cache.startsWith(receipt.root + sep)) return manual;
+    const image = join(dir, receipt.image);
+    const stamp = imageStamp(image);
+    if (stamp !== receipt.stamp) return manual;
+
+    const parent = dirname(receipt.root);
+    if (!isPhysicalDirectory(parent)) return manual;
+    accessSync(parent, constants.R_OK | constants.X_OK);
+    const parentIdentity = dirIdentity(parent);
+    let root = lstatSync(receipt.root, { bigint: true, throwIfNoEntry: false });
+    let state: RetirementEntry["state"] = "root-removed";
+    const evidence = [identity, receiptStamp, stamp, parentIdentity];
+    if (root) {
+      if (!root.isDirectory()) return manual;
+      accessSync(receipt.root, constants.R_OK | constants.X_OK);
+      const rootStamp = fileStamp(root);
+      const packagePath = join(receipt.root, "package.json");
+      const packageStamp = fileStamp(lstatSync(packagePath, { bigint: true }));
+      const pkg: unknown = JSON.parse(smallFile(packagePath));
+      if (!pkg || typeof pkg !== "object" || !("name" in pkg) || pkg.name !== "@staix/agent-mem"
+        || !("version" in pkg) || typeof pkg.version !== "string" || !versionTag.test(pkg.version)) return manual;
+      // The resolver collapses I/O failures into undefined. Only a verified mismatch of
+      // readable inputs is evidence here. Reject linked ancestors before hashing stamps.
+      for (const name of receipt.inputs) {
+        if (typeof name !== "string" || !/^(?:src|bin)(?:\/[\w.-]+)*$|^package\.json$/.test(name)
+          || name.includes("..") || !isPhysicalDirectory(dirname(join(receipt.root, name)))) return manual;
+        accessSync(join(receipt.root, name), constants.R_OK);
+      }
+      const current = fingerprint(receipt.root, receipt.inputs);
+      root = lstatSync(receipt.root, { bigint: true });
+      if (fileStamp(root) !== rootStamp || fileStamp(lstatSync(packagePath, { bigint: true })) !== packageStamp) return manual;
+      state = receipt.version === pkg.version && receipt.bun === Bun.version
+        && receipt.platform === process.platform + "-" + process.arch && receipt.fingerprint === current
+        ? "active" : "runtime-mismatch";
+      evidence.push(rootStamp, packageStamp, current);
+    }
+    if (!isPhysicalDirectory(parent) || dirIdentity(parent) !== parentIdentity
+      || !root && lstatSync(receipt.root, { throwIfNoEntry: false })
+      || dirIdentity(dir) !== identity || fileStamp(lstatSync(receiptPath, { bigint: true })) !== receiptStamp
+      || imageStamp(image) !== stamp) return manual;
+    return { key, state, evidence, pair: { dir, root: receipt.root, image, receiptStamp, imageStamp: stamp,
+      sha256: receipt.sha256, bytes: lstatSync(image).size } };
+  } catch { return manual; }
+}
+
+function retirementSnapshot(home: string) {
+  const entries: RetirementEntry[] = [];
+  const scan = scanRuntimeCache(home, dir => entries.push(retirementEntry(home, dir)));
+  entries.sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const counts = { active: 0, manual: 0, "root-removed": 0, "runtime-mismatch": 0 };
+  for (const { state } of entries) counts[state]++;
+  const candidate = entries.find(entry => entry.state === "root-removed" || entry.state === "runtime-mismatch");
+  const complete = scan.issues.length === 0;
+  const plan: HookRuntimeRetirementPlan = {
+    inspected: scan.inspected, issues: scan.issues, complete, counts,
+    bytes: complete ? candidate?.pair?.bytes ?? 0 : 0,
+    fingerprint: complete ? hash(JSON.stringify([home, scan.cacheStamp, entries.map(({ key, state, evidence, pair }) =>
+      [key, state, evidence, pair?.sha256])])) : null,
+  };
+  return { plan, pair: candidate?.pair };
+}
+
+export function planHookRuntimeRetirement(home: string): HookRuntimeRetirementPlan {
+  return retirementSnapshot(home).plan;
+}
+
+function verifiedRetirementImage(pair: NonNullable<RetirementEntry["pair"]>): boolean {
+  const fd = openSync(pair.image, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const start = fstatSync(fd, { bigint: true });
+    if (fileStamp(start) !== pair.imageStamp || !start.isFile() || start.nlink !== 1n) return false;
+    // ponytail: qualify at most 128 MiB per apply. If supported images outgrow
+    // this ceiling, revise the retirement budget before accepting larger images.
+    if (start.size > 128n * 1024n * 1024n) return false;
+    const bytes = Buffer.alloc(64 * 1024), sha = createHash("sha256");
+    let remaining = Number(start.size);
+    while (remaining > 0) {
+      const count = readSync(fd, bytes, 0, Math.min(bytes.length, remaining), null);
+      if (!count) return false;
+      sha.update(bytes.subarray(0, count));
+      remaining -= count;
+    }
+    return sha.digest("hex") === pair.sha256 && fileStamp(fstatSync(fd, { bigint: true })) === pair.imageStamp;
+  } finally { closeSync(fd); }
+}
+
+export function applyHookRuntimeRetirement(home: string, fingerprint: string, lock: Lock,
+  inUse: (image: string, root: string) => boolean): HookRuntimeRetirementResult {
+  let status: HookRuntimeRetirementResult["status"] = "refused";
+  let removed = 0, bytes = 0;
+  try {
+    const before = retirementSnapshot(home);
+    if (before.plan.fingerprint !== fingerprint) return { status, removed, bytes };
+    if (!before.pair) return { status: "unchanged", removed, bytes };
+    const pair = before.pair;
+    if (!privateDir(dirname(pair.dir)) || !privateDir(pair.dir)) return { status, removed, bytes };
+    lock(pair.dir, () => {
+      if (!privateDir(dirname(pair.dir)) || !privateDir(pair.dir) || !verifiedRetirementImage(pair)) return;
+      const after = retirementSnapshot(home);
+      if (after.plan.fingerprint !== fingerprint || after.pair?.dir !== pair.dir || inUse(pair.image, pair.root)) return;
+      const receipt = join(pair.dir, "active.json");
+      const stat = lstatSync(receipt, { bigint: true });
+      if (!stat.isFile() || stat.nlink !== 1n || stat.uid !== BigInt(process.getuid!()) || (stat.mode & 0o077n)
+        || fileStamp(stat) !== pair.receiptStamp || imageStamp(pair.image) !== pair.imageStamp) return;
+      unlinkSync(receipt);
+      status = "partial";
+      if (imageStamp(pair.image) !== pair.imageStamp) return;
+      unlinkSync(pair.image);
+      removed = 1;
+      bytes = pair.bytes;
+      status = "retired";
+    });
+  } catch { /* Return a path-free refusal or partial receipt and preserve other files. */ }
+  return { status, removed, bytes };
+}
+
 const runtimePreview = "Build and verify a local hook executable (about 65-95 MB plus staging space). Keep the Bun source hook if preparation fails.";
 // Only constant causes and remedies may reach setup output. Native errors can contain private paths.
 type RuntimeStatus = "build" | "reuse" | "active" | "retired" | "absent" | "source" | "unavailable" | "unchanged";

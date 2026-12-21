@@ -4,8 +4,8 @@ import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import * as runtime from "../src/hook-runtime.ts";
-import { prepareHookRuntime, previewHookRuntimeRetirement } from "../src/setup-hook-runtime.ts";
-import { hookRuntimeTargets, planSetup, runSetup, type SetupTarget } from "../src/setup.ts";
+import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRuntime, previewHookRuntimeRetirement } from "../src/setup-hook-runtime.ts";
+import { hookRuntimeTargets, planSetup, runHookRuntimeRetirement, runSetup, type SetupTarget } from "../src/setup.ts";
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { readHookSpoolStatus } from "../src/hook-spool.ts";
@@ -127,9 +127,111 @@ test("#1079 cache preview reads at most 64 entries and leaves an empty home empt
   expect(unchangedInventory(home)).toMatchObject({
     complete: false, inspected: 64, counts: { "unknown-entry": 64 }, issues: ["entry-limit"],
   });
+  expect(planHookRuntimeRetirement(home)).toMatchObject({ complete: false, fingerprint: null, inspected: 64 });
   renameSync(cache, cache + "-old");
   symlinkSync(cache + "-old", cache);
   expect(unchangedInventory(home)).toMatchObject({ complete: false, inspected: 0, issues: ["cache-unavailable"] });
+});
+
+native("#1079 confirmed retirement keeps the current image, offline installs and unknown siblings", () => {
+  const current = fixture();
+  const stale = installFixture(current.home, join(current.home, "stale"), true);
+  const offline = installFixture(current.home, join(current.home, "volume", "install"), true);
+  const sibling = join(stale.dir, "unknown");
+  writeFileSync(sibling, "keep me");
+  renameSync(stale.root, stale.root + "-moved");
+  renameSync(dirname(offline.root), join(current.home, "offline"));
+  const before = inventorySnapshot(current.home);
+  const plan = planHookRuntimeRetirement(current.home);
+  expect(inventorySnapshot(current.home)).toEqual(before);
+  expect(plan).toMatchObject({ complete: true, inspected: 3, counts: { active: 1, "root-removed": 1, manual: 1 } });
+  expect(JSON.stringify(plan)).not.toContain(current.home);
+  const lock = <T>(dir: string, run: () => T) => {
+    expect(dir).toBe(stale.dir);
+    const marker = join(dir, "setup.lock");
+    writeFileSync(marker, "held", { flag: "wx" });
+    try { return run(); } finally { unlinkSync(marker); }
+  };
+  const active = () => true, idle = () => false;
+  expect(applyHookRuntimeRetirement(current.home, plan.fingerprint!, lock, active)).toMatchObject({ status: "refused" });
+  expect(existsSync(stale.active)).toBeTrue();
+  expect(applyHookRuntimeRetirement(current.home, plan.fingerprint!, lock, idle)).toEqual({
+    status: "retired", removed: 1, bytes: plan.bytes,
+  });
+  expect(existsSync(stale.file)).toBeFalse();
+  expect(existsSync(stale.active)).toBeFalse();
+  expect(readFileSync(sibling, "utf8")).toBe("keep me");
+  expect(existsSync(current.file)).toBeTrue();
+  expect(existsSync(offline.file)).toBeTrue();
+  const after = planHookRuntimeRetirement(current.home);
+  expect(after.counts).toEqual({ active: 1, manual: 2, "root-removed": 0, "runtime-mismatch": 0 });
+  expect(applyHookRuntimeRetirement(current.home, after.fingerprint!, lock, idle)).toEqual({ status: "unchanged", removed: 0, bytes: 0 });
+});
+
+native("#1079 production confirmation takes the setup lock and removes the exact pair", () => {
+  const f = fixture();
+  f.write({ version: "98.0.0" });
+  const plan = planHookRuntimeRetirement(f.home);
+  const marker = join(f.dir, "setup.lock");
+  writeFileSync(marker, "unverifiable owner", { mode: 0o600 });
+  expect(runHookRuntimeRetirement({ HOME: f.home }, true, plan.fingerprint!).result).toMatchObject({ status: "refused" });
+  expect(existsSync(f.file)).toBeTrue();
+  unlinkSync(marker);
+  expect(runHookRuntimeRetirement({ HOME: f.home }, true, plan.fingerprint!).result)
+    .toEqual({ status: "retired", removed: 1, bytes: plan.bytes });
+  expect(readdirSync(f.dir)).toEqual([]);
+});
+
+native("#1079 a running launcher referencing a removed root blocks confirmation", async () => {
+  const f = fixture();
+  renameSync(f.root, f.root + "-moved");
+  const plan = planHookRuntimeRetirement(f.home);
+  const child = Bun.spawn([process.execPath, "-e", 'console.log("started"); await Bun.sleep(10000)', join(f.root, "bin", "amem.js")],
+    { stdout: "pipe", stderr: "ignore" });
+  try {
+    const first = await child.stdout.getReader().read();
+    expect(new TextDecoder().decode(first.value).trim()).toBe("started");
+    expect(runHookRuntimeRetirement({ HOME: f.home }, true, plan.fingerprint!).result).toMatchObject({ status: "refused" });
+    expect(existsSync(f.file)).toBeTrue();
+    expect(existsSync(f.active)).toBeTrue();
+  } finally {
+    child.kill();
+    await child.exited;
+  }
+});
+
+native.each([
+  { version: "98.0.0" }, { bun: "0.0.1" }, { platform: "freebsd-x64" }, { fingerprint: "0".repeat(64) },
+])("#1079 accessible install with a proved mismatch is eligible: %j", overrides => {
+  const f = fixture();
+  f.write(overrides);
+  expect(f.eligible()).toBeUndefined();
+  expect(planHookRuntimeRetirement(f.home)).toMatchObject({ counts: { "runtime-mismatch": 1 } });
+  chmodSync(f.root, 0);
+  try {
+    if (process.getuid?.() !== 0) expect(planHookRuntimeRetirement(f.home)).toMatchObject({ counts: { manual: 1 } });
+  } finally { chmodSync(f.root, 0o755); }
+  rmSync(join(f.root, "src", "hook-entry.ts"));
+  expect(planHookRuntimeRetirement(f.home)).toMatchObject({ counts: { manual: 1 } });
+});
+
+native("#1079 confirmation refuses a changed receipt, a busy setup and linked or substituted images", () => {
+  const f = fixture();
+  f.write({ version: "98.0.0" });
+  const lock = <T>(_dir: string, run: () => T) => run(), idle = () => false;
+  const original = planHookRuntimeRetirement(f.home);
+  const busyLock = () => { throw Error("busy"); };
+  expect(applyHookRuntimeRetirement(f.home, original.fingerprint!, busyLock, idle)).toMatchObject({ status: "refused" });
+  const replaced = <T>(_dir: string, run: () => T) => { f.write(); return run(); };
+  expect(applyHookRuntimeRetirement(f.home, original.fingerprint!, replaced, idle)).toMatchObject({ status: "refused" });
+  expect(f.eligible()).toBe(f.file);
+  f.write({ version: "98.0.0", sha256: "0".repeat(64) });
+  const invalidDigest = planHookRuntimeRetirement(f.home);
+  expect(applyHookRuntimeRetirement(f.home, invalidDigest.fingerprint!, lock, idle)).toMatchObject({ status: "refused" });
+  linkSync(f.file, join(f.dir, "alias"));
+  expect(planHookRuntimeRetirement(f.home)).toMatchObject({ counts: { manual: 1 } });
+  expect(existsSync(f.active)).toBeTrue();
+  expect(existsSync(f.file)).toBeTrue();
 });
 
 test("#1076 the runtime is optional and native only on the two qualified OS/arch pairs", () => {
@@ -196,18 +298,19 @@ native("#1076 a missing or changed image, links and unsafe permissions fall back
   }
 });
 
-native.each(["ENOEXEC", "EACCES"])("#1076 %s before intake preserves stdin, uses JIT once and emits no warning or host decision", async code => {
+native.each(["ENOEXEC", "EACCES", "ENOENT"])("#1076/#1079 %s before intake preserves stdin, uses JIT once and emits no warning or host decision", async code => {
   const install = realPath(join(import.meta.dir, "..")), runtime = fixture(install), f = hookFixture();
   try {
     expect(runtime.eligible()).toBe(runtime.file);
     await f.seed();
     const preload = join(runtime.home, "attempt.ts"), observed = join(runtime.home, "exec-error");
-    // Revoke execute permission *after* validation to exercise the real failed exec,
+    // Revoke execute permission or remove the image after validation to exercise the real failed exec,
     // not just the launcher's much earlier eligibility check.
-    writeFileSync(preload, `import { appendFileSync, chmodSync } from "node:fs";
+    writeFileSync(preload, `import { appendFileSync, chmodSync, unlinkSync } from "node:fs";
 const exec = process.execve;
 process.execve = (image, args, env) => {
   if (${code === "EACCES"}) chmodSync(image, 0o600);
+  if (${code === "ENOENT"}) unlinkSync(image);
   try { return exec(image, args, env); }
   catch (error) { appendFileSync(${JSON.stringify(observed)}, error.code); throw error; }
 };`);

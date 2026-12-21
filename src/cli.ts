@@ -802,6 +802,19 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     return [`amem skills export: ${report.root}${report.linkedFrom ? ` (linked from ${report.linkedFrom})` : ""}`, "NAME                 CHANGE     PATH / REASON", ...report.actions.map(a => `${a.name.padEnd(20)} ${a.change.padEnd(10)} ${a.path}${a.reason ? ` / ${a.reason}` : ""}`)].join("\n");
   }
   if (parsed.path[0] === "setup") {
+    if (options["--retire"] === true) {
+      const { runHookRuntimeRetirement, setupMemoryHome } = await import("./setup.ts");
+      const env = context.env ?? process.env;
+      const result = runHookRuntimeRetirement(env, options["--json"] === true,
+        options["--confirm"] === true ? options["--fingerprint"] as string : undefined);
+      if (!result.ok) context.onExitCode?.(1);
+      if (actor === "agent") {
+        const policy = configuredPolicy(setupMemoryHome(env), context.cwd ?? process.cwd());
+        assertAgentAdministrative(result.result, policy);
+        assertAgentAdministrative(result.output, policy);
+      }
+      return result.output;
+    }
     if (options["--retire-receipt"] === true) {
       const { retireSetupReceipt, SETUP_TARGETS } = await import("./setup.ts");
       const target = SETUP_TARGETS.find(item => item === parsed.positionals[0])!;
@@ -851,7 +864,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       return output;
     }
     if (parsed.positionals.length !== 1 || options["--apply"] === true && options["--undo"] === true
-      || options["--adopt-current"] === true && (options["--apply"] !== true || parsed.positionals[0] === "console")) throw new CommandUsageError("usage: amem setup claude|codex|kimi|pi|qwen|jcode|opencode|gemini|agy|all|console [--root <abs path>] [--apply [--adopt-current]|--undo] | amem setup hook-runtime [--apply|--undo] [--json] | amem setup agy --list [--json] | amem setup agy --refresh [--root <abs path>] [--apply [--adopt-current]] [--json]");
+      || options["--adopt-current"] === true && (options["--apply"] !== true || parsed.positionals[0] === "console")) throw new CommandUsageError("usage: amem setup claude|codex|kimi|pi|qwen|jcode|opencode|gemini|agy|all|console [--root <abs path>] [--apply [--adopt-current]|--undo] | amem setup hook-runtime [--apply|--undo] [--json] | amem setup hook-runtime --list [--json] | amem setup hook-runtime --retire [--confirm --fingerprint <hex>] [--json] | amem setup agy --list [--json] | amem setup agy --refresh [--root <abs path>] [--apply [--adopt-current]] [--json]");
     if (parsed.positionals[0] === "console") {
       const { consoleSetup, consoleSetupText } = await import("./setup-console.ts");
       const mode = options["--apply"] === true ? "apply" : options["--undo"] === true ? "undo" : "preview";

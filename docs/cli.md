@@ -134,6 +134,8 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 `amem setup hook-runtime --list [--json]` reports a bounded, read-only cache inventory with counts and reasons for incomplete inspection. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for the inspection limit and how to interpret the result.
 
+`amem setup hook-runtime --retire [--json]` previews one eligible hook image and reports a fingerprint. Repeat it with `--confirm --fingerprint <hex>` to retire that image and its receipt. The command keeps active and unverified entries. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for eligibility and backup guidance.
+
 | `hookRuntimeStatus` | Meaning |
 |---|---|
 | `build` | Preview would build and verify an executable. |
