@@ -4,6 +4,7 @@ import { parseRecordLines } from "./hook-record.ts";
 import { resolveAlias } from "./memory/aliases.ts";
 import { readCaptureSessionSnapshot } from "./memory/capture-export.ts";
 import { configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
+import { hookSettings } from "./memory/lazy-module.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { createStandalonePolicy } from "./memory/policy.ts";
 import { stripPrivateDeep } from "./memory/private-spans.ts";
@@ -31,7 +32,7 @@ type Source = "caller-supplied" | "capture";
 type Text = { text: string; source: Source };
 type File = { path: string; commit?: string; source: Source };
 const CALLER = "caller-supplied";
-const MAX_BYTES = 4096;
+export const HANDOFF_BRIEF_BYTES = 4096;
 // ponytail: cap each section at 64 items. A larger handoff needs a paged source contract.
 const MAX_ITEMS = 64;
 const TOOL_EVENTS = new Set(["PreToolUse", "PostToolUse", "PostToolUseFailure"]);
@@ -47,7 +48,10 @@ export function buildHandoffBrief(options: HandoffBriefOptions): BriefResult {
     assertNoPendingPurge(base);
     const policyVersion = policyVersionReader(() => base, cwd), version = policyVersion();
     const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd));
-    const readBudget = () => Math.min(MAX_BYTES, loadAmemConfig(base, repoConfigRoot(cwd)).config.briefBytes ?? MAX_BYTES);
+    const readBudget = () => {
+      const setting = hookSettings(base), bytes = setting("brief.handoff_bytes", HANDOFF_BRIEF_BYTES);
+      return Math.min(bytes, loadAmemConfig(base, repoConfigRoot(cwd)).config.briefBytes ?? bytes);
+    };
     const budget = readBudget();
     const { checkpoint } = options;
     const coverage: BriefResult["coverage"] = { curated: "unavailable", work: "complete", capture: "complete" };

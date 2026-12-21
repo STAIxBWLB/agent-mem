@@ -2,11 +2,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StandalonePolicyOptions } from "./memory/policy.ts";
+import { hookSettings } from "./memory/lazy-module.ts";
 import { shardDir, shardMachineDir } from "./memory/shard.ts";
 import type { WorkListFields, WorkListView } from "./memory/work-lists.ts";
 
 /** Shared bound for the derived work snapshot; it holds every current list, closed ones included, with every item. */
 export const WORK_BRIEF_BYTES = 16 * 1024;
+export function workBriefBytes(base: string): number { const setting = hookSettings(base); return setting("brief.work_bytes", WORK_BRIEF_BYTES); }
 const SCHEMA = "agent-mem.brief-work/v1", MAX_FIELDS = 64;
 /** Lists one snapshot keeps; past this the brief reports the work section partial. */
 export const WORK_BRIEF_VIEWS = 32;
@@ -108,13 +110,14 @@ const validSegments = (input: unknown): input is WorkSegment[] => Array.isArray(
 export function readWorkBrief(binding: WorkBriefBinding): WorkBrief | undefined {
   let fd: number | undefined;
   try {
+    const maxBytes = workBriefBytes(binding.base);
     fd = openSync(workBriefFile(binding), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.size < 1 || stat.size > WORK_BRIEF_BYTES || (stat.mode & 0o077) !== 0) return;
-    const bytes = Buffer.alloc(WORK_BRIEF_BYTES + 1);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid?.() || stat.size < 1 || stat.size > maxBytes || (stat.mode & 0o077) !== 0) return;
+    const bytes = Buffer.alloc(maxBytes + 1);
     const size = readSync(fd, bytes, 0, bytes.length, 0); // one bounded read, including an oversize sentinel
     const after = fstatSync(fd);
-    if (size !== stat.size || size > WORK_BRIEF_BYTES || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) return;
+    if (size !== stat.size || size > maxBytes || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs) return;
     const brief = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size))) as WorkBrief;
     if (brief.schema !== SCHEMA || brief.project !== binding.project || !validSegments(brief.segments)
       || typeof brief.policy !== "string" || !brief.policy || typeof brief.truncated !== "boolean"
@@ -131,7 +134,7 @@ export function readWorkBrief(binding: WorkBriefBinding): WorkBrief | undefined 
  */
 export function writeWorkBrief(binding: WorkBriefBinding, brief: WorkBrief): boolean {
   const body = JSON.stringify(brief) + "\n";
-  if (Buffer.byteLength(body) > WORK_BRIEF_BYTES) return false;
+  if (Buffer.byteLength(body) > workBriefBytes(binding.base)) return false;
   const file = workBriefFile(binding), temporary = `${file}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });

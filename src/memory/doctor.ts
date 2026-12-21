@@ -22,6 +22,8 @@ import { readCaptureDrops } from "./metrics.ts";
 import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
 import { countEmptyShards } from "./empty-shards.ts";
+import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
+import { machineSettings } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -56,6 +58,7 @@ export type Cli = typeof CLIS[number];
 export const CAPTURE_STALE_MS = 7 * 86400_000;
 /** A sync remote whose last success is older than this needs attention. */
 export const SYNC_STALE_MS = 7 * 86400_000;
+/** The hook's own ceiling; the brief.session_tokens setting can only lower what doctor measures. */
 const DEFAULT_BRIEF_TOKENS = 1200;
 const COPY_LIMIT_BYTES = 64 * 1024 * 1024;
 /** Notes read per project for the duplicate and stale checks; a report says when a project has more. */
@@ -502,7 +505,7 @@ async function briefSection(options: DoctorOptions, curated: MemoryStore | undef
   if (copyFailed) return unavailable(copyFailed);
   let configured: number | undefined;
   try { configured = loadAmemConfig(options.home, repoConfigRoot(options.cwd)).config.briefBytes; } catch { /* the policy section reports it */ }
-  const budget = Math.min(DEFAULT_BRIEF_TOKENS, configured ?? Number.MAX_SAFE_INTEGER);
+  const setting = machineSettings(options.home), budget = Math.min(DEFAULT_BRIEF_TOKENS, setting("brief.session_tokens", SESSION_BRIEF_TOKENS), configured ?? Number.MAX_SAFE_INTEGER);
   try {
     const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now,
       measureOnly: { ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) } });

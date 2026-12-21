@@ -1,9 +1,9 @@
 import { DISPLAY_TOOLS, readDeadline, remainingReadMs, withReadDeadline } from "./memory/read-deadline.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { packEvidence } from "./memory/evidence.ts";
+import { EVIDENCE_DEFAULT_BYTES, EVIDENCE_DEFAULT_LIMIT, packEvidence } from "./memory/evidence.ts";
 import { createHash, randomUUID } from "node:crypto";
-import { buildIntentBrief } from "./memory/intent-brief.ts";
-import { createIntentBriefSource, recallViewIsLive } from "./memory/recall.ts";
+import { INTENT_BRIEF_BYTES, buildIntentBrief } from "./memory/intent-brief.ts";
+import { RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT, createIntentBriefSource, recallViewIsLive } from "./memory/recall.ts";
 import { createRecallStalenessProbe } from "./memory/recall-staleness.ts";
 import { recordMemoryUse } from "./memory/use-telemetry.ts";
 import { lstatSync, statSync } from "node:fs";
@@ -26,6 +26,8 @@ import { ProfileLockWithoutIntent, registerReaderLease } from "./memory/reader-l
 import { isPublicPruneLock } from "./memory/profile-lock-diagnostic.ts";
 import { livePlacementAdvance, settledPlacementAdvance } from "./memory/public-prune-advance.ts";
 import { PendingPruneIntent } from "./memory/public-prune-view.ts";
+import { rankingWeights } from "./memory/search-score.ts";
+import { machineSettings, type SettingReader } from "./memory/settings-file.ts";
 import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from "./memory/search-fts.ts";
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
@@ -73,7 +75,8 @@ export interface MemoryMcp { tools: McpHandlers; close(): void; onEmitted: NonNu
 export class McpCallBusyError extends Error { constructor() { super("mcp call busy"); this.name = "McpCallBusyError"; } }
 const unavailable = (): never => { throw new Error("memory operation unavailable"); };
 const bound = (args: Record<string, unknown>, keys: string[]) => { if (Object.keys(args).some(key => !keys.includes(key))) unavailable(); };
-const limitOf = (args: Record<string, unknown>): number => args.limit === undefined ? 20 : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= 100 ? Number(args.limit) : unavailable();
+const limitOf = (args: Record<string, unknown>, setting: SettingReader): number => args.limit === undefined ? setting("recall.default_limit", RECALL_DEFAULT_LIMIT)
+  : Number.isSafeInteger(args.limit) && Number(args.limit) >= 1 && Number(args.limit) <= setting("recall.max_limit", RECALL_MAX_LIMIT) ? Number(args.limit) : unavailable();
 const textOf = (args: Record<string, unknown>, key: string, optional = false): string | undefined => {
   const value = args[key]; if (value === undefined && optional) return undefined;
   return typeof value === "string" && value.trim() && !value.includes("\0") ? value : unavailable();
@@ -427,7 +430,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const tools: McpHandlers = {
       async amem_evidence(args) {
         bound(args, ["question", "limit", "maxBytes"]); guard();
-        const question = textOf(args, "question")!, cap = args.limit ?? 10, maxBytes = args.maxBytes ?? 4096;
+        const question = textOf(args, "question")!, setting = machineSettings(base), weights = rankingWeights(setting), cap = args.limit ?? setting("evidence.default_limit", EVIDENCE_DEFAULT_LIMIT), maxBytes = args.maxBytes ?? setting("evidence.default_bytes", EVIDENCE_DEFAULT_BYTES);
         if (question.length > 1000 || !Number.isSafeInteger(cap) || Number(cap) < 1 || Number(cap) > 20 || !Number.isSafeInteger(maxBytes) || Number(maxBytes) < 256 || Number(maxBytes) > 8192) unavailable();
         if (!await currentPolicy().screen({ question })) unavailable(); guard();
         const index = new SearchIndex(":memory:");
@@ -445,7 +448,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           const ranks = new Map((index.available ? index.query(question, SEARCH_CANDIDATES, project) : []).map(row => [row.ref, row.rank]));
           const ranked = notes.flatMap(view => {
             const rank = ranks.get(view.id); if (index.available && rank === undefined) return [];
-            const score = -(rank ?? -1) * (view.tier === "long" ? 1 : 0.9) / (1 + Math.max(0, now - Date.parse(view.at)) / (30 * 86400_000));
+            const score = -(rank ?? -1) * (view.tier === "long" ? weights.tierLong : weights.tierDefault) / (1 + Math.max(0, now - Date.parse(view.at)) / (weights.monthDays * 86400_000));
             return [{ view, score }];
           }).sort((a, b) => b.score - a.score || a.view.id.localeCompare(b.view.id)).map(row => row.view);
           const result = packEvidence(ranked, { project, question, limit: Number(cap), maxBytes: Number(maxBytes), now: readNow });
@@ -454,14 +457,14 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         } finally { index.close(); }
       },
       async amem_search(args) {
-        bound(args, ["query", "limit", "since", "includeCapture", "explain", "ungrouped"]); const query = textOf(args, "query")!, limit = limitOf(args), since = sinceOf(args);
+        bound(args, ["query", "limit", "since", "includeCapture", "explain", "ungrouped"]); const query = textOf(args, "query")!, setting = machineSettings(base), limit = limitOf(args, setting), since = sinceOf(args);
         if (args.includeCapture !== undefined && typeof args.includeCapture !== "boolean") unavailable();
         if (args.ungrouped !== undefined && typeof args.ungrouped !== "boolean") unavailable();
         if (args.explain !== undefined && typeof args.explain !== "boolean") unavailable();
         if (!await currentPolicy().screen({ query })) unavailable();
         // ponytail: scan all matches into private disposable disk state, keeping one body page in JS.
         // Work scales with matches; a policy-bound cache is the upgrade if this reaches the unchanged watchdog.
-        const index = new ScreenedSearchIndex<SearchValue>();
+        const index = new ScreenedSearchIndex<SearchValue>(rankingWeights(setting));
         const releaseIndex = () => index.close(); closers.push(releaseIndex);
         try {
           const words = query.toLowerCase().split(/\s+/).filter(Boolean), activeStore = readStore(true);
@@ -528,7 +531,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       },
       async amem_timeline(args) {
         bound(args, ["id", "since", "limit", "expand"]);
-        const id = textOf(args, "id", true), since = sinceOf(args), limit = limitOf(args);
+        const id = textOf(args, "id", true), since = sinceOf(args), limit = limitOf(args, machineSettings(base));
         if (args.expand !== undefined && typeof args.expand !== "boolean") unavailable();
         guard();
         const activeStore = readStore(true);
@@ -560,7 +563,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       async amem_brief(args) {
         bound(args, ["intent", "paths", "symbols", "maxBytes"]); guard();
         const values = (key: string): string[] => { const value = args[key]; if (value === undefined) return []; if (!Array.isArray(value) || value.length > 150 || value.some(item => typeof item !== "string" || item.length > 512 || item.includes("\0"))) return unavailable(); return value as string[]; };
-        const intent = textOf(args, "intent")!, paths = values("paths"), symbols = values("symbols"), maxBytes = args.maxBytes ?? 2048;
+        const intent = textOf(args, "intent")!, paths = values("paths"), symbols = values("symbols"), setting = machineSettings(base), maxBytes = args.maxBytes ?? setting("brief.intent_bytes", INTENT_BRIEF_BYTES);
         if (intent.length > 1000 || !Number.isSafeInteger(maxBytes) || Number(maxBytes) < 1 || Number(maxBytes) > 8192) return unavailable();
         const activeStore = readStore();
         if (!activeStore) return observed({ brief: "", bytes: 0, truncated: false, state: "known" }, []);
@@ -570,7 +573,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         return observed({ brief: result.text, bytes: result.bytes, truncated: result.truncated, state: result.state }, result.items.map(view => view.id), result.items);
       },
       async amem_graph(args) {
-        bound(args, ["start", "hops", "limit"]); const start = textOf(args, "start")!, cap = limitOf(args), hops = args.hops ?? 1;
+        bound(args, ["start", "hops", "limit"]); const start = textOf(args, "start")!, cap = limitOf(args, machineSettings(base)), hops = args.hops ?? 1;
         if (hops !== 1 && hops !== 2) unavailable();
         const rows = (await curated()).filter(row => recallViewIsLive(row, readNow())); const result = screenedGraph(rows, start, Number(hops), cap); guard(); return observed(result, result.nodes.filter(node => node.id.startsWith("mem:")).map(node => node.id.slice(4)), rows.filter(row => result.nodes.some(node => node.id === `mem:${row.id}`)));
       },
@@ -625,7 +628,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           ...(args.kind === undefined ? {} : { noteKind: args.kind as "decision" | "contract" | "fail" }) };
         return propose(input, target);
       },
-      async amem_vault_candidates(args) { bound(args, ["limit"]); guard(); const activeStore = readStore(); if (!activeStore) return []; const result = await vaultCandidates(activeStore, { project, policy: currentPolicy(), limit: limitOf(args) }); guard(); return result; },
+      async amem_vault_candidates(args) { bound(args, ["limit"]); guard(); const activeStore = readStore(); if (!activeStore) return []; const result = await vaultCandidates(activeStore, { project, policy: currentPolicy(), limit: limitOf(args, machineSettings(base)) }); guard(); return result; },
       async amem_capacity(args) { bound(args, []); guard(); const report = capacityReport({ memoryDir: base }); if (!await policy.screen(report)) unavailable(); guard(); return report; },
     };
     const exposed = { ...tools };

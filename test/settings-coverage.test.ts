@@ -50,9 +50,6 @@ const ALLOWED: readonly string[] = [
   "memory/read-deadline.ts:READ_BUDGET_MS",
   "memory/record-variant-log.ts:RECORD_VARIANTS_DAYS",
   "memory/record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES",
-  "memory/search-score.ts:CAPTURE_CONVERSATION_WEIGHT",
-  "memory/search-score.ts:CAPTURE_RECORD_WEIGHT",
-  "memory/search-score.ts:MONTH_DAYS",
   "memory/store.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/store.ts:READ_BUDGET_MS",
   "memory/sync-cadence.ts:MAX_FAILURES",
@@ -76,6 +73,8 @@ function sources(dir: string, out: string[] = []): string[] {
 const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
 // `setting("key", CONSTANT)` is a resolver read (settings-file.ts, lazy-module.ts); the pairing test below checks each one.
 const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z_.]+)", ([A-Z_]+)\)/g;
+// A plain named import is not a read either; its uses are what count. A renaming import still counts, so an alias cannot hide one.
+const imports = /^import \{(?![^}]* as )[^}]*\} from "[^"]+";$/gm;
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {
@@ -86,7 +85,7 @@ export function directReads(): string[] {
     const pattern = new RegExp(`\\b${symbol}\\b`, "g");
     for (const file of files) {
       if (resolverFiles.has(file.rel)) continue;
-      const uses = file.text.replace(reexports, "").replace(settingCalls, "").match(pattern)?.length ?? 0;
+      const uses = file.text.replace(reexports, "").replace(imports, "").replace(settingCalls, "").match(pattern)?.length ?? 0;
       if (uses > (basename(file.rel) === module ? 1 : 0)) found.add(`${file.rel}:${symbol}`);
     }
   }

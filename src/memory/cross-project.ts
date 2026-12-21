@@ -1,6 +1,8 @@
 import { readDeadline, withReadDeadline } from "./read-deadline.ts";
 import { bindHostPolicyFloor, HostPolicyFloorError } from "./host-policy-floor.ts";
 import { captureSearchWindows } from "./search-fts.ts";
+import { rankingWeights } from "./search-score.ts";
+import { machineSettings } from "./settings-file.ts";
 import { captureCutoffs, captureWindowDays } from "./capture-windows.ts";
 import { readCaptureConfig, type CaptureRow } from "./capture.ts";
 import { walkShards } from "./catalog.ts";
@@ -49,7 +51,7 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
   const limit = opts.limit ?? 50;
   if (!query.trim()) throw new Error("usage: amem search --all-projects <words>");
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new Error("--limit takes a number from 1 to 500");
-  const now = (opts.now ?? Date.now)(), hits: CrossHit[] = [], projects: string[] = [];
+  const now = (opts.now ?? Date.now)(), captureWeight = rankingWeights(machineSettings(base)).tierCapture, hits: CrossHit[] = [], projects: string[] = [];
   let engine: "fts5" | "substring" = "fts5";
   for (const shard of readableProjects(base, opts)) {
     projects.push(shard.key);
@@ -70,7 +72,7 @@ export function searchAllProjects(base: string, query: string, opts: { limit?: n
         // #1104: authored rows within the authored window, tool and other hook events within the shorter tool window.
         const w = captureWindowDays(dir, base, readCaptureConfig(dir, base).retentionDays), cut = captureCutoffs(now, w.tool, w.authored);
         for (const { row, rank } of captureSearchWindows(dir, query, Math.max(limit * 4, 32), cut?.authored, cut?.tool, { weightEvents: false, onePerSession: false })) {
-          hits.push({ source: "capture", score: -rank * 0.5, capture: row as CaptureRow, project: shard.key });
+          hits.push({ source: "capture", score: -rank * captureWeight, capture: row as CaptureRow, project: shard.key });
         }
       }
     }

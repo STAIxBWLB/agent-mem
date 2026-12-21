@@ -97,6 +97,19 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "ranking.conversation_weight": { min: 0.1, max: 10, integer: false },
   "ranking.record_weight": { min: 0.1, max: 10, integer: false },
   "ranking.month_days": { min: 1, max: 365, integer: true },
+  "ranking.tier_long_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.tier_capture_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.tier_default_weight": { min: 0.1, max: 10, integer: false },
+  "brief.session_tokens": { min: 256, max: 8192, integer: true },
+  "brief.session_pages": { min: 1, max: 32, integer: true },
+  "brief.handoff_bytes": { min: 512, max: 16384, integer: true },
+  "brief.work_bytes": { min: 4096, max: 65536, integer: true },
+  "brief.intent_bytes": { min: 256, max: 8192, integer: true },
+  "evidence.default_bytes": { min: 256, max: 8192, integer: true },
+  "evidence.default_limit": { min: 1, max: 20, integer: true },
+  "recall.default_limit": { min: 1, max: 100, integer: true },
+  "recall.max_limit": { min: 1, max: 100, integer: true }, // group B: max is the built-in
+  "store.list_limit": { min: 1, max: 5000, integer: true },
   "ingest.max_files": { min: 1, max: 128, integer: true },
   "ingest.max_records": { min: 1, max: 4096, integer: true },
   "ingest.max_depth": { min: 1, max: 8, integer: true },
@@ -121,7 +134,7 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
 const boundsOf = (key: string) => Object.hasOwn(SETTING_BOUNDS, key) ? SETTING_BOUNDS[key] : undefined;
 /** Group B keys: configurable downward only; their max is the built-in. */
 const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes", "hook.handler_ms", "capture.busy_timeout_ms",
-  "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms"]);
+  "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms", "recall.max_limit"]);
 export const isLowerOnlySetting = (key: string): boolean => LOWER_ONLY.has(key);
 
 // File readers own repair advice. Proposed values use the same checks with a command-specific retry.
@@ -205,6 +218,7 @@ export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
   "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
   "candidates.due_days": CANDIDATE_DUE_MS / DAY,
   "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
+  "recall.default_limit": 20,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
@@ -227,6 +241,8 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
     fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
   if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
     fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
+  if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
+    fail(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
   const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
   if (named("hook.handler_ms", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms") && (hook > v("hook.handler_ms") || v("hook.handler_ms") > HOOK_BUDGET_MS))
     fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);

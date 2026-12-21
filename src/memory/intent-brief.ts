@@ -1,3 +1,4 @@
+import { builtInSettings } from "./settings-file.ts";
 import type { RecallStalenessReason } from "./recall-staleness.ts";
 import { planGuardNodes } from "./plan-guard.ts";
 import { requestedNodeMatcher } from "./intent-node-matcher.ts";
@@ -23,6 +24,8 @@ export interface IntentBriefOptions {
   stale?: (view: View) => boolean | undefined; now?: () => number;
 }
 export interface IntentBriefResult { text: string; items: View[]; bytes: number; truncated: boolean; state: "known" | "unknown" }
+/** Default body bytes of an intent brief. */
+export const INTENT_BRIEF_BYTES = 2048;
 export const INTENT_BRIEF_SCAN_LIMIT = 5000, INTENT_BRIEF_ITEM_LIMIT = 64;
 /**
  * #316: rows that reach the host screen per call. A row pays it only when it can reach the brief (it is about a plan node, it
@@ -66,7 +69,7 @@ function lineOf(view: View, stale: RecallStalenessReason | "unknown" | undefined
 export async function buildIntentBrief(source: IntentBriefSource, options: IntentBriefOptions): Promise<IntentBriefResult> {
   try {
     if (options.allowed?.() === false) return empty();
-    const cap = options.maxBytes ?? 2048;
+    const setting = builtInSettings, cap = options.maxBytes ?? setting("brief.intent_bytes", INTENT_BRIEF_BYTES);
     if (!Number.isSafeInteger(cap) || cap < 1 || cap > 8192) throw Error("invalid intent brief byte limit");
     const context = { project: options.project, cwd: options.cwd, repo: options.repo }, query = { ...context, intent: options.intent, paths: [...options.paths ?? []], symbols: [...options.symbols ?? []] };
     const revision = () => {
