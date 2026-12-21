@@ -42,7 +42,6 @@ const ALLOWED: readonly string[] = [
   "memory/empty-shards.ts:CAPTURE_BUSY_TIMEOUT_MS",
   "memory/empty-shards.ts:EMPTY_SHARD_IDLE_MS",
   "memory/empty-shards.ts:RETIRED_GRACE_MS",
-  "memory/external-import.ts:EXTERNAL_IMPORT_LIMITS",
   "memory/import.ts:CAPTURE_MAX_EXCERPT",
   "memory/lifecycle-log.ts:MAX_LOG_BYTES",
   "memory/machine.ts:HANDLER_MS",

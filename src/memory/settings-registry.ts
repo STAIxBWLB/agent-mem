@@ -21,7 +21,7 @@ import { OLD_SCRATCH_AGE_MS, CAPTURE_STALE_MS, SYNC_STALE_MS, SESSION_COVERAGE_D
 import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 import { SYNC_INTERVAL_MS, SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, MAX_FAILURES, SYNC_IF_DUE_DEADLINE_MS } from "./sync-cadence.ts";
 import { CAPTURE_CONVERSATION_WEIGHT, CAPTURE_RECORD_WEIGHT, MONTH_DAYS } from "./search-score.ts";
-import { EXTERNAL_IMPORT_LIMITS } from "./external-import.ts";
+import { CAPTURE_EXPORT_LIMITS, EXTERNAL_IMPORT_LIMITS, IMPORT_FIXED, INGEST_FIXED, INGEST_LIMITS, MAX_CAPTURE_DATABASE_BYTES } from "./settings-io-defaults.ts";
 import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS, SPOOL_MAX_MS } from "./capture-input.ts";
 import { READ_BUDGET_MS } from "./read-deadline.ts";
 import { MUTATION_BUSY_TIMEOUT_MS } from "./mutation.ts";
@@ -143,10 +143,15 @@ export const SETTINGS: readonly SettingDef[] = [
   a("ranking.record_weight", "ranking", "weight", CAPTURE_RECORD_WEIGHT, 0.1, 10, ["search-score.ts:CAPTURE_RECORD_WEIGHT"]),
   a("ranking.month_days", "ranking", "days", MONTH_DAYS, 1, 365, ["search-score.ts:MONTH_DAYS"]),
   // Import and ingest.
-  a("import.max_files", "import", "count", EXTERNAL_IMPORT_LIMITS.maxFiles, 1, 100_000, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
-  a("import.max_depth", "import", "count", EXTERNAL_IMPORT_LIMITS.maxDepth, 1, 64, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
-  a("import.max_file_bytes", "import", "bytes", EXTERNAL_IMPORT_LIMITS.maxFileBytes, 1024, 64 * MIB, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
-  a("import.max_candidates_per_run", "import", "count", EXTERNAL_IMPORT_LIMITS.maxCandidatesPerRun, 1, 10_000, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("ingest.max_files", "import", "count", INGEST_LIMITS.maxFiles, 1, INGEST_LIMITS.maxFiles, ["settings-io-defaults.ts:INGEST_LIMITS"]),
+  a("ingest.max_records", "import", "count", INGEST_LIMITS.maxRecords, 1, INGEST_LIMITS.maxRecords, ["settings-io-defaults.ts:INGEST_LIMITS"]),
+  a("ingest.max_depth", "import", "count", INGEST_LIMITS.maxDepth, 1, INGEST_LIMITS.maxDepth, ["settings-io-defaults.ts:INGEST_LIMITS"]),
+  a("capture_export.max_rows", "import", "count", CAPTURE_EXPORT_LIMITS.maxRows, 1, CAPTURE_EXPORT_LIMITS.maxRows, ["settings-io-defaults.ts:CAPTURE_EXPORT_LIMITS"]),
+  a("capture_export.max_output_bytes", "import", "bytes", CAPTURE_EXPORT_LIMITS.maxOutputBytes, 1024, CAPTURE_EXPORT_LIMITS.maxOutputBytes, ["settings-io-defaults.ts:CAPTURE_EXPORT_LIMITS"]),
+  a("import.max_files", "import", "count", EXTERNAL_IMPORT_LIMITS.maxFiles, 1, 100_000, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_depth", "import", "count", EXTERNAL_IMPORT_LIMITS.maxDepth, 1, 64, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_file_bytes", "import", "bytes", EXTERNAL_IMPORT_LIMITS.maxFileBytes, 1024, 64 * MIB, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_candidates_per_run", "import", "count", EXTERNAL_IMPORT_LIMITS.maxCandidatesPerRun, 1, 10_000, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
   // Group B: downward only.
   b("capture.max_excerpt", "capture-limits", "bytes", CAPTURE_MAX_EXCERPT, ["capture-input.ts:CAPTURE_MAX_EXCERPT"], "repository-narrow"),
   b("capture.max_paths", "capture-limits", "count", CAPTURE_MAX_PATHS, ["capture-input.ts:CAPTURE_MAX_PATHS"], "repository-narrow"),
@@ -167,6 +172,18 @@ export interface FixedValue { readonly name: string; readonly value: number | st
 
 /** Group C (D6) and the D2 fallback: named, documented, not configurable. */
 export const GROUP_C: readonly FixedValue[] = [
+  { name: "import.max_directories", value: IMPORT_FIXED.maxDirectories, reason: "bound filesystem traversal" },
+  { name: "import.max_entries_per_directory", value: IMPORT_FIXED.maxEntriesPerDirectory, reason: "bound directory enumeration" },
+  { name: "import.candidate_text_chars", value: IMPORT_FIXED.candidateTextChars, reason: "keep candidate chunks compatible with the writer" },
+  { name: "import.title_chars", value: IMPORT_FIXED.titleChars, reason: "keep candidate titles compatible with the writer" },
+  { name: "ingest.max_record_bytes", value: INGEST_FIXED.maxRecord, reason: "bound native record and header parsing" },
+  { name: "ingest.max_bytes", value: INGEST_FIXED.maxBytes, reason: "bound source I/O" },
+  { name: "ingest.max_cursor_bytes", value: INGEST_FIXED.maxCursorBytes, reason: "bound cursor and sidecar reads" },
+  { name: "ingest.max_discovery", value: INGEST_FIXED.maxDiscovery, reason: "bound native discovery work" },
+  { name: "ingest.anchor_bytes", value: INGEST_FIXED.anchorBytes, reason: "preserve cursor identity across runs" },
+  { name: "ingest.default_files", value: INGEST_FIXED.defaultFiles, reason: "per-run file default, subject to ingest.max_files" },
+  { name: "ingest.default_bytes", value: INGEST_FIXED.defaultBytes, reason: "per-run byte default within the source I/O bound" },
+  { name: "capture_export.max_database_bytes", value: MAX_CAPTURE_DATABASE_BYTES, reason: "bound the native database scan" },
   { name: "READ_ONLY_PROJECT_EXPORT_MAX_ROWS", value: READ_ONLY_PROJECT_EXPORT_MAX_ROWS, reason: "whole-export safety bound for read-only project export" },
   { name: "note.ttl_ms", value: NOTE_EXPIRY.ttl, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
   { name: "note.unsettled_ms", value: NOTE_EXPIRY.unsettledMs, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },

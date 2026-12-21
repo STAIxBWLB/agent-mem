@@ -12,6 +12,31 @@ CLI flags override the corresponding setting for one invocation. `capacity.disk_
 
 The limit keys are `list.limit`, `search.limit`, `usage.limit`, `vault_candidates.limit`, `review.targets_limit`, `review.list_limit`, `import.claude_mem_limit` and `project.export_page_limit`. Omit a key to keep the handler's existing default, including the MCP default for marked reads. Read-only project export uses the page default only for paged requests. The group C whole-export safety bound (`READ_ONLY_PROJECT_EXPORT_MAX_ROWS`, 20,000 rows) also caps the page size.
 
+## Import and ingest limits
+
+Each operation reads the machine settings once. Set whole numbers in the memory home's `settings.json`. For example, `amem config set ingest.max_records 500` previews a lower per-call limit. Run the confirmation command from the preview to apply it.
+
+| Setting | Default | Range | Effect |
+| --- | ---: | --- | --- |
+| `import.max_files` | 256 | 1 to 100000 | Files per external import, shared across both Codex roots |
+| `import.max_depth` | 16 | 1 to 64 | Codex memory directory depth below the root. Claude uses its fixed project layout. |
+| `import.max_file_bytes` | 1048576 | 1024 to 67108864 | Bytes read per external file. The receipt counts truncated files. |
+| `import.max_candidates_per_run` | 100 | 1 to 10000 | New candidates per import, subject to queue capacity |
+| `ingest.max_files` | 128 | 1 to 128 | Ceiling on transcript source attempts, including trusted library calls. The ordinary invocation attempts up to 32. |
+| `ingest.max_records` | 4096 | 1 to 4096 | Physical transcript records per call, including headers and skipped records |
+| `ingest.max_depth` | 8 | 1 to 8 | Recursive transcript discovery depth. It does not change indexed discovery or the fixed Qwen layout. |
+| `capture_export.max_rows` | 1000 | 1 to 1000 | Session rows examined before screening |
+| `capture_export.max_output_bytes` | 4194304 | 1024 to 4194304 | Encoded JSONL capture lines including their newlines, excluding the trailer |
+
+The ingest settings apply to Codex, Kimi, Pi and Qwen. Run ingest again when a file or record budget leaves work outstanding. A deeper directory stays outside discovery until the depth limit changes. Exceeding an export limit returns only an incomplete trailer with reason `bounds`. These limits do not change internal handoff reads.
+
+The following group C values are read-only in `amem config show`.
+
+- `import.max_directories` (512) bounds traversal per root and `import.max_entries_per_directory` (512) bounds enumeration. `import.candidate_text_chars` (3000) and `import.title_chars` (200) keep chunks and titles within writer limits.
+- `ingest.default_files` (32) and `ingest.default_bytes` (4 MiB) preserve the ordinary per-call budgets. Trusted callers can request up to 128 files and `ingest.max_bytes` (16 MiB), subject to the configured file ceiling. The byte ceiling bounds source I/O.
+- `ingest.max_record_bytes` (256 KiB) bounds parser and header allocations. `ingest.max_discovery` (4096) bounds directory and index scans. `ingest.max_cursor_bytes` (128 KiB) bounds cursor and sidecar reads. `ingest.anchor_bytes` (1024) preserves the identity check on previously consumed input.
+- `capture_export.max_database_bytes` (512 MiB) limits scans of native databases that may lack a session index.
+
 ## Capture export
 
 The machine's `amem.config.json` can opt in up to 64 canonical project keys through `captureExportProjects`. It defaults to an empty list. Repository configuration cannot enable capture export and continues to narrow the configured privacy policy. Run the export from the opted-in project so its repository policy applies. See [the finished-session contract](contracts.md#finished-session-capture-export-772).

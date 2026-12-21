@@ -4,6 +4,8 @@ import { closeSync, chmodSync, existsSync, readdirSync, renameSync, rmdirSync, r
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
+import { INGEST_FIXED } from "./memory/settings-io-defaults.ts";
+import { resolveSettings } from "./memory/settings.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
 import type { KimiDiscoveryLimit } from "./memory/kimi-ingest.ts";
@@ -40,8 +42,8 @@ export interface IngestReceipt {
 type Scope = "own" | "foreign" | "unknown";
 interface Position { identity: string; offset: number; anchor: string; scope: Scope; protocol: string; cutoff: string; skipping: 0 | 1 }
 interface Cursor extends Position { token: string | null; pid: number | null; signature: string | null }
-const MAX_BYTES = 16 * 1024 * 1024, DEFAULT_BYTES = 4 * 1024 * 1024, MAX_FILES = 128, DEFAULT_FILES = 32;
-const MAX_CURSOR_BYTES = 128 * 1024;
+const { maxBytes: MAX_BYTES, defaultBytes: DEFAULT_BYTES, maxFiles: MAX_FILES, defaultFiles: DEFAULT_FILES,
+  maxCursorBytes: MAX_CURSOR_BYTES, maxRecord: MAX_RECORD, maxDiscovery: MAX_DISCOVERY, anchorBytes: ANCHOR_BYTES } = INGEST_FIXED;
 // Bump after extending the verified Qwen decoder: replay skipped versions with existing capture receipts deduplicating accepted rows.
 const QWEN_CONTRACT = "qwen-0.27.1-v2";
 /** #839 B2: Qwen writer versions whose message and compaction records are fixture-verified (native shapes read 2026-12-12). */
@@ -51,7 +53,6 @@ const VERSION_TOKEN = /^[0-9]{1,6}(\.[0-9]{1,6}){1,3}([-+][0-9A-Za-z.]{1,16})?$/
 const versionToken = (value: unknown): string | undefined => typeof value === "string" && value.length <= 32 && VERSION_TOKEN.test(value) ? value : undefined;
 const KIMI_PROTOCOLS = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"];
 const utf8 = new TextDecoder("utf-8", { fatal: true });
-const MAX_RECORD = 256 * 1024, MAX_RECORDS = 4096, MAX_DISCOVERY = 4096, MAX_DEPTH = 8, ANCHOR_BYTES = 1024;
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === "object" && !Array.isArray(value);
 /** Every field a native header can lend to identity, child attribution or scope. Nothing else is read from it. */
@@ -295,12 +296,12 @@ function discoverKimiIndex(folder: string, root: string, cwd: string): KimiIndex
 }
 
 /** Native roots only. Discovery never follows a directory symlink or enters an unbounded tree. */
-function discover(kind: IngestKind, cwd: string): Discovery {
+function discover(kind: IngestKind, cwd: string, maxDepth: number): Discovery {
   if (kind === "qwen") return { ...discoverQwen(), preferred: new Set<string>() };
   const roots = nativeRoots(kind), seen = new Set<string>(), preferred = new Set<string>();
   const files: string[] = []; let visited = 0, bounded = false, rootsRead = 0;
   const walk = (folder: string, depth: number, deleted?: ReadonlySet<string>) => {
-    if (depth > MAX_DEPTH) { bounded = true; return; }
+    if (depth > maxDepth) { bounded = true; return; }
     let dir: ReturnType<typeof opendirSync>;
     try { if (lstatSync(folder).isSymbolicLink()) return; dir = opendirSync(folder); if (depth === 0) rootsRead++; } catch { return; }
     try {
@@ -520,9 +521,12 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     || options.files !== undefined && (!Array.isArray(options.files) || options.files.length > MAX_FILES || options.files.some(file => typeof file !== "string" || !isAbsolute(file) || file.includes("\0")))
     || options.since !== undefined && !Number.isFinite(Date.parse(options.since))) { fail("source_bound"); return result; }
   const since = options.since === undefined ? undefined : new Date(options.since).toISOString();
+  const home = options.base ?? memoryHome();
+  const settings = resolveSettings(["ingest.max_files", "ingest.max_records", "ingest.max_depth"], { base: home });
+  const maxFiles = settings.get("ingest.max_files")!.value!, maxRecords = settings.get("ingest.max_records")!.value!;
   let capture: CaptureStore | undefined, rotation: ReturnType<typeof lease> = undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(home), aliases = effectiveAliases(base);
     const aliasStamp = JSON.stringify([...aliases].sort()), requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy);
     const recordPolicyStamp = JSON.stringify(policyOptions);
@@ -587,7 +591,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (!real) return undefined;
       const item = new CursorLease(name, real); tracked.push(item); return item;
     };
-    const found: Discovery = options.files === undefined ? discover(kind, cwd) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
+    const found: Discovery = options.files === undefined ? discover(kind, cwd, settings.get("ingest.max_depth")!.value!) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.discoveryLimit) limitDiscovery(found.discoveryLimit);
     else if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }
@@ -626,11 +630,11 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       start = Math.max(0, candidates.findIndex(item => item.id > tour.identity));
     }
     const ordered = [...candidates.slice(start), ...candidates.slice(0, start)];
-    const allowance = Math.min(count, candidates.length - tour.offset);
+    const allowance = Math.min(count, maxFiles, candidates.length - tour.offset);
     let budget = bytes, records = 0, attempted = 0, unfinished = tour.scope === "own";
     let hasUnreadInput = false;
     for (const { file, id: sourceId } of ordered) {
-      if (budget <= 0 || records >= MAX_RECORDS || attempted >= allowance) break;
+      if (budget <= 0 || records >= maxRecords || attempted >= allowance) break;
       attempted++;
       const errorsBefore = result.errors;
       let sourceRemaining = false;
@@ -749,7 +753,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
           }
         };
         let consumed = 0;
-        while (consumed < window.length && records < MAX_RECORDS) {
+        while (consumed < window.length && records < maxRecords) {
           const end = window.indexOf(10, consumed);
           if (position.skipping) {
             // This physical record was already counted and rejected. Persist only its scan offset, never bytes.

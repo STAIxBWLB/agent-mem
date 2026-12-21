@@ -135,6 +135,12 @@ export function resolveSetting(key: string, ctx: SettingsContext): ResolvedSetti
   return resolveWith(key, ctx, loadSettings(ctx.base, ctx.repoRoot));
 }
 
+/** One validated snapshot for an operation, including all of its files and records. */
+export function resolveSettings(keys: readonly string[], ctx: SettingsContext): ReadonlyMap<string, ResolvedSetting> {
+  const snapshot = loadSettings(ctx.base, ctx.repoRoot);
+  return new Map(keys.map(key => [key, resolveWith(key, ctx, snapshot)]));
+}
+
 /** Validate a capacity write using the same key ranges and relations as settings.json.
  * A legacy single window keeps its existing one-window semantics. */
 export function validateCaptureUpdate(snapshot: SettingsSnapshot, splitFile: string | undefined, values: {
