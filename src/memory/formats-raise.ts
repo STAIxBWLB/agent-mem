@@ -131,13 +131,19 @@ export function runningAmemRoots(table: () => string, embedded: (dir: string) =>
 }
 
 /** A process named amem without install-root evidence can still be a live writer. */
-export function unrecognizedAmemProcess(args: string, running: readonly RunningRoot[], names?: string): boolean {
+export function unrecognizedAmemProcess(args: string, running: readonly RunningRoot[], names?: string,
+  admitPair?: (pid: number, deadline: number) => boolean): boolean {
+  const deadline = performance.now() + 3000;
+  let count = running.length;
   const known = new Set(running.filter(row => !row.host).map(row => row.pid));
   const unknown = (table: string, command: (value: string) => string) => table.split("\n").some(line => {
     const match = /^\s*(\d+)\s+(\S.*)$/.exec(line);
     if (!match) return false;
     const pid = Number(match[1]);
-    return pid !== process.pid && !known.has(pid) && basename(command(match[2]!).trim()) === "amem";
+    if (pid === process.pid || known.has(pid) || basename(command(match[2]!).trim()) !== "amem") return false;
+    if (++count > MAX_WRITERS || performance.now() >= deadline || !admitPair?.(pid, deadline)) return true;
+    known.add(pid);
+    return false;
   });
   return names !== undefined && unknown(names, value => value) || unknown(args, value => value.split(/\s+/, 1)[0]!);
 }

@@ -1,4 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import * as pair from "../src/compiled-pair.ts";
+import * as platform from "../src/memory/platform.ts";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,4 +74,29 @@ test("#431 B2: a host that embeds agent-mem as a library (ahub, vmem) is a write
   // Upgrading the embedded copy clears the refusal.
   writeFileSync(join(lib, "package.json"), JSON.stringify({ name: "@staix/agent-mem", version: ownVersion }));
   expect(JSON.parse(await runCli(["formats", "raise", "curated", floor, "--json"], r.context(table, false))).refusal).toBeNull();
+});
+
+test("D5 a verified paired writer counts once, using its own version on preview and confirm", async () => {
+  const r = rig(), current = r.install(ownVersion), old = r.install("0.20.0");
+  const context = { ...r.context("", false), processTable: undefined };
+  const table = spyOn(platform, "formatProcessTable").mockImplementation((field, starts) => {
+    starts.set(91, "start");
+    return field === "args" ? "91 /fabricated/amem mcp\n" : "91 amem\n";
+  });
+  const probe = spyOn(pair, "pairedWriter").mockReturnValue(undefined);
+  const raise = ["formats", "raise", "home", floor];
+  try {
+    await expect(runCli([...raise, "--confirm"], context)).rejects.toThrow("an amem executable is running");
+    probe.mockReturnValue({ kind: "paired", version: "0.20.0", root: old, entry: join(old, "bin/amem.js") });
+    await expect(runCli([...raise, "--confirm"], context)).rejects.toThrow("at 0.20.0");
+    expect(existsSync(join(r.home, "formats.json"))).toBe(false);
+    probe.mockReturnValue({ kind: "paired", version: ownVersion, root: current, entry: join(current, "bin/amem.js") });
+    const plan = JSON.parse(await runCli([...raise, "--json"], context));
+    expect(plan.ready).toBe(true);
+    expect(plan.writers.filter((w: { pid?: number }) => w.pid === 91)).toEqual([
+      { source: "running", root: current, pid: 91, version: ownVersion },
+    ]);
+    await runCli([...raise, "--confirm"], context);
+    expect(readFormatFloors(r.home)?.[0]?.minReader).toBe(floor);
+  } finally { probe.mockRestore(); table.mockRestore(); }
 });
