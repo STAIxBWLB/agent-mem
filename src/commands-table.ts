@@ -328,8 +328,8 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),
       "--apply": flag("Apply the exact local plan"), "--plan": path("Sealed local plan JSON file") } },
-  config: { group: "maintenance", description: "Show operator settings with their source and range", defaultCommand: "show", commands: {
-    show: { description: "List every setting with its effective value, source, range and scope", details: "Read-only. Fixed values are listed with their reason.",
+  config: { group: "maintenance", description: "Show settings with source and range", defaultCommand: "show", commands: {
+    show: { description: "List settings with value, source and range", details: "Read-only, with scope. Fixed values are listed with their reason.",
       examples: ["amem config show", "amem config show --json"], options: json("the settings report") },
   } },
   capacity: { group: "maintenance", description: "Report capture use and propose capture bounds", examples: ["amem capacity", "amem capacity --disk-share 0.05"],

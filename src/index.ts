@@ -71,8 +71,6 @@ export * from "./mcp-memory.ts";
 export { createStandalonePolicy, fold, memoryPolicySnapshot } from "./memory/policy.ts";
 export type { InspectableStandalonePolicy, MemoryPolicy, StandalonePolicy, StandalonePolicyDecline, StandalonePolicyOptions } from "./memory/policy.ts";
 export { configuredPolicy, recordsEnabled } from "./memory/config.ts";
-export { SETTINGS_FILE, loadSettings, resolveSetting, settingsReport, type ResolvedSetting, type SettingSource, type SettingsContext, type SettingsReport, type SettingReportRow } from "./memory/settings.ts";
-export { SETTINGS, GROUP_C, type SettingDef, type SettingScope, type FixedValue } from "./memory/settings-registry.ts";
 export { WorkListStore, type WorkListFields, type WorkListPolicy, type WorkListSource, type WorkListView } from "./memory/work-lists.ts";
 export * from "./memory/vault.ts";
 

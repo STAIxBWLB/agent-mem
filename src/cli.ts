@@ -1,5 +1,4 @@
 import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
-import { settingsReport, settingsReportText, settingsRepoRoot } from "./memory/settings.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
@@ -1950,8 +1949,11 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "config") {
     // #1129 T1: read-only; resolves every registry key the way readers will (repository narrowing from the current directory).
+    // Loaded on demand: the registry imports every defining module, which other commands (and the hook path) must not pay for.
+    const { settingsReport, settingsReportText, settingsRepoRoot } = await import("./memory/settings.ts");
     const cwd = context.cwd ?? process.cwd(), repoRoot = settingsRepoRoot(cwd);
     const report = settingsReport({ base: memoryHome(), ...(repoRoot === undefined ? {} : { repoRoot }) });
+    assertAgentAdministrative(report, configuredPolicy(memoryHome(), cwd));
     return options["--json"] === true ? JSON.stringify(report, null, 2) : settingsReportText(report);
   }
   if (sub === "capacity") {

@@ -19,6 +19,7 @@ import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
+import { SPOOL_MAX_MS } from "./capture-input.ts";
 
 /**
  * #13 design A, tier 2, born sharded (#15 T1): machine-local capture, one shard per project key. A shard lives at
@@ -101,7 +102,6 @@ const DRAINING = "spool.jsonl.draining";
 const SPOOL_DIR = "spool";
 const SPOOL_MAX_FILES = 32;
 const SPOOL_MAX_BYTES = 256 * 1024;
-export const SPOOL_MAX_MS = 25;
 const segmentName = /^spool-[0-9a-f-]+\.jsonl(?:\.offset-(\d+)(-skip)?)?(?:\.draining-[0-9a-f]+)?$/;
 const summarySegment = /^spool-[0-9a-f]{13}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{24}-01-([0-9a-f]{64})\.jsonl$/;
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);

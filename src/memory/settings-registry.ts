@@ -5,7 +5,7 @@
  */
 import { DEFAULT_LEASE_MS, DEFAULT_TTL_MS, UNSETTLED_MS, MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
 import { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
-import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS, SPOOL_MAX_MS } from "./capture.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
 import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
 import { CANDIDATE_RETENTION, COUNTER_RETENTION, CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
 import { DECAY_DEFAULT_DAYS } from "./decay-review.ts";
@@ -14,11 +14,11 @@ import { METRICS_MAX_BYTES } from "./metrics.ts";
 import { MAX_LOG_BYTES } from "./lifecycle-log.ts";
 import { EMPTY_SHARD_IDLE_MS, RETIRED_GRACE_MS } from "./empty-shards.ts";
 import { OLD_SCRATCH_AGE_MS, CAPTURE_STALE_MS, SYNC_STALE_MS, SESSION_COVERAGE_DAYS } from "./doctor.ts";
-import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity.ts";
+import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 import { SYNC_INTERVAL_MS, SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, MAX_FAILURES, SYNC_IF_DUE_DEADLINE_MS } from "./sync-cadence.ts";
 import { CAPTURE_CONVERSATION_WEIGHT, CAPTURE_RECORD_WEIGHT, MONTH_DAYS } from "./search-score.ts";
 import { EXTERNAL_IMPORT_LIMITS } from "./external-import.ts";
-import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
+import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS, SPOOL_MAX_MS } from "./capture-input.ts";
 import { READ_BUDGET_MS } from "./read-deadline.ts";
 import { MUTATION_BUSY_TIMEOUT_MS } from "./mutation.ts";
 import { MAX_CONFIG_BYTES } from "./config.ts";
@@ -80,13 +80,13 @@ export const SETTINGS: readonly SettingDef[] = [
   a("empty_shards.retired_grace_ms", "housekeeping", "ms", RETIRED_GRACE_MS, MINUTE, 7 * DAY, ["empty-shards.ts:RETIRED_GRACE_MS"]),
   a("doctor.old_scratch_age_ms", "housekeeping", "ms", OLD_SCRATCH_AGE_MS, HOUR, 365 * DAY, ["doctor.ts:OLD_SCRATCH_AGE_MS"]),
   // Capacity advisor (#1114 owns the ceiling rework; only its configurability is required here).
-  a("capacity.activity_half_life_days", "capacity", "days", ACTIVITY_HALF_LIFE_DAYS, 1, YEARS_10, ["capacity.ts:ACTIVITY_HALF_LIFE_DAYS"]),
-  a("capacity.activity_floor", "capacity", "ratio", ACTIVITY_FLOOR, 0, 1, ["capacity.ts:ACTIVITY_FLOOR"]),
-  a("capacity.split_horizon_days", "capacity", "days", SPLIT_HORIZON_DAYS, 1, YEARS_10, ["capacity.ts:SPLIT_HORIZON_DAYS"]),
-  a("capacity.growth_days", "capacity", "days", GROWTH_DAYS, 1, 365, ["capacity.ts:GROWTH_DAYS"]),
-  a("capacity.project_days", "capacity", "days", PROJECT_DAYS, 1, YEARS_10, ["capacity.ts:PROJECT_DAYS"]),
-  a("capacity.retention_ceiling_days", "capacity", "days", RETENTION_CEILING_DAYS, 1, YEARS_10, ["capacity.ts:RETENTION_CEILING_DAYS"]),
-  a("capacity.split_retention_floor_days", "capacity", "days", SPLIT_RETENTION_FLOOR_DAYS, 1, YEARS_10, ["capacity.ts:SPLIT_RETENTION_FLOOR_DAYS"]),
+  a("capacity.activity_half_life_days", "capacity", "days", ACTIVITY_HALF_LIFE_DAYS, 1, YEARS_10, ["capacity-bounds.ts:ACTIVITY_HALF_LIFE_DAYS"]),
+  a("capacity.activity_floor", "capacity", "ratio", ACTIVITY_FLOOR, 0, 1, ["capacity-bounds.ts:ACTIVITY_FLOOR"]),
+  a("capacity.split_horizon_days", "capacity", "days", SPLIT_HORIZON_DAYS, 1, YEARS_10, ["capacity-bounds.ts:SPLIT_HORIZON_DAYS"]),
+  a("capacity.growth_days", "capacity", "days", GROWTH_DAYS, 1, 365, ["capacity-bounds.ts:GROWTH_DAYS"]),
+  a("capacity.project_days", "capacity", "days", PROJECT_DAYS, 1, YEARS_10, ["capacity-bounds.ts:PROJECT_DAYS"]),
+  a("capacity.retention_ceiling_days", "capacity", "days", RETENTION_CEILING_DAYS, 1, YEARS_10, ["capacity-bounds.ts:RETENTION_CEILING_DAYS"]),
+  a("capacity.split_retention_floor_days", "capacity", "days", SPLIT_RETENTION_FLOOR_DAYS, 1, YEARS_10, ["capacity-bounds.ts:SPLIT_RETENTION_FLOOR_DAYS"]),
   // Sync cadence.
   a("sync.interval_ms", "sync", "ms", SYNC_INTERVAL_MS, MINUTE, 7 * DAY, ["sync-cadence.ts:SYNC_INTERVAL_MS"]),
   a("sync.backoff_base_ms", "sync", "ms", SYNC_BACKOFF_BASE_MS, MINUTE, DAY, ["sync-cadence.ts:SYNC_BACKOFF_BASE_MS"]),
@@ -113,7 +113,7 @@ export const SETTINGS: readonly SettingDef[] = [
   b("hook.handler_ms", "hook-budgets", "ms", HANDLER_MS, ["hooks.ts:HANDLER_MS"]),
   b("capture.busy_timeout_ms", "hook-budgets", "ms", CAPTURE_BUSY_TIMEOUT_MS, ["capture.ts:CAPTURE_BUSY_TIMEOUT_MS"]),
   b("capture.evict_max_ms", "hook-budgets", "ms", CAPTURE_EVICT_MAX_MS, ["capture.ts:CAPTURE_EVICT_MAX_MS"]),
-  b("capture.spool_drain_ms", "hook-budgets", "ms", SPOOL_MAX_MS, ["capture.ts:SPOOL_MAX_MS"]),
+  b("capture.spool_drain_ms", "hook-budgets", "ms", SPOOL_MAX_MS, ["capture-input.ts:SPOOL_MAX_MS"]),
   b("read.budget_ms", "hook-budgets", "ms", READ_BUDGET_MS, ["read-deadline.ts:READ_BUDGET_MS"]),
   b("sqlite.busy_timeout_ms", "sqlite", "ms", MUTATION_BUSY_TIMEOUT_MS, ["mutation.ts:MUTATION_BUSY_TIMEOUT_MS"]),
   b("candidates.busy_timeout_ms", "sqlite", "ms", CANDIDATE_DB_BUSY_TIMEOUT_MS, ["candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS"]),
