@@ -20,7 +20,7 @@ import { curatedCount } from "../src/memory/roots.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
 import { activatePublicPruneView } from "../src/memory/public-prune-activation.ts";
 import { publicPruneViewHash, readPublicPruneView } from "../src/memory/public-prune-view.ts";
-import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, type Entry, type View } from "../src/memory/store.ts";
+import { entryId, MEMORY_SCHEMA, MemoryStore, openShardStore, summarizeRawExpiry, type Entry, type View } from "../src/memory/store.ts";
 import { indexFileName } from "../src/memory/index-file.ts";
 import { shardKeyHash, resolveShardProfile } from "../src/memory/shard.ts";
 
@@ -818,6 +818,44 @@ function appendWithoutPromotion(base: string, bodies: Record<string, unknown>[])
   const store = new MemoryStore({ memoryDir: base, deferPromotions: true });
   try { store.refresh(); } finally { store.close(); }
 }
+test("#1129: curated readers and raw expiry agree at both implicit note deadlines", async () => {
+  const f = await expiryHome(() => {}, false, 0), portable = await expiryHome(() => {}, false, 0);
+  const seed = ({ base, project }: Pick<typeof f, "base" | "project">) => {
+    const note = { at: new Date(f.at).toISOString(), op: "note", project, scope: "project", tier: "short",
+      kind: "finding", peer: "person", source: "person", about: [] };
+    appendWithoutPromotion(base, [
+      { ...note, text: "implicit short deadline" },
+      { ...note, text: "implicit unsettled deadline", task: `${project}#1@1` },
+    ]);
+    const raw = readFileSync(segmentOf(base), "utf8").trim().split("\n");
+    const ids = raw.map(line => (JSON.parse(line) as { id: string }).id);
+    expect(ids).toHaveLength(2);
+    return { raw, ids };
+  };
+  const { raw, ids } = seed(f);
+  const exportIds = seed(portable).ids;
+  await migrate({ memoryDir: portable.base, generation: "a".repeat(32), mode: "apply", authorizedPerson: true, tty: true });
+  let now = f.at;
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  try {
+    for (const [elapsed, expired] of [[14 * DAY_1048 - 1, 0], [14 * DAY_1048, 1], [180 * DAY_1048 - 1, 1], [180 * DAY_1048, 2]] as const) {
+      now = f.at + elapsed;
+      const live = ids.slice(expired).sort();
+      const lookup = await readCuratedEntries(f.base, ids, { policy: allow });
+      expect(lookup.incomplete).toBe(false);
+      expect([...lookup.entries.keys()].sort()).toEqual(live);
+      const exported = (await exportReadOnlyProjectJsonl(portable.base, portable.project, allow)).trim().split("\n")
+        .map(line => JSON.parse(line) as { type?: string; entryId?: string });
+      expect(exported.pop()).toMatchObject({ type: "trailer", incomplete: false, exported: live.length });
+      expect(exported.map(row => row.entryId).sort()).toEqual(exportIds.slice(expired).sort());
+      expect(summarizeRawExpiry(raw, now, 0)).toMatchObject({ validRows: 2, expiredRows: expired, eligibleRows: 0 });
+      // Shared counts withhold an expired index until an ordinary store refresh removes the expired rows.
+      expect(countProjectCuratedNotes(f.base, f.project)).toBe(elapsed % DAY_1048 === 0 ? "unavailable" : live.length);
+      expect(catalogCount(f.base, f.project)).toBe(live.length);
+      expect(countProjectCuratedNotes(f.base, f.project)).toBe(live.length);
+    }
+  } finally { clock.mockRestore(); }
+});
 test("#1048: a settled task's short decision the promotion has not taken is still counted", async () => {
   // The note's own unsettled horizon (90 days from its write) passed 100 days ago: only the settlement holds it, so a count that
   // misses the settle row reads 0 here.
