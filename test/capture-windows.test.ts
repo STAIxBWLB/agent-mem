@@ -184,12 +184,15 @@ test("bugs:capture-tool-source-uses-unvalidated-key: a non-positive tool key doe
 });
 
 test("the dependency-free relation built-ins match the registry defaults", () => {
-  for (const [key, value] of Object.entries(RELATION_BUILT_INS)) expect(value, key).toBe(SETTINGS.find(def => def.key === key)!.default);
+  for (const [key, value] of Object.entries(RELATION_BUILT_INS)) expect(SETTINGS.find(def => def.key === key)!.default, key).toBe(value);
 });
 
 test("parity with resolveSetting: the hook-path reader accepts exactly the files loadSettings accepts, with the same values", () => {
   const { base } = home();
   const bodies: Record<string, number>[] = [
+    { "capture.cap_mb": 64, "mcp.idle_exit_ms": 0, "project.export_page_limit": 20000 },
+    { "capture.cap_mb": 64, "mcp.idle_exit_ms": -1 },
+    { "capture.cap_mb": 64, "project.export_page_limit": 20001 },
     { "capture.retention_days": 60, "capture.tool_retention_days": 20, "capture.cap_mb": 64 },
     { "capture.retention_days": 37 }, { "capture.retention_days": 36 },
     { "capture.retention_days": 50, "candidates.age_days": 40 }, { "capture.retention_days": 60, "candidates.age_days": 40, "candidates.due_days": 20 },

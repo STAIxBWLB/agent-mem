@@ -9,6 +9,7 @@ import { CAPTURE_AGE_OUT_NOTICE_DAYS, CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RE
 import { CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
 import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
 import { CANDIDATE_RETENTION, COUNTER_RETENTION, CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
+import { READ_ONLY_PROJECT_EXPORT_MAX_ROWS } from "./project-export.ts";
 import { DECAY_DEFAULT_DAYS } from "./decay-review.ts";
 import { RECORD_VARIANTS_MAX_BYTES, RECORD_VARIANTS_DAYS } from "./record-variant-log.ts";
 import { METRICS_MAX_BYTES } from "./metrics.ts";
@@ -38,7 +39,7 @@ export interface SettingDef {
   readonly integer: boolean;
   readonly min: number;
   readonly max: number;
-  readonly default: number;
+  readonly default: number | null;
   readonly scope: SettingScope;
   /** A: configurable within [min, max]. B: configurable downward only; max is the built-in. */
   readonly group: SettingGroup;
@@ -49,13 +50,41 @@ export interface SettingDef {
 const DAY = 86_400_000, HOUR = 3_600_000, MINUTE = 60_000, MIB = 1_048_576;
 const YEARS_10 = 3650;
 
-const a = (key: string, family: string, unit: SettingUnit, def: number, min: number, max: number, constants: readonly string[], extra: Partial<SettingDef> = {}): SettingDef =>
+const a = (key: string, family: string, unit: SettingUnit, def: number | null, min: number, max: number, constants: readonly string[], extra: Partial<SettingDef> = {}): SettingDef =>
   ({ key, family, unit, integer: unit !== "ratio" && unit !== "weight", min, max, default: def, scope: "machine", group: "A", constants, ...extra });
 /** Group B: the built-in is the ceiling (#1129 B). */
 const b = (key: string, family: string, unit: SettingUnit, def: number, constants: readonly string[], scope: SettingScope = "machine"): SettingDef =>
   ({ key, family, unit, integer: true, min: 1, max: def, default: def, scope, group: "B", constants });
 
+export const CLI_DEFAULTS = {
+  "mcp.idle_exit_ms": null,
+  "capacity.disk_share": 0.02,
+  "gc.batches": 1,
+  "brief.bytes": 2048,
+  "list.limit": 50,
+  "search.limit": 50,
+  "usage.limit": 5,
+  "vault_candidates.limit": 50,
+  "review.targets_limit": 50,
+  "review.list_limit": 500,
+  "import.claude_mem_limit": 10_000,
+  "project.export_page_limit": 500,
+} as const;
+
 export const SETTINGS: readonly SettingDef[] = [
+  // Per-run defaults. A missing socket timer is distinct from a zero millisecond timer.
+  a("mcp.idle_exit_ms", "cli", "ms", CLI_DEFAULTS["mcp.idle_exit_ms"], 0, 2_147_483_647, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("capacity.disk_share", "cli", "ratio", CLI_DEFAULTS["capacity.disk_share"], Number.MIN_VALUE, 1, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("gc.batches", "cli", "count", CLI_DEFAULTS["gc.batches"], 1, 1000, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("brief.bytes", "cli", "bytes", CLI_DEFAULTS["brief.bytes"], 1, 8192, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("list.limit", "cli", "count", CLI_DEFAULTS["list.limit"], 1, 100, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("search.limit", "cli", "count", CLI_DEFAULTS["search.limit"], 1, 100, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("usage.limit", "cli", "count", CLI_DEFAULTS["usage.limit"], 1, 100, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("vault_candidates.limit", "cli", "count", CLI_DEFAULTS["vault_candidates.limit"], 1, 100, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("review.targets_limit", "cli", "count", CLI_DEFAULTS["review.targets_limit"], 1, 500, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("review.list_limit", "cli", "count", CLI_DEFAULTS["review.list_limit"], 1, 500, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("import.claude_mem_limit", "cli", "count", CLI_DEFAULTS["import.claude_mem_limit"], 1, Number.MAX_SAFE_INTEGER, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("project.export_page_limit", "cli", "count", CLI_DEFAULTS["project.export_page_limit"], 1, READ_ONLY_PROJECT_EXPORT_MAX_ROWS, ["settings-registry.ts:CLI_DEFAULTS"]),
   // Note lifecycle. TTL and UNSETTLED stay fixed (D2 fallback, #806): see GROUP_C.
   a("goal.lease_ms", "note-lifecycle", "ms", DEFAULT_LEASE_MS, MINUTE, 7 * DAY, ["store.ts:DEFAULT_LEASE_MS"]),
   // Capture windows (#1104). Precedence: shard config.json > home capture-config.json > amem.config.json capture.* > settings file.
@@ -130,6 +159,7 @@ export interface FixedValue { readonly name: string; readonly value: number | st
 
 /** Group C (D6) and the D2 fallback: named, documented, not configurable. */
 export const GROUP_C: readonly FixedValue[] = [
+  { name: "READ_ONLY_PROJECT_EXPORT_MAX_ROWS", value: READ_ONLY_PROJECT_EXPORT_MAX_ROWS, reason: "whole-export safety bound for read-only project export" },
   { name: "note.ttl_ms", value: DEFAULT_TTL_MS, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
   { name: "note.unsettled_ms", value: UNSETTLED_MS, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },
   { name: "note.max_text", value: MAX_TEXT, reason: "rows are synced; a larger local limit writes rows other readers refuse" },

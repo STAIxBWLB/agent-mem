@@ -328,16 +328,20 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),
       "--apply": flag("Apply the exact local plan"), "--plan": path("Sealed local plan JSON file") } },
-  config: { group: "maintenance", description: "Show settings with source and range", defaultCommand: "show", commands: {
+  config: { group: "maintenance", description: "Inspect or change machine settings", defaultCommand: "show", commands: {
     show: { description: "List settings with value, source and range", details: "Read-only, with scope. Fixed values are listed with their reason.",
       examples: ["amem config show", "amem config show --json"], options: json("the settings report") },
+    set: { description: "Preview or confirm a machine setting change", mutates: "confirm",
+      args: [{ name: "key" }, { name: "value" }], examples: ["amem config set decay.days 60"],
+      options: { ...json("the setting change"), "--confirm": flag("Write the matching preview"),
+        "--fingerprint": text("Fingerprint printed by the preview") } },
   } },
   capacity: { group: "maintenance", description: "Report capture use and propose capture bounds", examples: ["amem capacity", "amem capacity --disk-share 0.05"],
     options: { ...json("the capacity report"), "--disk-share": number("Disk-share bound for the proposal (default 0.02)") }, commands: {
       apply: { description: "Write the proposed capture bounds", details: "To the home capture config, or with --split each shard's share of the global budget.",
         examples: ["amem capacity apply", "amem capacity apply --split --confirm"], mutates: true,
         options: { ...json("the written bounds"), "--disk-share": number("Disk-share bound for the proposal (default 0.02)"),
-          "--cap-mb": number("Capture cap in MB"), "--retention-days": number("Capture retention in days"), "--confirm": flag("Write after the preview"),
+          "--cap-mb": number("Capture cap in MB"), "--retention-days": number("Capture retention in days"), "--tool-retention-days": number("Tool event retention in days"), "--confirm": flag("Write after the preview"),
           "--split": flag("Write each shard's share of the global budget", "To each shard's own config.") } },
     } },
   alias: { group: "maintenance", description: "Map project keys onto a canonical key", options: json("the alias ops"), defaultCommand: "list", commands: {

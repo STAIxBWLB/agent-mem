@@ -85,3 +85,15 @@ test("preview and confirm both refuse when the budget cannot give each shard its
   expect(() => applySplit(w.base, { diskShare: 0.000000001 })).toThrow(/fewer than the 2 shards/);
   expect(existsSync(w.configOf(A))).toBe(false); expect(existsSync(w.configOf(B))).toBe(false);
 });
+
+test("a relation failure on the last split target leaves earlier shards untouched", () => {
+  const w = world(), options = { diskShare: 0.05 };
+  const { split } = previewSplit(w.base, options);
+  expect(split).toHaveLength(2);
+  const last = split.at(-1)!;
+  writeFileSync(w.configOf(last.key), JSON.stringify({ tool_retention_days: 366 }));
+  expect(() => previewSplit(w.base, options)).toThrow(/amem capacity apply --split proposed invalid bounds.*must be at most/);
+  expect(existsSync(w.configOf(split[0]!.key))).toBe(false);
+  expect(() => applySplit(w.base, options)).toThrow("preview changed");
+  expect(existsSync(w.configOf(split[0]!.key))).toBe(false);
+});

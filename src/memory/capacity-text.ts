@@ -42,24 +42,25 @@ export function capacityText(report: CapacityReport, render?: CapacityRender): s
 
 /** Human-readable `capacity apply` result. JSON output remains the caller's responsibility. */
 export function capacityApplyText(result: {
-  preview: { file: string; current: Partial<CaptureConfig>; target: CaptureConfig; reason: string };
+  preview: { file: string; current: Partial<CaptureConfig> & { toolRetentionDays?: number }; target: CaptureConfig & { toolRetentionDays?: number }; reason: string };
   confirm?: string;
-  written?: { cap_mb?: number; retention_days?: number };
+  written?: { cap_mb?: number; retention_days?: number; tool_retention_days?: number };
 }, s: Style = PLAIN, render?: CapacityRender): string {
   const applied = result.written !== undefined;
+  const tool = (days?: number) => days === undefined ? "" : `, ${days} tool days`;
   if (render) {
     const out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
     out.header("amem", "Capacity apply"); out.section(applied ? "Applied" : "Preview");
     out.bullet(applied ? "ok" : "pending", applied ? "Capacity settings written." : "Capacity settings are ready for review.");
-    out.kv([["File", result.preview.file], ["Current", result.preview.current.capMb === undefined && result.preview.current.retentionDays === undefined ? "defaults" : `${result.preview.current.capMb ?? "?"} MiB, ${result.preview.current.retentionDays ?? "?"} days`], ["Proposed", `${result.preview.target.capMb} MiB, ${result.preview.target.retentionDays} days`], ["Reason", result.preview.reason], ...(result.written ? [["Written", `${result.written.cap_mb ?? "?"} MiB, ${result.written.retention_days ?? "?"} days`] as [string, string]] : [])]);
+    out.kv([["File", result.preview.file], ["Current", result.preview.current.capMb === undefined && result.preview.current.retentionDays === undefined ? "defaults" : `${result.preview.current.capMb ?? "?"} MiB, ${result.preview.current.retentionDays ?? "?"} days${tool(result.preview.current.toolRetentionDays)}`], ["Proposed", `${result.preview.target.capMb} MiB, ${result.preview.target.retentionDays} days${tool(result.preview.target.toolRetentionDays)}`], ["Reason", result.preview.reason], ...(result.written ? [["Written", `${result.written.cap_mb ?? "?"} MiB, ${result.written.retention_days ?? "?"} days${tool(result.written.tool_retention_days)}`] as [string, string]] : [])]);
     if (!applied && render.next) out.next(render.next);
     return out.render(s.color).join("\n");
   }
   return [
     `amem capacity apply: ${applied ? s.ok("complete") : s.attention("preview")}`,
     `${label(s, applied ? "ok" : "attention")} target: ${singleLine(result.preview.file)}`,
-    `${label(s, "ok")} current: ${facts({ cap_mb: result.preview.current.capMb, retention_days: result.preview.current.retentionDays }) || "defaults"}`,
-    `${label(s, "attention")} proposed: ${facts({ cap_mb: result.preview.target.capMb, retention_days: result.preview.target.retentionDays })}`,
+    `${label(s, "ok")} current: ${facts({ cap_mb: result.preview.current.capMb, retention_days: result.preview.current.retentionDays, tool_retention_days: result.preview.current.toolRetentionDays }) || "defaults"}`,
+    `${label(s, "attention")} proposed: ${facts({ cap_mb: result.preview.target.capMb, retention_days: result.preview.target.retentionDays, tool_retention_days: result.preview.target.toolRetentionDays })}`,
     `${label(s, "ok")} reason: ${singleLine(result.preview.reason)}`,
     ...(applied ? [`${label(s, "ok")} written: ${facts(result.written!) || "no settings reported"}`] : []),
     `Next action: ${applied ? "none" : "re-run the same capacity apply command with --confirm, keeping all other arguments"}`,

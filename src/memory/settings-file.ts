@@ -43,6 +43,18 @@ export interface CaptureSettings {
  * table against the registry key by key; a family task that adds a registry key adds its bounds here too.
  */
 export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number; integer: boolean }>> = {
+  "mcp.idle_exit_ms": { min: 0, max: 2_147_483_647, integer: true },
+  "capacity.disk_share": { min: Number.MIN_VALUE, max: 1, integer: false },
+  "gc.batches": { min: 1, max: 1000, integer: true },
+  "brief.bytes": { min: 1, max: 8192, integer: true },
+  "list.limit": { min: 1, max: 100, integer: true },
+  "search.limit": { min: 1, max: 100, integer: true },
+  "usage.limit": { min: 1, max: 100, integer: true },
+  "vault_candidates.limit": { min: 1, max: 100, integer: true },
+  "review.targets_limit": { min: 1, max: 500, integer: true },
+  "review.list_limit": { min: 1, max: 500, integer: true },
+  "import.claude_mem_limit": { min: 1, max: Number.MAX_SAFE_INTEGER, integer: true },
+  "project.export_page_limit": { min: 1, max: 20_000, integer: true },
   "goal.lease_ms": { min: 60000, max: 604800000, integer: true },
   "capture.tool_retention_days": { min: 1, max: 3650, integer: true },
   "capture.retention_days": { min: 1, max: 3650, integer: true },
@@ -102,13 +114,19 @@ const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.co
   "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms"]);
 export const isLowerOnlySetting = (key: string): boolean => LOWER_ONLY.has(key);
 
-const fail = (file: string, why: string): never => { throw new MemoryConfigError(`${file}: ${why}; fix or remove it (amem config show lists every key and range)`, file); };
+// File readers own repair advice. Proposed values use the same checks with a command-specific retry.
+export type ValidationSource = string | ((why: string) => never);
+const fail = (source: ValidationSource, why: string): never => {
+  if (typeof source === "function") return source(why);
+  // refusal-by-design: operator-knowledge Only the operator can repair a malformed settings file.
+  throw new MemoryConfigError(`${source}: ${why}; fix or remove it (see docs/configuration.md for the settings file)`, source);
+};
 export function settingRangeText(key: string): string {
   const b = SETTING_BOUNDS[key]!, kind = b.integer ? "a whole number" : "a number";
   return LOWER_ONLY.has(key) ? `${kind} from ${b.min} to ${b.max} (group B: can only be lowered below the built-in ${b.max})` : `${kind} from ${b.min} to ${b.max}`;
 }
 /** One value checked against its bounds; throws MemoryConfigError naming the file, key and range. */
-export function checkedSetting(key: string, value: unknown, file: string): number {
+export function checkedSetting(key: string, value: unknown, file: ValidationSource): number {
   const b = boundsOf(key);
   if (!b) return fail(file, `unknown key ${JSON.stringify(key)}`);
   if (typeof value !== "number" || !Number.isFinite(value) || (b.integer && !Number.isSafeInteger(value)) || value < b.min || value > b.max)
@@ -144,7 +162,7 @@ export const HOOK_BUDGET_MS = 150;
  * #1129 R3 relations over one file's values (unset keys take their built-ins). Refused, never clamped. Capture-file values keep
  * their shipped read-ups (D3 authored floor, tool window never longer than authored) and are not judged here.
  */
-export function checkRelations(values: ReadonlyMap<string, number>, file: string): void {
+export function checkRelations(values: ReadonlyMap<string, number>, file: ValidationSource): void {
   const v = (key: string) => values.get(key) ?? RELATION_BUILT_INS[key] ?? (LOWER_ONLY.has(key) ? SETTING_BOUNDS[key]!.max : NaN);
   const named = (...keys: string[]) => keys.some(key => values.has(key));
   if (named("capture.tool_retention_days", "capture.retention_days") && v("capture.tool_retention_days") > v("capture.retention_days"))

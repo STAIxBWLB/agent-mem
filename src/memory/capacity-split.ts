@@ -3,6 +3,8 @@ import { lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { capacityReport, type ShardSplit } from "./capacity.ts";
 import { readCaptureConfigFile, writeCaptureConfigFile, type CaptureConfig } from "./capture.ts";
+import { readToolRetentionFile } from "./capture-windows.ts";
+import { loadSettings, validateCaptureUpdate } from "./settings.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { machineId } from "./store.ts";
@@ -17,7 +19,7 @@ import { machineId } from "./store.ts";
  * batches (R2); nothing is evicted here, and no curated note, goal or work list is read or written.
  */
 
-export interface SplitTarget { key: string; dir: string; current: Partial<CaptureConfig>; target: CaptureConfig; reason: string }
+export interface SplitTarget { key: string; dir: string; current: Partial<CaptureConfig> & { toolRetentionDays?: number }; target: CaptureConfig; reason: string }
 export interface SplitPreview { at: number; split: SplitTarget[]; skipped: string[] }
 /** A preview older than this is refused: the person saw those values, but the readings behind them are stale. */
 export const PREVIEW_MAX_AGE_MS = 3600_000;
@@ -37,15 +39,28 @@ function targets(base: string, split: ShardSplit[]): { targets: SplitTarget[]; s
     if (stateOf(row.key) === "forgotten") continue;
     const dir = (dirs.get(row.key) ?? []).find(candidate => basename(candidate) === machine);
     if (!dir) { skipped.push(row.key); continue; }
-    out.push({ key: row.key, dir, current: readCaptureConfigFile(join(dir, "config.json")), target: { capMb: row.capMb, retentionDays: row.retentionDays }, reason: row.reason });
+    const file = join(dir, "config.json"), tool = readToolRetentionFile(file);
+    const current = { ...readCaptureConfigFile(file), ...(tool === undefined ? {} : { toolRetentionDays: tool }) };
+    out.push({ key: row.key, dir, current, target: { capMb: row.capMb, retentionDays: row.retentionDays }, reason: row.reason });
   }
   return { targets: out, skipped };
+}
+
+function validateTargets(base: string, rows: SplitTarget[]): void {
+  const snapshot = loadSettings(base);
+  for (const row of rows) {
+    const tool = row.current.toolRetentionDays;
+    validateCaptureUpdate(snapshot, join(row.dir, "config.json"), {
+      ...row.target, ...(tool === undefined ? {} : { toolRetentionDays: tool }),
+    });
+  }
 }
 
 export function previewSplit(base: string, opts: { diskShare?: number; now?: () => number } = {}): SplitPreview & { confirm: string } {
   const report = capacityReport({ memoryDir: base, ...(opts.diskShare !== undefined ? { diskShare: opts.diskShare } : {}) });
   if (report.splitRefused) throw new Error(`capacity apply --split: ${report.splitRefused}`);
   const found = targets(base, report.split);
+  validateTargets(base, found.targets);
   const preview: SplitPreview = { at: (opts.now ?? Date.now)(), split: found.targets, skipped: found.skipped };
   assertCliPolicy(preview);
   writeFileSync(previewPath(base), JSON.stringify(preview) + "\n", { mode: 0o600 });
@@ -69,6 +84,7 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   const identity = (rows: SplitTarget[]) => JSON.stringify(rows.map(({ key, dir, current }) => ({ key, dir, current })));
   if (!Array.isArray(approved.split) || identity(approved.split) !== identity(live)) throw new Error("capacity preview changed (a shard appeared or went, or a shard's config moved); re-run without --confirm");
   assertCliPolicy({ approved, live });
+  validateTargets(base, approved.split);
   const written = approved.split.map(row => {
     const next = writeCaptureConfigFile(join(row.dir, "config.json"), row.target);
     return { key: row.key, cap_mb: next.capMb ?? row.target.capMb, retention_days: next.retentionDays ?? row.target.retentionDays };

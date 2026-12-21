@@ -7,10 +7,12 @@
  * repository-scoped keys through `<repo>/.amem/settings.json` (lower only), for the same reason kept apart from `.amem/config`.
  */
 import { join } from "node:path";
-import { readFileSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoConfigRoot } from "./config.ts";
+import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
+import { canonicalPath } from "./platform.ts";
 import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
-import { checkRelations, checkedSetting, validateSettingsObject } from "./settings-file.ts";
+import { checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 export const SETTINGS_FILE = "settings.json";
@@ -26,16 +28,21 @@ export interface SettingsContext {
   /** Per-run flag values; they win for that run and are validated like file values. */
   cli?: Readonly<Record<string, number>>;
 }
-export interface ResolvedSetting { value: number; source: SettingSource }
+export interface ResolvedSetting { value: number | null; source: SettingSource }
 
 export function settingsPath(base: string): string { return join(base, SETTINGS_FILE); }
 
-const fail = (file: string, why: string): never => { throw new MemoryConfigError(`${file}: ${why}; fix or remove it (amem config show lists every key and range)`, file); };
-const checked = (def: SettingDef, value: unknown, file: string): number => checkedSetting(def.key, value, file);
+const checked = (def: SettingDef, value: unknown, source: ValidationSource): number => checkedSetting(def.key, value, source);
 
 /** One settings file: a flat JSON object of registry keys, validated by the same code capture's hook-path reader uses. */
 function readSettingsFile(path: string, allowed?: (def: SettingDef) => boolean): Map<string, number> {
-  const raw = readPlain(path, path);
+  let raw: unknown;
+  try { raw = readPlain(path, path); }
+  catch (error) {
+    if (!(error instanceof MemoryConfigError)) throw error;
+    // refusal-by-design: operator-knowledge Repair the named file before invoking the settings reader again.
+    throw new MemoryConfigError(`${error.message}. See docs/configuration.md for the settings file.`, path);
+  }
   if (raw === undefined) return new Map();
   return validateSettingsObject(raw, path, allowed && (key => {
     const def = settingDef(key)!;
@@ -86,14 +93,14 @@ function captureLayer(key: string, ctx: SettingsContext, snapshot: SettingsSnaps
   const machine = loadAmemConfig(ctx.base).config.capture;
   const settings = { ...(snapshot.home.has("capture.tool_retention_days") ? { toolRetentionDays: snapshot.home.get("capture.tool_retention_days")! } : {}),
     ...(snapshot.home.has("capture.retention_days") ? { retentionDays: snapshot.home.get("capture.retention_days")! } : {}) };
-  const layer = (field: "cap_mb" | "retention_days", fromMachine: number | undefined, fromSettings: number | undefined, builtIn: number): ResolvedSetting => {
+  const layer = (field: "cap_mb" | "retention_days", fromMachine: number | undefined, fromSettings: number | undefined, builtIn: number): ResolvedSetting & { value: number } => {
     const fromShard = captureConfigNumber(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
     const fromHome = captureConfigNumber(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
     if (fromMachine !== undefined) return { value: fromMachine, source: "home" };
     return fromSettings !== undefined ? { value: fromSettings, source: "home" } : { value: builtIn, source: "built-in" };
   };
-  if (key === "capture.cap_mb") return layer("cap_mb", machine.capMb, snapshot.home.get("capture.cap_mb"), settingDef(key)!.default);
-  const authored = layer("retention_days", machine.retentionDays, settings.retentionDays, settingDef("capture.retention_days")!.default);
+  if (key === "capture.cap_mb") return layer("cap_mb", machine.capMb, snapshot.home.get("capture.cap_mb"), settingDef(key)!.default!);
+  const authored = layer("retention_days", machine.retentionDays, settings.retentionDays, settingDef("capture.retention_days")!.default!);
   const windows = captureWindowDays(ctx.shardDir ?? ctx.base, ctx.base, authored.value, false,
     { shard, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) });
   if (key === "capture.retention_days") return { value: windows.authored, source: authored.source };
@@ -108,22 +115,102 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
   const def = settingDef(key);
   if (!def) throw new Error(`unknown setting ${key}; run amem config show to list the setting keys`);
   const flag = ctx.cli?.[key];
-  if (flag !== undefined) return { value: checked(def, flag, `--${key}`), source: "cli" };
+  if (flag !== undefined) return { value: checked(def, flag, why => {
+    throw new Error(`${why}; retry with a value in the range shown by amem config show`);
+  }), source: "cli" };
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
   const narrowed = snapshot.repo.get(key);
-  if (def.scope === "repository-narrow" && narrowed !== undefined && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
+  if (def.scope === "repository-narrow" && narrowed !== undefined && resolved.value !== null && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
   return resolved;
 }
 
 /** The effective value of one registry key and its source. Throws MemoryConfigError on an invalid settings file. */
+export function resolveSetting<K extends string>(key: K, ctx: SettingsContext):
+  "mcp.idle_exit_ms" extends K ? ResolvedSetting : ResolvedSetting & { value: number };
 export function resolveSetting(key: string, ctx: SettingsContext): ResolvedSetting {
   return resolveWith(key, ctx, loadSettings(ctx.base, ctx.repoRoot));
 }
 
+/** Validate a capacity write using the same key ranges and relations as settings.json.
+ * A legacy single window keeps its existing one-window semantics. */
+export function validateCaptureUpdate(snapshot: SettingsSnapshot, splitFile: string | undefined, values: {
+  capMb: number;
+  retentionDays: number;
+  toolRetentionDays?: number;
+}): void {
+  const cap = "capture.cap_mb", authored = "capture.retention_days", tool = "capture.tool_retention_days";
+  const retry = (flags: string) => (why: string): never => {
+    if (splitFile !== undefined) throw new Error(`amem capacity apply --split proposed invalid bounds for ${splitFile}: ${why}`);
+    throw new Error(`${why}; rerun amem capacity apply with valid values for ${flags}`);
+  };
+  checked(settingDef(cap)!, values.capMb, retry("--cap-mb"));
+  checked(settingDef(authored)!, values.retentionDays, retry("--retention-days"));
+  if (values.toolRetentionDays === undefined) return;
+  const next = new Map(snapshot.home);
+  next.set(authored, values.retentionDays);
+  next.set(tool, checked(settingDef(tool)!, values.toolRetentionDays, retry("--tool-retention-days")));
+  checkRelations(next, retry("--retention-days and --tool-retention-days"));
+}
+
+interface SettingUpdate {
+  key: string;
+  current: ResolvedSetting;
+  proposed: ResolvedSetting;
+  value: number;
+  fingerprint: string;
+}
+
+function prepareSettingUpdate(ctx: SettingsContext, key: string, raw: string) {
+  const def = settingDef(key);
+  if (!def) throw new Error(`unknown setting ${key}; run amem config show to list the setting keys`);
+  const base = canonicalPath(ctx.base);
+  const bound = { base, ...(ctx.repoRoot === undefined ? {} : { repoRoot: canonicalPath(ctx.repoRoot) }) };
+  // A hand edit can change the file revision without changing its parsed values.
+  const stat = lstatSync(settingsPath(base), { throwIfNoEntry: false, bigint: true });
+  const revision = stat ? [stat.dev, stat.ino, stat.size, stat.ctimeNs, stat.mtimeNs].map(String) : null;
+  const snapshot = loadSettings(base, bound.repoRoot);
+  const numeric = /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:e[+-]?[0-9]+)?$/i.test(raw);
+  const retry = (why: string): never => {
+    throw new Error(`${why}; rerun amem config set ${key} with a value that satisfies these bounds`);
+  };
+  const value = checked(def, numeric ? Number(raw) : raw, retry);
+  const home = new Map(snapshot.home).set(key, value);
+  checkRelations(home, retry);
+  const before = Object.fromEntries(snapshot.home), next = Object.fromEntries(home);
+  const current = resolveWith(key, bound, snapshot);
+  const proposed = resolveWith(key, bound, { ...snapshot, home });
+  const fingerprint = hashJSON({ bound, revision, before, repo: Object.fromEntries(snapshot.repo), key, value, current, proposed });
+  const preview: SettingUpdate = { key, current, proposed, value, fingerprint };
+  return { preview, path: snapshot.homePath, next };
+}
+
+export function previewSettingUpdate(ctx: SettingsContext, key: string, raw: string): SettingUpdate {
+  return prepareSettingUpdate(ctx, key, raw).preview;
+}
+
+export async function applySettingUpdate(ctx: SettingsContext, key: string, raw: string, fingerprint: string,
+  preflight: (preview: SettingUpdate) => void): Promise<SettingUpdate> {
+  const base = canonicalPath(ctx.base), bound = { ...ctx, base };
+  const verify = () => {
+    const update = prepareSettingUpdate(bound, key, raw);
+    if (update.preview.fingerprint !== fingerprint)
+      throw new Error("settings preview changed; run amem config set again without --confirm");
+    preflight(update.preview);
+    return update;
+  };
+  verify();
+  mkdirSync(base, { mode: 0o700, recursive: true });
+  return withProfileLock(base, () => {
+    const { preview, path, next } = verify();
+    writeProfileJSON(path, next);
+    return preview;
+  });
+}
+
 export interface SettingReportRow {
-  key: string; family: string; unit: string; value: number; source: SettingSource;
-  default: number; min: number; max: number; scope: SettingScope; group: "A" | "B";
+  key: string; family: string; unit: string; value: number | null; source: SettingSource;
+  default: number | null; min: number; max: number; scope: SettingScope; group: "A" | "B";
 }
 export interface SettingsReport { settings: SettingReportRow[]; fixed: FixedValue[]; files: { home: string; repository: string | null } }
 
@@ -148,7 +235,7 @@ export function settingsReportText(report: SettingsReport): string {
   let family = "";
   for (const row of report.settings) {
     if (row.family !== family) { family = row.family; lines.push(`${family}:`); }
-    lines.push(`  ${row.key} = ${row.value} (${row.source}; ${row.min}..${row.max} ${row.unit}; default ${row.default}; ${row.scope}${row.group === "B" ? ", lower only" : ""})`);
+    lines.push(`  ${row.key} = ${row.value ?? "unset"} (${row.source}; ${row.min}..${row.max} ${row.unit}; default ${row.default ?? "unset"}; ${row.scope}${row.group === "B" ? ", lower only" : ""})`);
   }
   lines.push("", "fixed (not configurable):");
   for (const fixed of report.fixed) lines.push(`  ${fixed.name} = ${fixed.value}: ${fixed.reason}`);
