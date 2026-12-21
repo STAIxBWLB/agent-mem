@@ -2,11 +2,11 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CaptureStore } from "../src/memory/capture.ts";
+import { CaptureStore, captureShardGrowth } from "../src/memory/capture.ts";
 import { appendMetrics, capacityReport, readMetrics, metricsPath, type MetricSample } from "../src/memory/capacity.ts";
 import { readCaptureConfigFile } from "../src/memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../src/memory/capture-windows.ts";
-import { capacityText } from "../src/memory/capacity-text.ts";
+import { capacityApplyText, capacitySplitText, capacityText } from "../src/memory/capacity-text.ts";
 import { runCli } from "../src/cli.ts";
 
 const cleanup: (() => void)[] = [];
@@ -19,10 +19,10 @@ function home(): string {
 const MB = 1048576, DAY = 24 * 3600_000, NOW = Date.parse("2026-10-17T00:00:00.000Z");
 const iso = (ms: number) => new Date(ms).toISOString();
 
-function seed(dir: string, project: string, rows: number, at: string, excerptBytes = 1000): void {
+function seed(dir: string, project: string, rows: number, at: string, excerptBytes = 1000, event = "PostToolUse"): void {
   const store = new CaptureStore({ home: dir, project, now: () => NOW });
   cleanup.push(() => store.close());
-  for (let i = 0; i < rows; i++) store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: "y".repeat(excerptBytes), at });
+  for (let i = 0; i < rows; i++) store.append({ project, agent: "kimi", event, excerpt: "y".repeat(excerptBytes), at });
 }
 
 const readings = (over: Partial<{ freeBytes: number; metrics: MetricSample[] }> = {}) => ({
@@ -51,19 +51,29 @@ test("the advisor reports load and, with ample disk, proposes growth to the disk
   expect(report.proposal.reason).toContain("disk-share cap");
 });
 
-test("growth is capped by the disk share: the proposal never projects past it, and the reason names the share", () => {
+/** Bytes per day of each class, as the advisor measures them. */
+function growth(dir: string): { tool: number; authored: number } {
+  const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW }), shard = store.dir; store.close();
+  const { bytes, authoredBytes } = captureShardGrowth(shard, iso(NOW - 7 * DAY));
+  return { tool: (bytes - authoredBytes) / 7, authored: authoredBytes / 7 };
+}
+const share = (bytes: number) => ({ freeBytes: Math.ceil(bytes / 0.02) + 50 });
+
+test("#1114 design 3: disk pressure cuts the tool window to one day before the authored window moves, and stops at the floor", () => {
   const dir = home();
-  seed(dir, "proj", 70, iso(NOW - DAY), 1000);
-  const probe = capacityReport({ home: dir, ...readings() });
-  // A share that holds about 41 days of the measured growth, between the 37-day floor and the 45-day ceiling.
-  const freeBytes = Math.ceil((probe.capture.bytesPerDay * 41.5) / 0.02);
-  const grown = capacityReport({ home: dir, ...readings({ freeBytes }) });
-  const budget = 0.02 * freeBytes;
-  expect(grown.proposal.retentionDays).toBe(Math.floor(budget / grown.capture.bytesPerDay));
-  expect(grown.proposal).toMatchObject({ retentionDays: 41, toolRetentionDays: 14 });
-  expect(grown.proposal.retentionDays * grown.capture.bytesPerDay).toBeLessThanOrEqual(budget); // and still inside the share
-  expect(grown.proposal.reason).toContain("disk-share retention");
-  expect(grown.proposal.capMb * MB).toBeLessThanOrEqual(Math.max(MB, budget)); // the cap is at least 1 MB
+  seed(dir, "proj", 35, iso(NOW - DAY)); seed(dir, "proj", 35, iso(NOW - DAY), 1000, "Record");
+  const { tool, authored } = growth(dir);
+  expect(tool).toBeGreaterThan(0); expect(authored).toBeGreaterThan(0);
+  const at = (bytes: number) => capacityReport({ home: dir, ...readings(share(bytes)) }).proposal;
+  const cases: [number, number, number][] = [[14, 45, 0], [13.5, 45, 13], [8.5, 45, 8], [1, 45, 1]];
+  for (const [toolDays, authoredDays, expected] of cases)
+    expect(at(tool * toolDays + authored * authoredDays)).toMatchObject({ retentionDays: 45, toolRetentionDays: expected || 14 });
+  expect(at(tool + authored * 41.5)).toMatchObject({ retentionDays: 41, toolRetentionDays: 1 });
+  const floor = at(tool + authored * 37.5);
+  expect(floor).toMatchObject({ retentionDays: 37, toolRetentionDays: 1 }); expect(floor.reason).not.toContain("cannot hold");
+  const short = at(tool + authored * 20);
+  expect(short).toMatchObject({ retentionDays: 37, toolRetentionDays: 1 });
+  expect(short.reason).toContain("the share cannot hold the 37-day authored floor and one day of tool events");
 });
 
 test("growth never exceeds the share even when no growth is measured, and a quiet home reaches the ceiling", () => {
@@ -87,18 +97,11 @@ test("R2/R3 halving applies to the grown proposal", () => {
   expect(r3.proposal.reason).toContain("R3 search RSS");
 });
 
-test("a tight disk share binds retention, and a smaller cap binds the cap", () => {
+test("a tight disk share binds the tool window, and a smaller cap binds the cap", () => {
   const dir = home();
-  seed(dir, "proj", 70, iso(NOW - DAY), 1000); // about 11 KB/day of growth
-  const probe = capacityReport({ home: dir, ...readings() });
-  expect(probe.capture.bytesPerDay).toBeGreaterThan(0);
-  // A disk share that fits only a few days of growth binds retention, not the cap.
-  const freeBytes = Math.ceil((probe.capture.bytesPerDay * 4.5) / 0.02); // the share holds about four days
-  const bound = capacityReport({ home: dir, ...readings({ freeBytes }) });
-  const budget = 0.02 * freeBytes;
-  expect(bound.proposal).toMatchObject({ retentionDays: 37, toolRetentionDays: 4 });   // #1114: the tool window takes the cut
-  expect(bound.proposal.toolRetentionDays * bound.capture.bytesPerDay).toBeLessThanOrEqual(budget);
-  expect(bound.proposal.reason).toContain("the share cannot hold the 37-day authored floor");
+  seed(dir, "proj", 70, iso(NOW - DAY), 1000); // about 11 KB/day of tool growth
+  const bound = capacityReport({ home: dir, ...readings(share(growth(dir).tool * 4.5)) });
+  expect(bound.proposal).toMatchObject({ retentionDays: 45, toolRetentionDays: 4 });
   expect(bound.proposal.reason).toContain("disk-share retention");
   // 2% of 5 GB free is about 102 MB: under the 512 MB default cap.
   const capped = capacityReport({ home: dir, ...readings({ freeBytes: 5 * 1024 * MB }) });
@@ -185,7 +188,7 @@ test("#733: capacity distinguishes disk cuts, performance-only cuts and joint co
     { at: iso(NOW), kind: "search", rssMB: 321 },
     { at: iso(NOW), kind: "hook", wallMs: 200 },
   ];
-  const tightDisk = 10 * MB;
+  const tightDisk = 3 * MB; // the share holds about five days of tool growth
   const disk = capacityReport({ home: dir, ...readings({ freeBytes: tightDisk }) });
   expect(disk.proposal.capMb).toBeLessThan(disk.current.capMb);
   expect(disk.proposal.retentionDays).toBeLessThan(disk.current.retentionDays);
@@ -248,17 +251,31 @@ test("#1114: a tool window alone above 14 days is an excess, and the short-term 
   expect(capacityReport({ home: home(), ...readings() }).proposal.reasons.disk).toEqual(["retention-ceiling", "disk-share-cap"]);
 });
 
-test("#1114 AC2: tight disk and high search RSS, alone and together, cut the tool window and never the authored floor", () => {
+test("#1114 AC2: tight disk and high search RSS, alone and together, never propose authored below the floor", () => {
   const dir = home();
-  seed(dir, "proj", 70, iso(NOW - DAY));
-  const perDay = capacityReport({ home: dir, ...readings() }).capture.bytesPerDay;
-  for (const days of [0.2, 1.5, 8.5, 20.5, 36.5, 40.5, 1000]) for (const metrics of [[], R3]) {
-    const { proposal } = capacityReport({ home: dir, ...readings({ freeBytes: Math.ceil(perDay * days / 0.02), metrics }) });
-    const fits = Math.floor(days), tool = Math.max(1, Math.min(14, fits));
-    expect(proposal.retentionDays, `${days}`).toBe(Math.min(45, Math.max(37, fits)));
-    expect(proposal.toolRetentionDays, `${days}`).toBe(metrics.length ? Math.max(1, Math.floor(tool / 2)) : tool);
-    expect(proposal.reason.includes("cannot hold the 37-day authored floor"), `${days}`).toBe(fits < 37);
+  seed(dir, "proj", 35, iso(NOW - DAY)); seed(dir, "proj", 35, iso(NOW - DAY), 1000, "Record");
+  const { tool, authored } = growth(dir);
+  // [bytes the share holds, authored, tool, tool after R3]
+  for (const [bytes, days, plain, halved] of [[tool * 0.2, 37, 1, 1], [tool * 8.5 + authored * 45, 45, 8, 4], [tool * 1000 + authored * 1000, 45, 14, 7]] as const) {
+    expect(capacityReport({ home: dir, ...readings(share(bytes)) }).proposal).toMatchObject({ retentionDays: days, toolRetentionDays: plain });
+    expect(capacityReport({ home: dir, ...readings({ ...share(bytes), metrics: R3 }) }).proposal).toMatchObject({ retentionDays: days, toolRetentionDays: halved });
   }
+});
+
+test("#1114: an invalid settings file refuses the advisor, with an explicit --disk-share too", async () => {
+  const { dir, base } = configured({ "settings.json": { "no.such.key": 1 } });
+  expect(() => capacityReport({ memoryDir: base, ...readings() })).toThrow(/unknown key/);
+  process.env.AMEM_HOME = base; cleanup.push(() => { delete process.env.AMEM_HOME; });
+  for (const args of [["capacity"], ["capacity", "apply"], ["capacity", "apply", "--split"]])
+    await expect(runCli([...args, "--disk-share", "0.02"], { cwd: dir, env: {}, stdinTTY: true })).rejects.toThrow(/unknown key/);
+  expect(readdirSync(base).filter(name => name.includes("preview"))).toEqual([]);
+});
+
+test("#1114: the human preview shows a stored tool window that has no retention_days beside it", () => {
+  const preview = { file: "/f", current: { toolRetentionDays: 7 }, target: { capMb: 1, retentionDays: 45, toolRetentionDays: 14 }, reason: "r" };
+  expect(capacityApplyText({ preview }, undefined, { columns: 80 })).toContain("7 tool days");
+  const split = { at: 1, split: [{ key: "k", dir: "/d", current: preview.current, target: preview.target, reason: "r" }], skipped: [], confirm: "c" };
+  expect(capacitySplitText(split, undefined, { columns: 80 })).toContain("7 tool days");
 });
 
 test("#1114 design 4: the projection covers the proposed tool window, and the proposed cap stays the disk-share bound", () => {

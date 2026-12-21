@@ -758,6 +758,18 @@ test("#1114 AC4: console capacity apply previews both windows, goes stale when o
   expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ retention_days: 45, tool_retention_days: 14 });
 });
 
+test("#1114 AC4: console capacity apply shows an inherited tool window and goes stale when only that changes", async () => {
+  const f = fixture(), provider = await open(f.family), settings = join(f.base, "settings.json"), file = join(f.base, "capture-config.json");
+  type Preview = { ok: boolean; fingerprint: string; preview: string[] };
+  writeFileSync(settings, JSON.stringify({ "capture.tool_retention_days": 7 }));
+  const first = await provider.action({ action: "capacity_apply" }) as unknown as Preview;
+  expect(first.preview).toContain("tool_retention_days: 7 (inherited) -> 14");
+  writeFileSync(settings, JSON.stringify({ "capture.tool_retention_days": 10 }));
+  const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as Preview;
+  expect(stale.ok).toBe(false); expect(stale.preview).toContain("tool_retention_days: 10 (inherited) -> 14");
+  expect(existsSync(file)).toBe(false);
+});
+
 test("console search returns exactly the amem_search set for the same query", async () => {
   const f = fixture(), provider = await open(f.family);
   const mcp = createMemoryMcp({ cwd: f.base, base: f.base, project: f.project });

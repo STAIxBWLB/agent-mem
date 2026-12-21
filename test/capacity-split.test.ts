@@ -214,3 +214,8 @@ test("#1114: a floor of 67 days moves every split window with it, so no target i
   expect(rows.quiet).toMatchObject({ retentionDays: 87, toolRetentionDays: 34 });
   expect(rows.never).toMatchObject({ retentionDays: 67, toolRetentionDays: 14 });
 });
+
+test("#1114: with an authored floor under 14 days a quiet shard still keeps idle time plus 14 tool days", () => {
+  const [row] = capacitySplit({ budgetBytes: 100 * MB, shards: [shard("quiet", 5, 0, 100)], now: NOW, authoredFloorDays: 9 });
+  expect(row).toMatchObject({ retentionDays: 114, toolRetentionDays: 114 });
+});

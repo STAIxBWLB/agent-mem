@@ -86,7 +86,7 @@ import { appendGitattributes, appendRepoLine, boundRepoRoot, planGitattributes, 
 import type { Visibility } from "./memory/sync.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { applySplit, previewSplit } from "./memory/capacity-split.ts";
-import { authoredFloorDays, readCaptureSettings } from "./memory/settings-file.ts";
+import { strictAuthoredFloorDays } from "./memory/settings-file.ts";
 import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
@@ -2060,7 +2060,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       || approved.target?.toolRetentionDays !== target.toolRetentionDays) {
       throw new Error("capacity preview changed; re-run without --confirm");
     }
-    const written = writeCaptureWindowsFile(file, target, { capMb: target.capMb, floorDays: authoredFloorDays(readCaptureSettings(memoryHome())) });
+    const written = writeCaptureWindowsFile(file, target, { capMb: target.capMb, floorDays: strictAuthoredFloorDays(memoryHome()) });
     rmSync(previewFile, { force: true });
     const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays,
       ...(written.toolRetentionDays === undefined ? {} : { tool_retention_days: written.toolRetentionDays }) } };

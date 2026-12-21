@@ -22,7 +22,7 @@ import { candidateOverlapsBatch } from "../memory/candidate-overlaps.ts";
 import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile } from "../memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../memory/capture-windows.ts";
-import { authoredFloorDays, readCaptureSettings } from "../memory/settings-file.ts";
+import { strictAuthoredFloorDays } from "../memory/settings-file.ts";
 import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
@@ -406,12 +406,15 @@ export const plugin = {
           const file = join(base, "capture-config.json"), currentTool = readToolRetentionFile(file);
           const current = { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) };
           const { capMb, retentionDays, toolRetentionDays } = report.proposal, target = { capMb, retentionDays, toolRetentionDays };
+          // The values in effect, inherited ones included, are shown and bound too: a settings change after the preview makes the token stale.
+          const effective = { ...report.current, toolRetentionDays: report.currentToolRetentionDays };
+          const from = (key: keyof typeof effective) => current[key] ?? `${effective[key]} (inherited)`;
           // `amem capacity apply`: the CLI's preview file is replaced by the console's confirm token, bound to the same values.
-          const blocked = gate(input, sha({ file, current, target }), { verb: "Apply capacity", changes: [{ op: existsSync(file) ? "modify" : "create", target: file }],
-            preview: [`cap_mb: ${current.capMb ?? "default"} -> ${target.capMb}`, `retention_days: ${current.retentionDays ?? "default"} -> ${target.retentionDays}`,
-              `tool_retention_days: ${current.toolRetentionDays ?? "default"} -> ${target.toolRetentionDays}`, `reason: ${report.proposal.reason}`] });
+          const blocked = gate(input, sha({ file, current, effective, target }), { verb: "Apply capacity", changes: [{ op: existsSync(file) ? "modify" : "create", target: file }],
+            preview: [`cap_mb: ${from("capMb")} -> ${target.capMb}`, `retention_days: ${from("retentionDays")} -> ${target.retentionDays}`,
+              `tool_retention_days: ${from("toolRetentionDays")} -> ${target.toolRetentionDays}`, `reason: ${report.proposal.reason}`] });
           if (blocked) return blocked;
-          const written = writeCaptureWindowsFile(file, target, { capMb, floorDays: authoredFloorDays(readCaptureSettings(base)) });
+          const written = writeCaptureWindowsFile(file, target, { capMb, floorDays: strictAuthoredFloorDays(base) });
           return { ok: true, message: `Capture capacity set to ${written.capMb} MB, ${written.retentionDays} days, ${written.toolRetentionDays} tool days` };
         }
         case "project_forget": {

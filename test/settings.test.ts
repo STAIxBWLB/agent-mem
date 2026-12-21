@@ -115,7 +115,9 @@ test("relations: refused, never clamped (R3)", () => {
   expect(() => loadSettings(base)).not.toThrow();
   settings(base, { "candidates.age_days": 40 });
   expect(refusal(() => loadSettings(base)).message).toContain("(47)");
-  settings(base, { "capacity.retention_ceiling_days": 20 });
+  // #1114: files valid under the earlier 365 and 30 built-ins stay valid; the relation needs both keys.
+  for (const single of [{ "capacity.split_retention_floor_days": 60 }, { "capacity.retention_ceiling_days": 30 }]) { settings(base, single); expect(() => loadSettings(base)).not.toThrow(); }
+  settings(base, { "capacity.retention_ceiling_days": 20, "capacity.split_retention_floor_days": 37 });
   expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (37)");
   settings(base, { "hook.handler_ms": 70 });
   expect(refusal(() => loadSettings(base)).message).toContain("must fit inside hook.handler_ms (70)");

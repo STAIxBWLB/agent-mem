@@ -1175,14 +1175,14 @@ export function captureShardStats(dir: string): { rows: number; bytes: number; l
 }
 
 /** One shard's capture added since an ISO time: the growth input of the R7 capacity advisor. */
-export function captureShardGrowth(dir: string, since: string): { rows: number; bytes: number } {
-  if (!existsSync(join(dir, "capture.db"))) return { rows: 0, bytes: 0 };
+export function captureShardGrowth(dir: string, since: string): { rows: number; bytes: number; authoredBytes: number } {
+  if (!existsSync(join(dir, "capture.db"))) return { rows: 0, bytes: 0, authoredBytes: 0 };
   let db: Database | undefined;
   try {
     db = new Database(join(dir, "capture.db"), { readonly: true });
     db.run("PRAGMA busy_timeout = 3000");
-    const row = db.query("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b FROM rows WHERE at >= ?").get(since) as { n: number; b: number };
-    return { rows: row.n, bytes: row.b };
-  } catch { return { rows: 0, bytes: 0 }; }
+    const row = db.query(`SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b, COALESCE(SUM(CASE WHEN ${authoredEventSql()} THEN bytes ELSE 0 END), 0) AS a FROM rows WHERE at >= ?`).get(since) as { n: number; b: number; a: number };
+    return { rows: row.n, bytes: row.b, authoredBytes: row.a };
+  } catch { return { rows: 0, bytes: 0, authoredBytes: 0 }; }
   finally { db?.close(); }
 }

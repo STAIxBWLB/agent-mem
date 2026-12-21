@@ -5,7 +5,7 @@ import { capacityReport, type ShardSplit } from "./capacity.ts";
 import { readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { loadSettings, validateCaptureUpdate } from "./settings.ts";
-import { authoredFloorDays, readCaptureSettings } from "./settings-file.ts";
+import { strictAuthoredFloorDays } from "./settings-file.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { machineId } from "./store.ts";
@@ -85,7 +85,7 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   if (approved.split.some(row => typeof row.target?.toolRetentionDays !== "number"))
     throw new Error("capacity preview has no tool windows (an older amem saved it); re-run amem capacity apply --split without --confirm");
   validateTargets(base, approved.split);
-  const floorDays = authoredFloorDays(readCaptureSettings(base));
+  const floorDays = strictAuthoredFloorDays(base);
   const written: { key: string; cap_mb: number; retention_days: number; tool_retention_days: number }[] = [];
   for (const row of approved.split) {
     const { capMb, retentionDays, toolRetentionDays } = row.target;

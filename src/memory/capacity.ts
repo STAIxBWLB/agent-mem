@@ -10,7 +10,7 @@ import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { captureShardGrowth, captureShardStats, readCaptureConfig, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
 import { readToolRetentionFile, shardWindowDays } from "./capture-windows.ts";
-import { authoredFloorDays, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readCaptureSettings } from "./settings-file.ts";
+import { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, strictAuthoredFloorDays } from "./settings-file.ts";
 import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 
 
@@ -102,7 +102,9 @@ const idleDays = (lastAt: string | null, now: number): number | undefined => {
 };
 /** gc counts age from now, so a quiet shard keeps its idle time plus each window's floor; a shard with no known capture has no row to protect. */
 const idleFloors = (days: number | undefined, floorDays: number): { authored: number; tool: number } => days === undefined
-  ? { authored: 0, tool: 0 } : { authored: Math.ceil(days) + floorDays, tool: Math.ceil(days) + CAPTURE_DEFAULT_TOOL_RETENTION_DAYS };
+  ? { authored: 0, tool: 0 }
+  // The tool window is never longer than the authored one, so with a floor under 14 days the authored window covers the tool minimum too.
+  : { authored: Math.ceil(days) + Math.max(floorDays, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS), tool: Math.ceil(days) + CAPTURE_DEFAULT_TOOL_RETENTION_DAYS };
 
 
 /** Share `amount` whole MB over `items` in proportion to weight x want, no item above its want (a bounded water-fill); the shares sum to at most `amount`. */
@@ -211,9 +213,9 @@ export function capacityReport(opts: {
   const now = opts.now ?? Date.now;
   const since = new Date(now() - GROWTH_DAYS * 24 * 3600_000).toISOString();
   const shards = walkShards(base), stateOf = lifecycleResolver(base);
-  let bytes = 0, rows = 0, growthRows = 0, growthBytes = 0, forgottenBytes = 0;
+  let bytes = 0, rows = 0, growthRows = 0, growthBytes = 0, authoredGrowthBytes = 0, forgottenBytes = 0;
   const perShard: SplitInput["shards"] = [];
-  const floorDays = authoredFloorDays(readCaptureSettings(base)), ceilingDays = authoredCeilingDays(floorDays);
+  const floorDays = strictAuthoredFloorDays(base), ceilingDays = authoredCeilingDays(floorDays);
   let excessShards = 0;
   for (const shard of shards) {
     let useBytes = 0, growthShard = 0, lastAt: string | null = null;
@@ -226,6 +228,7 @@ export function capacityReport(opts: {
       const growth = captureShardGrowth(dir, since);
       growthRows += growth.rows;
       growthBytes += growth.bytes;
+      authoredGrowthBytes += growth.authoredBytes;
       growthShard += growth.bytes;
     }
     if (stateOf(shard.key) === "forgotten") forgottenBytes += useBytes;
@@ -270,13 +273,18 @@ export function capacityReport(opts: {
   let retentionDays = ceilingDays, toolDays = CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
   const binding: string[] = [];
   const reasons: CapacityReport["proposal"]["reasons"] = { disk: [], performance: [], performanceOnlyCuts: [] };
-  const fitDays = bytesPerDay > 0 ? Math.floor(budgetBytes / bytesPerDay) : Infinity;
-  if (fitDays < ceilingDays) {
-    // The tool window, where nearly all bytes are, takes the cut below the floor; the authored window never leaves [floor, ceiling].
-    retentionDays = Math.max(floorDays, fitDays);
-    toolDays = Math.max(1, Math.min(toolDays, fitDays));
+  // Steady state holds each class for its own window. The tool window is cut first, down to one day; only then does the authored window
+  // go down, and never below its floor (#1114).
+  const authoredPerDay = authoredGrowthBytes / GROWTH_DAYS, toolPerDay = bytesPerDay - authoredPerDay;
+  const held = (tool: number, authored: number) => toolPerDay * tool + authoredPerDay * authored;
+  if (held(toolDays, retentionDays) > budgetBytes) {
+    const room = budgetBytes - authoredPerDay * retentionDays;
+    toolDays = toolPerDay > 0 && room > 0 ? Math.min(toolDays, Math.max(1, Math.floor(room / toolPerDay))) : 1;
+    if (held(toolDays, retentionDays) > budgetBytes && authoredPerDay > 0)
+      retentionDays = Math.max(floorDays, Math.min(retentionDays, Math.floor((budgetBytes - toolPerDay * toolDays) / authoredPerDay)));
+    const short = held(toolDays, retentionDays) > budgetBytes;
     reasons.disk.push("disk-share-retention");
-    binding.push(`disk-share retention: steady-state capture at the current growth fills the disk-share bound${fitDays < floorDays ? `; the share cannot hold the ${floorDays}-day authored floor, which stays` : ""}`);
+    binding.push(`disk-share retention: steady-state capture at the current growth fills the disk-share bound${short ? `; the share cannot hold the ${floorDays}-day authored floor and one day of tool events, which stay` : ""}`);
   } else {
     reasons.disk.push("retention-ceiling");
     binding.push(`retention ceiling: ${ceilingDays} days fit the disk share, so the ceiling stops growth`);

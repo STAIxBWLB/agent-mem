@@ -54,7 +54,7 @@ export function capacityApplyText(result: {
     const out = new Report(render.columns ?? 80, s.ascii, { sanitize: singleLine, keepTokensWhole: true });
     out.header("amem", "Capacity apply"); out.section(applied ? "Applied" : "Preview");
     out.bullet(applied ? "ok" : "pending", applied ? "Capacity settings written." : "Capacity settings are ready for review.");
-    out.kv([["File", result.preview.file], ["Current", result.preview.current.capMb === undefined && result.preview.current.retentionDays === undefined ? "defaults" : `${result.preview.current.capMb ?? "?"} MiB, ${result.preview.current.retentionDays ?? "?"} days${tool(result.preview.current.toolRetentionDays)}`], ["Proposed", `${result.preview.target.capMb} MiB, ${result.preview.target.retentionDays} days${tool(result.preview.target.toolRetentionDays)}`], ["Reason", result.preview.reason], ...(result.written ? [["Written", `${result.written.cap_mb ?? "?"} MiB, ${result.written.retention_days ?? "?"} days${tool(result.written.tool_retention_days)}`] as [string, string]] : [])]);
+    out.kv([["File", result.preview.file], ["Current", result.preview.current.capMb === undefined && result.preview.current.retentionDays === undefined && result.preview.current.toolRetentionDays === undefined ? "defaults" : `${result.preview.current.capMb ?? "?"} MiB, ${result.preview.current.retentionDays ?? "?"} days${tool(result.preview.current.toolRetentionDays)}`], ["Proposed", `${result.preview.target.capMb} MiB, ${result.preview.target.retentionDays} days${tool(result.preview.target.toolRetentionDays)}`], ["Reason", result.preview.reason], ...(result.written ? [["Written", `${result.written.cap_mb ?? "?"} MiB, ${result.written.retention_days ?? "?"} days${tool(result.written.tool_retention_days)}`] as [string, string]] : [])]);
     if (!applied && render.next) out.next(render.next);
     return out.render(s.color).join("\n");
   }
@@ -84,7 +84,7 @@ export function capacitySplitText(result:
     for (const row of result.split) {
       const written = "written" in result ? result.written.find(item => item.key === row.key) : undefined;
       out.section("Shard");
-      out.kv([["Project", row.key], ["File", row.dir], ["Current", row.current.capMb === undefined && row.current.retentionDays === undefined ? "defaults" : `${row.current.capMb ?? "?"} MiB, ${row.current.retentionDays ?? "?"} days${tool(row.current.toolRetentionDays)}`], ["Proposed", `${row.target.capMb} MiB, ${row.target.retentionDays} days${tool(row.target.toolRetentionDays)}`], ["Reason", row.reason], ...(written ? [["Written", `${written.cap_mb ?? "?"} MiB, ${written.retention_days ?? "?"} days${tool(written.tool_retention_days)}`] as [string, string]] : [])]);
+      out.kv([["Project", row.key], ["File", row.dir], ["Current", row.current.capMb === undefined && row.current.retentionDays === undefined && row.current.toolRetentionDays === undefined ? "defaults" : `${row.current.capMb ?? "?"} MiB, ${row.current.retentionDays ?? "?"} days${tool(row.current.toolRetentionDays)}`], ["Proposed", `${row.target.capMb} MiB, ${row.target.retentionDays} days${tool(row.target.toolRetentionDays)}`], ["Reason", row.reason], ...(written ? [["Written", `${written.cap_mb ?? "?"} MiB, ${written.retention_days ?? "?"} days${tool(written.tool_retention_days)}`] as [string, string]] : [])]);
     }
     if ("skipped" in result) for (const key of result.skipped) out.bullet("absent", `${key}: no local shard config to write`);
     if (!applied && result.split.length && render.next) out.next(render.next);
