@@ -52,31 +52,42 @@ function suiteLauncherStore(executable: string): string | undefined {
 
 /** Read suite-owned installation evidence for the exact measured package, including nested release bundles. */
 export function suiteWriterReceipt(root: string, version: string, env: SetupEnvironment): string | undefined {
+  const configured = env.AGENT_SUITE_HOME?.trim() || join(env.AGENTHUB_HOME?.trim() || join(homedir(), ".agenthub"), "suite");
+  if (!isAbsolute(configured)) return;
+  const result = inspectSuiteReceipt(root, version, configured);
+  return "bytes" in result ? result.bytes : undefined;
+}
+
+export function inspectSuiteReceipt(root: string, version: string, configured: string):
+  { check: string } | { bytes: string; receipt: Record<string, unknown> } {
+  let check = "store ownership and mode";
   try {
-    const configured = env.AGENT_SUITE_HOME?.trim() || join(env.AGENTHUB_HOME?.trim() || join(homedir(), ".agenthub"), "suite");
-    if (!isAbsolute(configured)) return;
     const store = realPath(configured), info = lstatSync(store);
-    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) return;
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o777) !== 0o700) return { check };
+    check = "launcher";
     const launcher = join(store, "bin", ".asuite-launcher");
     const launcherInfo = lstatSync(launcher);
     if (realPath(launcher) !== launcher || suiteLauncherStore(launcher) !== store
-      || launcherInfo.uid !== info.uid || (launcherInfo.mode & 0o022) !== 0) return;
+      || launcherInfo.uid !== info.uid || (launcherInfo.mode & 0o022) !== 0) return { check };
+    check = "package path";
     const [pkgs, tool, release, ...packagePath] = relative(store, root).split(sep);
     if (pkgs !== "pkgs" || !tool || !/^[a-z0-9][a-z0-9_-]*$/.test(tool)
       || !release || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(release)
-      || packagePath.slice(-3).join("/") !== "node_modules/@staix/agent-mem" || realPath(root) !== root) return;
+      || packagePath.slice(-3).join("/") !== "node_modules/@staix/agent-mem" || realPath(root) !== root) return { check };
     const install = join(store, "pkgs", tool, release);
-    if (realPath(install) !== install) return;
+    if (realPath(install) !== install) return { check };
+    check = "receipt";
     const receiptPath = join(install, ".suite.json"), receiptInfo = lstatSync(receiptPath);
-    if (receiptInfo.uid !== info.uid || (receiptInfo.mode & 0o022) !== 0) return;
+    if (receiptInfo.uid !== info.uid || (receiptInfo.mode & 0o022) !== 0) return { check };
     const image = readSuiteConfigImage(receiptPath, 1024 * 1024);
-    if (typeof image === "string" || image.bytes === null) return;
+    if (typeof image === "string" || image.bytes === null) return { check };
     const receipt: unknown = JSON.parse(Buffer.from(image.bytes, "base64").toString("utf8"));
-    if (!plain(receipt) || receipt.version !== release || typeof receipt.source !== "string" || !receipt.source
-      || typeof receipt.tree_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(receipt.tree_sha256)
-      || !plain(receipt.resolved_versions) || receipt.resolved_versions[packagePath.join("/")] !== version) return;
-    return image.bytes;
-  } catch { return undefined; }
+    if (!plain(receipt) || typeof receipt.source !== "string" || !receipt.source) return { check };
+    if (receipt.version !== release) return { check: "receipt version" };
+    if (typeof receipt.tree_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(receipt.tree_sha256)) return { check: "tree_sha256" };
+    if (!plain(receipt.resolved_versions) || receipt.resolved_versions[packagePath.join("/")] !== version) return { check: "resolved_versions" };
+    return { bytes: image.bytes, receipt };
+  } catch { return { check }; }
 }
 
 /** Read the agent-hub release evidence for this exact canonical amem copy. */

@@ -2,7 +2,7 @@ import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
-import { compiledBuild, RELEASE_NPM_REMEDY } from "./compiled-build.ts";
+import { compiledBuild, npmRemedy, RELEASE_NPM_REMEDY } from "./compiled-build.ts";
 import { assertFormatFloor, compiledPackageVersion } from "./memory/formats.ts";
 import { placementRuntimeRefusal, readPlacementRuntimeMarkers } from "./memory/sync-placement-guard.ts";
 import { readActivePlacementBinding } from "./memory/sync-placement-active.ts";
@@ -478,6 +478,30 @@ async function markedMigrateRefusal(error: unknown): Promise<string | undefined>
   return undefined;
 }
 
+// Only argument-derived, fixed diagnostics may precede the marked-session boundary.
+function compiledRefusal(argv: readonly string[]): string | undefined {
+  const first = argv[0];
+  if (first === "hook" || first === "ingest") {
+    const reason = first === "hook" ? "Hook execution uses the local hook runtime." : "Transcript ingest uses the npm entry.";
+    return `${reason} ${npmRemedy("amem " + first)}`;
+  }
+  if (first === "mcp" || first === "--version" || argv.includes("--help")) return;
+  let parsed: ReturnType<typeof parseCommand>;
+  try { parsed = parseCommand(argv); } catch { return; } // Leave usage errors to normal dispatch.
+  const { options } = parsed;
+  const [command, action] = parsed.path;
+  const setup = command === "setup" && (["console", "hook-runtime"].includes(parsed.positionals[0] ?? "")
+    || options["--root"] !== undefined || options["--retire-receipt"] === true);
+  const placement = command === "migrate" && options["--sync-placement"] === true
+    && options["--list-remote"] !== true && options["--checkpoint-on-bound"] === undefined;
+  if (setup || placement || command === "formats" && action === "raise" || command === "skills" && action === "status"
+    || command === "purge" && action === "remote" && options["--delete"] !== true && options["--peer"] !== true) {
+    const target = parsed.positionals[0];
+    const words = setup && (target === "console" || target === "hook-runtime") ? ["setup", target] : parsed.path;
+    return `This command needs a physical npm install for writer evidence or package files. ${npmRemedy("amem " + words.join(" "))}`;
+  }
+}
+
 export async function runCli(argv: readonly string[], context: CliContext = {}): Promise<string> {
   if (argv.includes("-h")) argv = argv.map(arg => arg === "-h" ? "--help" : arg);
   // The output flags may precede the command, but capture and MCP dispatch still need the command first.
@@ -492,6 +516,10 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     break;
   }
   if (leading.length && argv[offset] !== undefined && !argv[offset]!.startsWith("--")) argv = [...argv.slice(offset), ...leading];
+  if (compiledBuild()) {
+    const refusal = compiledRefusal(argv);
+    if (refusal) throw new Error(/* refusal-by-design: world-action Install the versioned npm package named in the remedy. */ refusal);
+  }
   // Native capture and the MCP server retain their existing surfaces and attribution.
   if (argv[0] === "hook" || argv[0] === "ingest" || argv[0] === "mcp") return runCliCommand(argv, context);
   const env = context.env ?? process.env, marked = agentMarked(env);
@@ -749,18 +777,6 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
 
 async function runParsedCommand(argv: readonly string[], context: CliContext, parsed: ReturnType<typeof parseCommand>): Promise<string> {
   const { definition, options, rawArgs: args } = parsed;
-  if (compiledBuild()) {
-    const [command, action] = parsed.path;
-    const setup = command === "setup" && (["console", "hook-runtime"].includes(parsed.positionals[0] ?? "")
-      || options["--root"] !== undefined || options["--retire-receipt"] === true);
-    const placement = command === "migrate" && options["--sync-placement"] === true
-      && options["--list-remote"] !== true && options["--checkpoint-on-bound"] === undefined;
-    if (setup || placement || command === "formats" && action === "raise" || command === "skills" && action === "status"
-      || command === "purge" && action === "remote" && options["--delete"] !== true && options["--peer"] !== true) {
-      // refusal-by-design: world-action The release executable cannot attest or supply a physical npm install root.
-      throw new Error("This command needs a physical agent-mem npm install for its writer evidence or package files. " + RELEASE_NPM_REMEDY);
-    }
-  }
   const identity = cliAttribution() ?? { actor: "person" as const, peer: "person" }, actor = identity.actor;
   if (parsed.path[0] === "migrate" && options["--sync-placement"] === true) {
     const modes = ["--dry-run","--apply","--resume","--abandon","--deactivate"].filter(key=>options[key]===true);
