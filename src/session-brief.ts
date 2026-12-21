@@ -261,7 +261,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       guard();
     }
-    let capture: CaptureStore | undefined, captureFailed = false;
+    let capture: CaptureStore | undefined, captureFailed = false, captureWindowDir: string | undefined;
     if (nativeCache) {
       let floorReason: string | undefined;
       try { assertFormatFloor(base, "capture"); }
@@ -270,6 +270,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (!floorReason) try { machine = JSON.parse(readFileSync(join(base, "machine.json"), "utf8")).id; } catch { /* no machine, no cache */ }
       const binding = !floorReason && typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine)
         ? { directory: captureShardDir(base, project, machine), project, section: "capture" as const } : undefined;
+      captureWindowDir = binding?.directory;
       const cache = binding ? readBriefCache(binding, 2) : undefined;
       const witness = binding ? readBriefCache(binding) : undefined;
       if (floorReason) { coverage.capture = "unavailable"; reasons.capture = `${floorReason}; use amem_search`; }
@@ -306,6 +307,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
       capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
       if (capture) {
+        captureWindowDir = capture.dir;
         closers.push(() => capture!.close());
         const summaries = capture.readBriefSummaries();
         if (capture.recentReadTruncated || summaries.partial) coverage.capture = "partial";
@@ -380,11 +382,21 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           cwd, base, policy: options.policy, timeRemaining: remainingRead, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
+        // #1104: sibling-transcript recaps observe the same authored window as stored and cached recaps; when the window cannot
+        // be resolved, no sibling recap is shown rather than an unfiltered one.
+        let recapCutoff: string | undefined;
+        if (!current) {
+          try {
+            const days = shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base).authored, at = new Date((options.now ?? Date.now)() - days * 86_400_000);
+            recapCutoff = Number.isFinite(at.getTime()) ? at.toISOString() : "";
+          } catch { recapCutoff = "\uffff"; }
+        }
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
         const verified = new Map<string, string>();
         for (let index = 0; index < recaps.length; index++) {
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           const recap = recaps[index]!;
+          if (recapCutoff !== undefined && !(typeof recap.at === "string" && recap.at >= recapCutoff)) continue;   // past its authored window
           if (known.has(`${recap.session}:${recap.at}`)) { verified.set(recap.session, recap.at); continue; }
           const excerpt = displayText(recap.excerpt, 480);
           const source = compactFallback ? "other session history" : "transcript-tail";

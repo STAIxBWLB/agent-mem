@@ -21,16 +21,21 @@ export const isAuthoredEvent = (event: string): boolean => (CAPTURE_AUTHORED_EVE
 
 const DAY_MS = 24 * 3600_000;
 const positive = (value: unknown): number | undefined => {
-  const n = Number(value);
+  // Primitives coerce as released readers coerce them (CaptureStore's configValues); never Number() of an object, whose
+  // non-callable toString would throw.
+  const n = value !== null && typeof value === "object" ? NaN : Number(value);
   return Number.isFinite(n) && n > 0 ? n : undefined;
 };
+/** #1104: the new `tool_retention_days` key counts only as a JSON number, finite and positive; anything else (true, "7", an
+ * object) is unset, so a valid retention_days still applies and no coercion can throw. No released file carries the key. */
+const toolDays = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 
 /** The tool window one config file sets, if any. A missing, unreadable or invalid key is simply not set. */
 export function readToolRetentionFile(path: string): number | undefined {
   try {
     const stat = statSync(path, { throwIfNoEntry: false }); // follows a symlink, as readCaptureConfigFile does
     if (!stat || !stat.isFile()) return undefined;
-    return positive((JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null)?.tool_retention_days);
+    return toolDays((JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown> | null)?.tool_retention_days);
   } catch { return undefined; }
 }
 
@@ -76,7 +81,7 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
   if (config.retentionDays !== undefined) next.retention_days = config.retentionDays;
   if (config.toolRetentionDays !== undefined) next.tool_retention_days = config.toolRetentionDays;
   replaceAtomically(path, next);
-  const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = positive(next.tool_retention_days);
+  const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = toolDays(next.tool_retention_days);
   return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), ...(toolRetentionDays === undefined ? {} : { toolRetentionDays }) };
 }
 
@@ -149,9 +154,9 @@ export const CAPTURE_MAX_WINDOW_DAYS = 10_000_000;
 function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: boolean, sources?: CaptureConfigSources): number | undefined {
   if (sources) {
     const objects = [sources.shard, sources.home];
-    if (explicitAuthored) { for (const o of objects) { const tool = positive(o.tool_retention_days); if (tool !== undefined) return tool; } return undefined; }
+    if (explicitAuthored) { for (const o of objects) { const tool = toolDays(o.tool_retention_days); if (tool !== undefined) return tool; } return undefined; }
     for (const o of objects) {
-      const tool = positive(o.tool_retention_days);
+      const tool = toolDays(o.tool_retention_days);
       if (tool !== undefined) return tool;
       if (positive(o.retention_days) !== undefined) return undefined;
     }

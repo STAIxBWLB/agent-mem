@@ -549,3 +549,17 @@ test("MCP keeps one cleanup entry for its capture store across config-triggered 
     expect(close.mock.calls.length - beforeShutdown).toBe(1);   // only the current store; replaced ones were closed when replaced
   } finally { close.mockRestore(); }
 });
+
+test("tool_retention_days counts only as a finite positive JSON number; true, a numeric string and an object fall back to retention_days", () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }]);
+  for (const bad of [true, "7", { toString: 1 }]) {
+    writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 60, tool_retention_days: bad }) + "\n");
+    expect(shardWindowDays(join(base, "x"), base)).toEqual({ tool: 60, authored: 60 });   // the single legacy window, not a 1- or 7-day tool window
+    const store = new CaptureStore({ home: dir, project: "proj", now: () => NOW });        // open never throws on the key
+    try {
+      expect(store.readPage({ project: "proj", limit: 10 }).rows).toHaveLength(1);         // the 20-day tool row stays inside 60 days
+      expect((store as unknown as Record<symbol, () => { rows: number }>)[DRAIN_CAPTURE_TOOL_ROWS]!().rows).toBe(0);
+    } finally { store.close(); }
+  }
+});
