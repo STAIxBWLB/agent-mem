@@ -5,7 +5,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { CaptureStore } from "./capture.ts";
 import { ADVANCE_CAPTURE_OFFLOAD, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
-import { CaptureMaintenanceRefusal, captureMaintenanceVersion, localCaptureMaintenanceShards } from "./capture-prune.ts";
+import { CaptureMaintenanceRefusal, captureMaintenanceSource, captureMaintenanceVersion, localCaptureMaintenanceShards } from "./capture-prune.ts";
 import { amemReaderVersion, assertFormatFloor } from "./formats.ts";
 import { fsyncDirectory } from "./generation.ts";
 import { projectState } from "./lifecycle.ts";
@@ -26,7 +26,7 @@ interface ShardFacts {
   first: number | null; through: number; bytes: number; sha256: string;
 }
 type ShardReceipt = ShardFacts & { archiveFile: string | null };
-interface ShardPlan { file: string; stamp: string; watermark: number; facts: ShardReceipt }
+interface ShardPlan { rangeDigest?: string; file: string; stamp: string; watermark: number; facts: ShardReceipt }
 export interface CaptureOffloadPreview { preview: true; target: string; fingerprint: string; shards: ShardReceipt[] }
 export interface CaptureOffloadResult { preview: false; target: string; fingerprint: string; manifest?: string; shards: ShardReceipt[] }
 export type CaptureOffloadStatus = { rows: number; oldestDays: number | null; capLoss: number; hold: boolean } | { unavailable: true };
@@ -79,7 +79,16 @@ async function screenRange(base: string, db: Database, project: string, watermar
   return { project, rows, excerptBytes, withheld, writtenRows: rows - withheld, first, through, bytes, sha256: hash.digest("hex") };
 }
 
-async function plan(base: string, request: CaptureOffloadRequest) {
+// Bind all source rows, including withheld rows and fields omitted from the archive.
+// This digest stays in memory and never enters the preview, fingerprint or manifest.
+function rangeDigest(db: Database, after: number, through: number): string {
+  const hash = createHash("sha256");
+  for (const row of db.query("SELECT * FROM rows WHERE id > ? AND id <= ? ORDER BY id").iterate(after, through))
+    hash.update(JSON.stringify(row)).update("\n");
+  return hash.digest("hex");
+}
+
+async function plan(base: string, request: CaptureOffloadRequest, confirming = false) {
   base = realPath(base);
   assertNoPendingPurge(base);
   assertFormatFloor(base, "capture");
@@ -99,7 +108,8 @@ async function plan(base: string, request: CaptureOffloadRequest) {
         basename(dirname(file)), screened.first + "-" + screened.through + ".jsonl");
       const facts = { ...screened, archiveFile };
       bound.update(JSON.stringify([stamp, watermark, facts]));
-      shards.push({ file, stamp, watermark, facts });
+      const digest = confirming && facts.rows ? rangeDigest(db, watermark, facts.through) : undefined;
+      shards.push({ file, stamp, watermark, facts, rangeDigest: digest });
     } finally { db.close(); }
     if (captureMaintenanceVersion(file) !== stamp) throw changed();
   }
@@ -210,7 +220,18 @@ async function stageShard(base: string, shard: ShardPlan, temp: { path: string; 
   } finally { closeSync(temp.fd); }
 }
 
-function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typeof projectExportScreen>, action: (db: Database) => void): void {
+// The immediate transaction sees committed WAL rows. Only an appended suffix may
+// extend the published range, and it belongs to the next offload.
+function checkPublishedRange(writer: Database, shard: ShardPlan): void {
+  const source = captureMaintenanceSource(shard.file);
+  if (!source.pendingWal && source.version === shard.stamp) return;
+  if (!shard.stamp.startsWith(source.identity + ":")
+    || !writer.query("SELECT 1 FROM rows WHERE id > ? LIMIT 1").get(shard.facts.through)
+    || rangeDigest(writer, shard.watermark, shard.facts.through) !== shard.rangeDigest
+    || captureMaintenanceSource(shard.file).version !== source.version) throw changed();
+}
+
+function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typeof projectExportScreen>, phase: "publish" | "advance", action: (db: Database) => void): void {
   assertNoPendingPurge(base);
   try {
     const writer = new Database(shard.file, WRITE);
@@ -220,7 +241,12 @@ function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typ
         assertNoPendingPurge(base);
         assertFormatFloor(base, "capture");
         screen.assertCurrent();
-        if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
+        if (phase === "advance") {
+          checkPublishedRange(writer, shard);
+          assertNoPendingPurge(base);
+          assertFormatFloor(base, "capture");
+          screen.assertCurrent();
+        } else if (captureMaintenanceVersion(shard.file) !== shard.stamp) throw changed();
         action(writer);
       }).immediate();
     } finally { writer.close(); }
@@ -233,7 +259,7 @@ function withCurrentShard(shard: ShardPlan, base: string, screen: ReturnType<typ
 
 /** CLI callers supply the fingerprint from a write-free preview. */
 export async function confirmCaptureOffload(base: string, request: CaptureOffloadRequest, fingerprint: string): Promise<CaptureOffloadResult> {
-  const result = await plan(base, request);
+  const result = await plan(base, request, true);
   assertNoPendingPurge(result.base);
   if (result.fingerprint !== fingerprint) throw changed();
   const target = result.target.path, facts = result.shards.map(shard => shard.facts);
@@ -266,7 +292,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
       await stageShard(result.base, shard, temp, result.screen);
     }
     for (const { shard, temporary, verified, final } of staged) {
-      withCurrentShard(shard, result.base, result.screen, () => {
+      withCurrentShard(shard, result.base, result.screen, "publish", () => {
         if (temporary) publish(temporary, final, temporaries);
         else {
           if (fileStamp(lstatSync(final, { bigint: true, throwIfNoEntry: false })) !== verified) throw new CaptureOffloadConflict(final);
@@ -294,7 +320,7 @@ export async function confirmCaptureOffload(base: string, request: CaptureOffloa
     }
     fsyncDirectory(target);
     for (const { shard, final, stamp } of published) {
-      withCurrentShard(shard, result.base, result.screen, writer => {
+      withCurrentShard(shard, result.base, result.screen, "advance", writer => {
         if (fileStamp(lstatSync(final, { bigint: true, throwIfNoEntry: false })) !== stamp) throw new CaptureOffloadConflict(final);
         CaptureStore[ADVANCE_CAPTURE_OFFLOAD](writer, shard.watermark, shard.facts.through);
       });

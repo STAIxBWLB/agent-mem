@@ -42,14 +42,21 @@ function regular(path: string) {
   return stat;
 }
 
-export function captureMaintenanceVersion(file: string): string {
+export function captureMaintenanceSource(file: string) {
   if (realPath(dirname(file)) !== dirname(file)) throw unavailable();
   const db = regular(file);
   const wal = regular(file + "-wal");
   regular(file + "-shm");
-  if (regular(file + "-journal") || wal && wal.size > 0n) throw busy();
+  if (regular(file + "-journal")) throw busy();
   if (!db || !db.size) throw unavailable();
-  return [db.dev, db.ino, db.size, db.mtimeNs, db.ctimeNs].join(":");
+  const identity = [db.dev, db.ino].join(":");
+  return { identity, version: [identity, db.size, db.mtimeNs, db.ctimeNs].join(":"), pendingWal: !!wal && wal.size > 0n };
+}
+
+export function captureMaintenanceVersion(file: string): string {
+  const source = captureMaintenanceSource(file);
+  if (source.pendingWal) throw busy();
+  return source.version;
 }
 
 export function localCaptureMaintenanceShards(base: string, project: string | undefined): { project: string; file: string }[] {
