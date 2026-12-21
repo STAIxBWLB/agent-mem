@@ -95,7 +95,7 @@ function seedAt(dir: string, rows: { event: string; daysAgo: number }[]): void {
 test("status age-out counts only authored rows within 7 days of their window", () => {
   const dir = home();
   seed(dir, [{ event: "Record", daysAgo: 40 }, { event: "Recap", daysAgo: 30 }, { event: "PostToolUse", daysAgo: 13 }]);
-  expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)).toEqual({ authoredDueWithin7Days: 1, authoredDays: 45, toolDays: 14 });
+  expect(captureAgeOut(join(dir, "memory"), ["proj"], NOW)).toEqual({ authoredDueWithin7Days: 1, withinDays: 7, authoredDays: 45, toolDays: 14 });
   expect(captureAgeOut(join(dir, "memory"), ["other"], NOW)).toBeUndefined();
 });
 

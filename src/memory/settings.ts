@@ -11,7 +11,9 @@ import { lstatSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoConfigRoot } from "./config.ts";
 import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
 import { canonicalPath } from "./platform.ts";
-import { GROUP_C, HOOK_BUDGET_MS, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
+import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
+import { checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
+import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 export const SETTINGS_FILE = "settings.json";
 export const REPO_SETTINGS_FILE = join(".amem", "settings.json");
@@ -30,24 +32,9 @@ export interface ResolvedSetting { value: number | null; source: SettingSource }
 
 export function settingsPath(base: string): string { return join(base, SETTINGS_FILE); }
 
-// File readers own repair advice. Proposed values use the same checks with a command-specific retry.
-type ValidationSource = string | ((why: string) => never);
-const fail = (source: ValidationSource, why: string): never => {
-  if (typeof source === "function") return source(why);
-  // refusal-by-design: operator-knowledge Only the operator can repair a malformed settings file.
-  throw new MemoryConfigError(`${source}: ${why}; fix or remove it (see docs/configuration.md for the settings file)`, source);
-};
-const range = (def: SettingDef) => def.group === "B"
-  ? `${def.integer ? "a whole number" : "a number"} from ${def.min} to ${def.max} (group B: can only be lowered below the built-in ${def.default})`
-  : `${def.integer ? "a whole number" : "a number"} from ${def.min} to ${def.max}`;
+const checked = (def: SettingDef, value: unknown, source: ValidationSource): number => checkedSetting(def.key, value, source);
 
-function checked(def: SettingDef, value: unknown, source: ValidationSource): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || (def.integer && !Number.isSafeInteger(value)) || value < def.min || value > def.max)
-    return fail(source, `${def.key} is ${JSON.stringify(value)}; allowed: ${range(def)}`);
-  return value;
-}
-
-/** One settings file: a flat JSON object of registry keys. Unknown keys and out-of-range values refuse the file. */
+/** One settings file: a flat JSON object of registry keys, validated by the same code capture's hook-path reader uses. */
 function readSettingsFile(path: string, allowed?: (def: SettingDef) => boolean): Map<string, number> {
   let raw: unknown;
   try { raw = readPlain(path, path); }
@@ -56,16 +43,11 @@ function readSettingsFile(path: string, allowed?: (def: SettingDef) => boolean):
     // refusal-by-design: operator-knowledge Repair the named file before invoking the settings reader again.
     throw new MemoryConfigError(`${error.message}. See docs/configuration.md for the settings file.`, path);
   }
-  const out = new Map<string, number>();
-  if (raw === undefined) return out;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(path, "is not a JSON object");
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    const def = settingDef(key);
-    if (!def) return fail(path, `unknown key ${JSON.stringify(key)}`);
-    if (allowed && !allowed(def)) return fail(path, `${key} has scope ${def.scope}; a repository may narrow only repository-narrow keys`);
-    out.set(key, checked(def, value, path));
-  }
-  return out;
+  if (raw === undefined) return new Map();
+  return validateSettingsObject(raw, path, allowed && (key => {
+    const def = settingDef(key)!;
+    return allowed(def) ? undefined : `${key} has scope ${def.scope}; a repository may narrow only repository-narrow keys`;
+  }));
 }
 
 export interface SettingsSnapshot {
@@ -84,30 +66,9 @@ export function loadSettings(base: string, repoRoot?: string): SettingsSnapshot 
   return { home, repo, homePath, repoPath };
 }
 
-const builtin = (key: string): number => settingDef(key)!.default!;
+export { checkRelations } from "./settings-file.ts";
 
-/**
- * #1129 R3 relations over one file's values (unset keys take their built-ins). Refused, never clamped. Capture-file values keep
- * their shipped read-ups (D3 authored floor, tool window never longer than authored) and are not judged here.
- */
-export function checkRelations(values: ReadonlyMap<string, number>, source: ValidationSource): void {
-  const v = (key: string) => values.get(key) ?? builtin(key);
-  const named = (...keys: string[]) => keys.some(key => values.has(key));
-  if (named("capture.tool_retention_days", "capture.retention_days") && v("capture.tool_retention_days") > v("capture.retention_days"))
-    fail(source, `capture.tool_retention_days (${v("capture.tool_retention_days")}) must be at most capture.retention_days (${v("capture.retention_days")})`);
-  // D3: the authored floor is derived from the candidate lifecycle (age plus due window, 37 days built in), so no candidate
-  // can outlive the capture rows it quotes before it has been shown (AC4).
-  const floor = v("candidates.age_days") + v("candidates.due_days");
-  if (named("capture.retention_days", "candidates.age_days", "candidates.due_days") && v("capture.retention_days") < floor)
-    fail(source, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.due_days (${floor})`);
-  if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
-    fail(source, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
-  const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
-  if (named("hook.handler_ms", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms") && (hook > v("hook.handler_ms") || v("hook.handler_ms") > HOOK_BUDGET_MS))
-    fail(source, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
-}
-
-/** A capture config object read leniently, as the capture store does: a missing, oversized or malformed file is unset. */
+/** A capture config object read as the capture store reads it: a missing, oversized or malformed file is unset. */
 function captureFile(path: string): Record<string, unknown> {
   try {
     const stat = statSync(path, { throwIfNoEntry: false });
@@ -116,27 +77,38 @@ function captureFile(path: string): Record<string, unknown> {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch { return {}; }
 }
-const positive = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 
-/** #1104 precedence for the capture keys: shard config.json > home capture-config.json > amem.config.json capture.* > settings file. */
+/**
+ * #1104 precedence for the capture keys: shard config.json > home capture-config.json > amem.config.json capture.* > settings
+ * file > built-in. The windows come from captureWindowDays itself, so `config show` and every reader report the same effective
+ * values: a single legacy window, the authored floor read-up and the tool window read-down (#1129 T5 parity).
+ */
+/** The tool key counts only as captureWindowDays counts it: a finite positive JSON number. */
+const validToolDays = (value: unknown): boolean => typeof value === "number" && Number.isFinite(value) && value > 0;
+
 function captureLayer(key: string, ctx: SettingsContext, snapshot: SettingsSnapshot): ResolvedSetting | undefined {
+  if (key !== "capture.tool_retention_days" && key !== "capture.retention_days" && key !== "capture.cap_mb") return undefined;
   const shard = ctx.shardDir === undefined ? {} : captureFile(join(ctx.shardDir, "config.json"));
   const home = captureFile(join(ctx.base, "capture-config.json"));
-  if (key === "capture.tool_retention_days") {
-    // AC2: the first capture file that sets either window key decides; one with only retention_days keeps a single window.
-    for (const [file, source] of [[shard, "shard"], [home, "home"]] as const) {
-      const tool = positive(file.tool_retention_days), authored = positive(file.retention_days);
-      if (tool !== undefined || authored !== undefined) return { value: tool ?? authored!, source };
-    }
-    return undefined;
-  }
-  const field = key === "capture.cap_mb" ? "cap_mb" : key === "capture.retention_days" ? "retention_days" : undefined;
-  if (field === undefined) return undefined;
-  const fromShard = positive(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
-  const fromHome = positive(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
   const machine = loadAmemConfig(ctx.base).config.capture;
-  const fromMachine = field === "cap_mb" ? machine.capMb : machine.retentionDays;
-  return fromMachine === undefined ? undefined : { value: fromMachine, source: "home" };
+  const settings = { ...(snapshot.home.has("capture.tool_retention_days") ? { toolRetentionDays: snapshot.home.get("capture.tool_retention_days")! } : {}),
+    ...(snapshot.home.has("capture.retention_days") ? { retentionDays: snapshot.home.get("capture.retention_days")! } : {}) };
+  const layer = (field: "cap_mb" | "retention_days", fromMachine: number | undefined, fromSettings: number | undefined, builtIn: number): ResolvedSetting & { value: number } => {
+    const fromShard = captureConfigNumber(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
+    const fromHome = captureConfigNumber(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
+    if (fromMachine !== undefined) return { value: fromMachine, source: "home" };
+    return fromSettings !== undefined ? { value: fromSettings, source: "home" } : { value: builtIn, source: "built-in" };
+  };
+  if (key === "capture.cap_mb") return layer("cap_mb", machine.capMb, snapshot.home.get("capture.cap_mb"), settingDef(key)!.default!);
+  const authored = layer("retention_days", machine.retentionDays, settings.retentionDays, settingDef("capture.retention_days")!.default!);
+  const windows = captureWindowDays(ctx.shardDir ?? ctx.base, ctx.base, authored.value, false,
+    { shard, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) });
+  if (key === "capture.retention_days") return { value: windows.authored, source: authored.source };
+  // The tool window's source: the first capture file that sets a window key, else the single machine window, else settings.
+  for (const [file, source] of [[shard, "shard"], [home, "home"]] as const)
+    if (validToolDays(file.tool_retention_days) || captureConfigNumber(file.retention_days) !== undefined) return { value: windows.tool, source };
+  if (machine.retentionDays !== undefined || settings.toolRetentionDays !== undefined) return { value: windows.tool, source: "home" };
+  return { value: windows.tool, source: windows.tool === settingDef(key)!.default ? "built-in" : authored.source };
 }
 
 function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapshot): ResolvedSetting {
@@ -148,11 +120,6 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
   }), source: "cli" };
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
-  if (key === "capture.tool_retention_days") {
-    // Shipped behavior (#1104): the tool window is never longer than the authored window.
-    const authored = resolveWith("capture.retention_days", { ...ctx, cli: undefined }, snapshot).value;
-    if (resolved.value !== null && authored !== null && resolved.value > authored) resolved = { value: authored, source: resolved.source };
-  }
   const narrowed = snapshot.repo.get(key);
   if (def.scope === "repository-narrow" && narrowed !== undefined && resolved.value !== null && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
   return resolved;

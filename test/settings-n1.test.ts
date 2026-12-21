@@ -30,5 +30,5 @@ test("only the resolver names the settings file in the memory code", () => {
   const root = resolve(import.meta.dir, "../src/memory"), users: string[] = [];
   const walk = (dir: string) => { for (const name of readdirSync(dir)) { const path = join(dir, name); if (statSync(path).isDirectory()) walk(path); else if (path.endsWith(".ts") && readFileSync(path, "utf8").includes(`"${SETTINGS_FILE}"`)) users.push(path.slice(root.length + 1)); } };
   walk(root);
-  expect(users).toEqual(["settings.ts"]); // host setup files (setup-*.ts) name their agents' own settings.json, not the memory home
+  expect(users).toEqual(["settings-file.ts", "settings.ts"]); // host setup files (setup-*.ts) name their agents' own settings.json, not the memory home
 });
