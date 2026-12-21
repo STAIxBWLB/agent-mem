@@ -8,8 +8,10 @@ import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRunti
 import { hookRuntimeTargets, planSetup, runHookRuntimeRetirement, runSetup, type SetupTarget } from "../src/setup.ts";
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
-import { readHookSpoolStatus } from "../src/hook-spool.ts";
+import { drainHookCaptures, readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
 import { runArm } from "../scripts/measure-hook-aot.ts";
 
 const homes: string[] = [];
@@ -298,6 +300,34 @@ native("#1076 a missing or changed image, links and unsafe permissions fall back
   }
 });
 
+test("#1146: a receipt can survive the commit of its own row", async () => {
+  const f = hookFixture(), previous = process.env.HOME;
+  try {
+    process.env.HOME = f.env.HOME;
+    await f.seed();
+    const { base, cwd, project } = f;
+    const input = { hook_event_name: "PreToolUse", session_id: "aot-PreToolUse-7", cwd,
+      prompt: "aot 7", tool_name: "Bash", tool_input: { command: "echo 7" } };
+    expect(await stageHookCapture("PreToolUse", input, { base, cwd })).toBeDefined();
+    const store = new CaptureStore({ memoryDir: base, project, cwd });
+    try {
+      const result = await drainHookCaptures({ base, project, cwd }, (row, _receipt, options) => {
+        store.append(row, options);
+        throw Error("interrupt after append before unlink");
+      });
+      expect(result.blocked).toBe(1);
+      expect(store.rows({ limit: 3 })).toHaveLength(2);
+    } finally { store.close(); }
+    const pending = readHookSpoolStatus(base);
+    expect(pending.claimed).toBe(1);
+    expect(pending.active.files + pending.reserve.files).toBe(1);
+    await verifyFallbackCapture(f, 7, f.env.HOME!, 0);
+  } finally {
+    if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous;
+    f.close();
+  }
+});
+
 native.each(["ENOEXEC", "EACCES", "ENOENT"])("#1076/#1079 %s before intake preserves stdin, uses JIT once and emits no warning or host decision", async code => {
   const install = realPath(join(import.meta.dir, "..")), runtime = fixture(install), f = hookFixture();
   try {
@@ -322,11 +352,9 @@ process.execve = (image, args, env) => {
     expect(call.signal).toBeNull();
     expect(call.hookRuntime).toBeUndefined();
     expect(call.metric).not.toBe("none");
-    // A source deadline may defer its one receipt. Either way, exactly one was published.
-    const spool = readHookSpoolStatus(f.base);
-    expect(spool.complete).toBeTrue();
-    expect(call.rows.length + spool.active.files + spool.reserve.files).toBe(2);
-    if (!call.spoolAfter) expect(call.ownRow).toBe("exactly-one");
+    expect(call.spoolAfter).toBeDefined();
+    expect(call.spoolAfter!).toBeLessThanOrEqual(1);
+    await verifyFallbackCapture(f, 7, runtime.home, call.wallMs);
   } finally { f.close(); }
 });
 
@@ -420,14 +448,17 @@ native("#1076 setup reports the unsafe location or foreign receipt without discl
 });
 
 const qualificationCases = [
-  ["missing metric", "unavailable", "metric did not confirm"],
+  ["missing metric", "unavailable", "Qualification (fresh): missing."],
+  ["invalid metric", "unavailable", "Qualification (fresh): invalid."],
+  ["parent", "unavailable", "Qualification (fresh): parent."],
+  ["fallback", "unavailable", "Qualification (fresh): fallback."],
   ["queued", "active", "Verified and activated"],
   ["lost", "unavailable", "expected rows"],
   ["duplicate", "unavailable", "expected rows"],
   ["extra pending", "unavailable", "spool could not be verified"],
-  ["wrong runtime", "unavailable", "metric did not confirm"],
-  ["abandoned", "unavailable", "metric did not confirm"],
-  ["drop", "unavailable", "metric did not confirm"],
+  ["wrong runtime", "unavailable", "Qualification (fresh): wrong runtime."],
+  ["abandoned", "unavailable", "Qualification (fresh): abandoned worker."],
+  ["drop", "unavailable", "Qualification (fresh): capture drop."],
   ["nonzero", "unavailable", "did not exit cleanly"],
   ["output", "unavailable", "did not exit cleanly"],
   ["crash", "unavailable", "did not exit cleanly"],
@@ -476,7 +507,7 @@ Bun.spawnSync = (args, opts) => {
           store.append({project, agent:"claude", event:"PreToolUse", excerpt:"echo 0\\naot 0"});
       } finally { store.close(); }
     }
-    writeFileSync(join(base, "metrics.jsonl"), JSON.stringify({hookRuntime:scenario === "wrong runtime" ? "fallback" : "pair",
+    writeFileSync(join(base, "metrics.jsonl"), scenario === "invalid metric" ? "private-fixture-input" : JSON.stringify({hookRuntime:scenario === "wrong runtime" ? "private-fixture-input" : ["parent", "fallback"].includes(scenario) ? scenario : "pair",
       ...(scenario === "abandoned" ? {abandonedChildren:1} : {}), ...(scenario === "drop" ? {captureDrops:1} : {})}));
   } else if (Array.isArray(args) && args.includes("--eval")) {
     if (!existsSync(${JSON.stringify(join(f.dir, "setup.lock"))})) throw new Error("recovery ran outside the setup lock");
@@ -493,6 +524,8 @@ Bun.spawnSync = (args, opts) => {
   const report = JSON.parse(result.stdout.toString());
   expect(report.hookRuntimeStatus).toBe(status);
   expect(report.hookRuntime).toContain(message);
+  expect(report.hookRuntime).not.toContain("private-fixture-input");
+  if (message.startsWith("Qualification")) expect(report.hookRuntime).toContain("The first capture metric did not confirm a compiled pair with no dropped captures or abandoned workers. Check the local Bun install and storage latency.");
   expect(existsSync(f.active)).toBe(status === "active");
   expect(!!f.eligible()).toBe(status === "active");
 });
