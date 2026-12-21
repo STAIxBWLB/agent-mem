@@ -1,6 +1,7 @@
 import type { View } from "./store.ts";
 import type { MemoryUseSummary } from "./use-telemetry.ts";
-import type { Counter } from "./candidates.ts";
+import { candidateLifecycle, readSettingValues } from "./settings-file.ts";
+import { retainedCounters, retainedDecisions, type Counter } from "./candidates.ts";
 import { summarizeMemoryUse } from "./use-telemetry.ts";
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
@@ -26,10 +27,9 @@ export function readReviewSnapshot(home: string, projects: readonly string[]): R
   const db = new Database(file, { readonly: true });
   try {
     db.run("PRAGMA busy_timeout = 0");
-    const scope = JSON.stringify(projects);
-    const counters = (db.query("SELECT id,payload,at,rendered,delivered,cited FROM counters WHERE project IN (SELECT value FROM json_each(?)) ORDER BY id").all(scope) as { id: string; payload: string; at: number; rendered: number | null; delivered: number | null; cited: number | null }[])
-      .map(row => ({ id: row.id, key: JSON.parse(row.payload), createdAt: new Date(row.at).toISOString(), rendered: row.rendered, delivered: row.delivered, cited: row.cited }));
-    const decided = (db.query("SELECT at,payload FROM candidates WHERE project IN (SELECT value FROM json_each(?)) AND status IN ('accepted','rejected') ORDER BY at,id").all(scope) as { at: number; payload: string }[]).map(row => {
+    const scope = JSON.stringify(projects), timing = candidateLifecycle(readSettingValues(home)), now = Date.now();
+    const counters = retainedCounters(db, scope, timing, now, false);
+    const decided = retainedDecisions(db, scope, timing, now).map(row => {
       const input = JSON.parse(row.payload) as { target?: { id?: string }; targets?: { id?: string }[] };
       return { at: row.at, targets: [input.target?.id, ...(input.targets ?? []).map(target => target.id)].filter((id): id is string => typeof id === "string") };
     });

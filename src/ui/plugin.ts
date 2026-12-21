@@ -24,7 +24,8 @@ import { readCaptureConfigFile, writeCaptureConfigFile } from "../memory/capture
 import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
-import { applyDecay, assertExactDecayForget, decayPreview, DECAY_DEFAULT_DAYS, readDecayCounters } from "../memory/decay-review.ts";
+import { decayDays } from "../memory/settings-file.ts";
+import { applyDecay, assertExactDecayForget, decayPreview, readDecayCounters } from "../memory/decay-review.ts";
 import { DECAY_DAYS_ERROR, validDecayWindow } from "../memory/decay-input.ts";
 import { planGc, runGc } from "../memory/gc.ts";
 import { gcText } from "../memory/gc-text.ts";
@@ -419,7 +420,7 @@ export const plugin = {
         }
         case "decay_apply": {
           const project = projectArg(input), forget = input.forget === true || input.forget === "true";
-          const days = input.days === undefined ? DECAY_DEFAULT_DAYS : Number(input.days);
+          const days = input.days === undefined ? decayDays(base) : Number(input.days);
           if (!validDecayWindow(days, Date.now())) return { ok: false, error: DECAY_DAYS_ERROR };
           const aliases = aliasedKeys(base, project);
           const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true });

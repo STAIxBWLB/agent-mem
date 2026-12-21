@@ -1,4 +1,5 @@
-import { reviewSettings } from "../src/memory/review-targets.ts";
+import { readDecayCounters } from "../src/memory/decay-review.ts";
+import { readReviewSnapshot, reviewSettings } from "../src/memory/review-targets.ts";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -112,4 +113,37 @@ test("refuse unsafe admission counts and warning windows before opening the writ
   expect(() => loadSettings(base)).toThrow("must be shorter");
   configure({ "candidates.age_days": 7, "candidates.due_days": 6, "candidates.retention_count": 500 });
   expect(() => loadSettings(base)).not.toThrow();
+});
+
+test("readonly snapshots apply age and per-project caps before filtering citations and decisions", () => {
+  const { base, configure, open, now } = fixture(), scope = [project, "alias"];
+  const store = open();
+  const add = (key: string, text: string, cited: number) => {
+    store.recordCounter({ project: key, entryId: "a".repeat(32), deliveryId: text }, { rendered: 1, cited }, "public");
+    const id = store.put({ project: key, kind: "memory", text }, "public");
+    store.reject(id, { project: key, actor: "person", verdict: "public" });
+  };
+  try {
+    now.at -= 3 * DAY;
+    add(project, "old", 1);
+    now.at += 3 * DAY;
+    add(project, "cited", 1);
+    add(project, "uncited", 0);
+    add("alias", "other", 1);
+    store.put({ project, kind: "memory", text: "unshown" }, "public");
+  } finally { store.close(); }
+  const snapshot = () => readReviewSnapshot(base, scope);
+  expect(snapshot().decided).toHaveLength(4);
+  configure({ "counters.retention_days": 2, "candidates.retention_days": 2 });
+  expect(snapshot().decided).toHaveLength(3);
+  expect(snapshot().counters).toHaveLength(3);
+  expect(readDecayCounters(base, scope)).toHaveLength(2);
+  configure({ "counters.retention_count": 1, "candidates.retention_count": 1 });
+  const retained = snapshot();
+  expect(retained.decided).toHaveLength(1);
+  expect(retained.counters.map(c => c.key.deliveryId).sort()).toEqual(["other", "uncited"]);
+  expect(readDecayCounters(base, scope)?.map(c => c.key.deliveryId)).toEqual(["other"]);
+  configure({});
+  expect(snapshot().decided).toHaveLength(4);
+  expect(snapshot().counters).toHaveLength(4);
 });

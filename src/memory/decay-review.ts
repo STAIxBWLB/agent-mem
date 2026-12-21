@@ -1,9 +1,9 @@
-import { decayDays } from "./settings-file.ts";
+import { candidateLifecycle, decayDays, readSettingValues } from "./settings-file.ts";
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { hashJSON } from "./generation.ts";
-import { candidateTargetRevision, type CandidateTarget, type Counter } from "./candidates.ts";
+import { candidateTargetRevision, retainedCounters, type CandidateTarget, type Counter } from "./candidates.ts";
 export { UNUSED_INJECTION_REASON } from "./candidates.ts";
 import { MemoryStore, type View } from "./store.ts";
 import { projectScopeMatches } from "./store-project-scope.ts";
@@ -55,8 +55,7 @@ export function readDecayCounters(base: string, projects: readonly string[]): Co
     const stat = lstatSync(file, { throwIfNoEntry: false });
     if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return undefined;
     db = new Database(file, { readonly: true }); db.run("PRAGMA busy_timeout = 0");
-    const rows = db.query("SELECT id,payload,at,rendered,delivered,cited FROM counters WHERE project IN (SELECT value FROM json_each(?)) AND cited > 0 ORDER BY at DESC").all(JSON.stringify(projects)) as { id: string; payload: string; at: number; rendered: number | null; delivered: number | null; cited: number | null }[];
-    return rows.map(row => ({ id: row.id, key: JSON.parse(row.payload), createdAt: new Date(row.at).toISOString(), rendered: row.rendered, delivered: row.delivered, cited: row.cited }));
+    return retainedCounters(db, JSON.stringify(projects), candidateLifecycle(readSettingValues(base)), Date.now(), true);
   } catch { return undefined; }
   finally { try { db?.close(); } catch { /* An unavailable telemetry close cannot authorize a mutation. */ } }
 }

@@ -189,6 +189,21 @@ test("decay, person vault candidates and prune dry-run leave an absent project f
   expect(existsSync(f.currentDir)).toBe(false);
 });
 
+test("console decay uses the configured window unless days are explicit", async () => {
+  const f = await absentProjectWithSharedNote();
+  writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "decay.days": 12 }));
+  const provider = await plugin.open({ home: f.root, log: () => {} }); providers.push(provider);
+  const action = { action: "decay_apply", project: f.project };
+  const preview = await provider.action(action) as { preview: string[]; fingerprint: string };
+  expect(preview.preview[0]).toContain("older than 12 days");
+  const explicit = await provider.action({ ...action, days: 3 }) as { preview: string[] };
+  expect(explicit.preview[0]).toContain("older than 3 days");
+  writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "decay.days": 13 }));
+  const refreshed = await provider.action({ ...action, confirmed: true, fingerprint: preview.fingerprint }) as typeof preview;
+  expect(refreshed.preview[0]).toContain("older than 13 days");
+  expect(await provider.action({ ...action, confirmed: true, fingerprint: refreshed.fingerprint })).toMatchObject({ ok: true, message: "demote: 1 notes" });
+});
+
 test("decay previews, vault candidates and console decay read shared user-shard notes without creating a project shard", async () => {
   const f = await absentProjectWithSharedNote(), absent = () => expect(existsSync(f.currentDir)).toBe(false);
   for (const args of [["decay", "--days", "1", "--json"], ["decay", "--days", "1", "--forget", "--json"]]) {

@@ -64,7 +64,6 @@ const ALLOWED: readonly string[] = [
   "memory/sync-placement-activation-locks.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/sync-placement-transport.ts:MUTATION_BUSY_TIMEOUT_MS",
   "session-recap.ts:HOOK_CONTEXT_BYTES",
-  "ui/plugin.ts:DECAY_DEFAULT_DAYS",
 ];
 
 const root = resolve(import.meta.dir, "../src");

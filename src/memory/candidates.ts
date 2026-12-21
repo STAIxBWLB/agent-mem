@@ -210,6 +210,32 @@ const CANDIDATE_EXPIRED_SQL = "(status IN ('accepted', 'rejected') AND at <= ?) 
 const PROTECTED_SQL = "status IN ('pending', 'accepting') AND shown_at IS NULL";
 const RETAINED_SQL = `(retention_rank <= ? OR (${PROTECTED_SQL}))`;
 const CANDIDATE_PRIORITY_SQL = `CASE WHEN ${PROTECTED_SQL} THEN 2 WHEN status IN ('pending', 'accepting') THEN 1 ELSE 0 END DESC, at DESC`;
+type Timing = ReturnType<typeof candidateLifecycle>;
+function candidateSelection(shown: boolean, origins: boolean, timing: Timing, now: number) {
+  const cutoffs = [now - timing.decidedMs, now - timing.ageMs, now - timing.graceMs] as const;
+  const live = (scope: boolean) => `WITH raw AS (SELECT rowid AS candidate_rowid, id, project, kind, payload, at, status, note_id, ${shown ? "shown_at" : "NULL AS shown_at"}, ${origins ? "origin" : "NULL AS origin"} FROM candidates${scope ? " WHERE project IN (SELECT value FROM json_each(?))" : ""}),
+    live AS (SELECT * FROM raw WHERE NOT (${CANDIDATE_EXPIRED_SQL})),
+    retained AS (SELECT *, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, candidate_rowid DESC) AS retention_rank FROM live)`;
+  return { cutoffs, live };
+}
+
+// Rank the full live queue first. Pending rows consume slots even when only decisions are requested.
+export function retainedDecisions(db: Database, scope: string, timing: Timing, now: number) {
+  const { cutoffs, live } = candidateSelection(hasShownColumn(db), false, timing, now);
+  return db.query(`${live(true)} SELECT at,payload FROM retained WHERE ${RETAINED_SQL} AND status IN ('accepted','rejected') ORDER BY at,id`)
+    .all(scope, ...cutoffs, timing.count) as { at: number; payload: string }[];
+}
+
+const COUNTER_RANK = "row_number() OVER (PARTITION BY project ORDER BY at DESC, rowid DESC)";
+export function retainedCounters(db: Database, scope: string, timing: Timing, now: number, citedOnly: boolean): Counter[] {
+  // A newer uncited delivery can evict an older citation.
+  const rows = db.query(`WITH ranked AS (SELECT id,payload,at,rendered,delivered,cited, ${COUNTER_RANK} AS rank
+    FROM counters WHERE project IN (SELECT value FROM json_each(?)) AND at > ?)
+    SELECT * FROM ranked WHERE rank <= ? ${citedOnly ? "AND cited > 0 ORDER BY at DESC" : "ORDER BY id"}`)
+    .all(scope, now - timing.counterMs, timing.counterCount) as { id: string; payload: string; at: number; rendered: number | null; delivered: number | null; cited: number | null }[];
+  return rows.map(row => ({ id: row.id, key: JSON.parse(row.payload), createdAt: new Date(row.at).toISOString(), rendered: row.rendered, delivered: row.delivered, cited: row.cited }));
+}
+
 export interface PendingCandidateReader { projects(): string[]; list(projects: readonly string[]): Candidate[]; nextExpiry(): number | null }
 /** Internal inbox read port. It neither creates/migrates a database nor prunes or stamps any row.
  * The port is valid only during the synchronous callback. No immutable fallback may hide current WAL frames. */
@@ -229,10 +255,7 @@ export function withPendingCandidates<T>(memoryDir: string, run: (reader: Pendin
     assertNoPendingPurge(memoryDir);
     const shown = hasShownColumn(db), origins = hasColumn(db, "origin"), now = Date.now();
     const timing = candidateLifecycle(readSettingValues(memoryDir));
-    const cutoffs = [now - timing.decidedMs, now - timing.ageMs, now - timing.graceMs] as const;
-    const live = (scope: boolean) => `WITH raw AS (SELECT rowid AS candidate_rowid, id, project, kind, payload, at, status, note_id, ${shown ? "shown_at" : "NULL AS shown_at"}, ${origins ? "origin" : "NULL AS origin"} FROM candidates${scope ? " WHERE project IN (SELECT value FROM json_each(?))" : ""}),
-      live AS (SELECT * FROM raw WHERE NOT (${CANDIDATE_EXPIRED_SQL})),
-      retained AS (SELECT *, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, candidate_rowid DESC) AS retention_rank FROM live)`;
+    const { cutoffs, live } = candidateSelection(shown, origins, timing, now);
     const assertOpen = () => { if (closed) throw new Error("pending candidate reader is closed"); };
     return run({
       nextExpiry() {
@@ -354,7 +377,7 @@ export class CandidateStore {
       this.db.query(`DELETE FROM candidates WHERE ${CANDIDATE_EXPIRED_SQL}`).run(now - this.timing.decidedMs, now - this.timing.ageMs, now - this.timing.graceMs);
       this.db.query(`DELETE FROM candidates WHERE NOT (${PROTECTED_SQL}) AND rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY ${CANDIDATE_PRIORITY_SQL}, rowid DESC) AS rank FROM candidates) WHERE rank > ?)`).run(this.timing.count);
       this.db.query("DELETE FROM counters WHERE at <= ?").run(now - this.timing.counterMs);
-      this.db.query("DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, row_number() OVER (PARTITION BY project ORDER BY at DESC, rowid DESC) AS rank FROM counters) WHERE rank > ?)").run(this.timing.counterCount);
+      this.db.query(`DELETE FROM counters WHERE rowid IN (SELECT rowid FROM (SELECT rowid, ${COUNTER_RANK} AS rank FROM counters) WHERE rank > ?)`).run(this.timing.counterCount);
     }, deadline);
   }
   /** #199: rows of a kind this version does not know (a newer writer's) are skipped and counted here, never thrown. */
