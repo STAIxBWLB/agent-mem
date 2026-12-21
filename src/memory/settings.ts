@@ -127,7 +127,7 @@ function captureLayer(key: string, ctx: SettingsContext, snapshot: SettingsSnaps
 
 function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapshot): ResolvedSetting {
   const def = settingDef(key);
-  if (!def) throw new Error(`unknown setting ${key}`);
+  if (!def) throw new Error(`unknown setting ${key}; run amem config show to list the setting keys`);
   const flag = ctx.cli?.[key];
   if (flag !== undefined) return { value: checked(def, flag, `--${key}`), source: "cli" };
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
