@@ -368,7 +368,7 @@ const UNVERIFIED_SUITE = "agent-suite manages MCP and skills, but its active ame
 
 /** #1138 D4: the executable can neither inspect nor install hooks, so behind a suite shim it never calls them current. */
 const UNCHECKED_SUITE = "hooks not checked by this executable (agent-suite manages MCP and skills)";
-// refusal-by-design: world-action Only the npm entry can install hooks. src/cli.ts matches this fixed prefix for marked sessions.
+// src/cli.ts matches this fixed prefix for marked sessions.
 const UNCHECKED_SUITE_REFUSED = "this amem executable cannot check or install hooks for a host whose MCP agent-suite manages; nothing was changed. Run setup from the npm install.";
 /** The same setup call through the suite's npm entry, quoted for a shell; without a resolved entry, the package to install. */
 function suiteNpmCommand(entry: string | undefined, target: SetupTarget, mode: SetupPlan["mode"], options: SetupContext & { json?: boolean; verbose?: boolean }): string {
@@ -385,7 +385,10 @@ function refuseUncheckedSuite(c: ReturnType<typeof context>, targets: readonly S
     const managed = available(c, target, options) ? suiteBinding(c, target) : undefined;
     return managed ? [`${target}: ${suiteNpmCommand(managed.entry, target, "apply", options)}`] : [];
   });
-  if (hosts.length) throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}`);
+  if (hosts.length) {
+    // refusal-by-design: world-action Only the npm entry can install hooks; the message names its command for each host.
+    throw Error(`${UNCHECKED_SUITE_REFUSED} ${hosts.join("; ")}`);
+  }
 }
 
 export function planSetup(target: string, mode: SetupPlan["mode"] = "preview", options: SetupContext = {}): SetupPlan {
