@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { INGEST_FIXED } from "./memory/settings-io-defaults.ts";
-import { resolveSettings } from "./memory/settings.ts";
+import { readIngestSettings } from "./memory/settings-file.ts";
 import { memoryHome } from "./memory/home.ts";
 import { inspectNativeRoot, nativeRoots } from "./memory/native-roots.ts";
 import type { KimiDiscoveryLimit } from "./memory/kimi-ingest.ts";
@@ -521,12 +521,10 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
     || options.files !== undefined && (!Array.isArray(options.files) || options.files.length > MAX_FILES || options.files.some(file => typeof file !== "string" || !isAbsolute(file) || file.includes("\0")))
     || options.since !== undefined && !Number.isFinite(Date.parse(options.since))) { fail("source_bound"); return result; }
   const since = options.since === undefined ? undefined : new Date(options.since).toISOString();
-  const home = options.base ?? memoryHome();
-  const settings = resolveSettings(["ingest.max_files", "ingest.max_records", "ingest.max_depth"], { base: home });
-  const maxFiles = settings.get("ingest.max_files")!.value!, maxRecords = settings.get("ingest.max_records")!.value!;
   let capture: CaptureStore | undefined, rotation: ReturnType<typeof lease> = undefined;
   try {
-    const cwd = realPath(options.cwd), base = canonicalPath(home), aliases = effectiveAliases(base);
+    const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome()), aliases = effectiveAliases(base);
+    const { maxFiles, maxRecords, maxDepth } = readIngestSettings(base);
     const aliasStamp = JSON.stringify([...aliases].sort()), requested = memoryProjectKey(cwd, { repositoryIsolation: true }), project = aliases.get(requested) ?? requested;
     const policyOptions = configuredPolicyOptions(base, cwd, options.policy);
     const recordPolicyStamp = JSON.stringify(policyOptions);
@@ -591,7 +589,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
       if (!real) return undefined;
       const item = new CursorLease(name, real); tracked.push(item); return item;
     };
-    const found: Discovery = options.files === undefined ? discover(kind, cwd, settings.get("ingest.max_depth")!.value!) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
+    const found: Discovery = options.files === undefined ? discover(kind, cwd, maxDepth) : { files: [...new Set(options.files)], preferred: new Set<string>(), bounded: false, unavailable: false };
     if (found.unavailable) fail("source_unavailable");
     if (found.discoveryLimit) limitDiscovery(found.discoveryLimit);
     else if (found.bounded) { result.remaining = true; result.reason = "source_bound"; }

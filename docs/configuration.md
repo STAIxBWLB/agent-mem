@@ -28,6 +28,8 @@ Each operation reads the machine settings once. Set whole numbers in the memory 
 | `capture_export.max_rows` | 1000 | 1 to 1000 | Session rows examined before screening |
 | `capture_export.max_output_bytes` | 4194304 | 1024 to 4194304 | Encoded JSONL capture lines including their newlines, excluding the trailer |
 
+Both manual and session-end `amem ingest` runs treat an invalid `settings.json` as unset and use built-in defaults. `amem config show` still refuses the file and reports the error.
+
 The ingest settings apply to Codex, Kimi, Pi and Qwen. Run ingest again when a file or record budget leaves work outstanding. A deeper directory stays outside discovery until the depth limit changes. Exceeding an export limit returns only an incomplete trailer with reason `bounds`. These limits do not change internal handoff reads.
 
 The following group C values are read-only in `amem config show`.

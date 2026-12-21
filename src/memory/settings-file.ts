@@ -2,10 +2,10 @@
  * #1129 T5: the capture keys of the machine settings file (`<memoryHome()>/settings.json`), readable on the hook path. This
  * module imports nothing from the settings registry, which loads every defining module: the SessionStart and capture hooks
  * reach capture-windows.ts and must not pay for that. The registry imports the built-ins and ranges from here, so nothing is
- * copied, and `loadSettings` stays the one strict reader: it refuses an invalid file where a person runs a command.
+ * copied, and `loadSettings` stays the one strict reader: it refuses an invalid file for configuration commands.
  *
  * Here an invalid file (unreadable, a link, not an object, a capture key out of range, or a tool window longer than the
- * authored window) counts as unset for capture, as an oversized capture config already does on the hook path.
+ * authored window) counts as unset for capture and ingest, as an oversized capture config already does on the hook path.
  */
 import { join } from "node:path";
 import { type AmemConfig, MemoryConfigError, readPlain } from "./config.ts";
@@ -240,14 +240,21 @@ export function readSettingValues(base: string): Map<string, number> {
   checkRelations(values, path);
   return values;
 }
-/**
- * The capture keys of the settings file; `{}` when the file is missing or when `loadSettings` would refuse it (an unknown key,
- * a value out of range or a broken relation anywhere in the file). Never throws.
- */
+
+/** Capture and ingest ignore the entire file if any key or relation is invalid. */
+function readHookValues(base: string): ReadonlyMap<string, number> {
+  try { return readSettingValues(base); } catch { return new Map(); }
+}
+
+/** Ingest ceilings can only be lowered, so each upper bound is also its built-in value. */
+export function readIngestSettings(base: string) {
+  const values = readHookValues(base);
+  const limit = (key: string) => values.get(key) ?? SETTING_BOUNDS[key]!.max;
+  return { maxFiles: limit("ingest.max_files"), maxRecords: limit("ingest.max_records"), maxDepth: limit("ingest.max_depth") };
+}
+
 export function readCaptureSettings(base: string): CaptureSettings {
-  let values: Map<string, number>;
-  try { values = readSettingValues(base); } catch { return {}; }
-  return captureSettingsFrom(values);
+  return captureSettingsFrom(readHookValues(base));
 }
 
 export function captureSettingsFrom(values: ReadonlyMap<string, number>): CaptureSettings {

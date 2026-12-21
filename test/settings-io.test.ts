@@ -6,7 +6,7 @@ import { exportCaptureSession, readCaptureSessionSnapshot } from "../src/memory/
 import { CaptureStore } from "../src/memory/capture.ts";
 import { importExternalMemory } from "../src/memory/external-import.ts";
 import { resolveSettings, settingsPath } from "../src/memory/settings.ts";
-import { hookFixture } from "./fakes/hooks-fixture.ts";
+import { hookBin, hookFixture } from "./fakes/hooks-fixture.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => { for (const close of cleanup.splice(0)) close(); });
@@ -88,15 +88,36 @@ test("ingest discovery observes a lower depth without advancing an unseen file",
   }
 });
 
-test("ingest rejects higher bounds before opening a cursor", async () => {
-  const f = fixture(), files = [f.transcript(join(f.root, "input.jsonl"), "fixture")];
+for (const [reason, contents] of [
+  ["malformed JSON", "{"],
+  ["unknown key", '{"ingest.max_records":1,"future.setting":1}'],
+  ["invalid relation", '{"ingest.max_records":1,"capture.tool_retention_days":50,"capture.retention_days":45}'],
+] as const) test(`SessionEnd ingest ignores the whole file on ${reason} while config show refuses it`, () => {
+  const f = fixture(), dir = join(f.env.CODEX_HOME!, "sessions", "fixture");
+  mkdirSync(dir, { recursive: true });
+  f.transcript(join(dir, "rollout-fixture.jsonl"), "session-a");
+  writeFileSync(settingsPath(f.base), contents);
+  const run = (...args: string[]) => Bun.spawnSync([process.execPath, "--smol", hookBin, ...args],
+    { cwd: f.cwd, env: f.env, stdout: "pipe", stderr: "pipe", timeout: 5000 });
+  const ingest = run("ingest", "codex", "--json");
+  expect(ingest.exitCode, ingest.stderr.toString()).toBe(0);
+  expect(JSON.parse(ingest.stdout.toString())).toMatchObject({ read: 3, imported: 2, errors: 0, remaining: false });
+  delete f.env.CLAUDECODE;
+  const manual = run("ingest", "codex");
+  expect(manual.exitCode, manual.stderr.toString()).toBe(0);
+  const show = run("config", "show");
+  expect(show.exitCode).not.toBe(0);
+  expect(show.stderr.toString()).toContain("settings.json");
+});
+
+test("strict validation rejects raised ingest limits but ingest uses defaults", async () => {
   for (const [key, max] of Object.entries({ "ingest.max_files": 128, "ingest.max_depth": 8, "ingest.max_records": 4096 })) {
+    const f = fixture(), files = [f.transcript(join(f.root, "input.jsonl"), "fixture")];
     f.configure({ [key]: max + 1 });
-    await expect(ingestTranscript("codex", { ...f, files })).rejects.toThrow(key);
+    expect(() => resolveSettings(["ingest.max_files"], f)).toThrow(key);
     expect(existsSync(join(f.base, "projects"))).toBeFalse();
+    expect((await ingestTranscript("codex", { ...f, files })).imported).toBe(2);
   }
-  f.configure({});
-  expect((await ingestTranscript("codex", { ...f, files })).imported).toBe(2);
 });
 
 test("export refuses the whole session at either limit and leaves handoff unaffected", () => {
