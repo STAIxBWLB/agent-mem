@@ -67,7 +67,7 @@ export type Scope = "project" | "shared";
 export const DEFAULT_TTL_MS = 14 * 24 * 3600_000;
 /** A note on a task that is never approved (abandoned, or lost to `ahub reset --all`) leaves after this, the same for every reader. */
 export const UNSETTLED_MS = 180 * 24 * 3600_000;
-const MAX_TEXT = 4000, MAX_TITLE = 200, MAX_TARGETS = 64;
+export const MAX_TEXT = 4000, MAX_TITLE = 200, MAX_TARGETS = 64;
 
 /** A graph node another entry can be about: `path:src/a.ts`, `symbol:parse@src/a.ts`, `issue:owner/repo#12`, `task:<project>#3`. */
 export type Node = string;

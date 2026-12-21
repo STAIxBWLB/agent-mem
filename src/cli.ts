@@ -1947,6 +1947,15 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     return options["--json"] === true ? JSON.stringify(receipt, null, 2)
       : `replayed ${receipt.applied} (${receipt.spooled} via the capture spool), retired ${receipt.retired}, retained ${receipt.retained}, ${receipt.absent} absent (completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it); ${receipt.outcomes.filter(o => o.outcome === "skipped").length} skipped by the plan`;
   }
+  if (sub === "config") {
+    // #1129 T1: read-only; resolves every registry key the way readers will (repository narrowing from the current directory).
+    // Loaded on demand: the registry imports every defining module, which other commands (and the hook path) must not pay for.
+    const { settingsReport, settingsReportText, settingsRepoRoot } = await import("./memory/settings.ts");
+    const cwd = context.cwd ?? process.cwd(), repoRoot = settingsRepoRoot(cwd);
+    const report = settingsReport({ base: memoryHome(), ...(repoRoot === undefined ? {} : { repoRoot }) });
+    assertAgentAdministrative(report, configuredPolicy(memoryHome(), cwd));
+    return options["--json"] === true ? JSON.stringify(report, null, 2) : settingsReportText(report);
+  }
   if (sub === "capacity") {
     const share = options["--disk-share"];
     if (share !== undefined && (!Number.isFinite(Number(share)) || Number(share) <= 0 || Number(share) > 1)) throw new Error("--disk-share must be a number in (0, 1]");

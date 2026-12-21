@@ -22,7 +22,8 @@ export const SYNC_INTERVAL_MS = 60 * 60_000;
 /** After a failure the wait starts here and doubles with each further failure. */
 export const SYNC_BACKOFF_BASE_MS = 15 * 60_000;
 export const SYNC_BACKOFF_CAP_MS = 24 * 60 * 60_000;
-const MAX_FAILURES = 30, MAX_BYTES = 4096;
+export const MAX_FAILURES = 30;
+const MAX_BYTES = 4096;
 const EMPTY: SyncState = { lastAttemptAt: null, lastOkAt: null, failures: 0 };
 const iso = (value: unknown): string | null => typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value ? value : null;
 

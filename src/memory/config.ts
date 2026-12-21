@@ -16,7 +16,7 @@ import { createStandalonePolicy, type StandalonePolicy, type StandalonePolicyOpt
 export const CONFIG_FILE = "amem.config.json";
 export const REPO_CONFIG_DIR = ".amem";
 export const REPO_CONFIG_FILE = "config";
-const MAX_CONFIG_BYTES = 64 * 1024;
+export const MAX_CONFIG_BYTES = 64 * 1024;
 const MACHINE_KEYS = ["home", "denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "capture", "records", "showSessionRecap", "privateRemotes", "review", "syncPlacement", "decide", "captureExportProjects"] as const;
 const REPO_KEYS = ["denyPaths", "piiPatterns", "briefBytes", "excerptBytes", "capturePaths", "records"] as const;
 
@@ -66,7 +66,7 @@ export class MemoryConfigError extends Error {
 const fail = (file: string, why: string): never => { throw new MemoryConfigError(`${file}: ${why}; fix or remove it (an unreadable policy is never treated as no policy)`, file); };
 
 /** One bounded read through one descriptor: a link, a non-file or a growing file refuses, and a missing file is `undefined`. */
-function readPlain(path: string, label: string): unknown | undefined {
+export function readPlain(path: string, label: string): unknown | undefined {
   let fd: number;
   try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
