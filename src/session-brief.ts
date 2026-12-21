@@ -371,10 +371,19 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             return matches;
           } catch { return undefined; }
         };
-        const current = compact && remainingRead() > 0
+        // #1104: transcript recaps, the current session's own and its siblings', observe the same authored window as stored and
+        // cached recaps; when the window cannot be resolved, none is shown rather than an unfiltered one.
+        let recapCutoff: string;
+        try {
+          const days = shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base).authored, at = new Date((options.now ?? Date.now)() - days * 86_400_000);
+          recapCutoff = Number.isFinite(at.getTime()) ? at.toISOString() : "";
+        } catch { recapCutoff = "\uffff"; }
+        const inWindow = (recap: { at?: unknown } | undefined) => typeof recap?.at === "string" && recap.at >= recapCutoff;
+        const tail = compact && remainingRead() > 0
           ? await (await import("./hook-transcript-ahead.ts")).readCurrentTranscriptTail({
             ...options.transcript, cwd, base, policy: options.policy, screen, due: () => remainingRead() <= 0,
           }).catch(() => undefined) : undefined;
+        const current = tail && inWindow(tail) ? tail : undefined;   // a resumed session's own summary past its window is not shown
         // Compact cleared cached summaries above. The whole selection is either
         // the verified current recap or sibling history, never a mix of both.
         compactFallback = compact && !current;
@@ -382,21 +391,12 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
           cwd, base, policy: options.policy, timeRemaining: remainingRead, maxBytesPerFile: SIBLING_RECAP_SCAN_BYTES, screen, isCurrentProject,
           onTruncated: () => { coverage.capture = "partial"; },   // #846: a capped listing or exhausted deadline may leave selected files unsearched
         });
-        // #1104: sibling-transcript recaps observe the same authored window as stored and cached recaps; when the window cannot
-        // be resolved, no sibling recap is shown rather than an unfiltered one.
-        let recapCutoff: string | undefined;
-        if (!current) {
-          try {
-            const days = shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base).authored, at = new Date((options.now ?? Date.now)() - days * 86_400_000);
-            recapCutoff = Number.isFinite(at.getTime()) ? at.toISOString() : "";
-          } catch { recapCutoff = "\uffff"; }
-        }
         const known = new Set(summaryCandidates.filter(row => row.event === "Recap" && row.session).map(row => `${row.session}:${row.at}`));
         const verified = new Map<string, string>();
         for (let index = 0; index < recaps.length; index++) {
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           const recap = recaps[index]!;
-          if (recapCutoff !== undefined && !(typeof recap.at === "string" && recap.at >= recapCutoff)) continue;   // past its authored window
+          if (!inWindow(recap)) continue;   // past its authored window
           if (known.has(`${recap.session}:${recap.at}`)) { verified.set(recap.session, recap.at); continue; }
           const excerpt = displayText(recap.excerpt, 480);
           const source = compactFallback ? "other session history" : "transcript-tail";
