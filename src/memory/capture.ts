@@ -798,14 +798,16 @@ export class CaptureStore {
    * batches as evict() and under the offload watermark when a hold is on. runGc calls it before evict(), so the cap trim never
    * removes retained rows that expired rows would have made unnecessary, matching the preview plan's order.
    */
-  [DRAIN_CAPTURE_TOOL_ROWS](): { rows: number; more: boolean } {
+  [DRAIN_CAPTURE_TOOL_ROWS](): { rows: number; more: boolean; unknown?: true } {
     this.writable();
     if (this.contended) return { rows: 0, more: false };
     const age = this.expiredPredicate();
     if (!age) return { rows: 0, more: false };
     const rows = this.evictWhere(age.where, age.bindings, performance.now()).rows;
     // A bounded batch can stop with expired rows left; runGc then skips the cap trim so it never removes in-window rows.
-    return { rows, more: this.db.query<unknown, (string | number)[]>(`SELECT 1 FROM rows WHERE ${age.where} LIMIT 1`).get(...age.bindings) !== null };
+    // The deletions above are committed; a failed probe keeps their count and reports the remainder as unknown (#1104 AC5).
+    try { return { rows, more: this.db.query<unknown, (string | number)[]>(`SELECT 1 FROM rows WHERE ${age.where} LIMIT 1`).get(...age.bindings) !== null }; }
+    catch { return { rows, more: true, unknown: true }; }
   }
 
   /** #1104 AC5: rows past their class window (under the hold watermark) left, counted with the windows and hold captured at open. */

@@ -107,12 +107,13 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
             // While the bounded age pass leaves expired rows, the cap trim waits: they free space before any in-window row goes.
             const drained = store[DRAIN_CAPTURE_TOOL_ROWS](), done = drained.more ? { expired: 0, trimmed: 0 } : store.evict();
             expired += done.expired + drained.rows; trimmed += done.trimmed; batches++;
+            if (drained.unknown) { unknown = true; break; }   // the committed count stays in the receipt; no trim on an unknown backlog
             if (done.expired + done.trimmed + drained.rows === 0) break;
           }
           const stats = store.stats();
           over ||= stats.bytes > stats.capMb * 1024 * 1024;
           // Counted by the writer itself, with the windows, hold and directory it captured at open (no config re-read).
-          try { remaining += store[COUNT_EXPIRED_CAPTURE_ROWS](); } catch { unknown = true; }
+          if (!unknown) try { remaining += store[COUNT_EXPIRED_CAPTURE_ROWS](); } catch { unknown = true; }
         } finally { store.close(); }
       }
       result.shards.push({ key: shard.key, expired, trimmed, batches, remainingOverCap: over, ...(remaining ? { remainingExpired: remaining } : {}), ...(unknown ? { remainingUnknown: true as const } : {}) });

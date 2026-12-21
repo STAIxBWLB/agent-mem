@@ -518,3 +518,34 @@ test("the cached SessionStart brief withholds capture rows when the windows cann
   const text = readFileSync(join(import.meta.dir, "../src/memory/status-text.ts"), "utf8");
   expect(text).toContain('"amem capture offload --to <dir>"');
 });
+
+test("a backlog probe that fails after the age deletions commit keeps the deleted count and reports an unknown remainder", () => {
+  const dir = home();
+  seed(dir, [{ event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 20 }, { event: "PostToolUse", daysAgo: 1 }]);
+  const original = Database.prototype.query;
+  let probes = 0;
+  // The first age probe gates the delete; the second runs after the commit, and that one fails.
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (/^SELECT 1 FROM rows WHERE at < \? AND \(NOT .* LIMIT 1$/s.test(sql) && ++probes === 2) throw new Error("probe failed");
+    return original.call(this, sql);
+  } as typeof original;
+  let result: GcResult;
+  try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { Database.prototype.query = original; }
+  expect(probes).toBeGreaterThanOrEqual(2);
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 2, trimmed: 0, remainingUnknown: true });
+  expect(gcText(result, { columns: 100 })).not.toContain("Cleanup completed.");
+});
+
+test("MCP keeps one cleanup entry for its capture store across config-triggered reopens", async () => {
+  const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
+  seed(dir, [{ event: "PostToolUse", daysAgo: 1 }]);
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true });
+  const close = spyOn(CaptureStore.prototype, "close");
+  try {
+    for (let i = 0; i < 4; i++) { writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45 + i }) + "\n"); await mcp.tools.amem_timeline({ limit: 5 }); }
+    const beforeShutdown = close.mock.calls.length;
+    mcp.close();
+    expect(close.mock.calls.length - beforeShutdown).toBe(1);   // only the current store; replaced ones were closed when replaced
+  } finally { close.mockRestore(); }
+});
