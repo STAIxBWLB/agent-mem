@@ -232,10 +232,11 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const readNow = () => currentStore()?.readNow() ?? Date.now();
     const curatedNotice = placementRefusal ? { curatedUnavailable: placementRefusal.message } : {};
     let capture: CaptureStore | undefined;
-    // #1104: the cached store keeps the windows of its open; a changed capture config (shard, home default or machine file)
+    // #1104: the cached store keeps the windows of its open; a changed capture config (shard, home default, machine file or
+    // settings.json, #1129 T5)
     // reopens it, so each request reads with the windows in effect when it starts.
     let captureConfigSignature = "", lastCaptureDir: string | undefined, captureCloserRegistered = false;
-    const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json")]
+    const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json"), join(base, "settings.json")]
       .map(file => { try { const st = statSync(file, { throwIfNoEntry: false }); return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "-"; } catch { return "?"; } }).join("|");
     const currentCapture = (): CaptureStore | undefined => {
       if (capture) {

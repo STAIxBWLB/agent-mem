@@ -8,6 +8,9 @@ import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { readCaptureSettings } from "../src/memory/settings-file.ts";
 import { loadSettings, resolveSetting, settingsReport } from "../src/memory/settings.ts";
 import { MemoryConfigError } from "../src/memory/config.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { SETTINGS } from "../src/memory/settings-registry.ts";
+import { SETTING_BOUNDS } from "../src/memory/settings-file.ts";
 
 // #1129 T5: the capture windows, the cap and the age-out notice window read the settings file below amem.config.json capture.*
 // and above the built-ins, with the #1104 precedence and read-ups unchanged. Temporary homes only.
@@ -127,4 +130,55 @@ test("parity: with settings values the resolver and every reader agree", () => {
   rmSync(join(base, "settings.json"));
   expect(resolveSetting("capture.tool_retention_days", { base, shardDir: shard })).toEqual({ value: 14, source: "built-in" });
   expect(resolveSetting("capture.retention_days", { base, shardDir: shard })).toEqual({ value: 45, source: "built-in" });
+});
+
+// arev review of #1132 (record 11983d85).
+test("bugs:mcp-capture-settings-stay-cached: a settings.json change reopens the cached MCP capture store", async () => {
+  const { dir, base } = home(), now = Date.now();
+  write(join(base, "capture-config.json"), { retention_days: 100_000, tool_retention_days: 100_000 });
+  const writer = new CaptureStore({ home: dir, project: "proj" });
+  writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "twenty day tool event", at: new Date(now - 20 * DAY).toISOString() });
+  writer.append({ project: "proj", agent: "codex", event: "PostToolUse", excerpt: "fresh tool event", at: new Date(now - DAY).toISOString() });
+  writer.close();
+  rmSync(join(base, "capture-config.json"));
+  settings(base, { "capture.tool_retention_days": 30 });
+  const mcp = createMemoryMcp({ cwd: dir, base, project: "proj", allowUnadmittedProject: true });
+  try {
+    expect(JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }))).toContain("twenty day tool event");
+    settings(base, { "capture.tool_retention_days": 7 });
+    const after = JSON.stringify(await mcp.tools.amem_timeline({ limit: 20 }));
+    expect(after).not.toContain("twenty day tool event");
+    expect(after).toContain("fresh tool event");
+  } finally { mcp.close(); }
+});
+
+test("bugs:capture-writer-applies-refused-settings: capture never applies a file loadSettings refuses", () => {
+  const { base, shard } = home();
+  // Each body passes the capture key ranges but loadSettings refuses the file: the authored floor (37), an unknown key,
+  // a non-capture key out of range, a non-capture relation.
+  for (const body of [
+    { "capture.retention_days": 20, "capture.tool_retention_days": 10 },
+    { "capture.retention_days": 60, "unknown.key": 1 },
+    { "capture.retention_days": 60, "decay.days": 0 },
+    { "capture.retention_days": 60, "capacity.retention_ceiling_days": 10 },
+  ]) {
+    settings(base, body);
+    expect(() => loadSettings(base)).toThrow(MemoryConfigError);
+    expect(readCaptureSettings(base)).toEqual({});
+    expect(readCaptureConfig(shard, base)).toEqual({ capMb: 512, retentionDays: 45 });
+    expect(shardWindowDays(shard, base)).toEqual({ tool: 14, authored: 45 });
+  }
+});
+
+test("the hook-path bounds table matches the registry key by key", () => {
+  expect(Object.keys(SETTING_BOUNDS).sort()).toEqual(SETTINGS.map(def => def.key).sort());
+  for (const def of SETTINGS) expect(SETTING_BOUNDS[def.key], def.key).toEqual({ min: def.min, max: def.max, integer: def.integer });
+});
+
+test("bugs:capture-tool-source-uses-unvalidated-key: a non-positive tool key does not claim the source", () => {
+  const { base, shard } = home();
+  write(join(shard, "config.json"), { tool_retention_days: -1 });
+  settings(base, { "capture.tool_retention_days": 9 });
+  expect(shardWindowDays(shard, base).tool).toBe(9);
+  expect(resolveSetting("capture.tool_retention_days", { base, shardDir: shard })).toEqual({ value: 9, source: "home" });
 });

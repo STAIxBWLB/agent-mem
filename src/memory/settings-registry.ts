@@ -123,8 +123,8 @@ export const SETTINGS: readonly SettingDef[] = [
   b("candidates.busy_timeout_ms", "sqlite", "ms", CANDIDATE_DB_BUSY_TIMEOUT_MS, ["candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS"]),
 ];
 
-/** The R2 hook budget (#13): hook time budgets must fit inside it. */
-export const HOOK_BUDGET_MS = 150;
+export { HOOK_BUDGET_MS } from "./settings-file.ts";
+import { HOOK_BUDGET_MS } from "./settings-file.ts";
 
 export interface FixedValue { readonly name: string; readonly value: number | string; readonly reason: string }
 

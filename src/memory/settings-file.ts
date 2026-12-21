@@ -8,7 +8,9 @@
  * authored window) counts as unset for capture, as an oversized capture config already does on the hook path.
  */
 import { join } from "node:path";
-import { readPlain } from "./config.ts";
+import { MemoryConfigError, readPlain } from "./config.ts";
+import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
+import { RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS } from "./capacity-bounds.ts";
 
 /** Built-in tool window (#1104). */
 export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
@@ -37,30 +39,145 @@ export interface CaptureSettings {
   shownGraceDays?: number;
 }
 
-const whole = (value: unknown, min: number, max: number): number | undefined | null =>
-  value === undefined ? undefined : typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max ? value : null;
+/**
+ * Every registry key's bounds, kept here so the strict reader (`loadSettings`) and this hook-path reader validate a file the
+ * same way: a file `loadSettings` refuses is never applied by capture either (#1129 T5 review). settings.test.ts checks this
+ * table against the registry key by key; a family task that adds a registry key adds its bounds here too.
+ */
+export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number; integer: boolean }>> = {
+  "goal.lease_ms": { min: 60000, max: 604800000, integer: true },
+  "capture.tool_retention_days": { min: 1, max: 3650, integer: true },
+  "capture.retention_days": { min: 1, max: 3650, integer: true },
+  "capture.cap_mb": { min: 1, max: 1048576, integer: true },
+  "capture.age_out_notice_days": { min: 1, max: 365, integer: true },
+  "candidates.age_days": { min: 1, max: 3650, integer: true },
+  "candidates.due_days": { min: 1, max: 3650, integer: true },
+  "candidates.retention_count": { min: 1, max: 100000, integer: true },
+  "candidates.retention_days": { min: 1, max: 3650, integer: true },
+  "counters.retention_count": { min: 1, max: 1000000, integer: true },
+  "counters.retention_days": { min: 1, max: 3650, integer: true },
+  "decay.days": { min: 1, max: 3650, integer: true },
+  "record_variants.max_bytes": { min: 65536, max: 1073741824, integer: true },
+  "record_variants.days": { min: 1, max: 3650, integer: true },
+  "metrics.max_bytes": { min: 16384, max: 67108864, integer: true },
+  "lifecycle_log.max_bytes": { min: 65536, max: 1073741824, integer: true },
+  "empty_shards.idle_ms": { min: 60000, max: 31536000000, integer: true },
+  "empty_shards.retired_grace_ms": { min: 60000, max: 604800000, integer: true },
+  "doctor.old_scratch_age_ms": { min: 3600000, max: 31536000000, integer: true },
+  "capacity.activity_half_life_days": { min: 1, max: 3650, integer: true },
+  "capacity.activity_floor": { min: 0, max: 1, integer: false },
+  "capacity.split_horizon_days": { min: 1, max: 3650, integer: true },
+  "capacity.growth_days": { min: 1, max: 365, integer: true },
+  "capacity.project_days": { min: 1, max: 3650, integer: true },
+  "capacity.retention_ceiling_days": { min: 1, max: 3650, integer: true },
+  "capacity.split_retention_floor_days": { min: 1, max: 3650, integer: true },
+  "sync.interval_ms": { min: 60000, max: 604800000, integer: true },
+  "sync.backoff_base_ms": { min: 60000, max: 86400000, integer: true },
+  "sync.backoff_cap_ms": { min: 60000, max: 2592000000, integer: true },
+  "sync.max_failures": { min: 1, max: 1000, integer: true },
+  "sync.if_due_deadline_ms": { min: 1000, max: 600000, integer: true },
+  "doctor.capture_stale_ms": { min: 3600000, max: 31536000000, integer: true },
+  "doctor.sync_stale_ms": { min: 3600000, max: 31536000000, integer: true },
+  "doctor.session_coverage_days": { min: 1, max: 365, integer: true },
+  "ranking.conversation_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.record_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.month_days": { min: 1, max: 365, integer: true },
+  "import.max_files": { min: 1, max: 100000, integer: true },
+  "import.max_depth": { min: 1, max: 64, integer: true },
+  "import.max_file_bytes": { min: 1024, max: 67108864, integer: true },
+  "import.max_candidates_per_run": { min: 1, max: 10000, integer: true },
+  "capture.max_excerpt": { min: 1, max: 2000, integer: true }, // group B: max is the built-in
+  "capture.max_paths": { min: 1, max: 32, integer: true }, // group B: max is the built-in
+  "hook.context_bytes": { min: 1, max: 1200, integer: true }, // group B: max is the built-in
+  "hook.handler_ms": { min: 1, max: 140, integer: true }, // group B: max is the built-in
+  "capture.busy_timeout_ms": { min: 1, max: 25, integer: true }, // group B: max is the built-in
+  "capture.evict_max_ms": { min: 1, max: 25, integer: true }, // group B: max is the built-in
+  "capture.spool_drain_ms": { min: 1, max: 25, integer: true }, // group B: max is the built-in
+  "read.budget_ms": { min: 1, max: 500, integer: true }, // group B: max is the built-in
+  "sqlite.busy_timeout_ms": { min: 1, max: 3000, integer: true }, // group B: max is the built-in
+  "candidates.busy_timeout_ms": { min: 1, max: 3000, integer: true }, // group B: max is the built-in
+};
+/** Group B keys: configurable downward only; their max is the built-in. */
+const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes", "hook.handler_ms", "capture.busy_timeout_ms",
+  "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms"]);
+export const isLowerOnlySetting = (key: string): boolean => LOWER_ONLY.has(key);
 
-/** The capture keys of the settings file; `{}` when the file is missing or invalid. Never throws. */
+const fail = (file: string, why: string): never => { throw new MemoryConfigError(`${file}: ${why}; fix or remove it (amem config show lists every key and range)`, file); };
+export function settingRangeText(key: string): string {
+  const b = SETTING_BOUNDS[key]!, kind = b.integer ? "a whole number" : "a number";
+  return LOWER_ONLY.has(key) ? `${kind} from ${b.min} to ${b.max} (group B: can only be lowered below the built-in ${b.max})` : `${kind} from ${b.min} to ${b.max}`;
+}
+/** One value checked against its bounds; throws MemoryConfigError naming the file, key and range. */
+export function checkedSetting(key: string, value: unknown, file: string): number {
+  const b = SETTING_BOUNDS[key];
+  if (!b) return fail(file, `unknown key ${JSON.stringify(key)}`);
+  if (typeof value !== "number" || !Number.isFinite(value) || (b.integer && !Number.isSafeInteger(value)) || value < b.min || value > b.max)
+    return fail(file, `${key} is ${JSON.stringify(value)}; allowed: ${settingRangeText(key)}`);
+  return value;
+}
+
+/** A parsed settings file validated key by key (unknown keys and out-of-range values refuse it). Throws MemoryConfigError. */
+export function validateSettingsObject(raw: unknown, file: string, allowed?: (key: string) => string | undefined): Map<string, number> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(file, "is not a JSON object");
+  const out = new Map<string, number>();
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!SETTING_BOUNDS[key]) return fail(file, `unknown key ${JSON.stringify(key)}`);
+    const refused = allowed?.(key);
+    if (refused) return fail(file, refused);
+    out.set(key, checkedSetting(key, value, file));
+  }
+  return out;
+}
+
+const DAY_MS = 86_400_000;
+/** Built-ins the relations need, from leaf modules only (the hook path loads this file). */
+const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
+  "capture.tool_retention_days": CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, "capture.retention_days": CAPTURE_SHORT_TERM_AUTHORED_DAYS,
+  "candidates.age_days": CANDIDATE_AGE_MS / DAY_MS, "candidates.due_days": CANDIDATE_DUE_MS / DAY_MS,
+  "capacity.retention_ceiling_days": RETENTION_CEILING_DAYS, "capacity.split_retention_floor_days": SPLIT_RETENTION_FLOOR_DAYS,
+};
+/** The R2 hook budget (#13): hook time budgets must fit inside it. */
+export const HOOK_BUDGET_MS = 150;
+
+/**
+ * #1129 R3 relations over one file's values (unset keys take their built-ins). Refused, never clamped. Capture-file values keep
+ * their shipped read-ups (D3 authored floor, tool window never longer than authored) and are not judged here.
+ */
+export function checkRelations(values: ReadonlyMap<string, number>, file: string): void {
+  const v = (key: string) => values.get(key) ?? RELATION_BUILT_INS[key] ?? (LOWER_ONLY.has(key) ? SETTING_BOUNDS[key]!.max : NaN);
+  const named = (...keys: string[]) => keys.some(key => values.has(key));
+  if (named("capture.tool_retention_days", "capture.retention_days") && v("capture.tool_retention_days") > v("capture.retention_days"))
+    fail(file, `capture.tool_retention_days (${v("capture.tool_retention_days")}) must be at most capture.retention_days (${v("capture.retention_days")})`);
+  // D3: the authored floor is derived from the candidate lifecycle (age plus due window, 37 days built in), so no candidate
+  // can outlive the capture rows it quotes before it has been shown (AC4).
+  const floor = v("candidates.age_days") + v("candidates.due_days");
+  if (named("capture.retention_days", "candidates.age_days", "candidates.due_days") && v("capture.retention_days") < floor)
+    fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.due_days (${floor})`);
+  if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
+    fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
+  const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
+  if (named("hook.handler_ms", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms") && (hook > v("hook.handler_ms") || v("hook.handler_ms") > HOOK_BUDGET_MS))
+    fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
+}
+
+/**
+ * The capture keys of the settings file; `{}` when the file is missing or when `loadSettings` would refuse it (an unknown key,
+ * a value out of range or a broken relation anywhere in the file). Never throws.
+ */
 export function readCaptureSettings(base: string): CaptureSettings {
-  let raw: unknown;
-  try { raw = readPlain(join(base, "settings.json"), "settings.json"); } catch { return {}; }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-  const file = raw as Record<string, unknown>, out: CaptureSettings = {};
+  let values: Map<string, number>;
+  try {
+    const path = join(base, "settings.json"), raw = readPlain(path, path);
+    if (raw === undefined) return {};
+    values = validateSettingsObject(raw, path);
+    checkRelations(values, path);
+  } catch { return {}; }
+  const out: CaptureSettings = {};
   const fields = [
-    ["capture.tool_retention_days", "toolRetentionDays"], ["capture.retention_days", "retentionDays"],
-    ["capture.cap_mb", "capMb"], ["capture.age_out_notice_days", "ageOutNoticeDays"],
+    ["capture.tool_retention_days", "toolRetentionDays"], ["capture.retention_days", "retentionDays"], ["capture.cap_mb", "capMb"],
+    ["capture.age_out_notice_days", "ageOutNoticeDays"], ["candidates.age_days", "candidateAgeDays"], ["candidates.shown_grace_days", "shownGraceDays"],
   ] as const;
-  for (const [key, field] of fields) {
-    const value = whole(file[key], CAPTURE_SETTING_RANGES[key].min, CAPTURE_SETTING_RANGES[key].max);
-    if (value === null) return {};
-    if (value !== undefined) out[field] = value;
-  }
-  for (const [key, field] of [["candidates.age_days", "candidateAgeDays"], ["candidates.shown_grace_days", "shownGraceDays"]] as const) {
-    const value = whole(file[key], 1, 3650);
-    if (value === null) return {};
-    if (value !== undefined) out[field] = value;
-  }
-  if (captureSetting(out, "toolRetentionDays") > captureSetting(out, "retentionDays")) return {};
+  for (const [key, field] of fields) { const value = values.get(key); if (value !== undefined) out[field] = value; }
   return out;
 }
 
