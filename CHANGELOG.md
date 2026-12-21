@@ -2,7 +2,7 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.65.0
 
 ### Added
 
@@ -11,9 +11,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - `amem setup hook-runtime --retire` previews and confirms retirement of one verified stale compiled hook image and its receipt. Active and uncertain entries stay in the private cache. Refs #1079.
 
 - Release assets now offer a standalone `amem` CLI and MCP executable for macOS arm64 and Linux x64. The npm entry continues to handle hook and console setup and commands that require npm writer evidence. Refs #1108.
-
+- Capture is short-term memory: tool events keep 14 days (`tool_retention_days` in `capture-config.json`) and authored rows (Record, Recap, Compact) keep 45 days (`retention_days`, previously 90 for all rows). Append-time eviction uses the authored window; `amem gc --confirm` drains tool rows past the tool window; the filtered recall surfaces (search, MCP reads, the brief and recap) and claude-mem import apply the per-class windows; the raw `CaptureStore.rows()` and `rowsFiltered()` reads keep their raw ID window until gc removes rows. MCP reopens its cached capture store when the capture config changes. A config with only `retention_days` keeps one window for every row, and every config writer, `amem capacity apply` included, keeps `tool_retention_days` exactly as found. `amem gc` reports expired rows left after a bounded run, and a failed count as a failure. `amem status` shows authored rows due to age out within 7 days. In a two-window configuration the authored window is never read below 37 days; older amem honors `retention_days` as stored. The shorter defaults ship in this release alongside `amem capture offload` (#1105). Refs #1104.
 - Preview and prune local capture by class, including claude-mem imports, covered PreToolUse and exact duplicates. Pruned imports cannot be restored by restarting the import cursor. A separate previewed compact command reclaims space with SQLite VACUUM when the shard is idle and disk space permits. Refs #1097.
 - Preview and confirm incremental, screened capture offload to a local research archive. An optional hold protects pending rows from age eviction, and status reports rows lost to the size cap. The 14-day and 45-day capture defaults require this command in the same or an earlier release. Refs #1105.
+
+- Host API v1 exposes split-store settlement outcomes and paged inspection of unresolved attempts for host reconciliation. Existing `settle` callers retain the same return and error behavior. Refs #1106.
 
 ### Fixed
 
@@ -21,6 +23,15 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Apply npm setup first for hooks and skills, then apply setup with the release executable to register its MCP launcher. PR and release checks now include the compiled path inventory and AOT CLI validation. Refs #1113.
 
 - `amem usage` and `amem projects` no longer stop at a local shard outside the activated sync placement inventory. The affected entry keeps its capture and disk facts and reports unavailable curated counts with a bounded reason (`placement-local-key` or `placement-curated-unadmitted`). The `usage` curated total becomes `null` and `incompleteCurated` names the affected keys. Selector damage, unverified shards and every other refusal still fail the command, and nothing is admitted or written. Refs #1098.
+
+### Compatibility with N-1 (0.64.1)
+
+- **Runtime.** Bun 1.5.0 remains the npm minimum. macOS arm64 and Linux x64 also have standalone CLI and MCP assets.
+- **Storage and index.** The curated index stays at version 6. New capture configurations apply two retention windows. Older writers honor the authored window through `retention_days`, and a legacy configuration containing only that key still uses one window. In 0.64.1, `amem capacity apply` drops `tool_retention_days` and `offload_hold` from the home `capture-config.json`. The `amem capacity apply --split` form drops `tool_retention_days` from each affected shard's machine-directory `config.json` and leaves the shard hold in its separate `capture-config.json`. During eviction, 0.64.1 ignores the hold and honors `retention_days` below 37 as stored. After either command, [inspect the affected files and recheck the settings](docs/configuration.md#capture-windows).
+- **CLI and JSON.** Capture maintenance and hook-runtime inspection and retirement add commands. Usage can report unavailable curated totals, and status and gc report age-out information.
+- **MCP.** Existing tools use the same transport. Capture recall applies the configured retention windows.
+- **Hooks and Claude plugin.** Existing hook entry points and source fallback remain available. Use npm setup for hooks and skills before registering the optional standalone MCP executable.
+- **Host API.** Version 1 and existing root and `./platform` exports remain available. Hosts can feature-detect the new settlement outcome methods.
 
 ## 0.64.1
 

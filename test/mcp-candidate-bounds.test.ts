@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
+import { keepFixtureCapture } from "./capture-fixture-window.ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +26,7 @@ const searchRefs = (result: SearchResult) => result.hits.map(hit => hit.view?.id
 
 beforeAll(() => {
   root = mkdtempSync(join(tmpdir(), "amem-mcp-bounds-"));
+  keepFixtureCapture(join(root, "memory"));
   const store = new MemoryStore({ home: root, deferPromotions: true });
   const rows: NoteEntry[] = [];
   const note = (text: string, time: string, overrides: Partial<NoteEntry> = {}) => {

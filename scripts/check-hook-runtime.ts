@@ -10,7 +10,7 @@ import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
 import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
-import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
+import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, fixturePathDelta, fixtureStopPhase, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
 import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
@@ -34,7 +34,7 @@ export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResu
 const log = (kind: string, data: object) => console.log(JSON.stringify({ kind, ...data }));
 const events = ["PreToolUse", "PostToolUse", "UserPromptSubmit"] as const;
 const command = (root: string) => [process.execPath, "--smol", join(root, "bin/amem.js")];
-const arm = (root: string, name: string): Arm => ({ name, argv: [...command(root), "hook"], env: reapFixtureEnv });
+const arm = (root: string, name: string): Arm => ({ name, argv: [...command(root), "hook"], env: reapFixtureEnv, stopDiagnostics: true });
 
 type Call = CallResult | CallSample;
 const project = "projects/<hex16>", machine = project + "/machine/<hex16>";
@@ -303,7 +303,7 @@ export function seededDifference(event: string, run: number, reference: CallResu
   if (run < 0) return;
   const verdict = compareCalls([reference], [candidate]);
   const { side, reason, excepted } = attributeComparison(reference, candidate, verdict);
-  if ((side !== "equal" && difference({ ...verdict, run }, side, reason, excepted)) ||
+  if ((side !== "equal" && difference({ ...verdict, run, pathDelta: fixturePathDelta(reference.home, candidate.home) }, side, reason, excepted)) ||
       (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
 }
 
@@ -342,7 +342,7 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
 async function timed(root: string, home: string): Promise<string[]> {
   const errors: string[] = [];
   const take = (label: string, preparedHome?: string) => measureCalls(root, 15, events, false,
-    { argv: command(root), label, preparedHome, env: reapFixtureEnv }, row => {
+    { argv: command(root), label, preparedHome, env: reapFixtureEnv, stopDiagnostics: true }, row => {
       if (row.kind === "summary") return;
       console.log(JSON.stringify({ ...row, label }));
     }, async (sample, fixture) => {
@@ -370,7 +370,8 @@ async function timed(root: string, home: string): Promise<string[]> {
       const check = () => {
         const { side, reason, excepted } = ref && native ? attributeComparison(ref, native, row)
           : { side: "unresolved", reason: "missing-call", excepted: false };
-        if ((side !== "equal" && difference(row, side, reason, excepted)) || (ref && side === "jit" && ref.outcome !== "complete" && !effective.has(ref))) errors.push([event, cache, row.run, "mismatch"].join(" "));
+        const pathDelta = ref?.home && native?.home ? fixturePathDelta(ref.home, native.home) : undefined;
+        if ((side !== "equal" && difference({ ...row, pathDelta }, side, reason, excepted)) || (ref && side === "jit" && ref.outcome !== "complete" && !effective.has(ref))) errors.push([event, cache, row.run, "mismatch"].join(" "));
       };
       if (abandoned(ref?.metric) || abandoned(native?.metric)) comparisonsAtEnd.push(check);
       else check();
@@ -430,13 +431,23 @@ interface HostSnapshot {
   descriptor?: Call["descriptor"];
 }
 
+function hostComparisonView(arm: HostSnapshot, peer: HostSnapshot): HostView {
+  return { ...arm.view, paths: withoutDescriptorResidue(withoutAbsentCache(arm.view.paths, peer.view.paths, peer.saved),
+    peer.view.paths, arm.saved, arm.descriptor, peer.descriptor) };
+}
+
 export function sameHostView(candidate: HostSnapshot, reference: HostSnapshot) {
-  const normalize = (arm: HostSnapshot, peer: HostSnapshot) => ({
-    ...arm.view,
-    paths: withoutDescriptorResidue(withoutAbsentCache(arm.view.paths, peer.view.paths, peer.saved),
-      peer.view.paths, arm.saved, arm.descriptor, peer.descriptor),
-  });
-  return JSON.stringify(normalize(candidate, reference)) === JSON.stringify(normalize(reference, candidate));
+  return JSON.stringify(hostComparisonView(candidate, reference)) === JSON.stringify(hostComparisonView(reference, candidate));
+}
+
+export function hostComparisonDiagnostics(candidate: HostSnapshot, reference: HostSnapshot) {
+  return { stdoutDiffers: candidate.view.stdout !== reference.view.stdout,
+    pathDelta: fixturePathDelta(hostComparisonView(reference, candidate).paths, hostComparisonView(candidate, reference).paths) };
+}
+
+export function hostCallDiagnostics(event: string, metric: Record<string, unknown> | undefined, wallMs: number, stdout: Uint8Array) {
+  return { mode: metric ? metric.hookRuntime ?? "jit" : "no-metric", ms: metric?.wallMs, wallMs,
+    stdoutBytes: stdout.byteLength, stopPhase: fixtureStopPhase(event, Buffer.from(stdout).toString(), metric) };
 }
 
 // #1093: a JIT reference whose work section exhausted its deadline is retaken once. The retake is compared strictly.
@@ -457,7 +468,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
     const own = comparableRow({ project: "project@<hex8>", paths: [], agent: jcode ? "jcode" : "claude",
       event: jcode ? name === "post_tool" ? "PostToolUse" : "Stop" : event, tool: name === "turn_end" ? null : "Bash",
       status: name === "PostToolUseFailure" ? "failed" : "ok", excerpt: name === "PostToolUseFailure" ? "host fixture\nhost fixture" : "host fixture" });
-    const take = async (home: string) => {
+    const take = async (home: string, arm: "compiled" | "jit") => {
       const f = hookFixture();
       let retained = false;
       try {
@@ -490,7 +501,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         const view = { exit: result.exitCode, signal: result.signalCode ?? null, stdout: maskVolatile(result.stdout.toString(), f.root),
           stderr: maskVolatile(result.stderr.toString(), f.root), paths,
           spool: spool.complete ? spool.active.files + spool.reserve.files : -1, rows };
-        log("host", { name, mode: name === "gemini" ? "no-metric" : metric.hookRuntime ?? "jit", ms: metric.wallMs, ...view });
+        log("host", { name, arm, event, ...hostCallDiagnostics(event, name === "gemini" ? undefined : metric, wallMs, result.stdout), ...view });
         const proof = reapProof(metric);
         const complete = async () => {
           const gone = !!proof && workersGone(proof);
@@ -521,11 +532,11 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         return { observed: await complete() };
       } finally { if (!retained) f.close(); }
     };
-    const compiled = await take(home), jit = await take(jitHome);
+    const compiled = await take(home, "compiled"), jit = await take(jitHome, "jit");
     const check = async () => {
       const candidate = compiled.observed ?? await compiled.complete!();
       const reference = await hostReference(jit.observed ?? await jit.complete!(), async () => {
-        const retake = await take(jitHome);
+        const retake = await take(jitHome, "jit");
         return retake.observed ?? await retake.complete!();
       });
       const view = candidate.view;
@@ -535,7 +546,7 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         (!capture || view.rows.includes(own));
       if (valid) warnSlowCall(`compiled host ${name}`, candidate.wallMs);
       if (valid && (!reference.metric.abandonedChildren || reference.resolvedReap) && !reference.metric.captureDrops && !reference.metric.hookRuntime && sameHostView(candidate, reference)) return;
-      difference({ name }, valid ? "unresolved" : "compiled", "host-mismatch", false);
+      difference({ name, event, ...hostComparisonDiagnostics(candidate, reference) }, valid ? "unresolved" : "compiled", "host-mismatch", false);
       problems.push(name);
     };
     if (compiled.complete || jit.complete) comparisonsAtEnd.push(check);

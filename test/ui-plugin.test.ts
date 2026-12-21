@@ -2,6 +2,7 @@
 // `for await` over a Bun stream elsewhere in this program stops type-checking.
 /// <reference lib="dom.asynciterable" />
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import * as gcModule from "../src/memory/gc.ts";
 import * as fs from "node:fs";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1036,4 +1037,18 @@ test("#544: the console timeline requests raw rows, so a capture-run never reach
   expect(rows.filter(row => String(row.sub).startsWith("capture · "))).toHaveLength(4);
   const text = JSON.stringify(rows);
   expect(text).not.toContain("undefined"); expect(text).toContain("raw tool row 3");
+});
+
+test("#1104: a confirmed console gc whose remainder count failed is not ok and keeps the receipt and retry command", async () => {
+  const f = fixture(), provider = await open(f.family);
+  const preview = await provider.action({ action: "gc" }) as { fingerprint: string };
+  const spy = spyOn(gcModule, "runGc").mockReturnValue({ dryRun: false, skipped: [],
+    shards: [{ key: "first", expired: 3, trimmed: 0, batches: 1, remainingOverCap: false }, { key: "later", expired: 2, trimmed: 0, batches: 1, remainingOverCap: false, remainingUnknown: true }] });
+  try {
+    const result = await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint }) as { ok: boolean; error?: string };
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("first: 3 expired");
+    expect(result.error).toContain("later: 2 expired");
+    expect(result.error).toContain("amem gc --confirm");
+  } finally { spy.mockRestore(); }
 });

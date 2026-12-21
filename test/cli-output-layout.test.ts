@@ -124,6 +124,7 @@ console.log(JSON.stringify(results));
       const expected = JSON.parse(golden[result.name]!);
       expected.capture.shards = 0;
       expected.split = [];
+      expected.current.retentionDays = 45; // #1104: the built-in authored window
       expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(JSON.stringify(expected));
     } else expect(result.current, result.name).toBe(golden[result.name]!);
   }

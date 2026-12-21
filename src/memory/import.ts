@@ -6,10 +6,11 @@ import { realPath } from "./platform.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { KINDS, looksSecret, type Kind, type MemoryStore } from "./store.ts";
-import { aliasedKeys, resolveAlias, shardDir } from "./shard.ts";
+import { aliasedKeys, resolveAlias, shardDir, shardMachineDir } from "./shard.ts";
+import { toolRetentionDays } from "./capture-windows.ts";
 import { openCaptureStoreIfPresent } from "./capture-open.ts";
 import { prepareWorkListWrite, WorkListStore, writePreparedWorkListRow, type WorkListFields, type WorkListPolicy } from "./work-lists.ts";
-import { CaptureStore, type CaptureInput } from "./capture.ts";
+import { CaptureStore, readCaptureConfig, type CaptureInput } from "./capture.ts";
 import { machineId } from "./machine.ts";
 import { canonicalPath } from "./platform.ts";
 import { CAPTURE_MAX_EXCERPT } from "./capture-input.ts";
@@ -77,6 +78,16 @@ async function importClaudeMemCaptureTable(kind: ClaudeMemCaptureKind, context: 
 }
 
 /** Import only reviewed aliases into machine-local capture. ponytail: --limit is per source table; a merged cursor could add one combined ceiling. */
+/** #1104: imported claude-mem rows are tool-class capture, so a row older than the shard's tool window would be evicted by the next append. */
+/** Reads an existing machine identity only: a filtered import that adds nothing must not create machine.json. Without one, the home default applies. */
+function toolWindowDays(base: string, project: string): number {
+  let machine: string | undefined;
+  try { const id = (JSON.parse(readFileSync(join(canonicalPath(base), "machine.json"), "utf8")) as { id?: unknown }).id; if (typeof id === "string" && /^[0-9a-f]{16}$/.test(id)) machine = id; }
+  catch { /* no identity yet */ }
+  const dir = machine === undefined ? join(base, "no-machine-scope-yet") : shardMachineDir(base, project, machine);
+  return toolRetentionDays(dir, base, readCaptureConfig(dir, base).retentionDays);
+}
+
 export async function importClaudeMemCapture(opts: { base: string; project: string; cwd: string; days: number; db?: string; limit?: number; restart?: boolean; now?: number; policy?: StandalonePolicyOptions; log?: (line: string) => void }): Promise<CaptureImportResult> {
   const file = opts.db ?? join(homedir(), ".claude-mem", "claude-mem.db"), limit = opts.limit ?? 10_000;
   if (!existsSync(file)) throw new Error(`no claude-mem store at ${file}`);
@@ -101,7 +112,7 @@ export async function importClaudeMemCapture(opts: { base: string; project: stri
       return store;
     };
     const context: ClaudeMemCaptureContext = { db, ensureStore, hasStore: () => store !== undefined, aliases, project, limit,
-      sourceMachine: createHash("sha256").update(realPath(file)).digest("hex"), cutoff: Math.max(0, now - opts.days * 86_400_000),
+      sourceMachine: createHash("sha256").update(realPath(file)).digest("hex"), cutoff: Math.max(0, now - opts.days * 86_400_000, now - toolWindowDays(opts.base, project) * 86_400_000),
       policy: createStandalonePolicy(configuredPolicyOptions(opts.base, opts.cwd, opts.policy)) };
     const cursors = state ? readCursors(state) : {};
     for (const kind of available) {

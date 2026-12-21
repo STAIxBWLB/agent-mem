@@ -4,6 +4,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { readBriefCache } from "./brief-cache.ts";
+import { isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
 import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-curated.ts";
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
@@ -260,7 +261,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
       guard();
     }
-    let capture: CaptureStore | undefined, captureFailed = false;
+    let capture: CaptureStore | undefined, captureFailed = false, captureWindowDir: string | undefined;
     if (nativeCache) {
       let floorReason: string | undefined;
       try { assertFormatFloor(base, "capture"); }
@@ -269,6 +270,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (!floorReason) try { machine = JSON.parse(readFileSync(join(base, "machine.json"), "utf8")).id; } catch { /* no machine, no cache */ }
       const binding = !floorReason && typeof machine === "string" && /^[a-f0-9]{16}$/.test(machine)
         ? { directory: captureShardDir(base, project, machine), project, section: "capture" as const } : undefined;
+      captureWindowDir = binding?.directory;
       const cache = binding ? readBriefCache(binding, 2) : undefined;
       const witness = binding ? readBriefCache(binding) : undefined;
       if (floorReason) { coverage.capture = "unavailable"; reasons.capture = `${floorReason}; use amem_search`; }
@@ -278,9 +280,20 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         coverage.capture = cache.partial || staleLegacy ? "partial" : "complete";
         const candidates = [...cache.rows, ...(staleLegacy && witness ? witness.rows : [])];
         const seen = new Set<string>();
-        for (const row of candidates) {
+        // #1104: cached rows observe the same class cutoffs as CaptureStore (the shared resolver, authored window floored), so a row
+        // past its window never shows before eviction runs.
+        let cutoff: { tool: string; authored: string } | undefined;
+        try {
+          const windows = shardWindowDays(binding!.directory, base), now = (options.now ?? Date.now)();
+          const tool = new Date(now - windows.tool * 86_400_000), authored = new Date(now - windows.authored * 86_400_000);
+          if (Number.isFinite(tool.getTime()) && Number.isFinite(authored.getTime())) cutoff = { tool: tool.toISOString(), authored: authored.toISOString() };
+        } catch { /* below: windows that cannot be resolved hold every cached row */ }
+        // #1104: without resolved windows the cache cannot tell expired rows apart, so its rows are withheld, never shown unfiltered.
+        if (!cutoff) { coverage.capture = "unavailable"; reasons.capture = "capture windows unavailable; use amem_search"; }
+        for (const row of cutoff ? candidates : []) {
           if (!validCachedCapture(row, project) || !await screen(row.source) || !await screen(row.data)) { coverage.capture = "partial"; continue; }
           const source = row.source as CaptureRow;
+          if (cutoff !== undefined && typeof source.at === "string" && source.at < (typeof source.event === "string" && isAuthoredEvent(source.event) ? cutoff.authored : cutoff.tool)) continue;
           const rowKey = source.event === "Record" ? `record:${source.id}` : `${source.session ?? `row:${source.id}`}:${source.at}:${source.event}`;
           if (seen.has(rowKey)) continue;
           seen.add(rowKey);
@@ -294,6 +307,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
       capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
       if (capture) {
+        captureWindowDir = capture.dir;
         closers.push(() => capture!.close());
         const summaries = capture.readBriefSummaries();
         if (capture.recentReadTruncated || summaries.partial) coverage.capture = "partial";
@@ -357,10 +371,19 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
             return matches;
           } catch { return undefined; }
         };
-        const current = compact && remainingRead() > 0
+        // #1104: transcript recaps, the current session's own and its siblings', observe the same authored window as stored and
+        // cached recaps; when the window cannot be resolved, none is shown rather than an unfiltered one.
+        let recapCutoff: string;
+        try {
+          const days = shardWindowDays(captureWindowDir ?? join(base, "projects", "-"), base).authored, at = new Date((options.now ?? Date.now)() - days * 86_400_000);
+          recapCutoff = Number.isFinite(at.getTime()) ? at.toISOString() : "";
+        } catch { recapCutoff = "\uffff"; }
+        const inWindow = (recap: { at?: unknown } | undefined) => typeof recap?.at === "string" && recap.at >= recapCutoff;
+        const tail = compact && remainingRead() > 0
           ? await (await import("./hook-transcript-ahead.ts")).readCurrentTranscriptTail({
             ...options.transcript, cwd, base, policy: options.policy, screen, due: () => remainingRead() <= 0,
           }).catch(() => undefined) : undefined;
+        const current = tail && inWindow(tail) ? tail : undefined;   // a resumed session's own summary past its window is not shown
         // Compact cleared cached summaries above. The whole selection is either
         // the verified current recap or sibling history, never a mix of both.
         compactFallback = compact && !current;
@@ -373,6 +396,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         for (let index = 0; index < recaps.length; index++) {
           if (remainingScan() <= 0) { coverage.capture = "partial"; break; }
           const recap = recaps[index]!;
+          if (!inWindow(recap)) continue;   // past its authored window
           if (known.has(`${recap.session}:${recap.at}`)) { verified.set(recap.session, recap.at); continue; }
           const excerpt = displayText(recap.excerpt, 480);
           const source = compactFallback ? "other session history" : "transcript-tail";

@@ -6,7 +6,7 @@ import { buildIntentBrief } from "./memory/intent-brief.ts";
 import { createIntentBriefSource, recallViewIsLive } from "./memory/recall.ts";
 import { createRecallStalenessProbe } from "./memory/recall-staleness.ts";
 import { recordMemoryUse } from "./memory/use-telemetry.ts";
-import { lstatSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 import type { McpHandlers, McpOptions } from "./mcp.ts";
@@ -232,10 +232,27 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     const readNow = () => currentStore()?.readNow() ?? Date.now();
     const curatedNotice = placementRefusal ? { curatedUnavailable: placementRefusal.message } : {};
     let capture: CaptureStore | undefined;
+    // #1104: the cached store keeps the windows of its open; a changed capture config (shard, home default or machine file)
+    // reopens it, so each request reads with the windows in effect when it starts.
+    let captureConfigSignature = "", lastCaptureDir: string | undefined, captureCloserRegistered = false;
+    const captureConfigNow = (dir: string) => [join(dir, "config.json"), join(base, "capture-config.json"), join(base, "amem.config.json")]
+      .map(file => { try { const st = statSync(file, { throwIfNoEntry: false }); return st ? `${st.ino}:${st.size}:${st.mtimeMs}:${st.ctimeMs}` : "-"; } catch { return "?"; } }).join("|");
     const currentCapture = (): CaptureStore | undefined => {
-      if (capture) return capture;
+      if (capture) {
+        if (captureConfigNow(capture.dir) === captureConfigSignature) return capture;
+        const stale = capture; capture = undefined; stale.close();
+      }
+      // The signature is taken before the store reads its settings and again after; a file replaced in between could pair the
+      // new signature with the old windows, so the store is reused only when both reads agree (otherwise the next request reopens).
+      // The shard directory is known from an earlier open; the first open has no pre-read signature, so the next request reopens once.
+      const before = lastCaptureDir === undefined ? undefined : captureConfigNow(lastCaptureDir);
       capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd });
-      if (capture) { const opened = capture; closers.push(() => opened.close()); }
+      if (capture) {
+        const opened = capture, after = captureConfigNow(opened.dir), sameDir = lastCaptureDir === opened.dir;
+        lastCaptureDir = opened.dir;
+        captureConfigSignature = sameDir && before === after ? after : "";
+        if (!captureCloserRegistered) { captureCloserRegistered = true; closers.push(() => capture?.close()); }   // one closer, for the current store
+      }
       return capture;
     };
     const capturePage = (window: ReadWindow) => currentCapture()?.readPage(window) ?? { rows: [] };

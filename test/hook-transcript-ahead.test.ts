@@ -320,3 +320,17 @@ test("#931 compact screens the entire source and never displays private spans, i
   expect(other).not.toContain("hidden span");
   expect(existsSync(f.cursor)).toBe(false);
 });
+
+test("#1104: on compact, a resumed session's own recap past the authored window is not shown; one inside it still is", async () => {
+  const day = 86_400_000;
+  const expired = fixture();
+  writeFileSync(expired.file, expired.compact);
+  expired.hook("Stop");
+  appendFileSync(expired.file, expired.recap("fifty day own recap", { timestamp: new Date(Date.now() - 50 * day).toISOString() }));
+  expect(expired.show()).not.toContain("fifty day own recap");   // past the 45-day authored window
+  const retained = fixture();
+  writeFileSync(retained.file, retained.compact);
+  retained.hook("Stop");
+  appendFileSync(retained.file, retained.recap("ten day own recap", { timestamp: new Date(Date.now() - 10 * day).toISOString() }));
+  expect(retained.show()).toContain("ten day own recap");
+});

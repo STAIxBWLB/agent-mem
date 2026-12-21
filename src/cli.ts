@@ -1183,7 +1183,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
         return t ? { projectTransition: { previousKey: t.previousKey, key: t.key, previousCuratedNotes: t.previousCuratedNotes, aliasCommand: t.aliasCommand, keepCommand: t.keepCommand } } : {}; } catch { return {}; } })(),
-      sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true) };
+      sessionRecap: sessionRecapStatus(where.home, recapProject, config.showSessionRecap === true),
+      // #1104: present only when authored capture rows of this project leave their window within 7 days, so the default shape is unchanged.
+      ...await (async () => { try { const bound = boundProject(), ageOut = (await import("./memory/capture-age-out.ts")).captureAgeOut(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now());
+        return ageOut?.authoredDueWithin7Days ? { captureAgeOut: ageOut } : {}; } catch { return {}; } })() };
     const human = { ...status, recordKindShadow } as unknown as StatusView;
     const rendered = options["--json"] ? JSON.stringify(status, null, 2) : statusText(human, outputStyle(context, options), reportOptions(context, options));
     // #1022: the report is administrative metadata, so a marked session is screened twice over the built report, never field by field.
@@ -2021,6 +2024,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const batches = options["--batches"] === undefined ? undefined : Number(options["--batches"]);
     if (actor === "agent") administrative(runGc(memoryHome(), { retiredIndexes: true, dryRun: true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) }));
     const result = runGc(memoryHome(), { retiredIndexes: true, dryRun: options["--confirm"] !== true, ...(batches !== undefined ? { maxBatchesPerShard: batches } : {}) });
+    // #1104 Design 6: a failed remainder count is a failure; the partial receipt is still printed.
+    if (result.shards.some(row => row.remainingUnknown)) context.onExitCode?.(1);
     return options["--json"] ? JSON.stringify(result, null, 2) : screenedLegacy(`${result.dryRun ? "preview (nothing evicted; add --confirm):\n" : ""}${gcText(result)}`, gcText(result, { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), next: `amem gc --confirm${batches === undefined ? "" : ` --batches ${batches}`}` }));
   }
   if (sub === "import" && ["claude-auto", "codex"].includes(parsed.path[1] ?? "")) {

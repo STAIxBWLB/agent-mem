@@ -257,8 +257,6 @@
   {"file":"src/memory/capacity.ts","message":"shard use must be a finite number of bytes, zero or more (<dynamic:ec7800071a43e042>)"},
   {"file":"src/memory/capacity.ts","message":"shard growth must be a finite number of bytes per day, zero or more (<dynamic:ec7800071a43e042>)"},
   {"file":"src/memory/capacity.ts","message":"choose a home or an exact memory directory"},
-  {"file":"src/memory/capture.ts","message":"capture.cap_mb must be a positive number"},
-  {"file":"src/memory/capture.ts","message":"capture.retention_days must be a positive number"},
   {"file":"src/memory/capture.ts","message":"capture shards need a project key"},
   {"file":"src/memory/capture.ts","message":"choose a home or an exact memory directory"},
   {"file":"src/memory/capture.ts","message":"invalid capture read-only option"},
