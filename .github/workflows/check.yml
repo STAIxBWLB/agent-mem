@@ -128,7 +128,7 @@ jobs:
       - run: bun x tsc --noEmit
       - run: bun scripts/check-boundary.ts
       - run: bun scripts/check-compiled-paths.ts
-      - run: bun check --aot src/cli-entry.ts
+      - run: bun check --no-script --aot src/cli-entry.ts
       - run: bun scripts/readme-facts.ts
       # Stale documentation stamps are warnings here; the release gate requires fresh ones.
       - name: Fetch ancestry for documentation stamps
@@ -313,7 +313,7 @@ jobs:
         run: bun scripts/check-compiled-paths.ts
       - name: Check the AOT CLI entry on the light path
         if: needs.decision.outputs.run_full == 'false'
-        run: bun check --aot src/cli-entry.ts
+        run: bun check --no-script --aot src/cli-entry.ts
       - name: Light documentation stamp check
         if: needs.decision.outputs.run_full == 'false'
         run: bun run check:docs
