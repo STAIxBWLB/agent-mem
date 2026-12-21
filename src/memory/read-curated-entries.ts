@@ -20,8 +20,9 @@ import type { MemoryPolicy } from "./policy.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
 import { canonicalJSON, legacyProfileMarkerShape, readProfileJSON, readSelector, resolveProfile, validGeneration, type BoundProfile } from "./generation.ts";
 import { readShardDescriptor, readShardedSelection, resolveShardProfile, SHARDED_SCHEMA, SHARDED_V2_SCHEMA, shardDir, shardKeyHash, userShardDir } from "./shard.ts";
-import { DEFAULT_TTL_MS, PROMOTED_KINDS, UNSETTLED_MS, projectedPromotedNote, type NoteEntry, type View } from "./store.ts";
+import { PROMOTED_KINDS, projectedPromotedNote, type NoteEntry, type View } from "./store.ts";
 import { foldLiveState } from "./live-state.ts";
+import { NOTE_EXPIRY } from "./note-expiry.ts";
 
 /**
  * #680: a read-only curated lookup by id for read-only hosts (vault-mem `evidence --cross-store`). It opens nothing writable: no mkdir, chmod,
@@ -261,7 +262,7 @@ function hasExpiredSharedRow(db: Database, key: string, now: number): boolean {
        OR (op = 'settle' AND target IN (SELECT task FROM candidates WHERE task IS NOT NULL))
     ORDER BY at, id LIMIT ?`).all(key, PROJECT_EXPORT_METADATA_ROWS + 1) as IndexedOp[];
   if (ops.length > PROJECT_EXPORT_METADATA_ROWS) throw boundedExport;
-  const { expiry } = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops });
+  const { expiry } = foldLiveState({ now, ...NOTE_EXPIRY, promotedKinds: PROMOTED_KINDS, rows, ops });
   return rows.some(row => {
     const deadline = expiry(row);
     return deadline !== null && Date.parse(deadline) <= now;
@@ -613,7 +614,7 @@ function readViews(db: Database, source: Source, ids: readonly string[]): View[]
       const pruned = source.generation ? new Set((db.query("SELECT id FROM generation_targets").all() as { id: string }[]).map(row => row.id)) : undefined;
       const realms = source.generation ? new Map((db.query("SELECT id, own, legacy FROM generation_rows").all() as { id: string; own: number; legacy: number }[]).map(row => [row.id, row])) : undefined;
       const now = Date.now();
-      const state = foldLiveState({ now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned });
+      const state = foldLiveState({ now, ...NOTE_EXPIRY, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned });
       const bodies = db.query("SELECT * FROM entries WHERE id IN (SELECT value FROM json_each(?))").all(JSON.stringify(ids)) as Record<string, string | null>[];
       const out: View[] = [];
       for (const r of bodies) {
@@ -855,7 +856,7 @@ function readProjectSnapshot(base: string, key: string, showIds?: readonly strin
         || [...guards].some(([file, stamp]) => exportStamp(file) !== stamp)) throw unprovableExport;
     };
     assertCurrent();
-    const now = Date.now(), input = { now, ttl: DEFAULT_TTL_MS, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS,
+    const now = Date.now(), input = { now, ...NOTE_EXPIRY, promotedKinds: PROMOTED_KINDS,
       rows: [...rows.values()], ops: [...ops.values()].sort((a, b) => a.at.localeCompare(b.at) || a.id.localeCompare(b.id)),
       ...(profiles[0]?.kind === "shared-v1" ? {} : { realms }), pruned };
     const live = (state: ReturnType<typeof foldLiveState>, row: EntryMetadata) => {

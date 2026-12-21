@@ -3,7 +3,9 @@
  * today, never copied, so a registry default cannot drift from behavior. Family tasks wire readers to the resolver
  * (`settings.ts`); they add keys here only when their plan says why.
  */
-import { DEFAULT_LEASE_MS, DEFAULT_TTL_MS, UNSETTLED_MS, MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
+import { MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
+import { NOTE_EXPIRY } from "./note-expiry.ts";
+import { DEFAULT_LEASE_MS, GOAL_LEASE } from "./goal-lease-settings.ts";
 import { CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
 import { CAPTURE_AGE_OUT_NOTICE_DAYS, CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SETTING_RANGES as CR } from "./settings-file.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
@@ -86,7 +88,7 @@ export const SETTINGS: readonly SettingDef[] = [
   a("import.claude_mem_limit", "cli", "count", CLI_DEFAULTS["import.claude_mem_limit"], 1, Number.MAX_SAFE_INTEGER, ["settings-registry.ts:CLI_DEFAULTS"]),
   a("project.export_page_limit", "cli", "count", CLI_DEFAULTS["project.export_page_limit"], 1, READ_ONLY_PROJECT_EXPORT_MAX_ROWS, ["settings-registry.ts:CLI_DEFAULTS"]),
   // Note lifecycle. TTL and UNSETTLED stay fixed (D2 fallback, #806): see GROUP_C.
-  a("goal.lease_ms", "note-lifecycle", "ms", DEFAULT_LEASE_MS, MINUTE, 7 * DAY, ["store.ts:DEFAULT_LEASE_MS"]),
+  a(GOAL_LEASE.key, "note-lifecycle", "ms", DEFAULT_LEASE_MS, GOAL_LEASE.min, GOAL_LEASE.max, ["goal-lease-settings.ts:DEFAULT_LEASE_MS"]),
   // Capture windows (#1104). Precedence: shard config.json > home capture-config.json > amem.config.json capture.* > settings file.
   a("capture.tool_retention_days", "capture-windows", "days", CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CR["capture.tool_retention_days"].min, CR["capture.tool_retention_days"].max,
     ["settings-file.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS"]),
@@ -160,8 +162,8 @@ export interface FixedValue { readonly name: string; readonly value: number | st
 /** Group C (D6) and the D2 fallback: named, documented, not configurable. */
 export const GROUP_C: readonly FixedValue[] = [
   { name: "READ_ONLY_PROJECT_EXPORT_MAX_ROWS", value: READ_ONLY_PROJECT_EXPORT_MAX_ROWS, reason: "whole-export safety bound for read-only project export" },
-  { name: "note.ttl_ms", value: DEFAULT_TTL_MS, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
-  { name: "note.unsettled_ms", value: UNSETTLED_MS, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },
+  { name: "note.ttl_ms", value: NOTE_EXPIRY.ttl, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
+  { name: "note.unsettled_ms", value: NOTE_EXPIRY.unsettledMs, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },
   { name: "note.max_text", value: MAX_TEXT, reason: "rows are synced; a larger local limit writes rows other readers refuse" },
   { name: "note.max_title", value: MAX_TITLE, reason: "rows are synced; a larger local limit writes rows other readers refuse" },
   { name: "note.max_targets", value: MAX_TARGETS, reason: "rows are synced; a larger local limit writes rows other readers refuse" },

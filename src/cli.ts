@@ -38,7 +38,8 @@ import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
 import { readDeadline, withReadDeadline } from "./memory/read-deadline.ts";
-import { CALL_BUSY_MESSAGE, CallBusyError, DEFAULT_TTL_MS, MemoryStore, READ_BUDGET_MS, RecallBusyError, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { NOTE_EXPIRY } from "./memory/note-expiry.ts";
+import { CALL_BUSY_MESSAGE, CallBusyError, MemoryStore, READ_BUDGET_MS, RecallBusyError, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -1500,7 +1501,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         : screenedReadPair("no eligible notes to apply", reports.decayReportText({ kind: "empty" }, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
       const counters = readDecayCounters(base, [project, ...aliases]);
       const emptyPlan = administrative({ project, profile: hashJSON({ kind: "absent-project-shard/v1", project, selectorRevision: readSelector(base).revision }), days,
-        at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), demoteExpiresAt: new Date(now + DEFAULT_TTL_MS).toISOString(),
+        at: new Date(now).toISOString(), cutoff: new Date(cutoff).toISOString(), demoteExpiresAt: new Date(now + NOTE_EXPIRY.ttl).toISOString(),
         entries: [], withheld: 0, citedExemptions: counters === undefined ? null : 0, truncated: false, citationHistory: "unknown" as const });
       const action = options["--forget"] === true ? "FORGET" : "demote";
       const display = [`${action} preview: 0 notes older than ${days} days; citation history unknown (${emptyPlan.citedExemptions ?? "unknown"} observed retained-positive exemptions)`].join("\n");

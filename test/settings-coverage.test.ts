@@ -60,7 +60,6 @@ const ALLOWED: readonly string[] = [
   "memory/search-score.ts:CAPTURE_CONVERSATION_WEIGHT",
   "memory/search-score.ts:CAPTURE_RECORD_WEIGHT",
   "memory/search-score.ts:MONTH_DAYS",
-  "memory/store.ts:DEFAULT_LEASE_MS",
   "memory/store.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/store.ts:READ_BUDGET_MS",
   "memory/sync-cadence.ts:MAX_FAILURES",
@@ -82,7 +81,7 @@ function sources(dir: string, out: string[] = []): string[] {
   return out;
 }
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
-const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts"]);
+const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {

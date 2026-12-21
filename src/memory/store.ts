@@ -41,6 +41,8 @@ import { registerReaderLease, type ReaderLease } from "./reader-lease.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
 import { groupByTask, taskGroupKey } from "./task-group.ts";
 import { foldLiveState } from "./live-state.ts";
+import { NOTE_EXPIRY } from "./note-expiry.ts";
+import { goalLeaseMs } from "./goal-lease-settings.ts";
 import { boundWal, closeWal, truncateWal } from "./sqlite-wal.ts";
 import { bindStoreProjectScope, projectScopeMatches } from "./store-project-scope.ts";
 
@@ -64,9 +66,9 @@ export type Kind = (typeof KINDS)[number];
 export const PROMOTED_KINDS: readonly Kind[] = ["decision", "contract", "fail"];
 export type Tier = "short" | "long";
 export type Scope = "project" | "shared";
-export const DEFAULT_TTL_MS = 14 * 24 * 3600_000;
+export const DEFAULT_TTL_MS: number = NOTE_EXPIRY.ttl;
 /** A note on a task that is never approved (abandoned, or lost to `ahub reset --all`) leaves after this, the same for every reader. */
-export const UNSETTLED_MS = 180 * 24 * 3600_000;
+export const UNSETTLED_MS: number = NOTE_EXPIRY.unsettledMs;
 export const MAX_TEXT = 4000, MAX_TITLE = 200, MAX_TARGETS = 64;
 
 /** A graph node another entry can be about: `path:src/a.ts`, `symbol:parse@src/a.ts`, `issue:owner/repo#12`, `task:<project>#3`. */
@@ -100,7 +102,7 @@ export interface GoalEntry {
 export type Entry = NoteEntry | OpEntry | GoalEntry;
 export const GOAL_STATES = ["open", "active", "blocked", "done", "dropped"] as const;
 export type GoalState = (typeof GOAL_STATES)[number];
-export const DEFAULT_LEASE_MS = 4 * 3600_000;
+export { DEFAULT_LEASE_MS } from "./goal-lease-settings.ts";
 export const SUGGESTED = ["contradicts", "same_topic"] as const;
 export type Suggested = (typeof SUGGESTED)[number];
 export interface Suggestion { id: string; at: string; from: string; to: string; rel: Suggested; status: "suggested" | "confirmed" | "rejected" }
@@ -430,7 +432,7 @@ export class MemoryStore {
     mkdirSync(join(this.dir, "local"), { recursive: true, mode: 0o700 });
     chmodSync(this.dir, 0o700); // mkdir's mode applies only when it creates the directory
     this.machine = machineId(this.profile.sharded ? this.profile.home : this.dir);
-    this.ttl = opts.ttlMs ?? DEFAULT_TTL_MS;
+    this.ttl = opts.ttlMs ?? NOTE_EXPIRY.ttl;
     this.now = opts.now ?? Date.now;
     this.log = opts.log ?? (() => {});
     this.screen = opts.screen;
@@ -1526,7 +1528,7 @@ export class MemoryStore {
       : "SELECT * FROM entries") as Record<string, string | null>[];
     const ops = projection?.ops ?? this.readRows("SELECT id, op, at, target, by FROM ops ORDER BY at, id") as { id: string; op: string; at: string; target: string; by: string | null }[];
     const realms = projection ? projection.realms : this.generationIndex ? new Map((this.readRows("SELECT id,own,legacy FROM generation_rows") as { id: string; own: number; legacy: number }[]).map(row => [row.id, row])) : undefined;
-    const state = foldLiveState({ now, ttl: this.ttl, unsettledMs: UNSETTLED_MS, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned, ...(projection ? { forgotten: projection.forgotten } : {}) });
+    const state = foldLiveState({ now, ttl: this.ttl, unsettledMs: NOTE_EXPIRY.unsettledMs, promotedKinds: PROMOTED_KINDS, rows, ops, realms, pruned, ...(projection ? { forgotten: projection.forgotten } : {}) });
     const hidden: string[] = [], expiredIds: string[] = [];
     let nextExpiry = Infinity;
     if (selecting) for (const r of rows) {
@@ -2226,7 +2228,7 @@ export class MemoryStore {
     const g = this.goals().find((x) => x.id === id);
     if (!g) throw new Error(`no long-term task ${id}`);
     if (!opts.force && g.lease.holder && g.lease.holder !== this.machine.id) return { ok: false, holder: g.lease.holder, until: g.lease.until! };
-    const until = new Date(this.now() + (opts.ms ?? DEFAULT_LEASE_MS)).toISOString();
+    const until = new Date(this.now() + (opts.ms ?? goalLeaseMs(this.profile.home))).toISOString();
     this.append({ op: opts.force ? "lease_force" : "lease", target: g.id, by: until, actor }, false);
     return { ok: true, until };
   }
@@ -2554,8 +2556,8 @@ export function summarizeRawExpiry(rawLines: string[], now: number, tailBytes: n
     const fixed = proved.get(row.id);
     if (fixed) return Date.parse(fixed) <= now;
     if (row.tier !== "short" || row.task && settled.has(row.task) && PROMOTED_KINDS.includes(row.kind)) return false;
-    // Diagnostic only, at the CLI's default TTL. Such derived expiry is never a durable-prune witness.
-    return Date.parse(row.at) + (row.task ? UNSETTLED_MS : DEFAULT_TTL_MS) <= now;
+    // Diagnostic only, with the fixed CLI expiry values. Such derived expiry is never a durable-prune witness.
+    return Date.parse(row.at) + (row.task ? NOTE_EXPIRY.unsettledMs : NOTE_EXPIRY.ttl) <= now;
   }).length;
   return { validRows: rows.length, expiredRows, eligibleRows: explicit.length, skippedRows: malformed, tailBytes, byOp, byTier };
 }
