@@ -13,10 +13,6 @@ const ALLOWED: readonly string[] = [
   "hook-spool.ts:CAPTURE_MAX_EXCERPT",
   "hooks.ts:HANDLER_MS",
   "hooks.ts:HOOK_CONTEXT_BYTES",
-  "index.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
-  "index.ts:CANDIDATE_RETENTION",
-  "index.ts:COUNTER_RETENTION",
-  "index.ts:DEFAULT_LEASE_MS",
   "mcp-memory.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
   "mcp-memory.ts:READ_BUDGET_MS",
   "memory/candidate-pending.ts:CANDIDATE_AGE_MS",
@@ -38,14 +34,10 @@ const ALLOWED: readonly string[] = [
   "memory/capture-input.ts:CAPTURE_MAX_EXCERPT",
   "memory/capture-input.ts:CAPTURE_MAX_PATHS",
   "memory/capture-prune.ts:CAPTURE_EVICT_MAX_MS",
-  "memory/capture-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS",
-  "memory/capture-windows.ts:CAPTURE_SHORT_TERM_AUTHORED_DAYS",
   "memory/capture.ts:CAPTURE_BUSY_TIMEOUT_MS",
   "memory/capture.ts:CAPTURE_DEFAULT_CAP_MB",
   "memory/capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS",
   "memory/capture.ts:CAPTURE_EVICT_MAX_MS",
-  "memory/capture.ts:CAPTURE_MAX_EXCERPT",
-  "memory/capture.ts:CAPTURE_MAX_PATHS",
   "memory/capture.ts:SPOOL_MAX_MS",
   "memory/consolidate.ts:CANDIDATE_RETENTION",
   "memory/cross-project.ts:READ_BUDGET_MS",
@@ -90,7 +82,9 @@ function sources(dir: string, out: string[] = []): string[] {
   }
   return out;
 }
-const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts"]);
+// settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
+const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts"]);
+const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {
   const files = sources(root).map(path => ({ rel: relative(root, path).split("\\").join("/"), text: readFileSync(path, "utf8") }));
@@ -100,7 +94,7 @@ export function directReads(): string[] {
     const pattern = new RegExp(`\\b${symbol}\\b`, "g");
     for (const file of files) {
       if (resolverFiles.has(file.rel)) continue;
-      const uses = file.text.match(pattern)?.length ?? 0;
+      const uses = file.text.replace(reexports, "").match(pattern)?.length ?? 0;
       if (uses > (basename(file.rel) === module ? 1 : 0)) found.add(`${file.rel}:${symbol}`);
     }
   }

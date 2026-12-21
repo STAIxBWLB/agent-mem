@@ -9,6 +9,7 @@
 import { join } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoConfigRoot } from "./config.ts";
+import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
 import { GROUP_C, HOOK_BUDGET_MS, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 export const SETTINGS_FILE = "settings.json";
@@ -93,7 +94,7 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: string
     fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
 }
 
-/** A capture config object read leniently, as the capture store does: a missing, oversized or malformed file is unset. */
+/** A capture config object read as the capture store reads it: a missing, oversized or malformed file is unset. */
 function captureFile(path: string): Record<string, unknown> {
   try {
     const stat = statSync(path, { throwIfNoEntry: false });
@@ -102,27 +103,35 @@ function captureFile(path: string): Record<string, unknown> {
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
   } catch { return {}; }
 }
-const positive = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 
-/** #1104 precedence for the capture keys: shard config.json > home capture-config.json > amem.config.json capture.* > settings file. */
+/**
+ * #1104 precedence for the capture keys: shard config.json > home capture-config.json > amem.config.json capture.* > settings
+ * file > built-in. The windows come from captureWindowDays itself, so `config show` and every reader report the same effective
+ * values: a single legacy window, the authored floor read-up and the tool window read-down (#1129 T5 parity).
+ */
 function captureLayer(key: string, ctx: SettingsContext, snapshot: SettingsSnapshot): ResolvedSetting | undefined {
+  if (key !== "capture.tool_retention_days" && key !== "capture.retention_days" && key !== "capture.cap_mb") return undefined;
   const shard = ctx.shardDir === undefined ? {} : captureFile(join(ctx.shardDir, "config.json"));
   const home = captureFile(join(ctx.base, "capture-config.json"));
-  if (key === "capture.tool_retention_days") {
-    // AC2: the first capture file that sets either window key decides; one with only retention_days keeps a single window.
-    for (const [file, source] of [[shard, "shard"], [home, "home"]] as const) {
-      const tool = positive(file.tool_retention_days), authored = positive(file.retention_days);
-      if (tool !== undefined || authored !== undefined) return { value: tool ?? authored!, source };
-    }
-    return undefined;
-  }
-  const field = key === "capture.cap_mb" ? "cap_mb" : key === "capture.retention_days" ? "retention_days" : undefined;
-  if (field === undefined) return undefined;
-  const fromShard = positive(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
-  const fromHome = positive(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
   const machine = loadAmemConfig(ctx.base).config.capture;
-  const fromMachine = field === "cap_mb" ? machine.capMb : machine.retentionDays;
-  return fromMachine === undefined ? undefined : { value: fromMachine, source: "home" };
+  const settings = { ...(snapshot.home.has("capture.tool_retention_days") ? { toolRetentionDays: snapshot.home.get("capture.tool_retention_days")! } : {}),
+    ...(snapshot.home.has("capture.retention_days") ? { retentionDays: snapshot.home.get("capture.retention_days")! } : {}) };
+  const layer = (field: "cap_mb" | "retention_days", fromMachine: number | undefined, fromSettings: number | undefined, builtIn: number): ResolvedSetting => {
+    const fromShard = captureConfigNumber(shard[field]); if (fromShard !== undefined) return { value: fromShard, source: "shard" };
+    const fromHome = captureConfigNumber(home[field]); if (fromHome !== undefined) return { value: fromHome, source: "home" };
+    if (fromMachine !== undefined) return { value: fromMachine, source: "home" };
+    return fromSettings !== undefined ? { value: fromSettings, source: "home" } : { value: builtIn, source: "built-in" };
+  };
+  if (key === "capture.cap_mb") return layer("cap_mb", machine.capMb, snapshot.home.get("capture.cap_mb"), settingDef(key)!.default);
+  const authored = layer("retention_days", machine.retentionDays, settings.retentionDays, settingDef("capture.retention_days")!.default);
+  const windows = captureWindowDays(ctx.shardDir ?? ctx.base, ctx.base, authored.value, false,
+    { shard, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) });
+  if (key === "capture.retention_days") return { value: windows.authored, source: authored.source };
+  // The tool window's source: the first capture file that sets a window key, else the single machine window, else settings.
+  for (const [file, source] of [[shard, "shard"], [home, "home"]] as const)
+    if (typeof file.tool_retention_days === "number" || captureConfigNumber(file.retention_days) !== undefined) return { value: windows.tool, source };
+  if (machine.retentionDays !== undefined || settings.toolRetentionDays !== undefined) return { value: windows.tool, source: "home" };
+  return { value: windows.tool, source: windows.tool === settingDef(key)!.default ? "built-in" : authored.source };
 }
 
 function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapshot): ResolvedSetting {
@@ -132,11 +141,6 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
   if (flag !== undefined) return { value: checked(def, flag, `--${key}`), source: "cli" };
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
-  if (key === "capture.tool_retention_days") {
-    // Shipped behavior (#1104): the tool window is never longer than the authored window.
-    const authored = resolveWith("capture.retention_days", { ...ctx, cli: undefined }, snapshot).value;
-    if (resolved.value > authored) resolved = { value: authored, source: resolved.source };
-  }
   const narrowed = snapshot.repo.get(key);
   if (def.scope === "repository-narrow" && narrowed !== undefined && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
   return resolved;

@@ -16,6 +16,8 @@ import { captureShardDir, ensureShardDescriptor, readShardDescriptor, resolveAli
 import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
+// The writers below (writeCaptureConfigFile, writeCaptureConfig) are #808 (T4) scope and still name the built-ins.
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings } from "./settings-file.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
@@ -47,9 +49,9 @@ import { SPOOL_MAX_MS } from "./capture-input.ts";
  * once empty.
  */
 
-export const CAPTURE_DEFAULT_CAP_MB = 512;
+export { CAPTURE_DEFAULT_CAP_MB } from "./settings-file.ts";
 /** #1104 option A: capture is short-term memory. This is the authored-row window (Record, Recap, Compact); tool events use `tool_retention_days` (14). */
-export const CAPTURE_DEFAULT_RETENTION_DAYS = 45;
+export { CAPTURE_DEFAULT_RETENTION_DAYS } from "./settings-file.ts";
 /** Well under the 150 ms R2 wall budget even with process startup: contention spools instead of waiting. */
 export const CAPTURE_BUSY_TIMEOUT_MS = 25;
 /** Eviction and drain work per invocation, so a shrunk cap or a long outage is worked off over many hooks. */
@@ -203,11 +205,13 @@ function effectiveCaptureConfig(dir: string, base?: string, includeHold = false)
   const homeDefault = configValues(home);
   const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
+  // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
+  const settings = base === undefined ? {} : readCaptureSettings(base);
   return {
-    sources: { shard: shardRaw, home, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
+    sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
-      capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? CAPTURE_DEFAULT_CAP_MB,
-      retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? CAPTURE_DEFAULT_RETENTION_DAYS,
+      capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? captureSetting(settings, "capMb"),
+      retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? captureSetting(settings, "retentionDays"),
     },
     offloadHold: includeHold && base !== undefined && captureOffloadHold(dir, base, home),
   };
