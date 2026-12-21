@@ -92,7 +92,7 @@ test("a relation failure on the last split target leaves earlier shards untouche
   expect(split).toHaveLength(2);
   const last = split.at(-1)!;
   writeFileSync(w.configOf(last.key), JSON.stringify({ tool_retention_days: 366 }));
-  expect(() => previewSplit(w.base, options)).toThrow("must be at most");
+  expect(() => previewSplit(w.base, options)).toThrow(/amem capacity apply --split proposed invalid bounds.*must be at most/);
   expect(existsSync(w.configOf(split[0]!.key))).toBe(false);
   expect(() => applySplit(w.base, options)).toThrow("preview changed");
   expect(existsSync(w.configOf(split[0]!.key))).toBe(false);

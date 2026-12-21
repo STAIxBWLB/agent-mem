@@ -2023,7 +2023,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       retentionDays: options["--retention-days"] ? Number(options["--retention-days"]) : report.proposal.retentionDays,
     };
     const { loadSettings, validateCaptureUpdate } = await import("./memory/settings.ts");
-    validateCaptureUpdate(loadSettings(memoryHome()), file, {
+    validateCaptureUpdate(loadSettings(memoryHome()), undefined, {
       ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }), ...target,
     });
     const current = { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) };

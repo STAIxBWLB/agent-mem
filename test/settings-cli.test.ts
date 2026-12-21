@@ -133,3 +133,27 @@ test("a hand edit invalidates a preview even if it only reformats the same setti
     expect(readFileSync(file, "utf8")).toBe("{ }");
   });
 });
+
+test("refused proposals direct the caller to the argument, never to remove a healthy file", async () => {
+  await withHome(async (base, cli) => {
+    const settings = settingsPath(base), capture = join(base, "capture-config.json");
+    const validSettings = '{"decay.days":60}', validCapture = '{"retention_days":45,"tool_retention_days":7}';
+    const refused = async (args: string[], expected: RegExp) => {
+      const message = await cli(...args).then(() => "", (error: Error) => error.message);
+      expect(message).toMatch(expected);
+      expect(message).not.toMatch(/fix or remove|settings\.json|capture-config\.json|docs\/configuration/);
+    };
+    await refused(["config", "set", "decay.days", "0"], /decay.days.*1 to 3650.*amem config set decay.days/);
+    expect(existsSync(settings)).toBe(false);
+    writeFileSync(settings, validSettings);
+    writeFileSync(capture, validCapture);
+    await refused(["config", "set", "capture.tool_retention_days", "46"], /must be at most.*amem config set capture.tool_retention_days/);
+    await refused(["capacity", "apply", "--retention-days", "30"], /must be at least.*amem capacity apply.*--retention-days/);
+    await refused(["capacity", "apply", "--cap-mb", "0"], /capture.cap_mb.*amem capacity apply.*--cap-mb/);
+    await refused(["capacity", "apply", "--tool-retention-days", "0"], /capture.tool_retention_days.*amem capacity apply.*--tool-retention-days/);
+    expect(readFileSync(settings, "utf8")).toBe(validSettings);
+    expect(readFileSync(capture, "utf8")).toBe(validCapture);
+    writeFileSync(settings, '{"decay.days":0}');
+    await expect(cli("config", "set", "decay.days", "30")).rejects.toThrow(/settings\.json.*decay.days.*docs\/configuration/);
+  });
+});
