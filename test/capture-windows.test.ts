@@ -186,3 +186,24 @@ test("bugs:capture-tool-source-uses-unvalidated-key: a non-positive tool key doe
 test("the dependency-free relation built-ins match the registry defaults", () => {
   for (const [key, value] of Object.entries(RELATION_BUILT_INS)) expect(value, key).toBe(SETTINGS.find(def => def.key === key)!.default);
 });
+
+test("parity with resolveSetting: the hook-path reader accepts exactly the files loadSettings accepts, with the same values", () => {
+  const { base } = home();
+  const bodies: Record<string, number>[] = [
+    { "capture.retention_days": 60, "capture.tool_retention_days": 20, "capture.cap_mb": 64 },
+    { "capture.retention_days": 37 }, { "capture.retention_days": 36 },
+    { "capture.retention_days": 50, "candidates.age_days": 40 }, { "capture.retention_days": 60, "candidates.age_days": 40, "candidates.due_days": 20 },
+    { "capture.tool_retention_days": 45 }, { "capture.tool_retention_days": 46 },
+    { "capture.age_out_notice_days": 30, "hook.handler_ms": 70 }, { "capture.age_out_notice_days": 30, "hook.handler_ms": 75 },
+  ];
+  for (const body of bodies) {
+    settings(base, body);
+    let accepted = true;
+    try { loadSettings(base); } catch { accepted = false; }
+    const light = readCaptureSettings(base);
+    expect(Object.keys(light).length > 0, JSON.stringify(body)).toBe(accepted);
+    if (!accepted) continue;
+    for (const [key, field] of [["capture.retention_days", "retentionDays"], ["capture.tool_retention_days", "toolRetentionDays"], ["capture.cap_mb", "capMb"]] as const)
+      if (body[key] !== undefined) expect(light[field]).toBe(resolveSetting(key, { base }).value);
+  }
+});
