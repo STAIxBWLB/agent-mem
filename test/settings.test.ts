@@ -110,7 +110,7 @@ test("relations: refused, never clamped (R3)", () => {
   expect(refusal(() => loadSettings(base)).message).toContain("capture.tool_retention_days (50) must be at most capture.retention_days (45)");
   // D3: the authored floor is derived from the candidate lifecycle (30 + 7 built in).
   settings(base, { "capture.retention_days": 36 });
-  expect(refusal(() => loadSettings(base)).message).toContain("at least candidates.age_days + candidates.due_days (37)");
+  expect(refusal(() => loadSettings(base)).message).toContain("at least candidates.age_days + candidates.shown_grace_days (37)");
   settings(base, { "capture.retention_days": 37 });
   expect(() => loadSettings(base)).not.toThrow();
   settings(base, { "candidates.age_days": 40 });

@@ -16,7 +16,7 @@ export interface ReviewTargetOptions {
   eligibleForRecheck: (view: View, cutoff: number) => boolean;
 }
 
-export const REVIEW_DEFAULTS = { recheck_days: 30, unused_rendered: 20, unused_days: 30 } as const;
+export { REVIEW_DEFAULTS, reviewSettings } from "./settings-file.ts";
 export interface ReviewSnapshot { counters: Counter[]; decided: { at: number; targets: string[] }[] }
 /** Read the sidecar without opening the writer, pruning, or altering the schema. */
 export function readReviewSnapshot(home: string, projects: readonly string[]): ReviewSnapshot {

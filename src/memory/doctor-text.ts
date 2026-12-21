@@ -1,3 +1,4 @@
+import { candidateDueWindow } from "./candidate-pending.ts";
 import { CURATED_LOOKUP_NEAR_LIMIT, CURATED_LOOKUP_OVER_LIMIT } from "./read-curated-entries.ts";
 import { retiredIndexLines } from "./retired-index-text.ts";
 import type { RetiredIndexReport } from "./retired-indexes.ts";
@@ -55,7 +56,7 @@ export const DOCTOR_HINTS: Readonly<Record<string, (section: Record<string, unkn
     text: `placement source inventory is nearing its bound (${section.entries} project entries${typeof section.realms === "number" ? `, ${section.realms} realms` : ", realm count unavailable"})`,
     next: ["amem migrate --sync-placement --dry-run", "amem gc --empty-shards"],
   }),
-  "run amem review walk": section => ({ text: `${section.dueWithin7Days} candidates expire within 7 days`, next: ["amem review walk"] }),
+  "run amem review walk": section => ({ text: `${section.dueWithin7Days} candidates expire within ${candidateDueWindow(section)}`, next: ["amem review walk"] }),
 };
 /** Capture hints name a CLI; each maps to a finding and the commands for that CLI. */
 export function captureFinding(cli: string, hint: string): Finding {

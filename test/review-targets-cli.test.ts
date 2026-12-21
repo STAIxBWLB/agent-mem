@@ -45,6 +45,10 @@ test("review targets use table headings and question marks for unknown counts", 
     expect(output).toContain("RENDERED"); expect(output).toContain("DELIVERED"); expect(output).toContain("CITED");
     expect(output).toContain("?"); expect(output).not.toContain("unknown");
     expect(output.split("\n").every(line => Bun.stringWidth(line, { ambiguousIsNarrow: true }) <= 80)).toBe(true);
+    writeFileSync(join(base, "settings.json"), JSON.stringify({ "review.recheck_days": 90 }));
+    expect(JSON.parse(await runCli(["review", "targets", "--json"], { cwd: root, env: {} }))).toEqual([]);
+    writeFileSync(join(base, "amem.config.json"), JSON.stringify({ review: { recheck_days: 30 } }));
+    expect(JSON.parse(await runCli(["review", "targets", "--json"], { cwd: root, env: {} }))).toHaveLength(1);
   } finally { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; rmSync(root, { recursive: true, force: true }); }
 });
 

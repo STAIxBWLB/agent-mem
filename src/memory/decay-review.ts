@@ -1,3 +1,4 @@
+import { decayDays } from "./settings-file.ts";
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +29,8 @@ export function unusedInjectionTargets(store: MemoryStore, project: string, snap
 }
 
 export { DECAY_PREVIEW_LIMIT } from "./decay-input.ts";
-export const DECAY_DEFAULT_DAYS = 90, DECAY_SCAN_LIMIT = 5000;
+export { DECAY_DEFAULT_DAYS } from "./settings-file.ts";
+export const DECAY_SCAN_LIMIT = 5000;
 export interface DecayEntry { target: CandidateTarget; view: View }
 export interface DecayPlan {
   project: string; profile: string; days: number; at: string; cutoff: string; demoteExpiresAt: string;
@@ -71,7 +73,7 @@ function citedIds(project: string, aliases: readonly string[], counters: readonl
 export function decayPreview(store: MemoryStore, project: string, options: DecayOptions = {}): DecayPlan {
   options.assertCurrent?.();
   if (!project.trim() || !projectScopeMatches(store, store.profile, project)) throw Error("decay project does not match the bound store");
-  const now = (options.now ?? Date.now)(), days = options.days ?? DECAY_DEFAULT_DAYS, cutoff = now - days * 86400_000;
+  const now = (options.now ?? Date.now)(), days = options.days ?? decayDays(store.profile.home), cutoff = now - days * 86400_000;
   if (!validDecayWindow(days, now)) throw Error("decay days are outside the supported range");
   const requested = options.ids === undefined ? undefined : idsOf(options.ids);
   return store.withDeferredPromotions(() => {

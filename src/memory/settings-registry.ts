@@ -7,10 +7,10 @@ import { DEFAULT_LEASE_MS, DEFAULT_TTL_MS, UNSETTLED_MS, MAX_TEXT, MAX_TITLE, MA
 import { CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
 import { CAPTURE_AGE_OUT_NOTICE_DAYS, CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SETTING_RANGES as CR } from "./settings-file.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
-import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
-import { CANDIDATE_RETENTION, COUNTER_RETENTION, CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
 import { READ_ONLY_PROJECT_EXPORT_MAX_ROWS } from "./project-export.ts";
-import { DECAY_DEFAULT_DAYS } from "./decay-review.ts";
+import { CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
+import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS, CANDIDATE_SHOWN_GRACE_MS, CANDIDATE_RETENTION, COUNTER_RETENTION,
+  REVIEW_DEFAULTS, REVIEW_IMPORT_DECIDED_DAYS, DECAY_DEFAULT_DAYS } from "./settings-file.ts";
 import { RECORD_VARIANTS_MAX_BYTES, RECORD_VARIANTS_DAYS } from "./record-variant-log.ts";
 import { METRICS_MAX_BYTES } from "./metrics.ts";
 import { MAX_LOG_BYTES } from "./lifecycle-log.ts";
@@ -96,13 +96,19 @@ export const SETTINGS: readonly SettingDef[] = [
   a("capture.age_out_notice_days", "capture-windows", "days", CAPTURE_AGE_OUT_NOTICE_DAYS, CR["capture.age_out_notice_days"].min, CR["capture.age_out_notice_days"].max,
     ["settings-file.ts:CAPTURE_AGE_OUT_NOTICE_DAYS"]),
   // Candidates and review (D3, D4).
-  a("candidates.age_days", "candidates", "days", CANDIDATE_AGE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_AGE_MS"]),
-  a("candidates.due_days", "candidates", "days", CANDIDATE_DUE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_DUE_MS"]),
-  a("candidates.retention_count", "candidates", "count", CANDIDATE_RETENTION.count, 1, 100_000, ["candidates.ts:CANDIDATE_RETENTION"]),
-  a("candidates.retention_days", "candidates", "days", CANDIDATE_RETENTION.ageMs / DAY, 1, YEARS_10, ["candidates.ts:CANDIDATE_RETENTION"]),
-  a("counters.retention_count", "candidates", "count", COUNTER_RETENTION.count, 1, 1_000_000, ["candidates.ts:COUNTER_RETENTION"]),
-  a("counters.retention_days", "candidates", "days", COUNTER_RETENTION.ageMs / DAY, 1, YEARS_10, ["candidates.ts:COUNTER_RETENTION"]),
-  a("decay.days", "candidates", "days", DECAY_DEFAULT_DAYS, 1, YEARS_10, ["decay-review.ts:DECAY_DEFAULT_DAYS"]),
+  a("candidates.age_days", "candidates", "days", CANDIDATE_AGE_MS / DAY, 1, YEARS_10, ["settings-file.ts:CANDIDATE_AGE_MS"]),
+  a("candidates.shown_grace_days", "candidates", "days", CANDIDATE_SHOWN_GRACE_MS / DAY, 1, YEARS_10, ["settings-file.ts:CANDIDATE_SHOWN_GRACE_MS"]),
+  a("review.recheck_days", "candidates", "days", REVIEW_DEFAULTS.recheck_days, 1, 36_500, ["settings-file.ts:REVIEW_DEFAULTS"]),
+  a("review.unused_days", "candidates", "days", REVIEW_DEFAULTS.unused_days, 1, 90, ["settings-file.ts:REVIEW_DEFAULTS"]),
+  a("review.unused_rendered", "candidates", "count", REVIEW_DEFAULTS.unused_rendered, 1, 1_000_000, ["settings-file.ts:REVIEW_DEFAULTS"]),
+  a("review_import.decided_days", "candidates", "days", REVIEW_IMPORT_DECIDED_DAYS, 1, YEARS_10, ["settings-file.ts:REVIEW_IMPORT_DECIDED_DAYS"]),
+  a("candidates.due_days", "candidates", "days", CANDIDATE_DUE_MS / DAY, 1, YEARS_10, ["settings-file.ts:CANDIDATE_DUE_MS"]),
+  // ponytail: N-1 writers prune above 500 even when unshown. Raise this ceiling once the N-1 line honors the setting.
+  a("candidates.retention_count", "candidates", "count", CANDIDATE_RETENTION.count, 1, 500, ["settings-file.ts:CANDIDATE_RETENTION"]),
+  a("candidates.retention_days", "candidates", "days", CANDIDATE_RETENTION.ageMs / DAY, 1, YEARS_10, ["settings-file.ts:CANDIDATE_RETENTION"]),
+  a("counters.retention_count", "candidates", "count", COUNTER_RETENTION.count, 1, 1_000_000, ["settings-file.ts:COUNTER_RETENTION"]),
+  a("counters.retention_days", "candidates", "days", COUNTER_RETENTION.ageMs / DAY, 1, YEARS_10, ["settings-file.ts:COUNTER_RETENTION"]),
+  a("decay.days", "candidates", "days", DECAY_DEFAULT_DAYS, 1, YEARS_10, ["settings-file.ts:DECAY_DEFAULT_DAYS"]),
   // Logs and journals.
   a("record_variants.max_bytes", "logs", "bytes", RECORD_VARIANTS_MAX_BYTES, 64 * 1024, 1024 * MIB, ["record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES"]),
   a("record_variants.days", "logs", "days", RECORD_VARIANTS_DAYS, 1, YEARS_10, ["record-variant-log.ts:RECORD_VARIANTS_DAYS"]),

@@ -162,6 +162,15 @@ test("host intake checks exact targets, replacement reach and current policy bef
       expect(read.get(local.noteId, f.project)).toMatchObject({ local: true, tier: "short", kind: "decision" });
       expect(read.get(receipt.noteId, f.project)).toMatchObject({ local: true, about: [`mem:${original.id}`, `mem:${second.id}`] });
     } finally { read.close(); }
+    // Age a decided row and keep its seen identity across payload retirement.
+    const db = new Database(join(f.base, "candidates.db"));
+    try { db.run("UPDATE model_review_candidates SET at = ? WHERE id = ?", [Date.now() - 2 * 86400_000, idFor("consolidate")]); }
+    finally { db.close(); }
+    writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "review_import.decided_days": 1 }));
+    expect((await submit(proposed("new-review"))).imported).toBe(1);
+    const history = JSON.parse(await cli(["review", "list", "--status", "all", "--json"]));
+    expect(history.map((row: { id: string }) => row.id)).not.toContain(idFor("consolidate"));
+    expect((await submit(proposed("consolidate"))).imported).toBe(0);
   } finally {
     if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous;
     f.close();

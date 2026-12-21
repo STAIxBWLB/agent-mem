@@ -1,3 +1,4 @@
+import { decidedReviewDays } from "./settings-file.ts";
 import { withReadWait } from "./read-deadline.ts";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, createReadStream, fstatSync, openSync } from "node:fs";
@@ -123,9 +124,11 @@ export function assertReviewImportFloor(home: string): void {
 
 export class ModelReviewStore {
   private db: Database;
+  private readonly decidedDays: number;
   /** `busyTimeoutMs` (#893): a display listing passes what remains of its read budget. */
   constructor(private readonly home: string, create: boolean, busyTimeoutMs = 1000) {
     if (create) assertReviewImportFloor(home);
+    this.decidedDays = decidedReviewDays(home);
     assertNoPendingPurge(home);
     this.db = new Database(join(home, "candidates.db"), { create: false });
     try {
@@ -157,7 +160,7 @@ export class ModelReviewStore {
     const id = idFor(project, input.proposalId), now = Date.now();
     return this.db.transaction(() => {
       if (this.db.query("SELECT 1 FROM model_review_seen WHERE id = ?").get(id)) return "duplicate";
-      this.db.run("DELETE FROM model_review_candidates WHERE at <= ? AND status IN ('accepted', 'rejected')", [now - 30 * 86400_000]);
+      this.db.run("DELETE FROM model_review_candidates WHERE at <= ? AND status IN ('accepted', 'rejected')", [now - this.decidedDays * 86400_000]);
       if (this.db.query("SELECT 1 FROM model_review_candidates WHERE project = ? LIMIT 1 OFFSET ?").get(project, MAX_QUEUE - 1)
         || this.db.query("SELECT 1 FROM model_review_seen LIMIT 1 OFFSET ?").get(MAX_SEEN - 1)) return "queue-full";
       this.db.run("INSERT INTO model_review_seen VALUES (?)", [id]);

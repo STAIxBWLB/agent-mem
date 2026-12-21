@@ -1,3 +1,4 @@
+import { candidateDueWindow } from "./candidate-pending.ts";
 import { MARKER_COLUMN, MARKERS, Report, markerCell, wrap } from "@staix/cli-output";
 import { humanBytes, singleLine, wordedKey, PLAIN, type Style } from "./style.ts";
 import type { CaptureOffloadStatus } from "./capture-offload.ts";
@@ -73,7 +74,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   else {
     candidateState = candidates.dueWithin7Days ? "attention" : "ok";
     candidateFact = candidates.count ? `${candidates.count} pending${candidates.unshown ? `, ${candidates.unshown} never shown` : ""}${candidates.oldestExpiresInDays !== null ? `, oldest expires in ${candidates.oldestExpiresInDays} d` : ""}` : "none pending";
-    if (candidates.dueWithin7Days) findings.push({ text: `${plural(candidates.dueWithin7Days, "candidate")} expire within 7 days`, next: ["amem review walk"] });
+    if (candidates.dueWithin7Days) findings.push({ text: `${plural(candidates.dueWithin7Days, "candidate")} expire within ${candidateDueWindow(candidates)}`, next: ["amem review walk"] });
   }
   const refusals = status.refusals ?? [];
   const interrupted = status.phase === "captured" && !status.active;   // authoring refuses until activation (generation-index.ts)

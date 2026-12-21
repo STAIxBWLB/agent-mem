@@ -89,7 +89,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { markShown, pendingSummary } from "./memory/candidate-pending.ts";
+import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
 import { listAgyReceiptLocations } from "./setup-drift.ts";
@@ -1201,10 +1201,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
-      // F7: pending candidates, and a warning when any is within 7 days of its age expiry (a shown one is then deleted after its grace period; an unshown one is kept until it is shown).
+      // F7: pending candidates, and a warning when any is within the warning window of its age expiry (a shown one is then deleted after its grace period; an unshown one is kept until it is shown).
       candidates: (() => { const bound = boundProject(), summary = pendingSummary(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), true);
         if (summary === null) return { unavailable: "candidates.db exists but cannot be read" };
-        return { ...summary, ...(summary.dueWithin7Days ? { warning: `${summary.dueWithin7Days} candidate${summary.dueWithin7Days === 1 ? "" : "s"} within 7 days of expiry: run \`amem review walk\`` } : {}) }; })(),
+        return { ...summary, ...(summary.dueWithin7Days ? { warning: `${summary.dueWithin7Days} candidate${summary.dueWithin7Days === 1 ? "" : "s"} within ${candidateDueWindow(summary)} of expiry: run \`amem review walk\`` } : {}) }; })(),
       ...shardMigrationStatus(where.home),
       // #581: read-only (the SessionStart hook is the only writer of roots.jsonl); present only during a transition, so the default shape is unchanged.
       ...(() => { try { const t = projectTransition(where.home, policyCwd, transitionKey(policyCwd), key => curatedCount(where.home, key, shardDir));
@@ -1504,11 +1504,11 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     try {
       const assertCurrent = commandBinding(store.profile.home, project);
       if (options["--propose"] === true) {
-        const { readReviewSnapshot, REVIEW_DEFAULTS } = await import("./memory/review-targets.ts");
-        const settings = loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review;
+        const { readReviewSnapshot, reviewSettings } = await import("./memory/review-targets.ts");
+        const settings = reviewSettings(base, loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review);
         const candidates = new CandidateStore({ memoryDir: base, reconcile: { canonical: project, aliases } });
         try {
-          const targets = unusedInjectionTargets(store, project, readReviewSnapshot(base, [project, ...aliases]), { now: store.readNow(), days: settings?.unused_days ?? REVIEW_DEFAULTS.unused_days, threshold: settings?.unused_rendered ?? REVIEW_DEFAULTS.unused_rendered, aliases, screen: view => policyOf().screenStandalone(view), exclude: target => candidates.get(candidateInputId({ project, kind: "decay", target, reason: UNUSED_INJECTION_REASON }), project) !== undefined });
+          const targets = unusedInjectionTargets(store, project, readReviewSnapshot(base, [project, ...aliases]), { now: store.readNow(), days: settings.unused_days, threshold: settings.unused_rendered, aliases, screen: view => policyOf().screenStandalone(view), exclude: target => candidates.get(candidateInputId({ project, kind: "decay", target, reason: UNUSED_INJECTION_REASON }), project) !== undefined });
           assertCurrent();
           for (const entry of targets) candidates.put({ project, kind: "decay", target: entry.target, reason: UNUSED_INJECTION_REASON }, "public");
           const receipt = { unusedInjection: targets.length };
@@ -1557,7 +1557,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (review) {
     if (sub === "targets") {
-      const { reviewTargets, readReviewSnapshot, reviewUse, noRecentReview, REVIEW_DEFAULTS } = await import("./memory/review-targets.ts");
+      const { reviewTargets, readReviewSnapshot, reviewUse, noRecentReview, reviewSettings } = await import("./memory/review-targets.ts");
       const base = memoryHome(), bound = boundProject(), project = options["--project"] === undefined ? bound : resolveAlias(base, String(options["--project"]));
       if (project !== bound) throw Error("review targets can screen only the current project's policy; run it from that project's checkout");
       const rawLimit = options["--limit"] === undefined ? "50" : String(options["--limit"]);
@@ -1572,9 +1572,9 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       }
       try {
         const policy = policyOf(), root = boundRepoRoot(policyCwd, base, project), stale = createRecallStalenessProbe({ cwd: root ?? policyCwd, rootConfirmed: root !== undefined, policy: () => policy });
-        const settings = loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review;
+        const settings = reviewSettings(base, loadAmemConfig(base, repoConfigRoot(policyCwd)).config.review);
         const rows = store.withDeferredPromotions(() => store.list({ project, limit: 5000 })).filter(row => actor !== "agent" || policy.screenStandalone(row));
-        const result = reviewTargets(rows, { now: store.readNow(), recheckDays: settings?.recheck_days ?? REVIEW_DEFAULTS.recheck_days, limit: Number(rawLimit), stale,
+        const result = reviewTargets(rows, { now: store.readNow(), recheckDays: settings.recheck_days, limit: Number(rawLimit), stale,
           use: row => reviewUse(snapshot, [project, ...aliases], row.id), eligibleForRecheck: (row, cutoff) => noRecentReview(snapshot, row.id, cutoff) });
         if (options["--json"]) return JSON.stringify(result, null, 2);
         const s = outputStyle(context, options), out = new Report(reportWidth(context) ?? 80, s.ascii, { sanitize: singleLine });
@@ -1879,10 +1879,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
           // rather than the brief window a candidate can outlive.
           recordSource: recordSourceCheck(recordCaptureLookup(realPath(store.profile.home), policyCwd)),
           unusedEligible: view => {
-            const { readReviewSnapshot, REVIEW_DEFAULTS } = require("./memory/review-targets.ts") as typeof import("./memory/review-targets.ts");
+            const { readReviewSnapshot, reviewSettings } = require("./memory/review-targets.ts") as typeof import("./memory/review-targets.ts");
             const { unusedInjectionTargets } = require("./memory/decay-review.ts") as typeof import("./memory/decay-review.ts");
-            const settings = loadAmemConfig(store.profile.home, repoConfigRoot(policyCwd)).config.review;
-            return unusedInjectionTargets(store, project, readReviewSnapshot(store.profile.home, [project, ...aliases]), { now: store.readNow(), days: settings?.unused_days ?? REVIEW_DEFAULTS.unused_days, threshold: settings?.unused_rendered ?? REVIEW_DEFAULTS.unused_rendered, aliases, id: view.id, screen: row => policyOf().screenStandalone(row) }).some(entry => entry.target.id === view.id);
+            const settings = reviewSettings(store.profile.home, loadAmemConfig(store.profile.home, repoConfigRoot(policyCwd)).config.review);
+            return unusedInjectionTargets(store, project, readReviewSnapshot(store.profile.home, [project, ...aliases]), { now: store.readNow(), days: settings.unused_days, threshold: settings.unused_rendered, aliases, id: view.id, screen: row => policyOf().screenStandalone(row) }).some(entry => entry.target.id === view.id);
           },
         });
         const input = candidate.input;

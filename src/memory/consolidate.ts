@@ -1,4 +1,4 @@
-import { CANDIDATE_RETENTION, CandidateStore, ConsolidationReviewLimit, candidateInputId, candidateTargetRevision, type CandidateInput } from "./candidates.ts";
+import { CandidateStore, ConsolidationReviewLimit, candidateInputId, candidateTargetRevision, type CandidateInput } from "./candidates.ts";
 import { consolidationClusters } from "./consolidation-clusters.ts";
 import { memoryPolicySnapshot, type StandalonePolicy } from "./policy.ts";
 import { recallViewIsLive } from "./recall.ts";
@@ -112,7 +112,7 @@ export async function proposeConsolidation(store: MemoryStore, candidates: Candi
     if (options.records !== undefined) {
       check();
       const queued = new Set<string>(), reviewed = new Set<string>();
-      for (const known of candidates.list({ project, status: "all", limit: CANDIDATE_RETENTION.count })) {
+      for (const known of candidates.list({ project, status: "all" })) {
         const key = known.input.kind === "memory" || known.input.kind === "fail" ? known.input.record?.key : undefined;
         if (key !== undefined) (known.status === "pending" || known.status === "accepting" ? queued : reviewed).add(key);
       }
