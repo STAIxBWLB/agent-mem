@@ -3,6 +3,7 @@ import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, write
 import { join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
+import { captureSetting, readCaptureSettings, type CaptureSettings } from "./settings-file.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -10,9 +11,7 @@ import { realPath } from "./platform.ts";
  * that key never evicts more than this one. The tool window lives in its own key, `tool_retention_days`, and is never longer
  * than the authored window. This module is not exported by src/index.ts, so the host API is unchanged.
  */
-export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
-/** Built-in authored window (ruled option A, 2026-12-20). Candidates live 30 days plus a 7-day shown grace (#368). */
-export const CAPTURE_SHORT_TERM_AUTHORED_DAYS = 45;
+export { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SHORT_TERM_AUTHORED_DAYS } from "./settings-file.ts";
 export const CAPTURE_AUTHORED_FLOOR_DAYS = 37;
 export const CAPTURE_AUTHORED_EVENTS = ["Record", "Recap", "Compact"] as const;
 /** SQL membership test for authored rows; the event names are fixed literals, never input. */
@@ -26,6 +25,8 @@ const positive = (value: unknown): number | undefined => {
   const n = value !== null && typeof value === "object" ? NaN : Number(value);
   return Number.isFinite(n) && n > 0 ? n : undefined;
 };
+/** The coercion every capture reader applies to retention_days and cap_mb; the settings resolver reuses it for parity. */
+export const captureConfigNumber = positive;
 /** #1104: the new `tool_retention_days` key counts only as a JSON number, finite and positive; anything else (true, "7", an
  * object) is unset, so a valid retention_days still applies and no coercion can throw. No released file carries the key. */
 const toolDays = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
@@ -96,8 +97,10 @@ export function shardWindowDays(dir: string, base: string): { tool: number; auth
   // The machine file matters only when neither capture file sets retention_days; the hook path skips loading it otherwise.
   const set = positive(shard.retention_days) ?? positive(home.retention_days);
   const machine = set !== undefined ? undefined : loadAmemConfig(base).config.capture.retentionDays;
-  const authored = positive(shard.retention_days) ?? positive(home.retention_days) ?? machine ?? CAPTURE_SHORT_TERM_AUTHORED_DAYS;
-  return captureWindowDays(dir, base, authored, false, { shard, home, ...(machine === undefined ? {} : { machineRetentionDays: machine }) });
+  // #1129 T5: the settings file is the layer below amem.config.json capture.* and above the built-in.
+  const settings = readCaptureSettings(base);
+  const authored = positive(shard.retention_days) ?? positive(home.retention_days) ?? machine ?? captureSetting(settings, "retentionDays");
+  return captureWindowDays(dir, base, authored, false, { shard, home, settings, ...(machine === undefined ? {} : { machineRetentionDays: machine }) });
 }
 
 /** A config object read only when the regular file (a symlink target included) is at most 64 KiB. */
@@ -146,7 +149,7 @@ export function captureWindowDays(dir: string, base: string | undefined, authore
  * The config objects one decision reads, each file read once (#1104): CaptureStore takes its cap, both windows and the floor
  * decision from the same read, so a file changing between reads can never mix versions.
  */
-export interface CaptureConfigSources { shard: Record<string, unknown>; home: Record<string, unknown>; machineRetentionDays?: number }
+export interface CaptureConfigSources { shard: Record<string, unknown>; home: Record<string, unknown>; machineRetentionDays?: number; settings?: CaptureSettings }
 /** A window this large still yields a valid Date (about 27,000 years), so one huge value never disables the other cutoff. */
 export const CAPTURE_MAX_WINDOW_DAYS = 10_000_000;
 
@@ -160,7 +163,8 @@ function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: 
       if (tool !== undefined) return tool;
       if (positive(o.retention_days) !== undefined) return undefined;
     }
-    return sources.machineRetentionDays !== undefined ? undefined : CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+    // The settings file is new, so it always means two windows: its tool window, or the built-in one.
+    return sources.machineRetentionDays !== undefined ? undefined : captureSetting(sources.settings ?? {}, "toolRetentionDays");
   }
   const files = [join(dir, "config.json"), ...(base === undefined ? [] : [join(base, "capture-config.json")])];
   // A host or library caller that names retentionDays explicitly asks for one window, as every earlier release gave it (AC2),
@@ -176,7 +180,7 @@ function twoWindowTool(dir: string, base: string | undefined, explicitAuthored: 
   }
   // A machine configuration that sets capture.retentionDays is an explicit single window too: that file cannot carry the tool key.
   if (base !== undefined && loadAmemConfig(base).config.capture.retentionDays !== undefined) return undefined;
-  return CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  return captureSetting(base === undefined ? {} : readCaptureSettings(base), "toolRetentionDays");
 }
 
 export interface CaptureCutoffs { tool: string; authored: string }

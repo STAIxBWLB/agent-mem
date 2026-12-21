@@ -4,8 +4,9 @@
  * (`settings.ts`); they add keys here only when their plan says why.
  */
 import { DEFAULT_LEASE_MS, DEFAULT_TTL_MS, UNSETTLED_MS, MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
-import { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
-import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
+import { CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
+import { CAPTURE_AGE_OUT_NOTICE_DAYS, CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_SETTING_RANGES as CR } from "./settings-file.ts";
+import { CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS } from "./capture.ts";
 import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
 import { CANDIDATE_RETENTION, COUNTER_RETENTION, CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
 import { DECAY_DEFAULT_DAYS } from "./decay-review.ts";
@@ -58,10 +59,13 @@ export const SETTINGS: readonly SettingDef[] = [
   // Note lifecycle. TTL and UNSETTLED stay fixed (D2 fallback, #806): see GROUP_C.
   a("goal.lease_ms", "note-lifecycle", "ms", DEFAULT_LEASE_MS, MINUTE, 7 * DAY, ["store.ts:DEFAULT_LEASE_MS"]),
   // Capture windows (#1104). Precedence: shard config.json > home capture-config.json > amem.config.json capture.* > settings file.
-  a("capture.tool_retention_days", "capture-windows", "days", CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, 1, YEARS_10, ["capture-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS"]),
-  a("capture.retention_days", "capture-windows", "days", CAPTURE_DEFAULT_RETENTION_DAYS, 1, YEARS_10,
-    ["capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS", "capture-windows.ts:CAPTURE_SHORT_TERM_AUTHORED_DAYS"]),
-  a("capture.cap_mb", "capture-windows", "mb", CAPTURE_DEFAULT_CAP_MB, 1, 1_048_576, ["capture.ts:CAPTURE_DEFAULT_CAP_MB"]),
+  a("capture.tool_retention_days", "capture-windows", "days", CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CR["capture.tool_retention_days"].min, CR["capture.tool_retention_days"].max,
+    ["settings-file.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS"]),
+  a("capture.retention_days", "capture-windows", "days", CAPTURE_DEFAULT_RETENTION_DAYS, CR["capture.retention_days"].min, CR["capture.retention_days"].max,
+    ["settings-file.ts:CAPTURE_DEFAULT_RETENTION_DAYS", "settings-file.ts:CAPTURE_SHORT_TERM_AUTHORED_DAYS"]),
+  a("capture.cap_mb", "capture-windows", "mb", CAPTURE_DEFAULT_CAP_MB, CR["capture.cap_mb"].min, CR["capture.cap_mb"].max, ["settings-file.ts:CAPTURE_DEFAULT_CAP_MB"]),
+  a("capture.age_out_notice_days", "capture-windows", "days", CAPTURE_AGE_OUT_NOTICE_DAYS, CR["capture.age_out_notice_days"].min, CR["capture.age_out_notice_days"].max,
+    ["settings-file.ts:CAPTURE_AGE_OUT_NOTICE_DAYS"]),
   // Candidates and review (D3, D4).
   a("candidates.age_days", "candidates", "days", CANDIDATE_AGE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_AGE_MS"]),
   a("candidates.due_days", "candidates", "days", CANDIDATE_DUE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_DUE_MS"]),
@@ -119,8 +123,8 @@ export const SETTINGS: readonly SettingDef[] = [
   b("candidates.busy_timeout_ms", "sqlite", "ms", CANDIDATE_DB_BUSY_TIMEOUT_MS, ["candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS"]),
 ];
 
-/** The R2 hook budget (#13): hook time budgets must fit inside it. */
-export const HOOK_BUDGET_MS = 150;
+export { HOOK_BUDGET_MS } from "./settings-file.ts";
+import { HOOK_BUDGET_MS } from "./settings-file.ts";
 
 export interface FixedValue { readonly name: string; readonly value: number | string; readonly reason: string }
 

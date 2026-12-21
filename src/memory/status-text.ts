@@ -21,7 +21,7 @@ export interface StatusView {
   sessionRecap?: SessionRecapStatus;
   captureOffload?: CaptureOffloadStatus;
   /** #1104: authored capture rows leaving their window within 7 days; absent when none. */
-  captureAgeOut?: { authoredDueWithin7Days: number; authoredDays?: number; toolDays?: number };
+  captureAgeOut?: { authoredDueWithin7Days: number; withinDays?: number; authoredDays?: number; toolDays?: number };
 }
 
 /** Human rendering options (#590): `--verbose` history lines, the wrap width and the version in the context line. */
@@ -84,7 +84,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   const transition = status.projectTransition;
   if (transition) findings.push({ text: `this directory resolved to ${transition.previousKey}${transition.previousCuratedNotes === null ? "" : ` (${plural(transition.previousCuratedNotes, "curated note")})`} before and to ${transition.key} now`, next: [transition.aliasCommand, transition.keepCommand] });
   // #1104: name what to do before authored rows age out of capture.
-  if (status.captureAgeOut?.authoredDueWithin7Days) findings.push({ text: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored capture row")} leave within 7 days; consolidate, review and promote durable lessons to the vault, or archive them with capture offload, before they go`, next: ["amem consolidate", "amem review walk", "amem vault-candidates", "amem capture offload --to <dir>"] });
+  if (status.captureAgeOut?.authoredDueWithin7Days) findings.push({ text: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored capture row")} leave within ${status.captureAgeOut.withinDays ?? 7} days; consolidate, review and promote durable lessons to the vault, or archive them with capture offload, before they go`, next: ["amem consolidate", "amem review walk", "amem vault-candidates", "amem capture offload --to <dir>"] });
   const recap = status.sessionRecap, unbound = recap?.enabled && recap.captureBriefCache === "unbound";
   const offload = status.captureOffload;
   if (offload !== undefined && !("unavailable" in offload) && offload.rows)
@@ -115,7 +115,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
       : { state: "ok" as const, name: "capture offload", fact: `hold ${offload.hold ? "on" : "off"}, ${offload.rows} above watermark, ${offload.capLoss} removed by cap before offload${offload.oldestDays === null ? "" : `, oldest ${offload.oldestDays} d`}` }] : []),
     { state: candidateState, name: "candidates", fact: candidateFact },
     ...(status.captureAgeOut ? [{ state: "ok" as const, name: "capture age-out",
-      fact: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored row")} leave within 7 days${status.captureAgeOut.authoredDays !== undefined && status.captureAgeOut.toolDays !== undefined ? ` (windows: ${status.captureAgeOut.toolDays} d tool events, ${status.captureAgeOut.authoredDays} d authored)` : " (windows differ by machine)"}` }] : []),
+      fact: `${plural(status.captureAgeOut.authoredDueWithin7Days, "authored row")} leave within ${status.captureAgeOut.withinDays ?? 7} days${status.captureAgeOut.authoredDays !== undefined && status.captureAgeOut.toolDays !== undefined ? ` (windows: ${status.captureAgeOut.toolDays} d tool events, ${status.captureAgeOut.authoredDays} d authored)` : " (windows differ by machine)"}` }] : []),
     { state: migrationState, name: "layout", fact: `${layout}; ${pendingFacts.length ? `pending ${pendingFacts.join(", ")}` : "no pending old-layout appends"}` },
   ], s);
   report.note("Run amem doctor for note session coverage");
