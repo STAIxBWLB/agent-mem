@@ -284,7 +284,7 @@ async function releaseContract() {
   assert.equal(readFileSync(hooks, "utf8"), hookBytes);
 
   const absent = join(root, "refusal only"), refusalEnv = { ...envFor(absent), HOME: absent };
-  const npm = /bun <root>\/bin\/amem\.js/;
+  const npm = /Install @staix\/agent-mem@\d+\.\d+\.\d+/;
   for (const args of [
     ["hook", "SessionStart"], ["ingest", "kimi"], ["setup", "hook-runtime", "--apply"], ["setup", "console", "--apply"],
     ["formats", "raise", "home", "0.1.0", "--confirm"], ["skills", "status"],

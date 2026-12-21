@@ -211,7 +211,7 @@ test("#1113 compiled CLI refuses npm-only setup and format writes before dispatc
     for (const args of [
       ["setup", "hook-runtime", "--apply"], ["setup", "console", "--apply"], ["setup", "kimi", "--root", f.home],
       ["setup", "kimi", "--retire-receipt"], ["formats", "raise", "home", "0.1.0", "--confirm"],
-    ]) await expect(runCli(args, ctx)).rejects.toThrow("Run from the npm install (bun <root>/bin/amem.js)");
+    ]) await expect(runCli(args, ctx)).rejects.toThrow("Install @staix/agent-mem");
   });
   expect(existsSync(join(f.memory, "setup"))).toBe(false);
   expect(existsSync(join(f.memory, "formats.json"))).toBe(false);
