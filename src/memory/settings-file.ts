@@ -222,6 +222,8 @@ export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
+/** Recall and brief sizes. They live here because their reader modules are re-exported whole by the public index. */
+export const EVIDENCE_DEFAULT_LIMIT = 10, INTENT_BRIEF_BYTES = 2048, RECALL_DEFAULT_LIMIT = 20, RECALL_MAX_LIMIT = 100;
 
 /**
  * #1129 R3 relations over one file's values (unset keys take their built-ins). Refused, never clamped. Capture-file values keep

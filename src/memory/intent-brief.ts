@@ -1,4 +1,4 @@
-import { builtInSettings } from "./settings-file.ts";
+import { INTENT_BRIEF_BYTES, builtInSettings } from "./settings-file.ts";
 import type { RecallStalenessReason } from "./recall-staleness.ts";
 import { planGuardNodes } from "./plan-guard.ts";
 import { requestedNodeMatcher } from "./intent-node-matcher.ts";
@@ -25,7 +25,6 @@ export interface IntentBriefOptions {
 }
 export interface IntentBriefResult { text: string; items: View[]; bytes: number; truncated: boolean; state: "known" | "unknown" }
 /** Default body bytes of an intent brief. */
-export const INTENT_BRIEF_BYTES = 2048;
 export const INTENT_BRIEF_SCAN_LIMIT = 5000, INTENT_BRIEF_ITEM_LIMIT = 64;
 /**
  * #316: rows that reach the host screen per call. A row pays it only when it can reach the brief (it is about a plan node, it

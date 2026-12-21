@@ -21,12 +21,10 @@ import { OLD_SCRATCH_AGE_MS, CAPTURE_STALE_MS, SYNC_STALE_MS, SESSION_COVERAGE_D
 import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 import { SYNC_INTERVAL_MS, SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, MAX_FAILURES, SYNC_IF_DUE_DEADLINE_MS } from "./sync-cadence.ts";
 import { CAPTURE_CONVERSATION_WEIGHT, CAPTURE_RECORD_WEIGHT, MONTH_DAYS, TIER_CAPTURE_WEIGHT, TIER_DEFAULT_WEIGHT, TIER_LONG_WEIGHT } from "./search-score.ts";
-import { EVIDENCE_DEFAULT_BYTES, EVIDENCE_DEFAULT_LIMIT } from "./evidence.ts";
-import { INTENT_BRIEF_BYTES } from "./intent-brief.ts";
+import { EVIDENCE_DEFAULT_BYTES } from "./evidence.ts";
 import { SESSION_BRIEF_PAGES, SESSION_BRIEF_TOKENS } from "../brief-result.ts";
 import { WORK_BRIEF_BYTES } from "../brief-work.ts";
 import { HANDOFF_BRIEF_BYTES } from "../handoff-brief.ts";
-import { RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT } from "./recall.ts";
 import { CAPTURE_EXPORT_LIMITS, EXTERNAL_IMPORT_LIMITS, IMPORT_FIXED, INGEST_FIXED, INGEST_LIMITS, MAX_CAPTURE_DATABASE_BYTES } from "./settings-io-defaults.ts";
 import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS, SPOOL_MAX_MS } from "./capture-input.ts";
 import { READ_BUDGET_MS } from "./read-deadline.ts";
@@ -156,11 +154,11 @@ export const SETTINGS: readonly SettingDef[] = [
   a("brief.session_pages", "brief-recall", "count", SESSION_BRIEF_PAGES, 1, 32, ["brief-result.ts:SESSION_BRIEF_PAGES"]),
   a("brief.handoff_bytes", "brief-recall", "bytes", HANDOFF_BRIEF_BYTES, 512, 16384, ["handoff-brief.ts:HANDOFF_BRIEF_BYTES"]),
   a("brief.work_bytes", "brief-recall", "bytes", WORK_BRIEF_BYTES, 4096, 65536, ["brief-work.ts:WORK_BRIEF_BYTES"]),
-  a("brief.intent_bytes", "brief-recall", "bytes", INTENT_BRIEF_BYTES, 256, 8192, ["intent-brief.ts:INTENT_BRIEF_BYTES"]),
+  a("brief.intent_bytes", "brief-recall", "bytes", INTENT_BRIEF_BYTES, 256, 8192, ["settings-file.ts:INTENT_BRIEF_BYTES"]),
   a("evidence.default_bytes", "brief-recall", "bytes", EVIDENCE_DEFAULT_BYTES, 256, 8192, ["evidence.ts:EVIDENCE_DEFAULT_BYTES"]),
-  a("evidence.default_limit", "brief-recall", "count", EVIDENCE_DEFAULT_LIMIT, 1, 20, ["evidence.ts:EVIDENCE_DEFAULT_LIMIT"]),
-  a("recall.default_limit", "brief-recall", "count", RECALL_DEFAULT_LIMIT, 1, 100, ["recall.ts:RECALL_DEFAULT_LIMIT"]),
-  b("recall.max_limit", "brief-recall", "count", RECALL_MAX_LIMIT, ["recall.ts:RECALL_MAX_LIMIT"]),
+  a("evidence.default_limit", "brief-recall", "count", EVIDENCE_DEFAULT_LIMIT, 1, 20, ["settings-file.ts:EVIDENCE_DEFAULT_LIMIT"]),
+  a("recall.default_limit", "brief-recall", "count", RECALL_DEFAULT_LIMIT, 1, 100, ["settings-file.ts:RECALL_DEFAULT_LIMIT"]),
+  b("recall.max_limit", "brief-recall", "count", RECALL_MAX_LIMIT, ["settings-file.ts:RECALL_MAX_LIMIT"]),
   a("store.list_limit", "brief-recall", "count", STORE_LIST_LIMIT, 1, 5000, ["store.ts:STORE_LIST_LIMIT"]),
   // Import and ingest.
   a("ingest.max_files", "import", "count", INGEST_LIMITS.maxFiles, 1, INGEST_LIMITS.maxFiles, ["settings-io-defaults.ts:INGEST_LIMITS"]),
@@ -186,7 +184,7 @@ export const SETTINGS: readonly SettingDef[] = [
 ];
 
 export { HOOK_BUDGET_MS } from "./settings-file.ts";
-import { HOOK_BUDGET_MS } from "./settings-file.ts";
+import { EVIDENCE_DEFAULT_LIMIT, HOOK_BUDGET_MS, INTENT_BRIEF_BYTES, RECALL_DEFAULT_LIMIT, RECALL_MAX_LIMIT } from "./settings-file.ts";
 
 export interface FixedValue { readonly name: string; readonly value: number | string; readonly reason: string }
 
