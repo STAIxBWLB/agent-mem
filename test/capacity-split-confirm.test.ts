@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { CaptureStore, readCaptureConfigFile } from "../src/memory/capture.ts";
 import { PREVIEW_MAX_AGE_MS, applySplit, previewSplit } from "../src/memory/capacity-split.ts";
+import { readToolRetentionFile } from "../src/memory/capture-windows.ts";
+import { runGc } from "../src/memory/gc.ts";
 import { shardMachineDir } from "../src/memory/shard.ts";
 import { machineId } from "../src/memory/store.ts";
 
@@ -44,8 +46,10 @@ test("confirm writes exactly the previewed values, even when the readings behind
   const seen = Object.fromEntries(preview.split.map(row => [row.key, row.target]));
   const result = applySplit(w.base, { diskShare: 0.0001, now: () => t0 + 1000 });
   for (const key of [A, B]) {
-    expect(readCaptureConfigFile(w.configOf(key))).toEqual(seen[key]!);
-    expect(result.written.find(row => row.key === key)).toMatchObject({ cap_mb: seen[key]!.capMb, retention_days: seen[key]!.retentionDays });
+    const { toolRetentionDays, ...rest } = seen[key]!;
+    expect(readCaptureConfigFile(w.configOf(key))).toEqual(rest);
+    expect(readToolRetentionFile(w.configOf(key))).toBe(toolRetentionDays);
+    expect(result.written.find(row => row.key === key)).toMatchObject({ cap_mb: seen[key]!.capMb, retention_days: seen[key]!.retentionDays, tool_retention_days: seen[key]!.toolRetentionDays });
   }
 });
 
@@ -86,14 +90,55 @@ test("preview and confirm both refuse when the budget cannot give each shard its
   expect(existsSync(w.configOf(A))).toBe(false); expect(existsSync(w.configOf(B))).toBe(false);
 });
 
-test("a relation failure on the last split target leaves earlier shards untouched", () => {
-  const w = world(), options = { diskShare: 0.05 };
-  const { split } = previewSplit(w.base, options);
-  expect(split).toHaveLength(2);
-  const last = split.at(-1)!;
-  writeFileSync(w.configOf(last.key), JSON.stringify({ tool_retention_days: 366 }));
-  expect(() => previewSplit(w.base, options)).toThrow(/amem capacity apply --split proposed invalid bounds.*must be at most/);
-  expect(existsSync(w.configOf(split[0]!.key))).toBe(false);
-  expect(() => applySplit(w.base, options)).toThrow("preview changed");
-  expect(existsSync(w.configOf(split[0]!.key))).toBe(false);
+/** Change the saved preview's targets, as an older release or a hand edit would leave them. */
+function editPreview(base: string, edit: (target: Record<string, unknown>, index: number) => void): void {
+  const file = join(base, "capacity-split.preview.json"), preview = JSON.parse(readFileSync(file, "utf8")) as { split: { target: Record<string, unknown> }[] };
+  preview.split.forEach((row, index) => edit(row.target, index));
+  writeFileSync(file, JSON.stringify(preview));
+}
+
+test("#1114 AC3: a split preview saved without tool windows is refused with every shard file unchanged", () => {
+  const w = world();
+  writeFileSync(w.configOf(A), JSON.stringify({ cap_mb: 9, retention_days: 60 }));
+  previewSplit(w.base, { diskShare: 0.05 });
+  editPreview(w.base, target => { delete target.toolRetentionDays; });
+  expect(() => applySplit(w.base, { diskShare: 0.05 })).toThrow(/older amem saved it.*amem capacity apply --split/);
+  expect(readFileSync(w.configOf(A), "utf8")).toBe(JSON.stringify({ cap_mb: 9, retention_days: 60 }));
+  expect(existsSync(w.configOf(B))).toBe(false);
+});
+
+test("#1114 AC6: a target below the authored floor on the last shard leaves earlier shards untouched", () => {
+  const w = world();
+  expect(previewSplit(w.base, { diskShare: 0.05 }).split).toHaveLength(2);
+  editPreview(w.base, (target, index) => { if (index === 1) target.retentionDays = 36; });
+  expect(() => applySplit(w.base, { diskShare: 0.05 })).toThrow(/amem capacity apply --split proposed invalid bounds.*must be at least/);
+  expect(existsSync(w.configOf(A))).toBe(false); expect(existsSync(w.configOf(B))).toBe(false);
+});
+
+test("#1114: a write that fails after the first shard names the shards already written", () => {
+  const w = world();
+  previewSplit(w.base, { diskShare: 0.05 });
+  mkdirSync(w.configOf(B));   // a directory cannot be replaced by the renamed config file
+  expect(() => applySplit(w.base, { diskShare: 0.05 })).toThrow(new RegExp(`could not write ${B}.*already written: ${A}`));
+  expect(existsSync(w.configOf(A))).toBe(true);
+});
+
+test("#1114: with candidate age 60 and grace 7 a split previews and applies at the 67-day floor", () => {
+  const w = world();
+  writeFileSync(join(w.base, "settings.json"), JSON.stringify({ "candidates.age_days": 60, "candidates.shown_grace_days": 7, "capture.retention_days": 67 }));
+  previewSplit(w.base, { diskShare: 0.05 });
+  for (const row of applySplit(w.base, { diskShare: 0.05 }).written) expect(row.retention_days).toBeGreaterThanOrEqual(67);
+  expect(readCaptureConfigFile(w.configOf(A)).retentionDays).toBeGreaterThanOrEqual(67);
+});
+
+test("#1114 AC3: a shard with only 20-day-old tool rows keeps them through a split and gc", () => {
+  const w = world(), at = new Date(Date.now() - 20 * 24 * HOUR).toISOString(), project = "github.com/o/quiet";
+  writeFileSync(join(w.base, "capture-config.json"), JSON.stringify({ retention_days: 365 }));
+  const store = new CaptureStore({ home: w.dir, project });
+  store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: "old tool row", at }); store.close();
+  previewSplit(w.base, { diskShare: 0.05 }); applySplit(w.base, { diskShare: 0.05 });
+  expect(readToolRetentionFile(w.configOf(project))).toBeGreaterThanOrEqual(34);
+  runGc(w.base, { dryRun: false });
+  const after = new CaptureStore({ home: w.dir, project });
+  try { expect(after.rows()).toHaveLength(1); } finally { after.close(); }
 });

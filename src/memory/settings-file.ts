@@ -214,7 +214,7 @@ export function authoredFloorDays(settings: CaptureSettings): number {
 export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
   "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
   "candidates.due_days": CANDIDATE_DUE_MS / DAY,
-  "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
+  "capacity.retention_ceiling_days": 45, "capacity.split_retention_floor_days": 37,
   "recall.default_limit": 20,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */

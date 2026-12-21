@@ -13,7 +13,7 @@ import { PURGE_INTENT_FILE } from "../src/memory/purge-intent.ts";
 import { collectRetiredIndexes, planRetiredIndexes, retiredIndexEligible } from "../src/memory/retired-indexes.ts";
 import { gcText } from "../src/memory/gc-text.ts";
 import { planGc, runGc } from "../src/memory/gc.ts";
-import { writeToolRetentionFile } from "../src/memory/capture-windows.ts";
+import { writeToolRetentionFile } from "./tool-window-fixture.ts";
 import { usageReport, usageText } from "../src/memory/usage.ts";
 import { WorkListStore } from "../src/memory/work-lists.ts";
 import { runCli } from "../src/cli.ts";

@@ -116,7 +116,7 @@ test("relations: refused, never clamped (R3)", () => {
   settings(base, { "candidates.age_days": 40 });
   expect(refusal(() => loadSettings(base)).message).toContain("(47)");
   settings(base, { "capacity.retention_ceiling_days": 20 });
-  expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (30)");
+  expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (37)");
   settings(base, { "hook.handler_ms": 70 });
   expect(refusal(() => loadSettings(base)).message).toContain("must fit inside hook.handler_ms (70)");
   settings(base, { "hook.handler_ms": 75 });

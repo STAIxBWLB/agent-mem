@@ -7,7 +7,8 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { CAPTURE_DEFAULT_RETENTION_DAYS, CaptureStore, writeCaptureConfigFile, readCaptureConfigFile } from "../src/memory/capture.ts";
-import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, shardWindowDays, CAPTURE_MAX_WINDOW_DAYS, writeToolRetentionFile } from "../src/memory/capture-windows.ts";
+import { CAPTURE_AUTHORED_FLOOR_DAYS, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, readToolRetentionFile, shardWindowDays, CAPTURE_MAX_WINDOW_DAYS } from "../src/memory/capture-windows.ts";
+import { writeToolRetentionFile } from "./tool-window-fixture.ts";
 import { captureAgeOut } from "../src/memory/capture-age-out.ts";
 import { planGc, runGc, type GcResult } from "../src/memory/gc.ts";
 import { gcText } from "../src/memory/gc-text.ts";
@@ -219,7 +220,7 @@ test("a legacy retention_days-only capture-config.json reached by symlink keeps 
   expect(store.evict().expired).toBe(0);
 });
 
-test("AC4: capacity apply --confirm keeps tool_retention_days exactly as found, on a file with both keys and on a retention_days-only file", async () => {
+test("#1114: capacity apply --confirm writes both windows together, on a file with both keys and on a retention_days-only file", async () => {
   const dir = home(), base = join(dir, "memory"), file = join(base, "capture-config.json");
   seed(dir, [{ event: "PostToolUse", daysAgo: 1 }]);
   process.env.AMEM_HOME = base; cleanup.push(() => { delete process.env.AMEM_HOME; });
@@ -230,7 +231,7 @@ test("AC4: capacity apply --confirm keeps tool_retention_days exactly as found, 
     await runCli(["capacity", "apply", "--cap-mb", "64", "--retention-days", "50", "--confirm", "--json"], context);
     const written = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
     expect(written).toMatchObject({ cap_mb: 64, retention_days: 50 });
-    expect(written.tool_retention_days).toBe((start as Record<string, unknown>).tool_retention_days);
+    expect(written.tool_retention_days).toBe(14);   // the proposal, not the stored 21 and not the single 60-day window
   }
 });
 
@@ -301,12 +302,14 @@ test("the SessionStart cache and CaptureStore resolve the same floored windows t
   expect(brief).not.toContain("CAPTURE_AUTHORED_FLOOR_DAYS");   // no copied clamp
 });
 
-test("writers keep a sub-37 retention_days as found (write-time validation is #1114); readers clamp it in a two-window config", () => {
+test("#1114: writing a sub-37 retention_days into a two-window file is refused; a cap-only write keeps a stored one, and readers clamp it", () => {
   const dir = home(), file = join(dir, "memory", "capture-config.json");
   mkdirSync(join(dir, "memory"), { recursive: true });
   writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 45, tool_retention_days: 14 }) + "\n");
-  writeCaptureConfigFile(file, { retentionDays: 20 });
-  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 512, retention_days: 20, tool_retention_days: 14 });
+  const before = readFileSync(file, "utf8");
+  expect(() => writeCaptureConfigFile(file, { retentionDays: 20 })).toThrow(/37-day authored floor.*amem capacity apply/);
+  expect(readFileSync(file, "utf8")).toBe(before);
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 20, tool_retention_days: 14 }) + "\n");
   writeCaptureConfigFile(file, { capMb: 64 });   // a cap-only write on a sub-37 two-window file is accepted
   expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ cap_mb: 64, retention_days: 20, tool_retention_days: 14 });
   expect(shardWindowDays(join(dir, "memory", "x"), join(dir, "memory"))).toEqual({ tool: 14, authored: 37 });

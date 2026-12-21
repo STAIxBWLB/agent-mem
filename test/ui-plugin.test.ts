@@ -738,6 +738,26 @@ test("confirmed capacity apply and project forget write exactly what the preview
   expect((await provider.snapshot({ after: 0, panel: "review" })).projects).toEqual([]);
 });
 
+test("#1114 AC4: console capacity apply previews both windows, goes stale when only the tool window changes, and writes both", async () => {
+  const f = fixture(), provider = await open(f.family), file = join(f.base, "capture-config.json");
+  type Preview = { fingerprint: string; preview: string[] };
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 60, tool_retention_days: 30 }));
+  const first = await provider.action({ action: "capacity_apply" }) as unknown as Preview;
+  expect(first.preview).toContain("retention_days: 60 -> 45"); expect(first.preview).toContain("tool_retention_days: 30 -> 14");
+  const moved = JSON.stringify({ cap_mb: 512, retention_days: 60, tool_retention_days: 29 });
+  writeFileSync(file, moved);
+  const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as Preview & { ok: boolean };
+  expect(stale.ok).toBe(false); expect(readFileSync(file, "utf8")).toBe(moved);
+  let applied: unknown;
+  // The cap follows live free disk, so a preview can go stale between two calls.
+  for (let attempt = 0, token = stale.fingerprint; attempt < 5; attempt++) {
+    const result = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: token }) as unknown as Preview & { ok: boolean };
+    applied = result; if (result.ok) break; token = result.fingerprint;
+  }
+  expect(applied).toMatchObject({ ok: true });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ retention_days: 45, tool_retention_days: 14 });
+});
+
 test("console search returns exactly the amem_search set for the same query", async () => {
   const f = fixture(), provider = await open(f.family);
   const mcp = createMemoryMcp({ cwd: f.base, base: f.base, project: f.project });

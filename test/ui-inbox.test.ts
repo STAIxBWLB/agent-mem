@@ -194,6 +194,7 @@ test("a changed home capture config does not reuse old capacity advice inside it
   const current = computeInbox(base, memo);
   expect(current.capacity.captureConfig).not.toBe(memo.captureConfig);
   expect(current.items.some(value => value.title === "Old cached proposal")).toBe(false);
+  expect(current.items.find(value => value.id === "capacity:proposal")!.title).toContain("2 d (tool 2 d), proposed");   // #1114
 }, 20_000);
 
 test("inbox capacity memo keeps its existing five-minute bound across observation appends", () => {

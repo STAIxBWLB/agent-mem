@@ -113,8 +113,9 @@ export function computeInbox(base: string, previous?: CapacityMemo, beforeProjec
     let item: InboxItem | null = null;
     if (existsSync(base)) {
       const report = capacityReport({ memoryDir: base });
-      if (policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays)) {
-        item = { id: "capacity:proposal", group: "alert", kind: "capacity", title: oneLine(`Capture capacity: ${report.current.capMb} MB / ${report.current.retentionDays} d, proposed ${report.proposal.capMb} MB / ${report.proposal.retentionDays} d`),
+      if (policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays
+        || report.currentToolRetentionDays !== report.proposal.toolRetentionDays)) {
+        item = { id: "capacity:proposal", group: "alert", kind: "capacity", title: oneLine(`Capture capacity: ${report.current.capMb} MB / ${report.current.retentionDays} d (tool ${report.currentToolRetentionDays} d), proposed ${report.proposal.capMb} MB / ${report.proposal.retentionDays} d (tool ${report.proposal.toolRetentionDays} d)`),
           detail: oneLine(report.proposal.reason, 160), at: new Date().toISOString(), chip: { text: "proposal", tone: "warn" },
           verbs: [{ id: "capacity_apply", label: "Apply..." }], link: { panel: "capacity" } };
       }
