@@ -563,3 +563,20 @@ test("tool_retention_days counts only as a finite positive JSON number; true, a 
     } finally { store.close(); }
   }
 });
+
+test("a loop probe that fails after a full committed batch keeps that count; gc reports an unknown remainder, not a skip", () => {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 300 }, () => ({ event: "PostToolUse", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 1 }]);
+  const original = Database.prototype.query;
+  let probes = 0;
+  // Probe 1 gates the first 256-row batch; probe 2, before the next batch, runs after that batch committed and fails.
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (/^SELECT 1 FROM rows WHERE at < \? AND \(NOT .* LIMIT 1$/s.test(sql) && ++probes === 2) throw new Error("probe failed");
+    return original.call(this, sql);
+  } as typeof original;
+  let result: GcResult;
+  try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { Database.prototype.query = original; }
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
+  expect(gcText(result, { columns: 100 })).not.toContain("Cleanup completed.");
+});

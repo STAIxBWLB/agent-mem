@@ -803,7 +803,8 @@ export class CaptureStore {
     if (this.contended) return { rows: 0, more: false };
     const age = this.expiredPredicate();
     if (!age) return { rows: 0, more: false };
-    const rows = this.evictWhere(age.where, age.bindings, performance.now()).rows;
+    const drained = this.evictWhere(age.where, age.bindings, performance.now()), rows = drained.rows;
+    if (drained.failed) return { rows, more: true, unknown: true };
     // A bounded batch can stop with expired rows left; runGc then skips the cap trim so it never removes in-window rows.
     // The deletions above are committed; a failed probe keeps their count and reports the remainder as unknown (#1104 AC5).
     try { return { rows, more: this.db.query<unknown, (string | number)[]>(`SELECT 1 FROM rows WHERE ${age.where} LIMIT 1`).get(...age.bindings) !== null }; }
@@ -839,12 +840,19 @@ export class CaptureStore {
 
   /** Batches select and delete inside one BEGIN IMMEDIATE, so no batch acts on rows another writer already removed (#1104). */
   private evictWhere(where: string, bind: (string | number)[], start: number,
-    opts: { budget?: { batches: number }; offloadCapLoss?: boolean } = {}): { rows: number; bytes: number; exhausted: boolean } {
+    opts: { budget?: { batches: number }; offloadCapLoss?: boolean } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
     for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
       // A cheap probe keeps an empty range from opening a writer transaction; the batch itself is selected under the lock.
-      if (!this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind)) return { rows, bytes, exhausted: true };
+      let more: unknown;
+      try { more = this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind); }
+      catch (error) {
+        // #1104 AC5: after a committed batch, a failed probe keeps that batch's count; the caller reports the remainder as unknown.
+        if (rows === 0 || lockError(error)) throw error;
+        return { rows, bytes, exhausted: false, failed: true };
+      }
+      if (!more) return { rows, bytes, exhausted: true };
       const { bytes: removedBytes, briefThrough: removedThrough, deleted, selected } = this.db.transaction(() => {
         const old = this.db.query(`SELECT id, bytes, event FROM rows WHERE ${where} ORDER BY at, id LIMIT ?`).all(...bind, CAPTURE_EVICT_BATCH_ROWS) as { id: number; bytes: number; event: string }[];
         if (!old.length) return { bytes: 0, briefThrough: 0, deleted: 0, selected: 0 };

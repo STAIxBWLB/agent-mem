@@ -390,7 +390,11 @@ export const plugin = {
             preview: acting.length ? acting.map(s => `${s.key}: ${s.expiredRows} expired row(s)${s.trimRows ? `, ${s.trimRows} oldest remaining row(s) over the ${s.capMb} MB cap` : ""}`) : ["nothing to evict"],
             changes: acting.map(s => ({ op: "delete", target: `capture rows of ${s.key}`, note: [s.expiredRows ? `${s.expiredRows} expired` : "", s.trimRows ? `${s.trimRows} trimmed to fit ${s.capMb} MB` : ""].filter(Boolean).join(", ") })),
             ...(acting.some(s => s.trimRows) ? { warnings: ["Trimming removes the oldest capture rows left after age eviction, in whole batches of 256. One run may stop before the shard fits."] } : {}) });
-          return blocked ?? { ok: true, message: gcText(runGc(base)).split("\n").slice(0, 3).join("; ") };
+          if (blocked) return blocked;
+          // #1104 AC5: a remainder that could not be counted is a failure; the receipt keeps every project and the retry command.
+          const result = runGc(base), unknown = result.shards.filter(row => row.remainingUnknown);
+          if (unknown.length) return { ok: false, error: [...gcText(result).split("\n"), `next: amem gc --confirm (could not count the expired rows left in ${unknown.map(row => row.key).join(", ")})`].join("; ") };
+          return { ok: true, message: gcText(result).split("\n").slice(0, 3).join("; ") };
         }
         case "capacity_apply": {
           const report = capacityReport({ memoryDir: base });
