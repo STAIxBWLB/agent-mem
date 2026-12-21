@@ -848,8 +848,9 @@ export class CaptureStore {
       let more: unknown;
       try { more = this.db.query(`SELECT 1 FROM rows WHERE ${where} LIMIT 1`).get(...bind); }
       catch (error) {
-        // #1104 AC5: after a committed batch, a failed probe keeps that batch's count; the caller reports the remainder as unknown.
-        if (rows === 0 || lockError(error)) throw error;
+        // #1104 AC5: after a committed batch, a failed probe (SQLITE_BUSY/LOCKED included) keeps that batch's count; the caller
+        // reports the remainder as unknown. Before the first commit, every error keeps today's path (a lock error skips the shard).
+        if (rows === 0) throw error;
         return { rows, bytes, exhausted: false, failed: true };
       }
       if (!more) return { rows, bytes, exhausted: true };

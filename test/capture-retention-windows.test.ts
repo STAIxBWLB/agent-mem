@@ -580,3 +580,18 @@ test("a loop probe that fails after a full committed batch keeps that count; gc 
   expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
   expect(gcText(result, { columns: 100 })).not.toContain("Cleanup completed.");
 });
+
+test("a loop probe that fails with SQLITE_BUSY after a committed batch keeps the count and reports an unknown remainder", () => {
+  const dir = home();
+  seed(dir, [...Array.from({ length: 300 }, () => ({ event: "PostToolUse", daysAgo: 20 })), { event: "PostToolUse", daysAgo: 1 }]);
+  const original = Database.prototype.query;
+  let probes = 0;
+  Database.prototype.query = function (this: Database, sql: string) {
+    if (/^SELECT 1 FROM rows WHERE at < \? AND \(NOT .* LIMIT 1$/s.test(sql) && ++probes === 2) throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+    return original.call(this, sql);
+  } as typeof original;
+  let result: GcResult;
+  try { result = runGc(join(dir, "memory"), { dryRun: false, now: () => NOW }); } finally { Database.prototype.query = original; }
+  expect(result.skipped).toEqual([]);
+  expect(result.shards[0]).toMatchObject({ expired: 256, trimmed: 0, remainingUnknown: true });
+});
