@@ -53,6 +53,11 @@ export function readSyncState(home: string): SyncState {
   finally { if (fd !== undefined) try { closeSync(fd); } catch { /* nothing to close */ } }
 }
 
+/** Repeated failure, for doctor: three in a row, or the configured cap when it is lower, since the count never passes the cap. */
+export function syncFailingRepeatedly(state: SyncState, setting: SettingReader): boolean {
+  return state.failures >= Math.min(3, setting("sync.max_failures", MAX_FAILURES));
+}
+
 /** The wait after the last attempt: the plain interval after a success, 15 minutes doubling to a day after failures. */
 export function syncWaitMs(failures: number): number { return waitMs(failures, builtInSettings); }
 function waitMs(failures: number, setting: SettingReader): number {
