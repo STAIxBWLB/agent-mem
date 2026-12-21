@@ -5,8 +5,11 @@ import { processLiveness } from "./platform.ts";
 
 export interface Machine { id: string; label: string }
 
-/** Entries one temp-file sweep reads at most, so a directory full of stray names cannot make a capture write unbounded. */
+/** Temp-file candidates one sweep inspects, so a directory full of abandoned temp files cannot make a write unbounded. */
 const TEMP_SCAN_LIMIT = 64;
+/** Names one sweep reads at most, including unrelated entries (#1090). */
+// ponytail: Each write scans the same first 1024 names. Reaching later entries requires a cursor across sweeps.
+const TEMP_SCAN_ENTRIES = 1024;
 /** Past this age a temp file is not in flight, whatever pid it names: a reused pid can be a live, unrelated process. */
 const TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
@@ -15,7 +18,10 @@ export interface RetireTempFilesOptions {
   isLive?: (pid: number) => boolean;
   now?: number;
   maxAgeMs?: number;
+  /** Temp files one sweep inspects. */
   limit?: number;
+  /** Names one sweep reads, matching or not. */
+  entries?: number;
 }
 
 /**
@@ -32,8 +38,8 @@ export interface RetireTempFilesOptions {
  * capture, so a sweep on their found paths would sit inside `HANDLER_MS`.
  */
 export function retireAbandonedTempFiles(file: string, options: RetireTempFilesOptions = {}): number {
-  const limit = options.limit ?? TEMP_SCAN_LIMIT;
-  if (limit <= 0) return 0;
+  const limit = options.limit ?? TEMP_SCAN_LIMIT, entries = options.entries ?? TEMP_SCAN_ENTRIES;
+  if (limit <= 0 || entries <= 0) return 0;
   try { if (!lstatSync(file).isFile()) return 0; } catch { return 0; }
   const dir = dirname(file), now = options.now ?? Date.now(), maxAgeMs = options.maxAgeMs ?? TEMP_MAX_AGE_MS;
   const isLive = options.isLive ?? ((pid: number) => processLiveness(pid) !== "gone");
@@ -44,15 +50,16 @@ export function retireAbandonedTempFiles(file: string, options: RetireTempFilesO
   const temp = new RegExp(`^${basename(file).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.([0-9]+)\\.([0-9a-f]{8})\\.tmp$`);
   let handle: Dir;
   try { handle = opendirSync(dir); } catch { return 0; }
-  let retired = 0, seen = 0;
+  let retired = 0, read = 0, inspected = 0;
   try {
     for (;;) {
-      if (seen >= limit) break;
+      if (read >= entries || inspected >= limit) break;
       const entry = handle.readSync();
       if (!entry) break;
-      seen++;
+      read++;
       const match = temp.exec(entry.name);
       if (!match) continue;
+      inspected++;
       const path = join(dir, entry.name);
       let stat: Stats;
       try { stat = lstatSync(path); } catch { continue; }

@@ -169,3 +169,107 @@ try { process.stdout.write(JSON.stringify({ machine: machineId(base).id })); } f
   expect(readdirSync(base).filter(name => name.endsWith(".tmp"))).toEqual([]);
   expect(readdirSync(shardDir(base, PROJECT)).filter(name => name.endsWith(".tmp"))).toEqual([]);
 });
+
+/** A loader fault rewrites one writer's link anchor, so a real writer stops between its link and its unlink. */
+function faultLoader(root: string, target: RegExp, injected: string): string {
+  const file = join(root, `fault-${readdirSync(root).length}.ts`);
+  writeFileSync(file, `import { existsSync, readFileSync, writeFileSync } from "node:fs";
+(globalThis as any).__amemTempFault = (tmp: string) => { ${injected} };
+Bun.plugin({ name: "temp-writer-fault", setup(build) {
+  build.onLoad({ filter: ${target.toString()} }, ({ path }) => {
+    const anchor = "try { linkSync(tmp, file);";
+    const source = readFileSync(path, "utf8");
+    if (source.split(anchor).length !== 2) throw Error("temp writer fault anchor changed");
+    return { loader: "ts", contents: source.replace(anchor, anchor + " (globalThis as any).__amemTempFault?.(tmp);") };
+  });
+} });`);
+  return file;
+}
+function spawnWriter(root: string, name: string, body: string, loader: string, args: string[]) {
+  const script = join(root, name);
+  writeFileSync(script, body);
+  return Bun.spawn([process.execPath, "--preload", loader, script, ...args], { stdout: "pipe", stderr: "pipe" });
+}
+
+test("one write-side open retires a stale temp behind more than 64 names within the first 1024", async () => {
+  const base = join(scratch(), "memory"), file = join(base, "machine.json");
+  mkdirSync(base);
+  writeFileSync(file, JSON.stringify({ id: "d".repeat(16) }) + "\n");
+  writer(base).close();
+  const abandoned = residue(file, await gonePid()); writeFileSync(abandoned, "{}\n");
+  // Pad with unrelated names, then verify the actual readdir position before opening the writer.
+  const name = abandoned.slice(base.length + 1);
+  for (let index = 0; index < 1000 && readdirSync(base).indexOf(name) <= 64; index++) {
+    writeFileSync(join(base, `pad-${index}.json`), "x\n");
+  }
+  const position = readdirSync(base).indexOf(name);
+  expect(position).toBeGreaterThan(64);
+  expect(position).toBeLessThan(1024);
+  expect(retireAbandonedTempFiles(file, { entries: 2 })).toBe(0);
+  expect(existsSync(abandoned)).toBe(true);
+  writer(base).close();
+  expect(existsSync(abandoned)).toBe(false);
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ id: "d".repeat(16) });
+});
+
+test("a zero entry budget reads nothing, so the per-call read bound is its own option", () => {
+  const dir = join(scratch(), "memory"); mkdirSync(dir);
+  const file = join(dir, "machine.json"); writeFileSync(file, JSON.stringify({ id: "c".repeat(16) }) + "\n");
+  const abandoned = residue(file, 60); writeFileSync(abandoned, "{}\n");
+  expect(retireAbandonedTempFiles(file, { isLive: () => false, entries: 0 })).toBe(0);
+  expect(existsSync(abandoned)).toBe(true);
+  expect(retireAbandonedTempFiles(file, { isLive: () => false, entries: 1024 })).toBe(1);
+  expect(existsSync(abandoned)).toBe(false);
+});
+
+test("a real machineId writer killed between its link and its unlink leaves residue the next write retires", async () => {
+  const root = scratch(), base = join(root, "memory"), marker = join(root, "linked-machine-temp"), file = join(base, "machine.json");
+  const loader = faultLoader(root, /[/]machine\.ts$/, `writeFileSync(${JSON.stringify(marker)}, tmp); process.kill(process.pid, "SIGKILL");`);
+  const child = spawnWriter(root, "killed-machine-writer.ts", `import { machineId } from ${JSON.stringify(resolve(import.meta.dir, "../src/memory/machine.ts"))};
+process.stdout.write(JSON.stringify(machineId(process.argv[2]!)));`, loader, [base]);
+  const exit = await child.exited, errors = await new Response(child.stderr).text();
+  expect([exit === 0, child.signalCode, errors]).toEqual([false, "SIGKILL", ""]);
+  const abandoned = readFileSync(marker, "utf8"), canonical = readFileSync(file, "utf8");
+  expect([abandoned.startsWith(`${file}.${child.pid}.`), abandoned.endsWith(".tmp"), existsSync(abandoned)]).toEqual([true, true, true]);
+  writer(base);                                                              // the next write-side open sweeps it
+  expect(existsSync(abandoned)).toBe(false);
+  expect(readFileSync(file, "utf8")).toBe(canonical);
+  expect(machineId(base).id).toBe((JSON.parse(canonical) as { id: string }).id);
+});
+
+test("a real ensureShardDescriptor writer killed between its link and its unlink leaves residue the next write retires", async () => {
+  const root = scratch(), base = join(root, "memory"), marker = join(root, "linked-project-temp"), file = join(shardDir(base, PROJECT), "project.json");
+  const loader = faultLoader(root, /[/]shard\.ts$/, `writeFileSync(${JSON.stringify(marker)}, tmp); process.kill(process.pid, "SIGKILL");`);
+  const child = spawnWriter(root, "killed-shard-writer.ts", `import { ensureShardDescriptor } from ${JSON.stringify(resolve(import.meta.dir, "../src/memory/shard.ts"))};
+process.stdout.write(JSON.stringify(ensureShardDescriptor(process.argv[2]!, process.argv[3]!)));`, loader, [base, PROJECT]);
+  const exit = await child.exited, errors = await new Response(child.stderr).text();
+  expect([exit === 0, child.signalCode, errors]).toEqual([false, "SIGKILL", ""]);
+  const abandoned = readFileSync(marker, "utf8"), canonical = readFileSync(file, "utf8");
+  expect([abandoned.startsWith(`${file}.${child.pid}.`), existsSync(abandoned)]).toEqual([true, true]);
+  writer(base);
+  expect(existsSync(abandoned)).toBe(false);
+  expect(readFileSync(file, "utf8")).toBe(canonical);
+});
+
+test("a live writer's own temp file is never retired while its process runs", async () => {
+  const root = scratch(), base = join(root, "memory"), marker = join(root, "held-machine-temp"), release = join(root, "release-writer"), file = join(base, "machine.json");
+  const held = `writeFileSync(${JSON.stringify(marker)}, tmp); const end = Date.now() + 5000;
+while (!existsSync(${JSON.stringify(release)}) && Date.now() < end) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+if (!existsSync(${JSON.stringify(release)})) throw Error("release absent");`;
+  const loader = faultLoader(root, /[/]machine\.ts$/, held);
+  const child = spawnWriter(root, "held-machine-writer.ts", `import { machineId } from ${JSON.stringify(resolve(import.meta.dir, "../src/memory/machine.ts"))};
+process.stdout.write(JSON.stringify(machineId(process.argv[2]!)));`, loader, [base]);
+  try {
+    const until = Date.now() + 3000;
+    while (!existsSync(marker) && Date.now() < until) await Bun.sleep(5);
+    expect(existsSync(marker), "the writer reached its link").toBe(true);
+    const temporary = readFileSync(marker, "utf8"), canonical = readFileSync(file, "utf8");
+    writer(base);                                                            // the sweep runs while that writer lives
+    expect([temporary, existsSync(temporary)]).toEqual([temporary, true]);
+    expect(readFileSync(file, "utf8")).toBe(canonical);
+    writeFileSync(release, "go");
+    expect(await child.exited).toBe(0);
+    expect(existsSync(temporary)).toBe(false);                               // its own finally removes it after the release
+    expect(readFileSync(file, "utf8")).toBe(canonical);
+  } finally { try { child.kill("SIGKILL"); } catch { /* already exited */ } await child.exited; }
+});

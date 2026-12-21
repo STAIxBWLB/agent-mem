@@ -15,6 +15,8 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Fixed
 
+- One write-side sweep for `machine.json` or shard `project.json` temp files reads up to 1024 names and counts only exact temp names of the record toward its 64-candidate bound. A temp file listed after the 1024th name remains outside the scan. Refs #1090.
+
 - `amem usage` and `amem projects` no longer stop at a local shard outside the activated sync placement inventory. The affected entry keeps its capture and disk facts and reports unavailable curated counts with a bounded reason (`placement-local-key` or `placement-curated-unadmitted`). The `usage` curated total becomes `null` and `incompleteCurated` names the affected keys. Selector damage, unverified shards and every other refusal still fail the command, and nothing is admitted or written. Refs #1098.
 
 ## 0.64.1
