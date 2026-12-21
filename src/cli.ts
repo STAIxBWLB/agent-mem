@@ -1,4 +1,5 @@
 import { currentSuccessorBinding } from "./memory/purge-rebind.ts";
+import { settingsReport, settingsReportText, settingsRepoRoot } from "./memory/settings.ts";
 import { remotePurgeRefusalForMarkedSession } from "./memory/purge-remote-refusal.ts";
 import { markedLocalPurgeWriterRefusal } from "./memory/purge-writer-refusal.ts";
 import { parseRecordLines } from "./hook-record.ts";
@@ -1946,6 +1947,12 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const receipt = administrative(await replay.applyHookSpoolReplay({ base: memoryHome(), plan, confirmUnverifiable: options["--confirm-unverifiable"] === true }));
     return options["--json"] === true ? JSON.stringify(receipt, null, 2)
       : `replayed ${receipt.applied} (${receipt.spooled} via the capture spool), retired ${receipt.retired}, retained ${receipt.retained}, ${receipt.absent} absent (completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it); ${receipt.outcomes.filter(o => o.outcome === "skipped").length} skipped by the plan`;
+  }
+  if (sub === "config") {
+    // #1129 T1: read-only; resolves every registry key the way readers will (repository narrowing from the current directory).
+    const cwd = context.cwd ?? process.cwd(), repoRoot = settingsRepoRoot(cwd);
+    const report = settingsReport({ base: memoryHome(), ...(repoRoot === undefined ? {} : { repoRoot }) });
+    return options["--json"] === true ? JSON.stringify(report, null, 2) : settingsReportText(report);
   }
   if (sub === "capacity") {
     const share = options["--disk-share"];

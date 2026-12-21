@@ -11,13 +11,13 @@ export interface SearchScoreDetails extends ScoreFactors { source: "curated" | "
 type ScoreExpr = { op: "rank" | "tier" | "age" } | { op: "constant"; value: number }
   | { op: "negative" | "reciprocal"; value: ScoreExpr }
   | { op: "add" | "multiply" | "max"; left: ScoreExpr; right: ScoreExpr };
-const MONTH_DAYS = 30;
+export const MONTH_DAYS = 30;
 const TIER_WEIGHTS: Readonly<Record<string, number>> = { long: 1, capture: 0.5 };
 const DEFAULT_TIER_WEIGHT = 0.9;
 // ponytail: fixed 1.25x conversation and 1.5x Record weights, not a learned relevance model.
 // Raise it only with fresh S/M no-loss and private-capture evidence; curated tier factors stay unchanged.
 export const CAPTURE_CONVERSATION_WEIGHT = 1.25;
-const CAPTURE_RECORD_WEIGHT = 1.5;
+export const CAPTURE_RECORD_WEIGHT = 1.5;
 const CONVERSATIONAL_CAPTURE_EVENTS = ["Stop", "UserPromptSubmit", "Title", "Recap", "Compact"] as const;
 export function captureEventWeight(event: string): number {
   if (event === "Record") return CAPTURE_RECORD_WEIGHT;

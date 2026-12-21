@@ -75,7 +75,7 @@ export interface DoctorOptions {
   /** Test seam: called with the scratch directory right after it is made, before anything else runs. The CLI never sets it. */
   afterScratch?: (dir: string) => void;
 }
-const SESSION_COVERAGE_DAYS = 30;
+export const SESSION_COVERAGE_DAYS = 30;
 type SessionSourceCoverage = { source: NoteEntry["source"]; total: number; withSession: number; share: number };
 type SessionCoverage = { since: string; windowDays: number } & (
   { status: "ok"; bySource: SessionSourceCoverage[] } | { status: "unavailable"; reason: string }
@@ -701,7 +701,7 @@ const tick = (): Promise<void> => new Promise(resolve => setTimeout(resolve, 0))
 
 /** `amem-doctor-<pid>-<random>`: the owner's pid is in the name so a later run can tell a leftover from a live run. */
 const SCRATCH = /^amem-doctor-(\d+)-[A-Za-z0-9]{6}$/, OLD_SCRATCH = /^amem-doctor-[A-Za-z0-9]{6}$/;
-const OLD_SCRATCH_AGE_MS = 24 * 3600_000;
+export const OLD_SCRATCH_AGE_MS = 24 * 3600_000;
 
 /**
  * Remove scratch directories an earlier doctor left behind (it was killed by something no handler sees, or by a version that had none). A directory goes only when it is a plain

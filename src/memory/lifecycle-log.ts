@@ -13,7 +13,7 @@ export type LifecycleState = "active" | "archived" | "forgotten";
 export type LifecycleKind = "archive" | "unarchive" | "forget";
 export interface LifecycleOp { schema: typeof SHARD_SCHEMA; op: LifecycleKind; at: string; machine: string; key: string; actor: string }
 
-const MAX_LOG_BYTES = 8 * 1024 * 1024;
+export const MAX_LOG_BYTES = 8 * 1024 * 1024;
 const KINDS: readonly string[] = ["archive", "unarchive", "forget"];
 
 export function lifecyclePath(base: string): string {

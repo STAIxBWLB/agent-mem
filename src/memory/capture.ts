@@ -101,7 +101,7 @@ const DRAINING = "spool.jsonl.draining";
 const SPOOL_DIR = "spool";
 const SPOOL_MAX_FILES = 32;
 const SPOOL_MAX_BYTES = 256 * 1024;
-const SPOOL_MAX_MS = 25;
+export const SPOOL_MAX_MS = 25;
 const segmentName = /^spool-[0-9a-f-]+\.jsonl(?:\.offset-(\d+)(-skip)?)?(?:\.draining-[0-9a-f]+)?$/;
 const summarySegment = /^spool-[0-9a-f]{13}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{24}-01-([0-9a-f]{64})\.jsonl$/;
 const isDigest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);

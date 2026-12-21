@@ -1,0 +1,144 @@
+/**
+ * #1129 R1: the one table of operator settings. Every built-in default is imported from the constant that the reader uses
+ * today, never copied, so a registry default cannot drift from behavior. Family tasks wire readers to the resolver
+ * (`settings.ts`); they add keys here only when their plan says why.
+ */
+import { DEFAULT_LEASE_MS, DEFAULT_TTL_MS, UNSETTLED_MS, MAX_TEXT, MAX_TITLE, MAX_TARGETS } from "./store.ts";
+import { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, CAPTURE_MAX_WINDOW_DAYS } from "./capture-windows.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, CAPTURE_BUSY_TIMEOUT_MS, CAPTURE_EVICT_MAX_MS, SPOOL_MAX_MS } from "./capture.ts";
+import { CANDIDATE_AGE_MS, CANDIDATE_DUE_MS } from "./candidate-pending.ts";
+import { CANDIDATE_RETENTION, COUNTER_RETENTION, CANDIDATE_DB_BUSY_TIMEOUT_MS } from "./candidates.ts";
+import { DECAY_DEFAULT_DAYS } from "./decay-review.ts";
+import { RECORD_VARIANTS_MAX_BYTES, RECORD_VARIANTS_DAYS } from "./record-variant-log.ts";
+import { METRICS_MAX_BYTES } from "./metrics.ts";
+import { MAX_LOG_BYTES } from "./lifecycle-log.ts";
+import { EMPTY_SHARD_IDLE_MS, RETIRED_GRACE_MS } from "./empty-shards.ts";
+import { OLD_SCRATCH_AGE_MS, CAPTURE_STALE_MS, SYNC_STALE_MS, SESSION_COVERAGE_DAYS } from "./doctor.ts";
+import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity.ts";
+import { SYNC_INTERVAL_MS, SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, MAX_FAILURES, SYNC_IF_DUE_DEADLINE_MS } from "./sync-cadence.ts";
+import { CAPTURE_CONVERSATION_WEIGHT, CAPTURE_RECORD_WEIGHT, MONTH_DAYS } from "./search-score.ts";
+import { EXTERNAL_IMPORT_LIMITS } from "./external-import.ts";
+import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS } from "./capture-input.ts";
+import { READ_BUDGET_MS } from "./read-deadline.ts";
+import { MUTATION_BUSY_TIMEOUT_MS } from "./mutation.ts";
+import { MAX_CONFIG_BYTES } from "./config.ts";
+import { HOOK_CONTEXT_BYTES, HOOK_INPUT_BYTES, HOOK_OUTPUT_BYTES } from "../hook-contract.ts";
+import { HANDLER_MS } from "../hooks.ts";
+
+export type SettingScope = "machine" | "repository-narrow" | "store-wide";
+export type SettingGroup = "A" | "B";
+export type SettingUnit = "days" | "ms" | "mb" | "bytes" | "count" | "ratio" | "weight";
+
+export interface SettingDef {
+  readonly key: string;
+  readonly family: string;
+  readonly unit: SettingUnit;
+  /** Whole numbers only. */
+  readonly integer: boolean;
+  readonly min: number;
+  readonly max: number;
+  readonly default: number;
+  readonly scope: SettingScope;
+  /** A: configurable within [min, max]. B: configurable downward only; max is the built-in. */
+  readonly group: SettingGroup;
+  /** The constants this key replaces, as `module:SYMBOL`; settings-coverage.test.ts fails on reads outside the resolver. */
+  readonly constants: readonly string[];
+}
+
+const DAY = 86_400_000, HOUR = 3_600_000, MINUTE = 60_000, MIB = 1_048_576;
+const YEARS_10 = 3650;
+
+const a = (key: string, family: string, unit: SettingUnit, def: number, min: number, max: number, constants: readonly string[], extra: Partial<SettingDef> = {}): SettingDef =>
+  ({ key, family, unit, integer: unit !== "ratio" && unit !== "weight", min, max, default: def, scope: "machine", group: "A", constants, ...extra });
+/** Group B: the built-in is the ceiling (#1129 B). */
+const b = (key: string, family: string, unit: SettingUnit, def: number, constants: readonly string[], scope: SettingScope = "machine"): SettingDef =>
+  ({ key, family, unit, integer: true, min: 1, max: def, default: def, scope, group: "B", constants });
+
+export const SETTINGS: readonly SettingDef[] = [
+  // Note lifecycle. TTL and UNSETTLED stay fixed (D2 fallback, #806): see GROUP_C.
+  a("goal.lease_ms", "note-lifecycle", "ms", DEFAULT_LEASE_MS, MINUTE, 7 * DAY, ["store.ts:DEFAULT_LEASE_MS"]),
+  // Capture windows (#1104). Precedence: shard config.json > home capture-config.json > amem.config.json capture.* > settings file.
+  a("capture.tool_retention_days", "capture-windows", "days", CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, 1, YEARS_10, ["capture-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS"]),
+  a("capture.retention_days", "capture-windows", "days", CAPTURE_DEFAULT_RETENTION_DAYS, 1, YEARS_10,
+    ["capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS", "capture-windows.ts:CAPTURE_SHORT_TERM_AUTHORED_DAYS"]),
+  a("capture.cap_mb", "capture-windows", "mb", CAPTURE_DEFAULT_CAP_MB, 1, 1_048_576, ["capture.ts:CAPTURE_DEFAULT_CAP_MB"]),
+  // Candidates and review (D3, D4).
+  a("candidates.age_days", "candidates", "days", CANDIDATE_AGE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_AGE_MS"]),
+  a("candidates.due_days", "candidates", "days", CANDIDATE_DUE_MS / DAY, 1, YEARS_10, ["candidate-pending.ts:CANDIDATE_DUE_MS"]),
+  a("candidates.retention_count", "candidates", "count", CANDIDATE_RETENTION.count, 1, 100_000, ["candidates.ts:CANDIDATE_RETENTION"]),
+  a("candidates.retention_days", "candidates", "days", CANDIDATE_RETENTION.ageMs / DAY, 1, YEARS_10, ["candidates.ts:CANDIDATE_RETENTION"]),
+  a("counters.retention_count", "candidates", "count", COUNTER_RETENTION.count, 1, 1_000_000, ["candidates.ts:COUNTER_RETENTION"]),
+  a("counters.retention_days", "candidates", "days", COUNTER_RETENTION.ageMs / DAY, 1, YEARS_10, ["candidates.ts:COUNTER_RETENTION"]),
+  a("decay.days", "candidates", "days", DECAY_DEFAULT_DAYS, 1, YEARS_10, ["decay-review.ts:DECAY_DEFAULT_DAYS"]),
+  // Logs and journals.
+  a("record_variants.max_bytes", "logs", "bytes", RECORD_VARIANTS_MAX_BYTES, 64 * 1024, 1024 * MIB, ["record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES"]),
+  a("record_variants.days", "logs", "days", RECORD_VARIANTS_DAYS, 1, YEARS_10, ["record-variant-log.ts:RECORD_VARIANTS_DAYS"]),
+  a("metrics.max_bytes", "logs", "bytes", METRICS_MAX_BYTES, 16 * 1024, 64 * MIB, ["metrics.ts:METRICS_MAX_BYTES"]),
+  a("lifecycle_log.max_bytes", "logs", "bytes", MAX_LOG_BYTES, 64 * 1024, 1024 * MIB, ["lifecycle-log.ts:MAX_LOG_BYTES"]),
+  // Housekeeping.
+  a("empty_shards.idle_ms", "housekeeping", "ms", EMPTY_SHARD_IDLE_MS, MINUTE, 365 * DAY, ["empty-shards.ts:EMPTY_SHARD_IDLE_MS"]),
+  a("empty_shards.retired_grace_ms", "housekeeping", "ms", RETIRED_GRACE_MS, MINUTE, 7 * DAY, ["empty-shards.ts:RETIRED_GRACE_MS"]),
+  a("doctor.old_scratch_age_ms", "housekeeping", "ms", OLD_SCRATCH_AGE_MS, HOUR, 365 * DAY, ["doctor.ts:OLD_SCRATCH_AGE_MS"]),
+  // Capacity advisor (#1114 owns the ceiling rework; only its configurability is required here).
+  a("capacity.activity_half_life_days", "capacity", "days", ACTIVITY_HALF_LIFE_DAYS, 1, YEARS_10, ["capacity.ts:ACTIVITY_HALF_LIFE_DAYS"]),
+  a("capacity.activity_floor", "capacity", "ratio", ACTIVITY_FLOOR, 0, 1, ["capacity.ts:ACTIVITY_FLOOR"]),
+  a("capacity.split_horizon_days", "capacity", "days", SPLIT_HORIZON_DAYS, 1, YEARS_10, ["capacity.ts:SPLIT_HORIZON_DAYS"]),
+  a("capacity.growth_days", "capacity", "days", GROWTH_DAYS, 1, 365, ["capacity.ts:GROWTH_DAYS"]),
+  a("capacity.project_days", "capacity", "days", PROJECT_DAYS, 1, YEARS_10, ["capacity.ts:PROJECT_DAYS"]),
+  a("capacity.retention_ceiling_days", "capacity", "days", RETENTION_CEILING_DAYS, 1, YEARS_10, ["capacity.ts:RETENTION_CEILING_DAYS"]),
+  a("capacity.split_retention_floor_days", "capacity", "days", SPLIT_RETENTION_FLOOR_DAYS, 1, YEARS_10, ["capacity.ts:SPLIT_RETENTION_FLOOR_DAYS"]),
+  // Sync cadence.
+  a("sync.interval_ms", "sync", "ms", SYNC_INTERVAL_MS, MINUTE, 7 * DAY, ["sync-cadence.ts:SYNC_INTERVAL_MS"]),
+  a("sync.backoff_base_ms", "sync", "ms", SYNC_BACKOFF_BASE_MS, MINUTE, DAY, ["sync-cadence.ts:SYNC_BACKOFF_BASE_MS"]),
+  a("sync.backoff_cap_ms", "sync", "ms", SYNC_BACKOFF_CAP_MS, MINUTE, 30 * DAY, ["sync-cadence.ts:SYNC_BACKOFF_CAP_MS"]),
+  a("sync.max_failures", "sync", "count", MAX_FAILURES, 1, 1000, ["sync-cadence.ts:MAX_FAILURES"]),
+  a("sync.if_due_deadline_ms", "sync", "ms", SYNC_IF_DUE_DEADLINE_MS, 1000, 10 * MINUTE, ["sync-cadence.ts:SYNC_IF_DUE_DEADLINE_MS"]),
+  // Doctor thresholds.
+  a("doctor.capture_stale_ms", "doctor", "ms", CAPTURE_STALE_MS, HOUR, 365 * DAY, ["doctor.ts:CAPTURE_STALE_MS"]),
+  a("doctor.sync_stale_ms", "doctor", "ms", SYNC_STALE_MS, HOUR, 365 * DAY, ["doctor.ts:SYNC_STALE_MS"]),
+  a("doctor.session_coverage_days", "doctor", "days", SESSION_COVERAGE_DAYS, 1, 365, ["doctor.ts:SESSION_COVERAGE_DAYS"]),
+  // Search ranking (D5): validated bounds, built-in weights unchanged.
+  a("ranking.conversation_weight", "ranking", "weight", CAPTURE_CONVERSATION_WEIGHT, 0.1, 10, ["search-score.ts:CAPTURE_CONVERSATION_WEIGHT"]),
+  a("ranking.record_weight", "ranking", "weight", CAPTURE_RECORD_WEIGHT, 0.1, 10, ["search-score.ts:CAPTURE_RECORD_WEIGHT"]),
+  a("ranking.month_days", "ranking", "days", MONTH_DAYS, 1, 365, ["search-score.ts:MONTH_DAYS"]),
+  // Import and ingest.
+  a("import.max_files", "import", "count", EXTERNAL_IMPORT_LIMITS.maxFiles, 1, 100_000, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_depth", "import", "count", EXTERNAL_IMPORT_LIMITS.maxDepth, 1, 64, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_file_bytes", "import", "bytes", EXTERNAL_IMPORT_LIMITS.maxFileBytes, 1024, 64 * MIB, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
+  a("import.max_candidates_per_run", "import", "count", EXTERNAL_IMPORT_LIMITS.maxCandidatesPerRun, 1, 10_000, ["external-import.ts:EXTERNAL_IMPORT_LIMITS"]),
+  // Group B: downward only.
+  b("capture.max_excerpt", "capture-limits", "bytes", CAPTURE_MAX_EXCERPT, ["capture-input.ts:CAPTURE_MAX_EXCERPT"], "repository-narrow"),
+  b("capture.max_paths", "capture-limits", "count", CAPTURE_MAX_PATHS, ["capture-input.ts:CAPTURE_MAX_PATHS"], "repository-narrow"),
+  b("hook.context_bytes", "capture-limits", "bytes", HOOK_CONTEXT_BYTES, ["hook-contract.ts:HOOK_CONTEXT_BYTES"], "repository-narrow"),
+  b("hook.handler_ms", "hook-budgets", "ms", HANDLER_MS, ["hooks.ts:HANDLER_MS"]),
+  b("capture.busy_timeout_ms", "hook-budgets", "ms", CAPTURE_BUSY_TIMEOUT_MS, ["capture.ts:CAPTURE_BUSY_TIMEOUT_MS"]),
+  b("capture.evict_max_ms", "hook-budgets", "ms", CAPTURE_EVICT_MAX_MS, ["capture.ts:CAPTURE_EVICT_MAX_MS"]),
+  b("capture.spool_drain_ms", "hook-budgets", "ms", SPOOL_MAX_MS, ["capture.ts:SPOOL_MAX_MS"]),
+  b("read.budget_ms", "hook-budgets", "ms", READ_BUDGET_MS, ["read-deadline.ts:READ_BUDGET_MS"]),
+  b("sqlite.busy_timeout_ms", "sqlite", "ms", MUTATION_BUSY_TIMEOUT_MS, ["mutation.ts:MUTATION_BUSY_TIMEOUT_MS"]),
+  b("candidates.busy_timeout_ms", "sqlite", "ms", CANDIDATE_DB_BUSY_TIMEOUT_MS, ["candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS"]),
+];
+
+/** The R2 hook budget (#13): hook time budgets must fit inside it. */
+export const HOOK_BUDGET_MS = 150;
+
+export interface FixedValue { readonly name: string; readonly value: number | string; readonly reason: string }
+
+/** Group C (D6) and the D2 fallback: named, documented, not configurable. */
+export const GROUP_C: readonly FixedValue[] = [
+  { name: "note.ttl_ms", value: DEFAULT_TTL_MS, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
+  { name: "note.unsettled_ms", value: UNSETTLED_MS, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },
+  { name: "note.max_text", value: MAX_TEXT, reason: "rows are synced; a larger local limit writes rows other readers refuse" },
+  { name: "note.max_title", value: MAX_TITLE, reason: "rows are synced; a larger local limit writes rows other readers refuse" },
+  { name: "note.max_targets", value: MAX_TARGETS, reason: "rows are synced; a larger local limit writes rows other readers refuse" },
+  { name: "capture.max_window_days", value: CAPTURE_MAX_WINDOW_DAYS, reason: "format bound for capture windows" },
+  { name: "config.max_bytes", value: MAX_CONFIG_BYTES, reason: "input-safety cap at a trust boundary" },
+  { name: "hook.input_bytes", value: HOOK_INPUT_BYTES, reason: "hook protocol bound" },
+  { name: "hook.output_bytes", value: HOOK_OUTPUT_BYTES, reason: "hook protocol bound" },
+  { name: "mcp.live_search_rss_mb", value: LIVE_MCP_SEARCH_RSS_MB, reason: "measured acceptance value (#565), not a preference" },
+  { name: "hook.budget_ms", value: HOOK_BUDGET_MS, reason: "R2 hook budget (#13); group B budgets must fit inside it" },
+];
+
+export type SettingKey = (typeof SETTINGS)[number]["key"];
+const byKey = new Map(SETTINGS.map(def => [def.key, def]));
+export function settingDef(key: string): SettingDef | undefined { return byKey.get(key); }

@@ -328,6 +328,10 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     options: { ...json("the prune plan or receipt"), "--cutoff": date("Canonical UTC expiry cutoff"), "--dry-run": flag("Print a local sealed plan without writes"),
       "--user": flag("Select the user shard after a curated split", "Default: the current project."),
       "--apply": flag("Apply the exact local plan"), "--plan": path("Sealed local plan JSON file") } },
+  config: { group: "maintenance", description: "Show operator settings with their source and range", defaultCommand: "show", commands: {
+    show: { description: "List every setting with its effective value, source, range and scope", details: "Read-only. Fixed values are listed with their reason.",
+      examples: ["amem config show", "amem config show --json"], options: json("the settings report") },
+  } },
   capacity: { group: "maintenance", description: "Report capture use and propose capture bounds", examples: ["amem capacity", "amem capacity --disk-share 0.05"],
     options: { ...json("the capacity report"), "--disk-share": number("Disk-share bound for the proposal (default 0.02)") }, commands: {
       apply: { description: "Write the proposed capture bounds", details: "To the home capture config, or with --split each shard's share of the global budget.",
