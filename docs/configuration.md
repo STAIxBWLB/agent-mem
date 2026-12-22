@@ -96,10 +96,10 @@ These settings can only lower the built-in value, which is also the largest allo
 | `capture.max_paths` | 32 | Stored paths of a capture row. A repository can lower it. |
 | `hook.context_bytes` | 1200 | Bytes of context a hook adds, and of the recap it shows. A repository can lower it. |
 | `hook.handler_ms` | 140 | Time one hook may take. It must be at least the three `capture` times below added together. |
-| `capture.busy_timeout_ms` | 25 | Wait for a capture database lock before the row goes to the spool, and for a shard that `amem gc --empty-shards` checks |
+| `capture.busy_timeout_ms` | 25 | Wait for a capture database lock before the row goes to the spool, and for a shard that `amem gc --empty-shards` checks. MCP reads of capture rows use it too, see below. |
 | `capture.evict_max_ms` | 25 | Time one capture write or `amem gc` batch may spend removing old rows |
 | `capture.spool_drain_ms` | 25 | Time one capture write may spend storing spooled rows |
-| `read.budget_ms` | 500 | Total lock wait of a search, list, show or other display read |
+| `read.budget_ms` | 500 | Lock wait a search, list, show or other display read may use in total, except for MCP reads of capture rows |
 | `sqlite.busy_timeout_ms` | 3000 | Lock wait of the note, work list, catalog and capture report databases |
 | `candidates.busy_timeout_ms` | 3000 | Lock wait of the candidate queue |
 
@@ -107,11 +107,13 @@ Two kinds of row apply `capture.max_excerpt` as a number of UTF-8 bytes, so they
 
 A short wait makes commands report a busy store sooner and sends more capture rows to the spool. Placement, purge and sync import keep their fixed waits.
 
+`amem_search` and `amem_timeline`, and `amem_show` and `amem show` with a `capture:` ID, read `capture.db`. Each lock wait there lasts up to `capture.busy_timeout_ms`, whatever is left of `read.budget_ms`. One call can wait more than once: when it opens the database, when a search prepares its index and when it reads the rows. Such a call can therefore wait longer than `read.budget_ms`. `amem_brief` does not read capture rows.
+
 Restart running MCP servers after you change a lock wait. Only a restart guarantees that a running server uses the new value:
 
 - `sqlite.busy_timeout_ms`: note and work list waits stay as they were when the server opened its session.
 - `candidates.busy_timeout_ms`: the wait stays as it was when the session first used the candidate queue.
-- `read.budget_ms`: search, evidence, show, timeline, graph, brief and vault candidate calls read the new value each time. The similar-note lookup of `amem_remember` keeps the old one.
+- `read.budget_ms`: search, evidence, show, timeline, graph, brief and vault candidate calls read the new value each time. The similar-note lookup of `amem_remember` keeps the old one. Reads of capture rows wait with `capture.busy_timeout_ms` instead.
 
 If `capture.max_excerpt` is too small for the marker that replaces screened text (17 characters), the stored excerpt is empty.
 

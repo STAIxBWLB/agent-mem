@@ -1761,6 +1761,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         if (decision === "accept" && candidate.input.kind === "decay" && candidate.input.reason !== UNUSED_INJECTION_REASON) throw new Error("decay candidates are listing-only unless proposed for unused injection; use amem decay to review current eligibility");
         if (decision === "accept" && candidate.input.kind === "model-answer") throw new Error("model answers cannot be accepted; author an independent note with amem note add");
         if (options["--confirm"] !== true) {
+          // The recheck below answers "unavailable" for any capture failure, so an invalid settings file is refused here, before the preview (#1129 D12).
+          readCaptureSettings(memoryHome(), repoConfigRoot(policyCwd));
           const shown = terminalSafe(body(candidate)), overlaps = await overlapsFor(candidate);
           const preview = { candidateId: candidate.id, kind: candidate.input.kind, createdAt: candidate.createdAt, decision, body: shown,
             origin: candidate.originKnown ? candidate.origin ?? null : "unknown", originRecheck: recheckOf(candidate),

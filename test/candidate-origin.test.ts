@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CandidateStore, withPendingCandidates, type CandidateInput } from "../src/memory/candidates.ts";
@@ -150,6 +150,24 @@ test("#323 item 4: only a confirmed absence is an expired origin; unreadable, un
   expect(originRecheck({ session: SESSION }, true, () => { throw new Error("capture unreadable"); })).toBe("unavailable");
   expect(originRecheck({ peer: "codex" }, true, () => "present")).toBe("unavailable");
   expect(originRecheck(undefined, false, () => "present")).toBe("unknown");
+});
+
+test("#1129 D12: review decide refuses an invalid repository settings file before it marks the candidate shown; other capture failures stay best-effort", async () => {
+  const f = fixture(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });
+  expect(Bun.spawnSync(["git", "init", "-q", f.root]).exitCode).toBe(0);
+  const project = (await import("../src/memory/project.ts")).memoryProjectKey(f.root), ctx = { cwd: f.root, env: {}, stdinTTY: false, stdoutTTY: false };
+  const capture = new CaptureStore({ memoryDir: f.base, project, cwd: f.root }), shard = capture.dir;
+  try { capture.append({ project, agent: "codex", event: "Stop", excerpt: "retained turn", session: SESSION }); } finally { capture.close(); }
+  const id = f.candidates.put({ project, kind: "memory", text: "cited turn" } as CandidateInput, "public", { session: SESSION });
+  const shownAt = () => { const db = new Database(join(f.candidates.dir, "candidates.db"), { readonly: true }); try { return (db.query("SELECT shown_at FROM candidates WHERE id = ?").get(id) as { shown_at: number | null }).shown_at; } finally { db.close(); } };
+  mkdirSync(join(f.root, ".amem")); const settings = join(f.root, ".amem", "settings.json");
+  writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 5, unknown: 1 }));
+  for (const argv of [["review", "decide", id, "accept"], ["review", "decide", id, "accept", "--json"]]) await expect(runCli(argv, ctx)).rejects.toThrow("settings.json");
+  expect(shownAt()).toBeNull();
+  writeFileSync(settings, JSON.stringify({ "capture.max_excerpt": 5 })); mkdirSync(join(shard, "config.json")); // the read-only open refuses this shard
+  expect(JSON.parse(await runCli(["review", "decide", id, "accept", "--json"], ctx)).originRecheck).toBe("unavailable");
+  expect(shownAt()).not.toBeNull();
 });
 
 test("#323 item 4: review decide shows the re-check state from retained capture", async () => {

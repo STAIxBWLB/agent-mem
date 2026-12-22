@@ -32,6 +32,8 @@ alias list|alias add github.com/a/b KEY|alias remove github.com/a/b|alias compar
 const roots: string[] = [], saved = process.env.AMEM_HOME;
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });
 
+/** The candidate cites a session whose capture shard exists, so `review decide` opens that shard. */
+const SESSION = "0123456789abcdef";
 function rig() {
   const root = realPath(fs.mkdtempSync(join(tmpdir(), "amem-strict-"))), base = join(root, "memory"), cwd = join(root, "repo"); roots.push(root);
   for (const dir of [base, cwd, join(root, "dir")]) fs.mkdirSync(dir);
@@ -40,9 +42,9 @@ function rig() {
   const project = memoryProjectKey(cwd), store = new MemoryStore({ memoryDir: base, deferPromotions: true });
   const note = (text: string) => store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", about: ["path:a.ts"], text })!;
   let ids: string[]; try { ids = [note("probe alpha"), note("probe beta")]; } finally { store.close(); }
-  const capture = new CaptureStore({ memoryDir: base, project }); try { capture.append({ project, agent: "codex", event: "Stop", excerpt: "probe alpha" }); } finally { capture.close(); }
+  const capture = new CaptureStore({ memoryDir: base, project }); try { capture.append({ project, agent: "codex", event: "Stop", excerpt: "probe alpha", session: SESSION }); } finally { capture.close(); }
   const candidates = new CandidateStore({ memoryDir: base }); let candidate: string;
-  try { candidate = candidates.put({ kind: "memory", project, text: "probe gamma", noteKind: "decision", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public"); } finally { candidates.close(); }
+  try { candidate = candidates.put({ kind: "memory", project, text: "probe gamma", noteKind: "decision", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public", { session: SESSION }); } finally { candidates.close(); }
   const words: Record<string, string> = { KEY: project, OUT: join(root, "out"), DIR: join(root, "dir"), FILE: join(root, "file.jsonl"), NOTE: ids[0]!, NOTE2: ids[1]!, CANDIDATE: candidate, CUTOFF: new Date(Date.now() - 1000).toISOString() };
   return { root, base, cwd, file: join(base, "settings.json"), argv: (line: string) => line.split(" ").map(word => words[word] ?? word) };
 }
@@ -89,7 +91,7 @@ test("a command that looks at an invalid repository settings file refuses it bef
   }
   expect(served).toEqual([]);
   expect(wrote).toEqual([]);
-  expect(refused).toContain("import claude-mem --limit 5 --capture-days 5");
+  for (const line of ["import claude-mem --limit 5 --capture-days 5", "review decide CANDIDATE accept"]) expect(refused).toContain(line);
 }, 120_000);
 
 test("D8: only status, projects and sync --status go on with an invalid settings file", async () => {
