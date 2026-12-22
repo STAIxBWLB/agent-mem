@@ -337,3 +337,15 @@ test("#1144 a pending Kimi message alone keeps its existing cursor and refusal",
   expect(first.records).toMatchObject({ staged: 0, refused: { "finality-unavailable": 1 } });
   expect(second.records?.staged).toBe(0);
 });
+
+test("#1144 an interleaved Kimi capture prevents rewind at the row limit", async () => {
+  const f = kimiBudget(4), [begin, part, end] = f.message(valid);
+  const message = { type: "context.append_message", time: Date.parse(at), agentId: "main",
+    message: { role: "user", content: [{ type: "text", text: "interleaved capture" }] } };
+  f.write(begin, part, message, end);
+  const first = await f.run(), second = await f.run();
+  expect(first).toMatchObject({ read: 4, imported: 1, skipped: 3, remaining: true, errors: 0 });
+  expect(first.records).toMatchObject({ staged: 0, refused: { "finality-unavailable": 1 } });
+  expect(second).toMatchObject({ read: 1, imported: 0, skipped: 1, remaining: false, errors: 0 });
+  expect(f.rows().map(row => [row.event, row.excerpt])).toEqual([["message", "interleaved capture"]]);
+});
