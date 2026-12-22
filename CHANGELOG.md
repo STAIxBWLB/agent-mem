@@ -21,6 +21,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - `amem setup <client>` from the release executable no longer reports hooks as `current` when agent-suite manages the client's MCP entry. It reports that hooks were not checked and prints the npm command to run. `--apply`, including `setup all --apply`, exits non-zero before writing anything. Refs #1138.
+- `amem setup --apply` verifies the compiled hook once more, in a new private directory, when the first verification fails only because a hook worker was left unfinished. The setup message says when this happened. A second failure, or any other reason, still refuses and leaves the compiled hook inactive. Refs #1146.
 
 ## 0.65.0
 

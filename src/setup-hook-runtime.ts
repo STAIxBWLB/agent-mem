@@ -275,7 +275,7 @@ type RuntimeStatus = "build" | "reuse" | "active" | "retired" | "absent" | "sour
 const result = (status: RuntimeStatus, message: string) => ({ status, message });
 const unavailable = (why: string) => result("unavailable", "Compiled hook unavailable. " + why);
 // Only fixture state and fixed categories may reach the setup report, never metric values or native errors.
-class QualificationMetricError extends RuntimeError {
+export class QualificationMetricError extends RuntimeError {
   constructor(readonly seeded: boolean, readonly category: "missing" | "unreadable" | "invalid" | "parent" | "fallback" | "wrong runtime" | "capture drop" | "abandoned worker") {
     super("hook qualification metric");
   }
@@ -386,16 +386,27 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
   } catch { throw runtimeError("hook verification"); }
 }
 
-function build(dir: string, root: string, owners: string[]): RuntimeReceipt {
+/** One verification case. A parameter only so tests can make one fail; setup always uses the default. */
+export type QualifyAttempt = typeof qualify;
+// #1146 Decision 2. Fixed texts: a retry stays visible without any content.
+const RETRY_PASSED = " The first verification left an abandoned worker, so setup verified the same build once more.";
+const RETRY_REFUSED = " Setup had already retried once after an abandoned worker.";
+
+function build(dir: string, root: string, owners: string[], attempt: QualifyAttempt, onRetry: () => void): RuntimeReceipt {
   const inputs = ["bin", "bin/amem.js", "package.json", "src",
     ...readdirSync(join(root, "src"), { recursive: true, encoding: "utf8" }).sort().map(name => "src/" + name)];
   if (inputs.length > 512) throw runtimeError("runtime input limit");
   const before = fingerprint(root, inputs);
   const pkg = JSON.parse(smallFile(join(root, "package.json")));
   if (pkg.name !== "@staix/agent-mem" || typeof pkg.version !== "string") throw runtimeError("unknown install");
-  const scratch = mkdtempSync(join(dir, "build-")), image = "hook-" + token(), file = join(dir, image);
+  const scratch = mkdtempSync(join(dir, "build-")), scratches = [scratch], image = "hook-" + token(), file = join(dir, image);
+  const isolated = (home: string) => ({ HOME: home, PATH: process.env.PATH, TMPDIR: home, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" });
+  const verify = (home: string) => {
+    try { for (const seeded of [true, false]) attempt(file, home, isolated(home), seeded); }
+    catch (error) { throw error instanceof RuntimeError ? error : runtimeError("hook qualification process"); }
+  };
   try {
-    const env = { HOME: scratch, PATH: process.env.PATH, TMPDIR: scratch, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+    const env = isolated(scratch);
     const bun = realPath(process.execPath);
     const source = [bun, "--smol", join(root, "src/session-brief-worker.ts")];
     const compile = Bun.spawnSync([bun, "--no-install", "build", "--compile", "--aot", "--minify-whitespace", "--compile-executable-path=" + bun,
@@ -404,17 +415,22 @@ function build(dir: string, root: string, owners: string[]): RuntimeReceipt {
     if (compile.exitCode !== 0 || compile.signalCode) throw runtimeError("native build");
     chmodSync(file, 0o700);
     const stamp = imageStamp(file), sha256 = hash(readFileSync(file));
-    try {
-      qualify(file, scratch, env, true);
-      qualify(file, scratch, env, false);
-    } catch (error) {
-      throw error instanceof RuntimeError ? error : runtimeError("hook qualification process");
+    try { verify(scratch); }
+    catch (error) {
+      // Only this reason, and only once. The second attempt repeats both cases in its own directory and shares just the image.
+      if (!(error instanceof QualificationMetricError) || error.category !== "abandoned worker") throw error;
+      onRetry();
+      const second = mkdtempSync(join(dir, "build-")); scratches.push(second);
+      verify(second);
     }
     if (imageStamp(file) !== stamp || before !== fingerprint(root, inputs)) throw runtimeError("runtime changed during build");
     return { protocol, version: pkg.version, root, platform: process.platform + "-" + process.arch, bun: Bun.version,
       inputs, fingerprint: before, image, stamp, sha256, owners };
   } catch (error) { rmSync(file, { force: true }); throw error; }
-  finally { rmSync(scratch, { recursive: true, force: true }); }
+  finally {
+    // An abandoned worker can still write here. One directory that cannot be removed must not keep the other or replace the result.
+    for (const home of scratches) try { rmSync(home, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }); } catch { /* left for the cache report */ }
+  }
 }
 
 function retire(dir: string, record: RuntimeReceipt): void {
@@ -424,10 +440,10 @@ function retire(dir: string, record: RuntimeReceipt): void {
 }
 
 /** Never compile a foreign --root. Setup may register it, but only that install can build its own code. */
-export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" | "undo", lock: Lock) {
+export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" | "undo", lock: Lock, attempt: QualifyAttempt = qualify) {
   if (!supportedRuntime()) return result("source", "This platform uses the Bun source hook.");
   const preview = mode === "preview", undo = mode === "undo";
-  let stage = "Check HOME and write access to the private hook cache.";
+  let stage = "Check HOME and write access to the private hook cache.", retried = false;
   try {
     if (!process.env.HOME || !isAbsolute(process.env.HOME)) return unavailable("Set HOME to an absolute path.");
     const home = realPath(process.env.HOME), root = realPath(dirname(import.meta.dir));
@@ -455,7 +471,7 @@ export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" 
         retire(dir, old);
         return result("retired", "Retired the compiled hook.");
       }
-      const next = old && (undo || reusable) ? { ...old, owners: [...owners] } : build(dir, root, [...owners]);
+      const next = old && (undo || reusable) ? { ...old, owners: [...owners] } : build(dir, root, [...owners], attempt, () => { retried = true; });
       const temporary = join(dir, "pending-" + token());
       try {
         writeFileSync(temporary, JSON.stringify(next), { mode: 0o600, flag: "wx" });
@@ -467,10 +483,13 @@ export function prepareHookRuntime(targets: string[], mode: "preview" | "apply" 
       }
       if (old && old.image !== next.image) retire(dir, old);
       if (undo) return result("active", "Other targets still use the compiled hook.");
-      return reusable ? result("reuse", "Compiled hook is current.") : result("active", "Verified and activated the compiled hook.");
+      return reusable ? result("reuse", "Compiled hook is current.") : result("active", "Verified and activated the compiled hook." + (retried ? RETRY_PASSED : ""));
     };
     if (preview) return inspect();
     stage = "Check the setup lock and wait for active setup to finish.";
     return lock(dir, inspect);
-  } catch (error) { return failure(error, stage); }
+  } catch (error) {
+    const refused = failure(error, stage);
+    return retried ? { ...refused, message: refused.message + RETRY_REFUSED } : refused;
+  }
 }
