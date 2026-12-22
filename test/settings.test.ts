@@ -127,6 +127,10 @@ test("relations: refused, never clamped (R3)", () => {
   // An unset split floor is reported as the floor in force.
   settings(base, { "candidates.age_days": 60, "capture.retention_days": 67 });
   expect(resolveSetting("capacity.split_retention_floor_days", { base })).toEqual({ value: 67, source: "home" });
+  settings(base, { "capacity.split_retention_floor_days": 10 });
+  expect(resolveSetting("capacity.split_retention_floor_days", { base })).toEqual({ value: 37, source: "built-in" });
+  settings(base, { "capacity.split_retention_floor_days": 40 });
+  expect(resolveSetting("capacity.split_retention_floor_days", { base })).toEqual({ value: 40, source: "home" });
   expect(resolveSetting("capacity.split_retention_floor_days", { base: temp() })).toEqual({ value: 37, source: "built-in" });
   settings(base, { "hook.handler_ms": 70 });
   expect(refusal(() => loadSettings(base)).message).toContain("must fit inside hook.handler_ms (70)");

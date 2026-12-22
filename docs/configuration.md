@@ -57,7 +57,7 @@ The following group C values are read-only in `amem config show`.
 | `capacity.activity_floor` | 0.02 | 0 to 1 | Weight every shard keeps, however long it is idle |
 | `capacity.split_horizon_days` | 30 | 1 to 3650 | Days of growth a split leaves room for |
 
-The candidate floor is `candidates.age_days` plus `candidates.shown_grace_days`. Only that floor and a quiet shard's idle time can take a proposed window above the ceiling. A split floor above both the ceiling and the candidate floor is refused. A split floor below the candidate floor has no effect, and the report names the floor in force. Proposed tool windows stay at 14 days or less, except for idle time.
+The candidate floor is `candidates.age_days` plus `candidates.shown_grace_days`. Only that floor and a quiet shard's idle time can take a proposed window above the ceiling. A split floor above both the ceiling and the candidate floor is refused. A ceiling or split floor below the candidate floor gives the candidate floor. `amem config show` and the `amem config set` preview show that value, and the capacity report names a split floor that is too low. Proposed tool windows are at most 14 days, or the authored ceiling when that is shorter. A quiet shard's idle time is added to both windows.
 
 ## Search ranking, briefs and recall
 

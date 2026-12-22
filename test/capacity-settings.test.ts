@@ -68,6 +68,16 @@ test("a low ceiling never takes a window below the candidate floor or idle prote
   // A short candidate floor lets the ceiling go under 14 days: the tool window follows it down.
   w.set({ "capacity.retention_ceiling_days": 10, "candidates.age_days": 6, "candidates.due_days": 3, "candidates.shown_grace_days": 3 });
   expect(report(w.base).proposal).toMatchObject({ retentionDays: 10, toolRetentionDays: 10 });
+  // A split follows it too: 1 and 20 idle days are the only excess over the 10-day ceiling, and confirm accepts those windows.
+  expect(report(w.base).split.map(row => [row.retentionDays, row.toolRetentionDays])).toEqual([[11, 11], [30, 30]]);
+  const at = (days: number | null) => capacitySplit({ budgetBytes: 100 * MB, now: NOW, authoredFloorDays: 9, ceilingDays: 10,
+    shards: [{ key: "s", useBytes: MB, growthBytesPerDay: 0, lastAt: days === null ? null : new Date(NOW - days * DAY).toISOString() }] })[0]!;
+  expect(at(0)).toMatchObject({ retentionDays: 10, toolRetentionDays: 10 });
+  expect(at(5)).toMatchObject({ retentionDays: 15, toolRetentionDays: 15 });
+  expect(splitWindowBounds(undefined, 9, 10, 9)).toMatchObject({ maxAuthored: 10, maxTool: 10 });
+  expect(at(null)).toMatchObject({ retentionDays: 9, toolRetentionDays: 9 });
+  previewSplit(w.base, { now: () => NOW });
+  expect(applySplit(w.base, { now: () => NOW }).written.map(row => [row.retention_days, row.tool_retention_days])).toEqual([[11, 11], [30, 30]]);
   // Idle time adds to the candidate floor, not to a raised split floor, so the split floor cannot lift the ceiling.
   expect(splitWindowBounds(5, 37, 45, 45)).toMatchObject({ minAuthored: 45, maxAuthored: 45 });
   expect(splitWindowBounds(20, 37, 45, 45)).toMatchObject({ minAuthored: 57, minTool: 34 });
