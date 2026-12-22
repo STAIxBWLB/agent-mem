@@ -66,6 +66,10 @@ function invalidateCaptureBriefCaches(directory: string, project: string): void 
 }
 const CLAUDE_MEM_PRUNED_THROUGH = "claude-mem-pruned-through";
 
+function prunedThrough(db: Database): string {
+  const mark = db.query("SELECT value FROM meta WHERE key = ?").get(CLAUDE_MEM_PRUNED_THROUGH) as { value: string } | null;
+  return mark?.value ?? "";
+}
 
 function addCaptureBytes(db: Database, delta: number): void {
   db.query("INSERT INTO meta (key, value) VALUES ('bytes', ?) ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + ?")
@@ -581,8 +585,7 @@ export class CaptureStore {
     const row = this.normalize(input);
     const spoolId = createHash("sha256").update(this.spoolLine(row, receipt)).digest("hex");
     const added = this.db.transaction(() => {
-      const mark = this.db.query("SELECT value FROM meta WHERE key = ?").get(CLAUDE_MEM_PRUNED_THROUGH) as { value: string } | null;
-      return (!mark || row.at > mark.value) && this.insertRow(row, spoolId) !== undefined;
+      return row.at > prunedThrough(this.db) && this.insertRow(row, spoolId) !== undefined;
     }).immediate();
     if (added) {
       try { this.evict(); } catch (error) { if (!lockError(error)) throw error; }
@@ -683,6 +686,7 @@ export class CaptureStore {
       try {
         let summaryThrough = 0;
         this.db.transaction(() => {
+          let through: string | undefined;
           for (const line of batch) {
             let raw: Partial<NormalizedCapture> & { bytes?: number };
             try { raw = JSON.parse(line) as typeof raw; } catch { skipped++; continue; }
@@ -693,6 +697,7 @@ export class CaptureStore {
               candidate = typeof raw.bytes === "number" && typeof raw.excerpt === "string" ? raw as NormalizedCapture : this.normalize(raw as CaptureInput);
             } catch { skipped++; continue; }
             if (!validRow(candidate)) { skipped++; continue; }
+            if (candidate.agent === "claude-mem" && candidate.at <= (through ??= prunedThrough(this.db))) { skipped++; continue; }
             const fallback = legacyKey && isDigest(candidate.nonce) && TRANSCRIPT_CAPTURE_EVENTS.includes(candidate.event)
               ? legacyKey : undefined;
             const id = this.insertRow(candidate, createHash("sha256").update(line).digest("hex"), fallback);
