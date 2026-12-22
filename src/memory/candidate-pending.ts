@@ -132,11 +132,11 @@ export function expiresAt(createdAt: number, shownAt: number | null, now: number
  * Read-only summary of the pending candidates of one project (with its aliases), or of every project when `projects` is undefined. Never throws. No file means nothing is
  * pending (`EMPTY_PENDING`); a file that exists but cannot be read gives `null`, so `amem status` can say "unavailable" instead of a false zero.
  */
-export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number): PendingSummary;
-export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict: true): PendingSummary | null;
+export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict?: undefined, onExpiry?: undefined, timing?: typeof defaults): PendingSummary;
+export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict: true, onExpiry?: undefined, timing?: typeof defaults): PendingSummary | null;
 /** Optional cache bound for this scope's displayed ceil-days; does not stamp or prune candidates. */
 export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict: true, onExpiry: (at: number) => void): PendingSummary | null;
-export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict?: true, onExpiry?: (at: number) => void): PendingSummary | null {
+export function pendingSummary(base: string, projects: readonly string[] | undefined, now: number, strict?: true, onExpiry?: (at: number) => void, snapshot?: typeof defaults): PendingSummary | null {
   const file = join(base, "candidates.db");
   const unreadable = strict ? null : EMPTY_PENDING;
   // lstat, not existsSync: a dangling link is an entry that cannot be read, not an absent store. Only true absence is zero;
@@ -149,7 +149,7 @@ export function pendingSummary(base: string, projects: readonly string[] | undef
     const rows = db.query(`SELECT at, ${shown ? "shown_at" : "NULL AS shown_at"} FROM candidates WHERE status IN ('pending', 'accepting')${where}`)
       .all(...(projects === undefined ? [] : [JSON.stringify(projects)])) as { at: number; shown_at: number | null }[];
     if (!rows.length) return { summary: EMPTY_PENDING };
-    const timing = candidateLifecycle(readSettingValues(base));
+    const timing = snapshot ?? candidateLifecycle(readSettingValues(base));
     let soonest = Infinity, due = 0, unshown = 0;
     for (const row of rows) {
       const at = expiresAt(row.at, row.shown_at, now, timing);

@@ -7,6 +7,9 @@ const agent = { env: { CLAUDECODE: "1" } };
 
 test("command --help shows that command's description, options and subcommands", async () => {
   for (const context of [person, agent]) {
+    const sync = await runCli(["sync", "--help"], context);
+    expect(sync).toContain("default deadline 30 seconds");
+    expect(sync.replace(/\s+/g, " ")).toContain("Machine settings can change these intervals");
     const capacity = await runCli(["capacity", "--help"], context);
     expect(capacity.startsWith("▸ Usage\n  amem capacity ")).toBe(true);
     expect(capacity).toContain("Report capture use and propose capture bounds");

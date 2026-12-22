@@ -4,6 +4,10 @@ import type { RecordIntakeRefusal } from "../hook-record.ts";
 import { processImageRssKB, type HookRssSources } from "../hook-resources.ts";
 import type { HookTranscriptStopReason } from "../hook-contract.ts";
 import { join } from "node:path";
+import { lazyModule } from "./lazy-module.ts";
+import type { SettingReader } from "./settings-file.ts";
+
+const hooks = lazyModule(() => require("./hook-settings.ts") as typeof import("./hook-settings.ts"));
 
 /** Fixed, non-content telemetry derived from the final SessionStart coverage header. */
 export interface BriefObservation {
@@ -77,7 +81,9 @@ export type RecapSkip = "off" | "unavailable" | "deadline" | "no-rows" | "too-ma
 export interface MetricSample extends RecordVariantMetric { jcodeJournalTiming?: JcodeJournalTiming; transcriptTiming?: TranscriptTiming; at: string; kind: "hook" | "search" | "mcp-phase" | "brief-publication"; briefPublication?: { section: "curated" | "work"; reason: BriefPublicationFailureReason }; /** #485: the read tool that completed, so a peak can be attributed; never its arguments or result. */ tool?: string; /** #485: the process peak after this call was higher than after any sample before it. */ peakRaised?: boolean; shared?: boolean; brief?: BriefObservation; wallMs?: number; rssMB?: number; rawRssMB?: number; rssSources?: HookRssSources; rssScope?: "owned-images"; transcriptOffset?: number; transcriptBacklogBytes?: number; transcriptBacklogMs?: number; transcriptAheadDeferred?: number; transcriptStopReason?: HookTranscriptStopReason; /** #226: owned children killed but still alive when the hook returned (bounded reap). */ abandonedChildren?: number; /** #226: a killed worker skipped this call's drain; staged records stay pending (not a capture drop). */ drainSkipped?: number; /** #226: when the worker drain started (ms after hook start) and how many records it committed. */ drainStartMs?: number; drained?: number; idleMB?: number; recordInstructionBytes?: number; recordInstructionEstimatedTokens?: number; captureDrops?: number; captureDropReason?: CaptureDropReason; /** #1016: SessionStart recap bullets returned. */ recapShown?: number; recapSkip?: RecapSkip }
 export const METRICS_MAX_BYTES = 128 * 1024, METRICS_KEEP = 200, MCP_PHASE_KEEP = 32;
 // ponytail: reserve 17 KiB for future appends; upgrade to separate bounded files if these windows need larger guarantees.
-const HOOK_BYTES = 74 * 1024, SEARCH_BYTES = 30 * 1024, PHASE_BYTES = 6 * 1024, OTHER_BYTES = 1024;
+// Shares are 128ths of the bound, so a lower bound still leaves room after a trim.
+const HOOK_SHARE = 74, SEARCH_SHARE = 30, PHASE_SHARE = 6, OTHER_SHARE = 1;
+const maxBytes = (base: string, setting: SettingReader = hooks().hookSettings(base)): number => { return setting("metrics.max_bytes", METRICS_MAX_BYTES); };
 
 /**
  * #485: the newest `limit` samples of each kind. Hook samples share this file with the read-tool samples a long-lived
@@ -181,27 +187,27 @@ export function metricsPath(base: string): string {
  */
 let trimGeneration = 0;
 /** The kept text of a trim: torn lines dropped, the newest METRICS_KEEP of each kind kept, oldest first. */
-function trimmedText(text: string): string {
+function trimmedText(text: string, max: number): string {
   const rows: { line: string; kind: string; index: number; bytes: number }[] = [];
   for (const line of text.split("\n")) {
     if (!line) continue;
     try { const kind = (JSON.parse(line) as { kind?: unknown }).kind; rows.push({ line, kind: typeof kind === "string" ? kind : "other", index: rows.length, bytes: Buffer.byteLength(line) + 1 }); } catch { /* torn tail */ }
   }
   const selected = newestPerKind(rows, METRICS_KEEP, row => row.kind);
-  const bounded = (items: typeof rows, cap: number) => {
-    const kept: typeof rows = []; let bytes = 0;
+  const bounded = (items: typeof rows, share: number) => {
+    const cap = Math.floor(max * share / 128), kept: typeof rows = []; let bytes = 0;
     for (let i = items.length - 1; i >= 0; i--) { const row = items[i]!; if (bytes + row.bytes <= cap) { kept.push(row); bytes += row.bytes; } }
     return kept;
   };
-  return [...bounded(selected.filter(row => row.kind === "hook"), HOOK_BYTES),
-    ...bounded(selected.filter(row => row.kind === "search"), SEARCH_BYTES),
-    ...bounded(selected.filter(row => row.kind === "mcp-phase"), PHASE_BYTES),
-    ...bounded(selected.filter(row => row.kind !== "hook" && row.kind !== "search" && row.kind !== "mcp-phase"), OTHER_BYTES)]
+  return [...bounded(selected.filter(row => row.kind === "hook"), HOOK_SHARE),
+    ...bounded(selected.filter(row => row.kind === "search"), SEARCH_SHARE),
+    ...bounded(selected.filter(row => row.kind === "mcp-phase"), PHASE_SHARE),
+    ...bounded(selected.filter(row => row.kind !== "hook" && row.kind !== "search" && row.kind !== "mcp-phase"), OTHER_SHARE)]
     .sort((a, b) => a.index - b.index).map(row => row.line + "\n").join("");
 }
 
-function trimMetrics(file: string): void {
-  const kept = trimmedText(readFileSync(file, "utf8"));
+function trimMetrics(file: string, max: number): void {
+  const kept = trimmedText(readFileSync(file, "utf8"), max);
   const temp = `${file}.${process.pid}.${++trimGeneration}.tmp`;
   try {
     writeFileSync(temp, kept, { mode: 0o600 });
@@ -251,10 +257,11 @@ async function writeSamplesLater(base: string, samples: MetricSample[]): Promise
     if (!(await handle.stat()).isFile()) return;
     for (let written = 0; written < payload.length;) written += (await handle.write(payload.subarray(written))).bytesWritten;
   } finally { await handle.close(); }
-  if ((await statAsync(file)).size <= METRICS_MAX_BYTES) return;
+  const max = maxBytes(base);
+  if ((await statAsync(file)).size <= max) return;
   const temp = `${file}.${process.pid}.${++trimGeneration}.tmp`;
   try {
-    await writeFileAsync(temp, trimmedText(await readFileAsync(file, "utf8")), { mode: 0o600 });
+    await writeFileAsync(temp, trimmedText(await readFileAsync(file, "utf8"), max), { mode: 0o600 });
     await renameAsync(temp, file);
   } catch (error) {
     try { await unlinkAsync(temp); } catch { /* the sibling was never written, so there is nothing to remove */ }
@@ -268,8 +275,9 @@ export function appendMetrics(base: string, samples: MetricSample[]): void {
   const file = metricsPath(base);
   appendFileSync(file, samples.map((s) => JSON.stringify(s)).join("\n") + "\n", { mode: 0o600 });
   try {
-    if (statSync(file).size <= METRICS_MAX_BYTES) return;
-    trimMetrics(file);
+    const max = maxBytes(base);
+    if (statSync(file).size <= max) return;
+    trimMetrics(file, max);
   } catch { /* a trim failure loses nothing: the file simply stays larger, and a lost sample is acceptable telemetry */ }
 }
 
@@ -322,14 +330,14 @@ export function captureDropSummary(base: string): Partial<Record<CaptureDropReas
  * The same bounded read, but it says when an existing metrics file could not be read (a person-facing report must not show that as zero, #132).
  * An absent file is readable with no counts. `reason` is a fixed phrase, never file content.
  */
-export function readCaptureDrops(base: string, onHook?: (sample: MetricSample) => void): { readable: true; counts: Partial<Record<CaptureDropReason, number>>; lines: number; malformedLines: number } | { readable: false; reason: string } {
+export function readCaptureDrops(base: string, onHook?: (sample: MetricSample) => void, setting?: SettingReader): { readable: true; counts: Partial<Record<CaptureDropReason, number>>; lines: number; malformedLines: number } | { readable: false; reason: string } {
   const counts: Partial<Record<CaptureDropReason, number>> = {};
   let fd: number | undefined, lines = 0, malformedLines = 0;
   try {
     try { fd = openSync(metricsPath(base), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return { readable: true, counts, lines: 0, malformedLines: 0 }; return { readable: false, reason: "metrics.jsonl exists but cannot be opened" }; }
     const stat = fstatSync(fd); if (!stat.isFile()) return { readable: false, reason: "metrics.jsonl is not a plain file" };
-    const start = Math.max(0, stat.size - METRICS_MAX_BYTES), bytes = Buffer.alloc(stat.size - start);
+    const start = Math.max(0, stat.size - maxBytes(base, setting)), bytes = Buffer.alloc(stat.size - start);
     const length = readSync(fd, bytes, 0, bytes.length, start);
     let text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, length));
     if (start) text = text.slice(text.indexOf("\n") + 1);

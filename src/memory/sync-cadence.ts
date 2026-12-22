@@ -1,6 +1,8 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { generationDir, readSelector } from "./generation.ts";
+import { hookSettings } from "./hook-settings.ts";
+import { builtInSettings, type SettingReader } from "./settings-file.ts";
 
 /**
  * F16, `amem sync --if-due`: the person's own shell (an EXIT trap) asks amem to sync when it is due; amem itself runs nothing between sessions and never
@@ -27,8 +29,11 @@ const MAX_BYTES = 4096;
 const EMPTY: SyncState = { lastAttemptAt: null, lastOkAt: null, failures: 0 };
 const iso = (value: unknown): string | null => typeof value === "string" && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value ? value : null;
 
+// The CLI and doctor supply a strict snapshot. A caller without one keeps best-effort stamp handling.
+const maxFailures = (setting: SettingReader) => setting("sync.max_failures", MAX_FAILURES);
+
 /** Never throws: a missing, oversized or malformed stamp is "no history", which makes a sync due. */
-export function readSyncState(home: string): SyncState {
+export function readSyncState(home: string, setting: SettingReader = hookSettings(home)): SyncState {
   let fd: number | undefined;
   try {
     fd = openSync(join(home, SYNC_STATE_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -36,34 +41,42 @@ export function readSyncState(home: string): SyncState {
     if (!stat.isFile() || stat.size > MAX_BYTES) return { ...EMPTY };
     const buffer = Buffer.alloc(stat.size), size = readSync(fd, buffer, 0, buffer.length, 0);
     const value = JSON.parse(buffer.subarray(0, size).toString("utf8")) as Record<string, unknown>;
-    const failures = Number.isSafeInteger(value.failures) && (value.failures as number) >= 0 ? Math.min(value.failures as number, MAX_FAILURES) : 0;
+    const failures = Number.isSafeInteger(value.failures) && (value.failures as number) >= 0 ? Math.min(value.failures as number, maxFailures(setting)) : 0;
     const nextPair = typeof value.nextPair === "string" && NEXT_PAIR.test(value.nextPair) ? value.nextPair : undefined;
     return { lastAttemptAt: iso(value.lastAttemptAt), lastOkAt: iso(value.lastOkAt), failures, ...(nextPair === undefined ? {} : { nextPair }) };
   } catch { return { ...EMPTY }; }
   finally { if (fd !== undefined) try { closeSync(fd); } catch { /* nothing to close */ } }
 }
 
+/** Repeated failure, for doctor: three in a row, or the configured cap when it is lower, since the count never passes the cap. */
+export function syncFailingRepeatedly(state: SyncState, setting: SettingReader): boolean {
+  return state.failures >= Math.min(3, setting("sync.max_failures", MAX_FAILURES));
+}
+
 /** The wait after the last attempt: the plain interval after a success, 15 minutes doubling to a day after failures. */
-export function syncWaitMs(failures: number): number {
-  return failures <= 0 ? SYNC_INTERVAL_MS : Math.min(SYNC_BACKOFF_BASE_MS * 2 ** (failures - 1), SYNC_BACKOFF_CAP_MS);
+export function syncWaitMs(failures: number): number { return waitMs(failures, builtInSettings); }
+function waitMs(failures: number, setting: SettingReader): number {
+  return failures <= 0 ? setting("sync.interval_ms", SYNC_INTERVAL_MS)
+    : Math.min(setting("sync.backoff_base_ms", SYNC_BACKOFF_BASE_MS) * 2 ** (failures - 1), setting("sync.backoff_cap_ms", SYNC_BACKOFF_CAP_MS));
 }
 
 /** The earliest next attempt, or null when none was recorded (due now). */
-export function nextSyncAt(state: SyncState): number | null {
-  return state.lastAttemptAt === null ? null : Date.parse(state.lastAttemptAt) + syncWaitMs(state.failures);
+export function nextSyncAt(state: SyncState, setting: SettingReader = builtInSettings): number | null {
+  return state.lastAttemptAt === null ? null : Date.parse(state.lastAttemptAt) + waitMs(state.failures, setting);
 }
 
 /** `force` (`--force`) ignores the schedule and the backoff. */
-export function syncDue(state: SyncState, now: number, force = false): boolean {
-  const next = nextSyncAt(state);
+export function syncDue(state: SyncState, now: number, force = false, snapshot?: SettingReader): boolean {
+  const next = nextSyncAt(state, snapshot);
   return force || next === null || now >= next;
 }
 
 /** `--if-due` stops a running git step after this long, so a shell that runs it on exit is held for a bounded time. */
 export const SYNC_IF_DUE_DEADLINE_MS = 30_000;
+export const syncIfDueDeadline = (setting: SettingReader) => setting("sync.if_due_deadline_ms", SYNC_IF_DUE_DEADLINE_MS);
 
 /**
- * The stop signal of one `--if-due` run: the 30 second deadline, or any way the person ends it: Ctrl-C (SIGINT), SIGTERM, SIGHUP (the terminal closed, which is also how an
+ * The stop signal of one `--if-due` run: the configured deadline, or any way the person ends it: Ctrl-C (SIGINT), SIGTERM, SIGHUP (the terminal closed, which is also how an
  * EXIT trap's shell can go away) and SIGQUIT. git runs in its own process group while a stop signal is given (so the stop reaches its transport children), which also means a
  * terminal's signals no longer reach git by themselves: amem turns each of them into the abort. `on`, not `once`: a second Ctrl-C must not fall back to the default action
  * (which would end amem and strand git) while the first is still stopping git; the handlers stay until `dispose`. A process that dies some other way is covered by the exit
@@ -132,15 +145,16 @@ export function usableState(state: SyncState, now: number): SyncState {
 }
 
 /** Library-only opt-in. Invalid windows and future clock stamps are treated as no recent success. */
-export function syncSucceededRecently(home: string, windowMs: number | undefined, now = Date.now()): boolean {
+export function syncSucceededRecently(home: string, windowMs: number | undefined, now = Date.now(), setting?: SettingReader): boolean {
   if (windowMs === undefined || !Number.isFinite(windowMs) || windowMs <= 0) return false;
-  const { lastOkAt } = usableState(readSyncState(home), now);
+  const { lastOkAt } = usableState(readSyncState(home, setting), now);
   return lastOkAt !== null && now - Date.parse(lastOkAt) < windowMs;
 }
 
 /** Internal ports for cadence accounting through the raw CLI or the placement transport. */
 export const syncStopCause = Symbol("sync stop cause");
 export const syncCliWriterRefused = Symbol("CLI sync writer refused");
+export const syncSettings = Symbol("sync settings");
 export const syncTransportAttempt = Symbol("sync transport attempt");
 /** #878: set only by the CLI `sync --if-due` (with or without `--force`): this placement run may start from the stored `nextPair`. */
 export const syncDueResume = Symbol("sync due resume");
@@ -170,9 +184,9 @@ export function syncOutcome(error: string | undefined, cause?: StopCause): SyncO
  * Records one attempt. A stamp that cannot be written never fails the sync it describes. `hold` (#657) is a run the `--if-due` deadline
  * stopped: it waits at least one backoff step (15 minutes) but never doubles the wait, so a slow local run is not treated as a failing remote.
  */
-export function recordSyncAttempt(home: string, ok: boolean, at: number, hold = false, nextPair?: string | null): SyncState {
-  const prior = readSyncState(home), when = new Date(at).toISOString();
-  const failures = ok ? 0 : hold ? Math.max(prior.failures, 1) : Math.min(prior.failures + 1, MAX_FAILURES);
+export function recordSyncAttempt(home: string, ok: boolean, at: number, hold = false, nextPair?: string | null, setting: SettingReader = hookSettings(home)): SyncState {
+  const prior = readSyncState(home, setting), when = new Date(at).toISOString();
+  const failures = ok ? 0 : hold ? Math.max(prior.failures, 1) : Math.min(prior.failures + 1, maxFailures(setting));
   // #878: a success clears the resume hint; null clears it; undefined keeps the prior one; a valid string sets it.
   const hint = ok || nextPair === null ? undefined : nextPair === undefined ? prior.nextPair : NEXT_PAIR.test(nextPair) ? nextPair : prior.nextPair;
   const next: SyncState = { lastAttemptAt: when, lastOkAt: ok ? when : prior.lastOkAt, failures, ...(hint === undefined ? {} : { nextPair: hint }) };

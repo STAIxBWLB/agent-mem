@@ -1,7 +1,8 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as settings from "../src/memory/settings-file.ts";
 import { runCli } from "../src/cli.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
@@ -123,6 +124,37 @@ function rig() {
   return { root, memory, cwd, remote, run, stamp: () => readSyncState(memory) };
 }
 
+test("D7: sync refuses invalid settings before transport or stamping, status ignores them", async () => {
+  const r = rig();
+  writeFileSync(join(r.memory, "settings.json"), JSON.stringify({ "sync.max_failures": 0 }));
+  for (const extra of [[], ["--if-due"]]) {
+    await expect(r.run(["sync", ...extra, "--remote", r.remote])).rejects.toThrow("sync.max_failures is 0");
+    for (const name of [".git", "sync.lock", SYNC_STATE_FILE]) expect(existsSync(join(r.memory, name))).toBe(false);
+  }
+  expect(JSON.parse(await r.run(["sync", "--status", "--json"]))).toBeDefined();
+});
+
+test("D7: editing settings after the strict read cannot change this run's due decision, next time or stamp", async () => {
+  const r = rig(), file = join(r.memory, "settings.json"), at = Date.now() - 2 * MIN;
+  writeFileSync(file, JSON.stringify({ "sync.max_failures": 2, "sync.backoff_base_ms": 5 * MIN }));
+  writeFileSync(join(r.memory, SYNC_STATE_FILE), JSON.stringify({ lastAttemptAt: new Date(at).toISOString(), failures: 4 }));
+  const read = settings.machineSettings;
+  const snapshot = spyOn(settings, "machineSettings").mockImplementation(base => {
+    const setting = read(base);
+    writeFileSync(file, JSON.stringify({ "sync.max_failures": 1, "sync.backoff_base_ms": MIN }));
+    return setting;
+  });
+  try {
+    const result = JSON.parse(await r.run(["sync", "--remote", r.remote, "--if-due", "--json"]));
+    expect(result).toMatchObject({ skipped: "not due", failures: 2, nextAttemptAt: new Date(at + 10 * MIN).toISOString() });
+    expect(snapshot).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(readFileSync(join(r.memory, SYNC_STATE_FILE), "utf8")).failures).toBe(4);
+  } finally { snapshot.mockRestore(); }
+  const setting = read(r.memory);
+  writeFileSync(file, "{");
+  expect(recordSyncAttempt(r.memory, false, Date.now(), false, undefined, setting).failures).toBe(1);
+});
+
 test("sync --if-due without a configured remote is safe from a nonTTY CLI and stamps nothing", async () => {
   const r = rig();
   expect(await r.run(["sync", "--if-due"], false)).toBe("no sync remote configured: nothing to do");
@@ -155,6 +187,7 @@ test("a failed sync stamps a failure and backs off; --force overrides the backof
   expect(r.stamp().failures).toBe(1);
   const wait = JSON.parse(await r.run(["sync", "--if-due", "--json"]));
   expect(wait).toMatchObject({ skipped: "not due", failures: 1 });
+  expect(await r.run(["sync", "--if-due"])).toContain("1 failure in a row: --force skips the backoff");
   expect(Date.parse(wait.nextAttemptAt) - Date.parse(r.stamp().lastAttemptAt!)).toBe(15 * MIN);
   await expect(r.run(["sync", "--if-due", "--force"])).rejects.toThrow(/sync/);            // --force ignores the backoff and fails again
   expect(r.stamp().failures).toBe(2);
@@ -360,8 +393,7 @@ for (const name of ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const) test(`${
 });
 
 test("the deadline running out during --if-due IS stamped as a failure: a remote that did not answer in time is backed off from (#435)", async () => {
-  // The CLI's 30 second deadline is not configurable from outside (a shipped environment variable that shortens a network deadline would be a hole), so this drives the CLI through
-  // its test seam, `context.syncDeadlineMs`, with the same fake ssh: the real stampSync path, a real git, a real process group, only a short clock.
+  // First exercise the saved deadline, then the caller override, against the same fake SSH transport.
   // The deadline has to be long enough for git to START ssh (a loaded machine takes a few hundred milliseconds), or it fires before the transport exists and there is nothing to
   // observe: 400 ms did that once in 20 runs. 2 seconds leaves room and still proves the short deadline, not the 30 s one, ended the run.
   const root = temp(), memory = join(root, "memory"), cwd = join(root, "repo"), sshFile = join(root, "ssh.pid"), fakeSsh = join(root, "fake-ssh");
@@ -370,10 +402,11 @@ test("the deadline running out during --if-due IS stamped as a failure: a remote
   const s = new MemoryStore({ memoryDir: memory, deferPromotions: true });
   try { s.note({ op: "note", project: memoryProjectKey(cwd), scope: "project", tier: "long", kind: "decision", peer: "me", source: "person", text: "a public decision", about: [] } as never); } finally { s.close(); }
   mkdirSync(memory, { recursive: true }); writeFileSync(join(memory, SYNC_STATE_FILE), JSON.stringify(PRIOR));
+  writeFileSync(join(memory, "settings.json"), JSON.stringify({ "sync.if_due_deadline_ms": 2000 }));
   const saved = { home: process.env.AMEM_HOME, ssh: process.env.GIT_SSH_COMMAND }; process.env.AMEM_HOME = memory; process.env.GIT_SSH_COMMAND = fakeSsh;
   const started = Date.now();
   try {
-    await expect(runCli(["sync", "--if-due", "--force", "--remote", "ssh://example.invalid/x.git"], { cwd, env: {}, stdinTTY: true, syncDeadlineMs: 2000 })).rejects.toThrow(/sync --if-due stopped at its 2 s deadline; run amem sync to finish without one\.$/);
+    await expect(runCli(["sync", "--if-due", "--force", "--remote", "ssh://example.invalid/x.git"], { cwd, env: {}, stdinTTY: true })).rejects.toThrow(/sync --if-due stopped at its 2 s deadline; run amem sync to finish without one\.$/);
   } finally { if (saved.home === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved.home; if (saved.ssh === undefined) delete process.env.GIT_SSH_COMMAND; else process.env.GIT_SSH_COMMAND = saved.ssh; }
   const elapsed = Date.now() - started;
   expect(elapsed).toBeGreaterThanOrEqual(1800); expect(elapsed).toBeLessThan(12_000);             // it ended because the SHORT deadline fired (not the 30 s one, not by itself: the ssh stand-in sleeps 120 s)
@@ -384,6 +417,7 @@ test("the deadline running out during --if-due IS stamped as a failure: a remote
   const stamp = readSyncState(memory);
   expect(stamp.failures).toBe(1);                                                                // and counts: a remote that did not answer in time is backed off from
   expect(stamp.lastOkAt).toBe(PRIOR.lastOkAt);                                                   // a failure keeps the last success
+  writeFileSync(join(memory, "settings.json"), JSON.stringify({ "sync.if_due_deadline_ms": 30000 }));
   // #657: --json reports the same deadline note in its error, and a second deadline does not double the wait.
   process.env.AMEM_HOME = memory; process.env.GIT_SSH_COMMAND = fakeSsh;
   let json: string | undefined, thrown: unknown;
@@ -396,8 +430,8 @@ test("the deadline running out during --if-due IS stamped as a failure: a remote
   // A marked session's masked line keeps the fixed note and none of the raw transport error.
   process.env.AMEM_HOME = memory; process.env.GIT_SSH_COMMAND = fakeSsh;
   try {
-    await expect(runCli(["sync", "--if-due", "--force", "--remote", "ssh://example.invalid/x.git"], { cwd, env: { CODEX_THREAD_ID: "fixture" }, stdinTTY: true, syncDeadlineMs: 2000 }))
-      .rejects.toThrow(/^Memory operation unavailable or refused; no partial result is shown\. sync --if-due stopped at its 2 s deadline; run amem sync to finish without one\.$/);
+    await expect(runCli(["sync", "--if-due", "--force", "--remote", "ssh://example.invalid/x.git"], { cwd, env: { CODEX_THREAD_ID: "fixture" }, stdinTTY: true, syncDeadlineMs: 2500 }))
+      .rejects.toThrow(/^Memory operation unavailable or refused; no partial result is shown\. sync --if-due stopped at its 3 s deadline; run amem sync to finish without one\.$/);
   } finally { if (saved.home === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved.home; if (saved.ssh === undefined) delete process.env.GIT_SSH_COMMAND; else process.env.GIT_SSH_COMMAND = saved.ssh; }
 }, 90_000);
 
@@ -491,6 +525,8 @@ test("#657: a typed writer-context refusal returned by --json keeps the deadline
   mkdirSync(memory, { recursive: true }); mkdirSync(cwd, { recursive: true }); expect(memoryGitSync(["init", "-q", cwd], { encoding: "utf8" }).status).toBe(0);
   const refusal = new writers.PlacementWriterContextError("setup receipt", "missing"), text = writers.placementWriterRefusalText(refusal)!;
   // The deadline already fired while the writer context was being built: both are synchronous, so the seams stand in for the timing.
+  // Keep the exact timer, but round the note to whole seconds for the marked-session screen.
+  writeFileSync(join(memory, "settings.json"), JSON.stringify({ "sync.if_due_deadline_ms": 1500 }));
   const spies = [
     spyOn(cadence, "stopSignal").mockImplementation(() => ({ signal: AbortSignal.abort(), dispose() {}, cause: () => "deadline" as const, signalName: () => undefined })),
     spyOn(guard, "readPlacementRuntimeMarkers").mockImplementation(() => ({ profile: { publicationFormat: "agent-mem.sync-placement/v1" }, shards: undefined })),
@@ -498,7 +534,8 @@ test("#657: a typed writer-context refusal returned by --json keeps the deadline
   ];
   const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = memory;
   try {
-    const result = JSON.parse(await runCli(["sync", "--if-due", "--force", "--json", "--progress", "off", "--remote", "ssh://example.invalid/x.git"], { cwd, env: {}, stdinTTY: false, syncDeadlineMs: 2000 }));
+    const result = JSON.parse(await runCli(["sync", "--if-due", "--force", "--json", "--progress", "off", "--remote", "ssh://example.invalid/x.git"], { cwd, env: {}, stdinTTY: false }));
+    expect(spies[0]!).toHaveBeenCalledWith(1500, process);
     expect(result).toMatchObject({ ok: false, failure: { cause: "refusal" } });
     expect(result.error).toBe(`${text} sync --if-due stopped at its 2 s deadline; run amem sync to finish without one.`);
     const { readSyncStatus } = await import("../src/memory/sync-progress.ts");

@@ -72,10 +72,7 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "counters.retention_count": { min: 1, max: 1000000, integer: true },
   "counters.retention_days": { min: 1, max: 3650, integer: true },
   "decay.days": { min: 1, max: 3650, integer: true },
-  "record_variants.max_bytes": { min: 65536, max: 1073741824, integer: true },
-  "record_variants.days": { min: 1, max: 3650, integer: true },
-  "metrics.max_bytes": { min: 16384, max: 67108864, integer: true },
-  "lifecycle_log.max_bytes": { min: 65536, max: 1073741824, integer: true },
+  "metrics.max_bytes": { min: 16384, max: 8388608, integer: true },
   "empty_shards.idle_ms": { min: 60000, max: 31536000000, integer: true },
   "empty_shards.retired_grace_ms": { min: 60000, max: 604800000, integer: true },
   "doctor.old_scratch_age_ms": { min: 3600000, max: 31536000000, integer: true },
@@ -268,10 +265,16 @@ export function readSettingValues(base: string): Map<string, number> {
  * settings-coverage.test.ts checks that each call pairs a key with that key's registry constant.
  */
 export type SettingReader = (key: string, builtIn: number) => number;
+/** Only doctor carries this snapshot through brief measurement and read-only capture. Keep it off the host API. */
+export const DOCTOR_SETTINGS = Symbol("doctor settings");
+export type DoctorInput = { [DOCTOR_SETTINGS]?: { setting: SettingReader; timing: ReturnType<typeof candidateLifecycle>; capture: CaptureSettings } };
+
 export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
 /** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (hook-settings.ts). */
 export function machineSettings(base: string): SettingReader {
-  const values = readSettingValues(base);
+  return settingsReader(readSettingValues(base));
+}
+export function settingsReader(values: ReadonlyMap<string, number>): SettingReader {
   return (key, builtIn) => values.get(key) ?? builtIn;
 }
 

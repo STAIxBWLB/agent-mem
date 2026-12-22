@@ -116,10 +116,8 @@ export const SETTINGS: readonly SettingDef[] = [
   a("counters.retention_days", "candidates", "days", COUNTER_RETENTION.ageMs / DAY, 1, YEARS_10, ["settings-file.ts:COUNTER_RETENTION"]),
   a("decay.days", "candidates", "days", DECAY_DEFAULT_DAYS, 1, YEARS_10, ["settings-file.ts:DECAY_DEFAULT_DAYS"]),
   // Logs and journals.
-  a("record_variants.max_bytes", "logs", "bytes", RECORD_VARIANTS_MAX_BYTES, 64 * 1024, 1024 * MIB, ["record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES"]),
-  a("record_variants.days", "logs", "days", RECORD_VARIANTS_DAYS, 1, YEARS_10, ["record-variant-log.ts:RECORD_VARIANTS_DAYS"]),
-  a("metrics.max_bytes", "logs", "bytes", METRICS_MAX_BYTES, 16 * 1024, 64 * MIB, ["metrics.ts:METRICS_MAX_BYTES"]),
-  a("lifecycle_log.max_bytes", "logs", "bytes", MAX_LOG_BYTES, 64 * 1024, 1024 * MIB, ["lifecycle-log.ts:MAX_LOG_BYTES"]),
+  // A hook reads these files whole when it trims or resolves them, so their maximums keep that work inside the R2 hook budget (150 ms, 150 MB).
+  a("metrics.max_bytes", "logs", "bytes", METRICS_MAX_BYTES, 16 * 1024, 8 * MIB, ["metrics.ts:METRICS_MAX_BYTES"]),
   // Housekeeping.
   a("empty_shards.idle_ms", "housekeeping", "ms", EMPTY_SHARD_IDLE_MS, MINUTE, 365 * DAY, ["empty-shards.ts:EMPTY_SHARD_IDLE_MS"]),
   a("empty_shards.retired_grace_ms", "housekeeping", "ms", RETIRED_GRACE_MS, MINUTE, 7 * DAY, ["empty-shards.ts:RETIRED_GRACE_MS"]),
@@ -202,6 +200,9 @@ export const GROUP_C: readonly FixedValue[] = [
   { name: "ingest.default_files", value: INGEST_FIXED.defaultFiles, reason: "per-run file default, subject to ingest.max_files" },
   { name: "ingest.default_bytes", value: INGEST_FIXED.defaultBytes, reason: "per-run byte default within the source I/O bound" },
   { name: "capture_export.max_database_bytes", value: MAX_CAPTURE_DATABASE_BYTES, reason: "bound the native database scan" },
+  { name: "RECORD_VARIANTS_MAX_BYTES", value: RECORD_VARIANTS_MAX_BYTES, reason: "keep the journal within the report reader's fixed input bound" },
+  { name: "RECORD_VARIANTS_DAYS", value: RECORD_VARIANTS_DAYS, reason: "preserve the eight-day comparison window" },
+  { name: "MAX_LOG_BYTES", value: MAX_LOG_BYTES, reason: "a partial lifecycle log could expose forgotten projects" },
   { name: "READ_ONLY_PROJECT_EXPORT_MAX_ROWS", value: READ_ONLY_PROJECT_EXPORT_MAX_ROWS, reason: "whole-export safety bound for read-only project export" },
   { name: "note.ttl_ms", value: NOTE_EXPIRY.ttl, reason: "store-wide expiry; no supported transport carries a shared value and older readers would disagree (D2 fallback, #806)" },
   { name: "note.unsettled_ms", value: NOTE_EXPIRY.unsettledMs, reason: "store-wide expiry, the same for every reader (D2 fallback, #806)" },

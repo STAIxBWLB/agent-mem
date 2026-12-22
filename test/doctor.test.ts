@@ -44,6 +44,30 @@ function rig() {
   const capture = (agent: string, at: string) => { const c = new CaptureStore({ memoryDir: memory, project, cwd, now: () => Date.parse(at) }); try { c.append({ project, agent, event: "PostToolUse", excerpt: `from ${agent}` }); } finally { c.close(); } };
   return { root, memory, cwd, project, note, capture };
 }
+test("doctor reads one settings snapshot across pending candidates, brief and capture", async () => {
+  const r = rig(), file = join(r.memory, "settings.json");
+  r.note("snapshot"); r.capture("codex", new Date().toISOString());
+  const pending = new CandidateStore({ memoryDir: r.memory });
+  try { pending.put({ project: r.project, kind: "memory", text: "a candidate" } as never, "public"); } finally { pending.close(); }
+  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20 }));
+  const original = fs.openSync;
+  let reads = 0;
+  const spy = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+    const fd = original(...args);
+    if (args[0] === file && ++reads === 1) {
+      writeFileSync(file + ".next", "invalid");
+      renameSync(file + ".next", file);
+    }
+    return fd;
+  });
+  try {
+    const report = await doctor(r);
+    expect(reads).toBe(1);
+    expect(report.sections.candidates).toMatchObject({ count: 1, oldestExpiresInDays: 20 });
+    expect(report.sections.brief.budget).toBe(1024);
+  } finally { spy.mockRestore(); }
+}, 30000);
+
 async function doctor(r: ReturnType<typeof rig>, args: string[] = ["doctor", "--json"], env: Record<string, string> = {}): Promise<any> {
   const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = r.memory;
   try { const out = await runCli(args, { cwd: r.cwd, env, stdinTTY: false }); return args.includes("--json") ? JSON.parse(out) : out; }
