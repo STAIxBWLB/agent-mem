@@ -7,6 +7,7 @@ import { PlacementRealmRefusal } from "./memory/shard.ts";
 import { createMemoryMcp } from "./mcp-memory.ts";
 import { safeProfileLockMessage } from "./memory/profile-lock-diagnostic.ts";
 import { memoryHome } from "./memory/home.ts";
+import { MemorySettingsError } from "./memory/settings-file.ts";
 import type { ParsedCommand } from "./commands-table.ts";
 
 const UNAVAILABLE = "Memory operation unavailable or refused; no partial result is shown.";
@@ -177,6 +178,7 @@ export async function agentCliRead(
   } catch (error) {
     if(safeProfileLockMessage(error))throw error;
     if (error instanceof PlacementRealmRefusal) throw new AgentReadFailure(error.message);
+    if (error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
     // #866: a retryable, content-free contention refusal names its cause and next step instead of read_failed.
     if (readContention(error)) throw new AgentReadFailure(RECALL_BUSY_MESSAGE);
     // The MCP handler deliberately uses one refusal for policy and operational guards; do not guess which occurred.

@@ -1,0 +1,333 @@
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli } from "../src/cli.ts";
+import { stageHookCapture } from "../src/hook-spool.ts";
+import { runHook } from "../src/hooks.ts";
+import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { CandidateStore } from "../src/memory/candidates.ts";
+import { CaptureStore } from "../src/memory/capture.ts";
+import { MemoryConfigError } from "../src/memory/config.ts";
+import { searchAllProjects, vaultCandidatesAll } from "../src/memory/cross-project.ts";
+import { planGc, runGc } from "../src/memory/gc.ts";
+import { readDeadline, withReadDeadline } from "../src/memory/read-deadline.ts";
+import * as retired from "../src/memory/retired-indexes.ts";
+import * as fts from "../src/memory/search-fts.ts";
+import * as vault from "../src/memory/vault.ts";
+import { retireEmptyShards } from "../src/memory/empty-shards.ts";
+import { hookCaptureConfig, hookContextBytes, hookContextSetting } from "../src/hook-limits.ts";
+import { realPath } from "../src/memory/platform.ts";
+import { memoryProjectKey } from "../src/memory/project.ts";
+import { captureLimit, machineSettings, readCaptureSettings, REPOSITORY_NARROW } from "../src/memory/settings-file.ts";
+import { SETTINGS, settingDef } from "../src/memory/settings-registry.ts";
+import { MemoryStore, readContention, RECALL_BUSY_MESSAGE } from "../src/memory/store.ts";
+import { newReadDeadline } from "../src/memory/wait-settings.ts";
+import { WorkListStore } from "../src/memory/work-lists.ts";
+import { computeInbox } from "../src/ui/inbox.ts";
+import { sessionStartBrief } from "../src/session-brief.ts";
+import * as settingsReads from "../src/memory/settings.ts";
+import { resolveSetting } from "../src/memory/settings.ts";
+
+// #1129 T10: limits a settings file can only lower. Temporary homes only.
+const roots: string[] = [];
+afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+function rig() {
+  const root = realPath(mkdtempSync(join(tmpdir(), "amem-t10-"))), base = join(root, "memory"), project = memoryProjectKey(root); roots.push(root);
+  mkdirSync(base); mkdirSync(join(root, ".git")); mkdirSync(join(root, ".amem"));
+  const set = (values: Record<string, unknown>) => writeFileSync(join(base, "settings.json"), JSON.stringify(values));
+  const setRepo = (values: Record<string, unknown>) => writeFileSync(join(root, ".amem", "settings.json"), JSON.stringify(values));
+  const stored = (options = {}) => {
+    const store = new CaptureStore({ memoryDir: base, project, cwd: root, ...options });
+    try {
+      store.append({ project, agent: "codex", event: "Stop", excerpt: "e".repeat(5000), paths: Array.from({ length: 50 }, (_, n) => `p${n}.ts`) });
+      const row = store.rows().at(-1)!; return [row.excerpt.length, row.paths.length];
+    } finally { store.close(); }
+  };
+  return { root, base, project, set, setRepo, stored };
+}
+
+test("excerpt and path caps: the lowest of built-in, policy file, settings, repository and caller wins", () => {
+  const f = rig();
+  expect(f.stored()).toEqual([2000, 32]);
+  f.set({ "capture.max_excerpt": 900, "capture.max_paths": 9 }); expect(f.stored()).toEqual([900, 9]);
+  f.setRepo({ "capture.max_excerpt": 700, "capture.max_paths": 20 }); expect(f.stored()).toEqual([700, 9]);
+  const shown = (key: string) => resolveSetting(key, { base: f.base, repoRoot: f.root }).value;
+  expect([shown("capture.max_excerpt"), shown("capture.max_paths")]).toEqual([700, 9]);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ excerptBytes: 500 })); expect(f.stored()).toEqual([500, 9]);
+  expect(f.stored({ excerptBytes: 300, capturePaths: 2 })).toEqual([300, 2]);
+  expect(f.stored({ excerptBytes: 1900, capturePaths: 30 })).toEqual([500, 9]); // a caller cannot raise them
+});
+
+test("capture never fails on an invalid file: each invalid file reads as unset on its own", () => {
+  const f = rig();
+  f.set({ "capture.max_excerpt": 5000 }); f.setRepo({ "capture.max_excerpt": 600 }); expect(f.stored()).toEqual([600, 32]);
+  f.set({ "capture.max_excerpt": 800 }); f.setRepo({ "capture.max_excerpt": 600, "hook.handler_ms": 50 }); expect(f.stored()).toEqual([800, 32]);
+});
+
+test("a value above the built-in is refused with its key and range", () => {
+  for (const key of ["capture.max_excerpt", "capture.max_paths", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms"]) {
+    const f = rig(), max = settingDef(key)!.default!; f.set({ [key]: max + 1 });
+    expect(() => machineSettings(f.base), key).toThrow(MemoryConfigError);
+    expect(() => machineSettings(f.base), key).toThrow(`${key} is ${max + 1}; allowed: a whole number from 1 to ${max}`);
+  }
+});
+
+test("time limits: the settings reach the store, and their built-ins match the registry", () => {
+  const f = rig(), pragmas: string[] = [], run = Database.prototype.run;
+  const waits = (options = {}) => {
+    pragmas.length = 0;
+    const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: any[]) { pragmas.push(String(args[0])); return (run as any).apply(this, args); });
+    try { new CaptureStore({ memoryDir: f.base, project: f.project, ...options }).close(); } finally { spy.mockRestore(); }
+    return pragmas.filter(sql => sql.startsWith("PRAGMA busy_timeout")).map(sql => Number(sql.split("=")[1]));
+  };
+  expect(waits()).toEqual([25]); expect(waits({ busyTimeoutMs: 0 })).toEqual([0]);
+  f.set({ "capture.busy_timeout_ms": 7 }); expect(waits()).toEqual([7]); expect(waits({ busyTimeoutMs: 0 })).toEqual([0]); expect(waits({ busyTimeoutMs: 500 })).toEqual([7]);
+  f.set({ "capture.evict_max_ms": 3, "capture.spool_drain_ms": 4 });
+  const read = readCaptureSettings(f.base);
+  expect([captureLimit(read, "evictMaxMs"), captureLimit(read, "spoolDrainMs")]).toEqual([3, 4]);
+  for (const [field, key] of [["maxExcerpt", "capture.max_excerpt"], ["maxPaths", "capture.max_paths"], ["busyTimeoutMs", "capture.busy_timeout_ms"], ["evictMaxMs", "capture.evict_max_ms"], ["spoolDrainMs", "capture.spool_drain_ms"]] as const)
+    expect(captureLimit({}, field), key).toBe(settingDef(key)!.default!);
+  expect([...REPOSITORY_NARROW].sort()).toEqual(SETTINGS.filter(def => def.scope === "repository-narrow").map(def => def.key).sort());
+});
+
+test("eviction and spool drain stop at their configured time", () => {
+  const f = rig(), old = Date.now() - 400 * 86_400_000;
+  const seed = new CaptureStore({ memoryDir: f.base, project: f.project, now: () => old, retentionDays: 3650 });
+  for (let n = 0; n < 5; n++) seed.append({ project: f.project, agent: "codex", event: "Stop", excerpt: `old ${n}`, paths: [] }); seed.close();
+  // A clock that jumps 5 ms per read: past a 3 ms limit at the first check, inside the built-in 25 ms.
+  const evicted = () => {
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project }); let at = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => at += 5);
+    try { return store.evict().expired; } finally { clock.mockRestore(); store.close(); }
+  };
+  f.set({ "capture.evict_max_ms": 3 }); expect(evicted()).toBe(0);
+  f.set({}); expect(evicted()).toBe(5);
+});
+
+/** The wait a connection is left with, read from every PRAGMA the open runs. */
+function waitsOf(open: () => { close(): void }): number[] {
+  const seen: number[] = [], run = Database.prototype.run;
+  const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: any[]) { const wait = /^PRAGMA busy_timeout = (\d+)$/.exec(String(args[0])); if (wait) seen.push(Number(wait[1])); return (run as any).apply(this, args); });
+  try { open().close(); } finally { spy.mockRestore(); }
+  return seen;
+}
+
+test("SQLite waits: every store waits the configured time, and a shorter caller wait stays", () => {
+  const f = rig(), work = (options = {}) => () => new WorkListStore({ base: f.base, project: f.project, policy: () => true, ...options });
+  const curated = () => new MemoryStore({ memoryDir: f.base }), candidates = (options = {}) => () => new CandidateStore({ memoryDir: f.base, ...options });
+  expect(Math.max(...waitsOf(curated))).toBe(3000); expect(Math.max(...waitsOf(work()))).toBe(3000); expect(Math.max(...waitsOf(candidates()))).toBe(3000);
+  f.set({ "sqlite.busy_timeout_ms": 90, "candidates.busy_timeout_ms": 70 });
+  expect(Math.max(...waitsOf(curated))).toBe(90); expect(Math.max(...waitsOf(work()))).toBe(90); expect(Math.max(...waitsOf(candidates()))).toBe(70);
+  expect(Math.max(...waitsOf(work({ busyTimeoutMs: 0 })))).toBe(0); expect(Math.max(...waitsOf(work({ busyTimeoutMs: 2000 })))).toBe(90);
+  expect(Math.max(...waitsOf(candidates({ busyTimeoutMs: 0 })))).toBe(0);
+});
+
+test("SQLite waits: the configured wait is back after a temporary limit", () => {
+  const f = rig(); f.set({ "sqlite.busy_timeout_ms": 90 });
+  const store = new MemoryStore({ memoryDir: f.base });
+  try {
+    store.prepareCuratedBriefs([f.project], { bestEffort: true });
+    const inner = store as unknown as { db: Database; mutationDb: Database };
+    for (const db of [inner.db, inner.mutationDb]) expect(db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 90 });
+  } finally { store.close(); }
+});
+
+test("a held lock is given up after the configured wait", () => {
+  const f = rig(); new CandidateStore({ memoryDir: f.base }).close();
+  f.set({ "candidates.busy_timeout_ms": 60 });
+  const store = new CandidateStore({ memoryDir: f.base }), held = new Database(join(f.base, "candidates.db")); held.run("BEGIN IMMEDIATE");
+  try {
+    const started = performance.now();
+    expect(() => store.put({ kind: "memory", project: f.project, text: "a held write", noteKind: "decision", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public")).toThrow(/lock|busy/i);
+    expect(performance.now() - started).toBeLessThan(1500);
+  } finally { held.run("ROLLBACK"); held.close(); store.close(); }
+});
+
+test("the read budget sets a display read's deadline; an invalid file gives the built-in", () => {
+  const f = rig(), left = () => newReadDeadline(f.base) - performance.now();
+  expect(left()).toBeGreaterThan(400); f.set({ "read.budget_ms": 100 }); expect(left()).toBeLessThanOrEqual(100); expect(left()).toBeGreaterThan(50);
+  f.set({ "read.budget_ms": 501 }); expect(left()).toBeGreaterThan(400);
+});
+
+test("D8: status, projects and sync --status work with an invalid file; other commands refuse; briefs and MCP starts do not fail", async () => {
+  const f = rig(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  const cli = (...argv: string[]) => runCli(argv, { cwd: f.root, env: { AMEM_HOME: f.base } });
+  try {
+    f.stored(); await cli("list"); new CandidateStore({ memoryDir: f.base }).close();
+    expect(await cli("status", "--json")).not.toContain("settingsWarning");
+    f.set({ "sqlite.busy_timeout_ms": 99999 });
+    const status = JSON.parse(await cli("status", "--json"));
+    expect(status.settingsWarning).toContain("sqlite.busy_timeout_ms"); expect(status.settingsWarning).not.toContain("99999"); expect(status.candidates.count).toBe(0);
+    expect(await cli("status")).toContain("sqlite.busy_timeout_ms");
+    await cli("projects", "--json"); await cli("sync", "--status");
+    for (const argv of [["list"], ["search", "canary"], ["review", "list"]]) await expect(cli(...argv), argv.join(" ")).rejects.toThrow("sqlite.busy_timeout_ms");
+    expect(f.stored()).toEqual([2000, 32]);
+    expect((await sessionStartBrief({ cwd: f.root, base: f.base, project: f.project })).coverage.curated).not.toBe("unavailable");
+    createMemoryMcp({ cwd: f.root, base: f.base, project: f.project }).close();
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
+
+test("hook context: the lowest of built-in, briefBytes, settings, repository and caller wins; an invalid file reads as unset", () => {
+  const f = rig(), bytes = (max?: number) => hookContextBytes(f.base, f.root, max);
+  expect([bytes(), bytes(5000), bytes(300), bytes(0)]).toEqual([1200, 1200, 300, 1]);
+  f.set({ "hook.context_bytes": 900 }); expect([bytes(), bytes(5000), bytes(300)]).toEqual([900, 900, 300]);
+  f.setRepo({ "hook.context_bytes": 700 }); expect([bytes(), hookContextSetting(f.base, f.root)]).toEqual([700, 700]);
+  expect(resolveSetting("hook.context_bytes", { base: f.base, repoRoot: f.root }).value).toBe(700);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ briefBytes: 500 })); expect([bytes(), hookContextSetting(f.base, f.root)]).toEqual([500, 700]);
+  f.set({ "hook.context_bytes": 5000 }); f.setRepo({ "hook.context_bytes": 800 }); expect(hookContextSetting(f.base, f.root)).toBe(800);
+});
+
+const gitRig = () => { const f = rig(); expect(Bun.spawnSync(["git", "init", "-q", f.root]).exitCode).toBe(0); return f; };
+test("a staged hook capture is cut to the configured excerpt and paths", async () => {
+  const f = gitRig(); f.set({ "capture.max_excerpt": 900, "capture.max_paths": 9 }); f.setRepo({ "capture.max_excerpt": 400 });
+  expect(hookCaptureConfig(f.base, f.root)).toMatchObject({ excerptBytes: 400, capturePaths: 9 });
+  const staged = (await stageHookCapture("Stop", { session_id: "s", last_assistant_message: "e".repeat(5000) }, { base: f.base, cwd: f.root }))!;
+  const text = readFileSync(join(f.base, "hook-spool", staged.name), "utf8"); expect(text).toContain("e".repeat(400)); expect(text).not.toContain("e".repeat(401));
+});
+
+test("the SessionStart output stays within hook.context_bytes, and an invalid file keeps the hook working", async () => {
+  const f = gitRig(), run = async () => (await runHook("SessionStart", { source: "startup", session_id: "s" }, { cwd: f.root, base: f.base }, { deadlineMs: 5000 })).output?.hookSpecificOutput.additionalContext ?? "";
+  const full = Buffer.byteLength(await run()); expect(full).toBeGreaterThan(400);
+  f.set({ "hook.context_bytes": 400 }); const cut = Buffer.byteLength(await run()); expect(cut).toBeGreaterThan(0); expect(cut).toBeLessThanOrEqual(400);
+  f.set({ "hook.context_bytes": 5000 }); expect(Buffer.byteLength(await run())).toBeGreaterThan(400);
+});
+
+test("hook.handler_ms ends the handler sooner; a host deadline keeps its meaning", async () => {
+  const f = gitRig(); f.set({ "hook.handler_ms": 1, "capture.busy_timeout_ms": 1, "capture.evict_max_ms": 1, "capture.spool_drain_ms": 1 });
+  expect(() => machineSettings(f.base)).toThrow("must fit inside hook.handler_ms"); // the relation refuses a deadline its own parts exceed
+  f.set({ "hook.handler_ms": 3, "capture.busy_timeout_ms": 1, "capture.evict_max_ms": 1, "capture.spool_drain_ms": 1 });
+  const start = (host?: { deadlineMs: number }) => runHook("SessionStart", { source: "startup", session_id: "s" }, { cwd: f.root, base: f.base }, host);
+  expect((await start()).output).toBeUndefined();
+  expect((await start({ deadlineMs: 5000 })).output).toBeDefined();
+});
+
+test("evidence.default_limit above recall.max_limit is refused only when the file sets both", () => {
+  const f = rig();
+  f.set({ "evidence.default_limit": 9, "recall.max_limit": 5, "recall.default_limit": 5 });
+  expect(() => machineSettings(f.base)).toThrow("evidence.default_limit (9) must be at most recall.max_limit (5)");
+  f.set({ "recall.max_limit": 5, "recall.default_limit": 5 }); expect(machineSettings(f.base)("recall.max_limit", 100)).toBe(5);
+});
+
+test("empty-shard retirement waits capture.busy_timeout_ms for a claim", () => {
+  const f = rig(); new CaptureStore({ memoryDir: f.base, project: f.project }).close();
+  f.set({ "capture.busy_timeout_ms": 7 });
+  const seen: string[] = [], run = Database.prototype.run;
+  const spy = spyOn(Database.prototype, "run").mockImplementation(function (this: Database, ...args: any[]) { seen.push(String(args[0])); return (run as any).apply(this, args); });
+  let report; try { report = retireEmptyShards(f.base, { confirm: true, idleMs: 0, now: () => Date.now() + 86400_000 }); } finally { spy.mockRestore(); }
+  expect(report.retired.length).toBe(1);
+  expect(seen.filter(sql => sql.startsWith("PRAGMA busy_timeout"))).toContain("PRAGMA busy_timeout = 7");
+  f.set({ "capture.busy_timeout_ms": 5000 }); expect(() => retireEmptyShards(f.base)).toThrow(MemoryConfigError);
+});
+
+const withHome = async (base: string, run: () => Promise<void>) => {
+  const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = base;
+  try { await run(); } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+};
+const curatedNote = (f: ReturnType<typeof rig>) => {
+  const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true });
+  try { store.note({ op: "note", project: f.project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", about: ["path:a.ts"], text: "a durable decision" }); } finally { store.close(); }
+};
+/** Capture rows written at chosen ages (days). */
+const aged = (f: ReturnType<typeof rig>, ages: number[], project = f.project) => {
+  for (const age of ages) {
+    const store = new CaptureStore({ memoryDir: f.base, project, now: () => Date.now() - age * 86400_000 });
+    try { store.append({ project, agent: "codex", event: "PostToolUse", tool: "Bash", excerpt: `windowneedle age${age}` }); } finally { store.close(); }
+  }
+};
+const captureRows = (f: ReturnType<typeof rig>) => { const store = new CaptureStore({ memoryDir: f.base, project: f.project, readOnly: true }); try { return store.rows().length; } finally { store.close(); } };
+
+test("gc refuses an invalid settings file before it removes anything, with explicit batches too", async () => {
+  const f = rig(); f.set({ "capture.tool_retention_days": 40 }); aged(f, [30]);
+  writeFileSync(join(f.base, "settings.json"), "{ broken");
+  await withHome(f.base, async () => {
+    for (const argv of [["gc", "--batches", "1", "--confirm"], ["gc", "--batches", "1"], ["gc", "--confirm"]])
+      expect(await runCli(argv, { cwd: f.root, env: {} }).then(() => "ran", error => String(error.message)), argv.join(" ")).toContain("settings.json");
+  });
+  expect(() => runGc(f.base)).toThrow(MemoryConfigError); expect(() => planGc(f.base)).toThrow(MemoryConfigError);
+  expect(captureRows(f)).toBe(1); // 30 days is past the built-in 14-day window, inside the configured 40
+  f.set({ "capture.tool_retention_days": 40 }); expect(runGc(f.base).shards[0]!.expired).toBe(0);
+  f.set({ "capture.tool_retention_days": 20 }); expect(planGc(f.base)[0]!.expiredRows).toBe(1); expect(runGc(f.base).shards[0]!.expired).toBe(1);
+});
+
+test("one gc run evicts under the settings it started with", () => {
+  const f = rig(); f.set({ "capture.tool_retention_days": 40 }); aged(f, [30]);
+  const plan = retired.planRetiredIndexes, index = spyOn(retired, "planRetiredIndexes").mockImplementation(base => { f.set({ "capture.retention_days": -1 }); return plan(base); });
+  try { expect(runGc(f.base, { retiredIndexes: true }).shards[0]!.expired).toBe(0); } finally { index.mockRestore(); }
+  expect(captureRows(f)).toBe(1);
+});
+
+test("vault-candidates gives each project the configured read budget", async () => {
+  const f = rig(); f.set({ "read.budget_ms": 100 });
+  curatedNote(f);
+  const left: number[] = [], shard = spyOn(vault, "vaultCandidates").mockImplementation(async () => { left.push(readDeadline()! - performance.now()); return []; });
+  try { for (const project of [undefined, f.project]) await vaultCandidatesAll(f.base, { policy: { screen: async () => true } as never, ...(project ? { project } : {}) }); } finally { shard.mockRestore(); }
+  expect(left.length).toBe(2); for (const ms of left) expect(ms).toBeLessThanOrEqual(100);
+});
+
+test("a locked capture database ends a search with read_busy inside the read budget", async () => {
+  const f = rig(); f.set({ "read.budget_ms": 50 }); curatedNote(f); aged(f, [1]);
+  await withHome(f.base, async () => {
+    const cli = (...argv: string[]) => runCli(argv, { cwd: f.root, env: {} });
+    expect(await cli("search", "windowneedle", "--all-projects")).toContain("capture:1");
+    const dir = (() => { const store = new CaptureStore({ memoryDir: f.base, project: f.project }); try { return store.dir; } finally { store.close(); } })();
+    const held = new Database(join(dir, "capture.db")); held.run("PRAGMA locking_mode = EXCLUSIVE"); held.run("BEGIN EXCLUSIVE"); held.run("UPDATE rows SET status = status");
+    try {
+      expect(fts.captureSearch(dir, "windowneedle", 5)).toEqual([]); // the host function still degrades to no rows
+      let started = performance.now();
+      expect(await cli("search", "windowneedle", "--all-projects").then(out => out, error => String(error.message))).toBe(RECALL_BUSY_MESSAGE);
+      expect(performance.now() - started).toBeLessThan(1500);
+      const store = new MemoryStore({ memoryDir: f.base, deferPromotions: true }); started = performance.now();
+      try {
+        let refused: unknown; try { withReadDeadline(() => store.search("windowneedle", { project: f.project }), newReadDeadline(f.base)); } catch (error) { refused = error; }
+        expect(readContention(refused)).toBeDefined(); expect(performance.now() - started).toBeLessThan(1500);
+      } finally { store.close(); }
+    } finally { held.run("ROLLBACK"); held.close(); }
+  });
+}, 20_000);
+
+test("a cross-project search keeps the capture windows it started with", () => {
+  const f = rig(); f.set({ "capture.tool_retention_days": 20 });
+  const other = "github.com/o/other"; aged(f, [10, 30]); aged(f, [10, 30], other);
+  const found = () => searchAllProjects(f.base, "windowneedle").hits.map(hit => hit.capture!.excerpt).sort();
+  const expected = ["windowneedle age10", "windowneedle age10"]; expect(found()).toEqual(expected);
+  for (const edit of [() => f.set({ "capture.tool_retention_days": 40 }), () => f.set({ "capture.tool_retention_days": 5 }), () => writeFileSync(join(f.base, "settings.json"), "{ broken")]) {
+    f.set({ "capture.tool_retention_days": 20 });
+    const real = fts.captureSearchWindows; let calls = 0;
+    const spy = spyOn(fts, "captureSearchWindows").mockImplementation((...args) => { if (calls++ === 0) edit(); return real(...args); });
+    try { expect(found()).toEqual(expected); expect(calls).toBe(2); } finally { spy.mockRestore(); }
+  }
+});
+
+test("a repository whose .amem is a plain file keeps the machine's hook limits", () => {
+  const f = rig(); f.set({ "hook.context_bytes": 900, "capture.max_excerpt": 700, "capture.max_paths": 9 });
+  rmSync(join(f.root, ".amem"), { recursive: true }); writeFileSync(join(f.root, ".amem"), "not a directory");
+  expect(hookContextBytes(f.base, f.root)).toBe(900);
+  expect(hookCaptureConfig(f.base, f.root)).toMatchObject({ excerptBytes: 700, capturePaths: 9 });
+});
+
+test("capacity refuses an invalid settings file with an explicit share too, as text and JSON", async () => {
+  const f = rig(); aged(f, [1]); writeFileSync(join(f.base, "settings.json"), "{ broken");
+  await withHome(f.base, async () => {
+    for (const argv of [["capacity", "--disk-share", "0.02"], ["capacity", "--disk-share", "0.02", "--json"], ["capacity"]])
+      expect(await runCli(argv, { cwd: f.root, env: {} }).then(() => "ran", error => String(error.message)), argv.join(" ")).toContain("settings.json");
+  });
+});
+
+test("search --all-projects takes its default limit from the search's own settings read", async () => {
+  const f = rig(); aged(f, [1, 2, 3]); f.set({ "search.limit": 2 });
+  await withHome(f.base, async () => {
+    const hits = async (...extra: string[]) => JSON.parse(await runCli(["search", "windowneedle", "--all-projects", "--json", ...extra], { cwd: f.root, env: {} })).hits.length;
+    expect(await hits()).toBe(2); expect(await hits("--limit", "3")).toBe(3);
+    const reads = spyOn(settingsReads, "resolveSetting"); try { await hits(); expect(reads).not.toHaveBeenCalled(); } finally { reads.mockRestore(); }
+  });
+  expect(searchAllProjects(f.base, "windowneedle").hits.length).toBe(3); // a host's default stays 50
+});
+
+test("the console inbox survives an invalid settings file and names it, until the file is fixed", () => {
+  const f = rig(); aged(f, [1]); writeFileSync(join(f.base, "settings.json"), "{ broken");
+  const first = computeInbox(f.base), alert = first.items.find(item => item.id === "capacity:settings");
+  expect(alert?.detail).toContain("settings.json"); expect(alert?.verbs).toEqual([]);
+  f.set({}); expect(computeInbox(f.base, first.capacity).items.some(item => item.id === "capacity:settings")).toBe(false);
+});

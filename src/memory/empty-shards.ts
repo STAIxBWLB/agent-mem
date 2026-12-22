@@ -156,10 +156,10 @@ function workIndexCount(file: string): WorkIndexCount {
 type ShardClaims = { captures: Map<string, Database>; mutation?: Database; workIndex?: Database; files: Proof & { ok: true } };
 type ClaimResult = { claims: ShardClaims } | { reason: string };
 
-function beginMutationClaim(file: string): Database {
+function beginMutationClaim(file: string, waitMs: number): Database {
   const db = new Database(file, { readwrite: true, create: false });
   try {
-    db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     // On an empty mutex BEGIN IMMEDIATE can create the very rollback journal that
     // inspectWork must reject. This connection only holds the lock and rolls back.
     if (lstatSync(file).size === 0) db.run("PRAGMA journal_mode = MEMORY");
@@ -169,7 +169,7 @@ function beginMutationClaim(file: string): Database {
 }
 
 /** WAL locking_mode=EXCLUSIVE detects an idle, long-lived store connection as well as an active transaction. */
-function beginExclusiveClaim(file: string): Database {
+function beginExclusiveClaim(file: string, waitMs: number): Database {
   const db = new Database(file, { readwrite: true, create: false });
   try {
     const mode = db.query("PRAGMA locking_mode = EXCLUSIVE").get() as { locking_mode?: string } | null;
@@ -177,7 +177,7 @@ function beginExclusiveClaim(file: string): Database {
       // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm needs an exclusive reader claim before it can retire this file.
       throw new Error("exclusive mode unavailable");
     }
-    db.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`);
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     db.run("BEGIN EXCLUSIVE");
     return db;
   } catch (error) { db.close(); throw error; }
@@ -204,12 +204,12 @@ function captureHasRows(db: Database): boolean | undefined {
   } catch { return undefined; }
 }
 
-function acquireShardClaims(files: Proof & { ok: true }): ClaimResult {
+function acquireShardClaims(files: Proof & { ok: true }, waitMs: number): ClaimResult {
   const captures = new Map<string, Database>();
   let mutation: Database | undefined, workIndex: Database | undefined;
   try {
     for (const file of files.databases) {
-      const db = beginExclusiveClaim(file); captures.set(file, db);
+      const db = beginExclusiveClaim(file, waitMs); captures.set(file, db);
       const hasRows = captureHasRows(db);
       if (hasRows === undefined) {
         // refusal-by-design: operator-knowledge amem gc --empty-shards --confirm keeps an unreadable capture database for review.
@@ -221,9 +221,9 @@ function acquireShardClaims(files: Proof & { ok: true }): ClaimResult {
       }
     }
     // Lock order is capture databases by path, then the work mutation lock, then its WAL index witness.
-    if (files.work?.mutation) mutation = beginMutationClaim(files.work.mutation);
+    if (files.work?.mutation) mutation = beginMutationClaim(files.work.mutation, waitMs);
     if (files.work?.index) {
-      workIndex = beginExclusiveClaim(files.work.index);
+      workIndex = beginExclusiveClaim(files.work.index, waitMs);
       const count = workOperationCount(workIndex);
       if (count === "not empty") throw new Error(/* refusal-by-design: operator-knowledge amem gc --empty-shards --confirm retains every work-list operation. */ "work data");
       if (count === "unreadable") throw new Error(/* refusal-by-design: operator-knowledge restore or repair the index, then rerun amem gc --empty-shards. */ "unreadable work index");
@@ -309,8 +309,9 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
   assertFormatFloor(base, "capture");
   const setting = opts.setting ?? machineSettings(base);
   const now = (opts.now ?? Date.now)(), idleMs = opts.idleMs ?? setting("empty_shards.idle_ms", EMPTY_SHARD_IDLE_MS);
+  const waitMs = setting("capture.busy_timeout_ms", CAPTURE_BUSY_TIMEOUT_MS);
   const report: EmptyShardReport = { dryRun: opts.confirm !== true, idleHours: idleMs / 3600_000, candidates: [], retired: [], removed: [], skipped: [] };
-  if (!report.dryRun) sweep(base, now, opts.graceMs ?? setting("empty_shards.retired_grace_ms", RETIRED_GRACE_MS), report);
+  if (!report.dryRun) sweep(base, now, opts.graceMs ?? setting("empty_shards.retired_grace_ms", RETIRED_GRACE_MS), waitMs, report);
   const aliases = effectiveAliases(base), named = new Set([...aliases.keys(), ...aliases.values()]);
   const state = lifecycleResolver(base);
   for (const shard of walkShards(base)) {
@@ -336,7 +337,7 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
     }
     report.candidates.push({ hash: shard.hash, bytes: proof.bytes });
     if (report.dryRun) continue;
-    const reason = retireOne(base, shard.hash, shard.key, dir, now, idleMs, opts.beforeRename);
+    const reason = retireOne(base, shard.hash, shard.key, dir, now, idleMs, waitMs, opts.beforeRename);
     if (reason) report.skipped.push({ hash: shard.hash, reason, ...(reason === "unreadable work index" ? { nextStep: UNREADABLE_WORK_INDEX_NEXT } : {}) });
     else report.retired.push({ hash: shard.hash, bytes: proof.bytes });
   }
@@ -344,10 +345,10 @@ export function retireEmptyShards(base: string, opts: RetireOptions = {}): Empty
 }
 
 /** Re-proves under capture and work claims, then renames the whole shard to a tombstone. */
-function retireOne(base: string, hash: string, key: string, dir: string, now: number, idleMs: number, beforeRename?: (dir: string) => void): string | undefined {
+function retireOne(base: string, hash: string, key: string, dir: string, now: number, idleMs: number, waitMs: number, beforeRename?: (dir: string) => void): string | undefined {
   const first = (() => { try { return inspect(dir, now, idleMs); } catch { return { ok: false as const, reason: "unreadable" }; } })();
   if (!first.ok) return first.reason;
-  const acquired = acquireShardClaims(first);
+  const acquired = acquireShardClaims(first, waitMs);
   if ("reason" in acquired) return acquired.reason;
   const { claims } = acquired;
   try {
@@ -417,7 +418,7 @@ function restore(tombstone: string, dir: string): boolean {
 }
 
 /** Deletes tombstones past the grace period that are still provably empty; restores or keeps any that gained data. */
-function sweep(base: string, now: number, graceMs: number, report: EmptyShardReport): void {
+function sweep(base: string, now: number, graceMs: number, waitMs: number, report: EmptyShardReport): void {
   const root = join(base, RETIRED);
   if (!existsSync(root)) return;
   for (const name of readdirSync(root).sort()) {
@@ -433,7 +434,7 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
       if (!proof.ok) verdict = "data";
       else {
         bytes = proof.bytes;
-        const acquired = acquireShardClaims(proof);
+        const acquired = acquireShardClaims(proof, waitMs);
         if ("reason" in acquired) verdict = acquired.reason === "busy" ? "busy" : acquired.reason === "unreadable work index" ? "unreadable work index" : "data";
         else {
           claims = acquired.claims;

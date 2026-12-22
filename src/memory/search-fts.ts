@@ -328,9 +328,9 @@ export function captureSearch(dir: string, q: string, limit: number, notBefore?:
 
 /**
  * #1104: the same search with a second, later cutoff for tool and other hook events; authored rows (Record, Recap, Compact)
- * keep `notBefore`. Not exported by src/index.ts: the host `captureSearch` signature is unchanged.
+ * keep `notBefore`. `deadline` is a display read's: it caps the lock wait, and contention then throws. Not exported by src/index.ts: the host `captureSearch` signature is unchanged.
  */
-export function captureSearchWindows(dir: string, q: string, limit: number, notBefore: string | undefined, toolNotBefore: string | undefined, options: CaptureSearchOptions & { weights?: RankingWeights } = {}): { row: CaptureRow; rank: number }[] {
+export function captureSearchWindows(dir: string, q: string, limit: number, notBefore: string | undefined, toolNotBefore: string | undefined, options: CaptureSearchOptions & { waitMs?: number; deadline?: number; weights?: RankingWeights } = {}): { row: CaptureRow; rank: number }[] {
   const match = ftsTerms(q);
   if (!match || !Number.isSafeInteger(limit) || limit < 1 || !fts5Available() || !existsSync(join(dir, "capture.db"))) return [];
   const weightEvents = options.weightEvents !== false, onePerSession = options.onePerSession ?? weightEvents;
@@ -340,7 +340,9 @@ export function captureSearchWindows(dir: string, q: string, limit: number, notB
   let db: Database | undefined;
   try {
     db = new Database(join(dir, "capture.db"), { readonly: true });
-    db.run("PRAGMA busy_timeout = 3000");
+    // As remainingReadMs, spelled out because the ablation harness copies this module without read-deadline.ts.
+    const waitMs = options.waitMs ?? 3000, left = options.deadline === undefined ? waitMs : Math.max(0, Math.min(waitMs, Math.floor(options.deadline - performance.now())));
+    db.run(`PRAGMA busy_timeout = ${left}`);
     if (!db.query("SELECT 1 FROM sqlite_master WHERE name = 'fts' AND type = 'table'").get()) return [];
     // Filter first, then sort once. In the grouped path the first row of each session is
     // its best complete-score match, so stopping at limit cannot hide a better unread row.
@@ -368,7 +370,11 @@ export function captureSearchWindows(dir: string, q: string, limit: number, notB
       if (selected.length === limit) break;
     }
     return selected;
-  } catch { return []; }
+  } catch (error) {
+    // A display read names contention (`read_busy`) instead of answering without its capture rows.
+    if (options.deadline !== undefined && /^SQLITE_(BUSY|LOCKED)/.test(String((error as { code?: unknown } | null)?.code ?? ""))) throw error;
+    return [];
+  }
   finally { db?.close(); }
 }
 

@@ -23,7 +23,8 @@ import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile } from "../memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../memory/capture-windows.ts";
 import { strictAuthoredFloorDays } from "../memory/settings-file.ts";
-import { catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
+import { type CatalogScanOptions, catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
+import { strictSettings } from "../memory/wait-settings.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
 import { decayDays } from "../memory/settings-file.ts";
@@ -418,7 +419,7 @@ export const plugin = {
           return { ok: true, message: `Capture capacity set to ${written.capMb} MB, ${written.retentionDays} days, ${written.toolRetentionDays} tool days` };
         }
         case "project_forget": {
-          const key = requireShard(base, projectArg(input)), state = projectState(base, key), shard = readCatalogFresh(base).find(p => p.key === key);
+          const key = requireShard(base, projectArg(input)), state = projectState(base, key), shard = readCatalogFresh(base, strictSettings(base) as CatalogScanOptions).find(p => p.key === key);
           const blocked = gate(input, sha({ key, state }), { verb: "Forget project", changes: [{ op: "log", target: "lifecycle.jsonl", note: `forget ${key}` }],
             preview: [`forget ${key} (now ${state}; capture ${shard?.captureRows ?? 0} rows)`, "Forget is an append-only record that takes the project out of recall and every listing for good. Nothing is erased."],
             warnings: ["This cannot be undone."] });

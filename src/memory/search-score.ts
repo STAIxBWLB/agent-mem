@@ -33,6 +33,9 @@ export function rankingWeights(setting: SettingReader): RankingWeights {
     record: setting("ranking.record_weight", CAPTURE_RECORD_WEIGHT), monthDays: setting("ranking.month_days", MONTH_DAYS),
   };
 }
+/** One cross-project search hands its weights to every shard under this key, off the public SearchFilter. */
+export const SEARCH_WEIGHTS = Symbol("search weights");
+export type WeightedSearch = { [SEARCH_WEIGHTS]?: RankingWeights };
 export const DEFAULT_RANKING_WEIGHTS: RankingWeights = Object.freeze(rankingWeights((_key, builtIn) => builtIn));
 export function captureEventWeight(event: string, weights: RankingWeights = DEFAULT_RANKING_WEIGHTS): number {
   if (event === "Record") return weights.record;

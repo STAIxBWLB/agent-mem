@@ -1,3 +1,5 @@
+import { machineSettings } from "./settings-file.ts";
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { memorySessionProcessOptions } from "./platform.ts";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -201,7 +203,7 @@ export function capacityReport(opts: {
   mkdirSync(base, { recursive: true, mode: 0o700 }); // a report on a fresh home still needs a path df can read
   const now = opts.now ?? Date.now;
   const since = new Date(now() - GROWTH_DAYS * 24 * 3600_000).toISOString();
-  const shards = walkShards(base), stateOf = lifecycleResolver(base);
+  const shards = walkShards(base), waitMs = sqliteWaitMs(machineSettings(base)), stateOf = lifecycleResolver(base);
   let bytes = 0, rows = 0, growthRows = 0, growthBytes = 0, authoredGrowthBytes = 0, forgottenBytes = 0;
   const perShard: SplitInput["shards"] = [];
   const floorDays = strictAuthoredFloorDays(base), ceilingDays = authoredCeilingDays(floorDays);
@@ -209,12 +211,12 @@ export function capacityReport(opts: {
   for (const shard of shards) {
     let useBytes = 0, growthShard = 0, lastAt: string | null = null;
     for (const dir of shard.machineDirs) {
-      const total = captureShardStats(dir);
+      const total = captureShardStats(dir, waitMs);
       rows += total.rows;
       bytes += total.bytes;
       useBytes += total.bytes;
       if (total.lastAt && (lastAt === null || total.lastAt > lastAt)) lastAt = total.lastAt;
-      const growth = captureShardGrowth(dir, since);
+      const growth = captureShardGrowth(dir, since, waitMs);
       growthRows += growth.rows;
       growthBytes += growth.bytes;
       authoredGrowthBytes += growth.authoredBytes;

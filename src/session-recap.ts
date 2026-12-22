@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from "node:util";
 import { fitSummaryProjection, flattenRecapControls, recapDisplayExcerpt } from "./brief-capture.ts";
-import { HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
+import { HOOK_OUTPUT_BYTES } from "./hook-contract.ts";
+import { hookContextSetting } from "./hook-limits.ts";
 import type { RecapSkip } from "./memory/metrics.ts";
 import type { MemoryPolicy } from "./memory/policy.ts";
 
@@ -15,6 +16,9 @@ export interface RecapDisplay {
   source: "startup" | "compact";
   policy: MemoryPolicy;
   skip?: (reason: RecapSkip) => void;
+  /** The hook's home and directory, whose `hook.context_bytes` also bounds the display. */
+  base?: string;
+  cwd?: string;
 }
 
 /** Set by the hook with the display on or off. Only after the final screen does it consult the setting. */
@@ -63,7 +67,7 @@ export async function withSessionRecap(
       lines.push("- " + text);
     }
     const systemMessage = lines.join("\n"), visible = { ...output, systemMessage };
-    if (Buffer.byteLength(systemMessage) > HOOK_CONTEXT_BYTES || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return omit("output-bytes");
+    if (Buffer.byteLength(systemMessage) > hookContextSetting(display.base, display.cwd) || Buffer.byteLength(JSON.stringify(visible)) + 1 > HOOK_OUTPUT_BYTES) return omit("output-bytes");
     if (performance.now() >= deadline) return omit("deadline");
     const approved = await publicBefore(policy, { systemMessage }, deadline);
     if (!approved) return omit(approved === null ? "error" : approved === false ? "policy" : "deadline");

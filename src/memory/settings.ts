@@ -12,7 +12,7 @@ import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoCon
 import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
 import { canonicalPath } from "./platform.ts";
 import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
-import { captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource } from "./settings-file.ts";
+import { captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 import { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
@@ -40,7 +40,7 @@ function readSettingsFile(path: string, allowed?: (def: SettingDef) => boolean):
   catch (error) {
     if (!(error instanceof MemoryConfigError)) throw error;
     // refusal-by-design: operator-knowledge Repair the named file before invoking the settings reader again.
-    throw new MemoryConfigError(`${error.message}. See docs/configuration.md for the settings file.`, path);
+    throw new MemorySettingsError(`${error.message}. See docs/configuration.md for the settings file.`, path, "it cannot be read as a plain JSON file");
   }
   if (raw === undefined) return new Map();
   return validateSettingsObject(raw, path, allowed && (key => {

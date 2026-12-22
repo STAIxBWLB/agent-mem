@@ -5,10 +5,11 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { CaptureAppend, CaptureInput } from "./memory/capture.ts";
 import { parseRecordLines, type ParsedRecord, type RecordDropReason } from "./hook-record.ts";
-import { captureSessionKey, CAPTURE_MAX_EXCERPT, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputLine, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
+import { captureSessionKey, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputLine, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
-import { configuredPolicyOptions, loadAmemConfig, repoConfigRoot } from "./memory/config.ts";
+import { configuredPolicyOptions } from "./memory/config.ts";
+import { lazyModule } from "./memory/lazy-module.ts";
 import { fold } from "./memory/policy.ts";
 import { stripPrivateSpans } from "./memory/private-spans.ts";
 import { looksSecret } from "./memory/screen.ts";
@@ -16,6 +17,7 @@ import { appendMetrics, type CaptureDropReason } from "./memory/metrics.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { HOOK_EVENTS, HOOK_INPUT_BYTES } from "./hook-contract.ts";
 import { isOwnAmemReadCall } from "./amem-read-tools.ts";
+const limits = lazyModule((): typeof import("./hook-limits.ts") => require("./hook-limits.ts"));
 
 // #199: v1 records (closed key set, no format field) are read, never written. Every 0.14-0.17 decoder deletes a record it cannot verify,
 // so a record that adds a field publishes under a name the v1 pattern does not match (`hook-v2-`); old versions then ignore it
@@ -744,11 +746,11 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const content = event === "PostToolUseFailure" ? value.error ?? value.tool_response ?? "" : value.prompt ?? value.last_assistant_message ?? value.tool_response ?? "";
   // F4: the person's configured caps apply at staging. Replay (`decoded`) re-normalizes with the built-in caps, which are the ceiling, so a record
   // staged under a tighter cap still verifies after the cap is raised or removed.
-  const configured = loadAmemConfig(base, repoConfigRoot(cwd)).config;   // the repository's .amem/config narrows here too
+  const configured = limits().hookCaptureConfig(base, cwd);   // the repository's .amem/config narrows here too
   const toolEvent = event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
   const contentText = typeof content === "string" ? content : JSON.stringify(content) ?? "";
   const excerpt = toolEvent
-    ? clipCaptureUtf8(toolCaptureExcerpt(toolInputLine(tool), contentText), Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT))
+    ? clipCaptureUtf8(toolCaptureExcerpt(toolInputLine(tool), contentText), configured.excerptBytes)
     : contentText;
   // #173: attribution. Only a fixed-width hash of the native session id is kept, never the id or transcript path;
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.
@@ -777,7 +779,7 @@ export async function stageTranscriptCapture(input: CaptureFields, options: Opti
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
   const record = input.event === "Record";
   if (!record && !await policy.screen({ cwd, input })) return;
-  const configured = loadAmemConfig(base, repoConfigRoot(cwd)).config;
+  const configured = limits().hookCaptureConfig(base, cwd);
   if (record && (configured.records === false || input.subagent === true)) return;
   if (record) {
     if (typeof input.at !== "string" || !Number.isFinite(Date.parse(input.at))) { onRecordDrop?.("record_timestamp"); return; }
@@ -786,9 +788,9 @@ export async function stageTranscriptCapture(input: CaptureFields, options: Opti
     if (!line) { onRecordDrop?.("record_invalid"); return; }
     if (stripPrivateSpans(line.line) !== line.line
       || !await policy.screen({ cwd, input, paths: line.anchors.map(anchor => anchor.split("#")[0]!) })) { onRecordDrop?.("record_policy"); return; }
-    if (Buffer.byteLength(line.line) > Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT)) { onRecordDrop?.("record_length"); return; }
+    if (Buffer.byteLength(line.line) > configured.excerptBytes) { onRecordDrop?.("record_length"); return; }
   }
-  const capture = normalizeCaptureFields({ ...input, excerpt: clipCaptureUtf8(stripPrivateSpans(input.excerpt ?? ""), Math.min(CAPTURE_MAX_EXCERPT, configured.excerptBytes ?? CAPTURE_MAX_EXCERPT)) }, undefined,
+  const capture = normalizeCaptureFields({ ...input, excerpt: clipCaptureUtf8(stripPrivateSpans(input.excerpt ?? ""), configured.excerptBytes) }, undefined,
     text => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, denyPaths: configured.denyPaths });
   if (record && (capture.excerpt !== input.excerpt || JSON.stringify(capture.paths) !== JSON.stringify(input.paths ?? []))) { onRecordDrop?.("record_policy"); return; }

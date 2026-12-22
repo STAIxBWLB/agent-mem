@@ -1,3 +1,4 @@
+import { lenientStore } from "./memory/wait-settings.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readBriefCache } from "./brief-cache.ts";
@@ -17,7 +18,7 @@ export function prepareCuratedBriefCache(base: string, project: string): void {
     throw Error("curated cache preparation needs a memory directory and project; supply both before retrying off-hook");
   }
   const home = canonicalPath(base), key = resolveAlias(home, project), aliases = aliasedKeys(home, key);
-  const options = { memoryDir: home, deferPromotions: true, ...(aliases.length ? { reconcile: { canonical: key, aliases } } : {}) };
+  const options = { ...lenientStore(home), memoryDir: home, deferPromotions: true, ...(aliases.length ? { reconcile: { canonical: key, aliases } } : {}) };
   const store = existsSync(join(home, "shards.json")) ? openShardStore({ ...options, project: key }) : new MemoryStore(options);
   try {
     store.prepareCuratedBriefs([key]);

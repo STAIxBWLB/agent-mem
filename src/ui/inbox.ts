@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync } from "node:fs";
 import { join, relative } from "node:path";
 import { withPendingCandidates, type Candidate, type CandidateInput } from "../memory/candidates.ts";
+import { MemorySettingsError } from "../memory/settings-file.ts";
 import { capacityReport } from "../memory/capacity.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead } from "../memory/curated-read.ts";
@@ -65,7 +66,7 @@ export function visibleCandidate(candidate: Candidate, project: string, store: M
   return true;
 }
 export interface CapacityMemo { policy: string; until: number; item: InboxItem | null; captureConfig: string }
-export function inboxCaptureConfigVersion(base: string): string { return JSON.stringify(state(base, "capture-config.json")); }
+export function inboxCaptureConfigVersion(base: string): string { return JSON.stringify([state(base, "capture-config.json"), state(base, "settings.json")]); }
 export interface InboxComputation { items: InboxItem[]; more: number; policy: string; capacity: CapacityMemo; expiresAt: number | null }
 const order = (a: InboxItem, b: InboxItem) => Number(b.group === "alert") - Number(a.group === "alert") || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
 /** Only row-rendered fields cross the worker boundary; details stay in the item's panel. */
@@ -112,8 +113,15 @@ export function computeInbox(base: string, previous?: CapacityMemo, beforeProjec
   if (!capacity || capacity.policy !== revision || capacity.captureConfig !== captureConfig || Date.now() >= capacity.until) {
     let item: InboxItem | null = null;
     if (existsSync(base)) {
-      const report = capacityReport({ memoryDir: base });
-      if (policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays
+      let report: ReturnType<typeof capacityReport> | undefined;
+      try { report = capacityReport({ memoryDir: base }); }
+      catch (error) {
+        // An invalid settings file must not hide the rest of the inbox: it becomes the alert instead of the advice.
+        if (!(error instanceof MemorySettingsError)) throw error;
+        item = { id: "capacity:settings", group: "alert", kind: "capacity", title: "Capture capacity unavailable: settings.json is invalid", detail: oneLine(error.clientText, 300),
+          at: new Date().toISOString(), chip: { text: "settings", tone: "warn" }, verbs: [], link: { panel: "capacity" } };
+      }
+      if (report && policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays
         || report.currentToolRetentionDays !== report.proposal.toolRetentionDays)) {
         item = { id: "capacity:proposal", group: "alert", kind: "capacity", title: oneLine(`Capture capacity: ${report.current.capMb} MB / ${report.current.retentionDays} d (tool ${report.currentToolRetentionDays} d), proposed ${report.proposal.capMb} MB / ${report.proposal.retentionDays} d (tool ${report.proposal.toolRetentionDays} d)`),
           detail: oneLine(report.proposal.reason, 160), at: new Date().toISOString(), chip: { text: "proposal", tone: "warn" },
@@ -153,7 +161,7 @@ export interface InboxSourceState {
 }
 export interface InboxSources { paths: string[]; roots: string[]; states: Record<string, InboxSourceState>; version: string }
 const MAX_SOURCES = 16_384, MAX_TAIL_BYTES = 256 * 1024;
-const fixedFiles = ["amem.config.json", "capture-config.json", "formats.json", "profile.json", "shards.json", "aliases.jsonl", "lifecycle.jsonl", "roots.jsonl", "profile.lock", "public-prune-view.intent.json", "candidates.db", "candidates.db-wal"];
+const fixedFiles = ["amem.config.json", "capture-config.json", "settings.json", "formats.json", "profile.json", "shards.json", "aliases.jsonl", "lifecycle.jsonl", "roots.jsonl", "profile.lock", "public-prune-view.intent.json", "candidates.db", "candidates.db-wal"];
 const logDirectory = (value: string) => /(?:^|\/)(?:log|local)$/.test(value);
 const evidenceDirectory = (value: string) => /(?:^|\/)(?:public-prune-objects|public-prune-inputs|public-prune-input-sets|bridge-snapshots)(?:\/|$)/.test(value);
 function validPath(value: string): void {

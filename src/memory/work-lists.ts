@@ -1,3 +1,5 @@
+import { builtInSettings, type SettingReader } from "./settings-file.ts";
+import { sqliteWaitMs, STORE_SETTINGS, storeSettings } from "./wait-settings.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
 import { boundWal, closeWal } from "./sqlite-wal.ts";
@@ -31,6 +33,7 @@ export interface WorkListView { list: string; fields: WorkListFields; items: { t
 interface WorkListStoreOptions {
   base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number;
   aliases?: readonly string[]; exact?: boolean; briefProject?: string; timeRemaining?: () => number; busyTimeoutMs?: number; [EXISTING_ONLY]?: true;
+  [STORE_SETTINGS]?: SettingReader;
 }
 interface WorkRow { schema: typeof SCHEMA; project: string; machine: string; at: number; nonce: string; list: string; fields: WorkListFields; source?: WorkListSource; id: string }
 interface IndexedRow { row: WorkRow; position: number; order: string }
@@ -209,7 +212,7 @@ export class WorkListStore {
   private readonly readers = new Set<() => void>();
   private closed = false;
   // ponytail: retry after a possible shrink, at most every 128 writes, or after 1024 writes; a size-aware index could refine this.
-  private readonly briefRetryWrites = new Map<string, { remaining: number; shrinkCooldown: number }>();
+  private readonly briefRetryWrites = new Map<string, { remaining: number; shrinkCooldown: number; bound: number }>();
   private readonly briefPolicyOptions: (() => StandalonePolicyOptions) | undefined;
   /** #27: the work logs of keys aliased to this project that already have one; read beside this log through their own snapshot cursors, never written. */
   private readonly aliased: WorkListStore[] = [];
@@ -217,9 +220,11 @@ export class WorkListStore {
   constructor(options: WorkListStoreOptions) {
     if (!bounded(options.project, 1000) || typeof options.policy !== "function") throw new Error("invalid work-list input");
     this.timeRemaining = options.timeRemaining;
-    this.busyTimeoutMs = options.busyTimeoutMs ?? 3000;
-    if (this.timeRemaining !== undefined && typeof this.timeRemaining !== "function"
-      || !Number.isSafeInteger(this.busyTimeoutMs) || this.busyTimeoutMs < 0 || this.busyTimeoutMs > 3000) throw new Error("invalid work-list budget");
+    const asked = options.busyTimeoutMs;
+    if (asked !== undefined && (!Number.isSafeInteger(asked) || asked < 0 || asked > 3000)) throw new Error("invalid work-list budget");
+    // A no-wait open needs no settings, so the native hook path reads nothing here.
+    this.busyTimeoutMs = asked === 0 ? 0 : Math.min(asked ?? 3000, sqliteWaitMs(storeSettings(canonicalPath(options.base), options)));
+    if (this.timeRemaining !== undefined && typeof this.timeRemaining !== "function") throw new Error("invalid work-list budget");
     this.checkBudget();
     const base = canonicalPath(options.base);
     this.base = base;
@@ -262,7 +267,7 @@ export class WorkListStore {
         this.checkBudget();
         if (alias === this.project || !existsSync(join(shardDir(base, alias), "work", "log"))) continue;
         this.aliased.push(new WorkListStore({ base, project: alias, policy: options.policy, ...(options.now ? { now: options.now } : {}), exact: true,
-          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs, ...(this.existingOnly ? { [EXISTING_ONLY]: true as const } : {}) }));
+          timeRemaining: this.timeRemaining, busyTimeoutMs: this.busyTimeoutMs, [STORE_SETTINGS]: builtInSettings, ...(this.existingOnly ? { [EXISTING_ONLY]: true as const } : {}) }));
       }
       this.checkBudget();
     } catch (error) {
@@ -632,11 +637,13 @@ export class WorkListStore {
   }
 
   private async publishPolicyBrief(options: StandalonePolicyOptions, revision: string | undefined, row?: WorkRow, frame?: WriteFrame): Promise<void> {
-    const key = revision ?? "home", retry = this.briefRetryWrites.get(key);
+    const key = revision ?? "home", failed = this.briefRetryWrites.get(key);
+    // #1129: a raised brief.work_bytes may fit the set that failed, so the backoff holds only under the bound it failed at.
+    const retry = failed && workBriefBytes(this.base) <= failed.bound ? failed : undefined;
     const shrink = !!row && Object.values(row.fields).some(value => value === null);
     const shrinkRetry = !!retry && shrink && retry.shrinkCooldown <= 0;
     if (retry && retry.remaining > 1 && !shrinkRetry) {
-      this.briefRetryWrites.set(key, { remaining: retry.remaining - 1, shrinkCooldown: Math.max(0, retry.shrinkCooldown - 1) });
+      this.briefRetryWrites.set(key, { ...retry, remaining: retry.remaining - 1, shrinkCooldown: Math.max(0, retry.shrinkCooldown - 1) });
       return;
     }
     this.briefRetryWrites.delete(key);
@@ -667,6 +674,7 @@ export class WorkListStore {
   private publish(binding: WorkBriefBinding, brief: WorkBrief, key: string, shrinkRetry: boolean): boolean {
     const owner = [this, ...this.aliased].find(store => store.project === binding.project);
     if (!owner) return recordBriefPublicationFailure(this.base, "work", "source_unavailable"), false;
+    const bound = workBriefBytes(this.base);
     const written = owner.locked(() => {
       if (binding.revision && Buffer.byteLength(JSON.stringify(brief) + "\n") <= workBriefBytes(binding.base)) reserveWorkBriefSlot(binding);
       const ok = writeWorkBrief(binding, brief);
@@ -675,7 +683,7 @@ export class WorkListStore {
     });
     if (!written) {
       recordBriefPublicationFailure(this.base, "work", "byte_bound");
-      this.briefRetryWrites.set(key, { remaining: 1024, shrinkCooldown: shrinkRetry ? 128 : 0 });
+      this.briefRetryWrites.set(key, { remaining: 1024, shrinkCooldown: shrinkRetry ? 128 : 0, bound });
       if (this.briefRetryWrites.size > 5) this.briefRetryWrites.delete(this.briefRetryWrites.keys().next().value!);
     }
     return written;
@@ -725,7 +733,7 @@ export class WorkListStore {
 
 /** Open work history only when this project or one of its aliases already has a log directory. Reads of an absent
  * project remain in memory and never write its descriptor or create its work folder. */
-export function openWorkListStoreIfPresent(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; briefProject?: string; timeRemaining?: () => number; busyTimeoutMs?: number }): WorkListStore | undefined {
+export function openWorkListStoreIfPresent(options: { base: string; project: string; policy: WorkListPolicy; briefPolicyOptions?: () => StandalonePolicyOptions; now?: () => number; aliases?: readonly string[]; briefProject?: string; timeRemaining?: () => number; busyTimeoutMs?: number; [STORE_SETTINGS]?: SettingReader }): WorkListStore | undefined {
   const base = canonicalPath(options.base), project = resolveAlias(base, options.project);
   const keys = [project, ...(options.aliases ?? []).filter(alias => alias !== project)];
   const present = keys.some(key => {

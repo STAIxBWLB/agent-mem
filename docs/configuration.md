@@ -57,9 +57,9 @@ These settings apply only to this machine. An explicit argument, such as a tool 
 | `brief.work_bytes` | 16384 | 4096 to 65536 | Work snapshot size |
 | `brief.intent_bytes` | 2048 | 256 to 8192 | Default size of the MCP tool `amem_brief`; the `amem brief` command uses `brief.bytes` |
 | `evidence.default_bytes` | 4096 | 256 to 8192 | Default size of `amem_evidence` |
-| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence` |
+| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence`; at most `recall.max_limit` when the file sets both |
 | `recall.default_limit` | 20 | 1 to 100 | Default rows of an MCP recall tool; at most `recall.max_limit` |
-| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, even when a call asks for more; can only be lowered |
+| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, `amem_evidence` included, even when a call asks for more; can only be lowered. Below 20, set `recall.default_limit` too |
 | `store.list_limit` | 200 | 1 to 5000 | Default rows of the library list and search calls |
 ### Logs, housekeeping, doctor and sync
 
@@ -83,6 +83,27 @@ An unknown key or a value outside its range makes the file invalid. Commands tha
 | `sync.max_failures` | 30 | 1 to 1000 | Highest failure count kept; doctor reports repeated failure at three, or at this value when lower |
 
 The Record variant journal keeps eight days within 4 MiB so the report can read it in full. The lifecycle log has a fixed 8 MiB read limit (`MAX_LOG_BYTES`). A larger log is refused because a partial read could expose a forgotten project.
+
+## Capture limits and lock waits
+
+These settings can only lower the built-in value, which is also the largest allowed one. The lowest configured value wins.
+
+| Key | Default | Effect |
+| --- | ---: | --- |
+| `capture.max_excerpt` | 2000 | Stored characters of a capture row. A repository can lower it. |
+| `capture.max_paths` | 32 | Stored paths of a capture row. A repository can lower it. |
+| `hook.context_bytes` | 1200 | Bytes of context a hook adds, and of the recap it shows. A repository can lower it. |
+| `hook.handler_ms` | 140 | Time one hook may take. It must be at least the three `capture` times below added together. |
+| `capture.busy_timeout_ms` | 25 | Wait for a capture database lock before the row goes to the spool, and for a shard that `amem gc --empty-shards` checks |
+| `capture.evict_max_ms` | 25 | Time one capture write or `amem gc` batch may spend removing old rows |
+| `capture.spool_drain_ms` | 25 | Time one capture write may spend storing spooled rows |
+| `read.budget_ms` | 500 | Total lock wait of a search, list, show or other display read |
+| `sqlite.busy_timeout_ms` | 3000 | Lock wait of the note, work list, catalog and capture report databases |
+| `candidates.busy_timeout_ms` | 3000 | Lock wait of the candidate queue |
+
+A short wait makes commands report a busy store sooner and sends more capture rows to the spool. Placement, purge and sync import keep their fixed waits.
+
+If `settings.json` is invalid, `amem status`, `amem projects` and `amem sync --status` keep working on the built-in values, and `amem status` names the problem. Commands that open a store refuse until the file is fixed. Hooks and `amem ingest` use the built-in values.
 
 ## Capture export
 

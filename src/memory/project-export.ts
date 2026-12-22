@@ -1,3 +1,5 @@
+import { machineSettings } from "./settings-file.ts";
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, existsSync, lstatSync, openSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -195,7 +197,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
       if (!existsSync(dbFile)) continue;
       const db = new Database(dbFile, { readonly: true });
       try {
-        db.run("PRAGMA busy_timeout = 3000");
+        db.run(`PRAGMA busy_timeout = ${sqliteWaitMs(machineSettings(base))}`);
         for (const { row } of captureExportRows(db)) {
           if (!await allowed(row)) { withheld++; continue; }
           emit(row); counts.capture++;

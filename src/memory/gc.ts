@@ -1,12 +1,14 @@
+import { captureSettingsFrom, readSettingValues, settingsReader } from "./settings-file.ts";
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { collectRetiredIndexes, planRetiredIndexes } from "./retired-indexes.ts";
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions, readCaptureConfig } from "./capture.ts";
-import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
+import { CAPTURE_EVICT_MAX_BATCHES, CaptureStore, captureShardStats, type CaptureOptions } from "./capture.ts";
+import { CAPTURE_OFFLOAD_WATERMARK, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, captureMetaCount, captureOffloadHold } from "./capture-internal.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
-import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureCutoffs } from "./capture-windows.ts";
+import { authoredEventSql, captureCutoffs, type CaptureCutoffs, readCaptureWindows } from "./capture-windows.ts";
 
 /**
  * #15 T5 / D3: `amem gc`. Applies each shard's own R6 bounds (its retention window and size cap, the shard config over the home default) across every
@@ -27,19 +29,22 @@ export interface GcResult { dryRun: boolean; shards: GcShardResult[]; skipped: G
 export interface GcOptions { now?: () => number; dryRun?: boolean; /** Include the retired-index preview and cleanup in the caller's confirmation scope. */ retiredIndexes?: true; /** Calls to `evict()` per shard in this run (default 1: one R2 batch window). */ maxBatchesPerShard?: number }
 
 /** What gc would do: read-only counts per shard, nothing opened for writing. */
-export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] {
-  const now = opts.now ?? Date.now, stateOf = lifecycleResolver(base), out: GcShardPlan[] = [];
+export function planGc(base: string, opts: { now?: () => number } = {}): GcShardPlan[] { return planWith(base, opts.now ?? Date.now, readSettingValues(base)); }
+
+/** `values` is one strict settings read, so the preview and the eviction of one run use the same windows. */
+function planWith(base: string, now: () => number, values: ReadonlyMap<string, number>): GcShardPlan[] {
+  const waitMs = sqliteWaitMs(settingsReader(values)), settings = captureSettingsFrom(values), stateOf = lifecycleResolver(base), out: GcShardPlan[] = [];
   for (const shard of walkShards(base)) {
     const state = stateOf(shard.key);
     if (state === "forgotten") continue;
     let rows = 0, bytes = 0, expiredRows = 0, capMb = 0, retentionDays = 0, trimRows = 0;
     for (const dir of shard.machineDirs) {
-      const config = readCaptureConfig(dir, base);
+      const config = readCaptureWindows(dir, base, settings);
       capMb = config.capMb; retentionDays = config.retentionDays;
-      const stats = captureShardStats(dir), w = captureWindowDays(dir, base, config.retentionDays), cut = captureCutoffs(now(), w.tool, w.authored);
+      const stats = captureShardStats(dir, waitMs), cut = captureCutoffs(now(), config.tool, config.authored);
       rows += stats.rows; bytes += stats.bytes;
       if (!cut) continue;
-      const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base));
+      const eviction = planEviction(dir, cut, config.capMb * 1024 * 1024, captureOffloadHold(dir, base), waitMs);
       expiredRows += eviction.expiredRows; trimRows += eviction.trimRows;
     }
     out.push({ key: shard.key, state, rows, bytes, capMb, retentionDays, expiredRows, overCap: capMb > 0 && bytes > capMb * 1024 * 1024, trimRows });
@@ -51,14 +56,14 @@ export function planGc(base: string, opts: { now?: () => number } = {}): GcShard
 const EXPIRED = `at < ? AND (NOT ${authoredEventSql()} OR at < ?)`;
 
 /** Read-only: rows age eviction would take (per class, behind the offload watermark under a hold) and the cap trim after them. */
-function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean): { expiredRows: number; trimRows: number; failed?: true } {
+function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: boolean, waitMs: number): { expiredRows: number; trimRows: number; failed?: true } {
   const empty = { expiredRows: 0, trimRows: 0 };
   const file = join(dir, "capture.db");
   if (!existsSync(file)) return empty;
   try {
     const db = new Database(file, { readonly: true });
     try {
-      db.run("PRAGMA busy_timeout = 3000");
+      db.run(`PRAGMA busy_timeout = ${waitMs}`);
       return db.transaction(() => {
         let watermark = 0;
         if (hold) {
@@ -84,11 +89,13 @@ function planEviction(dir: string, cut: CaptureCutoffs, capBytes: number, hold: 
 export function runGc(base: string, opts: GcOptions = {}): GcResult {
   const maxBatches = opts.maxBatchesPerShard ?? 1;
   if (!Number.isSafeInteger(maxBatches) || maxBatches < 1 || maxBatches > 1000) throw new Error("maxBatchesPerShard takes a number from 1 to 1000");
+  // An invalid settings file refuses here, before a retired index or a row is removed under the built-in windows.
+  const values = readSettingValues(base), settings = captureSettingsFrom(values);
   const now = opts.now ?? Date.now, stateOf = lifecycleResolver(base);
   const result: GcResult = { dryRun: opts.dryRun === true, shards: [], skipped: [],
     ...(opts.retiredIndexes ? { retiredIndexes: collectRetiredIndexes(planRetiredIndexes(base), opts.dryRun !== true) } : {}) };
   if (opts.dryRun === true) {
-    for (const plan of planGc(base, { now })) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap });
+    for (const plan of planWith(base, now, values)) result.shards.push({ key: plan.key, expired: plan.expiredRows, trimmed: 0, batches: 0, remainingOverCap: plan.overCap });
     for (const shard of walkShards(base)) if (stateOf(shard.key) === "forgotten") result.skipped.push({ key: shard.key, reason: "forgotten" });
     return result;
   }
@@ -100,7 +107,7 @@ export function runGc(base: string, opts: GcOptions = {}): GcResult {
         const machine = dir.slice(dir.lastIndexOf("/") + 1);
         // `ignore`: gc must reach an archived shard, and it never appends.
         // The enumerated physical shard exactly once, as planGc reads it, never an alias destination (#1104).
-        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true } as CaptureOptions);
+        const store = new CaptureStore({ memoryDir: base, project: shard.key, machine, now, lifecycle: "ignore", [CAPTURE_PHYSICAL_SHARD]: true, [CAPTURE_SETTINGS]: settings } as CaptureOptions);
         try {
           for (let call = 0; call < maxBatches; call++) {
             // #1104 Design 6: the gc-only age pass (each class past its own window) first, then evict() (authored window, cap trim).

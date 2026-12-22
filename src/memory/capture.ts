@@ -1,5 +1,5 @@
 import { assertNoPendingPurge } from "./purge-intent.ts";
-import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
+import { ADVANCE_CAPTURE_OFFLOAD, APPEND_CLAUDE_MEM_IMPORT, DRAIN_CAPTURE_TOOL_ROWS, COUNT_EXPIRED_CAPTURE_ROWS, CAPTURE_PHYSICAL_SHARD, CAPTURE_SETTINGS, EVICT_CAPTURE_KEEPING_COUNT, CAPTURE_OFFLOAD_CAP_LOSS, CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, captureOffloadHold, readCaptureConfigObject, type CaptureDeletionRow } from "./capture-internal.ts";
 import { invalidateBriefCache, pendingBriefEvictions } from "../brief-cache.ts";
 import { assertFormatFloor } from "./formats.ts";
 import { Database } from "bun:sqlite";
@@ -17,11 +17,10 @@ import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 // The writers below (writeCaptureConfigFile, writeCaptureConfig) are #808 (T4) scope and still name the built-ins.
-import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings, DOCTOR_SETTINGS, type DoctorInput } from "./settings-file.ts";
-import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureLimit, captureSetting, readCaptureSettings, DOCTOR_SETTINGS, type CaptureSettings, type DoctorInput } from "./settings-file.ts";
+import { authoredEventSql, captureCutoffs, captureWindowDays, configValues, effectiveCaptureConfig, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
-import { SPOOL_MAX_MS } from "./capture-input.ts";
 
 /**
  * #13 design A, tier 2, born sharded (#15 T1): machine-local capture, one shard per project key. A shard lives at
@@ -171,14 +170,6 @@ interface NormalizedCapture {
   nonce?: string;
 }
 
-const configValues = (parsed: Record<string, unknown>): Partial<CaptureConfig> => {
-  const capMb = Number(parsed.cap_mb), retentionDays = Number(parsed.retention_days);
-  return {
-    ...(Number.isFinite(capMb) && capMb > 0 ? { capMb } : {}),
-    ...(Number.isFinite(retentionDays) && retentionDays > 0 ? { retentionDays } : {}),
-  };
-};
-
 /** The R6 settings one config file holds; absent or invalid keys are simply not set. */
 export function readCaptureConfigFile(path: string): Partial<CaptureConfig> {
   return configValues(readCaptureConfigObject(path));
@@ -198,23 +189,6 @@ export function writeCaptureConfigFile(path: string, config: Partial<CaptureConf
  */
 export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
   return effectiveCaptureConfig(dir, base).config;
-}
-
-function effectiveCaptureConfig(dir: string, base?: string, includeHold = false, snapshot?: ReturnType<typeof readCaptureSettings>) {
-  const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
-  const homeDefault = configValues(home);
-  const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
-  const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
-  // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
-  const settings = base === undefined ? {} : snapshot ?? readCaptureSettings(base);
-  return {
-    sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
-    config: {
-      capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? captureSetting(settings, "capMb"),
-      retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? captureSetting(settings, "retentionDays"),
-    },
-    offloadHold: includeHold && base !== undefined && captureOffloadHold(dir, base, home),
-  };
 }
 
 /** Adjust a shard's own R6 bounds (an override of the home default); merged over that shard's current file. */
@@ -269,6 +243,8 @@ export class CaptureStore {
   private readonly db: Database;
   private readonly now: () => number;
   private readonly screen: (text: string) => boolean;
+  /** The settings this open read once; every limit below comes from it. */
+  private readonly settings: CaptureSettings;
   private readonly caps: import("./capture-input.ts").CaptureCaps;
   private readonly capMb: number;
   private readonly retentionDays: number;
@@ -318,8 +294,10 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const snapshot = this.readOnly ? (opts as DoctorInput)[DOCTOR_SETTINGS]?.capture : undefined;
-    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, snapshot);
+    const snapshot = (opts as { [CAPTURE_SETTINGS]?: CaptureSettings })[CAPTURE_SETTINGS] ?? (this.readOnly ? (opts as DoctorInput)[DOCTOR_SETTINGS]?.capture : undefined);
+    const repoRoot = opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd);
+    const { config, offloadHold, sources, settings } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, repoRoot, snapshot);
+    this.settings = settings;
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;
@@ -327,13 +305,13 @@ export class CaptureStore {
     const windows = captureWindowDays(this.dir, this.base, this.retentionDays, opts.retentionDays !== undefined, sources);
     this.toolRetentionDays = windows.tool; this.authoredDays = windows.authored;
     this.now = opts.now ?? Date.now;
-    const configured = loadAmemConfig(this.base, opts.cwd === undefined ? undefined : repoConfigRoot(opts.cwd)).config;
+    const configured = loadAmemConfig(this.base, repoRoot).config;
     // F4: the person's PII patterns screen every excerpt and their deny paths filter every path, whoever appends (hook, ingest or library). A host's own `screen` replaces only the secret part.
     const patterns = configured.piiPatterns.map(fold).filter(Boolean);
     const base = opts.screen ?? looksSecret;
     this.screen = patterns.length ? (text: string) => base(text) || patterns.some(pattern => fold(text).includes(pattern)) : base;
     const lowest = (a: number | undefined, b: number | undefined) => a === undefined ? b : b === undefined ? a : Math.min(a, b);
-    this.caps = { excerptBytes: lowest(opts.excerptBytes, configured.excerptBytes), paths: lowest(opts.capturePaths, configured.capturePaths),
+    this.caps = { excerptBytes: lowest(lowest(opts.excerptBytes, configured.excerptBytes), settings.maxExcerpt), paths: lowest(lowest(opts.capturePaths, configured.capturePaths), settings.maxPaths),
       ...(configured.denyPaths.length ? { denyPaths: configured.denyPaths } : {}) };
     const file = join(this.dir, "capture.db");
     if (this.readOnly) {
@@ -379,7 +357,7 @@ export class CaptureStore {
     try { assertNoPendingPurge(this.base); } catch (error) { db.close(); throw error; }
     try { if ((lstatSync(file).mode & 0o7777) !== 0o600) chmodSync(file, 0o600); } catch { /* best effort */ }
     try {
-      db.run(`PRAGMA busy_timeout = ${opts.busyTimeoutMs ?? CAPTURE_BUSY_TIMEOUT_MS}`);
+      db.run(`PRAGMA busy_timeout = ${opts.busyTimeoutMs === undefined ? captureLimit(settings, "busyTimeoutMs") : lowest(opts.busyTimeoutMs, settings.busyTimeoutMs)}`);
       db.run("PRAGMA journal_mode = WAL");
       // #687: bounded on every open, hooks included (a memory-only pragma). Capture never runs an explicit checkpoint: hooks must not wait.
       boundWal(db);
@@ -433,7 +411,7 @@ export class CaptureStore {
     let moved = 0;
     try {
       legacy = new Database(file);
-      legacy.run(`PRAGMA busy_timeout = ${CAPTURE_BUSY_TIMEOUT_MS}`); // never stall a hook on another project's migration
+      legacy.run(`PRAGMA busy_timeout = ${captureLimit(this.settings, "busyTimeoutMs")}`); // never stall a hook on another project's migration
       const rows = legacy.query("SELECT * FROM rows WHERE project = ? OR project = ? ORDER BY id").all(this.key, this.requestedKey) as RawRow[];
       // `legacy:<id>` spool ids make the move idempotent: a crash between the two writes replays nothing.
       this.db.transaction(() => {
@@ -666,7 +644,7 @@ export class CaptureStore {
       && (row.session === undefined || typeof row.session === "string" && SESSION_KEY.test(row.session)) && (row.subagent === undefined || row.subagent === true);
     candidates.sort((a, b) => a.name.localeCompare(b.name));
     for (const source of candidates) {
-      if (budget <= 0 || byteBudget <= 0 || performance.now() - started >= SPOOL_MAX_MS) break;
+      if (budget <= 0 || byteBudget <= 0 || performance.now() - started >= captureLimit(this.settings, "spoolDrainMs")) break;
       const file = join(directory, `${source.name}.offset-${source.offset}${source.skip ? "-skip" : ""}.draining-${randomBytes(12).toString("hex")}`);
       try { renameSync(source.file, file); } catch { continue; } // another drainer claimed this exact name
       let bytes: Buffer, size: number;
@@ -798,7 +776,7 @@ export class CaptureStore {
     if ("failed" in aged && aged.failed) return { expired, trimmed: 0, failed: true };
     const capBytes = this.capMb * 1024 * 1024;
     let trimmed = 0;
-    while (this.bytes() > capBytes && performance.now() - start < CAPTURE_EVICT_MAX_MS) {
+    while (this.bytes() > capBytes && performance.now() - start < captureLimit(this.settings, "evictMaxMs")) {
       let removed;
       try { removed = this.evictWhere("1 = 1", [], start, { offloadCapLoss: this.offloadHold, ...keep }); }
       catch (error) { if (keepCount && expired + trimmed > 0) return { expired, trimmed, failed: true }; throw error; }
@@ -859,7 +837,7 @@ export class CaptureStore {
     opts: { budget?: { batches: number }; offloadCapLoss?: boolean; keepCountOnLock?: true } = {}): { rows: number; bytes: number; exhausted: boolean; failed?: true } {
     const budget = opts.budget ?? { batches: CAPTURE_EVICT_MAX_BATCHES };
     let rows = 0, bytes = 0;
-    for (; budget.batches > 0 && performance.now() - start < CAPTURE_EVICT_MAX_MS; budget.batches--) {
+    for (; budget.batches > 0 && performance.now() - start < captureLimit(this.settings, "evictMaxMs"); budget.batches--) {
       const committed = rows > 0;
       let phase: "probe" | "batch" = "probe", step: { done: boolean };
       try {
@@ -1162,12 +1140,12 @@ function captureReadPlan(window: ReadWindow & { query?: string; match?: "substri
 }
 
 /** One shard's capture totals for the catalog and the capacity advisor, without opening a writer. */
-export function captureShardStats(dir: string): { rows: number; bytes: number; lastAt: string | null } {
+export function captureShardStats(dir: string, waitMs = 3000): { rows: number; bytes: number; lastAt: string | null } {
   if (!existsSync(join(dir, "capture.db"))) return { rows: 0, bytes: 0, lastAt: null };
   let db: Database | undefined;
   try {
     db = new Database(join(dir, "capture.db"), { readonly: true });
-    db.run("PRAGMA busy_timeout = 3000");
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     const row = db.query("SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b, MAX(at) AS last FROM rows").get() as { n: number; b: number; last: string | null };
     return { rows: row.n, bytes: row.b, lastAt: row.last };
   } catch { return { rows: 0, bytes: 0, lastAt: null }; }
@@ -1175,12 +1153,12 @@ export function captureShardStats(dir: string): { rows: number; bytes: number; l
 }
 
 /** One shard's capture added since an ISO time: the growth input of the R7 capacity advisor. */
-export function captureShardGrowth(dir: string, since: string): { rows: number; bytes: number; authoredBytes: number } {
+export function captureShardGrowth(dir: string, since: string, waitMs = 3000): { rows: number; bytes: number; authoredBytes: number } {
   if (!existsSync(join(dir, "capture.db"))) return { rows: 0, bytes: 0, authoredBytes: 0 };
   let db: Database | undefined;
   try {
     db = new Database(join(dir, "capture.db"), { readonly: true });
-    db.run("PRAGMA busy_timeout = 3000");
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     const row = db.query(`SELECT COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b, COALESCE(SUM(CASE WHEN ${authoredEventSql()} THEN bytes ELSE 0 END), 0) AS a FROM rows WHERE at >= ?`).get(since) as { n: number; b: number; a: number };
     return { rows: row.n, bytes: row.b, authoredBytes: row.a };
   } catch { return { rows: 0, bytes: 0, authoredBytes: 0 }; }
