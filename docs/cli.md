@@ -21,7 +21,9 @@ For console registration, run `bun <root>/bin/amem.js setup console --apply` sep
 
 The standalone executable bundles MCP skills and both built-in evaluation sets. Use the npm entry for hook execution, `ingest`, `setup hook-runtime`, `setup console`, `skills status`, `formats raise` and commands that attest placement writers.
 
-Before raising a format floor, stop any running release executables, including MCP servers started by clients. A compiled MCP setup receipt also blocks the writer inventory because it cannot identify an npm install root. For each client with a compiled receipt, run `bun <root>/bin/amem.js setup <client> --apply` to register the npm install and its receipt. For Antigravity, run this in each affected workspace. Preview the intended `formats raise` command through the npm entry and review the writer inventory before confirming. After the raise, you can register MCP again with a release executable that supports the new floor.
+A running verified pair counts as a writer at its package version. During `amem formats raise`, amem matches the live process image to the private installation, checks the pair, runs its bounded `--version` probe and rechecks the file and process identity. If verification fails or the version is below the requested floor, the raise stops.
+
+Before raising a format floor, stop any standalone release executables, including MCP servers started by clients. A compiled MCP setup receipt also blocks the writer inventory because it cannot identify an npm install root. For each client with a compiled receipt, run `bun <root>/bin/amem.js setup <client> --apply` to register the npm install and its receipt. For Antigravity, run this in each affected workspace. Preview the intended `formats raise` command through the npm entry and review the writer inventory before confirming. After the raise, you can register MCP again with a release executable that supports the new floor.
 
 ## CLI
 

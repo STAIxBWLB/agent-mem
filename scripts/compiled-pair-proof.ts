@@ -70,7 +70,8 @@ async function placementSync(image: string, root: string, store: string) {
   } finally { f.close(); }
 }
 
-export async function proveCompiledPair(binary: string, scratch: string, version: string, archive?: string): Promise<void> {
+export async function proveCompiledPair(binary: string, scratch: string, version: string, archive: string | undefined,
+  liveWriter: (image: string, root: string) => Promise<void>): Promise<void> {
   checkPairCoverage(pairCases.map(row => row.path));
   const { root, image, entry, update, store, bin } = installPair(binary, scratch, version, archive);
   const home = join(scratch, "user"), cwd = join(home, "project"), codex = join(home, ".codex");
@@ -121,6 +122,7 @@ export async function proveCompiledPair(binary: string, scratch: string, version
   const ingest = success(invoke(image, ["ingest", "codex", "--json"], cwd, env));
   assert.equal(JSON.parse(ingest).imported, 1, ingest);
   await placementSync(image, root, store);
+  await liveWriter(image, root);
 
   for (const marked of [false, true]) for (const { path, args } of pairCases) {
     const expected = invoke(entry, args, cwd, fresh(marked));
@@ -129,7 +131,7 @@ export async function proveCompiledPair(binary: string, scratch: string, version
     if (args.includes("--help")) success(expected);
   }
   console.log(JSON.stringify({ kind: "pair", paths: pairCases.length, marked: true, unmarked: true,
-    setup: true, ingest: true, placementSync: true, refusals: 3 }));
+    setup: true, ingest: true, placementSync: true, pairedWriter: true, refusals: 3 }));
 
   const paired: number[] = [], npm: number[] = [];
   for (let i = 0; i < 20; i++) for (const program of i % 2 ? [image, entry] : [entry, image]) {

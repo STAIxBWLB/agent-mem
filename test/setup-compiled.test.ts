@@ -153,8 +153,8 @@ test("#1113 formats raise checks ps comm for unrecognized executable writers", (
   put(join(f.bin, "ps"), `#!/bin/sh
 printf '%s\n' "$*" >> "$TEST_PS_CALLS"
 case "$*" in
-  '-axo pid=,args=') printf '%s\n' ' 998901 unrelated argv' ;;
-  '-axo pid=,comm=') printf '%s\n' ' 998901 /release path/amem' ;;
+  '-axo pid=,lstart=,args=') printf '%s\n' ' 998901 Tue Dec 22 08:18:15 2026 unrelated argv' ;;
+  '-axo pid=,lstart=,comm=') printf '%s\n' ' 998901 Tue Dec 22 08:18:15 2026 /release path/amem' ;;
   *) exit 2 ;;
 esac
 `, 0o700);
@@ -164,7 +164,7 @@ esac
   expect(result.stderr.toString()).toBe("");
   expect(result.exitCode).toBe(0);
   expect(JSON.parse(result.stdout.toString()).incomplete).toContain("an amem executable is running; stop it before retrying amem formats raise");
-  expect(readFileSync(calls, "utf8")).toBe("-axo pid=,args=\n-axo pid=,comm=\n");
+  expect(readFileSync(calls, "utf8")).toBe("-axo pid=,lstart=,args=\n-axo pid=,lstart=,comm=\n");
   expect(existsSync(join(f.memory, "formats.json"))).toBe(false);
 });
 
@@ -182,7 +182,7 @@ test("#1113 a quiescent compiled receipt still blocks format raise until npm set
   };
   put(join(f.bin, "ps"), `#!/bin/sh
 case "$*" in
-  '-axo pid=,args='|'-axo pid=,comm=') exit 0 ;;
+  '-axo pid=,lstart=,args='|'-axo pid=,lstart=,comm=') exit 0 ;;
   *) exit 2 ;;
 esac
 `, 0o700);

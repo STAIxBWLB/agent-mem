@@ -58,7 +58,7 @@ import { CaptureStore, readCaptureConfigFile, type CaptureConfig } from "./memor
 import { COMMANDS, CommandUsageError, commandHelp, commandPath, parseCommand, usageLine } from "./commands-table.ts";
 import { completionScript } from "./completion.ts";
 import { memoryHome, resolveMemoryHome } from "./memory/home.ts";
-import { memoryGitEnv, memoryGitSync, realPath } from "./memory/platform.ts";
+import { formatProcessTable, memoryGitEnv, memoryGitSync, realPath } from "./memory/platform.ts";
 import { RemoteRealmRefusal } from "./memory/sync-placement-remote-refusal.ts";
 import { placementSyncBoundMessage, placementSyncBoundReceipt } from "./memory/sync-placement-bound.ts";
 import { inspectionBoundReceipt } from "./memory/inspection-bound.ts";
@@ -1232,6 +1232,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     return rendered;
   }
   if (parsed.path[0] === "formats" && parsed.path[1] === "raise") {
+    const { pairedWriter } = await import("./compiled-pair.ts");
     const { planFormatRaise, applyFormatRaise, formatRaiseRefusal, installVersion, runningAmemRoots, unrecognizedAmemProcess } = await import("./memory/formats-raise.ts");
     const { readSetupWriterRoots } = await import("./setup.ts"), { readEffectiveSyncPlacementWriterRoots } = await import("./memory/sync-placement-effective-writers.ts");
     const [surface, minReader] = parsed.positionals;
@@ -1251,12 +1252,19 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       }
       let processArgs: string[] | undefined;
       try {
-        const rows = processTable(context)();
+        const starts = new Map<number, string>();
+        const rows = context.processTable ? context.processTable() : formatProcessTable("args", starts);
         // Unlike placement suggestions, the floor must account for possibly loaded, now absent preloads too.
         const running = runningAmemRoots(() => rows, context.embeddedAmem, () => incomplete.push("running writer limit exceeded"));
         for (const { pid, root, host } of running) add(host ? "library-host" : "running", root, pid, host);
-        const names = context.processTable ? undefined : readProcessTable("pid=,comm=");
-        if (unrecognizedAmemProcess(rows, running, names)) incomplete.push("an amem executable is running; stop it before retrying amem formats raise");
+        const names = context.processTable ? undefined : formatProcessTable("comm", starts);
+        const admitPair = (pid: number, deadline: number) => {
+          const pair = pairedWriter(pid, starts.get(pid) ?? "", deadline);
+          if (!pair || installVersion(pair.root) !== pair.version) return false;
+          writers.push({ source: "running", root: pair.root, version: pair.version, pid });
+          return true;
+        };
+        if (unrecognizedAmemProcess(rows, running, names, admitPair)) incomplete.push("an amem executable is running; stop it before retrying amem formats raise");
         processArgs = rows.split("\n");
       } catch { incomplete.push("running processes could not be listed"); }
       return { writers: writers.sort((a, b) => a.source.localeCompare(b.source) || a.root.localeCompare(b.root) || (a.pid ?? 0) - (b.pid ?? 0)), incomplete, ...(processArgs ? { processArgs } : {}) };

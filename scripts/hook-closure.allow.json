@@ -1,6 +1,6 @@
 {
   "//": "#729: modules allowed in the eager import closure of src/hooks.ts. Add one only with hook RSS evidence (docs/contracts.md).",
-  "maxKB": 426,
+  "maxKB": 429,
   "maxModules": 43,
   "modules": [
     "src/amem-read-tools.ts",

@@ -2,7 +2,7 @@
 export const HOST_API_VERSION = 1 as const;
 export const HOST_API_MIN = 1 as const;
 // Single-source platform helpers. Hub, local and Pi modules re-export these functions unchanged.
-import { lstatSync, realpathSync } from "node:fs";
+import { lstatSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { SpawnSyncOptions, SpawnSyncOptionsWithBufferEncoding, SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from "node:child_process";
 import { createRequire } from "node:module";
@@ -219,4 +219,53 @@ export function processLiveness(pid: unknown, signature?: string | null, identit
   }
   try { process.kill(pid, 0); return signature ? "unknown" : "live"; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH" ? "gone" : "unknown"; }
+}
+
+/** Preserve the start time from each ps observation. A disappearing/reused pid cannot supply pair evidence. */
+export function formatProcessTable(field: "args" | "comm", starts: Map<number, string>): string {
+  const table = childProcess().execFileSync("ps", ["-axo", "pid=,lstart=," + field + "="], {
+    encoding: "utf8", timeout: 3000, maxBuffer: 4 * 1024 * 1024, env: { ...memorySubprocessEnv(), LC_ALL: "C", TZ: "UTC" },
+  });
+  return table.split("\n").map(line => {
+    if (!line.trim()) return "";
+    const match = /^\s*(\d+)\s+(\w{3} \w{3} +\d+ \d\d:\d\d:\d\d \d{4})\s*(.*)$/.exec(line);
+    if (!match) throw Error("amem formats raise: process start time unavailable");
+    const pid = Number(match[1]), start = match[2]!;
+    starts.set(pid, field === "args" || starts.get(pid) === start ? start : "");
+    return pid + " " + match[3];
+  }).join("\n");
+}
+
+export function processImageIdentity(pid: number, deadline: number, trace?: string[]) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  const read = (file: string, args: string[]) => {
+    const timeout = Math.min(500, Math.floor(deadline - performance.now()));
+    if (timeout <= 0) return;
+    const r = childProcess().spawnSync(file, args, { ...memorySessionProcessOptions(), encoding: "utf8",
+      env: { ...memorySubprocessEnv(), LC_ALL: "C", TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 64 * 1024 });
+    if (!r.error && r.status === 0 && !r.stderr) return r.stdout;
+  };
+  try {
+    const start = () => read("/bin/ps", ["-p", String(pid), "-o", "lstart="])?.trim();
+    trace?.push("initial ps");
+    const before = start();
+    if (!before) return;
+    if (process.platform === "linux") {
+      trace?.push("image stat");
+      const exe = "/proc/" + pid + "/exe", { dev, ino, nlink } = statSync(exe, { bigint: true });
+      trace?.push("image link");
+      const path = readlinkSync(exe);
+      if (!nlink || path.endsWith(" (deleted)")) { trace?.push("deleted"); return; }
+      trace?.push("final ps");
+      const after = start();
+      if (after === before) return { path, dev, ino, start: before };
+      if (after) trace?.push("start changed");
+    } else if (process.platform === "darwin") {
+      // Only the leading executable txt record counts. Later txt records include mapped libraries.
+      const records = read("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-d", "txt", "-FpfDin"]);
+      const match = /^p(\d+)\nftxt\nD(0x[0-9a-f]+)\ni(\d+)\nn(\/[^\n]+)\n/i.exec(records ?? "");
+      if (match && Number(match[1]) === pid && start() === before)
+        return { path: match[4]!, dev: BigInt(match[2]!), ino: BigInt(match[3]!), start: before };
+    }
+  } catch { /* Losing the process or its image never grants writer evidence. */ }
 }
