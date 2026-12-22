@@ -399,6 +399,27 @@ test("a screened excerpt is empty when the redaction marker does not fit", async
   expect(await stageTranscriptCapture({ agent: "claude", event: "Compact", excerpt: "q", at }, options)).toBeUndefined();
 });
 
+test("a limit that cuts through a machine PII match keeps none of it, through either key and at every writer", async () => {
+  const pii = "Example Name", cap = pii.length - 1;
+  for (const key of ["capture.max_excerpt", "excerptBytes"] as const) {
+    const f = gitRig(), limit = (value: number) => {
+      writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [pii], ...(key === "excerptBytes" ? { excerptBytes: value } : {}) }));
+      if (key === "capture.max_excerpt") { mkdirSync(join(f.root, ".amem"), { recursive: true }); writeFileSync(join(f.root, ".amem", "settings.json"), JSON.stringify({ [key]: value })); }
+    };
+    const stored = (value: number, excerpt: string) => {
+      limit(value); const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.root });
+      try { store.append({ project: f.project, agent: "codex", event: "Stop", excerpt }); return store.rows().at(-1)!.excerpt; } finally { store.close(); }
+    };
+    expect(stored(cap, pii), key).toBe("");
+    expect(stored(20, `a long enough lead ${pii}`), key).toBe("[secret-screened]");
+    expect(stored(5, "harmless text"), key).toBe("harml");
+    // Both texts pass the screen of the raw input and match only once a line break or a private span is gone.
+    limit(cap); const options = { base: f.base, cwd: f.root };
+    expect(await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command: "Example\nName" }, tool_response: "" }, options), key).toBeUndefined();
+    expect(await stageTranscriptCapture({ agent: "claude", event: "Compact", excerpt: "Exam<private>x</private>ple Name", at: "2026-01-01T00:00:00.000Z" }, options), key).toBeUndefined();
+  }
+});
+
 test("#1129 D11: a running MCP server keeps its lock waits until restart, while a display read takes read.budget_ms per call", async () => {
   const f = rig(), start = () => createMemoryMcp({ cwd: f.root, base: f.base, project: f.project });
   new MemoryStore({ memoryDir: f.base }).close(); f.set({ "sqlite.busy_timeout_ms": 900, "candidates.busy_timeout_ms": 800, "read.budget_ms": 450 });

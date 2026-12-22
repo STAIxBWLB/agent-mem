@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { CaptureAppend, CaptureInput } from "./memory/capture.ts";
 import { parseRecordLines, type ParsedRecord, type RecordDropReason } from "./hook-record.ts";
-import { captureSessionKey, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipCaptureUtf8, normalizeCaptureFields, toolCaptureExcerpt, toolInputLine, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
+import { captureSessionKey, TRANSCRIPT_CAPTURE_EVENTS, legacySummaryReceipt, RecordNormalizationRefusal, clipScreened, normalizeCaptureFields, toolCaptureExcerpt, toolInputLine, type CaptureFields, type NormalizedCaptureFields } from "./memory/capture-input.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions } from "./memory/config.ts";
@@ -749,9 +749,10 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   const configured = limits().hookCaptureConfig(base, cwd);   // the repository's .amem/config narrows here too
   const toolEvent = event === "PreToolUse" || event === "PostToolUse" || event === "PostToolUseFailure";
   const contentText = typeof content === "string" ? content : JSON.stringify(content) ?? "";
-  const excerpt = toolEvent
-    ? clipCaptureUtf8(toolCaptureExcerpt(toolInputLine(tool), contentText), configured.excerptBytes)
-    : contentText;
+  const matches = (text: string) => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern)));
+  // Joining the fields can form a match the envelope screen did not see.
+  const excerpt = toolEvent ? clipScreened(toolCaptureExcerpt(toolInputLine(tool), contentText), configured.excerptBytes, matches) : contentText;
+  if (excerpt === undefined) return undefined;
   // #173: attribution. Only a fixed-width hash of the native session id is kept, never the id or transcript path;
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.
   const session = captureSessionKey(value.session_id);
@@ -761,7 +762,7 @@ export async function stageHookCapture(event: string, input: unknown, options: O
     ...(session ? { session } : {}), ...(subagent ? { subagent: true } : {}),
     ...(typeof value.tool_name === "string" ? { tool: value.tool_name } : {}), excerpt },
     undefined,
-    (text: string) => screened = looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),   // keep the normalizer's screen as well as the full envelope and bounded tool text screens
+    (text: string) => screened = matches(text),   // keep the normalizer's screen as well as the full envelope and bounded tool text screens
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, ...(configured.denyPaths.length ? { denyPaths: configured.denyPaths } : {}) });
   // The unchanged normalizer screen and final whole-capture policy also cover the joined input/content.
   // Enriched tool rows are refused rather than persisting the normalizer's redaction marker.
@@ -792,8 +793,10 @@ export async function stageTranscriptCapture(input: CaptureFields, options: Opti
     if (Buffer.byteLength(line.line) > configured.excerptBytes) { onRecordDrop?.("record_length"); return; }
   }
   let screened = false;
-  const capture = normalizeCaptureFields({ ...input, excerpt: clipCaptureUtf8(stripPrivateSpans(input.excerpt ?? ""), configured.excerptBytes) }, undefined,
-    text => screened = looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),
+  const matches = (text: string) => screened = looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern)));
+  const excerpt = clipScreened(stripPrivateSpans(input.excerpt ?? ""), configured.excerptBytes, matches); // removing a span can form a match
+  if (excerpt === undefined) { if (record) onRecordDrop?.("record_policy"); return; }
+  const capture = normalizeCaptureFields({ ...input, excerpt }, undefined, matches,
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, denyPaths: configured.denyPaths });
   if (record && (capture.excerpt !== input.excerpt || JSON.stringify(capture.paths) !== JSON.stringify(input.paths ?? []))) { onRecordDrop?.("record_policy"); return; }
   if (screened || capture.excerpt === "[secret-screened]" || !await policy.screen({ cwd, capture })) { if (record) onRecordDrop?.("record_policy"); return; }

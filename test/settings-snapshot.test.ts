@@ -203,18 +203,19 @@ test("import claude-mem and sync with a remote each read settings.json once", as
   }
 }, 60_000);
 
-test("doctor's capture section waits for the smaller of one second and sqlite.busy_timeout_ms", async () => {
+test("doctor's capture section and brief measurement wait for the smaller of one second and sqlite.busy_timeout_ms", async () => {
   const f = rig(); f.tool(1);
-  const real = Database.prototype.run, waits: string[] = [];
+  const real = Database.prototype.run, waits: string[] = [], brief: string[] = [];
   Database.prototype.run = function (this: Database, ...args: Parameters<typeof real>) {
-    const wait = /busy_timeout = (\d+)/.exec(String(args[0]))?.[1];
-    if (wait && new Error().stack?.includes("captureSection")) waits.push(wait);
+    const wait = /busy_timeout = (\d+)/.exec(String(args[0]))?.[1], stack = wait ? new Error().stack ?? "" : "";
+    if (wait && stack.includes("captureSection")) waits.push(wait);
+    if (wait && stack.includes("openCaptureStoreIfPresent") && stack.includes("session-brief")) brief.push(wait);
     return real.apply(this, args);
   } as typeof real;
   try {
     for (const [settings, wait] of [[{ "sqlite.busy_timeout_ms": 20 }, "20"], [{}, "1000"]] as const) {
-      waits.length = 0; f.set(json(settings)); await f.cli(["doctor", "--json"]).catch(() => undefined);
-      expect(waits[0]).toBe(wait);
+      waits.length = brief.length = 0; f.set(json(settings)); await f.cli(["doctor", "--json"]).catch(() => undefined);
+      expect(waits[0]).toBe(wait); expect(brief[0]).toBe(wait);
     }
   } finally { Database.prototype.run = real; }
 }, 60_000);

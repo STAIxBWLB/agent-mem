@@ -34,6 +34,7 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 ### Fixed
 
 - Kimi 1.5 ingest can resume a step split by the record limit and capture its completed Record once. A step that still cannot fit when read from its start is refused so ingestion can advance. Refs #1144.
+- A capture excerpt limit below the built-in one, set with `excerptBytes` or `capture.max_excerpt`, no longer keeps the first part of a personal-data match that it cuts through. The text is now screened before and after the cut. Refs #1129.
 - `amem decay --apply` refuses an invalid `settings.json`. Development builds after 0.65.0 treated recorded citations as unknown in that case and could demote or forget cited notes. 0.65.0 is not affected. Refs #1129.
 - Each command and console action takes its settings from one read of `settings.json`, so an edit made while it runs cannot change what it deletes or writes. Commands that ignored an invalid file, such as `amem spool replay --apply`, now refuse it before acting. `amem project export` refuses before it creates the destination, and `amem doctor` applies `sqlite.busy_timeout_ms` to its capture section. Refs #1129.
 - A refused `settings.json` now tells MCP clients and agent-marked reads which file, key and range to fix, without repeating stored values. `amem_evidence` obeys `recall.max_limit`, a raised `brief.work_bytes` takes effect at the next work write, and one cross-project search uses one settings read. Refs #1129.

@@ -33,7 +33,7 @@ import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, nearestRepoRootWithLog, readRepoScope, repoLogNearby, repoLogPresent, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
 import type { MemoryStore, View } from "./memory/store.ts";
 import { taskGroupKey } from "./memory/task-group.ts";
-import { lenientStore, STORE_SETTINGS } from "./memory/wait-settings.ts";
+import { lenientStore, sqliteWaitMs, STORE_SETTINGS } from "./memory/wait-settings.ts";
 import { openWorkListStoreIfPresent, type WorkListFields, type WorkListView } from "./memory/work-lists.ts";
 
 export interface BriefOptions { cwd: string; base?: string; project?: string; maxTokens?: number; policy?: StandalonePolicyOptions;
@@ -312,7 +312,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
     } else try {
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
-      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, [DOCTOR_SETTINGS]: snapshot, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
+      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, [DOCTOR_SETTINGS]: snapshot, busyTimeoutMs: options.measureOnly ? Math.min(1000, sqliteWaitMs(setting)) : 0, maxReadRows: 128, recentReadRows: true } : {}) });
       if (capture) {
         captureWindowDir = capture.dir;
         closers.push(() => capture!.close());

@@ -54,6 +54,12 @@ export function clipCaptureUtf8(text: string, maximumBytes: number): string {
   return out;
 }
 
+/** Clip to a configured limit. The text up to the built-in limit is screened first, so a match across the cut keeps nothing (undefined). */
+export function clipScreened(text: string, maximumBytes: number, screen: (text: string) => boolean): string | undefined {
+  const bounded = clipCaptureUtf8(text, CAPTURE_MAX_EXCERPT);
+  return maximumBytes < CAPTURE_MAX_EXCERPT && screen(bounded) ? undefined : clipCaptureUtf8(bounded, maximumBytes);
+}
+
 interface CommandWord { end: number; text: string; complete: boolean; dynamic: boolean }
 const commandBreak = (c: string): boolean => /[\s;&|()<>]/.test(c);
 const assignmentWord = /^[A-Za-z_][A-Za-z0-9_]*=/;
@@ -238,8 +244,9 @@ export function normalizeCaptureFields(input: CaptureFields, now: () => number =
   const paths = (input.paths ?? []).map(String).filter((p) => p && !isDenied(input.event === "Record" ? p.split("#")[0]! : p, caps.denyPaths ? [...caps.denyPaths] : [])).slice(0, maxPaths).map((p) => p.slice(0, 400));
   // `<private>` spans go first: they are never screened, counted or stored. The cap applies to what is left.
   const text = stripPrivateSpans(input.excerpt ?? ""), marker = "[secret-screened]";
-  let excerpt = text.slice(0, maxExcerpt);
-  if (text === marker || excerpt && screen(excerpt)) excerpt = marker.length <= maxExcerpt ? marker : ""; // the limit holds for the marker too
+  const bounded = text.slice(0, CAPTURE_MAX_EXCERPT); // screened before a lower limit cuts it: a match across the cut would leave its first part
+  let excerpt = bounded.slice(0, maxExcerpt);
+  if (text === marker || bounded && screen(bounded) || excerpt.length < bounded.length && excerpt && screen(excerpt)) excerpt = marker.length <= maxExcerpt ? marker : ""; // the limit holds for the marker too
   const session = typeof input.session === "string" && SESSION_KEY.test(input.session) ? input.session : undefined;
   const subagent = input.subagent === true;
   return { at, agent: input.agent, event: input.event, tool, paths, status, excerpt,
