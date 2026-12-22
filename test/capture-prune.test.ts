@@ -1,3 +1,6 @@
+import * as platform from "../src/memory/platform.ts";
+import { captureMaintenanceText } from "../src/memory/capture-prune-text.ts";
+import { CAPTURE_OFFLOAD_WATERMARK } from "../src/memory/capture-internal.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs";
@@ -302,4 +305,123 @@ test("CLI accepts repeatable classes and requires the matching preview fingerpri
     if (previous === undefined) delete process.env.AMEM_HOME;
     else process.env.AMEM_HOME = previous;
   }
+});
+
+for (const trigger of ["append", "drain"]) test(`#1109 ${trigger} consumes queued imports through the prune watermark`, () => {
+  const f = fixture();
+  const row = (delta: number, agent = "claude-mem") => ({ project: f.project, agent, event: "summary",
+    at: new Date(Date.parse(older) + delta).toISOString(), excerpt: agent + delta });
+  f.store.append(row(0));
+  const queue = join(f.store.dir, "spool.jsonl");
+  f.store.close();
+  fs.writeFileSync(queue, [row(-1), row(0), row(1), row(-1, "other")].map(r => JSON.stringify(r) + "\n").join(""));
+  expect(apply(f.base, prune("claude-mem-import")).shards[0]?.removedRows).toBe(1);
+  const store = f.open();
+  try {
+    if (trigger === "append") store.append(row(2, "other"));
+    else expect(store.drain()).toEqual({ drained: 2, skipped: 2 });
+    expect(store.drain()).toEqual({ drained: 0, skipped: 0 });
+    expect(store.rows().filter(r => r.agent === "claude-mem").map(r => r.excerpt)).toEqual(["claude-mem1"]);
+    expect(store.rows().some(r => r.excerpt === "other-1")).toBeTrue();
+  } finally { store.close(); }
+});
+
+for (const after of [2, 3]) test(`#1109 zero selected rows recheck after version read ${after}`, () => {
+  const f = fixture(), request = prune("claude-mem-import");
+  f.store.close();
+  const preview = previewCaptureMaintenance(f.base, request);
+  const stat = fs.lstatSync, journal = platform.realPath(f.file) + "-journal";
+  let reads = 0, afterAppend: Buffer | undefined;
+  // Inject after the plan's final snapshot or after the pre-open check, before BEGIN IMMEDIATE.
+  const spy = spyOn(fs, "lstatSync").mockImplementation(((...args: Parameters<typeof stat>) => {
+    const value = stat(...args);
+    if (args[0] === journal && ++reads === after) {
+      const store = f.open();
+      try { store.append({ project: f.project, at: older, agent: "claude-mem", event: "summary", excerpt: "concurrent" }); }
+      finally { store.close(); }
+      afterAppend = fs.readFileSync(f.file);
+    }
+    return value;
+  }) as typeof stat);
+  try {
+    expect(confirmCaptureMaintenance(f.base, request, preview.fingerprint).shards).toEqual([{ project: f.project, reason: "changed" }]);
+    expect(afterAppend).toBeDefined();
+    expect(fs.readFileSync(f.file).equals(afterAppend!)).toBeTrue();
+  } finally { spy.mockRestore(); }
+});
+
+test("#1109 zero selected rows leave the database unchanged and respect a writer", () => {
+  const f = fixture(), request = prune("claude-mem-import");
+  f.store.close();
+  const before = fs.readFileSync(f.file);
+  expect(apply(f.base, request).shards[0]).toMatchObject({ removedRows: 0, removedBytes: 0, remainingRows: 0 });
+  expect(fs.readFileSync(f.file)).toEqual(before);
+  const writer = new Database(f.file);
+  try {
+    writer.run("BEGIN IMMEDIATE");
+    expect(apply(f.base, request).shards[0]?.reason).toBe("busy");
+  } finally { writer.close(); }
+});
+
+test("#1109 lease inspection failures have fixed causes in JSON and text", () => {
+  const f = fragmented(), dir = join(f.base, "readers");
+  const check = (cause: string) => {
+    const before = snapshots(f.base), result = apply(f.base, compact);
+    expect(JSON.parse(JSON.stringify(result)).shards).toEqual([{ project: f.project, reason: "unavailable", cause }]);
+    expect(captureMaintenanceText(result)).toContain(cause);
+    expect(snapshots(f.base)).toEqual(before);
+  };
+  fs.mkdirSync(dir, { recursive: true });
+  const bad = join(dir, "bad.json");
+  fs.writeFileSync(bad, "{}");
+  check("invalid reader lease filename");
+  fs.unlinkSync(bad);
+  const malformed = join(dir, "1-" + "a".repeat(64) + ".json");
+  fs.writeFileSync(malformed, "{");
+  check("unreadable or invalid reader lease");
+  fs.unlinkSync(malformed);
+  const release = registerReaderLease(f.base);
+  const live = spyOn(platform, "processLiveness").mockReturnValue("unknown");
+  try { check("unknown reader liveness"); } finally { live.mockRestore(); release(); }
+  fs.rmdirSync(dir);
+  fs.writeFileSync(dir, "");
+  check("unreadable or invalid reader lease directory");
+});
+
+test("#1109 class preview distinguishes missing, zero and positive offload counts", () => {
+  const f = fixture(), request = prune("claude-mem-import");
+  for (const excerpt of ["one", "two"]) f.store.append({ project: f.project, agent: "claude-mem", event: "summary", at: older, excerpt });
+  const ids = f.store.rows().map(row => row.id).sort((a, b) => a - b);
+  f.store.close();
+  const absent = previewCaptureMaintenance(f.base, request);
+  expect(absent.shards[0]).not.toHaveProperty("aboveOffloadWatermark");
+  expect(captureMaintenanceText(absent)).not.toContain("offload watermark");
+  for (const [id, count] of [[ids[0]!, 1], [ids[1]!, 0]] as const) {
+    const db = new Database(f.file);
+    try { db.run("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [CAPTURE_OFFLOAD_WATERMARK, String(id)]); }
+    finally { db.close(); }
+    const preview = previewCaptureMaintenance(f.base, request);
+    expect(preview.shards[0]).toMatchObject({ rows: 2, aboveOffloadWatermark: count });
+    expect(captureMaintenanceText(preview)).toContain(count + " above the offload watermark");
+  }
+});
+
+test("#1109 compaction still reports a malformed lease that appears after the first admission", () => {
+  const f = fragmented(), preview = previewCaptureMaintenance(f.base, compact);
+  const before = fs.readFileSync(f.file), dir = join(f.base, "shard-readers");
+  fs.mkdirSync(dir, { recursive: true });
+  const read = fs.readdirSync, target = platform.realPath(dir);
+  let checks = 0;
+  const spy = spyOn(fs, "readdirSync").mockImplementation(((...args: Parameters<typeof read>) => {
+    const names = read(...args);
+    if (args[0] === target && ++checks === 1) fs.writeFileSync(join(dir, "bad.json"), "{}");
+    return names;
+  }) as typeof read);
+  try {
+    expect(confirmCaptureMaintenance(f.base, compact, preview.fingerprint).shards).toEqual([
+      { project: f.project, reason: "unavailable", cause: "invalid reader lease filename" },
+    ]);
+    expect(checks).toBe(2);
+    expect(fs.readFileSync(f.file)).toEqual(before);
+  } finally { spy.mockRestore(); }
 });

@@ -246,9 +246,11 @@ Prune reports the number of selected rows, total excerpt bytes and oldest and ne
 - `pre-tool-covered` selects PreToolUse rows with a later PostToolUse or PostToolUseFailure in the same identified session and tool. The later event is determined by capture row ID.
 - `exact-duplicate` selects duplicate rows with the same project, agent, event, tool, session and excerpt. This class keeps the lowest row ID in each group and preserves every authored Record, Recap and Compact row.
 
-Deletion runs in bounded batches. If the receipt shows remaining rows, preview again before confirming another batch. A shard that becomes busy or changes after confirmation preflight can be skipped even when another shard completes. Pruning claude-mem rows advances a per-shard timestamp watermark. Later claude-mem capture imports skip source rows at or below that mark even with `--restart` or a wider `--capture-days` window. This also skips older source rows that have never been imported.
+Deletion runs in bounded batches. If the receipt shows remaining rows, preview again before confirming another batch. A shard that becomes busy or changes after confirmation preflight can be skipped even when another shard completes. Pruning claude-mem rows advances a per-shard timestamp watermark. Both queued and new claude-mem imports skip source rows at or below that mark even with `--restart` or a wider `--capture-days` window. This also skips older source rows that have never been imported.
 
 Compact reports file bytes, free pages, their estimated reclaimable bytes, free disk space, and the disk requirement. It reserves twice the file size plus the larger of 16 MiB and 10% of the file size and checks available space again before running in-place SQLite `VACUUM`. Close live readers and sessions with reader leases before confirming. Busy shards are left in place. Hooks continue to spool when they meet the writer lock.
+
+A live reader or a locked database gives the shard a `busy` result. If compaction cannot verify a reader lease, the shard stays in place and the JSON receipt reports `reason` as `unavailable`. The `cause` field and the text receipt distinguish `unknown reader liveness`, `invalid reader lease filename`, `unreadable or invalid reader lease` and `unreadable or invalid reader lease directory`. Run `amem doctor` and preview again after checking the lease problem.
 
 ### Offload capture to a research archive
 

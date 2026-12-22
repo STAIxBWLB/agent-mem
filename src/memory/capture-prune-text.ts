@@ -19,7 +19,7 @@ export function captureMaintenanceText(result: CaptureMaintenancePreview | Captu
   }
   return result.shards.length ? result.shards.map(shard => {
     const prefix = `${safeProject(shard.project)}: `;
-    if (shard.reason) return prefix + reasons[shard.reason];
+    if (shard.reason) return prefix + (shard.cause ? shard.cause + ". " : "") + reasons[shard.reason];
     if (shard.fileBytes !== undefined) return prefix + `compacted to ${shard.fileBytes} bytes`;
     return prefix + `removed ${shard.removedRows} rows (${shard.removedBytes} stored bytes), ${shard.remainingRows} remaining`;
   }).join("\n") : "no local capture shards";

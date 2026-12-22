@@ -24,7 +24,9 @@ type ShardPreview = { project: string; rows: number; excerptBytes: number; oldes
   ({ project: string } & Compaction);
 export interface CaptureMaintenancePreview { preview: true; fingerprint: string; shards: ShardPreview[] }
 type PlanShard = { project: string; file: string; version: string; facts: ShardPreview; ids: CaptureDeletionRow[] };
-type ShardResult = { project: string; removedRows?: number; removedBytes?: number; remainingRows?: number; fileBytes?: number; reason?: CaptureMaintenanceRefusal["reason"] };
+type LeaseFailure = "unknown reader liveness" | "invalid reader lease filename" |
+  "unreadable or invalid reader lease" | "unreadable or invalid reader lease directory";
+type ShardResult = { project: string; cause?: LeaseFailure; removedRows?: number; removedBytes?: number; remainingRows?: number; fileBytes?: number; reason?: CaptureMaintenanceRefusal["reason"] };
 export interface CaptureMaintenanceResult { preview: false; fingerprint: string; shards: ShardResult[] }
 
 const BATCH_LIMIT = CAPTURE_EVICT_BATCH_ROWS * CAPTURE_EVICT_MAX_BATCHES;
@@ -164,9 +166,18 @@ function isBusy(error: unknown): boolean {
   return /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(String((error as { code?: unknown } | null)?.code ?? ""));
 }
 
+// Both admission checks use reader-lease errors. Never include a PID or path in the receipt.
+function leaseFailure(error: NodeJS.ErrnoException, base: string): LeaseFailure | undefined {
+  if (error.message.startsWith("legacy reader liveness is unknown (pid ")) return "unknown reader liveness";
+  if (error.message === "unverifiable reader lease filename") return "invalid reader lease filename";
+  if (error.message === "reader lease is unreadable or unverifiable") return "unreadable or invalid reader lease";
+  if (error.message === "reader lease directory is unreadable" || error.message === "reader lease directory is not a regular directory" ||
+      error.path === join(base, "readers") || error.path === join(base, "shard-readers"))
+    return "unreadable or invalid reader lease directory";
+}
+
 function applyShard(base: string, shard: PlanShard, evictMaxMs: number): ShardResult {
   const { file, project, facts, ids } = shard;
-  if ("rows" in facts && !facts.rows) return { project, removedRows: 0, removedBytes: 0, remainingRows: 0 };
   let db: Database | undefined;
   try {
     if (captureMaintenanceVersion(file) !== shard.version) throw changed();
@@ -208,8 +219,12 @@ function applyShard(base: string, shard: PlanShard, evictMaxMs: number): ShardRe
     return { project, fileBytes: Number(regular(file)?.size ?? 0n) };
   } catch (error) {
     if (error instanceof CaptureMaintenanceRefusal) return { project, reason: error.reason };
-    if (isBusy(error) || error instanceof Error && /reader is live|reader liveness|reader lease/i.test(error.message))
-      return { project, reason: "busy" };
+    if (isBusy(error)) return { project, reason: "busy" };
+    if (!("rows" in facts) && error instanceof Error) {
+      if (error.message.startsWith("legacy reader is live (pid ")) return { project, reason: "busy" };
+      const cause = leaseFailure(error, base);
+      if (cause) return { project, reason: "unavailable", cause };
+    }
     throw error;
   } finally { db?.close(); }
 }

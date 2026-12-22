@@ -128,7 +128,7 @@
       ]
     },
     "docs/cli.md": {
-      "verifiedAgainst": "7be0ef9866be47ffbf74b55006f3493648aef29c",
+      "verifiedAgainst": "e11cfd027c7b5689db86fc9a0f34001a33967a81",
       "paths": [
         "package.json",
         ".bun-version",
