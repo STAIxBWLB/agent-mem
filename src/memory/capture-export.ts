@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { aliasLogPath, resolveAlias } from "./aliases.ts";
 import { CAPTURE_MAX_EXCERPT, CAPTURE_MAX_PATHS, TRANSCRIPT_CAPTURE_EVENTS } from "./capture-input.ts";
-import { loadAmemConfig, machineConfigPath, repoConfigPath, repoConfigRoot } from "./config.ts";
+import { MemoryConfigError, loadAmemConfig, machineConfigPath, repoConfigPath, repoConfigRoot } from "./config.ts";
 import { assertFormatFloor, formatsPath } from "./formats.ts";
 import { hashJSON, readProfileJSON } from "./generation.ts";
 import { lifecyclePath, projectState } from "./lifecycle.ts";
@@ -13,10 +13,10 @@ import { createStandalonePolicy } from "./policy.ts";
 import { memoryProjectKey } from "./project.ts";
 import { stripPrivateDeep } from "./private-spans.ts";
 import { assertNoPendingPurge } from "./purge-intent.ts";
+import { MAX_CAPTURE_DATABASE_BYTES, SESSION_SNAPSHOT_ROWS } from "./settings-io-defaults.ts";
 import { readShardDescriptor, shardKeyHash } from "./shard.ts";
 
 const SCHEMA = "agent-mem.capture-read-only-export/v1";
-const MAX_ROWS = 1000, MAX_OUTPUT_BYTES = 4 * 1024 * 1024, MAX_DATABASE_BYTES = 512 * 1024 * 1024;
 const SESSION = /^[a-f0-9]{16}$/;
 type SessionOpenCause = "finished-session-evidence-unavailable" | "activity-after-session-end";
 type Reason = "absent" | "session-open" | "stale" | "pending-wal" | "bounds" | "unprovable";
@@ -76,7 +76,7 @@ function result(rows: string[], withheld: number, reason?: Reason, cause?: Sessi
 }
 
 function visitCaptureSession(base: string, key: string, session: string, pin: (path: string, identityOnly?: boolean) => void,
-  visit: (row: CaptureExportRow, paths: string[], machineId: string) => void, through?: number): number {
+  visit: (row: CaptureExportRow, paths: string[], machineId: string) => void, maxRows: number, through?: number): number {
   const bounded = through !== undefined;
   pin(join(base, "machine.json"));
   const machine = readProfileJSON(join(base, "machine.json"), 4096) as { id?: string } | undefined;
@@ -100,13 +100,13 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
   const dbStat = lstatSync(file, { throwIfNoEntry: false });
   if (!dbStat) return incomplete("absent");
   if (!dbStat.isFile() || dbStat.nlink !== 1) return incomplete("unprovable");
-  if (dbStat.size > MAX_DATABASE_BYTES) return incomplete("bounds");
+  if (dbStat.size > MAX_CAPTURE_DATABASE_BYTES) return incomplete("bounds");
   if (live) {
     // SQLite reads committed WAL frames as part of the snapshot. Its coordination sidecars can change while peers append.
     for (const suffix of ["-wal", "-shm", "-journal"]) {
       const stat = lstatSync(file + suffix, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.nlink !== 1)) return incomplete("unprovable");
-      if (stat && (stat.size > MAX_DATABASE_BYTES || suffix === "-wal" && dbStat.size + stat.size > MAX_DATABASE_BYTES))
+      if (stat && (stat.size > MAX_CAPTURE_DATABASE_BYTES || suffix === "-wal" && dbStat.size + stat.size > MAX_CAPTURE_DATABASE_BYTES))
         return incomplete("bounds");
     }
   } else {
@@ -141,8 +141,8 @@ function visitCaptureSession(base: string, key: string, session: string, pin: (p
       const query = db.query(`SELECT id, project, at, agent, event, tool,
         CASE WHEN length(CAST(paths AS BLOB)) <= 80000 THEN paths END AS paths,
         status, excerpt, session, subagent FROM rows WHERE session = ? AND id <= ? ORDER BY id LIMIT ?`);
-      for (const row of query.iterate(session, through ?? Number.MAX_SAFE_INTEGER, MAX_ROWS + 1) as Iterable<CaptureExportRow>) {
-        if (++count > MAX_ROWS) return incomplete("bounds");
+      for (const row of query.iterate(session, through ?? Number.MAX_SAFE_INTEGER, maxRows + 1) as Iterable<CaptureExportRow>) {
+        if (++count > maxRows) return incomplete("bounds");
         visit(row, checkedPaths(row, key, session), machineId);
       }
       return count;
@@ -169,7 +169,7 @@ export function readCaptureSessionSnapshot(base: string, project: string, sessio
       agent ??= row.agent;
       if (agent !== row.agent) return incomplete("unprovable");
       visit(row, paths);
-    }, through);
+    }, SESSION_SNAPSHOT_ROWS, through);
     assertNoPendingPurge(base);
     return count > 0 && [...pins].every(([path, { before, identityOnly }]) => stamp(path, identityOnly) === before);
   } catch { return false; }
@@ -186,11 +186,18 @@ export function exportCaptureSession(project: string, session: string, options: 
   const currentProject = () => resolveAlias(options.base, memoryProjectKey(options.cwd, { repositoryIsolation: true, strictGitErrors: true }));
   if (currentProject() !== key)
     throw new CaptureExportRefusal("Capture export needs the requested project's policy. Run amem capture export from that project.");
+  let settingsFile: string | undefined;
   try {
     const base = realPath(options.base), pins = new Map<string, string>();
     const pin = (path: string): void => { if (!pins.has(path)) pins.set(path, stamp(path)); };
     for (const path of [machineConfigPath(base), formatsPath(base), aliasLogPath(base), lifecyclePath(base), join(base, "machine.json"),
       ...(root ? [repoConfigPath(root)] : [])]) pin(path);
+    // The internal handoff snapshot shares the scan, but never needs the command settings registry.
+    const { resolveSettings, settingsPath } = require("./settings.ts") as typeof import("./settings.ts");
+    settingsFile = settingsPath(base);
+    pin(settingsFile);
+    const limits = resolveSettings(["capture_export.max_rows", "capture_export.max_output_bytes"], { base });
+    const maxOutputBytes = limits.get("capture_export.max_output_bytes")!.value!;
     const current = loadAmemConfig(base, root).config;
     if (JSON.stringify(current) !== JSON.stringify(config) || resolveAlias(base, project) !== key) return incomplete("stale");
     if (projectState(base, key) !== "active") return incomplete("unprovable");
@@ -210,9 +217,9 @@ export function exportCaptureSession(project: string, session: string, options: 
       const rowId = hashJSON([SCHEMA, machineId, key, session, row.id, row.at]);
       const line = JSON.stringify({ schema: SCHEMA, type: "capture", rowId, contentHash: hashJSON(body), ...body });
       bytes += Buffer.byteLength(line) + 1;
-      if (bytes > MAX_OUTPUT_BYTES) return incomplete("bounds");
+      if (bytes > maxOutputBytes) return incomplete("bounds");
       output.push(line);
-    });
+    }, limits.get("capture_export.max_rows")!.value!);
     if (!count) return incomplete("absent");
     if (!sawMainEnd) return incomplete("session-open", "finished-session-evidence-unavailable");
     if (latest?.event !== "SessionEnd" || latest.subagent === 1) return incomplete("session-open", "activity-after-session-end");
@@ -221,6 +228,7 @@ export function exportCaptureSession(project: string, session: string, options: 
     assertNoPendingPurge(base);
     return result(output, withheld);
   } catch (error) {
+    if (error instanceof MemoryConfigError && error.file === settingsFile) throw error;
     return error instanceof IncompleteCapture ? result([], 0, error.reason, error.detail) : result([], 0, "unprovable");
   }
 }

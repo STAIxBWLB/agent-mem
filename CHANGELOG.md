@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- Set external import limits with `import.max_files`, `import.max_depth`, `import.max_file_bytes` and `import.max_candidates_per_run`. Lower transcript ingest limits with `ingest.max_files`, `ingest.max_records` and `ingest.max_depth`, and capture export limits with `capture_export.max_rows` and `capture_export.max_output_bytes`. Refs #1129.
 - Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
 
 ### Changed
