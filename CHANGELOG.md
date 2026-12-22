@@ -9,6 +9,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Set external import limits with `import.max_files`, `import.max_depth`, `import.max_file_bytes` and `import.max_candidates_per_run`. Lower transcript ingest limits with `ingest.max_files`, `ingest.max_records` and `ingest.max_depth`, and capture export limits with `capture_export.max_rows` and `capture_export.max_output_bytes`. Refs #1129.
 - Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
 
+### Upgrade notes for hosts
+
+These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a placement home and upgrades from a release before 0.61.0. Later releases, including 0.65.0, keep the same behavior. Refs #1147.
+
+- Since 0.61.0, sync carries a declared writer root that is proven removed, so `amem sync` and `syncMemory` succeed after an install is deleted. Earlier releases refused with `declared writer, unavailable`. A changed root and any absence that is not proven, such as a dangling link, still refuse. A host that must stop on a removed install checks its own inventory with `amem migrate --sync-placement --writers`. Refs #864.
+- Since 0.61.0, sealed profile checks stay available while a writer renewal in the same epoch is pending. Earlier releases reported the profile unavailable from the renewal intent until the binding was refreshed. A host must not use that outage as its renewal signal. Refs #876.
+- Since 0.61.0, each `syncMemory` run on a placement home without a progress callback writes one status record. `amem sync --status --json` therefore also lists runs that succeeded or failed, where earlier releases recorded only busy skips. Filter `operations` by `state` and `skipped` and do not rely on the total. Refs #868.
+- A refused writer attestation makes `amem sync` exit 1. `amem sync --json` prints the result with `ok: false` and exits 0, as it has since 0.34.0, so a script must read `ok`. Refs #551.
+- Since 0.62.0, a placement busy skip prints `sync skipped: another sync or memory write holds a lock`. Read `skipped: "busy"` from the JSON result and do not match the text. Refs #911.
+
 ### Changed
 
 - Candidate admission now accepts `candidates.retention_count` from 1 to 500. Older writers can discard unseen candidates above 500. Lowering the limit keeps existing unseen candidates available for review. Refs #1129.
