@@ -241,6 +241,18 @@ export function readSettingValues(base: string): Map<string, number> {
   return values;
 }
 
+/**
+ * #1129: `setting(key, BUILT_IN)` over one read of the settings file, so one operation never mixes two versions of it.
+ * settings-coverage.test.ts checks that each call pairs a key with that key's registry constant.
+ */
+export type SettingReader = (key: string, builtIn: number) => number;
+export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
+/** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (lazy-module.ts). */
+export function machineSettings(base: string): SettingReader {
+  const values = readSettingValues(base);
+  return (key, builtIn) => values.get(key) ?? builtIn;
+}
+
 /** Capture and ingest ignore the entire file if any key or relation is invalid. */
 function readHookValues(base: string): ReadonlyMap<string, number> {
   try { return readSettingValues(base); } catch { return new Map(); }
