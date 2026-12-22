@@ -2,10 +2,15 @@
 
 References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies agent-hub issues and PRs; board tasks use `task N` without `#`.
 
-## Unreleased
+## 0.66.0
 
 ### Added
 
+- The release executable now provides the full amem CLI in a verified agent-suite installation. It runs MCP and `--version` directly and delegates other commands to the paired npm package. A standalone executable still refuses commands that require npm. Refs #1138.
+- Run `amem config show` to see each setting's effective value, source, range and scope. Save machine defaults in `settings.json` and lower supported repository limits in `.amem/settings.json`. Refs #1129.
+- Set capture defaults with `capture.cap_mb`, `capture.retention_days` and `capture.tool_retention_days`. Set advance notice of expiring captures with `capture.age_out_notice_days`. Existing capture configuration files take precedence over the window and size defaults. Refs #1129.
+- Set the default duration of new goal claims with `goal.lease_ms`. Existing claims keep their expiry. Refs #1129.
+- Configure candidate age, grace and due windows, review thresholds, imported decision and counter retention, and the decay preview age. The `dueWithin7Days` JSON field now counts candidates inside the configured warning window. Refs #1129.
 - When SessionStart returns no context, the local hook metric now records a content-free reason in `sessionStartOmission`, even when recap display is off. Refs #1146.
 - Count a verified running agent-suite executable at its paired package version during `amem formats raise`. Standalone executables still block the raise. Refs #1138.
 - Lower the context a hook adds with `hook.context_bytes` and the time it may take with `hook.handler_ms`, capture row limits with `capture.max_excerpt` and `capture.max_paths`, capture time limits with `capture.busy_timeout_ms`, `capture.evict_max_ms` and `capture.spool_drain_ms`, the display read budget with `read.budget_ms`, and lock waits with `sqlite.busy_timeout_ms` and `candidates.busy_timeout_ms`. With an invalid `settings.json`, `amem status`, `amem projects` and `amem sync --status` still work and `amem status` names the problem; commands that open a store refuse, and `amem gc` refuses before it removes anything. `amem search --all-projects` now reports `read_busy` when a capture database stays locked for the whole read budget, instead of leaving out its rows. MCP reads of capture rows wait with `capture.busy_timeout_ms`, not `read.budget_ms`. Restart running MCP servers after changing a lock wait. The console inbox shows only an alert until an invalid file, a symbolic link included, is repaired. Refs #1129.
@@ -29,7 +34,7 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 ### Changed
 
 - Candidate admission now accepts `candidates.retention_count` from 1 to 500. Older writers can discard unseen candidates above 500. Lowering the limit keeps existing unseen candidates available for review. Refs #1129.
-- `amem capacity` proposes the short-term capture windows, at most 14 days for tool events and 45 for authored rows, instead of up to 365 days. A candidate age plus shown grace above 45 days becomes the authored limit. Longer current windows are reported, and nothing changes until you confirm. JSON adds `currentToolRetentionDays`, `toolRetentionDays` on the proposal and each split row, and the reason `retention-above-short-term-window`. `projected.days` is now the proposed tool window. Refs #1114.
+- `amem capacity` now defaults to ceilings of 14 days for tool events and 45 for authored rows. The authored ceiling rises to the candidate age plus shown grace if needed. A shorter effective authored ceiling also limits the tool window. Split proposals protect idle shards. Longer current windows are reported, and nothing changes until you confirm. JSON adds `currentToolRetentionDays`, `toolRetentionDays` on the proposal and each split row, and the reason `retention-above-short-term-window`. `projected.days` is now the proposed tool window. Refs #1114.
 - `amem capacity apply`, its `--split` form and the console write the cap and both windows together. Without `--tool-retention-days`, the home command writes the proposed tool window instead of keeping the stored one. An authored window below the candidate age plus shown grace is refused, and so is a split preview saved by an older amem. Refs #1114.
 
 ### Fixed
@@ -46,6 +51,13 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 
 ### Compatibility with N-1 (0.65.0)
 
+- **Runtime and setup.** The npm package still requires Bun 1.5.0 or later. For the full executable CLI, upgrade the executable and npm package together in agent-suite. Standalone hook and skill setup still requires npm.
+- **Storage and capture.** In an isolated home written by 0.66.0, the released 0.65.0 CLI read both curated notes. Each version found the other's hook capture. The curated index remains at version 6.
+- **Mixed-version homes can lose rows early.** 0.65.0 ignores every key in the memory home's `settings.json` and leaves the file unchanged. Older hooks, MCP servers and other installations can remove captures or candidates earlier than expected. They ignore `capture.retention_days`, `capture.tool_retention_days`, `capture.cap_mb`, `candidates.age_days`, `candidates.shown_grace_days`, `candidates.retention_days` and `candidates.retention_count`. The older decay command also ignores `decay.days`. Upgrade every installation and restart its sessions and MCP servers before raising these limits.
+- **Longer capture windows during an upgrade.** If both versions must write to the same home, use 0.66.0 to preview `amem capacity apply --retention-days 90 --tool-retention-days 30`. Check the proposed cap and windows, then repeat with `--confirm`. Both versions honor the resulting `capture-config.json` unless a shard overrides it. This does not extend candidate retention.
+- **Retention check.** With 90 and 30 days set only in `settings.json` in an isolated home, 0.65.0 removed a 20-day-old tool row, a 50-day-old Recap and a 50-day-old pending candidate shown on its first day, despite a 60-day candidate age. With the same capture windows in `capture-config.json`, it kept both captures and still removed the candidate.
+- **CLI and JSON.** Regenerate split previews before confirming in 0.66.0. Capacity reports include the tool window. Compaction can report a lease inspection failure as `unavailable` with a `cause` instead of `busy`.
+- **MCP, hooks and plugin.** Existing tool names and hook entry points remain available. Restart MCP servers to pick up changed lock waits. SessionStart can now report an omission reason in local metrics.
 - **Host sync contract.** Compared with 0.65.0, the `syncMemory` signature and result fields are unchanged, and so are the result JSON and exit status of an `amem sync` that runs. The placement sync behavior under "Upgrade notes for hosts" above shipped in 0.61.0 and 0.62.0. A host that upgrades from a release before 0.62.0 follows those notes. Refs #1147.
 - **`amem sync` changes since 0.65.0.** `amem sync`, including `--if-due`, refuses an invalid `settings.json` before it syncs; `amem sync --status` does not read the file, and a `syncMemory` call does not refuse because of it. The interval, failure backoff and `--if-due` deadline can be configured, and the defaults are those of 0.65.0. After failures, the text of a `sync --if-due` that is not due now ends with `--force skips the backoff` instead of `the wait doubles up to a day; --force skips it`. Do not match that text. Refs #1129.
 
