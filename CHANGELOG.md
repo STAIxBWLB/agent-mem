@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- When SessionStart returns no context, the local hook metric now records a content-free reason in `sessionStartOmission`, even when recap display is off. Refs #1146.
 - Count a verified running agent-suite executable at its paired package version during `amem formats raise`. Standalone executables still block the raise. Refs #1138.
 
 - Verify the release executable with its paired npm package on macOS arm64 and Linux x64 before attaching either archive. Refs #1138.
