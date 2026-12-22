@@ -35,7 +35,7 @@ import { HANDLER_MS } from "../hooks.ts";
 
 export type SettingScope = "machine" | "repository-narrow" | "store-wide";
 export type SettingGroup = "A" | "B";
-export type SettingUnit = "days" | "ms" | "mb" | "bytes" | "count" | "ratio" | "weight";
+export type SettingUnit = "days" | "ms" | "mb" | "bytes" | "characters" | "count" | "ratio" | "weight";
 
 export interface SettingDef {
   readonly key: string;
@@ -169,7 +169,7 @@ export const SETTINGS: readonly SettingDef[] = [
   a("import.max_file_bytes", "import", "bytes", EXTERNAL_IMPORT_LIMITS.maxFileBytes, 1024, 64 * MIB, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
   a("import.max_candidates_per_run", "import", "count", EXTERNAL_IMPORT_LIMITS.maxCandidatesPerRun, 1, 10_000, ["settings-io-defaults.ts:EXTERNAL_IMPORT_LIMITS"]),
   // Group B: downward only.
-  b("capture.max_excerpt", "capture-limits", "bytes", CAPTURE_MAX_EXCERPT, ["capture-input.ts:CAPTURE_MAX_EXCERPT"], "repository-narrow"),
+  b("capture.max_excerpt", "capture-limits", "characters", CAPTURE_MAX_EXCERPT, ["capture-input.ts:CAPTURE_MAX_EXCERPT"], "repository-narrow"),
   b("capture.max_paths", "capture-limits", "count", CAPTURE_MAX_PATHS, ["capture-input.ts:CAPTURE_MAX_PATHS"], "repository-narrow"),
   b("hook.context_bytes", "capture-limits", "bytes", HOOK_CONTEXT_BYTES, ["hook-contract.ts:HOOK_CONTEXT_BYTES"], "repository-narrow"),
   b("hook.handler_ms", "hook-budgets", "ms", HANDLER_MS, ["hooks.ts:HANDLER_MS"]),

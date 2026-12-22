@@ -4,9 +4,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
-import { stageHookCapture } from "../src/hook-spool.ts";
+import { drainHookCaptures, stageHookCapture, stageTranscriptCapture } from "../src/hook-spool.ts";
+import { ingestTranscript } from "../src/ingest.ts";
 import { runHook } from "../src/hooks.ts";
 import { createMemoryMcp } from "../src/mcp-memory.ts";
+import { appendAlias } from "../src/memory/aliases.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { MemoryConfigError } from "../src/memory/config.ts";
@@ -18,6 +20,7 @@ import * as fts from "../src/memory/search-fts.ts";
 import * as vault from "../src/memory/vault.ts";
 import { retireEmptyShards } from "../src/memory/empty-shards.ts";
 import { hookCaptureConfig, hookContextBytes, hookContextSetting } from "../src/hook-limits.ts";
+import { importClaudeMem, importClaudeMemCapture, importClaudeMemWorkState } from "../src/memory/import.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { captureLimit, machineSettings, readCaptureSettings, REPOSITORY_NARROW } from "../src/memory/settings-file.ts";
@@ -185,6 +188,43 @@ test("a staged hook capture is cut to the configured excerpt and paths", async (
   expect(hookCaptureConfig(f.base, f.root)).toMatchObject({ excerptBytes: 400, capturePaths: 9 });
   const staged = (await stageHookCapture("Stop", { session_id: "s", last_assistant_message: "e".repeat(5000) }, { base: f.base, cwd: f.root }))!;
   const text = readFileSync(join(f.base, "hook-spool", staged.name), "utf8"); expect(text).toContain("e".repeat(400)); expect(text).not.toContain("e".repeat(401));
+});
+
+test("capture.max_excerpt counts characters; tool rows and transcript summaries hold that many UTF-8 bytes", async () => {
+  expect(settingDef("capture.max_excerpt")?.unit).toBe("characters");
+  for (const limit of [2000, 100]) {
+    const f = gitRig(), text = "가".repeat(3000), at = new Date(Date.now() - 60_000).toISOString(), options = { base: f.base, cwd: f.root };
+    if (limit !== 2000) f.set({ "capture.max_excerpt": limit }); // 2000 runs without a settings file: those rows are what they were
+    const project = memoryProjectKey(f.root, { repositoryIsolation: true }), file = join(f.root, "session.jsonl");
+    writeFileSync(file, [{ type: "session_meta", timestamp: at, payload: { id: "01234567-89ab-4cde-8f01-23456789abcd", cwd: f.root, source: "cli" } },
+      { type: "response_item", timestamp: at, payload: { type: "message", id: "m", role: "user", content: [{ type: "input_text", text }] } }].map(row => JSON.stringify(row) + "\n").join(""));
+    await stageHookCapture("UserPromptSubmit", { session_id: "s", prompt: text }, options);
+    await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Read", tool_input: { file_path: "a.ts" }, tool_response: text }, options);
+    await stageTranscriptCapture({ agent: "claude", event: "Compact", excerpt: text, at }, options);
+    const store = new CaptureStore({ memoryDir: f.base, project, cwd: f.root });
+    try {
+      for (let n = 0; n < 3; n++) await drainHookCaptures({ ...options, project }, (input, receipt) => store.append(input, { receipt }));
+      expect((await ingestTranscript("codex", { ...options, files: [file] })).imported).toBe(1);
+      const row = (test: (row: ReturnType<typeof store.rows>[number]) => boolean) => { const found = store.rows().filter(test); expect(found).toHaveLength(1); return found[0]!.excerpt; };
+      expect([row(r => r.event === "UserPromptSubmit"), row(r => r.agent === "codex")]).toEqual([text.slice(0, limit), text.slice(0, limit)]);
+      for (const event of ["PostToolUse", "Compact"]) {
+        const excerpt = row(r => r.event === event), size = Buffer.byteLength(excerpt);
+        expect(size).toBeLessThanOrEqual(limit); expect(size).toBeGreaterThan(limit - 3); expect(excerpt).not.toContain("\ufffd");
+      }
+    } finally { store.close(); }
+  }
+});
+
+test("an import reads its settings before it opens the source database", async () => {
+  const f = rig(), db = join(f.root, "source"); mkdirSync(db); // a directory: opening it would fail with its own error
+  const store = new MemoryStore({ memoryDir: f.base });
+  try {
+    appendAlias(f.base, { alias: "github.com/example/source", key: f.project, actor: "person", machine: "test" }); // without one the two other imports read nothing
+    f.set({ "sqlite.busy_timeout_ms": "bad" });
+    expect(() => importClaudeMem(store, { project: f.project, chain: ["x"], isPii: () => false, db })).toThrow("settings.json");
+    await expect(importClaudeMemCapture({ base: f.base, project: f.project, cwd: f.root, days: 1, db })).rejects.toThrow("settings.json");
+    await expect(importClaudeMemWorkState({ base: f.base, project: f.project, cwd: f.root, db } as never)).rejects.toThrow("settings.json");
+  } finally { store.close(); }
 });
 
 test("the SessionStart output stays within hook.context_bytes, and an invalid file keeps the hook working", async () => {

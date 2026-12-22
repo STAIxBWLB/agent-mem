@@ -90,7 +90,7 @@ These settings can only lower the built-in value, which is also the largest allo
 
 | Key | Default | Effect |
 | --- | ---: | --- |
-| `capture.max_excerpt` | 2000 | Stored characters of a capture row. A repository can lower it. |
+| `capture.max_excerpt` | 2000 | Stored characters of a capture row, counted as UTF-16 code units. A repository can lower it. |
 | `capture.max_paths` | 32 | Stored paths of a capture row. A repository can lower it. |
 | `hook.context_bytes` | 1200 | Bytes of context a hook adds, and of the recap it shows. A repository can lower it. |
 | `hook.handler_ms` | 140 | Time one hook may take. It must be at least the three `capture` times below added together. |
@@ -100,6 +100,8 @@ These settings can only lower the built-in value, which is also the largest allo
 | `read.budget_ms` | 500 | Total lock wait of a search, list, show or other display read |
 | `sqlite.busy_timeout_ms` | 3000 | Lock wait of the note, work list, catalog and capture report databases |
 | `candidates.busy_timeout_ms` | 3000 | Lock wait of the candidate queue |
+
+Two kinds of row apply `capture.max_excerpt` as a number of UTF-8 bytes, so they can hold fewer characters of non-ASCII text: tool rows staged by a hook, and the titles, recaps and compaction summaries a hook reads from a session transcript. A session Record over the limit is dropped, not shortened. Its length counts in bytes too, except for Gemini, OpenCode and agy, where it counts in characters. Prompt and final-message rows, and the other rows of `amem ingest`, count characters.
 
 A short wait makes commands report a busy store sooner and sends more capture rows to the spool. Placement, purge and sync import keep their fixed waits.
 
