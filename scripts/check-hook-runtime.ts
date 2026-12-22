@@ -13,7 +13,7 @@ import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
 import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, fixturePathDelta, fixtureStopPhase, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
-import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
+import { callOutcome, comparableRow, omissionDiagnostic, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
 /** Use the original #1068 input and a separate seeded store on every attempt. */
 export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResult[]> {
@@ -333,6 +333,49 @@ export function seededDifference(event: string, run: number, reference: CallResu
       (side === "jit" && !effective.has(reference) && reference.outcome !== "complete")) return "seeded " + event + " " + run;
 }
 
+type SessionArm = "compiled" | "jit";
+type SessionObservation = CallResult | {
+  view: HostView;
+  metric: Record<string, unknown>;
+  wallMs: number;
+};
+
+function deadlineOnly(row: SessionObservation, arm: SessionArm) {
+  if (!Number.isFinite(row.wallMs) || row.wallMs < 0) return false;
+  const runtime = arm === "compiled" ? "parent" : undefined;
+  if ("view" in row) {
+    const { view, metric } = row;
+    return metric.sessionStartOmission === "deadline" && metric.hookRuntime === runtime &&
+      !metric.abandonedChildren && !metric.captureDrops && Number.isFinite(metric.wallMs) &&
+      view.exit === 0 && view.signal === null && view.stdout === "" && view.stderr === "" &&
+      view.spool === 0 && view.rows?.length === 1 && view.rows[0] === seedRow;
+  }
+  return row.event === "SessionStart" && row.run >= 0 && row.arm === arm &&
+    row.sessionStartOmission === "deadline" && row.stdoutBytes === 0 && row.masked.stdout === "" &&
+    row.masked.stderr === "" && row.hookRuntime === runtime && cleanMetric(row.metric) &&
+    row.outcome === "complete" && callOutcome(row, 1) === "complete" && row.rows.includes(seedRow) &&
+    Number.isFinite(row.handlerMs) && (arm === "jit" || row.rssMB! < R2_RSS_CEILING_MB);
+}
+
+// Keep every original observation. A second omission goes straight to the strict comparison.
+export function sessionStartCell(cell: string) {
+  const counts = { compiled: 0, jit: 0 };
+  return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
+    // #1093 and #1146 share the JIT host allowance. Never reconsider a retake.
+    const workDeadline = arm === "jit" && "view" in first && workExhausted(first);
+    if (counts[arm] || (!workDeadline && !deadlineOnly(first, arm))) return first;
+    counts[arm]++;
+    if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted SessionStart", first.wallMs);
+    const next = await take();
+    const timing = (row: SessionObservation) => ({
+      wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
+    });
+    log("session-start-replacement", { cell, arm, reason: workDeadline ? "reference-deadline" : "deadline",
+      original: timing(first), replacement: timing(next), counts });
+    return next;
+  };
+}
+
 async function seeded(root: string, jitHome: string, home: string): Promise<string[]> {
   const native = arm(root, "compiled"), jit = arm(root, "jit");
   const attempts = await seededPreToolUse(native, home);
@@ -350,10 +393,15 @@ async function seeded(root: string, jitHome: string, home: string): Promise<stri
       return call;
     } finally { if (!retained) f.close(); }
   };
+  const replace = sessionStartCell("seeded");
   for (const event of equivalenceEvents) {
     for (const [i, run] of [-1, -2, -3, 0, 1, 2].entries()) {
-      const candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
-      const reference = await take(jit, event, run, jitHome);
+      let candidate = event === "PreToolUse" ? attempts[i]! : await take(native, event, run, home);
+      let reference = await take(jit, event, run, jitHome);
+      if (event === "SessionStart" && run >= 0) {
+        candidate = await replace("compiled", candidate, () => take(native, event, run, home));
+        reference = await replace("jit", reference, () => take(jit, event, run, jitHome));
+      }
       const check = () => {
         const error = seededDifference(event, run, reference, candidate);
         if (error) errors.push(error);
@@ -473,12 +521,15 @@ export function hostComparisonDiagnostics(candidate: HostSnapshot, reference: Ho
 
 export function hostCallDiagnostics(event: string, metric: Record<string, unknown> | undefined, wallMs: number, stdout: Uint8Array) {
   return { mode: metric ? metric.hookRuntime ?? "jit" : "no-metric", ms: metric?.wallMs, wallMs,
+    ...omissionDiagnostic(event, metric, stdout.byteLength),
     stdoutBytes: stdout.byteLength, stopPhase: fixtureStopPhase(event, Buffer.from(stdout).toString(), metric) };
 }
 
+const workExhausted = (row: { view: { stdout: string } }) => row.view.stdout.includes("work: deadline exhausted");
+
 // #1093: a JIT reference whose work section exhausted its deadline is retaken once. The retake is compared strictly.
 export async function hostReference<T extends { view: { stdout: string } }>(first: T, retake: () => Promise<T>): Promise<T> {
-  if (!first.view.stdout.includes("work: deadline exhausted")) return first;
+  if (!workExhausted(first)) return first;
   log("host-reference-retake", { reason: "reference-deadline" });
   return retake();
 }
@@ -560,11 +611,17 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
     };
     const compiled = await take(home, "compiled"), jit = await take(jitHome, "jit");
     const check = async () => {
-      const candidate = compiled.observed ?? await compiled.complete!();
-      const reference = await hostReference(jit.observed ?? await jit.complete!(), async () => {
-        const retake = await take(jitHome, "jit");
+      const repeat = async (arm: SessionArm) => {
+        const retake = await take(arm === "jit" ? jitHome : home, arm);
         return retake.observed ?? await retake.complete!();
-      });
+      };
+      let candidate = compiled.observed ?? await compiled.complete!();
+      let reference = jit.observed ?? await jit.complete!();
+      if (event === "SessionStart") {
+        const replace = sessionStartCell(name);
+        candidate = await replace("compiled", candidate, () => repeat("compiled"));
+        reference = await replace("jit", reference, () => repeat("jit"));
+      } else reference = await hostReference(reference, () => repeat("jit"));
       const view = candidate.view;
       const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
         view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&

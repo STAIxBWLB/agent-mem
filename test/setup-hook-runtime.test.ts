@@ -11,8 +11,8 @@ import { realPath } from "../src/memory/platform.ts";
 import { drainHookCaptures, readHookSpoolStatus, stageHookCapture } from "../src/hook-spool.ts";
 import { hookFixture } from "./fakes/hooks-fixture.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
-import { verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
-import { runArm } from "../scripts/measure-hook-aot.ts";
+import { hostCallDiagnostics, seededDifference, sessionStartCell, verifyFallbackCapture } from "../scripts/check-hook-runtime.ts";
+import { comparableRow, omissionDiagnostic, runArm, type CallResult } from "../scripts/measure-hook-aot.ts";
 
 const homes: string[] = [];
 afterEach(() => { for (const dir of homes.splice(0)) rmSync(dir, { recursive: true, force: true }); });
@@ -528,4 +528,97 @@ Bun.spawnSync = (args, opts) => {
   if (message.startsWith("Qualification")) expect(report.hookRuntime).toContain("The first capture metric did not confirm a compiled pair with no dropped captures or abandoned workers. Check the local Bun install and storage latency.");
   expect(existsSync(f.active)).toBe(status === "active");
   expect(!!f.eligible()).toBe(status === "active");
+});
+
+test("#1146 SessionStart records an omitted context independently of recap display", () => {
+  const f = hookFixture();
+  try {
+    for (const host of [undefined, "codex"] as const) {
+      for (const deadline of [1, 2000]) {
+        const result = f.runFunctional("SessionStart", { source: "startup" }, {}, deadline, host);
+        expect(result.exitCode).toBe(0);
+        const metric = JSON.parse(readFileSync(join(f.base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!);
+        expect(metric.recapSkip).toBe("off");
+        expect(result.stdout.length === 0).toBe(deadline === 1);
+        const reason = deadline === 1 ? "deadline" : undefined;
+        expect(metric.sessionStartOmission).toBe(reason);
+        expect(hostCallDiagnostics("SessionStart", metric, 1, result.stdout).sessionStartOmission).toBe(reason);
+      }
+    }
+  } finally { f.close(); }
+});
+
+test("#1146 diagnostics accept only fixed reasons for silent SessionStart calls", () => {
+  for (const sessionStartOmission of ["deadline", "policy", "error", "unavailable"] as const) {
+    const metric = { sessionStartOmission };
+    expect(omissionDiagnostic("SessionStart", metric, 0).sessionStartOmission).toBe(sessionStartOmission);
+    expect(omissionDiagnostic("SessionStart", metric, 1)).toEqual({});
+    expect(omissionDiagnostic("Stop", metric, 0)).toEqual({});
+  }
+  expect(omissionDiagnostic("SessionStart", { wallMs: 200, recapSkip: "deadline" }, 0)).toEqual({});
+  expect(omissionDiagnostic("SessionStart", { sessionStartOmission: "private" }, 0)).toEqual({});
+});
+
+const sessionSeed = comparableRow({ project: "project@<hex8>", paths: [], agent: "fixture", event: "PostToolUse",
+  excerpt: "p3 public capture fixture", tool: null, status: null });
+function sessionCall(arm: "compiled" | "jit", empty: boolean): CallResult {
+  const stdout = empty ? "" : JSON.stringify({ hookSpecificOutput: { additionalContext: "p3-work-marker" } });
+  return { arm, run: 0, event: "SessionStart", exit: 0, signal: null, masked: { stdout, stderr: "" },
+    stdoutBytes: stdout.length, wallMs: 150, handlerMs: 125, rssMB: 31, home: [], rows: [sessionSeed],
+    spoolAfter: 1, ownRow: "none", transpilerFiles: 0, outcome: "complete", metric: "[]",
+    ...(arm === "compiled" && { hookRuntime: "parent" }), ...(empty && { sessionStartOmission: "deadline" }) };
+}
+
+for (const arm of ["compiled", "jit"] as const) {
+  test("#1146 seeded SessionStart requires a clean deadline and limits " + arm, async () => {
+    const replace = sessionStartCell("seeded"), empty = sessionCall(arm, true), good = sessionCall(arm, false);
+    const compare = (row: CallResult) => seededDifference("SessionStart", 0,
+      arm === "jit" ? row : sessionCall("jit", false), arm === "compiled" ? row : sessionCall("compiled", false));
+    const unexpected = async (): Promise<never> => { throw new Error("unexpected replacement"); };
+    for (const patch of [{ run: -1 }, { exit: 1 }, { signal: "SIGTERM" }, { rows: [] }, { spoolAfter: 0 },
+      { metric: "none" }, { metric: '[["captureDrops",1]]' }, { metric: '[["abandonedChildren",1]]' },
+      { masked: { stdout: "", stderr: "error" } }, { event: "Stop" }]) {
+      const row = { ...empty, ...patch };
+      expect(await replace(arm, row, unexpected)).toBe(row);
+    }
+    for (const sessionStartOmission of [undefined, "unavailable", "policy", "error"] as const)
+      expect(compare(await replace(arm, { ...empty, sessionStartOmission }, unexpected))).toBeDefined();
+    expect(compare(await replace(arm, empty, async () => good))).toBeUndefined();
+    expect(compare(await replace(arm, empty, unexpected))).toBeDefined();
+    expect(compare(await sessionStartCell("seeded")(arm, empty, async () => empty))).toBeDefined();
+  });
+
+  test("#1146 host SessionStart limits " + arm + " independently per host", async () => {
+    const view = { exit: 0, signal: null, stdout: "", stderr: "", paths: [], spool: 0, rows: [sessionSeed] };
+    const metric = { wallMs: 120, sessionStartOmission: "deadline", hookRuntime: arm === "compiled" ? "parent" : undefined };
+    const empty = { view, metric, wallMs: 145 }, good = { ...empty, view: { ...view, stdout: "p3-work-marker" } };
+    const replace = sessionStartCell("codex");
+    const unexpected = async (): Promise<never> => { throw new Error("unexpected host replacement"); };
+    for (const patch of [{ sessionStartOmission: undefined }, { sessionStartOmission: "error" },
+      { abandonedChildren: 1 }, { captureDrops: 1 }])
+      expect((await replace(arm, { ...empty, metric: { ...metric, ...patch } }, unexpected)).view.stdout).toBe("");
+    for (const patch of [{ exit: 1 }, { signal: "SIGTERM" }, { stderr: "error" }, { rows: null }, { spool: 1 }])
+      expect((await replace(arm, { ...empty, view: { ...view, ...patch } }, unexpected)).view.stdout).toBe("");
+    expect(await replace(arm, empty, async () => good)).toBe(good);
+    expect(await replace(arm, empty, unexpected)).toBe(empty);
+    expect(await sessionStartCell("kimi")(arm, empty, async () => empty)).toBe(empty);
+    expect(await sessionStartCell("qwen")(arm, empty, async () => good)).toBe(good);
+  });
+}
+
+test("#1093 and #1146 share one JIT host retake in either order", async () => {
+  const call = (stdout: string) => ({
+    view: { exit: 0, signal: null, stdout, stderr: "", paths: [], spool: 0, rows: [sessionSeed] },
+    metric: { wallMs: 125, sessionStartOmission: stdout ? undefined : "deadline" }, wallMs: 145,
+  });
+  const exhausted = call("work: deadline exhausted"), empty = call("");
+  for (const [first, second] of [[exhausted, empty], [empty, exhausted]] as const) {
+    const replace = sessionStartCell("codex");
+    let retakes = 0;
+    const take = async () => ++retakes === 1 ? second : call("p3-work-marker");
+    const observed = await replace("jit", first, take);
+    expect(observed).toBe(second);
+    expect(await replace("jit", observed, take)).toBe(second);
+    expect(retakes).toBe(1);
+  }
 });
