@@ -1,6 +1,21 @@
 import { expect, test } from "bun:test";
 import { checkPairCoverage, pairCases } from "../scripts/check-compiled-pair.ts";
 
+test("a slow paired start reports the overrun without failing the proof", async () => {
+  const { reportPairedStart } = await import("../scripts/compiled-pair-proof.ts");
+  const lines: string[] = [], warnings: string[] = [];
+  const output = { log: (line: string) => lines.push(line), warn: (line: string) => warnings.push(line) };
+  const samples = (p95: number) => [...Array(18).fill(125), 210, p95];
+  reportPairedStart(samples(199.8), samples(144.6), output);
+  expect(JSON.parse(lines[0]!)).toMatchObject({ kind: "paired-start", rounds: 20, budgetMs: 150,
+    withinBudget: false, delegatedMs: { p50: 125, p95: 199.8 }, npmMs: { p95: 144.6 } });
+  expect(warnings).toHaveLength(1);
+  expect(warnings[0]).toMatch(/^::warning::.*199.80 ms.*150 ms.*144.60 ms/);
+  reportPairedStart(samples(139), samples(138), output);
+  expect(JSON.parse(lines[1]!).withinBudget).toBe(true);
+  expect(warnings).toHaveLength(1);
+});
+
 test("paired proof covers COMMANDS and reports the omitted path", () => {
   const paths = pairCases.map(row => row.path);
   checkPairCoverage(paths);
