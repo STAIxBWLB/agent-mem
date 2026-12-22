@@ -105,6 +105,7 @@ export class IngestRecordReader {
     if (event.type === "content.part" && object(event.part) && event.part.type === "text" && typeof event.part.text === "string") this.step.parts.push(event.part);
     return [];
   }
+  get pendingStepStart(): number | undefined { return this.step?.start; }
   get pendingStart(): number | undefined {
     const offsets = [this.step?.start, this.message?.start].filter((value): value is number => value !== undefined);
     return offsets.length ? Math.min(...offsets) : undefined;

@@ -750,7 +750,7 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             });
           }
         };
-        let consumed = 0;
+        let consumed = 0, pendingSkips = 0;
         while (consumed < window.length && records < maxRecords) {
           const end = window.indexOf(10, consumed);
           if (position.skipping) {
@@ -837,14 +837,28 @@ export async function ingestTranscript(kind: IngestKind, options: IngestOptions)
             } else result.skipped++;
             if (recordReader && offset >= recordFrom) {
               if (!known || position.scope !== "own") await intakeRecords(recordReader.finish("record_identity"));
-              else await intakeRecords(recordReader.read(raw, offset, next, timeOf(raw, kind), permitted, position.protocol));
+              else {
+                const turns = recordReader.read(raw, offset, next, timeOf(raw, kind), permitted, position.protocol);
+                await intakeRecords(turns);
+                // Only rewind skipped step rows, never an interleaved capture, protocol change or completed turn.
+                if (kind === "kimi") {
+                  if (recordReader.pendingStepStart === offset) pendingSkips = 1;
+                  else if (input || turns.length || raw.type === "metadata") pendingSkips = 0;
+                  else if (pendingSkips) pendingSkips++;
+                }
+              }
             }
           }
           const committed = Math.min(next, recordReader?.pendingStart ?? next);
           position.offset = committed; position.anchor = anchor(fd, committed); cursor.save(position);
           consumed = end + 1;
         }
-        if (recordReader) {
+        // The cursor already points to the open step. Require forward progress even when
+        // another source used part of the budget: rotation can visit that source first again.
+        if (recordReader && pendingSkips && records === maxRecords && window.indexOf(10, consumed) >= 0 &&
+            position.offset > from && position.offset === recordReader.pendingStepStart) {
+          result.skipped -= pendingSkips;
+        } else if (recordReader) {
           await intakeRecords(recordReader.finish());
           const committed = from + consumed;
           if (committed > position.offset) { position.offset = committed; position.anchor = anchor(fd, committed); cursor.save(position); }
