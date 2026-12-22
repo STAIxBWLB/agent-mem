@@ -4,6 +4,7 @@ import { userInfo } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { MemoryConfigError } from "./memory/config.ts";
+import { MemorySettingsError } from "./memory/settings-file.ts";
 import { resolveMemoryHome } from "./memory/home.ts";
 import { appendMetricsLater, createPeakTracker, observeMcpPhase, processPeakRssKB } from "./memory/metrics.ts";
 import { withMemorySessionPlatform } from "./memory/platform.ts";
@@ -49,6 +50,7 @@ export const MCP_WRITE_BUSY_MESSAGE = CALL_BUSY_MESSAGE;
 
 export const failureText: NonNullable<McpOptions["failureText"]> = error => {
   if (error instanceof PlacementRealmRefusal) return error.message;
+  if (error instanceof MemorySettingsError) return error.clientText;
   if (error instanceof MemoryConfigError) return `Cannot load MCP policy at ${JSON.stringify(error.file)}. Fix or remove that config and reconnect.`;
   // #887: the one MCP contention decision, from positive evidence only (store.ts readContention). The read tools'
   // wrapper turns a lock into RecallBusyError; the other tools' wrapper turns their locks into McpCallBusyError, whose text says the call did not finish and part of it may have been saved.

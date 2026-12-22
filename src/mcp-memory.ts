@@ -1,3 +1,5 @@
+import { hookSettings } from "./memory/hook-settings.ts";
+import { lenientStore, newReadDeadline, sqliteWaitMs } from "./memory/wait-settings.ts";
 import { DISPLAY_TOOLS, readDeadline, remainingReadMs, withReadDeadline } from "./memory/read-deadline.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EVIDENCE_DEFAULT_BYTES, packEvidence } from "./memory/evidence.ts";
@@ -10,7 +12,7 @@ import { lstatSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { MCP_RESULT_BYTES } from "./mcp-bounds.ts";
 import type { McpHandlers, McpOptions } from "./mcp.ts";
-import { CANDIDATE_DB_BUSY_TIMEOUT_MS, CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
+import { CandidateStore, InvalidTopic, TOPIC_MATCH_LIMIT, TopicOverfull, acceptedCorrectionText, candidateInputId, candidateTargetRevision, type CandidateInput } from "./memory/candidates.ts";
 import { candidateOverlaps } from "./memory/candidate-overlaps.ts";
 import { capacityReport } from "./memory/capacity.ts";
 import { type CaptureRow, type CaptureSearchWindow, type CaptureStore } from "./memory/capture.ts";
@@ -32,7 +34,7 @@ import { type ReadRef, type ReadWindow, SearchIndex, ScreenedSearchIndex } from 
 import { aliasedKeys, PlacementRealmRefusal, readShardedSelection, resolveAlias, resolveShardProfile, type ShardedSelection } from "./memory/shard.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { boundRepoRoot, readRepoScope, repoReadPolicy, type RepoView } from "./memory/repo-scope.ts";
-import { createSearchLifecycle, MemoryStore, READ_BUDGET_MS, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
+import { createSearchLifecycle, MemoryStore, RecallBusyError, readContention, openExistingShardStore, openExistingUserShardForProject, type Graph, type View } from "./memory/store.ts";
 import { vaultCandidates } from "./memory/vault.ts";
 import { validOrigin, type CandidateOrigin } from "./memory/candidate-origin.ts";
 import { TOPIC_FORM, topicNode, topicOf, validTopic } from "./memory/topic.ts";
@@ -116,7 +118,7 @@ function collapseToolRuns(entries: readonly TimelineEntry[], distance: (at: stri
 
 /** All identities are resolved once. Per-call arguments cannot change projects, homes, profiles or policy. */
 export function createMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
-  return withReadDeadline(() => openMemoryMcp(options));
+  return withReadDeadline(() => openMemoryMcp(options), newReadDeadline(options.base ?? memoryHome()));
 }
 function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
   const permitted = () => { try { return options.allowed?.() !== false; } catch { return false; } };
@@ -146,7 +148,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       && (livePlacementAdvance(base) || settledPlacementAdvance(base))) return new RecallBusyError("placement-advance");
     return readContention(error) ?? error;
   };
-  try { release = registerReaderLease(base, { admissionTimeoutMs: remainingReadMs(startDeadline) }); } catch (error) { throw readFailure(error); }
+  try { release = registerReaderLease(base, { busyTimeoutMs: sqliteWaitMs(hookSettings(base)), admissionTimeoutMs: remainingReadMs(startDeadline) }); } catch (error) { throw readFailure(error); }
   // #354: a work read's per-row and per-view screens take this call's own snapshot, so a policy tightened after the
   // server started still reaches them; outside a call it stays the startup policy, exactly as before, and no policy
   // is built per row.
@@ -198,9 +200,9 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     let store: MemoryStore | undefined;
     let userStore: MemoryStore | undefined;
     let placementRefusal: PlacementRealmRefusal | undefined;
-    const storeOptions = { memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
+    const storeOptions = { ...lenientStore(base), memoryDir: base, deferPromotions: true, ...(reconcile ? { reconcile } : {}) };
     // A late open spends the current read's remaining allowance.
-    const openOptions = () => ({ ...storeOptions, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
+    const openOptions = () => ({ ...storeOptions, readDeadline: readDeadline() ?? newReadDeadline(base) });
     const keepStore = (opened: MemoryStore | undefined): MemoryStore | undefined => {
       if (opened) closers.push(() => opened.close());
       return opened;
@@ -213,7 +215,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         || error.scope !== "project" || error.keyHash !== createHash("sha256").update(project).digest("hex")) throw error;
       placementRefusal = error;
     }
-    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: startDeadline }));
+    if (sharded && !store && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { ...lenientStore(base), readDeadline: startDeadline }));
     const currentStore = (): MemoryStore | undefined => {
       if (!sharded) return store;
       if (!store && !placementRefusal) {
@@ -224,7 +226,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
           placementRefusal = error;
         }
       }
-      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { readDeadline: openOptions().readDeadline }));
+      if (!store && !userStore && !placementRefusal) userStore = keepStore(openExistingUserShardForProject(base, project, true, { ...lenientStore(base), readDeadline: openOptions().readDeadline }));
       return store ?? userStore;
     };
     const readStore = (partial = false): MemoryStore | undefined => {
@@ -272,7 +274,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
     // #893: opened on first use, not at start, so a held candidates.db never delays a read. The path that opens it registers
     // its closer then; a failed open leaves nothing behind and the next use tries again.
     let candidateStore: CandidateStore | undefined;
-    const candidates = (busyTimeoutMs = CANDIDATE_DB_BUSY_TIMEOUT_MS): CandidateStore => {
+    const candidates = (busyTimeoutMs = Infinity): CandidateStore => {
       if (closed) unavailable();
       if (candidateStore) { candidateStore.setBusyTimeout(busyTimeoutMs); return candidateStore; }
       const opened = new CandidateStore({ memoryDir: base, busyTimeoutMs, ...(reconcile ? { reconcile } : {}) });
@@ -280,7 +282,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
       return opened;
     };
     const workPolicy = async (row: unknown) => { const permitted = await screenPolicy().screen(row); guard(); return permitted; };
-    const workOptions = { base, project, aliases, briefPolicyOptions: policyOptions, policy: workPolicy };
+    const workOptions = { ...lenientStore(base), base, project, aliases, briefPolicyOptions: policyOptions, policy: workPolicy };
     let workWriter: WorkListStore | undefined; const workReaders = new Set<WorkListStore>();
     const work = {
       async read(list?: string, includeClosed = false) {
@@ -452,7 +454,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
             const score = -(rank ?? -1) * (view.tier === "long" ? weights.tierLong : weights.tierDefault) / (1 + Math.max(0, now - Date.parse(view.at)) / (weights.monthDays * 86400_000));
             return [{ view, score }];
           }).sort((a, b) => b.score - a.score || a.view.id.localeCompare(b.view.id)).map(row => row.view);
-          const result = packEvidence(ranked, { project, question, limit: Number(cap), maxBytes: Number(maxBytes), now: readNow });
+          const result = packEvidence(ranked, { project, question, limit: Math.min(Number(cap), setting("recall.max_limit", RECALL_MAX_LIMIT)), maxBytes: Number(maxBytes), now: readNow });
           if (notes.length === SEARCH_CANDIDATES) result.bundle.truncated = true;
           guard(); return observed(result.bundle, result.ids);
         } finally { index.close(); }
@@ -678,7 +680,7 @@ function openMemoryMcp(options: MemoryMcpOptions): MemoryMcp {
         // #887: a read tool's lock becomes read_busy here; failureText gives other tools' locks their own text.
         throw readFailure(error);
       } finally { lifecycle?.close(); }
-    });
+    }, newReadDeadline(base));
     // #354: the work read runs the same per-call context as the read tools, so its per-row guard() takes the cheap
     // path instead of verifying the whole placement once per row. It is not one of the #485 sampled read tools, so it
     // takes neither the metrics sample nor the recall-source preparation; the checks around the call are the read

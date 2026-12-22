@@ -1,3 +1,5 @@
+import { machineSettings } from "./settings-file.ts";
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { Database } from "bun:sqlite";
 import { closeSync, constants, existsSync, lstatSync, openSync, rmSync, statSync, writeSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -162,6 +164,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
   if (!["json", "jsonl", "markdown"].includes(format)) throw new Error("export format must be json, jsonl or markdown");
   if (projectState(base, project) === "forgotten") throw new Error(`project ${project} is forgotten: it cannot be exported`);
   const file = destination(base, opts.to), { allowed, assertCurrent } = projectExportScreen(base, opts.policy);
+  const waitMs = sqliteWaitMs(machineSettings(base)); // before the destination exists: an invalid settings file creates nothing
   exportHooks.afterCheck?.(file);
   const counts: ExportCounts = { capture: 0, curated: 0, goals: 0, workLists: 0 };
   let withheld = 0;
@@ -195,7 +198,7 @@ export async function exportProject(base: string, key: string, opts: { to: strin
       if (!existsSync(dbFile)) continue;
       const db = new Database(dbFile, { readonly: true });
       try {
-        db.run("PRAGMA busy_timeout = 3000");
+        db.run(`PRAGMA busy_timeout = ${waitMs}`);
         for (const { row } of captureExportRows(db)) {
           if (!await allowed(row)) { withheld++; continue; }
           emit(row); counts.capture++;

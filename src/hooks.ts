@@ -22,9 +22,10 @@ import { canonicalPath, processSignatureAsync, realPath } from "./memory/platfor
 import { createStandalonePolicy, type MemoryPolicy, type StandalonePolicyOptions } from "./memory/policy.ts";
 import { configuredPolicyOptions, loadAmemConfig, recordsEnabled, repoConfigRoot } from "./memory/config.ts";
 import { lazyModule } from "./memory/lazy-module.ts";
-import { HOOK_EVENTS, HOOK_INPUT_BYTES, HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES, isHookTranscriptProgress, type HookTranscriptProgress } from "./hook-contract.ts";
+import { HOOK_EVENTS, HOOK_INPUT_BYTES, HOOK_OUTPUT_BYTES, isHookTranscriptProgress, type HookTranscriptProgress } from "./hook-contract.ts";
 export { HOOK_EVENTS, HOOK_INPUT_BYTES, HOOK_CONTEXT_BYTES, HOOK_OUTPUT_BYTES, type HookEvent } from "./hook-contract.ts";
 // Only a session brief observes roots. Both hosts load this module with the brief.
+const limits = lazyModule((): typeof import("./hook-limits.ts") => require("./hook-limits.ts"));
 const roots = lazyModule((): typeof import("./memory/roots.ts") => require("./memory/roots.ts"));
 // Reserve 10ms of R2 for teardown and metrics.
 export const HANDLER_MS = 140;
@@ -34,8 +35,10 @@ export const HANDLER_MS = 140;
 const WORKER_CLEANUP_MS = 25;
 /** Programmatic host-only timing port. Native CLI registration never supplies this object. */
 export interface HookHostPorts { deadlineMs?: number }
-function handlerMs(host?: HookHostPorts): number {
-  const value = host?.deadlineMs ?? HANDLER_MS;
+function handlerMs(host?: HookHostPorts, base?: string): number {
+  let value = host?.deadlineMs;
+  if (value === undefined) try { const setting = limits().hookSettings(base ?? canonicalPath(memoryHome())); value = setting("hook.handler_ms", HANDLER_MS); }
+  catch { value = HANDLER_MS; }
   if (!Number.isSafeInteger(value) || value < 1 || value > 10_000) throw new TypeError("invalid hook host deadline");
   return value;
 }
@@ -98,10 +101,10 @@ async function sessionStartOutput(result: { context: string; display?: PendingRe
   const { skip } = result.display;
   if (performance.now() >= deadline) { skip?.("deadline"); return output; }
   try {
-    const { approved, source, policy } = result.display, rows = approved();
+    const { approved, policy } = result.display, rows = approved();
     if (!rows) return output;
     const { withSessionRecap } = await import("./session-recap.ts");
-    return await withSessionRecap(output, { rows, source, policy, skip }, deadline, publicBefore);
+    return await withSessionRecap(output, { ...result.display, policy, rows }, deadline, publicBefore);
   } catch { skip?.("error"); return output; }
 }
 
@@ -207,12 +210,13 @@ async function geminiBeforeAgentContext(input: Record<string, string>, options: 
     const project = resolveAlias(base, identity.value);
     roots().observeRoot(base, cwd, identity.value);
     const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
+    const maxTokens = limits().hookContextBytes(base, cwd, options.maxTokens);
     const brief = await briefModule.value.sessionStartBrief({
-      cwd, base, project, maxTokens: Math.min(HOOK_CONTEXT_BYTES, options.maxTokens ?? HOOK_CONTEXT_BYTES),
+      cwd, base, project, maxTokens,
       policy: options.policy, nativeSession: { signature: owner.value }, projectFromCwd: true, timeRemaining: remaining,
     });
     if (remaining() <= 0 || hookCaptureScope(cwd, base) !== scope || !await publicBefore(policy, { context: brief.context }, deadline)) return undefined;
-    const context = joinedContext(brief.context, "", Math.min(HOOK_CONTEXT_BYTES, options.maxTokens ?? HOOK_CONTEXT_BYTES));
+    const context = joinedContext(brief.context, "", maxTokens);
     return context || undefined;
   } catch { return undefined; }
 }
@@ -378,8 +382,7 @@ async function hookWorker(options: HookOptions, base: string, deadline: number, 
     if (early) {
       send({ ownedGroup: true, scan: { cwd: options.cwd, base, transcript, policy, backlog: true, event: event === "Stop" || event === "SessionEnd" ? event : undefined, deadlineAt: performance.timeOrigin + workDeadline } });
     }
-    const configuredBrief = loadAmemConfig(base, repoConfigRoot(options.cwd)).config.briefBytes;
-    const maxTokens = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, options.maxTokens ?? HOOK_CONTEXT_BYTES));
+    const maxTokens = limits().hookContextBytes(base, options.cwd, options.maxTokens);
     // Reap native reads even if spawn fails.
     if (compiled) projectStartMs = performance.now() - hookStartedAt;
     const lookup = parentProject(options, base, workDeadline);
@@ -452,9 +455,7 @@ function sessionNoticeAndLimit(base: string, cwd: string, options: HookOptions, 
   if (currentDropped) losses.spool_full = (losses.spool_full ?? 0) + 1;
   // Parsing refusals remain observable and do not count as lost captures.
   const dropNotice = Object.entries(losses).filter(([reason]) => !recordRefusalReason(reason)).map(([reason, count]) => `capture dropped: ${reason.replaceAll("_", " ")} (${count})`).join("; ");
-  const config = loadAmemConfig(base, repoConfigRoot(cwd)).config;
-  const configuredBrief = config.briefBytes;
-  const contextLimit = Math.min(HOOK_CONTEXT_BYTES, configuredBrief ?? HOOK_CONTEXT_BYTES, Math.max(1, Number.isFinite(options.maxTokens) ? Math.floor(options.maxTokens!) : HOOK_CONTEXT_BYTES));
+  const contextLimit = limits().hookContextBytes(base, cwd, options.maxTokens);
   const variant = recordInstructionVariant(readRecordInstruction(base).mode, captureSessionKey(sessionId));
   const prefix = `${RECORD_INSTRUCTIONS[variant]}\n`;
   const instruction = includeRecordInstruction && recordsEnabled(base, cwd) && RECORD_INSTRUCTION_BYTES + Buffer.byteLength(header) + Buffer.byteLength(dropNotice) + (dropNotice ? 1 : 0) <= contextLimit ? prefix : "";
@@ -553,7 +554,7 @@ async function sessionInParent(input: unknown, options: HookOptions, base: strin
     result.valid = result.context.length > 0;
     // The same object with the display on or off; sessionStartOutput consults the setting (#1005).
     if (!context || context.startsWith(unavailable)) decision.skip("unavailable");
-    else if (source) result.display = { approved: () => approvedRecapRows(brief, !decision.reason), source, policy, skip: decision.skip };
+    else if (source) result.display = { approved: () => approvedRecapRows(brief, !decision.reason), source, policy, skip: decision.skip, base, cwd };
     return result;
   } catch { decision.skip("error"); return result; }
   finally { result.rssKB = usage.rssKB; result.rawRssKB = usage.rawRssKB; result.rssSources = usage.rssSources; }
@@ -600,7 +601,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
       const sanitized = sanitizeGeminiBeforeAgentInput(input);
       if (!sanitized) return { captured: false, skipped: true };
       const now = performance.now(), started = options.startedAt !== undefined && Number.isFinite(options.startedAt) && options.startedAt <= now ? options.startedAt : now;
-      const base = canonicalPath(options.base ?? memoryHome()), deadline = started + handlerMs(host);
+      const base = canonicalPath(options.base ?? memoryHome()), deadline = started + handlerMs(host, base);
       const context = await geminiBeforeAgentContext(sanitized, options, base, deadline);
       return context === undefined ? { captured: false, skipped: true }
         : { captured: false, skipped: false, output: { hookSpecificOutput: { hookEventName: "BeforeAgent", additionalContext: context } } };
@@ -609,7 +610,7 @@ export async function runHook(event: string, input: unknown, options: HookOption
   if (event === "BeforeAgent") return { captured: false, skipped: true };
   if (event === "SessionStart" && options.sessionStartHost !== undefined && options.sessionStartHost !== "claude" && process.env.AGENTHUB_PEER_ID !== undefined) return { captured: false, skipped: true };
   const now = performance.now(), started = options.startedAt !== undefined && Number.isFinite(options.startedAt) && options.startedAt <= now ? options.startedAt : now;
-  const deadline = started + handlerMs(host);
+  const deadline = started + handlerMs(host, options.base);
   hookStartedAt = started;
   let base: string | undefined, captured = false, childRssKB = 0, childRawRssKB = 0, pending = false, dropped = false;
   let childSources = emptyRssSources();

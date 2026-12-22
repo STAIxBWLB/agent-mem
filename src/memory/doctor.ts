@@ -1,3 +1,4 @@
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
 import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
@@ -15,6 +16,7 @@ import { basename, dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
 import { sessionStartBrief, type BriefOptions } from "../session-brief.ts";
 import { openCuratedForRead } from "./curated-read.ts";
+import { STORE_SETTINGS, type StoreSettings } from "./wait-settings.ts";
 import { RECAP_SCRATCH } from "./recap-scratch.ts";
 import { pendingSummary, readCandidates } from "./candidate-pending.ts";
 import { inspectNativeRoot, nativeRoots, type NativeRootKind } from "./native-roots.ts";
@@ -72,7 +74,7 @@ export interface DoctorOptions {
   /** Test seam for setup path resolution; the CLI uses the process environment. */
   env?: Readonly<Record<string, string | undefined>>;
   /** Opens this project's curated store on `base`, the way the other person reads do (a split home through its project shard). Doctor passes a private scratch base, never the live home. */
-  openCurated: (base: string) => MemoryStore;
+  openCurated: (base: string, settings: StoreSettings) => MemoryStore;
   /** The cadence command the person runs from their own shell; shown in the report, never installed. */
   syncCommand?: string;
   /** Test seam: called with the scratch directory right after it is made, before anything else runs. The CLI never sets it. */
@@ -458,7 +460,7 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
       if (!existsSync(file)) continue;
       let db: Database | undefined;
       try {
-        db = new Database(file, { readonly: true }); db.run("PRAGMA busy_timeout = 1000");
+        db = new Database(file, { readonly: true }); db.run(`PRAGMA busy_timeout = ${Math.min(1000, sqliteWaitMs(setting))}`);
         for (const row of db.query("SELECT agent, COUNT(*) AS n, MAX(at) AS last FROM rows GROUP BY agent").all() as { agent: string; n: number; last: string | null }[]) {
           if (thisMachine) tallyInto(machine, row);
           if (own) tallyInto(here, row);
@@ -797,7 +799,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
         const home = join(scratch, "home");
         copyCurated(options, layout, home, budget);
         const snapshot = layout === "shared-v1" ? snapshotIndex(options.home, join(home, indexFileName(false))) : "absent";
-        curated = options.openCurated(home);
+        curated = options.openCurated(home, { [STORE_SETTINGS]: setting });
         const rows = curated.list({ project: options.project, limit: LIST_ALL });
         await tick();
         ({ duplicates, stale } = duplicatesAndStale(options, rows, curated));

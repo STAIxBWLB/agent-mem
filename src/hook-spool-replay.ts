@@ -23,11 +23,12 @@ import { buildCaptureBriefCache } from "./brief-capture.ts";
 import { CaptureTempBlockedError, captureBriefNeedsRefresh, captureBriefRefreshRequired } from "./brief-cache.ts";
 import { CaptureStore, type CaptureInput } from "./memory/capture.ts";
 import { RecordNormalizationRefusal } from "./memory/capture-input.ts";
-import { configuredPolicyOptions } from "./memory/config.ts";
+import { configuredPolicyOptions, repoConfigRoot } from "./memory/config.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { canonicalPath, realPath } from "./memory/platform.ts";
 import { createStandalonePolicy } from "./memory/policy.ts";
 import { memoryProjectKey } from "./memory/project.ts";
+import { readCaptureSettings } from "./memory/settings-file.ts";
 
 export const REPLAY_PLAN_SCHEMA = "agent-mem.hook-spool-replay-plan/v1";
 const hash = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -298,8 +299,10 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
 
     const receipt: HookSpoolReplayReceipt = { plan: plan.digest, applied: 0, spooled: 0, retired: 0, retained: 0, absent: 0, outcomes: [] };
     const planned = plan.records.filter(record => applicable(record, confirm)).sort((a, b) => a.mtimeMs - b.mtimeMs || a.name.localeCompare(b.name));
+    // Every checkout's limits are read before the first claim: `amem spool replay` refuses an invalid repository file with no effect (#1129 R3).
+    for (const cwd of new Set(planned.filter(record => byName.has(record.name)).map(record => record.cwd))) readCaptureSettings(home, repoConfigRoot(realPath(cwd)));
     let preparedThrough = 0;
-    let store: CaptureStore | undefined, storeProject: string | undefined, held: HookSpoolOwnedFile | undefined;
+    let store: CaptureStore | undefined, storeFor: string | undefined, held: HookSpoolOwnedFile | undefined;
     try {
       for (const record of planned) {
         const item = byName.get(record.name);
@@ -318,8 +321,10 @@ export async function applyHookSpoolReplay(options: { base: string; plan: HookSp
         held = claim;
         const decoded = spool.decoded(claim);
         if (!decoded || decoded.unknown || hash(decoded.bytes) !== record.digest) { retain("decode_changed"); closeSync(claim.fd); held = undefined; continue; }
-        // One CaptureStore at a time: close the previous project's store before opening the next one.
-        if (storeProject !== record.project) { store?.close(); store = new CaptureStore({ memoryDir: home, project: record.project!, cwd: realPath(record.cwd) }); storeProject = record.project!; preparedThrough = 0; }
+        // One CaptureStore at a time: close the previous one before opening the next. A store keeps its repository's limits and policy,
+        // so two checkouts of one project never share it.
+        const cwd = realPath(record.cwd), wanted = JSON.stringify([record.project, repoConfigRoot(cwd) ?? null]);
+        if (storeFor !== wanted) { store?.close(); store = new CaptureStore({ memoryDir: home, project: record.project!, cwd }); storeFor = wanted; preparedThrough = 0; }
         let result: ReturnType<CaptureStore["append"]>;
         try { result = store!.append(captureInput(decoded.value.capture as never, record.project!), spool.hookAppendOptions(decoded)); }
         catch (error) {

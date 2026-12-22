@@ -10,6 +10,7 @@ import { CAPTURE_OFFLOAD_WATERMARK, PRUNE_CAPTURE_BATCH, captureMetaCount, type 
 import { readShardDescriptor, resolveAlias, shardKeyHash } from "./shard.ts";
 import { withNoLiveReaderAdmission } from "./reader-lease.ts";
 import { realPath } from "./platform.ts";
+import { machineSettings } from "./settings-file.ts";
 
 export const CAPTURE_PRUNE_CLASSES = ["claude-mem-import", "pre-tool-covered", "exact-duplicate"] as const;
 export type CapturePruneClass = typeof CAPTURE_PRUNE_CLASSES[number];
@@ -163,7 +164,7 @@ function isBusy(error: unknown): boolean {
   return /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(String((error as { code?: unknown } | null)?.code ?? ""));
 }
 
-function applyShard(base: string, shard: PlanShard): ShardResult {
+function applyShard(base: string, shard: PlanShard, evictMaxMs: number): ShardResult {
   const { file, project, facts, ids } = shard;
   if ("rows" in facts && !facts.rows) return { project, removedRows: 0, removedBytes: 0, remainingRows: 0 };
   let db: Database | undefined;
@@ -179,7 +180,7 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
       const remainingRows = writer.transaction(() => {
         assertFormatFloor(base, "capture");
         if (captureMaintenanceVersion(file) !== shard.version) throw changed();
-        const deadline = performance.now() + CAPTURE_EVICT_MAX_MS;
+        const deadline = performance.now() + evictMaxMs;
         while (removedRows < ids.length && performance.now() < deadline) {
           const batch = ids.slice(removedRows, removedRows + CAPTURE_EVICT_BATCH_ROWS);
           removedBytes += CaptureStore[PRUNE_CAPTURE_BATCH](writer, dirname(file), project, batch);
@@ -216,5 +217,6 @@ function applyShard(base: string, shard: PlanShard): ShardResult {
 export function confirmCaptureMaintenance(base: string, request: CaptureMaintenanceRequest, fingerprint: string): CaptureMaintenanceResult {
   const next = plan(base, request);
   if (next.preview.fingerprint !== fingerprint) throw changed();
-  return { preview: false, fingerprint, shards: next.shards.map(shard => applyShard(next.base, shard)) };
+  const setting = machineSettings(next.base), evictMaxMs = setting("capture.evict_max_ms", CAPTURE_EVICT_MAX_MS); // an invalid file refuses before the first removal
+  return { preview: false, fingerprint, shards: next.shards.map(shard => applyShard(next.base, shard, evictMaxMs)) };
 }

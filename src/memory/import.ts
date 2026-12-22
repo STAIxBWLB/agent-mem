@@ -1,3 +1,4 @@
+import { sqliteWaitMs, storeSettings } from "./wait-settings.ts";
 import { Database } from "bun:sqlite";
 import { APPEND_CLAUDE_MEM_IMPORT } from "./capture-internal.ts";
 import { existsSync, lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -13,7 +14,6 @@ import { prepareWorkListWrite, WorkListStore, writePreparedWorkListRow, type Wor
 import { CaptureStore, readCaptureConfig, type CaptureInput } from "./capture.ts";
 import { machineId } from "./machine.ts";
 import { canonicalPath } from "./platform.ts";
-import { CAPTURE_MAX_EXCERPT } from "./capture-input.ts";
 import { configuredPolicyOptions } from "./config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./policy.ts";
 import { stripPrivateSpans } from "./private-spans.ts";
@@ -52,7 +52,6 @@ async function appendClaudeMemCapture(row: ClaudeMemCaptureRow, kind: ClaudeMemC
   try { at = new Date(row.created_at_epoch).toISOString(); } catch { return "skipped"; }
   const input: CaptureInput = { project: context.project, agent: "claude-mem", event: kind.event, excerpt: text, at };
   if (!await context.policy.screen(input)) return "skipped";
-  input.excerpt = text.slice(0, CAPTURE_MAX_EXCERPT);
   const synced = typeof row.origin_device_id === "string" && !!row.origin_device_id && typeof row.origin_local_id === "string" && !!row.origin_local_id;
   const receipt = createHash("sha256").update(JSON.stringify(["claude-mem", kind.table, synced ? row.origin_device_id : context.sourceMachine, synced ? row.origin_local_id : String(row.id)])).digest("hex");
   return context.ensureStore()[APPEND_CLAUDE_MEM_IMPORT](input, receipt);
@@ -97,11 +96,12 @@ export async function importClaudeMemCapture(opts: { base: string; project: stri
   const project = resolveAlias(opts.base, opts.project), aliases = aliasedKeys(opts.base, project);
   const result: CaptureImportResult = { read: 0, added: 0, spooled: 0, skipped: 0, more: false };
   if (!aliases.length) return result;
+  const waitMs = Math.min(CLAUDE_MEM_BUSY_TIMEOUT_MS, sqliteWaitMs(storeSettings(opts.base))); // before the open: an invalid settings file must not leave a handle
   const db = new Database(file, { readonly: true });
   let store: CaptureStore | undefined, state: string | undefined;
   const progress = new Map<string, number>();
   try {
-    db.run(`PRAGMA busy_timeout = ${CLAUDE_MEM_BUSY_TIMEOUT_MS}`);
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     const available = CLAUDE_MEM_CAPTURE_KINDS.filter(kind => db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(kind.table));
     if (!available.length) return result;
     assertProjectActive(opts.base, project);
@@ -144,12 +144,13 @@ export async function importClaudeMemWorkState(opts: { base: string; project: st
   const aliases = aliasedKeys(opts.base, project);
   const result: WorkStateImportResult = { read: 0, added: 0, skipped: { invalid: 0, policy: 0 }, more: false, cursor: 0 };
   if (!aliases.length) return result;
+  const waitMs = Math.min(CLAUDE_MEM_BUSY_TIMEOUT_MS, sqliteWaitMs(storeSettings(opts.base))); // before the open: an invalid settings file must not leave a handle
   const db = new Database(file, { readonly: true });
   let store: WorkListStore | undefined;
   const workDir = join(shardDir(opts.base, project), "work"), statePath = join(workDir, "import-state.json");
   let state: string | undefined, key = "", cursor = 0;
   try {
-    db.run(`PRAGMA busy_timeout = ${CLAUDE_MEM_BUSY_TIMEOUT_MS}`);
+    db.run(`PRAGMA busy_timeout = ${waitMs}`);
     if (!db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'work_state_entries'").get()) return result;
     const columns = new Set((db.query("PRAGMA table_info(work_state_entries)").all() as { name: string }[]).map(row => row.name));
     const origin = columns.has("origin_device_id") && columns.has("origin_local_id");
@@ -240,8 +241,9 @@ export function importClaudeMem(store: MemoryStore, opts: { project: string; cha
   const name = opts.chain.at(-1) ?? "";
   const key = createHash("sha256").update(JSON.stringify([realPath(file), name, opts.project])).digest("hex");
   let cursor = opts.restart ? 0 : readCursors(state)[key] ?? 0;
+  const waitMs = Math.min(CLAUDE_MEM_BUSY_TIMEOUT_MS, sqliteWaitMs(storeSettings(store.profile.home))); // before the open: an invalid settings file must not leave a handle
   const db = new Database(file, { readonly: true });
-  db.run(`PRAGMA busy_timeout = ${CLAUDE_MEM_BUSY_TIMEOUT_MS}`);
+  db.run(`PRAGMA busy_timeout = ${waitMs}`);
   const result: ImportResult = { read: 0, added: 0, skipped: { model: 0, pii: 0, secret: 0 }, more: false, cursor };
   try {
     const max = db.query("SELECT MAX(id) AS id FROM observations WHERE project = ? AND metadata LIKE '%\"peer\"%'").get(name) as { id: number | null };

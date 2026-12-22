@@ -7,12 +7,7 @@ import { SETTINGS } from "../src/memory/settings-registry.ts";
 // removes their lines from ALLOWED; the closing task (T13) leaves it empty. A new direct read fails until it goes through
 // resolveSetting. The defining module's own declaration does not count; any further use there does.
 const ALLOWED: readonly string[] = [
-  "cli.ts:READ_BUDGET_MS",
-  "hook-spool.ts:CAPTURE_MAX_EXCERPT",
   "hooks.ts:HANDLER_MS",
-  "hooks.ts:HOOK_CONTEXT_BYTES",
-  "mcp-memory.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
-  "mcp-memory.ts:READ_BUDGET_MS",
   "memory/candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
   "memory/capacity.ts:ACTIVITY_FLOOR",
   "memory/capacity.ts:ACTIVITY_HALF_LIFE_DAYS",
@@ -23,25 +18,16 @@ const ALLOWED: readonly string[] = [
   "memory/capture-export.ts:CAPTURE_MAX_PATHS",
   "memory/capture-input.ts:CAPTURE_MAX_EXCERPT",
   "memory/capture-input.ts:CAPTURE_MAX_PATHS",
-  "memory/capture-prune.ts:CAPTURE_EVICT_MAX_MS",
-  "memory/capture.ts:CAPTURE_BUSY_TIMEOUT_MS",
   "memory/capture.ts:CAPTURE_DEFAULT_CAP_MB",
   "memory/capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS",
-  "memory/capture.ts:CAPTURE_EVICT_MAX_MS",
-  "memory/capture.ts:SPOOL_MAX_MS",
-  "memory/cross-project.ts:READ_BUDGET_MS",
-  "memory/empty-shards.ts:CAPTURE_BUSY_TIMEOUT_MS",
   "memory/idle-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS", // #1114: the advisor's fixed tool ceiling, not the window in effect (#816 owns capacity.*)
   "memory/idle-windows.ts:RETENTION_CEILING_DAYS",
-  "memory/import.ts:CAPTURE_MAX_EXCERPT",
   "memory/machine.ts:HANDLER_MS",
   "memory/mutation.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/read-deadline.ts:READ_BUDGET_MS",
-  "memory/store.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/store.ts:READ_BUDGET_MS",
   "memory/sync-placement-activation-locks.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/sync-placement-transport.ts:MUTATION_BUSY_TIMEOUT_MS",
-  "session-recap.ts:HOOK_CONTEXT_BYTES",
 ];
 
 const root = resolve(import.meta.dir, "../src");

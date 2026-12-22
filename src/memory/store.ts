@@ -18,20 +18,21 @@ import { isAbsolute, join, normalize } from "node:path";
 import { isDenied, realPath } from "./platform.ts";
 import { stripPrivateDeep, stripPrivateSpans } from "./private-spans.ts";
 import { looksSecret } from "./screen.ts";
-import { MUTATION_BUSY_TIMEOUT_MS, importFenceHeld, mutationDatabase } from "./mutation.ts";
+import { importFenceHeld, mutationDatabase } from "./mutation.ts";
 import { memoryHome } from "./home.ts";
 import { machineId, type Machine } from "./machine.ts";
 import { assertProjectActive, lifecycleResolver } from "./lifecycle.ts";
 export { machineId, type Machine } from "./machine.ts";
 import { hookSettings } from "./hook-settings.ts";
-import { machineSettings } from "./settings-file.ts";
-import { rankedScore, rankedScoreDetails, rankingWeights, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
+import { builtInSettings, machineSettings } from "./settings-file.ts";
+import { readBudgetMs, sqliteWaitMs, STORE_SETTINGS, storeSettings } from "./wait-settings.ts";
+import { rankedScore, rankedScoreDetails, rankingWeights, SEARCH_WEIGHTS, unrankedScoreDetails, type SearchScoreDetails, type WeightedSearch } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, captureSearchWindows, searchFileName } from "./search-fts.ts";
-import { captureWindowDays } from "./capture-windows.ts";
+import { captureWindowDays, readCaptureWindows } from "./capture-windows.ts";
 import { assertCuratedShardPaths, ensureShardDescriptor, PlacementRealmRefusal, readShardDescriptor, readShardedSelection, aliasedKeys, effectiveAliases, resolveAlias, resolveStrictShardProfile, shardDir, shardKeyHash, shardMachineDir, userShardDir } from "./shard.ts";
 import { SESSION_KEY } from "./capture-input.ts";
-import { readCaptureConfig, type CaptureRow } from "./capture.ts";
+import type { CaptureRow } from "./capture.ts";
 import { assertSharedV1Op } from "./ops-contract.ts";
 import { generationDescriptor, generationDir, fsyncDirectory, canonicalJSON, hashJSON, readProfileJSON, resolveProfile, writeProfileJSON, readSelector, type BoundProfile, type ProfileInput, validateVaultLinkRow, vaultLinkId, type VaultLink, type VaultLinkRow, rebindPublicPruneProfile } from "./generation.ts";
 import { GenerationIndex, coalesceGenerationSource, explicitExpirySnapshot, GENERATION_TABLES } from "./generation-index.ts";
@@ -378,9 +379,9 @@ export function readContention(error: unknown): RecallBusyError | undefined {
 }
 
 /** #893: a bounded read waits for reader admission only for what remains of its deadline; renewal and release keep their default. */
-function readLeaseAdmission(deadline = readDeadline()): { admissionTimeoutMs?: number } {
-  if (deadline === undefined) return {};
-  return { admissionTimeoutMs: remainingReadMs(deadline, MEMORY_DB_BUSY_TIMEOUT_MS) };
+function readLeaseAdmission(waitMs: number, deadline = readDeadline()): { busyTimeoutMs: number; admissionTimeoutMs?: number } {
+  if (deadline === undefined) return { busyTimeoutMs: waitMs };
+  return { busyTimeoutMs: waitMs, admissionTimeoutMs: remainingReadMs(deadline, waitMs) };
 }
 
 export class MemoryStore {
@@ -409,6 +410,9 @@ export class MemoryStore {
   /** A full rebuild refills FTS in one resync instead of one derived transaction per entry. */
   private rebuildingSearch = false;
   private readonly recapScratch: boolean;
+  /** #1129: read once per open; every lock wait and fresh read budget of this store comes from them. */
+  private readonly waitMs: number;
+  private readonly budgetMs: number;
 
   constructor(opts: StoreOptions = {}, bootstrap?: BootstrapBinding) {
     this.recapScratch = (opts as StoreOptions & { [RECAP_SCRATCH]?: true })[RECAP_SCRATCH] === true;
@@ -425,6 +429,9 @@ export class MemoryStore {
     if (placementRefusal) throw new SyncPlacementRuntimeError(placementRefusal);
     if (!bootstrap && lstatSync(join(home, "shards.json"), { throwIfNoEntry: false })) throw new Error("memory home has a curated split; hosts must use openShardStore({ project }) or openShardStore({ user: true }); finish an incomplete split with amem migrate --shards --resume");
     if (bootstrap) assertPlacementRuntime(home);
+    // A scratch copy and a migration bootstrap keep the built-in waits.
+    const setting = this.recapScratch || this.bootstrapOnly ? builtInSettings : storeSettings(home, opts);
+    this.waitMs = sqliteWaitMs(setting); this.budgetMs = readBudgetMs(setting);
     this.profile = bootstrap?.profile ?? resolveProfile(home, opts.profile);
     bindStoreProjectScope(this, this.reconcile);
     if (bootstrap && (this.profile.kind !== "generation" || !this.profile.generation
@@ -442,7 +449,7 @@ export class MemoryStore {
     this.screen = opts.screen;
     this.deferPromotions = opts.deferPromotions ?? false;
     // Announce before opening derived handles or reading rows; failed admission leaks no database handles.
-    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...readLeaseAdmission(opts.readDeadline), ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+    if (!bootstrap || bootstrap.authoring === true) this.releaseReaderLease = registerReaderLease(this.profile.home, { ...readLeaseAdmission(this.waitMs, opts.readDeadline), ...(this.profile.sharded ? { scope: "shard" as const } : {}), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
     let openedDb: Database | undefined, openedMutation: Database | undefined, openedSearch: SearchIndex | undefined;
     try {
       const indexFile = join(this.dir, indexFileName(!!this.profile.foreignPruneFormat));
@@ -454,7 +461,7 @@ export class MemoryStore {
       if (this.profile.foreignPruneFormat) chmodSync(indexFile, 0o600);
       // #887: a display read's open waits on the index lock only within its read deadline, then reports read_busy.
       const deadline = opts.readDeadline ?? readDeadline();
-      db.run(`PRAGMA busy_timeout = ${MEMORY_DB_BUSY_TIMEOUT_MS}`);
+      db.run(`PRAGMA busy_timeout = ${this.waitMs}`);
       const run = (sql: string) => withReadWait(db, () => db.run(sql), deadline);
       run("PRAGMA journal_mode = WAL");
       boundWal(db);
@@ -475,7 +482,7 @@ export class MemoryStore {
       run("CREATE INDEX IF NOT EXISTS entries_task ON entries(task) WHERE task IS NOT NULL");
       run("CREATE INDEX IF NOT EXISTS ops_settlement ON ops(target) WHERE op = 'settle'");
       this.db = db;
-      this.mutationDb = openedMutation = mutationDatabase(this.dir);
+      this.mutationDb = openedMutation = mutationDatabase(this.dir, this.waitMs);
       // One derived FTS copy per profile and schema. Other generations and older readers keep their own files.
       const searchDir = this.profile.sharded ? this.dir : home;
       const searchGeneration = this.profile.kind === "generation" && !this.profile.sharded ? this.profile.generation : undefined;
@@ -741,11 +748,11 @@ export class MemoryStore {
    */
   prepareCuratedBriefs(projects?: readonly string[], options: { bestEffort?: boolean } = {}): void {
     const stores = options.bestEffort ? this.readStores() : [];
-    const wait = (ms: number) => { for (const store of stores) { try { store.db.run(`PRAGMA busy_timeout = ${ms}`); store.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(ms, MUTATION_BUSY_TIMEOUT_MS)}`); } catch { /* a closed handle waits on nothing */ } } };
+    const wait = (ms: number) => { for (const store of stores) { try { store.db.run(`PRAGMA busy_timeout = ${ms}`); store.mutationDb.run(`PRAGMA busy_timeout = ${ms}`); } catch { /* a closed handle waits on nothing */ } } };
     wait(0);
     try { this.curatedRebuildAll = projects === undefined; this.publishCurated(new Set(projects ?? []), projects?.length === 1 ? this : undefined); }
     catch { recordBriefPublicationFailure(this.profile.home, "curated", "source_unavailable"); }
-    finally { wait(MEMORY_DB_BUSY_TIMEOUT_MS); }
+    finally { wait(this.waitMs); }
   }
 
   private publishCurated(input: ReadonlySet<string>, opened?: MemoryStore, openOnMiss = false): void {
@@ -1754,7 +1761,9 @@ export class MemoryStore {
    */
   search(q: string, f: SearchFilter = {}): SearchResult {
     if (this.recapScratch) throw new Error("search unavailable for a Recap scratch store; open a normal store to search");
-    const setting = machineSettings(this.memoryBaseDir), weights = rankingWeights(setting), limit = f.limit ?? setting("store.list_limit", STORE_LIST_LIMIT);
+    // One settings read per search: a caller that passes both the weights and the limit has already made it.
+    const given = (f as WeightedSearch)[SEARCH_WEIGHTS], setting = given && f.limit !== undefined ? builtInSettings : machineSettings(this.memoryBaseDir);
+    const weights = given ?? rankingWeights(setting), limit = f.limit ?? setting("store.list_limit", STORE_LIST_LIMIT);
     if (!this.searchIndex.available) {
       const listed = this.list({ ...f, q, limit: f.groupTasks === false ? limit : Number.MAX_SAFE_INTEGER });
       const kept = f.groupTasks === false ? listed.map(item => ({ item, folded: 0 })) : groupByTask(listed, view => view).slice(0, limit);
@@ -1799,13 +1808,14 @@ export class MemoryStore {
       }
     }
     // #15 D4/T1: the capture tier is project-scoped; without a project key there is no shard to recall from.
+    const deadline = readDeadline(), captureDeadline = deadline === undefined ? {} : { deadline };
     if (f.includeCapture !== false && f.project) {
       const shard = shardMachineDir(this.memoryBaseDir, resolveAlias(this.memoryBaseDir, f.project), this.machine.id);
       captureShard = shard;
       // The retention cutoff and `since` run in the capture query, so neither expired nor old rows take a candidate slot.
       // An out-of-range retention_days gives no cutoff rather than failing the whole search (eviction keeps its own check).
       const override = f.captureRetentionDays, explicit = typeof override === "number" && Number.isFinite(override) && override > 0;
-      const windows = captureWindowDays(shard, this.memoryBaseDir, explicit ? override : readCaptureConfig(shard, this.memoryBaseDir).retentionDays, explicit), days = windows.authored;
+      const windows = explicit ? captureWindowDays(shard, this.memoryBaseDir, override, true) : readCaptureWindows(shard, this.memoryBaseDir), days = windows.authored;
       const cutoff = new Date(now - days * 24 * 3600_000);
       const retained = Number.isFinite(cutoff.getTime()) ? cutoff.toISOString() : undefined;
       const since = f.since && Number.isFinite(Date.parse(f.since)) ? new Date(Date.parse(f.since)).toISOString() : undefined;
@@ -1815,7 +1825,7 @@ export class MemoryStore {
       captureToolNotBefore = toolCutoff && Number.isFinite(toolCutoff.getTime()) ? toolCutoff.toISOString() : undefined;
       // First reproduce the old unweighted BM25 candidate window. Only these baseline capture slots may change;
       // curated membership and positions are not affected by conversational weighting or session collapse.
-      for (const { row, rank } of captureSearchWindows(shard, q, Math.max(limit * 4, 32), captureNotBefore, captureToolNotBefore, { weightEvents: false, onePerSession: false })) {
+      for (const { row, rank } of captureSearchWindows(shard, q, Math.max(limit * 4, 32), captureNotBefore, captureToolNotBefore, { weightEvents: false, onePerSession: false, waitMs: this.waitMs, ...captureDeadline })) {
         const selected: SearchHit = { source: "capture", score: rankedScore(rank, "capture", row.at, now, weights), capture: row };
         if (f.explain) selected.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, selected.score, weights);
         hits.push(selected);
@@ -1823,7 +1833,7 @@ export class MemoryStore {
     }
     // Where FTS misses entirely (a stopword-only query, a tokenization edge), the substring filter is the safety net.
     if (!hits.length && q.trim()) {
-      for (const view of this.list({ ...f, q })) {
+      for (const view of this.list({ ...f, q, limit })) {
         const hit: SearchHit = { source: "curated", score: 0, view };
         if (f.explain) hit.scoreDetails = unrankedScoreDetails("curated", hit.score);
         hits.push(hit);
@@ -1837,7 +1847,7 @@ export class MemoryStore {
     // Stream session representatives in complete weighted-score order; the legacy
     // baseline above still owns noncapture slots and exposed scores remain unweighted.
     const weighted = captureSearchWindows(captureShard, q, captureSlots, captureNotBefore, captureToolNotBefore,
-      { weightEvents: true, onePerSession: true, now, weights });
+      { weightEvents: true, onePerSession: true, now, weights, waitMs: this.waitMs, ...captureDeadline });
     const replacements = weighted.map(({ row, rank }) => {
       const score = rankedScore(rank, "capture", row.at, now, weights), hit: SearchHit = { source: "capture", score, capture: row };
       if (f.explain) hit.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, score, weights);
@@ -1983,16 +1993,16 @@ export class MemoryStore {
     const unique = new Map<string, MemoryStore>();
     for (const store of this.readStores()) { const dir = realPath(store.dir); if (!unique.has(dir)) unique.set(dir, store); }
     const stores = [...unique.keys()].sort().map(dir => unique.get(dir)!), legacy = stores.filter(store => !store.generationIndex || !store.profile.sharded);
-    const deadline = readDeadline() ?? performance.now() + READ_BUDGET_MS;
+    const deadline = readDeadline() ?? performance.now() + this.budgetMs;
     const lock = (index: number): T => index === legacy.length ? work(stores, deadline)
       : legacy[index]!.withMutationWithin(remainingReadMs(deadline), () => lock(index + 1));
     return lock(0);
   }
   private withMutationWithin<T>(budgetMs: number, work: () => T): T {
-    this.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(budgetMs, MUTATION_BUSY_TIMEOUT_MS)}`);
+    this.mutationDb.run(`PRAGMA busy_timeout = ${Math.min(budgetMs, this.waitMs)}`);
     try { return this.withMutation(work); }
     catch (error) { if (sqliteLockCode(error)) throw new RecallBusyError("store busy"); throw error; }
-    finally { this.mutationDb.run(`PRAGMA busy_timeout = ${MUTATION_BUSY_TIMEOUT_MS}`); }
+    finally { this.mutationDb.run(`PRAGMA busy_timeout = ${this.waitMs}`); }
   }
   /** One lifecycle fold for a bounded exact-project set of useful intent-brief genres. */
   intentSnapshot(project: string, limit = 5000): { rows: View[]; truncated: boolean; assertCurrent(): void } {
@@ -2410,7 +2420,9 @@ export function openShardStore(opts: StoreOptions & { project?: string; user?: b
   // Lifecycle refusal must remain before admission creates any lease/fence file.
   if (opts.user !== true && opts.lifecycle !== "ignore") assertProjectActive(home, opts.project!);
   readShardedSelection(home); // validate the floor before any lazy shard initialization
-  const admission = registerReaderLease(home, {scope:"shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
+  const setting = storeSettings(home, opts);
+  opts = { ...opts, ...{ [STORE_SETTINGS]: setting } }; // one settings read for this shard, its user overlay and its aliases
+  const admission = registerReaderLease(home, {scope:"shard", ...readLeaseAdmission(sqliteWaitMs(setting), opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature })});
   try {
   const dir = opts.user === true ? userShardDir(home) : shardDir(home, opts.project!);
   const missing = !existsSync(join(dir, "generation.json"));
@@ -2491,7 +2503,8 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   if (!existing.size) return undefined;
   // Match openShardStore's admission window: migration or purge cannot switch the generation between resolving a profile and
   // acquiring each constructed MemoryStore's long-lived reader lease. No lease file is written for an absent shard.
-  const admission = registerReaderLease(home, { scope: "shard", ...readLeaseAdmission(opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
+  const setting = storeSettings(home, opts);
+  const admission = registerReaderLease(home, { scope: "shard", ...readLeaseAdmission(sqliteWaitMs(setting), opts.readDeadline), ...(opts.readerLeaseSignature === undefined ? {} : { signature: opts.readerLeaseSignature }) });
   try {
   const profileFor = (key?: string): BoundProfile | undefined => {
     if (!existing.has(key)) return undefined;
@@ -2511,7 +2524,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
   if (!profile) return undefined;
 
   const { reconcile: _reconcile, home: _home, ...plainOptions } = effectiveOpts;
-  const plain = { ...plainOptions, memoryDir: home };
+  const plain = { ...plainOptions, ...{ [STORE_SETTINGS]: setting }, memoryDir: home }; // one settings read for every store opened here
   const userProfile = project ? profileFor() : undefined;
   const userOverlay = userProfile ? new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: userProfile, authoring: true }) : undefined;
   const aliasStores: MemoryStore[] = [];
@@ -2521,7 +2534,7 @@ export function openExistingShardStore(opts: StoreOptions & { project?: string; 
       const aliasProfile = profileFor(alias);
       if (aliasProfile) aliasStores.push(new MemoryStore({ ...plain, memoryDir: home }, { token: MIGRATION_BOOTSTRAP, profile: aliasProfile, authoring: true }));
     }
-    return new MemoryStore(effectiveOpts, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
+    return new MemoryStore({ ...effectiveOpts, ...{ [STORE_SETTINGS]: setting } }, { token: MIGRATION_BOOTSTRAP, profile, authoring: true, userOverlay, aliasStores });
   } catch (error) {
     for (const store of aliasStores) store.close();
     userOverlay?.close();

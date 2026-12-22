@@ -1,3 +1,7 @@
+import { hookSettings } from "./hook-settings.ts";
+import { SETTING_VALUES, sqliteWaitMs, STORE_SETTINGS, type StrictSettings } from "./wait-settings.ts";
+import { captureSettingsFrom, settingsReader, type SettingReader } from "./settings-file.ts";
+import { effectiveCaptureConfig } from "./capture-windows.ts";
 import { Database } from "bun:sqlite";
 import { indexFileName } from "./index-file.ts";
 import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
@@ -6,7 +10,7 @@ import { createHash } from "node:crypto";
 import { memoryBase } from "./home.ts";
 import { effectiveAliases, PlacementRealmRefusal, readShardDescriptor, shardKeyHash, SHARD_SCHEMA, SHARDED_SCHEMA, SHARDED_V2_SCHEMA } from "./shard.ts";
 import { readProfileJSON, validGeneration } from "./generation.ts";
-import { captureShardStats, readCaptureConfig } from "./capture.ts";
+import { captureShardStats } from "./capture.ts";
 import { openCuratedForRead } from "./curated-read.ts";
 import { lifecycleResolver, type LifecycleState } from "./lifecycle.ts";
 import { placementSelectorRefusal } from "./sync-placement-guard.ts";
@@ -59,7 +63,7 @@ function capturedSelection(base: string): boolean {
 }
 
 /** Refresh the disposable curated index from its sealed logs before deriving an own-project receipt. */
-function curatedStats(base: string, key: string, captured: boolean, inspect = false): { entries: number | null; lastAt: string | null; unavailable?: CuratedUnavailableReason } {
+function curatedStats(base: string, key: string, captured: boolean, inspect: boolean, setting: SettingReader): { entries: number | null; lastAt: string | null; unavailable?: CuratedUnavailableReason } {
   if (captured) return { entries: null, lastAt: null };
   const dir = join(base, "projects", shardKeyHash(key));
   // Before curated sharding, capture-only project descriptors coexist with the shared curated home.
@@ -67,7 +71,7 @@ function curatedStats(base: string, key: string, captured: boolean, inspect = fa
   if (!existsSync(join(base, "shards.json")) && !existsSync(join(dir, "generation.json")) && !existsSync(join(dir, "generation-seal.json"))) return { entries: 0, lastAt: null };
   // A capture-only descriptor is not permission to initialize a curated store while listing the catalog.
   let store: ReturnType<typeof openCuratedForRead>;
-  try { store = openCuratedForRead(base, key); }
+  try { store = openCuratedForRead(base, key, undefined, { [STORE_SETTINGS]: setting } as object); }
   catch (error) {
     const unavailable = inspect ? admissionGap(error, key) : undefined;
     if (unavailable) return { entries: null, lastAt: null, unavailable };
@@ -154,7 +158,8 @@ const absent = (e: unknown): boolean => (e as NodeJS.ErrnoException)?.code === "
 
 /** What the shards and the alias log say, before anything is persisted. */
 export function scanCatalog(base: string, opts: CatalogScanOptions = {}): CatalogProject[] {
-  const captured = capturedSelection(base);
+  const values = (opts as StrictSettings)[SETTING_VALUES], setting = values ? settingsReader(values) : hookSettings(base);
+  const captured = capturedSelection(base), waitMs = sqliteWaitMs(setting), captureSettings = values && captureSettingsFrom(values);
   // The latest op per alias (a removal included): an alias lists only under the key it currently points at, never under a past target or after `alias remove`.
   const latest = effectiveAliases(base);
   const stateOf = lifecycleResolver(base);
@@ -162,13 +167,13 @@ export function scanCatalog(base: string, opts: CatalogScanOptions = {}): Catalo
   for (const shard of walkShards(base)) {
     let rows = 0, bytes = 0, lastAt: string | null = null;
     for (const dir of shard.machineDirs) {
-      const stats = captureShardStats(dir);
+      const stats = captureShardStats(dir, waitMs);
       rows += stats.rows;
       bytes += stats.bytes;
       if (stats.lastAt && (lastAt === null || stats.lastAt > lastAt)) lastAt = stats.lastAt;
     }
-    const config = readCaptureConfig(shard.machineDirs[shard.machineDirs.length - 1] ?? join(base, "projects", shard.hash, "machine", "_"), base);
-    const curated = curatedStats(base, shard.key, captured, opts.unadmitted === "inspect");
+    const { config } = effectiveCaptureConfig(shard.machineDirs[shard.machineDirs.length - 1] ?? join(base, "projects", shard.hash, "machine", "_"), base, false, undefined, captureSettings);
+    const curated = curatedStats(base, shard.key, captured, opts.unadmitted === "inspect", setting);
     out.push({ hash: shard.hash, key: shard.key, local: shard.local,
       aliases: [...latest.entries()].filter(([, key]) => key === shard.key).map(([alias]) => alias).sort(),
       captureRows: rows, captureBytes: bytes, captureLastAt: lastAt, curatedEntries: curated.entries, curatedLastAt: curated.lastAt, curatedAvailable: curated.entries !== null, capMb: config.capMb, retentionDays: config.retentionDays,
@@ -189,7 +194,7 @@ export function rebuildCatalog(opts: { home?: string } = {}): CatalogProject[] {
   const file = join(base, "catalog.db");
   const db = new Database(file, { create: true });
   try {
-    db.run("PRAGMA busy_timeout = 3000");
+    db.run(`PRAGMA busy_timeout = ${sqliteWaitMs(hookSettings(base))}`);
     try { chmodSync(file, 0o600); } catch { /* best effort */ }
     db.transaction(() => {
       const columns = db.query("PRAGMA table_info(projects)").all() as { name: string; notnull: number }[];
@@ -215,7 +220,7 @@ export function readCatalog(opts: { home?: string } = {}): CatalogProject[] {
   let db: Database | undefined;
   try {
     db = new Database(file, { readonly: true });
-    db.run("PRAGMA busy_timeout = 3000");
+    db.run(`PRAGMA busy_timeout = ${sqliteWaitMs(hookSettings(base))}`);
     const columns = new Set((db.query("PRAGMA table_info(projects)").all() as { name: string }[]).map(column => column.name));
     if (!columns.has("curated_entries") || !columns.has("curated_last_at") || !columns.has("state") || !columns.has("disk_bytes")) throw new Error("catalog schema needs rebuild");
     // The state is the person's decision in lifecycle.jsonl, which changes without touching a shard: read it live, never from the cached row.

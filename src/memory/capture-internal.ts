@@ -14,6 +14,8 @@ export const DRAIN_CAPTURE_TOOL_ROWS: unique symbol = Symbol("amem capture tool 
 export const CAPTURE_PHYSICAL_SHARD: unique symbol = Symbol("amem capture physical shard");
 /** gc only: evict() that keeps committed counts when a later batch fails (#1104 AC5). */
 export const EVICT_CAPTURE_KEEPING_COUNT: unique symbol = Symbol("amem capture evict keeping count");
+/** gc only (#1129): the settings one run read strictly, instead of each open reading the file and taking an invalid one as unset. */
+export const CAPTURE_SETTINGS: unique symbol = Symbol("amem capture settings");
 export const COUNT_EXPIRED_CAPTURE_ROWS: unique symbol = Symbol("amem capture expired count");
 export const ADVANCE_CAPTURE_OFFLOAD: unique symbol = Symbol("amem capture offload watermark");
 export const CAPTURE_OFFLOAD_WATERMARK = "offload-through-id";

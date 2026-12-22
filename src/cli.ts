@@ -38,8 +38,9 @@ import { fileURLToPath } from "node:url";
 import { captureSessionKey } from "./memory/capture-input.ts";
 import { originLine, originRecheck } from "./memory/candidate-origin.ts";
 import { readDeadline, withReadDeadline } from "./memory/read-deadline.ts";
+import { CONFIGURED_LIMIT, newReadDeadline, strictSettings } from "./memory/wait-settings.ts";
 import { NOTE_EXPIRY } from "./memory/note-expiry.ts";
-import { CALL_BUSY_MESSAGE, CallBusyError, MemoryStore, READ_BUDGET_MS, RecallBusyError, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
+import { CALL_BUSY_MESSAGE, CallBusyError, MemoryStore, RecallBusyError, rawStoreLock, readContention, machineId, openExistingShardStore, openShardStore, type StoreOptions } from "./memory/store.ts";
 import { CLI_MEMORY_RENDER } from "./memory/style.ts";
 import { rawMemoryCommand, rawGoalCommand, claudeMemImportText } from "./memory/commands.ts";
 import { memoryProjectKey } from "./memory/project.ts";
@@ -70,7 +71,7 @@ import { shardMigrationText } from "./memory/shard-migration-text.ts";
 import { applyPrune, planPrune, PRUNE_PLAN_MAX_BYTES, type PruneStorePort } from "./memory/prune.ts";
 import { PRUNE_CUTOFF_ERROR, validPruneCutoff } from "./memory/prune-input.ts";
 import { pruneText } from "./memory/prune-text.ts";
-import { readCatalogFresh } from "./memory/catalog.ts";
+import { type CatalogScanOptions, readCatalogFresh } from "./memory/catalog.ts";
 import { appendLifecycle, assertProjectActive, projectState } from "./memory/lifecycle.ts";
 import { runGc } from "./memory/gc.ts";
 import { gcText } from "./memory/gc-text.ts";
@@ -86,12 +87,13 @@ import { appendGitattributes, appendRepoLine, boundRepoRoot, planGitattributes, 
 import type { Visibility } from "./memory/sync.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { applySplit, previewSplit } from "./memory/capacity-split.ts";
+import { withSettingsScope } from "./memory/settings-scope.ts";
 import { strictAuthoredFloorDays } from "./memory/settings-file.ts";
 import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { machineSettings, reviewSettings } from "./memory/settings-file.ts";
+import { candidateLifecycle, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -520,7 +522,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
   const peer = !marked ? "person" : env.AGENTHUB_PEER_ID !== undefined ? env.AGENTHUB_PEER_ID || "agent"
     : env.CLAUDECODE !== undefined || env.CLAUDE_CODE_SESSION_ID !== undefined ? "claude" : env.CODEX_THREAD_ID !== undefined ? "codex" : "pi";
   return withCliAttribution({ actor: marked ? "agent" : "person", peer, policy: () => configuredPolicy(memoryHome(), context.cwd ?? process.cwd()) }, async () => {
-    const output = await runCliCommand(argv, context);
+    // #1129 R3: one settings snapshot for the command, taken at its first setting read. D8's three reports must still run with an invalid file.
+    const report = argv[0] === "status" || argv[0] === "projects" || argv[0] === "sync" && argv.includes("--status");
+    const output = await (report ? runCliCommand(argv, context) : withSettingsScope(() => runCliCommand(argv, context)));
     if (marked && !argv.includes("--help") && !["--version", "version", "--help", "help", "completion"].includes(argv[0] ?? "")) {
       const parsed = parseCommand(argv);
       // Audit outputs and review targets are screened whole for marked reads.
@@ -574,6 +578,8 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
     // #1048: a NoTransitionRefusal follows a state lookup in projectTransition, unlike the argv-word usage errors above; it names no
     // path, key or row, and its exit code is the command's documented outcome, so a marked session keeps both.
     if (marked && error instanceof NoTransitionRefusal) throw error;
+    // #1129: configured defaults are read before the marked read itself; the client text names file, key and range, never a value.
+    if (marked && error instanceof MemorySettingsError) throw new AgentReadFailure(error.clientText);
     if (marked && error instanceof RemoteRealmRefusal) throw error;
     // #866/#887: the one CLI contention decision, for a marked or a person read alike: the fixed, content-free retryable
     // read_busy message, never read_failed or a raw lock error. A marked session keeps an existing RecallBusyError on every
@@ -749,7 +755,8 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
     throw error;
   }
   const limitKey = limitKeys.get(parsed.path.join(" "));
-  if (limitKey && parsed.options["--limit"] === undefined) {
+  // searchAllProjects takes its default from the same settings read as its ranking and windows.
+  if (limitKey && parsed.options["--limit"] === undefined && !(limitKey === "search.limit" && parsed.options["--all-projects"] === true)) {
     const limit = await configuredFlag(limitKey);
     if (limit !== undefined) {
       parsed.options["--limit"] = String(limit);
@@ -766,7 +773,7 @@ async function runCliCommand(argv: readonly string[], context: CliContext): Prom
   const display = ["search", "list", "show", "graph", "goal list", "goal show", "review list", "review show", "brief", "vault-candidates"];
   return display.includes(parsed.path.join(" ")) && !parsed.options["--all-projects"] && !parsed.options["--read-only"]
     && !parsed.options["--history"] && parsed.options["--as-of"] === undefined
-    && !(parsed.path[0] === "vault-candidates" && parsed.options["--project"] !== undefined) ? withReadDeadline(dispatch) : dispatch();
+    && !(parsed.path[0] === "vault-candidates" && parsed.options["--project"] !== undefined) ? withReadDeadline(dispatch, newReadDeadline(memoryHome())) : dispatch();
 }
 
 async function runParsedCommand(argv: readonly string[], context: CliContext, parsed: ReturnType<typeof parseCommand>): Promise<string> {
@@ -1000,6 +1007,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // The policy below is narrowed by the repository around the working directory, which is the bound project's. Another project's own repository policy cannot be resolved from here, so screening it with this one would apply the wrong narrowing.
     if (project !== boundProject()) throw Error("consolidate --project must name the current project; run it from the other project's directory to consolidate that one");
     assertProjectActive(base, project);
+    readCaptureSettings(base, repoConfigRoot(policyCwd)); // Records are read after the first candidates are queued: refuse an invalid file before that
     const store = curatedStore(project, { deferPromotions: true, screen: () => "keep" });
     let candidates: CandidateStore | undefined;
     try {
@@ -1032,7 +1040,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (paths.length > 150 || symbols.length > 150 || [...paths, ...symbols].some(value => value.length > 512)) throw Error("brief paths and symbols exceed the input bound");
     // #887: brief stays fail-open: a store it cannot open within the read budget gives an unknown brief, not an error.
     let store: MemoryStore;
-    try { store = curatedStore(project, { deferPromotions: true, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS }); }
+    try { store = curatedStore(project, { deferPromotions: true, readDeadline: readDeadline() ?? newReadDeadline(memoryHome()) }); }
     catch (error) {
       if (!readContention(error)) throw error;
       return options["--json"] ? JSON.stringify({ brief: "", bytes: 0, truncated: false, state: "unknown" }, null, 2) : "";
@@ -1199,6 +1207,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // F1: say where the memory lives and which configuration is in effect. The migration fields keep their names and shape; `home` and `config` are added.
     const where = resolveMemoryHome(), loaded = loadAmemConfig(where.home, repoConfigRoot(policyCwd));
     const { config, source } = loaded;
+    // #1129: status works with an invalid settings file, on the built-in values, and says so.
+    let settingValues: ReadonlyMap<string, number> = new Map(), settingsWarning: string | undefined;
+    try { settingValues = readSettingValues(where.home); }
+    catch (error) { if (!(error instanceof MemorySettingsError)) throw error; settingsWarning = `${error.clientText} Until then this report uses the built-in values, and commands that need the settings refuse.`; }
     const recordKindShadow = (await import("./memory/record-kind-shadow.ts")).readRecordKindShadowStatus(where.home, config.decide?.recordKind === "shadow");
     const { resolveStatusProject } = await import("./session-start-input.ts");
     const { sessionRecapStatus } = await import("./session-recap-status.ts");
@@ -1206,13 +1218,14 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const captureOffload = recapProject === undefined ? undefined
       : (await import("./memory/capture-offload.ts")).captureOffloadStatus(where.home, recapProject, context.now?.());
     const status = { home: { path: where.home, source: where.source },
+      ...(settingsWarning === undefined ? {} : { settingsWarning }),
       ...(captureOffload === undefined ? {} : { captureOffload }),
       ...(config.decide?.recordKind !== undefined || recordKindShadow.lastRun ? { recordKindShadow } : {}),
       config: { machine: source.machine, repo: source.repo, denyPaths: config.denyPaths.length, piiPatterns: config.piiPatterns.length,
         ...(config.briefBytes !== undefined ? { briefBytes: config.briefBytes } : {}), ...(config.excerptBytes !== undefined ? { excerptBytes: config.excerptBytes } : {}),
         ...(config.capturePaths !== undefined ? { capturePaths: config.capturePaths } : {}), ...(Object.keys(config.capture).length ? { capture: config.capture } : {}) },
       // F7: pending candidates, and a warning when any is within the warning window of its age expiry (a shown one is then deleted after its grace period; an unshown one is kept until it is shown).
-      candidates: (() => { const bound = boundProject(), summary = pendingSummary(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), true);
+      candidates: (() => { const bound = boundProject(), summary = pendingSummary(where.home, [bound, ...aliasedKeys(where.home, bound)], Date.now(), true, undefined, candidateLifecycle(settingValues));
         if (summary === null) return { unavailable: "candidates.db exists but cannot be read" };
         return { ...summary, ...(summary.dueWithin7Days ? { warning: `${summary.dueWithin7Days} candidate${summary.dueWithin7Days === 1 ? "" : "s"} within ${candidateDueWindow(summary)} of expiry: run \`amem review walk\`` } : {}) }; })(),
       ...shardMigrationStatus(where.home),
@@ -1329,7 +1342,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       : undefined;
     const project = boundProject();
     const report = await doctorReport({ home: where.home, homeSource: where.source, cwd: policyCwd, project, aliases: aliasedKeys(where.home, project), now: Date.now(),
-      openCurated: base => curatedStoreAt(base, project, { deferPromotions: true }), writerDiscovery: placementDiscovery(context) });
+      openCurated: (base, settings) => curatedStoreAt(base, project, { deferPromotions: true, ...settings } as StoreOptions), writerDiscovery: placementDiscovery(context) });
     const payload = remoteMove ? { ...report, purge: remoteMove } : report;
     if (options["--json"]) return doctorOut(payload, JSON.stringify(payload, null, 2));
     const reportText = doctorText(report, outputStyle(context, options), reportOptions(context, options));
@@ -1670,7 +1683,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       }
       const overlapsFor = async (candidate: import("./memory/candidates.ts").Candidate) => {
         if (candidate.status !== "pending") return [];
-        overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
+        overlapStore ??= openCuratedForRead(memoryHome(), project, undefined, { readDeadline: readDeadline() ?? newReadDeadline(memoryHome()) });
         if (!overlapStore) return [];
         const assertCurrent = commandBinding(memoryHome(), project); assertCurrent();
         const overlaps = await candidateOverlaps(candidate, overlapStore, { project, policy: policyOf,
@@ -1748,6 +1761,8 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         if (decision === "accept" && candidate.input.kind === "decay" && candidate.input.reason !== UNUSED_INJECTION_REASON) throw new Error("decay candidates are listing-only unless proposed for unused injection; use amem decay to review current eligibility");
         if (decision === "accept" && candidate.input.kind === "model-answer") throw new Error("model answers cannot be accepted; author an independent note with amem note add");
         if (options["--confirm"] !== true) {
+          // The recheck below answers "unavailable" for any capture failure, so an invalid settings file is refused here, before the preview (#1129 D12).
+          readCaptureSettings(memoryHome(), repoConfigRoot(policyCwd));
           const shown = terminalSafe(body(candidate)), overlaps = await overlapsFor(candidate);
           const preview = { candidateId: candidate.id, kind: candidate.input.kind, createdAt: candidate.createdAt, decision, body: shown,
             origin: candidate.originKnown ? candidate.origin ?? null : "unknown", originRecheck: recheckOf(candidate),
@@ -1919,7 +1934,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();
     assertProjectActive(base, project);
-    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS });
+    const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: readDeadline() ?? newReadDeadline(memoryHome()) });
     try {
       const result = store ? await vaultCandidates(store, { project, policy: policyOf(), ...(options["--limit"] ? { limit: Number(options["--limit"]) } : {}) }) : [];
       return options["--json"] ? JSON.stringify(result, null, 2) : screenedReadPair(vaultCandidatesText(result, outputStyle(context, options)), reports.vaultReportText(result.length ? [{ project: result[0]!.project, candidates: result }] : [], false, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
@@ -1987,6 +2002,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     try { saved = JSON.parse(readFileSync(planFile as string, "utf8")); }
     catch { throw new Error(`cannot read the replay plan ${planFile as string}; run \`amem spool replay --json > plan.json\` and pass that file`); }
     const plan = administrative(replay.parseReplayPlan(saved));
+    readSettingValues(memoryHome()); // refuse an invalid file before the first record is claimed
     const receipt = administrative(await replay.applyHookSpoolReplay({ base: memoryHome(), plan, confirmUnverifiable: options["--confirm-unverifiable"] === true }));
     return options["--json"] === true ? JSON.stringify(receipt, null, 2)
       : `replayed ${receipt.applied} (${receipt.spooled} via the capture spool), retired ${receipt.retired}, retained ${receipt.retained}, ${receipt.absent} absent (completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it); ${receipt.outcomes.filter(o => o.outcome === "skipped").length} skipped by the plan`;
@@ -2079,7 +2095,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   }
   if (sub === "usage") {
     const limit = options["--limit"] === undefined ? undefined : Number(options["--limit"]);
-    const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true, unadmitted: "inspect" });
+    const report = usageReport(memoryHome(), { ...(limit !== undefined ? { limit } : {}), includeForgotten: options["--all"] === true, unadmitted: "inspect", ...strictSettings(memoryHome()) });
     return options["--json"] ? JSON.stringify(report, null, 2) : screenedReadPair(usageText(report), reports.usageReportText(report, outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
   }
   if (sub === "gc" && options["--empty-shards"] === true) {
@@ -2271,7 +2287,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     }
     const key = administrative(requireShard(memoryHome(), requested));
     if (op === "forget" && options["--confirm"] !== true) {
-      const state = projectState(memoryHome(), key), shard = readCatalogFresh(memoryHome()).find(p => p.key === key);
+      const state = projectState(memoryHome(), key), shard = readCatalogFresh(memoryHome(), strictSettings(memoryHome()) as CatalogScanOptions).find(p => p.key === key);
       return `preview: forget ${key} (now ${state}; capture ${shard?.captureRows ?? 0} rows, curated ${shardStatePresent() ? shard?.curatedEntries ?? "unavailable" : "unavailable (home not split)"}). Forget is an append-only record that takes the project out of recall and every listing for good; nothing is erased here and it cannot be undone. Re-run with --confirm to record it.`;
     }
     const written = appendLifecycle(memoryHome(), { op: op as "archive" | "unarchive" | "forget", key, actor, machine: machineId(memoryHome()).id });
@@ -2290,7 +2306,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (options["--filter"] === true) throw new Error("--filter applies to project-local search, not --all-projects");
     const words = parsed.positionals.join(" ");
     if (!words.trim()) throw new CommandUsageError("usage: amem search --all-projects <words> [--limit N] [--include-archived] [--json]");
-    const result = searchAllProjects(memoryHome(), words, { ...(options["--limit"] !== undefined ? { limit: Number(options["--limit"]) } : {}), includeArchived: options["--include-archived"] === true });
+    const result = searchAllProjects(memoryHome(), words, { ...(options["--limit"] !== undefined ? { limit: Number(options["--limit"]) } : {}), includeArchived: options["--include-archived"] === true, ...{ [CONFIGURED_LIMIT]: true } });
     if (options["--json"]) return JSON.stringify(result, null, 2);
     const one = (hit: (typeof result.hits)[number]) => hit.view ? `${hit.project}  ${hit.view.id.slice(0, 8)}  ${hit.view.kind}  ${(hit.view.title ?? hit.view.text).split("\n")[0]!.slice(0, 100)}` : `${hit.project}  capture ${hit.capture!.id}  ${hit.capture!.event}${hit.capture!.subagent ? "  subagent" : ""}  ${hit.capture!.event === "Record" ? captureSearchText(hit.capture!) : hit.capture!.excerpt.split("\n")[0]!.slice(0, 100)}`;
     const legacy = [`crossed projects: searched ${result.projects.length} (${result.projects.join(", ")})`, ...(result.hits.length ? result.hits.map(one) : ["(nothing)"])].join("\n");
@@ -2455,7 +2471,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   // Reads can trigger held-note reconciliation. Defer it unless this command is one that moves notes across the boundary (promote, sync, import, review accept), and then the configured policy decides each note.
   const readOnlyProjectCommand = goal ? ["list", "show"].includes(sub) : ["list", "search", "show", "graph"].includes(sub);
   const open = () => {
-    const project = boundProject(), opts = { ...(readOnlyProjectCommand ? { readDeadline: readDeadline() ?? performance.now() + READ_BUDGET_MS } : {}), ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
+    const project = boundProject(), opts = { ...(readOnlyProjectCommand ? { readDeadline: readDeadline() ?? newReadDeadline(memoryHome()) } : {}), ...(identity.actor === "agent" ? { deferPromotions: true } : {}), screen: (note: import("./memory/store.ts").View) => !crosses ? "skip" as const : configured.screenStandalone(note) ? "promote" as const : "keep" as const };
     return readOnlyProjectCommand ? curatedStoreForRead(project, opts) : curatedStore(project, opts);
   };
   // A person's reads are unscreened. A write is screened by the configured policy, which includes the built-in secret screen.
@@ -2509,6 +2525,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     ? `${text} sync --if-due stopped at its ${Math.round(deadlineMs / 1000)} s deadline; run amem sync to finish without one.` : text;
   const captureImport = sub === "import" && parsed.path[1] === "claude-mem", captureDays = options["--capture-days"] === undefined ? undefined : Number(options["--capture-days"]);
   if (captureImport && captureDays !== undefined && (!Number.isSafeInteger(captureDays) || captureDays <= 0)) throw new Error("--capture-days takes a positive integer");
+  if (captureImport && captureDays !== undefined) readCaptureSettings(memoryHome(), repoConfigRoot(cwd)); // refuse an invalid repository file before any row is imported
   const captureArgs = new Set<number>();
   if (captureImport) for (let index = 0; index < args.length; index++) {
     if (args[index] === "--capture-days") { captureArgs.add(index); captureArgs.add(index + 1); }

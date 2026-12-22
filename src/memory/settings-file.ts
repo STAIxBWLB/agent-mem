@@ -9,6 +9,7 @@
  */
 import { join } from "node:path";
 import { type AmemConfig, MemoryConfigError, readPlain } from "./config.ts";
+import { inSettingsScope, scopedRead } from "./settings-path.ts";
 
 /** Built-in tool window (#1104). */
 export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
@@ -35,6 +36,12 @@ export interface CaptureSettings {
   /** For the derived authored floor (#810, D3): candidate age and shown grace, when the file sets them. */
   candidateAgeDays?: number;
   shownGraceDays?: number;
+  /** #1129 T10: limits a file can only lower; `captureLimit` gives the built-in when absent. */
+  maxExcerpt?: number;
+  maxPaths?: number;
+  busyTimeoutMs?: number;
+  evictMaxMs?: number;
+  spoolDrainMs?: number;
 }
 
 /**
@@ -132,15 +139,27 @@ const boundsOf = (key: string) => Object.hasOwn(SETTING_BOUNDS, key) ? SETTING_B
 /** Group B keys: configurable downward only; their max is the built-in. */
 const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes", "hook.handler_ms", "capture.busy_timeout_ms",
   "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms", "recall.max_limit"]);
+/** Keys a repository file may lower, as in the registry's scopes (settings-budgets.test.ts compares them). */
+export const REPOSITORY_NARROW: ReadonlySet<string> = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes"]);
 export const isLowerOnlySetting = (key: string): boolean => LOWER_ONLY.has(key);
 
 // File readers own repair advice. Proposed values use the same checks with a command-specific retry.
 export type ValidationSource = string | ((why: string) => never);
-const fail = (source: ValidationSource, why: string): never => {
+/** #1129: a refused settings file. `clientText` is for MCP clients and agent-marked reads: registry keys and ranges only, never a stored value or an unknown key. */
+export class MemorySettingsError extends MemoryConfigError {
+  readonly clientText: string;
+  constructor(message: string, file: string, clientWhy: string) {
+    super(message, file);
+    this.clientText = `Cannot use the settings file ${JSON.stringify(file)}: ${clientWhy}. Run amem config show for details, then fix or remove that file.`;
+  }
+}
+const fail = (source: ValidationSource, why: string, clientWhy: string): never => {
   if (typeof source === "function") return source(why);
   // refusal-by-design: operator-knowledge Only the operator can repair a malformed settings file.
-  throw new MemoryConfigError(`${source}: ${why}; fix or remove it (see docs/configuration.md for the settings file)`, source);
+  throw new MemorySettingsError(`${source}: ${why}; fix or remove it (see docs/configuration.md for the settings file)`, source, clientWhy);
 };
+/** Relation texts carry each effective value as ` (N)`; clients get the keys and the rule without them. */
+const failRelation = (source: ValidationSource, why: string): never => fail(source, why, why.replace(/ \([\d.]+\)/g, ""));
 export function settingRangeText(key: string): string {
   const b = SETTING_BOUNDS[key]!, kind = b.integer ? "a whole number" : "a number";
   return LOWER_ONLY.has(key) ? `${kind} from ${b.min} to ${b.max} (group B: can only be lowered below the built-in ${b.max})` : `${kind} from ${b.min} to ${b.max}`;
@@ -148,20 +167,20 @@ export function settingRangeText(key: string): string {
 /** One value checked against its bounds; throws MemoryConfigError naming the file, key and range. */
 export function checkedSetting(key: string, value: unknown, file: ValidationSource): number {
   const b = boundsOf(key);
-  if (!b) return fail(file, `unknown key ${JSON.stringify(key)}`);
+  if (!b) return fail(file, `unknown key ${JSON.stringify(key)}`, "it has an unknown key");
   if (typeof value !== "number" || !Number.isFinite(value) || (b.integer && !Number.isSafeInteger(value)) || value < b.min || value > b.max)
-    return fail(file, `${key} is ${JSON.stringify(value)}; allowed: ${settingRangeText(key)}`);
+    return fail(file, `${key} is ${JSON.stringify(value)}; allowed: ${settingRangeText(key)}`, `${key} is not an allowed value; allowed: ${settingRangeText(key)}`);
   return value;
 }
 
 /** A parsed settings file validated key by key (unknown keys and out-of-range values refuse it). Throws MemoryConfigError. */
 export function validateSettingsObject(raw: unknown, file: string, allowed?: (key: string) => string | undefined): Map<string, number> {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(file, "is not a JSON object");
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fail(file, "is not a JSON object", "it is not a JSON object");
   const out = new Map<string, number>();
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!boundsOf(key)) return fail(file, `unknown key ${JSON.stringify(key)}`);
+    if (!boundsOf(key)) return fail(file, `unknown key ${JSON.stringify(key)}`, "it has an unknown key");
     const refused = allowed?.(key);
-    if (refused) return fail(file, refused);
+    if (refused) return fail(file, refused, refused);
     out.set(key, checkedSetting(key, value, file));
   }
   return out;
@@ -236,27 +255,38 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
   const v = (key: string) => values.get(key) ?? RELATION_BUILT_INS[key] ?? (LOWER_ONLY.has(key) ? SETTING_BOUNDS[key]!.max : NaN);
   const named = (...keys: string[]) => keys.some(key => values.has(key));
   if (named("capture.tool_retention_days", "capture.retention_days") && v("capture.tool_retention_days") > v("capture.retention_days"))
-    fail(file, `capture.tool_retention_days (${v("capture.tool_retention_days")}) must be at most capture.retention_days (${v("capture.retention_days")})`);
+    failRelation(file, `capture.tool_retention_days (${v("capture.tool_retention_days")}) must be at most capture.retention_days (${v("capture.retention_days")})`);
   if (named("candidates.age_days", "candidates.due_days") && v("candidates.due_days") >= v("candidates.age_days"))
-    fail(file, `candidates.due_days (${v("candidates.due_days")}) must be shorter than candidates.age_days (${v("candidates.age_days")})`);
+    failRelation(file, `candidates.due_days (${v("candidates.due_days")}) must be shorter than candidates.age_days (${v("candidates.age_days")})`);
   // D3: the authored floor is derived from the candidate lifecycle (age plus shown grace, 37 days built in), so no candidate
   // can outlive the capture rows it quotes before it has been shown (AC4).
   const floor = v("candidates.age_days") + v("candidates.shown_grace_days");
   if (named("capture.retention_days", "candidates.age_days", "candidates.shown_grace_days") && v("capture.retention_days") < floor)
-    fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
+    failRelation(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
   // Judged only when the file sets both: a file with one of them stays valid when the other's built-in changes (#1114).
   if (values.has("capacity.retention_ceiling_days") && values.has("capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
-    fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
+    failRelation(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
   if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
-    fail(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
+    failRelation(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
+  // Only when the file sets both: a lower recall.max_limit alone lowers evidence's built-in default, as in the MCP tool.
+  const evidence = values.get("evidence.default_limit"), most = values.get("recall.max_limit");
+  if (evidence !== undefined && most !== undefined && evidence > most) failRelation(file, `evidence.default_limit (${evidence}) must be at most recall.max_limit (${most})`);
   const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
   if (named("hook.handler_ms", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms") && (hook > v("hook.handler_ms") || v("hook.handler_ms") > HOOK_BUDGET_MS))
-    fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
+    failRelation(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
 }
 
 /** Every value the settings file sets, validated as `loadSettings` does; empty without a file. Throws MemoryConfigError. */
-export function readSettingValues(base: string): Map<string, number> {
-  const path = join(base, "settings.json"), raw = readPlain(path, path);
+export function readSettingValues(base: string): ReadonlyMap<string, number> {
+  const path = join(base, "settings.json");
+  return scopedRead(path, () => readHomeValues(path));
+}
+function readRaw(path: string): unknown {
+  try { return readPlain(path, path); }
+  catch (error) { throw error instanceof MemoryConfigError ? new MemorySettingsError(error.message, path, "it cannot be read as a plain JSON file") : error; }
+}
+function readHomeValues(path: string): ReadonlyMap<string, number> {
+  const raw = readRaw(path);
   if (raw === undefined) return new Map();
   const values = validateSettingsObject(raw, path);
   checkRelations(values, path);
@@ -281,9 +311,20 @@ export function settingsReader(values: ReadonlyMap<string, number>): SettingRead
   return (key, builtIn) => values.get(key) ?? builtIn;
 }
 
-/** Capture and ingest ignore the entire file if any key or relation is invalid. */
-function readHookValues(base: string): ReadonlyMap<string, number> {
-  try { return readSettingValues(base); } catch { return new Map(); }
+/** Capture and ingest ignore an entire file if any key or relation in it is invalid; a person's command refuses it. */
+export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<string, number> {
+  let home = new Map<string, number>();
+  try { home = new Map(readSettingValues(base)); }
+  catch (error) { if (inSettingsScope()) throw error; /* on the capture path the whole file reads as unset */ }
+  if (repoRoot !== undefined) try {
+    const path = join(repoRoot, ".amem", "settings.json");
+    const narrow = scopedRead(path, () => {
+      const raw = readRaw(path);
+      return raw === undefined ? new Map() : validateSettingsObject(raw, path, key => REPOSITORY_NARROW.has(key) ? undefined : `${key} is not a repository key`);
+    });
+    for (const [key, value] of narrow) home.set(key, Math.min(value, home.get(key) ?? SETTING_BOUNDS[key]!.max));
+  } catch (error) { if (inSettingsScope()) throw error; /* on the capture path it reads as unset; the machine file still applies */ }
+  return home;
 }
 
 /** Ingest ceilings can only be lowered, so each upper bound is also its built-in value. */
@@ -293,15 +334,22 @@ export function readIngestSettings(base: string) {
   return { maxFiles: limit("ingest.max_files"), maxRecords: limit("ingest.max_records"), maxDepth: limit("ingest.max_depth") };
 }
 
-export function readCaptureSettings(base: string): CaptureSettings {
-  return captureSettingsFrom(readHookValues(base));
+/** `repoRoot` adds that repository's own `.amem/settings.json`, which may only lower the repository-narrow limits. */
+export function readCaptureSettings(base: string, repoRoot?: string): CaptureSettings {
+  return captureSettingsFrom(readHookValues(base, repoRoot));
 }
+
+const CAPTURE_LIMITS = { maxExcerpt: "capture.max_excerpt", maxPaths: "capture.max_paths", busyTimeoutMs: "capture.busy_timeout_ms",
+  evictMaxMs: "capture.evict_max_ms", spoolDrainMs: "capture.spool_drain_ms" } as const;
+/** A lower-only capture limit: its upper bound is the built-in value (settings.test.ts checks that against the registry). */
+export function captureLimit(settings: CaptureSettings, field: keyof typeof CAPTURE_LIMITS): number { return settings[field] ?? SETTING_BOUNDS[CAPTURE_LIMITS[field]]!.max; }
 
 export function captureSettingsFrom(values: ReadonlyMap<string, number>): CaptureSettings {
   const out: CaptureSettings = {};
   const fields = [
     ["capture.tool_retention_days", "toolRetentionDays"], ["capture.retention_days", "retentionDays"], ["capture.cap_mb", "capMb"],
     ["capture.age_out_notice_days", "ageOutNoticeDays"], ["candidates.age_days", "candidateAgeDays"], ["candidates.shown_grace_days", "shownGraceDays"],
+    ...Object.entries(CAPTURE_LIMITS).map(([field, key]) => [key, field as keyof typeof CAPTURE_LIMITS] as const),
   ] as const;
   for (const [key, field] of fields) { const value = values.get(key); if (value !== undefined) out[field] = value; }
   return out;

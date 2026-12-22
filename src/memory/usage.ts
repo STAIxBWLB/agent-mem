@@ -16,7 +16,7 @@ export interface UsageReport { projects: CatalogProject[]; totals: UsageTotals; 
 export function usageReport(base: string, opts: { limit?: number; includeForgotten?: boolean; unadmitted?: "refuse" | "inspect" } = {}): UsageReport {
   const limit = opts.limit ?? 5;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error("--limit takes a number from 1 to 100");
-  const projects = readCatalogFresh(base, opts.unadmitted ? { unadmitted: opts.unadmitted } : {}).filter(project => opts.includeForgotten === true || project.state !== "forgotten");
+  const projects = readCatalogFresh(base, opts).filter(project => opts.includeForgotten === true || project.state !== "forgotten");
   const curatedSplit = existsSync(join(base, "shards.json"));
   const curated = curatedSplit && projects.every(project => project.curatedEntries !== null) ? projects.reduce((sum, project) => sum + (project.curatedEntries ?? 0), 0) : null;
   const totals: UsageTotals = { shards: projects.length, captureRows: projects.reduce((s, p) => s + p.captureRows, 0), captureBytes: projects.reduce((s, p) => s + p.captureBytes, 0),

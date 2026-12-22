@@ -172,10 +172,6 @@ function counterKey(key: CounterKey): CounterKey {
 }
 
 /** Explicitly opened machine-local data. Importing this module never opens a store or registers a consumer. */
-/** Internal callers only: a wait is an integer from 0 to the default, never longer. */
-function clampBusyTimeout(ms: number): number {
-  return Number.isFinite(ms) ? Math.max(0, Math.min(CANDIDATE_DB_BUSY_TIMEOUT_MS, Math.floor(ms))) : CANDIDATE_DB_BUSY_TIMEOUT_MS;
-}
 
 /** WAL setup may refuse without waiting. Even with no allowance, try once. */
 function retryLocked(deadline: number, work: () => void): void {
@@ -312,18 +308,21 @@ export class CandidateStore {
   readonly path: string;
   private readonly db: Database;
   private readonly now: () => number;
+  private readonly maxWaitMs: number;
   /** #27: the keys aliased to the canonical project; its candidates read, accept and reject under the canonical key. Absent in the library default. */
   private readonly reconcile?: { canonical: string; aliases: readonly string[] };
   private scope(project: string): string { return JSON.stringify(this.reconcile && project === this.reconcile.canonical ? [project, ...this.reconcile.aliases] : [project]); }
   /** `busyTimeoutMs` (#893) bounds every lock wait while opening; a caller that must not wait passes 0. Later calls keep it until `setBusyTimeout`. */
   constructor(options: { home?: string; memoryDir?: string; now?: () => number; reconcile?: { canonical: string; aliases: readonly string[] }; busyTimeoutMs?: number } = {}) {
-    const busyTimeoutMs = clampBusyTimeout(options.busyTimeoutMs ?? CANDIDATE_DB_BUSY_TIMEOUT_MS);
-    const deadline = readDeadline() ?? (busyTimeoutMs === CANDIDATE_DB_BUSY_TIMEOUT_MS ? undefined : performance.now() + busyTimeoutMs);
     if (options.reconcile?.aliases.length) this.reconcile = { canonical: options.reconcile.canonical, aliases: [...options.reconcile.aliases] };
     if (options.memoryDir !== undefined && options.home !== undefined) throw new Error("choose a home or an exact memory directory");
     this.dir = options.memoryDir ?? (options.home === undefined ? memoryHome() : join(options.home, "memory"));
     assertFormatFloor(this.dir, "candidates");
-    const timing = this.lifecycle();
+    const values = readSettingValues(this.dir), timing = candidateLifecycle(values);
+    this.maxWaitMs = values.get("candidates.busy_timeout_ms") ?? CANDIDATE_DB_BUSY_TIMEOUT_MS;
+    const busyTimeoutMs = this.clampWait(options.busyTimeoutMs ?? this.maxWaitMs);
+    // Only a caller's shorter wait bounds the whole open; the configured wait bounds each lock.
+    const deadline = readDeadline() ?? (busyTimeoutMs === this.maxWaitMs ? undefined : performance.now() + busyTimeoutMs);
     this.now = options.now ?? Date.now;
     mkdirSync(this.dir, { recursive: true, mode: 0o700 }); chmodSync(this.dir, 0o700);
     this.path = join(this.dir, "candidates.db");
@@ -349,9 +348,11 @@ export class CandidateStore {
       this.prune(timing, deadline);
     } catch (error) { this.db.close(); throw error; }
   }
+  /** A wait is an integer from 0 to the configured value, never longer. */
+  private clampWait(ms: number): number { return Number.isFinite(ms) ? Math.max(0, Math.min(this.maxWaitMs, Math.floor(ms))) : this.maxWaitMs; }
   /** #893: the lock wait for the calls that follow; a lazily opened store moves between a no-wait use and a proposal. */
   setBusyTimeout(ms: number): void {
-    this.db.run(`PRAGMA busy_timeout = ${clampBusyTimeout(ms)}`);
+    this.db.run(`PRAGMA busy_timeout = ${this.clampWait(ms)}`);
   }
   close(): void { closeWal(this.db); this.db.close(); }
   /** Keep only identity and disposition after payload retention, never source text or target lists. */

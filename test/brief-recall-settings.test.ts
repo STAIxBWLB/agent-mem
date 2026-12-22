@@ -8,11 +8,13 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { searchAllProjects } from "../src/memory/cross-project.ts";
 import { MemoryConfigError } from "../src/memory/config.ts";
-import { realPath } from "../src/memory/platform.ts";
+import { machineId } from "../src/memory/machine.ts";
+import { processSignature, realPath } from "../src/memory/platform.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { resolveSetting } from "../src/memory/settings.ts";
 import { machineSettings } from "../src/memory/settings-file.ts";
 import { MemoryStore, type NoteInput } from "../src/memory/store.ts";
+import { WorkListStore } from "../src/memory/work-lists.ts";
 import { sessionStartBrief } from "../src/session-brief.ts";
 
 // #1129 T8: ranking weights (D5) and brief and recall sizes read the settings file. Temporary homes only.
@@ -75,6 +77,9 @@ test("recall: MCP and library default limits, the MCP maximum and their relation
   expect(f.use(store => store.search("limit canary", { project: f.project })).hits.length).toBe(4);
   expect(f.use(store => store.list({ project: f.project, limit: 5 })).length).toBe(5); // an explicit limit still wins
   expect((await f.mcp("amem_evidence", { question: "limit canary" })).entries).toHaveLength(1);
+  // The evidence tool obeys the MCP maximum too: its default and an explicit limit are lowered, never refused.
+  f.set({ "recall.default_limit": 2, "recall.max_limit": 3 });
+  for (const args of [{}, { limit: 5 }]) expect((await f.mcp("amem_evidence", { question: "limit canary", ...args })).entries).toHaveLength(3);
   f.set({ "recall.max_limit": 10 });
   expect(() => machineSettings(f.base)).toThrow("recall.default_limit (20) must be at most recall.max_limit (10)");
   refused("recall.max_limit", 101, "a whole number from 1 to 100"); refused("store.list_limit", 0, "a whole number from 1 to 5000");
@@ -107,6 +112,39 @@ test("briefs: SessionStart tokens and pages, with the built-ins when the file is
   f.set({ "brief.session_pages": 0 });
   expect((await brief()).context).toBe(plain.context); // hooks never fail on an invalid file
   refused("brief.session_pages", 0, "a whole number from 1 to 32"); refused("brief.session_tokens", 1, "a whole number from 256 to 8192");
+});
+
+test("briefs: brief.session_tokens lowers a native SessionStart brief below its caller's budget", async () => {
+  const f = rig(), project = f.project, store = new WorkListStore({ base: f.base, project, policy: () => true });
+  try { for (let n = 0; n < 12; n++) await store.write(`list-${n}`, { task: `task-${n}`, status: "doing", note: "w".repeat(60) }); } finally { store.close(); }
+  const brief = () => sessionStartBrief({ cwd: f.root, base: f.base, project, maxTokens: 1200, nativeSession: { signature: processSignature(process.pid)! }, timeRemaining: () => 2000 });
+  const plain = await brief(); expect(plain.tokens).toBeGreaterThan(500); expect(plain.tokens).toBeLessThanOrEqual(1200);
+  f.set({ "brief.session_tokens": 400 });
+  const lowered = await brief(); expect(lowered.tokens).toBeLessThanOrEqual(400); expect(lowered.context).not.toBe("");
+});
+
+test("briefs: a raised work bound publishes on the next write", async () => {
+  const f = rig(), binding = { base: f.base, project: f.project, machine: machineId(f.base).id };
+  const store = new WorkListStore({ base: f.base, project: f.project, policy: () => true });
+  const write = (n: number) => store.write(`list-${n}`, { task: `task-${n}`, status: "doing", note: "w".repeat(700) });
+  try {
+    f.set({ "brief.work_bytes": 4096 });
+    for (let n = 0; n < 8; n++) await write(n);
+    const held = readWorkBrief(binding)?.rows.length ?? 0; expect(held).toBeLessThan(8);
+    await write(8); expect(readWorkBrief(binding)?.rows.length ?? 0).toBe(held); // still backing off under the same bound
+    f.set({ "brief.work_bytes": 65536 });
+    await write(9); expect(readWorkBrief(binding)!.rows).toHaveLength(10);
+  } finally { store.close(); }
+});
+
+test("ranking: one cross-project search uses one settings read for every shard", () => {
+  const f = rig(); f.note("snapshot canary one");
+  const plain = searchAllProjects(f.base, "snapshot canary").hits[0]!.score;
+  f.set({ "ranking.tier_long_weight": 2 });
+  const search = MemoryStore.prototype.search; let edited = false;
+  MemoryStore.prototype.search = function (...args) { f.set({ "ranking.tier_long_weight": 8 }); edited = true; return search.apply(this, args); };
+  try { expect(searchAllProjects(f.base, "snapshot canary").hits[0]!.score / plain).toBeCloseTo(2, 3); } finally { MemoryStore.prototype.search = search; }
+  expect(edited).toBe(true);
 });
 
 test("briefs: the work snapshot bound applies to writing and reading", () => {

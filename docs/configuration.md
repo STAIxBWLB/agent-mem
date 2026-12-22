@@ -10,6 +10,8 @@ Run `amem config set decay.days 60` to preview a change. Check the current and p
 
 CLI flags override the corresponding setting for one invocation. `capacity.disk_share`, `gc.batches`, `decay.days` and `brief.bytes` default to 0.02, 1, 90 and 2048. For socket listeners, omitting `mcp.idle_exit_ms` and `--idle-exit-ms` starts no idle timer. An explicit zero requests immediate exit when idle.
 
+Each command, and each console action, reads `settings.json` once, when it first needs a setting, and uses those values to the end. An edit made while it runs applies to the next command. If that first read refuses an invalid file, the command stops before it changes anything, even if the file is repaired meanwhile. The same holds for a repository's `.amem/settings.json` when the command uses that repository's limits: `amem import claude-mem --capture-days` checks the current repository, and `amem spool replay --apply` checks every checkout it will replay. `amem config set --confirm` is the exception: it reads the file again under its lock, so it cannot overwrite another edit.
+
 The limit keys are `list.limit`, `search.limit`, `usage.limit`, `vault_candidates.limit`, `review.targets_limit`, `review.list_limit`, `import.claude_mem_limit` and `project.export_page_limit`. Omit a key to keep the handler's existing default, including the MCP default for marked reads. Read-only project export uses the page default only for paged requests. The group C whole-export safety bound (`READ_ONLY_PROJECT_EXPORT_MAX_ROWS`, 20,000 rows) also caps the page size.
 
 ## Import and ingest limits
@@ -57,9 +59,9 @@ These settings apply only to this machine. An explicit argument, such as a tool 
 | `brief.work_bytes` | 16384 | 4096 to 65536 | Work snapshot size |
 | `brief.intent_bytes` | 2048 | 256 to 8192 | Default size of the MCP tool `amem_brief`; the `amem brief` command uses `brief.bytes` |
 | `evidence.default_bytes` | 4096 | 256 to 8192 | Default size of `amem_evidence` |
-| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence` |
+| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence`; at most `recall.max_limit` when the file sets both |
 | `recall.default_limit` | 20 | 1 to 100 | Default rows of an MCP recall tool; at most `recall.max_limit` |
-| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, even when a call asks for more; can only be lowered |
+| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, `amem_evidence` included, even when a call asks for more; can only be lowered. Below 20, set `recall.default_limit` too |
 | `store.list_limit` | 200 | 1 to 5000 | Default rows of the library list and search calls |
 ### Logs, housekeeping, doctor and sync
 
@@ -83,6 +85,39 @@ An unknown key or a value outside its range makes the file invalid. Commands tha
 | `sync.max_failures` | 30 | 1 to 1000 | Highest failure count kept; doctor reports repeated failure at three, or at this value when lower |
 
 The Record variant journal keeps eight days within 4 MiB so the report can read it in full. The lifecycle log has a fixed 8 MiB read limit (`MAX_LOG_BYTES`). A larger log is refused because a partial read could expose a forgotten project.
+
+## Capture limits and lock waits
+
+These settings can only lower the built-in value, which is also the largest allowed one. The lowest configured value wins.
+
+| Key | Default | Effect |
+| --- | ---: | --- |
+| `capture.max_excerpt` | 2000 | Stored characters of a capture row, counted as UTF-16 code units. A repository can lower it. |
+| `capture.max_paths` | 32 | Stored paths of a capture row. A repository can lower it. |
+| `hook.context_bytes` | 1200 | Bytes of context a hook adds, and of the recap it shows. A repository can lower it. |
+| `hook.handler_ms` | 140 | Time one hook may take. It must be at least the three `capture` times below added together. |
+| `capture.busy_timeout_ms` | 25 | Wait for a capture database lock before the row goes to the spool, and for a shard that `amem gc --empty-shards` checks. MCP reads of capture rows use it too, see below. |
+| `capture.evict_max_ms` | 25 | Time one capture write or `amem gc` batch may spend removing old rows |
+| `capture.spool_drain_ms` | 25 | Time one capture write may spend storing spooled rows |
+| `read.budget_ms` | 500 | Lock wait a search, list, show or other display read may use in total, except for MCP reads of capture rows |
+| `sqlite.busy_timeout_ms` | 3000 | Lock wait of the note, work list, catalog and capture report databases |
+| `candidates.busy_timeout_ms` | 3000 | Lock wait of the candidate queue |
+
+Two kinds of row apply `capture.max_excerpt` as a number of UTF-8 bytes, so they can hold fewer characters of non-ASCII text: tool rows staged by a hook, and the titles, recaps and compaction summaries a hook reads from a session transcript. A session Record over the limit is dropped, not shortened. Its length counts in bytes too, except for Gemini, OpenCode and agy, where it counts in characters. Prompt and final-message rows, and the other rows of `amem ingest`, count characters.
+
+A short wait makes commands report a busy store sooner and sends more capture rows to the spool. Placement, purge and sync import keep their fixed waits.
+
+`amem_search` and `amem_timeline`, and `amem_show` and `amem show` with a `capture:` ID, read `capture.db`. Each lock wait there lasts up to `capture.busy_timeout_ms`, whatever is left of `read.budget_ms`. One call can wait more than once: when it opens the database, when a search prepares its index and when it reads the rows. Such a call can therefore wait longer than `read.budget_ms`. `amem_brief` does not read capture rows.
+
+Restart running MCP servers after you change a lock wait. Only a restart guarantees that a running server uses the new value:
+
+- `sqlite.busy_timeout_ms`: note and work list waits stay as they were when the server opened its session.
+- `candidates.busy_timeout_ms`: the wait stays as it was when the session first used the candidate queue.
+- `read.budget_ms`: search, evidence, show, timeline, graph, brief and vault candidate calls read the new value each time. The similar-note lookup of `amem_remember` keeps the old one. Reads of capture rows wait with `capture.busy_timeout_ms` instead.
+
+If `capture.max_excerpt` is too small for the marker that replaces screened text (17 characters), the stored excerpt is empty.
+
+If `settings.json` is invalid, `amem status`, `amem projects` and `amem sync --status` keep working on the built-in values, and `amem status` names the problem. Commands that open a store refuse until the file is fixed. Hooks and `amem ingest` use the built-in values.
 
 ## Capture export
 

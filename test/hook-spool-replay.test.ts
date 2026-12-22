@@ -241,6 +241,44 @@ test("one CaptureStore at a time across projects", async () => {
   expect(open).toBe(0);
 });
 
+/** Two checkouts of one repository, so of one project, each with its own limits file. */
+async function checkouts() {
+  const f = fixture(); await f.seed();
+  const made = ["roomy", "tight"].map(name => {
+    const cwd = join(f.root, name); mkdirSync(join(cwd, ".amem"), { recursive: true });
+    Bun.spawnSync(["git", "init", "--quiet", cwd], { env: f.env }); Bun.spawnSync(["git", "-C", cwd, "remote", "add", "origin", "https://example.test/two/checkouts.git"], { env: f.env });
+    return cwd;
+  });
+  const excerpt = "amem: fix | src/example.ts#read | stale value -> refresh before reading";
+  const record = async (cwd: string) => { expect(await stageTranscriptCapture({ agent: "claude", event: "Record", at: new Date().toISOString(), paths: ["src/example.ts#read"], excerpt }, { cwd, base: f.base })).toBeDefined(); };
+  return { ...f, roomy: made[0]!, tight: made[1]!, record, limit: (cwd: string, value: unknown) => writeFileSync(join(cwd, ".amem", "settings.json"), JSON.stringify(value)) };
+}
+
+for (const order of [["tight", "roomy"], ["roomy", "tight"]] as const) test(`#1129 replay gives each checkout of one project its own limits: ${order.join(" then ")}`, async () => {
+  const f = await checkouts();
+  for (const name of order) {
+    if (name === "roomy") await f.record(f.roomy); else await stageHookCapture("Stop", { session_id: "s", last_assistant_message: "tight checkout text" }, { cwd: f.tight, base: f.base });
+    await Bun.sleep(5); // replay runs oldest first
+  }
+  f.limit(f.tight, { "capture.max_excerpt": 5 });
+  const plan = await planHookSpoolReplay({ base: f.base }), project = plan.records[0]!.project!;
+  expect(plan.records.map(row => row.project)).toEqual([project, project]);
+  expect(await applyHookSpoolReplay({ base: f.base, plan })).toMatchObject({ applied: 2, retired: 2 });
+  const store = new CaptureStore({ memoryDir: f.base, project });
+  try { expect(Object.fromEntries(store.rows({ project }).map(row => [row.event, row.excerpt]))).toEqual({ Record: "amem: fix | src/example.ts#read | stale value -> refresh before reading", Stop: "tight" }); } finally { store.close(); }
+});
+
+test("#1129 CLI replay refuses an invalid repository settings file before it claims any record", async () => {
+  const f = await checkouts(); await f.record(f.roomy); await Bun.sleep(5); await f.record(f.tight);
+  f.limit(f.tight, { "capture.max_excerpt": 900, unknown: 1 });
+  const file = join(f.root, "plan.json"), before = f.pending(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  try {
+    writeFileSync(file, await runCli(["spool", "replay", "--json"], { env: f.env, cwd: f.cwd }) as string);
+    await expect(runCli(["spool", "replay", "--apply", "--plan", file], { env: f.env, cwd: f.cwd })).rejects.toThrow("settings.json");
+    expect(f.pending()).toEqual(before);
+  } finally { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; }
+});
+
 test("CLI refuses bad invocations before any home or store access, for person and agent alike", async () => {
   const f = fixture();
   const home = join(f.root, "untouched-home");

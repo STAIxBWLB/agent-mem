@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import type { CaptureConfig } from "./capture.ts";
+import { captureOffloadHold, readCaptureConfigObject } from "./capture-internal.ts";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
 import { authoredFloorDays, captureSetting, readCaptureSettings, strictAuthoredFloorDays, type CaptureSettings } from "./settings-file.ts";
@@ -213,3 +215,36 @@ export function captureCutoffs(now: number, toolDays: number, authoredDays: numb
   return Number.isFinite(tool.getTime()) && Number.isFinite(authored.getTime()) ? { tool: tool.toISOString(), authored: authored.toISOString() } : undefined;
 }
 
+/** The cap and window one capture config file sets, coerced as every release does. */
+export const configValues = (parsed: Record<string, unknown>): Partial<CaptureConfig> => {
+  const capMb = Number(parsed.cap_mb), retentionDays = Number(parsed.retention_days);
+  return {
+    ...(Number.isFinite(capMb) && capMb > 0 ? { capMb } : {}),
+    ...(Number.isFinite(retentionDays) && retentionDays > 0 ? { retentionDays } : {}),
+  };
+};
+
+/** A shard's cap and both windows from one read of its config files, and from `settings` when the caller already read them. */
+export function readCaptureWindows(dir: string, base: string, settings?: CaptureSettings): CaptureConfig & { tool: number; authored: number } {
+  const { config, sources } = effectiveCaptureConfig(dir, base, false, undefined, settings);
+  return { ...config, ...captureWindowDays(dir, base, config.retentionDays, false, sources) };
+}
+
+/** The layered capture configuration of a shard, with the raw files it came from. */
+export function effectiveCaptureConfig(dir: string, base?: string, includeHold = false, repoRoot?: string, snapshot?: CaptureSettings) {
+  const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
+  const homeDefault = configValues(home);
+  const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
+  const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
+  // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
+  const settings = snapshot ?? (base === undefined ? {} : readCaptureSettings(base, repoRoot));
+  return {
+    settings,
+    sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
+    config: {
+      capMb: shard.capMb ?? homeDefault.capMb ?? machine.capMb ?? captureSetting(settings, "capMb"),
+      retentionDays: shard.retentionDays ?? homeDefault.retentionDays ?? machine.retentionDays ?? captureSetting(settings, "retentionDays"),
+    },
+    offloadHold: includeHold && base !== undefined && captureOffloadHold(dir, base, home),
+  };
+}

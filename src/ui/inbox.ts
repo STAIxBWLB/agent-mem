@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, opendirSync, readSync } from "node:fs";
 import { join, relative } from "node:path";
 import { withPendingCandidates, type Candidate, type CandidateInput } from "../memory/candidates.ts";
+import { MemorySettingsError } from "../memory/settings-file.ts";
 import { capacityReport } from "../memory/capacity.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead } from "../memory/curated-read.ts";
@@ -65,18 +66,18 @@ export function visibleCandidate(candidate: Candidate, project: string, store: M
   return true;
 }
 export interface CapacityMemo { policy: string; until: number; item: InboxItem | null; captureConfig: string }
-export function inboxCaptureConfigVersion(base: string): string { return JSON.stringify(state(base, "capture-config.json")); }
+export function inboxCaptureConfigVersion(base: string): string { return JSON.stringify([state(base, "capture-config.json"), state(base, "settings.json")]); }
 export interface InboxComputation { items: InboxItem[]; more: number; policy: string; capacity: CapacityMemo; expiresAt: number | null }
 const order = (a: InboxItem, b: InboxItem) => Number(b.group === "alert") - Number(a.group === "alert") || b.at.localeCompare(a.at) || a.id.localeCompare(b.id);
 /** Only row-rendered fields cross the worker boundary; details stay in the item's panel. */
 export function computeInbox(base: string, previous?: CapacityMemo, beforeProject?: (project: string) => void): InboxComputation {
   const revision = inboxPolicyVersion(base), policy = configuredPolicy(base), active = lifecycleResolver(base), aliases = effectiveAliases(base);
-  const items: InboxItem[] = []; let count = 0, expiresAt: number | null = null;
+  const items: InboxItem[] = [], captureConfig = inboxCaptureConfigVersion(base); let count = 0, expiresAt: number | null = null, refused: MemorySettingsError | undefined;
   const add = (item: InboxItem) => {
     if (!policy.screenStandalone(item)) return;
     count++; items.push(item); items.sort(order); if (items.length > INBOX_MAX_ITEMS) items.pop();
   };
-  withPendingCandidates(base, reader => {
+  try { withPendingCandidates(base, reader => {
     expiresAt = reader.nextExpiry();
     const projects = [...new Set(reader.projects().map(project => aliases.get(project) ?? project))].filter(project => active(project) === "active").sort();
     const reuseShared = !existsSync(join(base, "shards.json")) && aliases.size === 0;
@@ -104,16 +105,27 @@ export function computeInbox(base: string, previous?: CapacityMemo, beforeProjec
         } finally { if (!reuseShared) store?.close(); }
       }
     } finally { shared?.close(); }
-  });
+  }); } catch (error) {
+    // #1129 D11: an invalid settings file leaves only its alert; the block below reports it.
+    if (!(error instanceof MemorySettingsError)) throw error;
+    refused = error;
+  }
   let capacity = previous;
-  const captureConfig = inboxCaptureConfigVersion(base);
   // ponytail: resource advice is cached for at most five minutes. The Capacity panel/action still computes fresh
   // advice; incremental capture counters and bounded asynchronous native readings are the upgrade path.
-  if (!capacity || capacity.policy !== revision || capacity.captureConfig !== captureConfig || Date.now() >= capacity.until) {
+  if (refused || !capacity || capacity.policy !== revision || capacity.captureConfig !== captureConfig || Date.now() >= capacity.until) {
     let item: InboxItem | null = null;
     if (existsSync(base)) {
-      const report = capacityReport({ memoryDir: base });
-      if (policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays
+      let report: ReturnType<typeof capacityReport> | undefined;
+      try { if (refused) throw refused; report = capacityReport({ memoryDir: base }); }
+      catch (error) {
+        // The alert replaces the advice, and no candidate is listed under lifecycle rules that cannot be read.
+        if (!(error instanceof MemorySettingsError)) throw error;
+        items.length = 0; count = 0; expiresAt = null;
+        item = { id: "capacity:settings", group: "alert", kind: "capacity", title: "Capture capacity unavailable: settings.json is invalid", detail: oneLine(error.clientText, 300),
+          at: new Date().toISOString(), chip: { text: "settings", tone: "warn" }, verbs: [], link: { panel: "capacity" } };
+      }
+      if (report && policy.screenStandalone(report) && (report.current.capMb !== report.proposal.capMb || report.current.retentionDays !== report.proposal.retentionDays
         || report.currentToolRetentionDays !== report.proposal.toolRetentionDays)) {
         item = { id: "capacity:proposal", group: "alert", kind: "capacity", title: oneLine(`Capture capacity: ${report.current.capMb} MB / ${report.current.retentionDays} d (tool ${report.currentToolRetentionDays} d), proposed ${report.proposal.capMb} MB / ${report.proposal.retentionDays} d (tool ${report.proposal.toolRetentionDays} d)`),
           detail: oneLine(report.proposal.reason, 160), at: new Date().toISOString(), chip: { text: "proposal", tone: "warn" },
@@ -153,7 +165,7 @@ export interface InboxSourceState {
 }
 export interface InboxSources { paths: string[]; roots: string[]; states: Record<string, InboxSourceState>; version: string }
 const MAX_SOURCES = 16_384, MAX_TAIL_BYTES = 256 * 1024;
-const fixedFiles = ["amem.config.json", "capture-config.json", "formats.json", "profile.json", "shards.json", "aliases.jsonl", "lifecycle.jsonl", "roots.jsonl", "profile.lock", "public-prune-view.intent.json", "candidates.db", "candidates.db-wal"];
+const fixedFiles = ["amem.config.json", "capture-config.json", "settings.json", "formats.json", "profile.json", "shards.json", "aliases.jsonl", "lifecycle.jsonl", "roots.jsonl", "profile.lock", "public-prune-view.intent.json", "candidates.db", "candidates.db-wal"];
 const logDirectory = (value: string) => /(?:^|\/)(?:log|local)$/.test(value);
 const evidenceDirectory = (value: string) => /(?:^|\/)(?:public-prune-objects|public-prune-inputs|public-prune-input-sets|bridge-snapshots)(?:\/|$)/.test(value);
 function validPath(value: string): void {

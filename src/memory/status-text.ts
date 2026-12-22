@@ -10,6 +10,8 @@ export interface SessionRecapStatus {
 
 /** The `amem status` object as the CLI builds it; `amem status --json` prints it unchanged. */
 export interface StatusView {
+  /** #1129: the settings file is invalid; the report used the built-in values. */
+  settingsWarning?: string;
   home: { path: string; source: string };
   config: { machine: string | null; repo: string | null; denyPaths: number; piiPatterns: number } & Record<string, unknown>;
   candidates: { unavailable: string } | ({ count: number; oldestExpiresInDays: number | null; dueWithin7Days: number; unshown: number; warning?: string });
@@ -68,6 +70,7 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 /** Person-facing `amem status` (#125, #590): overall state, findings with their commands, then the memory facts. */
 export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTextOptions = {}): string {
   const findings: Finding[] = [];
+  if (status.settingsWarning) findings.push({ text: status.settingsWarning, next: ["amem config show"] });
   const candidates = status.candidates;
   let candidateFact: string, candidateState: State;
   if ("unavailable" in candidates) { candidateState = "unavailable"; candidateFact = candidates.unavailable; }
@@ -91,7 +94,7 @@ export function statusText(status: StatusView, s: Style = PLAIN, opts: ReportTex
   if (offload !== undefined && !("unavailable" in offload) && offload.rows)
     findings.push({ text: `${plural(offload.rows, "capture row")} above the offload watermark`, next: ["amem capture offload --to <dir>"] });
   const overall: State = candidateState === "unavailable" || unbound || offload && "unavailable" in offload ? "unavailable"
-    : candidateState === "attention" || migrationState === "attention" || transition || offload && "rows" in offload && offload.rows ? "attention" : "ok";
+    : candidateState === "attention" || status.settingsWarning || migrationState === "attention" || transition || offload && "rows" in offload && offload.rows ? "attention" : "ok";
   const { machine, repo, denyPaths, piiPatterns, ...limits } = status.config;
   const limitFacts = Object.entries(limits).filter(([, value]) => value !== undefined && value !== null)
     .map(([key, value]) => typeof value === "number" && key.endsWith("Bytes") ? `${wordedKey(key)} ${humanBytes(value)}`
