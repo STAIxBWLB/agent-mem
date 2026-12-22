@@ -605,3 +605,20 @@ for (const arm of ["compiled", "jit"] as const) {
     expect(await sessionStartCell("qwen")(arm, empty, async () => good)).toBe(good);
   });
 }
+
+test("#1093 and #1146 share one JIT host retake in either order", async () => {
+  const call = (stdout: string) => ({
+    view: { exit: 0, signal: null, stdout, stderr: "", paths: [], spool: 0, rows: [sessionSeed] },
+    metric: { wallMs: 125, sessionStartOmission: stdout ? undefined : "deadline" }, wallMs: 145,
+  });
+  const exhausted = call("work: deadline exhausted"), empty = call("");
+  for (const [first, second] of [[exhausted, empty], [empty, exhausted]] as const) {
+    const replace = sessionStartCell("codex");
+    let retakes = 0;
+    const take = async () => ++retakes === 1 ? second : call("p3-work-marker");
+    const observed = await replace("jit", first, take);
+    expect(observed).toBe(second);
+    expect(await replace("jit", observed, take)).toBe(second);
+    expect(retakes).toBe(1);
+  }
+});

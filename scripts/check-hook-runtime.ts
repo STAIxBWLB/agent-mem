@@ -361,14 +361,17 @@ function deadlineOnly(row: SessionObservation, arm: SessionArm) {
 export function sessionStartCell(cell: string) {
   const counts = { compiled: 0, jit: 0 };
   return async <T extends SessionObservation>(arm: SessionArm, first: T, take: () => Promise<T>): Promise<T> => {
-    if (counts[arm] || !deadlineOnly(first, arm)) return first;
+    // #1093 and #1146 share the JIT host allowance. Never reconsider a retake.
+    const workDeadline = arm === "jit" && "view" in first && workExhausted(first);
+    if (counts[arm] || (!workDeadline && !deadlineOnly(first, arm))) return first;
     counts[arm]++;
     if (arm === "compiled") warnSlowCall("compiled " + cell + " omitted SessionStart", first.wallMs);
     const next = await take();
     const timing = (row: SessionObservation) => ({
       wallMs: row.wallMs, handlerMs: "view" in row ? row.metric.wallMs : row.handlerMs,
     });
-    log("session-start-replacement", { cell, arm, reason: "deadline", original: timing(first), replacement: timing(next), counts });
+    log("session-start-replacement", { cell, arm, reason: workDeadline ? "reference-deadline" : "deadline",
+      original: timing(first), replacement: timing(next), counts });
     return next;
   };
 }
@@ -522,9 +525,11 @@ export function hostCallDiagnostics(event: string, metric: Record<string, unknow
     stdoutBytes: stdout.byteLength, stopPhase: fixtureStopPhase(event, Buffer.from(stdout).toString(), metric) };
 }
 
+const workExhausted = (row: { view: { stdout: string } }) => row.view.stdout.includes("work: deadline exhausted");
+
 // #1093: a JIT reference whose work section exhausted its deadline is retaken once. The retake is compared strictly.
 export async function hostReference<T extends { view: { stdout: string } }>(first: T, retake: () => Promise<T>): Promise<T> {
-  if (!first.view.stdout.includes("work: deadline exhausted")) return first;
+  if (!workExhausted(first)) return first;
   log("host-reference-retake", { reason: "reference-deadline" });
   return retake();
 }
@@ -611,12 +616,12 @@ async function hostMatrix(root: string, home: string, jitHome: string): Promise<
         return retake.observed ?? await retake.complete!();
       };
       let candidate = compiled.observed ?? await compiled.complete!();
-      let reference = await hostReference(jit.observed ?? await jit.complete!(), () => repeat("jit"));
+      let reference = jit.observed ?? await jit.complete!();
       if (event === "SessionStart") {
         const replace = sessionStartCell(name);
         candidate = await replace("compiled", candidate, () => repeat("compiled"));
         reference = await replace("jit", reference, () => repeat("jit"));
-      }
+      } else reference = await hostReference(reference, () => repeat("jit"));
       const view = candidate.view;
       const valid = (!candidate.metric.abandonedChildren || candidate.resolvedReap) && !candidate.metric.captureDrops && (candidate.metric.hookRuntime === (name === "gemini" ? undefined : capture ? "pair" : "parent") || candidate.saved && candidate.metric.hookRuntime === "parent") &&
         view.exit === 0 && !view.signal && !view.stderr && view.spool === 0 && view.rows?.length === (capture ? 2 : 1) &&
