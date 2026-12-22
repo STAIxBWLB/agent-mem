@@ -39,6 +39,29 @@ The following group C values are read-only in `amem config show`.
 - `ingest.max_record_bytes` (256 KiB) bounds parser and header allocations. `ingest.max_discovery` (4096) bounds directory and index scans. `ingest.max_cursor_bytes` (128 KiB) bounds cursor and sidecar reads. `ingest.anchor_bytes` (1024) preserves the identity check on previously consumed input.
 - `capture_export.max_database_bytes` (512 MiB) limits scans of native databases that may lack a session index.
 
+## Search ranking, briefs and recall
+
+These settings apply only to this machine. An explicit argument, such as a tool call's `limit`, wins over a configured default size. Searches and MCP recall refuse an invalid settings file; hooks use the built-in defaults.
+
+| Key | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `ranking.tier_long_weight` | 1 | 0.1 to 10 | Search weight of long-tier notes |
+| `ranking.tier_default_weight` | 0.9 | 0.1 to 10 | Search weight of short-tier notes |
+| `ranking.tier_capture_weight` | 0.5 | 0.1 to 10 | Search weight of capture rows |
+| `ranking.conversation_weight` | 1.25 | 0.1 to 10 | Extra factor for conversation rows in capture search |
+| `ranking.record_weight` | 1.5 | 0.1 to 10 | Extra factor for Record rows in capture search |
+| `ranking.month_days` | 30 | 1 to 365 | Recency scale in days |
+| `brief.session_tokens` | 1200 | 256 to 8192 | SessionStart brief size; the hook also applies its own 1200-byte limit |
+| `brief.session_pages` | 4 | 1 to 32 | Pages of notes the SessionStart brief reads; a cached brief changes when it is rebuilt |
+| `brief.handoff_bytes` | 4096 | 512 to 16384 | Handoff brief size |
+| `brief.work_bytes` | 16384 | 4096 to 65536 | Work snapshot size |
+| `brief.intent_bytes` | 2048 | 256 to 8192 | Default size of the MCP tool `amem_brief`; the `amem brief` command uses `brief.bytes` |
+| `evidence.default_bytes` | 4096 | 256 to 8192 | Default size of `amem_evidence` |
+| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence` |
+| `recall.default_limit` | 20 | 1 to 100 | Default rows of an MCP recall tool; at most `recall.max_limit` |
+| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, even when a call asks for more; can only be lowered |
+| `store.list_limit` | 200 | 1 to 5000 | Default rows of the library list and search calls |
+
 ## Capture export
 
 The machine's `amem.config.json` can opt in up to 64 canonical project keys through `captureExportProjects`. It defaults to an empty list. Repository configuration cannot enable capture export and continues to narrow the configured privacy policy. Run the export from the opted-in project so its repository policy applies. See [the finished-session contract](contracts.md#finished-session-capture-export-772).

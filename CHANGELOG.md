@@ -8,6 +8,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 - Verify the release executable with its paired npm package on macOS arm64 and Linux x64 before attaching either archive. Refs #1138.
 - Set external import limits with `import.max_files`, `import.max_depth`, `import.max_file_bytes` and `import.max_candidates_per_run`. Lower transcript ingest limits with `ingest.max_files`, `ingest.max_records` and `ingest.max_depth`, and capture export limits with `capture_export.max_rows` and `capture_export.max_output_bytes`. Refs #1129.
+- Set search ranking weights with the `ranking.*` settings, brief sizes with `brief.session_tokens`, `brief.session_pages`, `brief.handoff_bytes`, `brief.work_bytes` and `brief.intent_bytes`, and evidence and recall sizes with `evidence.default_bytes`, `evidence.default_limit`, `recall.default_limit`, `recall.max_limit` and `store.list_limit`. Ranking and sizes at the defaults are unchanged. Refs #1129.
 - Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
 
 ### Changed

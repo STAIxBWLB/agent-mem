@@ -50,9 +50,6 @@ const ALLOWED: readonly string[] = [
   "memory/read-deadline.ts:READ_BUDGET_MS",
   "memory/record-variant-log.ts:RECORD_VARIANTS_DAYS",
   "memory/record-variant-log.ts:RECORD_VARIANTS_MAX_BYTES",
-  "memory/search-score.ts:CAPTURE_CONVERSATION_WEIGHT",
-  "memory/search-score.ts:CAPTURE_RECORD_WEIGHT",
-  "memory/search-score.ts:MONTH_DAYS",
   "memory/store.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/store.ts:READ_BUDGET_MS",
   "memory/sync-cadence.ts:MAX_FAILURES",
@@ -74,6 +71,10 @@ function sources(dir: string, out: string[] = []): string[] {
 }
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
 const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
+// `setting("key", CONSTANT)` is a resolver read (settings-file.ts, hook-settings.ts); the pairing test below checks each one.
+const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z_.]+)", ([A-Z_]+)\)/g;
+// A plain named import is not a read either; its uses are what count. A renaming import still counts, so an alias cannot hide one.
+const imports = /^import \{(?![^}]* as )[^}]*\} from "[^"]+";$/gm;
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;
 
 export function directReads(): string[] {
@@ -84,7 +85,7 @@ export function directReads(): string[] {
     const pattern = new RegExp(`\\b${symbol}\\b`, "g");
     for (const file of files) {
       if (resolverFiles.has(file.rel)) continue;
-      const uses = file.text.replace(reexports, "").match(pattern)?.length ?? 0;
+      const uses = file.text.replace(reexports, "").replace(imports, "").replace(settingCalls, "").match(pattern)?.length ?? 0;
       if (uses > (basename(file.rel) === module ? 1 : 0)) found.add(`${file.rel}:${symbol}`);
     }
   }
@@ -103,4 +104,14 @@ test("registry constants are read only through the resolver, apart from the shri
   const reads = directReads();
   expect(reads.filter(read => !ALLOWED.includes(read)), "new direct reads: route them through resolveSetting").toEqual([]);
   expect(ALLOWED.filter(read => !reads.includes(read)), "converted reads: remove them from ALLOWED").toEqual([]);
+});
+
+test("every setting(key, constant) read names a registry key and that key's own constant", () => {
+  let calls = 0;
+  for (const path of sources(root)) for (const [call, key, symbol] of readFileSync(path, "utf8").matchAll(settingCalls)) {
+    calls++;
+    const def = SETTINGS.find(entry => entry.key === key);
+    expect(def?.constants.map(constant => constant.split(":")[1]), `${relative(root, path)}: ${call}`).toContain(symbol);
+  }
+  expect(calls).toBeGreaterThan(0);
 });

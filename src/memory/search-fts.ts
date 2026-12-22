@@ -1,5 +1,5 @@
 import { boundWal, closeWal, truncateWal } from "./sqlite-wal.ts";
-import { captureEventWeightSql, rankedScoreSql, rankedScoreSqlDetails, type ScoreFactors } from "./search-score.ts";
+import { captureEventWeightSql, rankedScoreSql, rankedScoreSqlDetails, DEFAULT_RANKING_WEIGHTS, type RankingWeights, type ScoreFactors } from "./search-score.ts";
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
@@ -217,8 +217,6 @@ export class SearchIndex {
   close(): void { if (this.db) closeWal(this.db); this.db?.close(); }
 }
 
-const SCREENED_SUBSTRING_SCORE = rankedScoreSql("-1.0");
-
 /** Screened query-local corpus in SQLite-owned TEMP storage, removed even when the process exits. */
 export class ScreenedSearchIndex<T> {
   readonly available = fts5Available();
@@ -226,7 +224,7 @@ export class ScreenedSearchIndex<T> {
   private closed = false;
   private batches = 0;
 
-  constructor() {
+  constructor(private readonly weights: RankingWeights = DEFAULT_RANKING_WEIGHTS) {
     let db: Database | undefined;
     try {
       db = new Database(":memory:");
@@ -267,10 +265,10 @@ export class ScreenedSearchIndex<T> {
   best(query: string, limit: number, now: number, useFts = this.available, explain = false): { value: T; score: number; scoreDetails?: ScoreFactors }[] {
     const { match, rank } = curatedMatch(query);
     if (useFts && !match) return [];
-    const score = useFts ? rankedScoreSql(rank) : SCREENED_SUBSTRING_SCORE;
+    const score = rankedScoreSql(useFts ? rank : "-1.0", this.weights);
     const instant = new Date(now).toISOString();
     const where = "WHERE (expires IS NULL OR expires > ?)" + (useFts ? " AND docs MATCH ?" : "");
-    const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts) : undefined;
+    const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts, this.weights) : undefined;
     const columns = factors ? `, ${factors.rawBm25Rank} AS rawBm25Rank, ${factors.tierFactor} AS tierFactor, ${factors.recencyFactor} AS recencyFactor` : "";
     const statement = this.db.query(`SELECT payload, ${score} AS score${columns} FROM docs ${where} ORDER BY score DESC, ref LIMIT ?`);
     const rows = (explain ? statement.all(instant, instant, now, ...(useFts ? [match] : []), limit)
@@ -286,9 +284,9 @@ export class ScreenedSearchIndex<T> {
   bestCaptureGroups(query: string, limit: number, now: number, useFts = this.available, explain = false): { value: T; score: number; scoreDetails?: ScoreFactors }[] {
     const { match, rank } = curatedMatch(query, false);
     if (!Number.isSafeInteger(limit) || limit < 1 || useFts && !match) return [];
-    const instant = new Date(now).toISOString(), score = useFts ? rankedScoreSql(rank) : SCREENED_SUBSTRING_SCORE;
-    const weight = captureEventWeightSql("event");
-    const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts) : undefined;
+    const instant = new Date(now).toISOString(), score = rankedScoreSql(useFts ? rank : "-1.0", this.weights);
+    const weight = captureEventWeightSql("event", this.weights);
+    const factors = explain ? rankedScoreSqlDetails(useFts ? rank : "-1.0", useFts, this.weights) : undefined;
     const columns = factors ? `, ${factors.rawBm25Rank} AS rawBm25Rank, ${factors.tierFactor} AS tierFactor, ${factors.recencyFactor} AS recencyFactor` : "";
     const where = "WHERE tier = 'capture' AND (expires IS NULL OR expires > ?)" + (useFts ? " AND docs MATCH ?" : "");
     const selected: { value: T; score: number; scoreDetails?: ScoreFactors }[] = [], groups = new Set<string>();
@@ -332,11 +330,11 @@ export function captureSearch(dir: string, q: string, limit: number, notBefore?:
  * #1104: the same search with a second, later cutoff for tool and other hook events; authored rows (Record, Recap, Compact)
  * keep `notBefore`. Not exported by src/index.ts: the host `captureSearch` signature is unchanged.
  */
-export function captureSearchWindows(dir: string, q: string, limit: number, notBefore: string | undefined, toolNotBefore: string | undefined, options: CaptureSearchOptions = {}): { row: CaptureRow; rank: number }[] {
+export function captureSearchWindows(dir: string, q: string, limit: number, notBefore: string | undefined, toolNotBefore: string | undefined, options: CaptureSearchOptions & { weights?: RankingWeights } = {}): { row: CaptureRow; rank: number }[] {
   const match = ftsTerms(q);
   if (!match || !Number.isSafeInteger(limit) || limit < 1 || !fts5Available() || !existsSync(join(dir, "capture.db"))) return [];
   const weightEvents = options.weightEvents !== false, onePerSession = options.onePerSession ?? weightEvents;
-  const eventWeight = captureEventWeightSql("r.event");
+  const eventWeight = captureEventWeightSql("r.event", options.weights);
   const weightedOrder = `bm25(fts) * ${eventWeight}, r.id`;
   const selected: { row: CaptureRow; rank: number }[] = [], groups = new Set<string>();
   let db: Database | undefined;
@@ -350,7 +348,7 @@ export function captureSearchWindows(dir: string, q: string, limit: number, notB
       + (toolNotBefore === undefined ? "" : " AND (r.event IN ('Record', 'Recap', 'Compact') OR r.at >= ?)");
     const args: (string | number)[] = [match, ...(notBefore === undefined ? [] : [notBefore]), ...(toolNotBefore === undefined ? [] : [toolNotBefore])];
     const order = onePerSession
-      ? `${rankedScoreSql("bm25(fts)")} * ${weightEvents ? eventWeight : "1.0"} DESC, r.id`
+      ? `${rankedScoreSql("bm25(fts)", options.weights)} * ${weightEvents ? eventWeight : "1.0"} DESC, r.id`
       : weightEvents ? weightedOrder : "rank";
     // The capture tier is an existing score input, projected only for the shared SQL recipe.
     const sql = `SELECT r.*, ${onePerSession ? "'capture' AS tier, " : ""}bm25(fts) AS rank FROM fts JOIN rows r ON r.id = fts.rowid WHERE ${matchWhere} ORDER BY ${order}${onePerSession ? "" : " LIMIT ?"}`;
