@@ -27,6 +27,10 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 
 - `amem setup <client>` from the release executable no longer reports hooks as `current` when agent-suite manages the client's MCP entry. It reports that hooks were not checked and prints the npm command to run. `--apply`, including `setup all --apply`, exits non-zero before writing anything. Refs #1138.
 
+### Compatibility with N-1 (0.65.0)
+
+- **Host sync contract.** This release does not change how `amem sync` and `syncMemory` report results compared with 0.65.0. The placement sync behavior under "Upgrade notes for hosts" above shipped in 0.61.0 and 0.62.0. A host that upgrades from a release before 0.62.0 follows those notes. Refs #1147.
+
 ## 0.65.0
 
 ### Added
