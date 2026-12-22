@@ -337,3 +337,48 @@ test("#1114 AC6: a write that names a window never leaves a two-window file belo
   put({ retention_days: 60 }); writeCaptureWindowsFile(file, { retentionDays: 20 }, defaults);
   expect(body()).toEqual({ cap_mb: 512, retention_days: 20 });
 });
+
+function homeApply() {
+  const dir = home(), base = join(dir, "memory"), previous = process.env.AMEM_HOME;
+  mkdirSync(base);
+  process.env.AMEM_HOME = base;
+  cleanup.push(() => { if (previous === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = previous; });
+  const file = join(base, "capture-config.json"), original = JSON.stringify({ retention_days: 60, tool_retention_days: 30 });
+  writeFileSync(file, original);
+  const apply = (...args: string[]) => runCli(["capacity", "apply", "--cap-mb", "64", "--json", ...args], { cwd: dir, env: {}, stdinTTY: true });
+  return { apply, base, file, unchanged: () => expect(readFileSync(file, "utf8")).toBe(original) };
+}
+
+for (const [bound, key, value] of [
+  ["authored lower", "retentionDays", 36], ["authored upper", "retentionDays", 46],
+  ["tool lower", "toolRetentionDays", 0], ["tool upper", "toolRetentionDays", 15],
+] as const) test(`#1114 CLI refuses stale advisor ${bound} on confirm`, async () => {
+  const w = homeApply();
+  await w.apply();
+  const file = join(w.base, "capture-config.preview.json"), saved = JSON.parse(readFileSync(file, "utf8"));
+  saved.target[key] = value;
+  writeFileSync(file, JSON.stringify(saved));
+  await expect(w.apply("--confirm")).rejects.toThrow("capacity preview changed");
+  w.unchanged();
+});
+
+for (const [authored, tool] of [[36, 14], [3651, 14], [45, 0], [3650, 3651], [45, 46]] as const)
+  test(`#1114 CLI manual confirm refuses invalid windows ${authored}/${tool}`, async () => {
+    const w = homeApply();
+    await w.apply();
+    await expect(w.apply("--retention-days", String(authored), "--tool-retention-days", String(tool), "--confirm")).rejects.toThrow(/retention/);
+    w.unchanged();
+  });
+
+test("#1114 explicit CLI windows may exceed advisor ceilings but not bypass a new floor", async () => {
+  const w = homeApply(), args = ["--retention-days", "60", "--tool-retention-days", "30"];
+  await w.apply(...args);
+  const settings = join(w.base, "settings.json");
+  writeFileSync(settings, JSON.stringify({ "candidates.age_days": 60, "capture.retention_days": 67 }));
+  await expect(w.apply(...args, "--confirm")).rejects.toThrow(/must be at least/);
+  w.unchanged();
+  writeFileSync(settings, "{}");
+  await w.apply(...args);
+  const result = JSON.parse(await w.apply(...args, "--confirm"));
+  expect(result.written).toMatchObject({ retention_days: 60, tool_retention_days: 30 });
+});

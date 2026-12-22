@@ -2,6 +2,7 @@
 // `for await` over a Bun stream elsewhere in this program stops type-checking.
 /// <reference lib="dom.asynciterable" />
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import * as capacityModule from "../src/memory/capacity.ts";
 import * as gcModule from "../src/memory/gc.ts";
 import * as fs from "node:fs";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -1084,3 +1085,35 @@ test("#1104: a confirmed console gc whose remainder count failed is not ok and k
     expect(result.error).toContain("amem gc --confirm");
   } finally { spy.mockRestore(); }
 });
+
+for (const bound of ["authored lower", "authored upper", "tool lower", "tool upper"]) {
+  test(`#1114 console capacity confirm rechecks ${bound}`, async () => {
+    const f = fixture(), provider = await open(f.family), file = join(f.base, "capture-config.json");
+    const original = JSON.stringify({ cap_mb: 50, retention_days: 70, tool_retention_days: 30 });
+    writeFileSync(file, original);
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    try { store.append({ project: f.project, agent: "kimi", event: "PostToolUse", excerpt: "recent tool" }); }
+    finally { store.close(); }
+    const report = capacityModule.capacityReport;
+    let tight = bound === "tool lower";
+    const readings = spyOn(capacityModule, "capacityReport").mockImplementation(opts => report({
+      ...opts, inject: { disk: { freeBytes: tight ? 0 : 40_000_000, totalBytes: 40_000_000 }, metrics: [], memoryPressure: null },
+    }));
+    const setFloor = (high: boolean) => writeFileSync(join(f.base, "settings.json"),
+      JSON.stringify(high ? { "candidates.age_days": 60, "capture.retention_days": 67 } : {}));
+    try {
+      setFloor(bound === "authored upper");
+      const first = await provider.action({ action: "capacity_apply" }) as unknown as { fingerprint: string; preview: string[] };
+      const authored = bound.startsWith("authored");
+      const targets: [string, string] = authored ? ["retention_days: 70 -> 45", "retention_days: 70 -> 67"]
+        : ["tool_retention_days: 30 -> 1", "tool_retention_days: 30 -> 14"];
+      const lower = bound.endsWith("lower");
+      expect(first.preview).toContain(targets[lower ? 0 : 1]);
+      if (authored) setFloor(lower); else tight = !tight;
+      const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as { ok: boolean; preview: string[] };
+      expect(stale.ok).toBe(false);
+      expect(stale.preview).toContain(targets[lower ? 1 : 0]);
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally { readings.mockRestore(); }
+  });
+}

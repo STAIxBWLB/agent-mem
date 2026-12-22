@@ -3,10 +3,10 @@ import { lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { capacityReport, type ShardSplit } from "./capacity.ts";
 import { captureShardStats, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
-import { idleDays, idleFloors } from "./idle-windows.ts";
+import { idleDays, splitWindowBounds } from "./idle-windows.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { loadSettings, validateCaptureUpdate } from "./settings.ts";
-import { strictAuthoredFloorDays } from "./settings-file.ts";
+import { authoredFloorDays, captureSettingsFrom } from "./settings-file.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { machineId } from "./store.ts";
@@ -49,17 +49,22 @@ function targets(base: string, split: ShardSplit[]): { targets: SplitTarget[]; s
   return { targets: out, skipped };
 }
 
-function validateTargets(base: string, rows: SplitTarget[]): void {
+function validateTargets(base: string, rows: SplitTarget[]): number {
   const snapshot = loadSettings(base);
-  for (const row of rows) validateCaptureUpdate(snapshot, join(row.dir, "config.json"), row.target);
+  for (const row of rows) {
+    try { validateCaptureUpdate(snapshot, join(row.dir, "config.json"), row.target); }
+    catch (error) { throw new Error(`${(error as Error).message}; re-run amem capacity apply --split without --confirm`); }
+  }
+  return authoredFloorDays(captureSettingsFrom(snapshot.home));
 }
 
 export function previewSplit(base: string, opts: { diskShare?: number; now?: () => number } = {}): SplitPreview & { confirm: string } {
-  const report = capacityReport({ memoryDir: base, ...(opts.diskShare !== undefined ? { diskShare: opts.diskShare } : {}) });
+  const now = (opts.now ?? Date.now)();
+  const report = capacityReport({ memoryDir: base, now: () => now, ...(opts.diskShare !== undefined ? { diskShare: opts.diskShare } : {}) });
   if (report.splitRefused) throw new Error(`capacity apply --split: ${report.splitRefused}`);
   const found = targets(base, report.split);
   validateTargets(base, found.targets);
-  const preview: SplitPreview = { at: (opts.now ?? Date.now)(), split: found.targets, skipped: found.skipped };
+  const preview: SplitPreview = { at: now, split: found.targets, skipped: found.skipped };
   assertCliPolicy(preview);
   writeFileSync(previewPath(base), JSON.stringify(preview) + "\n", { mode: 0o600 });
   return { ...preview, confirm: "re-run with --confirm to write each shard's share" };
@@ -73,10 +78,11 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
     if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 * 1024) throw new Error();
     approved = JSON.parse(readFileSync(file, "utf8")) as SplitPreview;
   } catch { throw new Error("capacity apply --split needs a preview first; re-run without --confirm"); }
-  const report = capacityReport({ memoryDir: base, ...(opts.diskShare !== undefined ? { diskShare: opts.diskShare } : {}) });
+  const now = (opts.now ?? Date.now)();
+  const report = capacityReport({ memoryDir: base, now: () => now, ...(opts.diskShare !== undefined ? { diskShare: opts.diskShare } : {}) });
   if (report.splitRefused) throw new Error(`capacity apply --split: ${report.splitRefused}`);
   const live = targets(base, report.split).targets;
-  const age = (opts.now ?? Date.now)() - approved.at;
+  const age = now - approved.at;
   if (!Number.isFinite(age) || age < 0 || age > PREVIEW_MAX_AGE_MS) throw new Error("capacity preview is out of date (older than an hour); re-run without --confirm");
   // What was previewed is what is written: the same shards, each with the config the person saw replaced by the target the person saw.
   const identity = (rows: SplitTarget[]) => JSON.stringify(rows.map(({ key, dir, current }) => ({ key, dir, current })));
@@ -85,14 +91,16 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   // Every target is checked before the first write. A preview saved by an older release has no tool window (#1114).
   if (approved.split.some(row => typeof row.target?.toolRetentionDays !== "number"))
     throw new Error("capacity preview has no tool windows (an older amem saved it); re-run amem capacity apply --split without --confirm");
-  validateTargets(base, approved.split);
-  // The idle floors move with the candidate settings and the clock, so a saved target is checked against the current ones.
-  const floorDays = strictAuthoredFloorDays(base), now = (opts.now ?? Date.now)(), shards = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs]));
+  const floorDays = validateTargets(base, approved.split);
+  // New captures can lower both idle ceilings. Check the entire saved split before writing any shard.
+  const shards = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs]));
   for (const { key, target } of approved.split) {
     const last = (shards.get(key) ?? []).map(dir => captureShardStats(dir).lastAt).filter(at => at !== null).sort().at(-1) ?? null;
-    const needed = idleFloors(idleDays(last, now), floorDays);
-    if (target.retentionDays < needed.authored || target.toolRetentionDays < needed.tool)
-      throw new Error(`capacity preview is out of date: ${key} now needs at least ${needed.authored} authored and ${needed.tool} tool days; re-run amem capacity apply --split without --confirm`);
+    const { minAuthored, maxAuthored, minTool, maxTool } = splitWindowBounds(idleDays(last, now), floorDays);
+    if (target.retentionDays < minAuthored || target.toolRetentionDays < minTool)
+      throw new Error(`capacity preview is out of date: ${key} now needs at least ${minAuthored} authored and ${minTool} tool days; re-run amem capacity apply --split without --confirm`);
+    if (target.retentionDays > maxAuthored || target.toolRetentionDays > maxTool)
+      throw new Error(`capacity preview is out of date: ${key} now allows at most ${maxAuthored} authored and ${maxTool} tool days; re-run amem capacity apply --split without --confirm`);
   }
   const written: { key: string; cap_mb: number; retention_days: number; tool_retention_days: number }[] = [];
   for (const row of approved.split) {

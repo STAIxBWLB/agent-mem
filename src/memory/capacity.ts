@@ -11,8 +11,8 @@ import { lifecycleResolver } from "./lifecycle.ts";
 import { captureShardGrowth, captureShardStats, readCaptureConfig, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
 import { readToolRetentionFile, shardWindowDays } from "./capture-windows.ts";
 import { strictAuthoredFloorDays } from "./settings-file.ts";
-import { ADVISOR_TOOL_DAYS, idleDays, idleFloors, MAX_WRITABLE_DAYS, SplitWindowError } from "./idle-windows.ts";
-import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
+import { ADVISOR_AUTHORED_DAYS, ADVISOR_TOOL_DAYS, authoredCeilingDays, idleDays, splitWindowBounds, MAX_WRITABLE_DAYS, SplitWindowError } from "./idle-windows.ts";
+import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 
 
 /**
@@ -94,9 +94,6 @@ export interface SplitInput {
   authoredFloorDays?: number;
 }
 
-/** #1114: the longest authored window proposed without an idle floor. A floor above the short-term window is its own ceiling. */
-const authoredCeilingDays = (floorDays: number): number => Math.max(RETENTION_CEILING_DAYS, floorDays);
-
 /** Share `amount` whole MB over `items` in proportion to weight x want, no item above its want (a bounded water-fill); the shares sum to at most `amount`. */
 function waterFill(items: { key: string; weight: number; want: number }[], amount: number): Map<string, number> {
   const out = new Map<string, number>(items.map(item => [item.key, 0]));
@@ -144,13 +141,13 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
   const budgetMb = Math.floor(input.budgetBytes / MB);
   if (budgetMb < shards.length) throw new SplitBudgetError(`the capture budget holds ${budgetMb} MB, fewer than the ${shards.length} shards that each need a 1 MB minimum; free disk or raise --disk-share before splitting`);
   const rows = shards.map((shard) => {
-    const idle = idleDays(shard.lastAt, input.now), floors = idleFloors(idle, floorDays);
+    const idle = idleDays(shard.lastAt, input.now), bounds = splitWindowBounds(idle, floorDays);
     const activity = Math.pow(0.5, (idle ?? 365) / ACTIVITY_HALF_LIFE_DAYS);
     const weight = activity + ACTIVITY_FLOOR;
     const useMb = shard.useBytes / MB, growthMb = shard.growthBytesPerDay / MB;
     const base = Math.max(1, Math.ceil(useMb)), need = Math.max(base, Math.ceil(useMb + growthMb * SPLIT_HORIZON_DAYS * activity));
-    const retentionDays = Math.max(Math.round(floorDays + (ceilingDays - floorDays) * activity), floors.authored);
-    const toolRetentionDays = Math.min(retentionDays, Math.max(ADVISOR_TOOL_DAYS, floors.tool));
+    const retentionDays = Math.max(Math.round(floorDays + (ceilingDays - floorDays) * activity), bounds.minAuthored);
+    const toolRetentionDays = Math.min(retentionDays, bounds.maxTool);
     if (retentionDays > MAX_WRITABLE_DAYS)
       throw new SplitWindowError(`${shard.key} needs ${retentionDays} authored days to keep the rows it holds, above the ${MAX_WRITABLE_DAYS}-day limit; lower candidates.age_days or candidates.shown_grace_days with amem config set, or take the project out with amem project forget`);
     return { key: shard.key, useMb, activity, weight, base, need, retentionDays, toolRetentionDays, cap: 1 };
@@ -227,12 +224,12 @@ export function capacityReport(opts: {
     else {
       perShard.push({ key: shard.key, useBytes, growthBytesPerDay: growthShard / GROWTH_DAYS, lastAt });
       // #1114: a shard whose own file is longer than a split would write is named; the home proposal does not change that file.
-      const floors = idleFloors(idleDays(lastAt, now()), floorDays);
+      const bounds = splitWindowBounds(idleDays(lastAt, now()), floorDays);
       if (shard.machineDirs.some(dir => {
         const file = join(dir, "config.json");
         if (readCaptureConfigFile(file).retentionDays === undefined && readToolRetentionFile(file) === undefined) return false;
         const own = shardWindowDays(dir, base);
-        return own.authored > Math.max(ceilingDays, floors.authored) || own.tool > Math.max(ADVISOR_TOOL_DAYS, floors.tool);
+        return own.authored > bounds.maxAuthored || own.tool > bounds.maxTool;
       })) excessShards++;
     }
   }
@@ -281,8 +278,8 @@ export function capacityReport(opts: {
     reasons.disk.push("retention-ceiling");
     binding.push(`retention ceiling: ${ceilingDays} days fit the disk share, so the ceiling stops growth`);
   }
-  if (floorDays > RETENTION_CEILING_DAYS)
-    binding.push(`authored floor: candidate age plus shown grace is ${floorDays} days, above the ${RETENTION_CEILING_DAYS}-day short-term window, so the floor is the ceiling`);
+  if (floorDays > ADVISOR_AUTHORED_DAYS)
+    binding.push(`authored floor: candidate age plus shown grace is ${floorDays} days, above the ${ADVISOR_AUTHORED_DAYS}-day short-term window, so the floor is the ceiling`);
   reasons.disk.push("disk-share-cap");
   binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
   const homeExcess = current.retentionDays > ceilingDays || currentToolRetentionDays > ADVISOR_TOOL_DAYS;

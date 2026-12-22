@@ -28,7 +28,7 @@ printf '%s\\n' 'Filesystem 1024-blocks Used Available Capacity Mounted on' 'fixt
   process.env.PATH = previousPath === undefined ? bin : `${bin}:${previousPath}`;
   cleanup.push(() => { if (previousPath === undefined) delete process.env.PATH; else process.env.PATH = previousPath; });
   const base = join(dir, "memory");
-  for (const project of [A, B]) { const store = new CaptureStore({ home: dir, project }); store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: `row ${"x".repeat(2000)}`, at: new Date().toISOString() }); store.close(); }
+  for (const project of [A, B]) { const store = new CaptureStore({ home: dir, project }); store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: `row ${"x".repeat(2000)}`, at: new Date(Date.now() - HOUR).toISOString() }); store.close(); }
   const configOf = (key: string) => join(shardMachineDir(base, key, machineId(base).id), "config.json");
   return { dir, base, configOf };
 }
@@ -166,4 +166,74 @@ test("#1114: the exported capture writers use the home's own floor, for the home
   }
   expect(() => writeCaptureConfig(dirname(w.configOf(A)), { retentionDays: 45 })).toThrow(/67-day authored floor/);
   expect(writeCaptureConfig(dirname(w.configOf(A)), { retentionDays: 67 }).retentionDays).toBe(67);
+});
+
+function windowFixture(idle: number | null, floor = 37) {
+  const w = world(), now = Date.now(), original = JSON.stringify({ cap_mb: 10, retention_days: 365, tool_retention_days: 365 });
+  const setFloor = (days: number) => writeFileSync(join(w.base, "settings.json"), JSON.stringify({
+    "candidates.age_days": days - 1, "candidates.shown_grace_days": 1, "capture.retention_days": Math.max(days, 45),
+  }));
+  setFloor(floor);
+  for (const project of [A, B]) {
+    // Keep the shard descriptor and machine directory even for an empty shard.
+    rmSync(join(dirname(w.configOf(project)), "capture.db"));
+    writeFileSync(w.configOf(project), original);
+    if (idle !== null) {
+      const store = new CaptureStore({ home: w.dir, project, now: () => now });
+      try { store.append({ project, agent: "kimi", event: "PostToolUse", excerpt: "last capture", at: new Date(now - idle * 24 * HOUR).toISOString() }); }
+      finally { store.close(); }
+    }
+  }
+  const opts = { now: () => now, diskShare: 0.05 };
+  const preview = previewSplit(w.base, opts);
+  expect(preview.split.map(row => row.key)).toEqual([A, B]);
+  return { ...w, setFloor, now, preview, confirm: () => applySplit(w.base, opts), unchanged() {
+    for (const project of [A, B]) expect(readFileSync(w.configOf(project), "utf8")).toBe(original);
+  } };
+}
+
+for (const idle of [null, 0, 100]) {
+  for (const floor of [9, 37, 67]) test(`#1114 fresh split floor ${floor}, idle ${idle}`, () => {
+    const w = windowFixture(idle, floor);
+    const target = w.preview.split[1]!.target;
+    expect(target.retentionDays).toBe(idle === null ? floor : idle === 0 ? Math.max(45, floor) : idle + Math.max(14, floor));
+    expect(target.toolRetentionDays).toBe(idle === null ? Math.min(14, floor) : idle + 14);
+    expect(w.confirm().written[1]).toMatchObject({ retention_days: target.retentionDays, tool_retention_days: target.toolRetentionDays });
+  });
+
+  const low = idle === null ? 1 : idle + 14;
+  for (const [bound, key, value] of [
+    ["authored lower", "retentionDays", 36 + (idle ?? 0)],
+    ["authored upper", "retentionDays", idle ? 138 : 46],
+    ["tool lower", "toolRetentionDays", low - 1],
+    ["tool upper", "toolRetentionDays", (idle ?? 0) + 15],
+  ] as const) test(`#1114 saved split ${bound}, idle ${idle} refuses before any write`, () => {
+    const w = windowFixture(idle);
+    editPreview(w.base, (target, index) => { if (index === 1) target[key] = value; });
+    expect(w.confirm).toThrow(/re-run amem capacity apply --split without --confirm/);
+    w.unchanged();
+  });
+}
+
+test("#1114 a lower live candidate floor removes the saved authored ceiling exception", () => {
+  const w = windowFixture(null, 67);
+  w.setFloor(37);
+  expect(w.confirm).toThrow(/re-run amem capacity apply --split without --confirm/);
+  w.unchanged();
+});
+
+test("#1114 a new capture removes the last shard's idle exception even for an old tool window alone", () => {
+  const w = windowFixture(5);
+  const store = new CaptureStore({ home: w.dir, project: B });
+  try { store.append({ project: B, agent: "kimi", event: "Record", excerpt: "fresh", at: new Date(w.now).toISOString() }); }
+  finally { store.close(); }
+  expect(w.confirm).toThrow(/re-run amem capacity apply --split without --confirm/);
+  w.unchanged();
+});
+
+test("#1114 the last empty shard cannot keep a tool window longer than its authored window", () => {
+  const w = windowFixture(null, 9);
+  editPreview(w.base, (target, index) => { if (index === 1) target.toolRetentionDays = 10; });
+  expect(w.confirm).toThrow(/must be at most.*re-run amem capacity apply --split/);
+  w.unchanged();
 });
