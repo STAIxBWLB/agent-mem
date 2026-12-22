@@ -1,10 +1,23 @@
 name: compiled CLI proof
 on:
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened]
     paths:
       - .github/workflows/compiled-proof.yml
+      - .github/workflows/release.yml
       - scripts/measure-compiled-mcp.ts
+      - scripts/compiled-pair-proof.ts
+      - scripts/check-compiled-pair.ts
+      - test/compiled-pair-proof.test.ts
+      - test/fakes/sync-placement-activation.ts
+      - test/fakes/hooks-fixture.ts
+      - src/compiled-pair.ts
+      - src/commands-table.ts
+      - bin/amem.js
+      - package.json
+      - bun.lock
+      - .bun-version
       - scripts/build-amem-executable.ts
       - scripts/check-compiled-paths.ts
       - scripts/package-amem-executable.sh
@@ -19,8 +32,16 @@ concurrency:
   group: compiled-proof-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  macos-arm64:
-    runs-on: macos-latest
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7
@@ -29,11 +50,13 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
         with:
           bun-version-file: .bun-version
-      - run: test "$(uname -m)" = arm64
       - run: bun install --frozen-lockfile
-      - run: bash scripts/package-amem-executable.sh aarch64-apple-darwin "$RUNNER_TEMP/amem-assets"
-      - name: Compare native and JIT MCP sessions
+      - run: bun scripts/check-compiled-pair.ts
+      - env:
+          TARGET: ${{ matrix.target }}
+        run: bash scripts/package-amem-executable.sh "$TARGET" "$RUNNER_TEMP/amem-assets"
+      - name: Prove the packaged standalone executable and suite pair
         shell: bash
         run: |
           set -o pipefail
-          bun scripts/measure-compiled-mcp.ts | tee "$RUNNER_TEMP/compiled-proof.jsonl"
+          bun scripts/measure-compiled-mcp.ts --archive "$RUNNER_TEMP"/amem-assets/*.tar.gz | tee "$RUNNER_TEMP/compiled-proof.jsonl"

@@ -79,6 +79,7 @@ jobs:
       - run: bun x tsc --noEmit
       - run: bun scripts/check-boundary.ts
       - run: bun scripts/check-compiled-paths.ts
+      - run: bun scripts/check-compiled-pair.ts
       - run: bun check --no-script --aot src/cli-entry.ts
       - run: bun scripts/readme-facts.ts
       - name: Documentation stamps are fresh
@@ -184,9 +185,9 @@ jobs:
   build-executable:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [publish, release-notes]
-    timeout-minutes: 15
+    timeout-minutes: 35
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -210,6 +211,52 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: bash scripts/package-amem-executable.sh "$TARGET" "$RUNNER_TEMP/amem-assets"
+      - name: Prove the packaged standalone executable and suite pair
+        shell: bash
+        run: |
+          set -o pipefail
+          bun scripts/measure-compiled-mcp.ts --archive "$RUNNER_TEMP"/amem-assets/*.tar.gz | tee "$RUNNER_TEMP/compiled-proof.jsonl"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: proved-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/amem-assets/
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 0
+  # Neither archive reaches the release until both native runners pass.
+  upload-executable:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [publish, build-executable]
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.publish.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: proved-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/amem-assets/
+      - name: Check the transferred archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cd "$RUNNER_TEMP/amem-assets"
+          stem="amem-$GITHUB_REF_NAME-$TARGET"
+          shasum -a 256 -c "$stem.sha256"
+          test "$(tar -tzf "$stem.tar.gz")" = amem
       - uses: actions/setup-node@v7
         with:
           node-version: 24
