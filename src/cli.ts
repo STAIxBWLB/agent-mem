@@ -1624,7 +1624,18 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (sub === "import") assertReviewImportFloor(memoryHome());
     // Each synchronous candidate and host query uses the display deadline
     // for list/show. Accept, decide, walk and import keep their usual waits.
-    const project = boundProject(), aliases = aliasedKeys(memoryHome(), project), candidates = new CandidateStore({
+    const project = boundProject(), aliases = aliasedKeys(memoryHome(), project);
+    if (sub === "decide" && options["--confirm"] !== true) {
+      // The origin recheck answers "unavailable" for any capture failure, and opening the queue prunes it. An invalid settings
+      // file is therefore refused before both (#1129 D12, #1163). A host proposal reads no capture limits, so it goes on.
+      try { readCaptureSettings(memoryHome(), repoConfigRoot(policyCwd)); }
+      catch (error) {
+        let queue: import("./memory/review-import.ts").ModelReviewStore | undefined, host = false;
+        try { queue = new ModelReviewStore(memoryHome(), false); host = queue.get(id!, project) !== undefined; } catch { /* no readable host queue: refuse */ } finally { queue?.close(); }
+        if (!host) throw error;
+      }
+    }
+    const candidates = new CandidateStore({
       ...(aliases.length ? { reconcile: { canonical: project, aliases } } : {}) });
     let overlapStore: MemoryStore | undefined;
     let hostQueue: import("./memory/review-import.ts").ModelReviewStore | undefined;
@@ -1761,8 +1772,6 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
         if (decision === "accept" && candidate.input.kind === "decay" && candidate.input.reason !== UNUSED_INJECTION_REASON) throw new Error("decay candidates are listing-only unless proposed for unused injection; use amem decay to review current eligibility");
         if (decision === "accept" && candidate.input.kind === "model-answer") throw new Error("model answers cannot be accepted; author an independent note with amem note add");
         if (options["--confirm"] !== true) {
-          // The recheck below answers "unavailable" for any capture failure, so an invalid settings file is refused here, before the preview (#1129 D12).
-          readCaptureSettings(memoryHome(), repoConfigRoot(policyCwd));
           const shown = terminalSafe(body(candidate)), overlaps = await overlapsFor(candidate);
           const preview = { candidateId: candidate.id, kind: candidate.input.kind, createdAt: candidate.createdAt, decision, body: shown,
             origin: candidate.originKnown ? candidate.origin ?? null : "unknown", originRecheck: recheckOf(candidate),
