@@ -544,7 +544,8 @@ const qualificationCases = [
   ["duplicate", "unavailable", "expected rows"],
   ["extra pending", "unavailable", "spool could not be verified"],
   ["wrong runtime", "unavailable", "Qualification (fresh): wrong runtime."],
-  ["abandoned", "unavailable", "Qualification (fresh): abandoned worker."],
+  ["abandoned", "unavailable", "Qualification (fresh): abandoned worker. " + RETRY_REFUSED],
+  ["abandoned once", "active", "Verified and activated the compiled hook. " + RETRY_PASSED],
   ["drop", "unavailable", "Qualification (fresh): capture drop."],
   ["nonzero", "unavailable", "did not exit cleanly"],
   ["output", "unavailable", "did not exit cleanly"],
@@ -561,7 +562,7 @@ for (const [outcome, status, message] of qualificationCases) native(`#1076 quali
   writeFileSync(queue, `import { stageHookCapture } from ${JSON.stringify(join(f.root, "src/hook-spool.ts"))};
 const cwd = process.cwd(), input = JSON.parse(await Bun.stdin.text());
 if (!await stageHookCapture("PreToolUse", input, { base: process.env.AMEM_HOME, cwd })) process.exit(1);`);
-  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
+  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from ${JSON.stringify(join(f.root, "src/memory/capture.ts"))};
 import { memoryProjectKey } from ${JSON.stringify(join(f.root, "src/memory/project.ts"))};
@@ -574,7 +575,8 @@ Bun.spawnSync = (args, opts) => {
   } else if (image && args[0] === image) {
     const base = opts.env.AMEM_HOME, cwd = opts.cwd, seeded = existsSync(join(base, "machine.json"));
     appendFileSync(${JSON.stringify(evidence)}, seeded ? "seed" : "fresh");
-    const scenario = seeded ? "immediate" : ${JSON.stringify(outcome)};
+    const once = ${JSON.stringify(outcome === "abandoned once")}, again = readFileSync(${JSON.stringify(evidence)}, "utf8") === "seedfreshseedfresh";
+    const scenario = seeded || once && again ? "immediate" : once ? "abandoned" : ${JSON.stringify(outcome)};
     const empty = Buffer.alloc(0);
     if (scenario === "nonzero" || scenario === "crash" || scenario === "output")
       return {exitCode:scenario === "nonzero" ? 1 : 0, signalCode:scenario === "crash" ? "SIGKILL" : null,
@@ -606,7 +608,7 @@ Bun.spawnSync = (args, opts) => {
   const result = Bun.spawnSync([process.execPath, "--smol", "--preload", preload, join(f.root, "bin/amem.js"), "setup", "hook-runtime", "--apply", "--json"],
     { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
   expect(result.exitCode).toBe(0);
-  expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : "seedfresh");
+  expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : outcome.startsWith("abandoned") ? "seedfreshseedfresh" : "seedfresh"); // only an abandoned worker is verified twice
   expect(existsSync(join(f.home, "memory"))).toBeFalse();
   const report = JSON.parse(result.stdout.toString());
   expect(report.hookRuntimeStatus).toBe(status);
