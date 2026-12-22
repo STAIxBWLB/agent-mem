@@ -9,19 +9,13 @@ import { SETTINGS } from "../src/memory/settings-registry.ts";
 const ALLOWED: readonly string[] = [
   "hooks.ts:HANDLER_MS",
   "memory/candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
-  "memory/capacity.ts:ACTIVITY_FLOOR",
-  "memory/capacity.ts:ACTIVITY_HALF_LIFE_DAYS",
-  "memory/capacity.ts:GROWTH_DAYS",
-  "memory/capacity.ts:SPLIT_HORIZON_DAYS",
-  "memory/capacity.ts:SPLIT_RETENTION_FLOOR_DAYS",
   "memory/capture-export.ts:CAPTURE_MAX_EXCERPT",
   "memory/capture-export.ts:CAPTURE_MAX_PATHS",
   "memory/capture-input.ts:CAPTURE_MAX_EXCERPT",
   "memory/capture-input.ts:CAPTURE_MAX_PATHS",
   "memory/capture.ts:CAPTURE_DEFAULT_CAP_MB",
   "memory/capture.ts:CAPTURE_DEFAULT_RETENTION_DAYS",
-  "memory/idle-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS", // #1114: the advisor's fixed tool ceiling, not the window in effect (#816 owns capacity.*)
-  "memory/idle-windows.ts:RETENTION_CEILING_DAYS",
+  "memory/idle-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS", // #1114: the advisor's fixed tool ceiling, not the window in effect
   "memory/machine.ts:HANDLER_MS",
   "memory/mutation.ts:MUTATION_BUSY_TIMEOUT_MS",
   "memory/read-deadline.ts:READ_BUDGET_MS",
@@ -41,7 +35,7 @@ function sources(dir: string, out: string[] = []): string[] {
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
 const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
 // `setting("key", CONSTANT)` is a resolver read (settings-file.ts, hook-settings.ts); the pairing test below checks each one.
-const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z_.]+)", ([A-Z_]+)\)/g;
+const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z0-9_.]+)", ([A-Z_]+)\)/g;
 // A plain named import is not a read either; its uses are what count. A renaming import still counts, so an alias cannot hide one.
 const imports = /^import \{(?![^}]* as )[^}]*\} from "[^"]+";$/gm;
 const reexports = /^export \{[^}]*\} from "[^"]+";$/gm;

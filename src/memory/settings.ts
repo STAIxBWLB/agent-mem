@@ -12,7 +12,7 @@ import { MemoryConfigError, MAX_CONFIG_BYTES, loadAmemConfig, readPlain, repoCon
 import { hashJSON, withProfileLock, writeProfileJSON } from "./generation.ts";
 import { canonicalPath } from "./platform.ts";
 import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
-import { captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
+import { authoredFloorDays, captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
 import { forgetScopedSettings, withoutSettingsScope } from "./settings-scope.ts";
@@ -127,6 +127,13 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
   }
   let resolved: ResolvedSetting = captureLayer(key, ctx, snapshot)
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
+  // D10: the advisor applies neither key below the candidate floor, and an unset split floor follows that floor.
+  const splitFloor = key === "capacity.split_retention_floor_days";
+  if (splitFloor || key === "capacity.retention_ceiling_days") {
+    const floor = authoredFloorDays(captureSettingsFrom(snapshot.home));
+    if (splitFloor && resolved.source === "built-in" || resolved.value! < floor)
+      resolved = { value: floor, source: snapshot.home.has("candidates.age_days") || snapshot.home.has("candidates.shown_grace_days") ? "home" : "built-in" };
+  }
   const narrowed = snapshot.repo.get(key);
   if (def.scope === "repository-narrow" && narrowed !== undefined && resolved.value !== null && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
   // The older amem.config.json limits still lower the capture limits, as CaptureStore and the hooks apply them.
