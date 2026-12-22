@@ -351,17 +351,26 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
     expect(reap).toHaveLength(1);
     const snapshot: CallResult = { ...native, arm: "jit", hookRuntime: undefined, outcome: "unfinished", rows: [],
       ownRow: "unreadable", metric: '[["abandonedChildren",1],["drained",0]]', reap };
-    const check = async (patch: Partial<CallResult> = {}) => {
+    const check = async (patch: Partial<CallResult> = {}, reason?: string) => {
       const row = { ...snapshot, ...patch };
       await recoverCall(row, f, row.arm === "compiled", process.env.HOME, []);
       const [ref, candidate] = row.arm === "compiled" ? [{ ...native, arm: "jit", hookRuntime: undefined }, row] as const : [row, native] as const;
-      return attributeComparison(ref, candidate, compareCalls([ref], [candidate]), []).excepted;
+      const result = attributeComparison(ref, candidate, compareCalls([ref], [candidate]), []);
+      if (reason) expect(result).toMatchObject({ side: "unresolved", reason, excepted: false });
+      return result.excepted;
     };
-    expect(await check()).toBe(false);
+    const refused = async (reason: string, patch: Partial<CallResult> = {}) => {
+      const logged = spyOn(console, "log").mockImplementation(() => {});
+      try {
+        expect(await check(patch, reason)).toBe(false);
+        expect(logged.mock.calls).toEqual([[JSON.stringify({ kind: "queued-recovery-failed", label: "jit PreToolUse seeded 8", error: reason })]]);
+      } finally { logged.mockRestore(); }
+    };
+    await refused("worker-exit-unproved");
     process.kill(-child.pid, "SIGKILL");
     await child.exited;
     expect(await check()).toBe(true);
-    expect(await check({ reap: undefined })).toBe(false);
+    await refused("worker-exit-unproved", { reap: undefined });
     expect(await check({ ownRow: "none" })).toBe(false);
     expect(await check({ metric: native.metric, reap: undefined })).toBe(false);
     expect(await check({ event: "SessionStart" })).toBe(false);
@@ -370,20 +379,27 @@ test("#1146 unreadable seeded JIT snapshot needs the exited worker and exact fin
     const read = spyOn(CaptureStore.prototype, "readPage");
     try {
       const saved = rows as unknown as ReturnType<CaptureStore["readPage"]>["rows"];
-      read.mockReturnValueOnce({ rows: saved.slice(1) });
-      expect(await check()).toBe(false);
+      read.mockReturnValueOnce({ rows: saved.filter(row => row.agent !== "fixture") });
+      await refused("row-mismatch");
+      read.mockReturnValueOnce({ rows: saved.filter(row => row.agent === "fixture") });
+      await refused("row-identity");
       read.mockReturnValueOnce({ rows: [...saved, saved[0]!] });
-      expect(await check()).toBe(false);
+      await refused("row-identity");
       read.mockReturnValueOnce({ rows: saved.map(row => ({ ...row, id: 1 })) });
-      expect(await check()).toBe(false);
+      await refused("row-identity");
       read.mockReturnValueOnce({ rows: saved.map(row => ({ ...row, session: "wrong" })) });
-      expect(await check()).toBe(false);
-      read.mockImplementation(() => { throw new Error("unreadable"); });
-      expect(await check()).toBe(false);
+      await refused("row-identity");
+      read.mockImplementation(() => { throw Object.assign(new Error("private/path"), { code: "SQLITE_IOERR_READ" }); });
+      await refused("store-io");
+      read.mockImplementation(() => { throw new Error("private/path"); });
+      await refused("store-uncoded");
     } finally { read.mockRestore(); }
+    const spool = join(f.base, "hook-spool");
+    writeFileSync(spool, "");
+    try { await refused("spool-incomplete"); } finally { rmSync(spool); }
     await stageHookCapture("PreToolUse", { cwd: f.cwd, session_id: "aot-PreToolUse-8", tool_name: "Bash",
       tool_input: { command: "echo 8" }, prompt: "aot 8" }, { base: f.base, cwd: f.cwd });
-    expect(await check()).toBe(false);
+    await refused("late-receipt");
     expect(readHookSpoolStatus(f.base).active.files).toBe(1);
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
