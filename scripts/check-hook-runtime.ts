@@ -13,7 +13,7 @@ import { R2_RSS_CEILING_MB, R2_WALL_MAX_MS } from "./budget-attempt.ts";
 import { captureRowsInFixture, compareTimed, measureCalls, type CallSample } from "./measure-hook-calls.ts";
 import { captureRows, compareCalls, deadlineVerdict, descriptorFixture, equivalenceEvents, fixturePathDelta, fixtureStopPhase, homePaths, maskVolatile, observeDeadline, reapFixtureEnv, reapProof, workersGone, type ReapProof } from "./measure-hook-aot.ts";
 import { hookFixture } from "../test/fakes/hooks-fixture.ts";
-import { callOutcome, comparableRow, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
+import { callOutcome, comparableRow, omissionDiagnostic, runArm, type Arm, type CallResult } from "./measure-hook-aot.ts";
 
 /** Use the original #1068 input and a separate seeded store on every attempt. */
 export async function seededPreToolUse(arm: Arm, home: string): Promise<CallResult[]> {
@@ -473,6 +473,7 @@ export function hostComparisonDiagnostics(candidate: HostSnapshot, reference: Ho
 
 export function hostCallDiagnostics(event: string, metric: Record<string, unknown> | undefined, wallMs: number, stdout: Uint8Array) {
   return { mode: metric ? metric.hookRuntime ?? "jit" : "no-metric", ms: metric?.wallMs, wallMs,
+    ...omissionDiagnostic(event, metric, stdout.byteLength),
     stdoutBytes: stdout.byteLength, stopPhase: fixtureStopPhase(event, Buffer.from(stdout).toString(), metric) };
 }
 
