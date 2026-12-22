@@ -90,7 +90,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { reviewSettings } from "./memory/settings-file.ts";
+import { machineSettings, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -101,7 +101,7 @@ import { doctorText } from "./memory/doctor-text.ts";
 import { statusText, type StatusView } from "./memory/status-text.ts";
 import { asciiMarkers, errorLine, errorSpans, EXIT, markerCell, paint, Report, resolveColor, streamEnv } from "@staix/cli-output";
 import { style, facts, label, memoryRecordText, memoryScoresText, memoryTableText, PLAIN, singleLine, wordedKey, type Style } from "./memory/style.ts";
-import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncCliWriterRefused, syncDueResume, syncStopCause, usableState, SYNC_IF_DUE_DEADLINE_MS, type StopCause } from "./memory/sync-cadence.ts";
+import { endLikeSignal, nextSyncAt, readSyncState, recordSyncAttempt, remoteConfigured, syncDue, stopSignal, syncCliWriterRefused, syncDueResume, syncSettings, syncStopCause, usableState, syncIfDueDeadline, type StopCause } from "./memory/sync-cadence.ts";
 
 const VERSION = compiledPackageVersion() ?? (JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
 export interface CliOutputReceipt { project: string; ids: readonly string[]; rendered(): boolean }
@@ -2474,7 +2474,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   if (goal) return runGoal();
   const receipt: { bridgeStatus?: { skippedRows: number } } = {};
   // F16: `sync --if-due` is the entry for the person's own shell (an EXIT trap; it needs a terminal like every mutating command). amem registers no sync hook and runs nothing between sessions. It does nothing without a
-  // configured remote, nothing when the schedule or the failure backoff says it is not due (`--force` skips that), and it stops a running git step after 30 seconds.
+  // configured remote, nothing when the schedule or the failure backoff says it is not due (`--force` skips that), and it stops a running git step after 30 seconds by default.
   const ifDue = sub === "sync" && options["--if-due"] === true, syncHome = memoryHome();
   if (options["--force"] === true && !ifDue) throw new Error("--force only applies with sync --if-due");
   if (sub === "sync" && options["--status"] === true) {
@@ -2483,19 +2483,21 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const { readSyncStatus, renderSyncStatus } = await import("./memory/sync-progress.ts"), report = readSyncStatus(syncHome);
     return options["--json"] ? JSON.stringify(report, null, 2) : screenedReadPair(renderSyncStatus(report), reports.syncStatusReportText(report, context.now?.() ?? Date.now(), outputStyle(context, options), { columns: reportWidth(context) ?? 80, ...(context.now ? { now: context.now() } : {}) }));
   }
+  const syncSnapshot = sub === "sync" ? machineSettings(syncHome) : undefined;
   if (sub === "sync") { assertFormatFloor(syncHome, "sync"); const refusal = placementRuntimeRefusal(syncHome); if (refusal) throw new Error("amem sync: " + refusal); }
   if (ifDue) {
     if (options["--remote"] === undefined && !remoteConfigured(syncHome)) return options["--json"] ? JSON.stringify({ ok: true, skipped: "no sync remote configured" }) : "no sync remote configured: nothing to do";
-    const state = usableState(readSyncState(syncHome), Date.now());
-    if (!syncDue(state, Date.now(), options["--force"] === true)) {
-      const next = nextSyncAt(state);
+    const state = usableState(readSyncState(syncHome, syncSnapshot), Date.now());
+    if (!syncDue(state, Date.now(), options["--force"] === true, syncSnapshot)) {
+      const next = nextSyncAt(state, syncSnapshot);
       return options["--json"] ? JSON.stringify({ ok: true, skipped: "not due", nextAttemptAt: next === null ? null : new Date(next).toISOString(), failures: state.failures })
-        : `sync not due until ${next === null ? "now" : new Date(next).toISOString()}${state.failures ? ` (${state.failures} failure${state.failures === 1 ? "" : "s"} in a row: the wait doubles up to a day; --force skips it)` : ""}`;
+        : `sync not due until ${next === null ? "now" : new Date(next).toISOString()}${state.failures ? ` (${state.failures} failure${state.failures === 1 ? "" : "s"} in a row: --force skips the backoff)` : ""}`;
     }
   }
   // #657: a run the --if-due deadline stopped says so, and names the command that runs without one.
-  const deadlineNote = (text: string, cause?: StopCause) => cause === "deadline" && !text.includes("--if-due stopped")
-    ? `${text} sync --if-due stopped at its ${Math.round((context.syncDeadlineMs ?? SYNC_IF_DUE_DEADLINE_MS) / 1000)} s deadline; run amem sync to finish without one.` : text;
+  const deadlineMs = ifDue && syncSnapshot ? context.syncDeadlineMs ?? syncIfDueDeadline(syncSnapshot) : undefined;
+  const deadlineNote = (text: string, cause?: StopCause) => cause === "deadline" && deadlineMs !== undefined && !text.includes("--if-due stopped")
+    ? `${text} sync --if-due stopped at its ${Math.round(deadlineMs / 1000)} s deadline; run amem sync to finish without one.` : text;
   const captureImport = sub === "import" && parsed.path[1] === "claude-mem", captureDays = options["--capture-days"] === undefined ? undefined : Number(options["--capture-days"]);
   if (captureImport && captureDays !== undefined && (!Number.isSafeInteger(captureDays) || captureDays <= 0)) throw new Error("--capture-days takes a positive integer");
   const captureArgs = new Set<number>();
@@ -2518,7 +2520,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
   let progress: import("./memory/sync-progress.ts").SyncProgress | undefined;
   let writerRefusal: import("./memory/sync-placement-refusal-category.ts").PlacementWriterRefusal | undefined;
   let attestPlacement: import("./sync-placement-writer-context.ts").PlacementWriterContext["attest"] | undefined;
-  const stop = ifDue ? stopSignal(context.syncDeadlineMs ?? SYNC_IF_DUE_DEADLINE_MS, process) : undefined;
+  const stop = deadlineMs === undefined ? undefined : stopSignal(deadlineMs, process);
   try {
     if (sub === "sync" && (readPlacementRuntimeMarkers(syncHome).profile as { publicationFormat?:string } | undefined)?.publicationFormat === "agent-mem.sync-placement/v1") {
       if (compiledBuild()) throw new Error("amem sync needs a physical npm install to attest the placement writer. " + RELEASE_NPM_REMEDY);
@@ -2555,7 +2557,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     try {
     output = await withRepoRows(await (async () => { const raw = await rawMemoryCommand(memoryArgs, cwd, { ...(recall ? { store: recall.store } : {}), person: true, rankedSearch: !legacySearch, ...(identity.actor === "agent" ? { screenGraph: true } : {}), ...(explainSearch ? { explainSearch: true } : {}), ...(options["--json"] !== true ? { [CLI_MEMORY_RENDER]: { render: { columns: reportWidth(context) ?? 80, style: outputStyle(context, options), ...(context.now ? { now: context.now() } : {}) }, ...(actor === "agent" ? { renderLegacy: (legacy: string, formatted: string) => { priorRead = legacy; return sub === "sync" ? screenedReceipt(legacy, formatted) : screenedReadPair(legacy, formatted); } } : {}) } } : {}), project: boundProject(), open: sub === "sync" && placementWriters ? () => openShardStore({ memoryDir: syncHome, user: true, deferPromotions: true }) : open, readable: notes => identity.actor === "person" ? notes : notes.filter(view => view.project === boundProject() && policyOf().screenStandalone(view)), stale: createRecallStalenessProbe({ cwd: recallRoot ?? cwd, rootConfirmed, policy: () => configured }), outputReady: notes => outputReady(notes.map(view => view.id)), importPolicy: () => text => configured.declinesPersonal(text),
       // #578 Q2: the CLI sync (also --if-due) is eligible; the home opt-in still decides whether a checkpoint can run.
-      sync: { ...(attestPlacement ? { placementAttestation: attestPlacement, placementCheckpoint: true, [syncCliWriterRefused]: () => writerRefusal !== undefined } : {}), ...(progress ? { progress } : {}), screen: deterministicRowScreen(configuredPolicyOptions(memoryHome(), policyCwd)), policyVersion: policyVersionReader(memoryHome, policyCwd), ...(stop ? { signal: stop.signal, [syncStopCause]: stop.cause, [syncDueResume]: true as const } : {}) },   // the repository-narrowed policy binds what sync publishes too
+      sync: { [syncSettings]: syncSnapshot, ...(attestPlacement ? { placementAttestation: attestPlacement, placementCheckpoint: true, [syncCliWriterRefused]: () => writerRefusal !== undefined } : {}), ...(progress ? { progress } : {}), screen: deterministicRowScreen(configuredPolicyOptions(memoryHome(), policyCwd)), policyVersion: policyVersionReader(memoryHome, policyCwd), ...(stop ? { signal: stop.signal, [syncStopCause]: stop.cause, [syncDueResume]: true as const } : {}) },   // the repository-narrowed policy binds what sync publishes too
       onBridgeStatus: status => { receipt.bridgeStatus = status; },
       // #188: ids-only listing of nearby machine-local rows; policy-refused rows are neither listed nor counted.
       forgetNearby: note => forgetNearby({ base: memoryHome(), project: note.project, text: note.text, title: note.title, screen: value => configured.screenStandalone(value) }) }); recall?.closeRead(); return raw; })());
@@ -2572,7 +2574,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // #551: a CLI writer-context refusal has always backed off, including when JSON returns it before opening a store.
     const stoppedBy = stop?.cause();
     if (writerRefusal && !placementWriters && stoppedBy !== "person")
-      recordSyncAttempt(syncHome, false, Date.now(), stoppedBy === "deadline");
+      recordSyncAttempt(syncHome, false, Date.now(), stoppedBy === "deadline", undefined, syncSnapshot);
     stop?.dispose();
     // A run its person ended ends like that signal (130, 143, 129, 131), as `amem doctor` does, also when `--json` reports it as a result instead of an error: the caller decides when.
     const ended = stop?.cause() === "person" ? stop.signalName() : undefined;

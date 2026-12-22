@@ -61,6 +61,28 @@ These settings apply only to this machine. An explicit argument, such as a tool 
 | `recall.default_limit` | 20 | 1 to 100 | Default rows of an MCP recall tool; at most `recall.max_limit` |
 | `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, even when a call asks for more; can only be lowered |
 | `store.list_limit` | 200 | 1 to 5000 | Default rows of the library list and search calls |
+### Logs, housekeeping, doctor and sync
+
+The following settings apply only to this machine. For example, `{ "sync.interval_ms": 7200000 }` sets a two-hour interval.
+
+An unknown key or a value outside its range makes the file invalid. Commands that use these settings (`amem doctor`, `amem gc --empty-shards`, `amem sync`, including `--if-due`) then refuse and name the file, key and range. Sync and doctor each read the settings once before acting. `amem sync --status` reads no settings. Hooks and MCP telemetry use built-in defaults when the file is invalid.
+
+| Key | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `metrics.max_bytes` | 131072 (128 KiB) | 16384 to 8388608 | Size at which `metrics.jsonl` is trimmed |
+| `empty_shards.idle_ms` | 86400000 (24 h) | 60000 to 31536000000 | Idle time before an empty shard can be retired |
+| `empty_shards.retired_grace_ms` | 600000 (10 min) | 60000 to 604800000 | Wait before a retired shard can be deleted |
+| `doctor.old_scratch_age_ms` | 86400000 (24 h) | 3600000 to 31536000000 | Age at which doctor clears leftover scratch directories |
+| `doctor.capture_stale_ms` | 604800000 (7 d) | 3600000 to 31536000000 | Age at which doctor reports capture as stale |
+| `doctor.sync_stale_ms` | 604800000 (7 d) | 3600000 to 31536000000 | Time without a successful sync before doctor reports it |
+| `doctor.session_coverage_days` | 30 | 1 to 365 | Days covered by doctor's session coverage |
+| `sync.if_due_deadline_ms` | 30000 (30 s) | 1000 to 600000 | Deadline for scheduled sync, including `--if-due --force` |
+| `sync.interval_ms` | 3600000 (1 h) | 60000 to 604800000 | Wait after a successful sync |
+| `sync.backoff_base_ms` | 900000 (15 min) | 60000 to 86400000 | First wait after a failed sync, doubled per further failure |
+| `sync.backoff_cap_ms` | 86400000 (24 h) | 60000 to 2592000000 | Longest wait after failures |
+| `sync.max_failures` | 30 | 1 to 1000 | Highest failure count kept; doctor reports repeated failure at three, or at this value when lower |
+
+The Record variant journal keeps eight days within 4 MiB so the report can read it in full. The lifecycle log has a fixed 8 MiB read limit (`MAX_LOG_BYTES`). A larger log is refused because a partial read could expose a forgotten project.
 
 ## Capture export
 

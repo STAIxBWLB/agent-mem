@@ -1,4 +1,4 @@
-import { placementDueStart, readSyncState, recordSyncAttempt, syncDueResume, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
+import { placementDueStart, readSyncState, recordSyncAttempt, syncSettings, syncDueResume, syncCliWriterRefused, syncOutcome, syncStopCause, syncSucceededRecently, syncTransportAttempt, type StopCause } from "./sync-cadence.ts";
 import { successorBindingForHome } from "./purge-rebind.ts";
 import { purgePublicationRefusal } from "./purge-intent.ts";
 import type { PlacementCapturePort } from "./sync-placement-capture.ts";
@@ -289,6 +289,7 @@ function lock(dir: string, onContention: () => never): (() => void) | undefined 
 export interface SyncOptions {
   /** Skip on a home-wide success this many milliseconds ago. Absent or zero disables the check. */
   ifRecentOkWithinMs?: number;
+  [syncSettings]?: import("./settings-file.ts").SettingReader;
   [syncStopCause]?: () => StopCause | undefined;
   /** #878: set only by the CLI `sync --if-due`; this placement run may start from the stored `nextPair`. */
   [syncDueResume]?: true;
@@ -338,7 +339,8 @@ function missingSyncRemote(store: MemoryStore): string | undefined {
 export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Promise<SyncResult> {
   assertFormatFloor(store.profile.home, "sync");
   const home = store.profile.home;
-  if (!opts.signal?.aborted && syncSucceededRecently(home, opts.ifRecentOkWithinMs))
+  const setting = opts[syncSettings];
+  if (!opts.signal?.aborted && syncSucceededRecently(home, opts.ifRecentOkWithinMs, Date.now(), setting))
     return { ok: true, pushed: false, entries: 0, skipped: "recent-success" };
   const rebind = successorBindingForHome(home, store.profile);
   const placementRefusal = (rebind ? undefined : purgePublicationRefusal(store.profile.home)) ?? placementRuntimeRefusal(store.profile.home, store.profile);
@@ -350,7 +352,7 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     // #450: the whole activated inventory, independent of the binding that opened `store`.
     const [{ syncPlacementInventory, placementResumeHint, placementResumeInfo }, { syncPlacementMemory }, { openShardStore }] = await Promise.all([import("./sync-placement-inventory.ts"), import("./sync-placement-transport.ts"), import("./store.ts")]);
     // #878: only a scheduled run reads the hint; a plain run and a library host keep the canonical order.
-    const dueHint = opts[syncDueResume] === true ? readSyncState(home).nextPair : undefined;
+    const dueHint = opts[syncDueResume] === true ? readSyncState(home, setting).nextPair : undefined;
     if (dueHint !== undefined) transportOptions[placementDueStart] = dueHint;
     const held = store.openedSyncTargets(), opened = new Set<MemoryStore>();
     // A realm the caller already holds is reused (no second lease or fence file); others are opened and closed per publication.
@@ -371,14 +373,14 @@ export async function syncMemory(store: MemoryStore, opts: SyncOptions = {}): Pr
     {
       const info = (result as unknown as Record<symbol, import("./sync-placement-inventory.ts").PlacementResumeInfo | undefined>)[placementResumeInfo];
       recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline", // A CLI writer refusal keeps the prior hint even when it coincides with the deadline (it is reported as stopped once aborted).
-      cliWriterRefused ? undefined : info ? placementResumeHint(info, stop) : result.ok ? null : undefined);
+      cliWriterRefused ? undefined : info ? placementResumeHint(info, stop) : result.ok ? null : undefined, setting);
     }
     return result;
   }
   const result = await syncLegacyMemory(store, transportOptions);
   const stop = opts[syncStopCause]?.();
   if (attempted && (result.ok || (!opts.signal?.aborted || stop === "deadline") && syncOutcome(result.error ?? "sync failed", stop) !== "local"))
-    recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline");
+    recordSyncAttempt(home, result.ok, Date.now(), stop === "deadline", undefined, setting);
   return result;
 }
 

@@ -23,7 +23,7 @@ import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
-import { machineSettings } from "./settings-file.ts";
+import { builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -32,7 +32,7 @@ import { boundRepoRoot } from "./repo-scope.ts";
 import { aliasedKeys, shardDir } from "./shard.ts";
 import { curatedCount, projectTransition, transitionKey, transitionNotice } from "./roots.ts";
 import type { MemoryStore, NoteEntry, View } from "./store.ts";
-import { nextSyncAt, readSyncState, remoteConfigured, syncDue, usableState } from "./sync-cadence.ts";
+import { nextSyncAt, readSyncState, remoteConfigured, syncDue, syncFailingRepeatedly, usableState } from "./sync-cadence.ts";
 import { readSyncStatus } from "./sync-progress.ts";
 import { readSetupDrift } from "../setup-drift.ts";
 import { readHookSpoolStatus } from "../hook-spool.ts";
@@ -84,9 +84,9 @@ type SessionCoverage = { since: string; windowDays: number } & (
   { status: "ok"; bySource: SessionSourceCoverage[] } | { status: "unavailable"; reason: string }
 );
 
-function sessionCoverage(options: DoctorOptions, store: MemoryStore | undefined, copyFailed: string | undefined): SessionCoverage {
-  const from = options.now - SESSION_COVERAGE_DAYS * 86400_000;
-  const window = { since: new Date(from).toISOString(), windowDays: SESSION_COVERAGE_DAYS };
+function sessionCoverage(setting: SettingReader, options: DoctorOptions, store: MemoryStore | undefined, copyFailed: string | undefined): SessionCoverage {
+  const windowDays = setting("doctor.session_coverage_days", SESSION_COVERAGE_DAYS), from = options.now - windowDays * 86400_000;
+  const window = { since: new Date(from).toISOString(), windowDays };
   if (copyFailed) return { ...window, status: "unavailable", reason: copyFailed };
   const counts = new Map<NoteEntry["source"], { total: number; withSession: number }>();
   try {
@@ -413,8 +413,8 @@ function localMachineId(home: string): string | undefined {
   } catch { return undefined; }
 }
 
-function stateOf(last: string | null, now: number): CaptureState {
-  return last === null ? "never" : now - Date.parse(last) > CAPTURE_STALE_MS ? "stale" : "fresh";
+function stateOf(last: string | null, now: number, staleMs: number): CaptureState {
+  return last === null ? "never" : now - Date.parse(last) > staleMs ? "stale" : "fresh";
 }
 
 /**
@@ -441,7 +441,8 @@ export function captureHint(cli: Cli, registered: boolean, state: CaptureState, 
  * Both come from the same read-only aggregate in one walkShards pass; the machine-wide values are counts and times only, never another project's key, path or rows.
  * An other-shard database that is busy, missing rows table or unreadable makes the machine-wide state `unknown` (not `never`) and is not an error.
  */
-function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
+function captureSection(setting: SettingReader, options: DoctorOptions, suiteManagedTargets: ReadonlySet<string>): Section {
+  const staleMs = setting("doctor.capture_stale_ms", CAPTURE_STALE_MS);
   const keys = [options.project, ...options.aliases];
   const here: Tally = new Map(), machine: Tally = new Map();
   // Machine-wide means this machine: only capture directories named by this home's machine.json count, read without creating it.
@@ -469,8 +470,8 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
   const attention: string[] = [];
   for (const cli of CLIS) {
     const phase = receiptPhase(options.home, cli), registered = phase === "applied" && cli !== "opencode" && cli !== "agy", entry = here.get(cli), wide = machine.get(cli);
-    const last = entry?.last ?? null, state = stateOf(last, options.now);
-    const wideLast = wide?.last ?? null, wideKnown = stateOf(wideLast, options.now);
+    const last = entry?.last ?? null, state = stateOf(last, options.now, staleMs);
+    const wideLast = wide?.last ?? null, wideKnown = stateOf(wideLast, options.now, staleMs);
     // A fresh row anywhere is definitive; stale or never is only known when every other shard was read.
     const machineState: MachineState = wideKnown === "fresh" || !othersUnreadable ? wideKnown : "unknown";
     // Attention follows the machine-wide state (#510): a registered hook not fresh anywhere, or any CLI whose capture went stale everywhere.
@@ -492,7 +493,7 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
       machineCapture: machineState, machineLastCaptureAt: wideLast, machineRows: wide?.rows ?? 0, ...(unusedHere ? { note: "not used in this project" } : {}), ...(walNote ? { source: walNote } : {}), ...(hint ? { hint } : {}) };
   }
   // #778: a count only, never keys or paths; retirement is the person's `amem gc --empty-shards --confirm`.
-  const emptyShards = countEmptyShards(options.home, options.now);
+  const emptyShards = countEmptyShards(options.home, options.now, setting);
   return { status: !readable ? "unavailable" : attention.length ? "attention" : "ok", ...(readable ? {} : { reason: "a capture database could not be read" }), clis,
     emptyShards, ...(emptyShards ? { emptyShardsHint: "amem gc --empty-shards previews their retirement" } : {}) };
 }
@@ -501,14 +502,19 @@ function captureSection(options: DoctorOptions, suiteManagedTargets: ReadonlySet
  * The SessionStart brief's size for this project: the brief the SessionStart worker builds (the native parent's deferred brief is smaller and is not what is measured).
  * It is built from the scratch copy of the curated logs and of the work logs; the capture section reads this machine's capture database read-only and only when it exists.
  */
-async function briefSection(options: DoctorOptions, curated: MemoryStore | undefined, workBase: string | undefined, copyFailed: string | undefined): Promise<Section> {
+function doctorSettings(base: string) {
+  const values = readSettingValues(base);
+  return { setting: settingsReader(values), timing: candidateLifecycle(values), capture: captureSettingsFrom(values) };
+}
+
+async function briefSection(settings: ReturnType<typeof doctorSettings>, options: DoctorOptions, curated: MemoryStore | undefined, workBase: string | undefined, copyFailed: string | undefined): Promise<Section> {
   if (copyFailed) return unavailable(copyFailed);
   let configured: number | undefined;
   try { configured = loadAmemConfig(options.home, repoConfigRoot(options.cwd)).config.briefBytes; } catch { /* the policy section reports it */ }
-  const setting = machineSettings(options.home), budget = Math.min(DEFAULT_BRIEF_TOKENS, setting("brief.session_tokens", SESSION_BRIEF_TOKENS), configured ?? Number.MAX_SAFE_INTEGER);
+  const { setting } = settings, budget = Math.min(DEFAULT_BRIEF_TOKENS, setting("brief.session_tokens", SESSION_BRIEF_TOKENS), configured ?? Number.MAX_SAFE_INTEGER);
   try {
     const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now, maxTokens: budget,
-      measureOnly: { ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) } });
+      measureOnly: { settings, ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) } });
     if (result.context === "") return unavailable("the brief is empty for this project (archived, forgotten or its binding changed)");
     const tight = result.tokens > budget * 0.9;
     return { status: result.partial || tight ? "attention" : "ok", tokens: result.tokens, budget, coverage: result.coverage,
@@ -631,7 +637,7 @@ function dropsSection(read: ReturnType<typeof readCaptureDrops>): Section {
     ...(total ? { hint: "capture rows were dropped recently (see counts by reason); amem doctor --json keeps the numbers" } : {}) };
 }
 
-function hookMetricSections(home: string): Pick<DoctorReport["sections"], "drops" | "transcriptBacklog"> {
+function hookMetricSections(setting: SettingReader, home: string): Pick<DoctorReport["sections"], "drops" | "transcriptBacklog"> {
   const lag = { samples: 0, behind: 0, maxBytes: 0, timedSamples: 0, maxMs: null as number | null };
   const valid = (n: unknown): n is number => Number.isSafeInteger(n) && (n as number) >= 0;
   const read = readCaptureDrops(home, ({ transcriptOffset, transcriptBacklogBytes: bytes, transcriptBacklogMs: ms }) => {
@@ -643,7 +649,7 @@ function hookMetricSections(home: string): Pick<DoctorReport["sections"], "drops
       lag.timedSamples++;
       lag.maxMs = Math.max(lag.maxMs ?? 0, ms);
     }
-  });
+  }, setting);
   return { drops: dropsSection(read), ...(lag.samples ? { transcriptBacklog: { status: "ok" as const, ...lag } } : {}) };
 }
 
@@ -674,24 +680,25 @@ function spoolSection(options: DoctorOptions): Section {
 }
 
 /** F16: which CLIs ingest at SessionEnd (setup receipts), and the person-owned sync cadence. amem registers no sync hook (a hook may not do network work). */
-function cadenceSection(options: DoctorOptions): Section {
+function cadenceSection(setting: SettingReader, options: DoctorOptions): Section {
   const ingest: Record<string, string> = {};
   for (const cli of CLIS) ingest[cli] = receiptPhase(options.home, cli) === "applied" && cli !== "opencode" && cli !== "agy" ? (cli === "claude" ? "hooks" : "session end") : "manual";
-  const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home), options.now), next = nextSyncAt(state);
+  const remote = remoteConfigured(options.home), state = usableState(readSyncState(options.home, setting), options.now), next = nextSyncAt(state, setting);
   const latest = readSyncStatus(options.home, options.now).operations
     .filter(op => op.state !== "running" && op.state !== "interrupted" && op.skipped === undefined && op.lastAliveUnixMs <= options.now)
     .sort((a, b) => b.lastAliveUnixMs - a.lastAliveUnixMs)[0];
   const lastOk = state.lastOkAt === null ? -Infinity : Date.parse(state.lastOkAt);
   const writerRefusal = latest?.state === "failed" && latest.lastAliveUnixMs > lastOk ? latest.writerRefusal : undefined;
   const command = options.syncCommand ?? "amem sync --if-due";
-  const stale = remote && (state.lastOkAt === null || options.now - Date.parse(state.lastOkAt) > SYNC_STALE_MS || state.failures >= 3);
+  const failing = syncFailingRepeatedly(state, setting);
+  const stale = remote && (state.lastOkAt === null || options.now - Date.parse(state.lastOkAt) > setting("doctor.sync_stale_ms", SYNC_STALE_MS) || failing);
   const sync = { remote: remote ? "configured" : "none", lastAttemptAt: state.lastAttemptAt, lastOkAt: state.lastOkAt, failures: state.failures,
-    nextAttemptAt: next === null ? null : new Date(next).toISOString(), due: remote ? syncDue(state, options.now) : false,
+    nextAttemptAt: next === null ? null : new Date(next).toISOString(), due: remote ? syncDue(state, options.now, false, setting) : false,
     ...(writerRefusal ? { writerRefusal } : {}),
     ...(remote ? { schedule: `run \`${command}\` from your own shell (for example a zshexit or bash EXIT trap): it needs a terminal like every mutating command; amem registers no sync hook and runs nothing between sessions` } : {}) };
   const manual = CLIS.filter(cli => ingest[cli] === "manual");
   return { status: stale || writerRefusal ? "attention" : "ok", ingest, ...(manual.length ? { manual } : {}), sync,
-    ...(stale ? { hint: state.failures >= 3 ? "sync has failed repeatedly. Run amem sync to retry now." : "no recent successful sync: run amem sync" } : {}) };
+    ...(stale ? { hint: failing ? "sync has failed repeatedly. Run amem sync to retry now." : "no recent successful sync: run amem sync" } : {}) };
 }
 
 /**
@@ -711,7 +718,8 @@ export const OLD_SCRATCH_AGE_MS = 24 * 3600_000;
  * directory this user owns, named exactly as doctor names them, and its owner pid is gone: a live pid, or one that cannot be told, keeps its directory (a reused pid costs
  * a leftover, never a live run's data). A directory from before the pid was in the name has no owner to ask, so it goes only after a day. Returns how many were removed. Never throws.
  */
-export function sweepStaleScratch(tmp: string = tmpdir(), alive: (pid: number) => boolean = pid => processLiveness(pid) !== "gone", now: number = Date.now(), uid: number | undefined = typeof process.getuid === "function" ? process.getuid() : undefined): number {
+export function sweepStaleScratch(tmp: string = tmpdir(), alive: (pid: number) => boolean = pid => processLiveness(pid) !== "gone", now: number = Date.now(), uid: number | undefined = typeof process.getuid === "function" ? process.getuid() : undefined, setting: SettingReader = builtInSettings): number {
+  const oldAgeMs = setting("doctor.old_scratch_age_ms", OLD_SCRATCH_AGE_MS);
   let removed = 0;
   let names: string[] = [];
   try { names = readdirSync(tmp); } catch { return 0; }
@@ -721,7 +729,7 @@ export function sweepStaleScratch(tmp: string = tmpdir(), alive: (pid: number) =
     try {
       const path = join(tmp, name), stat = lstatSync(path);
       if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) continue;
-      if (owner ? alive(Number(owner[1])) : now - stat.mtimeMs < OLD_SCRATCH_AGE_MS) continue;
+      if (owner ? alive(Number(owner[1])) : now - stat.mtimeMs < oldAgeMs) continue;
       rmSync(path, { recursive: true, force: true }); removed++;
     } catch { /* gone already, or not ours to remove */ }
   }
@@ -768,6 +776,8 @@ export function doctorReport(options: DoctorOptions): Promise<DoctorReport> {
   });
 }
 async function runDoctor(options: DoctorOptions, scratch: string): Promise<DoctorReport> {
+  // #1129: one read for the whole report; an invalid settings file refuses it with the file, key and range.
+  const settings = doctorSettings(options.home), { setting } = settings;
   let duplicates: Section, stale: Section, index: Section;
   let curated: MemoryStore | undefined, workBase: string | undefined, copyFailed: string | undefined;
   try {
@@ -775,7 +785,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     try { layout = layoutOf(options.home); } catch (error) { throw new Error(`the memory profile cannot be read: ${message(error)}`); }
     const refusal = placementRuntimeRefusal(options.home);
     if (refusal) throw Error(refusal);
-    sweepStaleScratch();
+    sweepStaleScratch(undefined, undefined, undefined, undefined, setting);
     options.afterScratch?.(scratch);
     const budget = { bytes: 0 };
     try {
@@ -803,7 +813,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
   await tick();
   let candidates: Section;
   try {
-    const summary = pendingSummary(options.home, [options.project, ...options.aliases], options.now, true);
+    const summary = pendingSummary(options.home, [options.project, ...options.aliases], options.now, true, undefined, settings.timing);
     candidates = summary === null ? unavailable("candidates.db exists but cannot be read")
       : { status: summary.dueWithin7Days ? "attention" : "ok", ...summary, ...(summary.dueWithin7Days ? { hint: "run amem review walk" } : {}) };
   } catch (error) { candidates = unavailable(message(error)); }
@@ -821,7 +831,7 @@ async function runDoctor(options: DoctorOptions, scratch: string): Promise<Docto
     const writers = await writersSection(options);
     const placementSource = placementSourceSection(options.home);
     const retiredIndexes = summarizeRetiredIndexes(planRetiredIndexes(options.home));
-    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(options, curated, copyFailed), capture: captureSection(options, suiteManagedTargets), brief: await briefSection(options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(options), ...hookMetricSections(options.home), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
+    sections = { duplicates, stale, candidates, sessionCoverage: sessionCoverage(setting, options, curated, copyFailed), capture: captureSection(setting, options, suiteManagedTargets), brief: await briefSection(settings, options, curated, workBase, copyFailed), index, readers: readersSection(options), policy: policySection(options), cadence: cadenceSection(setting, options), ...hookMetricSections(setting, options.home), curatedLookup: estimateCuratedFreshness(options.home), retiredIndexes: { status: "ok", ...retiredIndexes }, spool: spoolSection(options), ...hookProjectCacheSection(options.home), setup, ...(writers ? { writers } : {}), ...(placementSource ? { placementSource } : {}), ...maskedSection(curated), ...transitionSection(options) };
     await tick();   // a signal that arrived during the last synchronous stage is handled while the guard is still installed
   } finally { curated?.close(); }
   const peerPurge = placementMarkerState(options.home) === "not placement" || (!qualifiedPurgeEnabled() && currentSuccessorBinding(options.home)) ? undefined : readPeerPurgeStatus(options.home);

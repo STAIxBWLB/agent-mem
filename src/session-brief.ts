@@ -6,6 +6,7 @@ import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { readBriefCache } from "./brief-cache.ts";
 import { isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
 import { SESSION_BRIEF_PAGES, SESSION_BRIEF_TOKENS } from "./brief-result.ts";
+import type { SettingReader, candidateLifecycle, CaptureSettings } from "./memory/settings-file.ts";
 import { hookSettings } from "./memory/hook-settings.ts";
 import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-curated.ts";
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
@@ -54,7 +55,7 @@ export interface BriefOptions { cwd: string; base?: string; project?: string; ma
    * With `nativeSession`, curated uses the same read-only cache/floor path as the native hook, rather than this copied curated store.
    * The capture section opens this machine's capture database read-only, and only when it exists.
    */
-  measureOnly?: { curated?: MemoryStore; workBase?: string };
+  measureOnly?: { curated?: MemoryStore; workBase?: string; settings?: { setting: SettingReader; timing: ReturnType<typeof candidateLifecycle>; capture: CaptureSettings } };
 }
 export type { BriefResult } from "./brief-result.ts";
 type Section = keyof BriefResult["coverage"];
@@ -122,7 +123,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     const { briefBytes: configuredBrief } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
     // A caller's explicit budget wins over the default; the person's configured budget can only lower either. The native hook
     // always passes its own budget, so there the brief.session_tokens setting lowers it too (#1129).
-    const setting = hookSettings(baseForConfig), standard = setting("brief.session_tokens", SESSION_BRIEF_TOKENS), maxPages = setting("brief.session_pages", SESSION_BRIEF_PAGES);
+    const setting = options.measureOnly?.settings?.setting ?? hookSettings(baseForConfig), standard = setting("brief.session_tokens", SESSION_BRIEF_TOKENS), maxPages = setting("brief.session_pages", SESSION_BRIEF_PAGES);
     const maximum = Math.min(options.maxTokens ?? standard, options.nativeSession ? standard : Number.MAX_SAFE_INTEGER, configuredBrief ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(maximum) || maximum < 1) return result;
     const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome());
@@ -214,7 +215,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (notice !== undefined && Buffer.byteLength(notice) + 1 <= remaining) { remaining -= Buffer.byteLength(notice) + 1; transitionLine = notice; }
     }
     let candidateLine: string | undefined;
-    const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)()));
+    const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)(), undefined, undefined, options.measureOnly?.settings?.timing));
     if (line !== undefined && Buffer.byteLength(line) + 1 <= remaining) { remaining -= Buffer.byteLength(line) + 1; candidateLine = line; }
     // Preload and screen before work can spend the deadline; only the newest summary reserves bytes here.
     const preparedRecords: PreparedCapture[] = [];
@@ -309,7 +310,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
     } else try {
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
-      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
+      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, readSettings: options.measureOnly?.settings?.capture, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
       if (capture) {
         captureWindowDir = capture.dir;
         closers.push(() => capture!.close());

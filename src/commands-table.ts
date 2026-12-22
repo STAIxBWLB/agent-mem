@@ -219,7 +219,7 @@ export const COMMANDS: Record<string, CommandDefinition> = {
     details: "--if-due syncs only when the schedule and the failure backoff allow it; --force ignores both.",
     examples: ["amem sync", "amem sync --if-due"],
     options: { ...json("the sync result"), ...policy, "--remote": text("Private git URL"),
-      "--if-due": flag("Sync only when due; stops after 30 seconds", "Due hourly after a success; after failures the wait starts at 15 minutes and doubles up to a day."),
+      "--if-due": flag("Sync only when due (default deadline 30 seconds)", "By default, sync runs hourly after success. After failure the wait doubles from 15 minutes up to a day. Machine settings can change these intervals."),
       "--force": flag("With --if-due: ignore the schedule and backoff"),
       "--progress": { description: "Placement sync progress on stderr", value: ["auto", "human", "json", "off"],
         details: "auto prints human lines when stderr is a terminal and nothing otherwise; json prints one versioned event per line. stdout is unchanged." },

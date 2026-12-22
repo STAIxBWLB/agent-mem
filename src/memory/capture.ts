@@ -131,6 +131,8 @@ export interface CaptureOptions {
   busyTimeoutMs?: number;
   /** Host-only brief view: open existing capture only, without schema/index/replay writes. */
   readOnly?: boolean;
+  /** Doctor measurement only. Writers always read their own settings. */
+  readSettings?: ReturnType<typeof readCaptureSettings>;
   /** Host-only row ceiling for the read-only snapshot; overflow is unavailable, never empty. */
   maxReadRows?: number;
   /** Host-only optional brief: retain the newest maxReadRows ids, with explicit partial coverage. */
@@ -200,13 +202,13 @@ export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
   return effectiveCaptureConfig(dir, base).config;
 }
 
-function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {
+function effectiveCaptureConfig(dir: string, base?: string, includeHold = false, snapshot?: ReturnType<typeof readCaptureSettings>) {
   const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
   const homeDefault = configValues(home);
   const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
-  const settings = base === undefined ? {} : readCaptureSettings(base);
+  const settings = base === undefined ? {} : snapshot ?? readCaptureSettings(base);
   return {
     sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
@@ -318,7 +320,7 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
+    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, this.readOnly ? opts.readSettings : undefined);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;
