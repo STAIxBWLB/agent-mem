@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, rmSync, readdirSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync, unlinkSync, rmSync, readdirSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { placementActivationFixture, activationOwnRoot } from "./fakes/sync-placement-activation.ts";
@@ -275,6 +275,23 @@ test("#520: a marked session keeps the target and remedy for a later attestation
     writerRefusal: { causeClass: "unavailable", rootCategory: "setup receipt" } });
 },120_000);
 
+test("#1147: a refused writer attestation fails amem sync; only a proven removed root is carried", async () => {
+  const f=await placementActivationFixture(); cleanup.push(f.close);
+  const extra=unregisteredWriter(f), {url}=localCliRemote(f);
+  expect(success(run(f,["migrate","--sync-placement","--apply","--writer-root",activationOwnRoot,"--writer-root",extra,"--json"])).active).toBe(true);
+  expect(success(run(f,["sync","--remote",url,"--json"])).ok).toBe(true);
+  const refused=(state:string)=>{
+    const text=run(f,["sync"]); expect(text.exitCode,state).toBe(1); expect(text.stdout.toString(),state).toBe("");
+    expect(text.stderr.toString(),state).toContain("(declared writer category;"); expect(text.stderr.toString(),state).not.toContain(extra);
+    // The documented --json contract: the failed result is the output, so a script reads `ok`.
+    expect(JSON.parse(run(f,["sync","--json"]).stdout.toString()),state).toMatchObject({ok:false,pushed:false,failure:{cause:"refusal"}});
+  };
+  writeFileSync(join(extra,"src","index.ts"),"// changed writer\n",{mode:0o644}); refused("changed");
+  rmSync(extra,{recursive:true}); symlinkSync(join(f.root,"nowhere"),extra); refused("dangling link");
+  unlinkSync(extra);
+  const carried=run(f,["sync"]); expect(carried.exitCode,carried.stderr.toString()).toBe(0);
+  expect(success(run(f,["sync","--json"])).ok).toBe(true);
+},CADENCE_E2E_TIMEOUT_MS);
 test("#449/#450: an unlisted cwd selects no realm; placement sync covers the activated inventory and leaves the cwd shard unopened", async () => {
   const f=await placementActivationFixture(); cleanup.push(f.close);
   expect(success(run(f,["migrate","--sync-placement","--apply","--writer-root",activationOwnRoot,"--json"])).active).toBe(true);

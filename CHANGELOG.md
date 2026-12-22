@@ -14,6 +14,16 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Configure metrics size, empty-shard cleanup, doctor thresholds and sync scheduling, including the `sync --if-due` deadline. The sync not-due message follows the configured backoff. Sync and doctor refuse invalid settings before acting. The lifecycle log keeps its fixed 8 MiB read limit. Refs #1129.
 - Preview and confirm machine defaults with `amem config set`. CLI flags override saved defaults for one run. Set a separate tool window with `amem capacity apply --tool-retention-days`. Refs #1129.
 
+### Upgrade notes for hosts
+
+These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a placement home and upgrades from a release before 0.61.0. Later releases, including 0.65.0, keep the same behavior. Refs #1147.
+
+- Since 0.61.0, sync carries a declared writer root that is proven removed, so `amem sync` and `syncMemory` succeed after an install is deleted. Earlier releases refused with `declared writer, unavailable`. A changed root and any absence that is not proven, such as a dangling link, still refuse. A host that must stop on a removed install checks its own inventory with `amem migrate --sync-placement --writers`. Refs #864.
+- Since 0.61.0, sealed profile checks stay available while a writer renewal in the same epoch is pending. Earlier releases reported the profile unavailable from the renewal intent until the binding was refreshed. A host must not use that outage as its renewal signal. Refs #876.
+- Since 0.61.0, a `syncMemory` call on a placement home without a progress callback writes a status record once it starts work, so `amem sync --status --json` can also list succeeded, failed and running host syncs. Earlier releases recorded only busy skips for such calls. A call refused before it starts work, such as one with a pending checkpoint, and a call skipped because the home synced recently write no record. The list holds at most eight operations. Read each outcome from the `syncMemory` result, not from the status list or its length. Refs #868.
+- A refused writer attestation makes `amem sync` exit 1. `amem sync --json` prints the result with `ok: false` and exits 0, as it has since 0.34.0, so a script must read `ok`. Refs #551.
+- Since 0.62.0, a placement busy skip prints `sync skipped: another sync or memory write holds a lock`. Read `skipped: "busy"` from the JSON result and do not match the text. Refs #911.
+
 ### Changed
 
 - Candidate admission now accepts `candidates.retention_count` from 1 to 500. Older writers can discard unseen candidates above 500. Lowering the limit keeps existing unseen candidates available for review. Refs #1129.
@@ -21,6 +31,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Fixed
 
 - `amem setup <client>` from the release executable no longer reports hooks as `current` when agent-suite manages the client's MCP entry. It reports that hooks were not checked and prints the npm command to run. `--apply`, including `setup all --apply`, exits non-zero before writing anything. Refs #1138.
+
+### Compatibility with N-1 (0.65.0)
+
+- **Host sync contract.** Compared with 0.65.0, the `syncMemory` signature and result fields are unchanged, and so are the result JSON and exit status of an `amem sync` that runs. The placement sync behavior under "Upgrade notes for hosts" above shipped in 0.61.0 and 0.62.0. A host that upgrades from a release before 0.62.0 follows those notes. Refs #1147.
+- **`amem sync` changes since 0.65.0.** `amem sync`, including `--if-due`, refuses an invalid `settings.json` before it syncs; `amem sync --status` does not read the file, and a `syncMemory` call does not refuse because of it. The interval, failure backoff and `--if-due` deadline can be configured, and the defaults are those of 0.65.0. After failures, the text of a `sync --if-due` that is not due now ends with `--force skips the backoff` instead of `the wait doubles up to a day; --force skips it`. Do not match that text. Refs #1129.
 
 ## 0.65.0
 
