@@ -1,10 +1,12 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import * as runtime from "../src/hook-runtime.ts";
-import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRuntime, previewHookRuntimeRetirement } from "../src/setup-hook-runtime.ts";
+import { applyHookRuntimeRetirement, planHookRuntimeRetirement, prepareHookRuntime, previewHookRuntimeRetirement, QualificationMetricError, type QualifyAttempt } from "../src/setup-hook-runtime.ts";
 import { hookRuntimeTargets, planSetup, runHookRuntimeRetirement, runSetup, type SetupTarget } from "../src/setup.ts";
 import { fingerprint, hash, imageStamp, protocol, readRuntime, resolveHookRuntime, runtimeDirectory, supportedRuntime } from "../src/hook-runtime.ts";
 import { realPath } from "../src/memory/platform.ts";
@@ -428,6 +430,109 @@ native("#1076 owner set survives no-op reapply, partial undo and a busy setup lo
   } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
 });
 
+const RETRY_PASSED = "The first verification left an abandoned worker, so setup verified the same build once more.";
+const RETRY_REFUSED = "Setup had already retried once after an abandoned worker.";
+interface QualifyCall { image: string; stamp: string; scratch: string; seeded: boolean }
+/** A real build in a temporary home over a previous generation. `step` stands in for each verification case; without it the shipped one runs. */
+function retryRig(step?: (call: QualifyCall, calls: QualifyCall[]) => void) {
+  const f = fixture(realPath(join(import.meta.dir, ".."))), previous = process.env.HOME; f.write({ fingerprint: "stale" });
+  const receipt = readFileSync(f.active, "utf8"), calls: QualifyCall[] = [];
+  const attempt: QualifyAttempt = (image, scratch, env, seeded) => {
+    calls.push({ image, stamp: imageStamp(image), scratch, seeded });
+    if (env.HOME !== scratch || env.TMPDIR !== scratch) throw Error("the case is not isolated in its own directory");
+    step!(calls.at(-1)!, calls);
+  };
+  process.env.HOME = f.home;
+  try {
+    const outcome = prepareHookRuntime(["plugin"], "apply", (_dir, run) => run(), ...(step ? [attempt] : []));
+    return { f, calls, outcome, names: readdirSync(f.dir).sort(), unchanged: readFileSync(f.active, "utf8") === receipt && existsSync(f.file) };
+  } finally { if (previous === undefined) delete process.env.HOME; else process.env.HOME = previous; }
+}
+const previousOnly = ["active.json", "hook-" + "1".repeat(32)];
+const abandoned = (seeded: boolean) => new QualificationMetricError(seeded, "abandoned worker");
+
+native("#1146 the shipped verification activates without a retry note", () => {
+  const r = retryRig();
+  expect(r.outcome).toEqual({ status: "active", message: "Verified and activated the compiled hook." });
+  expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
+}, 60_000);
+
+for (const failing of [1, 2]) native(`#1146 an abandoned worker in case ${failing}, then a clean attempt, activates and reports the retry`, () => {
+  let kept = false;
+  const r = retryRig((call, calls) => {
+    if (calls.length === failing) { writeFileSync(join(call.scratch, "first"), ""); throw abandoned(call.seeded); }
+    if (calls.length === failing + 2) kept = existsSync(join(calls[0]!.scratch, "first")); // nothing of attempt 1 goes before attempt 2 ends
+  });
+  expect(r.outcome).toEqual({ status: "active", message: "Verified and activated the compiled hook. " + RETRY_PASSED });
+  expect(r.calls.map(call => call.seeded)).toEqual([true, false].slice(0, failing).concat(true, false));
+  expect(new Set(r.calls.map(call => call.image + call.stamp)).size).toBe(1);
+  expect([...new Set(r.calls.map(call => call.scratch))]).toEqual([r.calls[0]!.scratch, r.calls.at(-1)!.scratch]);
+  expect(r.calls.at(-1)!.scratch).not.toBe(r.calls[0]!.scratch);
+  expect(kept).toBeTrue();
+  expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
+}, 60_000);
+
+const refusals: [string, (seeded: boolean) => Error][] = [
+  ...(["missing", "unreadable", "invalid", "parent", "fallback", "wrong runtime", "capture drop"] as const).map(category =>
+    [category, (seeded: boolean) => new QualificationMetricError(seeded, category)] as [string, (seeded: boolean) => Error]),
+  ...["fixture init", "hook qualification process", "hook qualification spool", "hook verification"].map(reason =>
+    [reason, () => runtime.runtimeError(reason)] as [string, () => Error]),
+  ["an unexpected error", () => Error("private /path")],
+];
+for (const [name, error] of refusals) native(`#1146 ${name} refuses at once, and also after a retry`, () => {
+  const once = retryRig(call => { throw error(call.seeded); });
+  expect(once.calls).toHaveLength(1);
+  expect(once.outcome.status).toBe("unavailable");
+  expect(once.outcome.message).not.toContain(RETRY_REFUSED);
+  const retried = retryRig((call, calls) => { throw calls.length === 1 ? abandoned(call.seeded) : error(call.seeded); });
+  expect(retried.calls).toHaveLength(2);
+  expect(retried.outcome).toEqual({ status: "unavailable", message: `${once.outcome.message} ${RETRY_REFUSED}` });
+  expect(retried.outcome.message).not.toContain("private");
+  for (const r of [once, retried]) { expect(r.unchanged).toBeTrue(); expect(r.names).toEqual(previousOnly); }
+}, 60_000);
+
+native("#1146 a second abandoned worker refuses, keeps the previous generation and is not retried again", () => {
+  const r = retryRig(call => { throw abandoned(call.seeded); });
+  expect(r.calls).toHaveLength(2);
+  expect(r.outcome).toEqual({ status: "unavailable", message: expect.stringMatching(/Qualification \(seeded\): abandoned worker\. Setup had already retried once after an abandoned worker\.$/) });
+  expect(r.unchanged).toBeTrue(); expect(r.names).toEqual(previousOnly);
+}, 60_000);
+
+native("#1146 a retry that cannot get its own directory refuses without claiming a second attempt", () => {
+  const real = fs.mkdtempSync; let refusedDirectory = false;
+  const restore = () => { fs.mkdtempSync = real; syncBuiltinESMExports(); };
+  try {
+    const r = retryRig(call => {
+      fs.mkdtempSync = ((prefix: string) => { refusedDirectory = true; throw Object.assign(Error(`ENOSPC ${prefix}`), { code: "ENOSPC" }); }) as typeof real;
+      syncBuiltinESMExports();
+      throw abandoned(call.seeded);
+    });
+    expect(refusedDirectory).toBeTrue();
+    expect(r.calls).toHaveLength(1);
+    expect(r.outcome).toEqual({ status: "unavailable", message: "Compiled hook unavailable. Check permissions and free space in the private hook cache." });
+    expect(r.unchanged).toBeTrue(); expect(r.names).toEqual(previousOnly);
+  } finally { restore(); }
+}, 60_000);
+
+for (const passes of [true, false]) native(`#1146 a first directory that cannot be removed changes nothing else when the retry ${passes ? "passes" : "fails"}`, () => {
+  let locked = "";
+  const r = retryRig((call, calls) => {
+    if (calls.length === 1) {
+      locked = join(call.scratch, "locked"); mkdirSync(locked); writeFileSync(join(locked, "file"), ""); chmodSync(locked, 0o500);
+      throw abandoned(call.seeded);
+    }
+    if (!passes) throw abandoned(call.seeded);
+  });
+  try {
+    expect(existsSync(locked)).toBeTrue(); // the removal really failed
+    expect(r.outcome.status).toBe(passes ? "active" : "unavailable");
+    expect(r.outcome.message).toEndWith(passes ? RETRY_PASSED : RETRY_REFUSED);
+    expect(r.names.filter(name => name.startsWith("build-"))).toEqual([basename(r.calls[0]!.scratch)]);
+    expect(r.names.filter(name => name.startsWith("hook-"))).toEqual([passes ? readRuntime(r.f.dir)!.image : previousOnly[1]!]);
+    expect(r.unchanged).toBe(!passes);
+  } finally { chmodSync(locked, 0o700); }
+}, 60_000);
+
 native("#1076 setup reports the unsafe location or foreign receipt without disclosing it", async () => {
   const f = fixture(realPath(join(import.meta.dir, ".."))), previous = process.env.HOME;
   process.env.HOME = f.home;
@@ -457,7 +562,8 @@ const qualificationCases = [
   ["duplicate", "unavailable", "expected rows"],
   ["extra pending", "unavailable", "spool could not be verified"],
   ["wrong runtime", "unavailable", "Qualification (fresh): wrong runtime."],
-  ["abandoned", "unavailable", "Qualification (fresh): abandoned worker."],
+  ["abandoned", "unavailable", "Qualification (fresh): abandoned worker. " + RETRY_REFUSED],
+  ["abandoned once", "active", "Verified and activated the compiled hook. " + RETRY_PASSED],
   ["drop", "unavailable", "Qualification (fresh): capture drop."],
   ["nonzero", "unavailable", "did not exit cleanly"],
   ["output", "unavailable", "did not exit cleanly"],
@@ -474,7 +580,7 @@ for (const [outcome, status, message] of qualificationCases) native(`#1076 quali
   writeFileSync(queue, `import { stageHookCapture } from ${JSON.stringify(join(f.root, "src/hook-spool.ts"))};
 const cwd = process.cwd(), input = JSON.parse(await Bun.stdin.text());
 if (!await stageHookCapture("PreToolUse", input, { base: process.env.AMEM_HOME, cwd })) process.exit(1);`);
-  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync, mkdirSync } from "node:fs";
+  writeFileSync(preload, `import { writeFileSync, appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { CaptureStore } from ${JSON.stringify(join(f.root, "src/memory/capture.ts"))};
 import { memoryProjectKey } from ${JSON.stringify(join(f.root, "src/memory/project.ts"))};
@@ -487,7 +593,8 @@ Bun.spawnSync = (args, opts) => {
   } else if (image && args[0] === image) {
     const base = opts.env.AMEM_HOME, cwd = opts.cwd, seeded = existsSync(join(base, "machine.json"));
     appendFileSync(${JSON.stringify(evidence)}, seeded ? "seed" : "fresh");
-    const scenario = seeded ? "immediate" : ${JSON.stringify(outcome)};
+    const once = ${JSON.stringify(outcome === "abandoned once")}, again = readFileSync(${JSON.stringify(evidence)}, "utf8") === "seedfreshseedfresh";
+    const scenario = seeded || once && again ? "immediate" : once ? "abandoned" : ${JSON.stringify(outcome)};
     const empty = Buffer.alloc(0);
     if (scenario === "nonzero" || scenario === "crash" || scenario === "output")
       return {exitCode:scenario === "nonzero" ? 1 : 0, signalCode:scenario === "crash" ? "SIGKILL" : null,
@@ -519,7 +626,7 @@ Bun.spawnSync = (args, opts) => {
   const result = Bun.spawnSync([process.execPath, "--smol", "--preload", preload, join(f.root, "bin/amem.js"), "setup", "hook-runtime", "--apply", "--json"],
     { cwd: f.home, env: { HOME: f.home, PATH: process.env.PATH, TMPDIR: f.home, AMEM_HOME: join(f.home, "memory") }, stdout: "pipe", stderr: "pipe", timeout: 8000 });
   expect(result.exitCode).toBe(0);
-  expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : "seedfresh");
+  expect(readFileSync(evidence, "utf8")).toBe(outcome === "queued" ? "seedfreshdrain" : outcome.startsWith("abandoned") ? "seedfreshseedfresh" : "seedfresh"); // only an abandoned worker is verified twice
   expect(existsSync(join(f.home, "memory"))).toBeFalse();
   const report = JSON.parse(result.stdout.toString());
   expect(report.hookRuntimeStatus).toBe(status);
