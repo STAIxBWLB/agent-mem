@@ -2,7 +2,8 @@ import { assertCliPolicy } from "./cli-attribution.ts";
 import { lstatSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { capacityReport, type ShardSplit } from "./capacity.ts";
-import { readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
+import { captureShardStats, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
+import { idleDays, idleFloors } from "./idle-windows.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { loadSettings, validateCaptureUpdate } from "./settings.ts";
 import { strictAuthoredFloorDays } from "./settings-file.ts";
@@ -85,7 +86,14 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
   if (approved.split.some(row => typeof row.target?.toolRetentionDays !== "number"))
     throw new Error("capacity preview has no tool windows (an older amem saved it); re-run amem capacity apply --split without --confirm");
   validateTargets(base, approved.split);
-  const floorDays = strictAuthoredFloorDays(base);
+  // The idle floors move with the candidate settings and the clock, so a saved target is checked against the current ones.
+  const floorDays = strictAuthoredFloorDays(base), now = (opts.now ?? Date.now)(), shards = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs]));
+  for (const { key, target } of approved.split) {
+    const last = (shards.get(key) ?? []).map(dir => captureShardStats(dir).lastAt).filter(at => at !== null).sort().at(-1) ?? null;
+    const needed = idleFloors(idleDays(last, now), floorDays);
+    if (target.retentionDays < needed.authored || target.toolRetentionDays < needed.tool)
+      throw new Error(`capacity preview is out of date: ${key} now needs at least ${needed.authored} authored and ${needed.tool} tool days; re-run amem capacity apply --split without --confirm`);
+  }
   const written: { key: string; cap_mb: number; retention_days: number; tool_retention_days: number }[] = [];
   for (const row of approved.split) {
     const { capMb, retentionDays, toolRetentionDays } = row.target;

@@ -2,7 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { CaptureStore, readCaptureConfigFile } from "../src/memory/capture.ts";
+import { CaptureStore, readCaptureConfigFile, writeCaptureConfig, writeCaptureConfigFile } from "../src/memory/capture.ts";
 import { PREVIEW_MAX_AGE_MS, applySplit, previewSplit } from "../src/memory/capacity-split.ts";
 import { readToolRetentionFile } from "../src/memory/capture-windows.ts";
 import { runGc } from "../src/memory/gc.ts";
@@ -141,4 +141,29 @@ test("#1114 AC3: a shard with only 20-day-old tool rows keeps them through a spl
   runGc(w.base, { dryRun: false });
   const after = new CaptureStore({ home: w.dir, project });
   try { expect(after.rows()).toHaveLength(1); } finally { after.close(); }
+});
+
+test("#1114: a target below the current idle floor is refused before any write when the candidate settings change after the preview", () => {
+  const w = world(), project = "github.com/a/quiet" /* sorts first */, at = new Date(Date.now() - 20 * 24 * HOUR + HOUR).toISOString();
+  writeFileSync(join(w.base, "capture-config.json"), JSON.stringify({ retention_days: 365 }));
+  const store = new CaptureStore({ home: w.dir, project }); store.append({ project, agent: "kimi", event: "Record", excerpt: "quiet row", at }); store.close();
+  expect(previewSplit(w.base, { diskShare: 0.05 }).split.find(row => row.key === project)!.target).toMatchObject({ retentionDays: 57, toolRetentionDays: 34 });
+  writeFileSync(join(w.base, "settings.json"), JSON.stringify({ "candidates.age_days": 38, "candidates.shown_grace_days": 7 }));
+  expect(() => applySplit(w.base, { diskShare: 0.05 })).toThrow(/quiet now needs at least 65 authored and 34 tool days.*amem capacity apply --split/);
+  for (const key of [A, B, project]) expect(existsSync(w.configOf(key))).toBe(false);
+});
+
+test("#1114: the exported capture writers use the home's own floor, for the home default and a shard file", () => {
+  const w = world(), two = { cap_mb: 9, retention_days: 70, tool_retention_days: 14 };
+  writeFileSync(join(w.base, "settings.json"), JSON.stringify({ "candidates.age_days": 60, "candidates.shown_grace_days": 7, "capture.retention_days": 67 }));
+  const loose = join(w.dir, "loose.json");
+  for (const file of [join(w.base, "capture-config.json"), w.configOf(A), loose]) {
+    writeFileSync(file, JSON.stringify(two));
+    expect(() => writeCaptureConfigFile(file, { retentionDays: 45 })).toThrow(file === loose ? /floor for .* is unknown.*amem capacity apply/ : /67-day authored floor/);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(two);
+    writeCaptureConfigFile(file, { capMb: 8 });   // cap-only never needs the floor
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ ...two, cap_mb: 8 });
+  }
+  expect(() => writeCaptureConfig(dirname(w.configOf(A)), { retentionDays: 45 })).toThrow(/67-day authored floor/);
+  expect(writeCaptureConfig(dirname(w.configOf(A)), { retentionDays: 67 }).retentionDays).toBe(67);
 });

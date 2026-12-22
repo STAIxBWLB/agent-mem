@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -218,4 +218,14 @@ test("#1114: a floor of 67 days moves every split window with it, so no target i
 test("#1114: with an authored floor under 14 days a quiet shard still keeps idle time plus 14 tool days", () => {
   const [row] = capacitySplit({ budgetBytes: 100 * MB, shards: [shard("quiet", 5, 0, 100)], now: NOW, authoredFloorDays: 9 });
   expect(row).toMatchObject({ retentionDays: 114, toolRetentionDays: 114 });
+});
+
+test("#1114: when a quiet shard needs more than the 3650-day limit, the report refuses the split and says what to change", () => {
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, "github.com/o/a", 1, new Date(NOW - 60_000).toISOString());
+  writeFileSync(join(base, "settings.json"), JSON.stringify({ "candidates.age_days": 3643, "candidates.shown_grace_days": 7, "capture.retention_days": 3650 }));
+  const report = capacityReport({ memoryDir: base, now: () => NOW, ...readings });
+  expect(report.split).toEqual([]);
+  expect(report.splitRefused).toMatch(/github.com\/o\/a needs 3651 authored days.*3650-day limit.*amem config set.*amem project forget/);
+  expect(report.proposal.retentionDays).toBe(3650);
 });

@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
-import { authoredFloorDays, captureSetting, readCaptureSettings, type CaptureSettings } from "./settings-file.ts";
+import { authoredFloorDays, captureSetting, readCaptureSettings, strictAuthoredFloorDays, type CaptureSettings } from "./settings-file.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -66,7 +66,8 @@ function rawConfig(path: string): Record<string, unknown> {
  * drops the key and never adds it to a file without it, so a `retention_days`-only file keeps its single window. A file with
  * neither window key gains none from a cap-only write, so the built-in windows keep applying to it.
  * #1114: a write that names a window never publishes a two-window file with `retention_days` below the authored floor, because an
- * older amem reads only that key and would evict quoted rows. `floorDays` is the caller's effective floor, else the built-in one.
+ * older amem reads only that key and would evict quoted rows. `floorDays` is the caller's effective floor; without it the floor
+ * comes from the memory home the file belongs to, and a window change to a file outside a known home is refused.
  */
 export function writeCaptureWindowsFile(path: string, config: { capMb?: number; retentionDays?: number; toolRetentionDays?: number },
   defaults: { capMb: number; floorDays?: number; inheritedRetentionDays?: number }): { capMb?: number; retentionDays?: number; toolRetentionDays?: number } {
@@ -78,10 +79,17 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
   if (config.retentionDays !== undefined) next.retention_days = config.retentionDays;
   if (config.toolRetentionDays !== undefined) next.tool_retention_days = config.toolRetentionDays;
   if (config.retentionDays !== undefined || config.toolRetentionDays !== undefined)
-    assertAuthoredFloor(path, next, defaults.inheritedRetentionDays, defaults.floorDays ?? CAPTURE_AUTHORED_FLOOR_DAYS);
+    assertAuthoredFloor(path, next, defaults.inheritedRetentionDays, defaults.floorDays);
   replaceAtomically(path, next);
   const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = toolDays(next.tool_retention_days);
   return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), ...(toolRetentionDays === undefined ? {} : { toolRetentionDays }) };
+}
+
+/** The memory home a capture config file belongs to: `<home>/capture-config.json` or `<home>/projects/<key>/machine/<id>/config.json`. */
+function configHome(path: string): string | undefined {
+  if (basename(path) === "capture-config.json") return dirname(path);
+  const machine = dirname(dirname(path)), projects = dirname(dirname(machine));
+  return basename(path) === "config.json" && basename(machine) === "machine" && basename(projects) === "projects" ? dirname(projects) : undefined;
 }
 
 /**
@@ -89,8 +97,11 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
  * authored window, which an older amem may read differently: a known inherited window at or above the floor is written out as
  * `retention_days`; a shorter or unknown one is refused.
  */
-function assertAuthoredFloor(path: string, next: Record<string, unknown>, inherited: number | undefined, floorDays: number): void {
+function assertAuthoredFloor(path: string, next: Record<string, unknown>, inherited: number | undefined, callerFloor: number | undefined): void {
   if (toolDays(next.tool_retention_days) === undefined) return;
+  const home = callerFloor === undefined ? configHome(path) : undefined;
+  const floorDays = callerFloor ?? (home === undefined ? undefined : strictAuthoredFloorDays(home));
+  if (floorDays === undefined) throw new Error(`the authored floor for ${path} is unknown because it is not a memory home's capture config; run amem capacity apply to preview valid windows`);
   const own = positive(next.retention_days), authored = own ?? inherited;
   if (authored === undefined || !(authored >= floorDays))
     throw new Error(`capture.retention_days (${authored ?? "not set"}) in ${path} would be below the ${floorDays}-day authored floor (candidate age plus shown grace); run amem capacity apply to preview valid windows`);

@@ -16,7 +16,6 @@ const ALLOWED: readonly string[] = [
   "memory/candidates.ts:CANDIDATE_DB_BUSY_TIMEOUT_MS",
   "memory/capacity.ts:ACTIVITY_FLOOR",
   "memory/capacity.ts:ACTIVITY_HALF_LIFE_DAYS",
-  "memory/capacity.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS", // #1114: the advisor's fixed tool ceiling, not the window in effect (#816 owns capacity.*)
   "memory/capacity.ts:GROWTH_DAYS",
   "memory/capacity.ts:RETENTION_CEILING_DAYS",
   "memory/capacity.ts:SPLIT_HORIZON_DAYS",
@@ -33,6 +32,7 @@ const ALLOWED: readonly string[] = [
   "memory/capture.ts:SPOOL_MAX_MS",
   "memory/cross-project.ts:READ_BUDGET_MS",
   "memory/empty-shards.ts:CAPTURE_BUSY_TIMEOUT_MS",
+  "memory/idle-windows.ts:CAPTURE_DEFAULT_TOOL_RETENTION_DAYS", // #1114: the advisor's fixed tool ceiling, not the window in effect (#816 owns capacity.*)
   "memory/import.ts:CAPTURE_MAX_EXCERPT",
   "memory/machine.ts:HANDLER_MS",
   "memory/mutation.ts:MUTATION_BUSY_TIMEOUT_MS",

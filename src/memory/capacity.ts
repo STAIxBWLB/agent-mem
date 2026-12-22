@@ -10,7 +10,8 @@ import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { captureShardGrowth, captureShardStats, readCaptureConfig, readCaptureConfigFile, type CaptureConfig } from "./capture.ts";
 import { readToolRetentionFile, shardWindowDays } from "./capture-windows.ts";
-import { CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, strictAuthoredFloorDays } from "./settings-file.ts";
+import { strictAuthoredFloorDays } from "./settings-file.ts";
+import { ADVISOR_TOOL_DAYS, idleDays, idleFloors, MAX_WRITABLE_DAYS, SplitWindowError } from "./idle-windows.ts";
 import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 
 
@@ -79,7 +80,7 @@ export interface CapacityReport {
   };
   /** #15 D7: the per-shard split of the global capture budget (the disk share, less what forgotten shards still hold), one row per non-forgotten shard. A proposal; applying it requires a matching preview and `--confirm`. */
   split: ShardSplit[];
-  /** Why `split` is empty although shards exist: the budget cannot give each shard its 1 MB minimum. Absent when the split was made. */
+  /** Why `split` is empty although shards exist: the budget cannot give each shard its 1 MB minimum, or a quiet shard needs a longer window than can be written. Absent when the split was made. */
   splitRefused?: string;
 }
 
@@ -95,17 +96,6 @@ export interface SplitInput {
 
 /** #1114: the longest authored window proposed without an idle floor. A floor above the short-term window is its own ceiling. */
 const authoredCeilingDays = (floorDays: number): number => Math.max(RETENTION_CEILING_DAYS, floorDays);
-/** Days since a shard's last capture of any kind; undefined when none is known. */
-const idleDays = (lastAt: string | null, now: number): number | undefined => {
-  const last = lastAt === null ? Number.NaN : Date.parse(lastAt);
-  return Number.isFinite(last) ? Math.max(0, (now - last) / (24 * 3600_000)) : undefined;
-};
-/** gc counts age from now, so a quiet shard keeps its idle time plus each window's floor; a shard with no known capture has no row to protect. */
-const idleFloors = (days: number | undefined, floorDays: number): { authored: number; tool: number } => days === undefined
-  ? { authored: 0, tool: 0 }
-  // The tool window is never longer than the authored one, so with a floor under 14 days the authored window covers the tool minimum too.
-  : { authored: Math.ceil(days) + Math.max(floorDays, CAPTURE_DEFAULT_TOOL_RETENTION_DAYS), tool: Math.ceil(days) + CAPTURE_DEFAULT_TOOL_RETENTION_DAYS };
-
 
 /** Share `amount` whole MB over `items` in proportion to weight x want, no item above its want (a bounded water-fill); the shares sum to at most `amount`. */
 function waterFill(items: { key: string; weight: number; want: number }[], amount: number): Map<string, number> {
@@ -160,7 +150,9 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
     const useMb = shard.useBytes / MB, growthMb = shard.growthBytesPerDay / MB;
     const base = Math.max(1, Math.ceil(useMb)), need = Math.max(base, Math.ceil(useMb + growthMb * SPLIT_HORIZON_DAYS * activity));
     const retentionDays = Math.max(Math.round(floorDays + (ceilingDays - floorDays) * activity), floors.authored);
-    const toolRetentionDays = Math.min(retentionDays, Math.max(CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, floors.tool));
+    const toolRetentionDays = Math.min(retentionDays, Math.max(ADVISOR_TOOL_DAYS, floors.tool));
+    if (retentionDays > MAX_WRITABLE_DAYS)
+      throw new SplitWindowError(`${shard.key} needs ${retentionDays} authored days to keep the rows it holds, above the ${MAX_WRITABLE_DAYS}-day limit; lower candidates.age_days or candidates.shown_grace_days with amem config set, or take the project out with amem project forget`);
     return { key: shard.key, useMb, activity, weight, base, need, retentionDays, toolRetentionDays, cap: 1 };
   });
   const totalNeed = rows.reduce((sum, row) => sum + row.need, 0), totalBase = rows.reduce((sum, row) => sum + row.base, 0);
@@ -240,7 +232,7 @@ export function capacityReport(opts: {
         const file = join(dir, "config.json");
         if (readCaptureConfigFile(file).retentionDays === undefined && readToolRetentionFile(file) === undefined) return false;
         const own = shardWindowDays(dir, base);
-        return own.authored > Math.max(ceilingDays, floors.authored) || own.tool > Math.max(CAPTURE_DEFAULT_TOOL_RETENTION_DAYS, floors.tool);
+        return own.authored > Math.max(ceilingDays, floors.authored) || own.tool > Math.max(ADVISOR_TOOL_DAYS, floors.tool);
       })) excessShards++;
     }
   }
@@ -270,7 +262,7 @@ export function capacityReport(opts: {
   // The cap is the largest the disk share allows, above the current one when there is room (owner decision 2026-10-17, item 2). The windows are the
   // short-term ones: a longer setting is named and proposed down (#1114).
   let capMb = Math.max(1, Math.floor(budgetBytes / MB));
-  let retentionDays = ceilingDays, toolDays = CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  let retentionDays = ceilingDays, toolDays = ADVISOR_TOOL_DAYS;
   const binding: string[] = [];
   const reasons: CapacityReport["proposal"]["reasons"] = { disk: [], performance: [], performanceOnlyCuts: [] };
   // Steady state holds each class for its own window. The tool window is cut first, down to one day; only then does the authored window
@@ -293,12 +285,12 @@ export function capacityReport(opts: {
     binding.push(`authored floor: candidate age plus shown grace is ${floorDays} days, above the ${RETENTION_CEILING_DAYS}-day short-term window, so the floor is the ceiling`);
   reasons.disk.push("disk-share-cap");
   binding.push("disk-share cap: the cap is the largest size the disk-share bound allows");
-  const homeExcess = current.retentionDays > ceilingDays || currentToolRetentionDays > CAPTURE_DEFAULT_TOOL_RETENTION_DAYS;
+  const homeExcess = current.retentionDays > ceilingDays || currentToolRetentionDays > ADVISOR_TOOL_DAYS;
   if (homeExcess || excessShards) {
     const shardText = `${excessShards} shard${excessShards === 1 ? " has its" : "s have their"} own longer windows (amem capacity apply --split)`;
     reasons.disk.push("retention-above-short-term-window");
     binding.push(`retention above short-term window: ${[
-      ...(homeExcess ? [`${current.retentionDays} authored and ${currentToolRetentionDays} tool days exceed ${ceilingDays} and ${CAPTURE_DEFAULT_TOOL_RETENTION_DAYS}`] : []),
+      ...(homeExcess ? [`${current.retentionDays} authored and ${currentToolRetentionDays} tool days exceed ${ceilingDays} and ${ADVISOR_TOOL_DAYS}`] : []),
       ...(excessShards ? [shardText] : [])].join(", ")}`);
   }
   if (metrics.searchRssMB !== null && metrics.searchRssMB > LIVE_MCP_SEARCH_RSS_MB) {
@@ -320,7 +312,7 @@ export function capacityReport(opts: {
   // The split shares the same disk-share budget; what a forgotten shard still holds on disk is not available to the others.
   let split: ShardSplit[] = [], splitRefused: string | undefined;
   try { split = capacitySplit({ budgetBytes: Math.max(0, budgetBytes - forgottenBytes), shards: perShard, now: now(), authoredFloorDays: floorDays }); }
-  catch (error) { if (!(error instanceof SplitBudgetError)) throw error; splitRefused = error.message; }
+  catch (error) { if (!(error instanceof SplitBudgetError || error instanceof SplitWindowError)) throw error; splitRefused = error.message; }
   return {
     at: new Date(now()).toISOString(),
     capture: { shards: shards.length, bytes, rows, rowsPerDay, bytesPerDay },
