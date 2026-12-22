@@ -33,6 +33,7 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 
 ### Fixed
 
+- Kimi 1.5 ingest can resume a step split by the record limit and capture its completed Record once. A step that still cannot fit when read from its start is refused so ingestion can advance. Refs #1144.
 - `amem setup <client>` from the release executable no longer reports hooks as `current` when agent-suite manages the client's MCP entry. It reports that hooks were not checked and prints the npm command to run. `--apply`, including `setup all --apply`, exits non-zero before writing anything. Refs #1138.
 
 ### Compatibility with N-1 (0.65.0)

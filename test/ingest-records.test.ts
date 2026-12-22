@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as spool from "../src/hook-spool.ts";
@@ -256,4 +256,84 @@ test("#369 N1 review: a later call that drains an earlier call's stored Record c
   expect(later.records).toMatchObject({ found: 1, staged: 1, duplicatesSkipped: 0 });
   expect(isHookTranscriptProgress({ offset: 0, records: later.records })).toBe(true);
   expect(f.rows().filter(row => row.event === "Record")).toHaveLength(2);
+});
+
+function kimiBudget(limit: number) {
+  const f = fixture("kimi");
+  mkdirSync(f.base, { recursive: true });
+  writeFileSync(join(f.base, "settings.json"), JSON.stringify({ "ingest.max_records": limit }));
+  return f;
+}
+
+for (const [limit, padding, reread] of [[4096, 4093, 3], [4096, 4092, 0], [3, 0, 3], [4, 2, 3]] as const) {
+  test(`#1144 Kimi step crossing ${limit} records with ${padding} padding rows`, async () => {
+    const f = kimiBudget(limit);
+    f.write(...Array(padding).fill({ type: "padding" }), ...f.message(valid));
+    const first = await f.run(), second = await f.run();
+    expect([first.read, second.read]).toEqual([limit, reread]);
+    expect(first.remaining).toBe(reread > 0);
+    expect(first.skipped + second.skipped).toBe(padding + 4);
+    expect(first.records).toMatchObject({ found: reread ? 0 : 1, staged: reread ? 0 : 1, duplicatesSkipped: 0, refused: {} });
+    expect(second.records).toMatchObject({ found: reread ? 1 : 0, staged: reread ? 1 : 0, duplicatesSkipped: 0, refused: {} });
+    expect((await f.run()).read).toBe(0);
+    expect(f.rows().filter(row => row.event === "Record").map(row => row.excerpt)).toEqual([valid]);
+  }, 20000);
+}
+
+for (const limit of [1, 2]) test(`#1144 a Kimi step larger than ${limit} records cannot stall the cursor`, async () => {
+  const f = kimiBudget(limit);
+  f.write(...f.message(valid));
+  const calls = [];
+  for (let i = 0; i < 5; i++) calls.push(await f.run());
+  expect(calls.map(row => row.read)).toEqual(limit === 1 ? [1, 1, 1, 1, 0] : [2, 2, 1, 0, 0]);
+  expect(calls.reduce((n, row) => n + row.skipped, 0)).toBe(4);
+  expect(calls.reduce((n, row) => n + (row.records?.refused["finality-unavailable"] ?? 0), 0)).toBe(1);
+  expect(calls.at(-1)?.remaining).toBeFalse();
+  expect(f.rows().some(row => row.event === "Record")).toBeFalse();
+});
+
+test("#1144 rotation can spend budget before a step at the second source cursor", async () => {
+  const f = kimiBudget(3);
+  const files = [f.file, join(f.root, "other.jsonl")];
+  const run = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files });
+  for (const file of files) writeFileSync(file, line(f.header));
+  expect((await run()).read).toBe(2);
+  // Explicit sources rotate by hashed path. A completed tour starts again at the lower ID.
+  const id = (file: string) => createHash("sha256").update("kimi\n" + file).digest("hex");
+  files.sort((a, b) => id(a).localeCompare(id(b)));
+  appendFileSync(files[0]!, line({ type: "padding" }));
+  appendFileSync(files[1]!, f.message(valid).map(line).join(""));
+  const first = await run();
+  expect(first.read).toBe(3);
+  expect(first.records).toMatchObject({ staged: 0, refused: { "finality-unavailable": 1 } });
+  appendFileSync(files[0]!, line({ type: "padding" }));
+  const second = await run();
+  expect(second.read).toBe(2);
+  expect(second.records?.staged).toBe(0);
+  expect((await run()).read).toBe(0);
+});
+
+for (const failure of ["interrupted", "mismatch", "private", "incomplete"]) test(`#1144 Kimi reread refuses ${failure}`, async () => {
+  const f = kimiBudget(3), rows = f.message(valid);
+  if (failure === "interrupted") (rows[2] as any).event.finishReason = "interrupted";
+  if (failure === "mismatch") (rows[2] as any).event.uuid = randomUUID();
+  if (failure === "private") Object.assign(rows[1]!, { private: true });
+  if (failure === "incomplete") rows.pop();
+  f.write(...rows);
+  const first = await f.run(), second = await f.run();
+  expect([first.read, second.read]).toEqual([3, failure === "incomplete" ? 0 : 3]);
+  expect(first.records!.found + second.records!.found).toBe(1);
+  expect(f.rows().some(row => row.event === "Record")).toBeFalse();
+});
+
+test("#1144 a pending Kimi message alone keeps its existing cursor and refusal", async () => {
+  const f = kimiBudget(2), id = randomUUID();
+  f.write({ type: "context.append_message", time: Date.parse(at), agentId: "main",
+    message: { id, role: "assistant", content: [{ type: "text", text: valid }] } },
+    { type: "context.append_loop_event", time: Date.parse(at), agentId: "main",
+      event: { type: "step.end", uuid: randomUUID(), messageId: id, finishReason: "end_turn" } });
+  const first = await f.run(), second = await f.run();
+  expect([first.read, second.read]).toEqual([2, 1]);
+  expect(first.records).toMatchObject({ staged: 0, refused: { "finality-unavailable": 1 } });
+  expect(second.records?.staged).toBe(0);
 });
