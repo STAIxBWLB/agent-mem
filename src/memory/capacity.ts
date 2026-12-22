@@ -148,9 +148,9 @@ export function capacitySplit(input: SplitInput): ShardSplit[] {
   const halfLifeDays = input.activityHalfLifeDays ?? ADVISOR_BUILT_INS.activityHalfLifeDays, horizonDays = input.horizonDays ?? ADVISOR_BUILT_INS.horizonDays;
   const activityFloor = input.activityFloor ?? ADVISOR_BUILT_INS.activityFloor;
   for (const [name, days] of [["authored floor", floorDays], ["split floor", splitFloorDays], ["retention ceiling", configuredCeiling], ["activity half-life", halfLifeDays], ["growth horizon", horizonDays]] as const)
-    if (!Number.isFinite(days) || days <= 0) throw new Error(`the ${name} must be a finite number of days above zero`);
-  if (!Number.isFinite(activityFloor) || activityFloor < 0) throw new Error("the activity floor must be a finite number, zero or more");
-  if (splitFloorDays > ceilingDays) throw new Error(`the split floor (${splitFloorDays}) must be at most ${ceilingDays} days, the larger of the retention ceiling and the authored floor`);
+    if (!Number.isFinite(days) || days <= 0) throw new Error(`the ${name} must be a finite number of days above zero; check the capacity settings with amem config show`);
+  if (!Number.isFinite(activityFloor) || activityFloor < 0) throw new Error("the activity floor must be a finite number, zero or more; check capacity.activity_floor with amem config show");
+  if (splitFloorDays > ceilingDays) throw new Error(`the split floor (${splitFloorDays}) must be at most ${ceilingDays} days, the larger of the retention ceiling and the authored floor; lower it with amem config set capacity.split_retention_floor_days`);
   const shards = [...input.shards].sort((a, b) => a.key.localeCompare(b.key));
   if (!shards.length) return [];
   const budgetMb = Math.floor(input.budgetBytes / MB);
