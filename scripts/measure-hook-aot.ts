@@ -434,7 +434,25 @@ export function omissionDiagnostic(event: string, metric: Metric | undefined, st
   return {};
 }
 
-export interface CallResult { sessionStartOmission?: Omission; reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+// CaptureStore also throws plain errors without a code. Never emit messages or arbitrary codes.
+export function snapshotReadError(error: unknown) {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === undefined && error instanceof Error) return "store-uncoded";
+  if (typeof code !== "string") return "other";
+  switch (code.split("_", 2).join("_")) {
+    case "SQLITE_BUSY": return "busy";
+    case "SQLITE_LOCKED": return "locked";
+    case "SQLITE_IOERR": return "io";
+    case "SQLITE_CANTOPEN": return "cantopen";
+    case "SQLITE_READONLY": return "readonly";
+    case "SQLITE_CORRUPT": return "corrupt";
+    case "SQLITE_NOTADB": return "notadb";
+    case "SQLITE_SCHEMA": return "schema";
+    default: return "other";
+  }
+}
+
+export interface CallResult { snapshotReadError?: ReturnType<typeof snapshotReadError>; sessionStartOmission?: Omission; reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
@@ -451,11 +469,12 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
   const metric = readMetrics(f.base).slice(metricsBefore).filter(row => row.kind === "hook").at(-1);
   const pending = spoolAfter.complete ? spoolAfter.active.files + spoolAfter.reserve.files : undefined;
   const homeFiles = homePaths(f.base);
-  let unreadable = false;
-  const written = await captureRows(f).catch(() => { unreadable = true; return []; });
+  let unreadable: ReturnType<typeof snapshotReadError> | undefined;
+  const written = await captureRows(f).catch(error => { unreadable = snapshotReadError(error); return []; });
   const fresh = written.filter(row => !(row.agent === "fixture" && row.event === "PostToolUse" && row.excerpt === "p3 public capture fixture"));
   const ownRow = unreadable ? "unreadable" : fresh.length === written.length - 1 ? ownRowOf(fresh, event, run, "aot") : "missing seed";
   const observed = {
+    ...(unreadable && { snapshotReadError: unreadable } as const),
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
     hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
     ...omissionDiagnostic(event, metric, result.stdout.byteLength),

@@ -116,8 +116,14 @@ function withoutAbandonment(metric: string) {
   return JSON.stringify(JSON.parse(metric).filter(([key]: [string]) => key !== "abandonedChildren"));
 }
 
+function unreadableSeededJit(row: Call, compiled: boolean) {
+  return !compiled && "masked" in row && row.arm === "jit" && row.event !== "SessionStart" &&
+    row.outcome === "unfinished" && row.ownRow === "unreadable" && row.rows.length === 0 &&
+    row.spoolAfter === 0 && abandoned(row.metric);
+}
+
 async function recoverOrRetain(row: Call, fixture: Fixture, compiled: boolean, home?: string): Promise<boolean> {
-  if (abandoned(row.metric) && row.reap && !workersGone(row.reap)) {
+  if (abandoned(row.metric) && row.reap && (unreadableSeededJit(row, compiled) || !workersGone(row.reap))) {
     retainedFixtures.push({ row, fixture, compiled, home });
     return true;
   }
@@ -190,7 +196,8 @@ export async function verifyFallbackCapture(f: Fixture, run: number, home: strin
 
 export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {
   const needsReap = abandoned(row.metric);
-  if (row.event === "SessionStart" || (row.outcome !== "unfinished" || row.spoolAfter !== 1) &&
+  const reread = unreadableSeededJit(row, compiled);
+  if (row.event === "SessionStart" || !reread && (row.outcome !== "unfinished" || row.spoolAfter !== 1) &&
       (!needsReap || row.outcome !== "complete" || row.spoolAfter !== 0)) return;
   const metric = needsReap && row.metric ? withoutAbandonment(row.metric) : row.metric;
   const output = "masked" in row ? row.masked : row;
@@ -205,16 +212,25 @@ export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home
     if (needsReap && (!row.reap || !workersGone(row.reap))) throw new Error("owned worker exit unproved");
     const spool = readHookSpoolStatus(f.base);
     const pending = spool.complete ? spool.active.files + spool.reserve.files : -1;
+    // A late receipt contradicts the empty snapshot. Never replay it to make this check pass.
+    if (reread && pending !== 0) return;
     replayed = (needsReap ? pending : row.spoolAfter) === 1;
     if (replayed) rows = await replayQueued(f, expected, label, row.wallMs, home, notices);
     else {
-      rows = (await captureRows(f)).map(comparableRow).sort();
+      const written = await captureRows(f);
+      if (reread) {
+        const ids = written.map(item => item.id);
+        if (!ids.every(id => typeof id === "number" && Number.isSafeInteger(id) && id > 0) ||
+            new Set(ids).size !== ids.length || !written.some(item => item.event === row.event &&
+              item.session === captureSessionKey(`aot-${row.event}-${row.run}`) && comparableRow(item) === expectedCapture(row))) return;
+      }
+      rows = written.map(comparableRow).sort();
       requireRecoveredRows(rows, expected, pending);
       deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] });
     }
   }
   catch (error) {
-    log("queued-recovery-failed", { label, error: String(error) });
+    log("queued-recovery-failed", { label, error: reread ? "final-capture-unverified" : String(error) });
     return;
   }
   const fields = { rows, home: homePaths(f.base), descriptor: descriptorFixture(f.base), outcome: "complete" as const, ownRow: "exactly-one", spoolAfter: 0 };
