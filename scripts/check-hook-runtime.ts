@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { buildCaptureBriefCache } from "../src/brief-capture.ts";
 import { captureBriefNeedsRefresh } from "../src/brief-cache.ts";
 import { drainHookCaptures, readHookSpoolStatus } from "../src/hook-spool.ts";
+import { captureSessionKey } from "../src/memory/capture-input.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
 import { resolveHookRuntime, supportedRuntime } from "../src/hook-runtime.ts";
 import { processSignature, realPath } from "../src/memory/platform.ts";
@@ -73,7 +74,7 @@ function pendingPaths(left: string[] | undefined, right: string[] | undefined): 
     right.every(p => left.includes(p) || created.has(p));
 }
 
-function expectedCapture(row: Call) {
+function expectedCapture(row: Pick<Call, "event" | "run"> & { cache?: unknown }) {
   const message = ("cache" in row ? "call " : "aot ") + row.run;
   const excerpt = row.event === "UserPromptSubmit" ? message : `echo ${row.run}\n${message}`;
   return comparableRow({ project: "project@<hex8>", paths: [], agent: "claude", event: row.event, excerpt, tool: "Bash", status: "ok" });
@@ -130,7 +131,7 @@ function cleanMetric(metric: string | undefined) {
   return !!metric && metric !== "none" && !metric.includes('"abandonedChildren"') && !metric.includes('"captureDrops"');
 }
 
-export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!, notices = warnings) {
+export async function replayQueued(f: Fixture, expected: string[], label: string, wallMs: number, home = f.env.HOME!, notices = warnings, preToolRun?: number) {
   const pending = readHookSpoolStatus(f.base);
   strictEqual(pending.complete && pending.active.files + pending.reserve.files, 1, "Expected one publication to recover: " + label);
   // Use the ordinary worker drain, which can reclaim the timed worker's owned spool name.
@@ -142,6 +143,11 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   try {
     let committed = false;
     drained = await drainHookCaptures({ base, project, cwd }, (input, _receipt, appendOptions) => {
+      if (preToolRun !== undefined) {
+        strictEqual(input.event, "PreToolUse");
+        strictEqual(input.session, captureSessionKey("aot-PreToolUse-" + preToolRun));
+        strictEqual(input.excerpt, "echo " + preToolRun + "\naot " + preToolRun);
+      }
       const appended = store.append(input, appendOptions);
       committed ||= "id" in appended;
       return appended;
@@ -152,6 +158,10 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     store.close();
   }
+  if (preToolRun !== undefined) {
+    strictEqual(drained.blocked, 0);
+    strictEqual(drained.captured.length, 1);
+  }
   const rows = (await captureRows(f)).map(comparableRow).sort();
   const spool = readHookSpoolStatus(f.base);
   const remaining = spool.complete ? spool.active.files + spool.reserve.files : -1;
@@ -160,6 +170,22 @@ export async function replayQueued(f: Fixture, expected: string[], label: string
   deepStrictEqual(captureRowsInFixture(f.base), { rows: rows.length, unreadable: [] }, "Recovery left additional or unreadable capture rows");
   notices.push(`${label}: 1 queued capture recovered exactly once after a ${wallMs.toFixed(2)} ms call`);
   return rows;
+}
+
+/** The commit and the receipt unlink are separate operations. Count logical rows only after the ordinary drain. */
+export async function verifyFallbackCapture(f: Fixture, run: number, home: string, wallMs: number) {
+  const expected = [seedRow, expectedCapture({ event: "PreToolUse", run })];
+  const spool = readHookSpoolStatus(f.base);
+  ok(spool.complete);
+  const pending = spool.active.files + spool.reserve.files;
+  ok(pending <= 1);
+  if (pending) await replayQueued(f, expected, "JIT fallback", wallMs, home, [], run);
+  const rows = await captureRows(f), final = readHookSpoolStatus(f.base);
+  ok(final.complete);
+  requireRecoveredRows(rows.map(comparableRow), expected, final.active.files + final.reserve.files);
+  strictEqual(new Set(rows.map(row => row.id)).size, 2);
+  strictEqual(rows.find(row => row.event === "PreToolUse")?.session, captureSessionKey("aot-PreToolUse-" + run));
+  deepStrictEqual(captureRowsInFixture(f.base), { rows: 2, unreadable: [] });
 }
 
 export async function recoverCall(row: Call, f: Fixture, compiled: boolean, home?: string, notices = warnings) {

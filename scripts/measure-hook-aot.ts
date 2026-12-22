@@ -715,7 +715,12 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
     const seedRows = recovered.filter(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture").length;
     const followupsOnce = seedRows === 1 && recovered.length === 6 + recoveryCalls && expectedFollowups.every(excerpt =>
       recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
-    if (!followupsOnce) throw new Error("The deadline recovery calls must also save their own captures exactly once");
+    if (!followupsOnce) {
+      console.error(JSON.stringify({ kind: "deadline-recovery-failure", event, recoveryCalls, seedRows,
+        rows: recovered.length, inventory, pending: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files,
+        followups: expectedFollowups.map(excerpt => recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length) }));
+      throw new Error("The deadline recovery calls must also save their own captures exactly once");
+    }
     const timing = reapTiming(metric);
     return { arm: arm.name, event, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped,
       workerPattern: pattern, ...(command ? { command } : {}), selection, survivorsAfterExit, ...(timing ? { timing } : {}), metric,
