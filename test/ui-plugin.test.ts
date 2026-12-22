@@ -2,6 +2,7 @@
 // `for await` over a Bun stream elsewhere in this program stops type-checking.
 /// <reference lib="dom.asynciterable" />
 import { afterAll, afterEach, expect, spyOn, test } from "bun:test";
+import * as capacityModule from "../src/memory/capacity.ts";
 import * as gcModule from "../src/memory/gc.ts";
 import * as fs from "node:fs";
 import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -738,6 +739,38 @@ test("confirmed capacity apply and project forget write exactly what the preview
   expect((await provider.snapshot({ after: 0, panel: "review" })).projects).toEqual([]);
 });
 
+test("#1114 AC4: console capacity apply previews both windows, goes stale when only the tool window changes, and writes both", async () => {
+  const f = fixture(), provider = await open(f.family), file = join(f.base, "capture-config.json");
+  type Preview = { fingerprint: string; preview: string[] };
+  writeFileSync(file, JSON.stringify({ cap_mb: 512, retention_days: 60, tool_retention_days: 30 }));
+  const first = await provider.action({ action: "capacity_apply" }) as unknown as Preview;
+  expect(first.preview).toContain("retention_days: 60 -> 45"); expect(first.preview).toContain("tool_retention_days: 30 -> 14");
+  const moved = JSON.stringify({ cap_mb: 512, retention_days: 60, tool_retention_days: 29 });
+  writeFileSync(file, moved);
+  const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as Preview & { ok: boolean };
+  expect(stale.ok).toBe(false); expect(readFileSync(file, "utf8")).toBe(moved);
+  let applied: unknown;
+  // The cap follows live free disk, so a preview can go stale between two calls.
+  for (let attempt = 0, token = stale.fingerprint; attempt < 5; attempt++) {
+    const result = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: token }) as unknown as Preview & { ok: boolean };
+    applied = result; if (result.ok) break; token = result.fingerprint;
+  }
+  expect(applied).toMatchObject({ ok: true });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ retention_days: 45, tool_retention_days: 14 });
+});
+
+test("#1114 AC4: console capacity apply shows an inherited tool window and goes stale when only that changes", async () => {
+  const f = fixture(), provider = await open(f.family), settings = join(f.base, "settings.json"), file = join(f.base, "capture-config.json");
+  type Preview = { ok: boolean; fingerprint: string; preview: string[] };
+  writeFileSync(settings, JSON.stringify({ "capture.tool_retention_days": 7 }));
+  const first = await provider.action({ action: "capacity_apply" }) as unknown as Preview;
+  expect(first.preview).toContain("tool_retention_days: 7 (inherited) -> 14");
+  writeFileSync(settings, JSON.stringify({ "capture.tool_retention_days": 10 }));
+  const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as Preview;
+  expect(stale.ok).toBe(false); expect(stale.preview).toContain("tool_retention_days: 10 (inherited) -> 14");
+  expect(existsSync(file)).toBe(false);
+});
+
 test("console search returns exactly the amem_search set for the same query", async () => {
   const f = fixture(), provider = await open(f.family);
   const mcp = createMemoryMcp({ cwd: f.base, base: f.base, project: f.project });
@@ -1052,3 +1085,35 @@ test("#1104: a confirmed console gc whose remainder count failed is not ok and k
     expect(result.error).toContain("amem gc --confirm");
   } finally { spy.mockRestore(); }
 });
+
+for (const bound of ["authored lower", "authored upper", "tool lower", "tool upper"]) {
+  test(`#1114 console capacity confirm rechecks ${bound}`, async () => {
+    const f = fixture(), provider = await open(f.family), file = join(f.base, "capture-config.json");
+    const original = JSON.stringify({ cap_mb: 50, retention_days: 70, tool_retention_days: 30 });
+    writeFileSync(file, original);
+    const store = new CaptureStore({ memoryDir: f.base, project: f.project });
+    try { store.append({ project: f.project, agent: "kimi", event: "PostToolUse", excerpt: "recent tool" }); }
+    finally { store.close(); }
+    const report = capacityModule.capacityReport;
+    let tight = bound === "tool lower";
+    const readings = spyOn(capacityModule, "capacityReport").mockImplementation(opts => report({
+      ...opts, inject: { disk: { freeBytes: tight ? 0 : 40_000_000, totalBytes: 40_000_000 }, metrics: [], memoryPressure: null },
+    }));
+    const setFloor = (high: boolean) => writeFileSync(join(f.base, "settings.json"),
+      JSON.stringify(high ? { "candidates.age_days": 60, "capture.retention_days": 67 } : {}));
+    try {
+      setFloor(bound === "authored upper");
+      const first = await provider.action({ action: "capacity_apply" }) as unknown as { fingerprint: string; preview: string[] };
+      const authored = bound.startsWith("authored");
+      const targets: [string, string] = authored ? ["retention_days: 70 -> 45", "retention_days: 70 -> 67"]
+        : ["tool_retention_days: 30 -> 1", "tool_retention_days: 30 -> 14"];
+      const lower = bound.endsWith("lower");
+      expect(first.preview).toContain(targets[lower ? 0 : 1]);
+      if (authored) setFloor(lower); else tight = !tight;
+      const stale = await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: first.fingerprint }) as unknown as { ok: boolean; preview: string[] };
+      expect(stale.ok).toBe(false);
+      expect(stale.preview).toContain(targets[lower ? 1 : 0]);
+      expect(readFileSync(file, "utf8")).toBe(original);
+    } finally { readings.mockRestore(); }
+  });
+}

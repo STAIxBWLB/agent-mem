@@ -6,6 +6,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 
 ### Added
 
+- When SessionStart returns no context, the local hook metric now records a content-free reason in `sessionStartOmission`, even when recap display is off. Refs #1146.
 - Count a verified running agent-suite executable at its paired package version during `amem formats raise`. Standalone executables still block the raise. Refs #1138.
 
 - Verify the release executable with its paired npm package on macOS arm64 and Linux x64 before attaching either archive. Refs #1138.
@@ -27,6 +28,8 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 ### Changed
 
 - Candidate admission now accepts `candidates.retention_count` from 1 to 500. Older writers can discard unseen candidates above 500. Lowering the limit keeps existing unseen candidates available for review. Refs #1129.
+- `amem capacity` proposes the short-term capture windows, at most 14 days for tool events and 45 for authored rows, instead of up to 365 days. A candidate age plus shown grace above 45 days becomes the authored limit. Longer current windows are reported, and nothing changes until you confirm. JSON adds `currentToolRetentionDays`, `toolRetentionDays` on the proposal and each split row, and the reason `retention-above-short-term-window`. `projected.days` is now the proposed tool window. Refs #1114.
+- `amem capacity apply`, its `--split` form and the console write the cap and both windows together. Without `--tool-retention-days`, the home command writes the proposed tool window instead of keeping the stored one. An authored window below the candidate age plus shown grace is refused, and so is a split preview saved by an older amem. Refs #1114.
 
 ### Fixed
 

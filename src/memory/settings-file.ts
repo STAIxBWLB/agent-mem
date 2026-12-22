@@ -207,6 +207,9 @@ export function authoredFloorDays(settings: CaptureSettings): number {
   return (settings.candidateAgeDays ?? CANDIDATE_AGE_MS / DAY) + (settings.shownGraceDays ?? CANDIDATE_SHOWN_GRACE_MS / DAY);
 }
 
+/** The authored floor for a caller that acts on it (the capacity advisor and its writers): an invalid settings file throws here (#1129 R3). */
+export const strictAuthoredFloorDays = (base: string): number => authoredFloorDays(captureSettingsFrom(readSettingValues(base)));
+
 /**
  * Built-ins the relations need, as literals so this hook-path module stays dependency-free (#809 ruling). settings.test.ts
  * (capture-windows.test.ts) checks each against the registry default, so a changed constant fails a test instead of drifting.
@@ -214,7 +217,6 @@ export function authoredFloorDays(settings: CaptureSettings): number {
 export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
   "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
   "candidates.due_days": CANDIDATE_DUE_MS / DAY,
-  "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
   "recall.default_limit": 20,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
@@ -242,7 +244,8 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
   const floor = v("candidates.age_days") + v("candidates.shown_grace_days");
   if (named("capture.retention_days", "candidates.age_days", "candidates.shown_grace_days") && v("capture.retention_days") < floor)
     fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
-  if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
+  // Judged only when the file sets both: a file with one of them stays valid when the other's built-in changes (#1114).
+  if (values.has("capacity.retention_ceiling_days") && values.has("capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
     fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
   if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
     fail(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);

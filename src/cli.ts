@@ -86,6 +86,7 @@ import { appendGitattributes, appendRepoLine, boundRepoRoot, planGitattributes, 
 import type { Visibility } from "./memory/sync.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { applySplit, previewSplit } from "./memory/capacity-split.ts";
+import { strictAuthoredFloorDays } from "./memory/settings-file.ts";
 import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
@@ -2034,15 +2035,15 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const file = join(memoryHome(), "capture-config.json");
     const currentTool = readToolRetentionFile(file);
     const tool = options["--tool-retention-days"];
-    const target: CaptureConfig & { toolRetentionDays?: number } = {
-      ...(tool === undefined ? {} : { toolRetentionDays: Number(tool) }),
+    const retentionDays = options["--retention-days"] ? Number(options["--retention-days"]) : report.proposal.retentionDays;
+    // #1114: both windows are previewed and written together; without the flag the tool window is the proposal, never longer than the authored one.
+    const target = {
       capMb: options["--cap-mb"] ? Number(options["--cap-mb"]) : report.proposal.capMb,
-      retentionDays: options["--retention-days"] ? Number(options["--retention-days"]) : report.proposal.retentionDays,
+      retentionDays,
+      toolRetentionDays: tool === undefined ? Math.min(report.proposal.toolRetentionDays, retentionDays) : Number(tool),
     };
     const { loadSettings, validateCaptureUpdate } = await import("./memory/settings.ts");
-    validateCaptureUpdate(loadSettings(memoryHome()), undefined, {
-      ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }), ...target,
-    });
+    validateCaptureUpdate(loadSettings(memoryHome()), undefined, target);
     const current = { ...readCaptureConfigFile(file), ...(currentTool === undefined ? {} : { toolRetentionDays: currentTool }) };
     const preview = administrative({ file, current, target, reason: report.proposal.reason });
     const previewFile = join(memoryHome(), "capture-config.preview.json");
@@ -2059,7 +2060,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       || approved.target?.toolRetentionDays !== target.toolRetentionDays) {
       throw new Error("capacity preview changed; re-run without --confirm");
     }
-    const written = writeCaptureWindowsFile(file, target, { capMb: target.capMb });
+    const written = writeCaptureWindowsFile(file, target, { capMb: target.capMb, floorDays: strictAuthoredFloorDays(memoryHome()) });
     rmSync(previewFile, { force: true });
     const result = { preview, written: { cap_mb: written.capMb, retention_days: written.retentionDays,
       ...(written.toolRetentionDays === undefined ? {} : { tool_retention_days: written.toolRetentionDays }) } };

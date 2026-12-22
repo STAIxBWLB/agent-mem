@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, statSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { loadAmemConfig } from "./config.ts";
 import { realPath } from "./platform.ts";
-import { authoredFloorDays, captureSetting, readCaptureSettings, type CaptureSettings } from "./settings-file.ts";
+import { authoredFloorDays, captureSetting, readCaptureSettings, strictAuthoredFloorDays, type CaptureSettings } from "./settings-file.ts";
 
 /**
  * #1104: capture is short-term memory with two age windows. Tool and other hook events age out on the tool window; authored
@@ -40,12 +40,6 @@ export function readToolRetentionFile(path: string): number | undefined {
   } catch { return undefined; }
 }
 
-/** Merge the tool window into one config file, keeping every other key, in one atomic replacement. */
-export function writeToolRetentionFile(path: string, days: number): void {
-  if (!Number.isFinite(days) || days <= 0) throw new Error("capture.tool_retention_days must be a positive number; amem capacity apply proposes valid windows");
-  replaceAtomically(path, { ...rawConfig(path), tool_retention_days: days });
-}
-
 function replaceAtomically(requested: string, value: Record<string, unknown>): void {
   mkdirSync(join(requested, ".."), { recursive: true, mode: 0o700 });
   // A symlinked config file is written through to its target, so the rename never replaces the link itself (#1104).
@@ -71,9 +65,12 @@ function rawConfig(path: string): Record<string, unknown> {
  * reads an intermediate state. AC4: `tool_retention_days` stays exactly as found unless the caller names it: a write never
  * drops the key and never adds it to a file without it, so a `retention_days`-only file keeps its single window. A file with
  * neither window key gains none from a cap-only write, so the built-in windows keep applying to it.
+ * #1114: a write that names a window never publishes a two-window file with `retention_days` below the authored floor, because an
+ * older amem reads only that key and would evict quoted rows. `floorDays` is the caller's effective floor; without it the floor
+ * comes from the memory home the file belongs to, and a window change to a file outside a known home is refused.
  */
 export function writeCaptureWindowsFile(path: string, config: { capMb?: number; retentionDays?: number; toolRetentionDays?: number },
-  defaults: { capMb: number }): { capMb?: number; retentionDays?: number; toolRetentionDays?: number } {
+  defaults: { capMb: number; floorDays?: number; inheritedRetentionDays?: number }): { capMb?: number; retentionDays?: number; toolRetentionDays?: number } {
   const bad = (value: number | undefined) => value !== undefined && (!Number.isFinite(value) || value <= 0);
   if (bad(config.capMb)) throw new Error("capture.cap_mb must be a positive number; amem capacity apply proposes valid windows");
   if (bad(config.retentionDays)) throw new Error("capture.retention_days must be a positive number; amem capacity apply proposes valid windows");
@@ -81,9 +78,34 @@ export function writeCaptureWindowsFile(path: string, config: { capMb?: number; 
   const raw = rawConfig(path), next: Record<string, unknown> = { ...raw, cap_mb: config.capMb ?? positive(raw.cap_mb) ?? defaults.capMb };
   if (config.retentionDays !== undefined) next.retention_days = config.retentionDays;
   if (config.toolRetentionDays !== undefined) next.tool_retention_days = config.toolRetentionDays;
+  if (config.retentionDays !== undefined || config.toolRetentionDays !== undefined)
+    assertAuthoredFloor(path, next, defaults.inheritedRetentionDays, defaults.floorDays);
   replaceAtomically(path, next);
   const capMb = positive(next.cap_mb), retentionDays = positive(next.retention_days), toolRetentionDays = toolDays(next.tool_retention_days);
   return { ...(capMb === undefined ? {} : { capMb }), ...(retentionDays === undefined ? {} : { retentionDays }), ...(toolRetentionDays === undefined ? {} : { toolRetentionDays }) };
+}
+
+/** The memory home a capture config file belongs to: `<home>/capture-config.json` or `<home>/projects/<key>/machine/<id>/config.json`. */
+function configHome(path: string): string | undefined {
+  if (basename(path) === "capture-config.json") return dirname(path);
+  const machine = dirname(dirname(path)), projects = dirname(dirname(machine));
+  return basename(path) === "config.json" && basename(machine) === "machine" && basename(projects) === "projects" ? dirname(projects) : undefined;
+}
+
+/**
+ * The write-time authored floor (#1114). A single-window file passes. A file left with only `tool_retention_days` inherits its
+ * authored window, which an older amem may read differently: a known inherited window at or above the floor is written out as
+ * `retention_days`; a shorter or unknown one is refused.
+ */
+function assertAuthoredFloor(path: string, next: Record<string, unknown>, inherited: number | undefined, callerFloor: number | undefined): void {
+  if (toolDays(next.tool_retention_days) === undefined) return;
+  const home = callerFloor === undefined ? configHome(path) : undefined;
+  const floorDays = callerFloor ?? (home === undefined ? undefined : strictAuthoredFloorDays(home));
+  if (floorDays === undefined) throw new Error(`the authored floor for ${path} is unknown because it is not a memory home's capture config; run amem capacity apply to preview valid windows`);
+  const own = positive(next.retention_days), authored = own ?? inherited;
+  if (authored === undefined || !(authored >= floorDays))
+    throw new Error(`capture.retention_days (${authored ?? "not set"}) in ${path} would be below the ${floorDays}-day authored floor (candidate age plus shown grace); run amem capacity apply to preview valid windows`);
+  if (own === undefined) next.retention_days = authored;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CaptureStore } from "../src/memory/capture.ts";
@@ -75,12 +75,13 @@ test("property: whenever the total use fits the budget, every cap is at least it
   expect(middle).toBeGreaterThan(100);                                            // the property really exercised the fits-by-use region
 });
 
-test("retention never drops below a shard's idle time plus a month: a shard idle for a year keeps its rows, with no project emptied by gc", () => {
+test("retention never drops below a shard's idle time plus the authored floor: a shard idle for a year keeps its rows, with no project emptied by gc", () => {
   for (const idle of [0, 10, 31, 60, 120, 200, 365, 500]) {
     const row = split([shard("quiet", 20, 0, idle), shard("busy", 20, 1, 0)], 1000).find(r => r.key === "quiet")!;
-    expect(row.retentionDays).toBeGreaterThanOrEqual(idle + 30);                  // every row it holds is younger than its retention
+    expect(row.retentionDays).toBeGreaterThanOrEqual(idle + 37);                  // every row it holds is younger than its retention
+    expect(row.toolRetentionDays).toBe(idle + 14);                                // #1114: tool rows too
   }
-  expect(split([shard("never", 20, 0, null)], 1000)[0]!.retentionDays).toBeGreaterThanOrEqual(30);
+  expect(split([shard("never", 20, 0, null)], 1000)[0]!.retentionDays).toBe(37);
 });
 
 test("with room to spare the split gives every shard at least what it uses and grows the growing ones, bounded by the budget", () => {
@@ -89,11 +90,11 @@ test("with room to spare the split gives every shard at least what it uses and g
   expect(rows.find(row => row.key === "a")!.capMb).toBeGreaterThan(rows.find(row => row.key === "b")!.capMb);
 });
 
-test("retention follows activity: a cold shard keeps a shorter window, an active one a longer one, within bounds", () => {
+test("#1114: an active shard gets the 45-day ceiling and a quiet one only its idle floor, never below 37 days", () => {
   const rows = split([shard("active", 50, 3, 0), shard("cold", 50, 0, 200)], 1000);
   const active = rows.find(row => row.key === "active")!, cold = rows.find(row => row.key === "cold")!;
-  expect(active.retentionDays).toBeGreaterThan(cold.retentionDays);
-  for (const row of rows) { expect(row.retentionDays).toBeGreaterThanOrEqual(30); expect(row.retentionDays).toBeLessThanOrEqual(365); }
+  expect(active).toMatchObject({ retentionDays: 45, toolRetentionDays: 14 });
+  expect(cold).toMatchObject({ retentionDays: 237, toolRetentionDays: 214 });
 });
 
 test("the split is deterministic and independent of input order, and an empty or all-zero input is well defined", () => {
@@ -151,7 +152,7 @@ test("the split reads capture only: it names no curated, goal or work-list quant
   const dir = home();
   seed(dir, "github.com/o/a", 5, new Date(NOW - DAY).toISOString());
   const report = capacityReport({ home: dir, now: () => NOW, ...readings });
-  for (const row of report.split) expect(Object.keys(row).sort()).toEqual(["capMb", "key", "reason", "retentionDays"]);
+  for (const row of report.split) expect(Object.keys(row).sort()).toEqual(["capMb", "key", "reason", "retentionDays", "toolRetentionDays"]);
 });
 
 // ---- the activity weight itself, pinned (a rule that only shows in the tight and the surplus case) ----
@@ -204,4 +205,27 @@ test("capacityReport names the refusal instead of a split, and a tiny disk share
   seed(dir, "github.com/o/a", 2, "2026-10-20T00:00:00.000Z"); seed(dir, "github.com/o/b", 2, "2026-10-21T00:00:00.000Z");
   const report = capacityReport({ memoryDir: join(dir, "memory"), diskShare: 0.000001, now: () => NOW, inject: { disk: { freeBytes: 500 * 1024 * MB, totalBytes: 1024 * 1024 * MB }, memoryPressure: null, metrics: [] } });
   expect(report.split).toEqual([]); expect(report.splitRefused).toMatch(/fewer than the 2 shards/);
+});
+
+test("#1114: a floor of 67 days moves every split window with it, so no target is below the floor", () => {
+  const shards = [shard("active", 5, 0, 0), shard("quiet", 5, 0, 20), shard("never", 5, 0, null)];
+  const rows = Object.fromEntries(capacitySplit({ budgetBytes: 1000 * MB, shards, now: NOW, authoredFloorDays: 67 }).map(row => [row.key, row]));
+  expect(rows.active).toMatchObject({ retentionDays: 67, toolRetentionDays: 14 });
+  expect(rows.quiet).toMatchObject({ retentionDays: 87, toolRetentionDays: 34 });
+  expect(rows.never).toMatchObject({ retentionDays: 67, toolRetentionDays: 14 });
+});
+
+test("#1114: with an authored floor under 14 days a quiet shard still keeps idle time plus 14 tool days", () => {
+  const [row] = capacitySplit({ budgetBytes: 100 * MB, shards: [shard("quiet", 5, 0, 100)], now: NOW, authoredFloorDays: 9 });
+  expect(row).toMatchObject({ retentionDays: 114, toolRetentionDays: 114 });
+});
+
+test("#1114: when a quiet shard needs more than the 3650-day limit, the report refuses the split and says what to change", () => {
+  const dir = home(), base = join(dir, "memory");
+  seed(dir, "github.com/o/a", 1, new Date(NOW - 60_000).toISOString());
+  writeFileSync(join(base, "settings.json"), JSON.stringify({ "candidates.age_days": 3643, "candidates.shown_grace_days": 7, "capture.retention_days": 3650 }));
+  const report = capacityReport({ memoryDir: base, now: () => NOW, ...readings });
+  expect(report.split).toEqual([]);
+  expect(report.splitRefused).toMatch(/github.com\/o\/a needs 3651 authored days.*3650-day limit.*amem config set.*amem project forget/);
+  expect(report.proposal.retentionDays).toBe(3650);
 });

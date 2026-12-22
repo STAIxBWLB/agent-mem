@@ -118,13 +118,16 @@ console.log(JSON.stringify(results));
   for (const result of results) {
     if (result.name === "amem_capacity") {
       const report = JSON.parse(result.current);
-      const { reasons, ...legacyProposal } = report.proposal;
+      const { reasons, toolRetentionDays, ...legacyProposal } = report.proposal;
+      expect(toolRetentionDays).toBe(14); expect(report.currentToolRetentionDays).toBe(14); delete report.currentToolRetentionDays; // #1114 fields
       expect(reasons).toEqual({ disk: ["retention-ceiling", "disk-share-cap"], performance: [], performanceOnlyCuts: [] });
       // MCP no longer creates an empty capture shard just to read capacity. Keep the rest of the released output pinned.
       const expected = JSON.parse(golden[result.name]!);
       expected.capture.shards = 0;
       expected.split = [];
       expected.current.retentionDays = 45; // #1104: the built-in authored window
+      // #1114: the short-term ceiling, and a projection over the proposed tool window.
+      expected.proposal.retentionDays = 45; expected.proposal.reason = expected.proposal.reason.replace("365 days", "45 days"); expected.projected.days = 14;
       expect(JSON.stringify({ ...report, proposal: legacyProposal }), result.name).toBe(JSON.stringify(expected));
     } else expect(result.current, result.name).toBe(golden[result.name]!);
   }

@@ -472,14 +472,14 @@ test("ingest JSON keeps exact indented bytes and agent capture entry remains all
 }, 30_000);
 
 test("capacity apply CLI has readable two-step plans and indented JSON", async () => {
-  const h = home(), args = ["capacity", "apply", "--cap-mb", "64", "--retention-days", "7"];
+  const h = home(), args = ["capacity", "apply", "--cap-mb", "64", "--retention-days", "40"];
   const human = await readableCommand(h, args);
-  expect(human).toStartWith(" amem Capacity apply\n"); expect(human).toContain("amem capacity apply --cap-mb 64 --retention-days 7 --confirm"); expect(human).not.toMatch(ANSI);
+  expect(human).toStartWith(" amem Capacity apply\n"); expect(human).toContain("amem capacity apply --cap-mb 64 --retention-days 40 --confirm"); expect(human).not.toMatch(ANSI);
   expect(await readableCommand(h, args, true)).toMatch(ANSI);
   const json = await readableCommand(h, [...args, "--json"], true), preview = JSON.parse(readFileSync(join(h.memory, "capture-config.preview.json"), "utf8"));
   expect(json).toBe(JSON.stringify({ preview, confirm: "re-run with --confirm to write" }, null, 2));
   const written = await readableCommand(h, [...args, "--confirm", "--json"], true), result = JSON.parse(written);
-  expect(written).toBe(JSON.stringify({ preview: result.preview, written: { cap_mb: 64, retention_days: 7 } }, null, 2)); expect(written).not.toMatch(ANSI);
+  expect(written).toBe(JSON.stringify({ preview: result.preview, written: { cap_mb: 64, retention_days: 40, tool_retention_days: 14 } }, null, 2)); expect(written).not.toMatch(ANSI);
 }, 30_000);
 
 test("generation/prune CLI keeps sealed JSON artifacts and a readable apply receipt", async () => {
