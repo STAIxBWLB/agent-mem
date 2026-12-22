@@ -71,7 +71,7 @@ function sources(dir: string, out: string[] = []): string[] {
 }
 // settings-file.ts is the hook-path reader for the capture keys (#1129 T5); re-export lines are not reads.
 const resolverFiles = new Set(["memory/settings-registry.ts", "memory/settings.ts", "memory/settings-file.ts", "memory/goal-lease-settings.ts"]);
-// `setting("key", CONSTANT)` is a resolver read (settings-file.ts, lazy-module.ts); the pairing test below checks each one.
+// `setting("key", CONSTANT)` is a resolver read (settings-file.ts, hook-settings.ts); the pairing test below checks each one.
 const settingCalls = /\b(?:setting|hookSettings\(base\))\("([a-z_.]+)", ([A-Z_]+)\)/g;
 // A plain named import is not a read either; its uses are what count. A renaming import still counts, so an alias cannot hide one.
 const imports = /^import \{(?![^}]* as )[^}]*\} from "[^"]+";$/gm;

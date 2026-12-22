@@ -23,7 +23,7 @@ import { memoryHome } from "./home.ts";
 import { machineId, type Machine } from "./machine.ts";
 import { assertProjectActive, lifecycleResolver } from "./lifecycle.ts";
 export { machineId, type Machine } from "./machine.ts";
-import { hookSettings } from "./lazy-module.ts";
+import { hookSettings } from "./hook-settings.ts";
 import { machineSettings } from "./settings-file.ts";
 import { rankedScore, rankedScoreDetails, rankingWeights, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";

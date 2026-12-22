@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { StandalonePolicyOptions } from "./memory/policy.ts";
-import { hookSettings } from "./memory/lazy-module.ts";
+import { hookSettings } from "./memory/hook-settings.ts";
 import { shardDir, shardMachineDir } from "./memory/shard.ts";
 import type { WorkListFields, WorkListView } from "./memory/work-lists.ts";
 

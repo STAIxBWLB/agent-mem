@@ -269,7 +269,7 @@ export function readSettingValues(base: string): Map<string, number> {
  */
 export type SettingReader = (key: string, builtIn: number) => number;
 export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
-/** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (lazy-module.ts). */
+/** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (hook-settings.ts). */
 export function machineSettings(base: string): SettingReader {
   const values = readSettingValues(base);
   return (key, builtIn) => values.get(key) ?? builtIn;

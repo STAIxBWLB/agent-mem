@@ -6,7 +6,7 @@ import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { readBriefCache } from "./brief-cache.ts";
 import { isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
 import { SESSION_BRIEF_PAGES, SESSION_BRIEF_TOKENS } from "./brief-result.ts";
-import { hookSettings } from "./memory/lazy-module.ts";
+import { hookSettings } from "./memory/hook-settings.ts";
 import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-curated.ts";
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";

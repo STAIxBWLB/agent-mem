@@ -4,7 +4,7 @@ import { parseRecordLines } from "./hook-record.ts";
 import { resolveAlias } from "./memory/aliases.ts";
 import { readCaptureSessionSnapshot } from "./memory/capture-export.ts";
 import { configuredPolicyOptions, loadAmemConfig, policyVersionReader, repoConfigRoot } from "./memory/config.ts";
-import { hookSettings } from "./memory/lazy-module.ts";
+import { hookSettings } from "./memory/hook-settings.ts";
 import { projectState } from "./memory/lifecycle.ts";
 import { createStandalonePolicy } from "./memory/policy.ts";
 import { stripPrivateDeep } from "./memory/private-spans.ts";

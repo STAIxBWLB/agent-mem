@@ -5,7 +5,7 @@ import { displayText } from "./brief-capture.ts";
 import { BRIEF_CACHE_BYTES, writeBriefCache, type BriefCacheRow } from "./brief-cache.ts";
 import { PREFERENCE_SLOT } from "./memory/preference-brief.ts";
 import { SESSION_BRIEF_PAGES } from "./brief-result.ts";
-import { hookSettings } from "./memory/lazy-module.ts";
+import { hookSettings } from "./memory/hook-settings.ts";
 import { taskGroupKey } from "./memory/task-group.ts";
 
 // The longest serialized Date.parse result (or null) fits this reservation.
