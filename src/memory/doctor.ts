@@ -23,7 +23,7 @@ import { isRecapTelemetry } from "./recap-telemetry.ts";
 import { walkShards } from "./catalog.ts";
 import { countEmptyShards } from "./empty-shards.ts";
 import { SESSION_BRIEF_TOKENS } from "../brief-result.ts";
-import { builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
+import { DOCTOR_SETTINGS, builtInSettings, candidateLifecycle, captureSettingsFrom, readSettingValues, settingsReader, type SettingReader } from "./settings-file.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 import { readSelector } from "./generation.ts";
 import { processLiveness, realPath, withGitTimeout } from "./platform.ts";
@@ -513,8 +513,8 @@ async function briefSection(settings: ReturnType<typeof doctorSettings>, options
   try { configured = loadAmemConfig(options.home, repoConfigRoot(options.cwd)).config.briefBytes; } catch { /* the policy section reports it */ }
   const { setting } = settings, budget = Math.min(DEFAULT_BRIEF_TOKENS, setting("brief.session_tokens", SESSION_BRIEF_TOKENS), configured ?? Number.MAX_SAFE_INTEGER);
   try {
-    const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now, maxTokens: budget,
-      measureOnly: { settings, ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) } });
+    const measureOnly = { [DOCTOR_SETTINGS]: settings, ...(curated ? { curated } : {}), ...(workBase ? { workBase } : {}) };
+    const result = await sessionStartBrief({ cwd: options.cwd, base: options.home, project: options.project, now: () => options.now, maxTokens: budget, measureOnly });
     if (result.context === "") return unavailable("the brief is empty for this project (archived, forgotten or its binding changed)");
     const tight = result.tokens > budget * 0.9;
     return { status: result.partial || tight ? "attention" : "ok", tokens: result.tokens, budget, coverage: result.coverage,

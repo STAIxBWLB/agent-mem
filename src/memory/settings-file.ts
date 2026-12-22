@@ -265,6 +265,10 @@ export function readSettingValues(base: string): Map<string, number> {
  * settings-coverage.test.ts checks that each call pairs a key with that key's registry constant.
  */
 export type SettingReader = (key: string, builtIn: number) => number;
+/** Only doctor carries this snapshot through brief measurement and read-only capture. Keep it off the host API. */
+export const DOCTOR_SETTINGS = Symbol("doctor settings");
+export type DoctorInput = { [DOCTOR_SETTINGS]?: { setting: SettingReader; timing: ReturnType<typeof candidateLifecycle>; capture: CaptureSettings } };
+
 export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
 /** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (hook-settings.ts). */
 export function machineSettings(base: string): SettingReader {

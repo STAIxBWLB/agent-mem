@@ -17,7 +17,7 @@ import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 // The writers below (writeCaptureConfigFile, writeCaptureConfig) are #808 (T4) scope and still name the built-ins.
-import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings } from "./settings-file.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings, DOCTOR_SETTINGS, type DoctorInput } from "./settings-file.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
@@ -131,8 +131,6 @@ export interface CaptureOptions {
   busyTimeoutMs?: number;
   /** Host-only brief view: open existing capture only, without schema/index/replay writes. */
   readOnly?: boolean;
-  /** Doctor measurement only. Writers always read their own settings. */
-  readSettings?: ReturnType<typeof readCaptureSettings>;
   /** Host-only row ceiling for the read-only snapshot; overflow is unavailable, never empty. */
   maxReadRows?: number;
   /** Host-only optional brief: retain the newest maxReadRows ids, with explicit partial coverage. */
@@ -320,7 +318,8 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, this.readOnly ? opts.readSettings : undefined);
+    const snapshot = this.readOnly ? (opts as DoctorInput)[DOCTOR_SETTINGS]?.capture : undefined;
+    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, snapshot);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;
