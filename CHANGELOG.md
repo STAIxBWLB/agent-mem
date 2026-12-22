@@ -29,7 +29,8 @@ These notes add detail to the 0.61.0 and 0.62.0 entries for a host that syncs a 
 
 ### Compatibility with N-1 (0.65.0)
 
-- **Host sync contract.** This release does not change how `amem sync` and `syncMemory` report results compared with 0.65.0. The placement sync behavior under "Upgrade notes for hosts" above shipped in 0.61.0 and 0.62.0. A host that upgrades from a release before 0.62.0 follows those notes. Refs #1147.
+- **Host sync contract.** Compared with 0.65.0, the `syncMemory` signature and result fields are unchanged, and so are the result JSON and exit status of an `amem sync` that runs. The placement sync behavior under "Upgrade notes for hosts" above shipped in 0.61.0 and 0.62.0. A host that upgrades from a release before 0.62.0 follows those notes. Refs #1147.
+- **`amem sync` changes since 0.65.0.** `amem sync`, including `--if-due`, refuses an invalid `settings.json` before it syncs; `amem sync --status` does not read the file. The interval, failure backoff and `--if-due` deadline can be configured, and the defaults are those of 0.65.0. After failures, the text of a `sync --if-due` that is not due now ends with `--force skips the backoff` instead of `the wait doubles up to a day; --force skips it`. Do not match that text. Refs #1129.
 
 ## 0.65.0
 
