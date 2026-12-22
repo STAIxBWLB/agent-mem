@@ -170,6 +170,25 @@ test("#1129 D12: review decide refuses an invalid repository settings file befor
   expect(shownAt()).not.toBeNull();
 });
 
+test("#1163: a refused review decide preview leaves the candidate queue unpruned", async () => {
+  const f = fixture(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
+  cleanup.push(() => { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });
+  expect(Bun.spawnSync(["git", "init", "-q", f.root]).exitCode).toBe(0);
+  const project = (await import("../src/memory/project.ts")).memoryProjectKey(f.root), ctx = { cwd: f.root, env: {}, stdinTTY: false, stdoutTTY: false };
+  const put = (text: string) => f.candidates.put({ project, kind: "memory", text } as CandidateInput, "public"), live = put("live"), decided = put("decided");
+  f.candidates.reject(decided, { project, actor: "person", verdict: "public" });
+  const db = new Database(join(f.candidates.dir, "candidates.db")); cleanup.push(() => db.close());
+  db.run("UPDATE candidates SET at = ? WHERE id = ?", [Date.now() - 90 * 86400_000, decided]);
+  const ids = () => (db.query("SELECT id FROM candidates ORDER BY id").all() as { id: string }[]).map(row => row.id);
+  mkdirSync(join(f.root, ".amem")); const settings = join(f.root, ".amem", "settings.json"); writeFileSync(settings, JSON.stringify({ unknown: 1 }));
+  await expect(runCli(["review", "decide", live, "accept"], ctx)).rejects.toThrow("settings.json");
+  expect(ids()).toEqual([live, decided].sort());
+  // `review list` and `review show` read no repository limits, so they go on as before.
+  expect(await runCli(["review", "list"], ctx)).toContain(live); expect(await runCli(["review", "show", live], ctx)).toContain("live");
+  writeFileSync(settings, "{}"); expect(await runCli(["review", "decide", live, "accept"], ctx)).toContain("preview only");
+  expect(ids()).toEqual([live]); // a preview that goes on still prunes
+});
+
 test("#323 item 4: review decide shows the re-check state from retained capture", async () => {
   const f = fixture(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
   cleanup.push(() => { if (saved === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = saved; });

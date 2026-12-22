@@ -159,7 +159,8 @@ export function boundedInboxRows(input: readonly InboxItem[], totalCount: number
 }
 
 export interface InboxSourceState {
-  kind: "missing" | "file" | "directory";
+  /** `invalid`: a settings.json that is a link or special file. It is recorded, never followed, so the inbox can show its alert (#1163). */
+  kind: "missing" | "file" | "directory" | "invalid";
   category: "fixed" | "candidate" | "log" | "metadata";
   dev?: string; ino?: string; mode?: string; size?: number; mtimeNs?: string; ctimeNs?: string; names?: string[];
 }
@@ -178,9 +179,10 @@ function category(value: string): InboxSourceState["category"] {
 function state(base: string, path: string): InboxSourceState {
   validPath(path); const stat = lstatSync(join(base, path), { bigint: true, throwIfNoEntry: false }), type = category(path);
   if (!stat || path === "candidates.db-wal" && stat.size === 0n) return { kind: "missing", category: type };
-  if (stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) throw Error("inbox source is unavailable");
-  return { kind: stat.isDirectory() ? "directory" : "file", category: type, dev: String(stat.dev), ino: String(stat.ino), mode: String(stat.mode),
-    ...(stat.isFile() ? { size: Number(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) } : {}) };
+  const plain = stat.isDirectory() || stat.isFile();
+  if (!plain && path !== "settings.json") throw Error("inbox source is unavailable");
+  return { kind: !plain ? "invalid" : stat.isDirectory() ? "directory" : "file", category: type, dev: String(stat.dev), ino: String(stat.ino), mode: String(stat.mode),
+    ...(!stat.isDirectory() ? { size: Number(stat.size), mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs) } : {}) };
 }
 function snapshotSources(base: string, roots: readonly string[], budget = { left: MAX_SOURCES }): InboxSources {
   if (roots.length > MAX_SOURCES || new Set(roots).size !== roots.length) throw Error("inbox source inventory exceeds its bound");

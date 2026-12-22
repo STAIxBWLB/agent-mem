@@ -81,6 +81,23 @@ test("soft invalidation keeps other bounded rows and policy changes hide them du
   writeFileSync(join(base, "amem.config.json"), "not-json"); expect((await cache.snapshot()).complete).toBe(false);
 });
 
+test("#1163: a linked settings.json shows only the settings alert through the real worker, until a plain file replaces it", async () => {
+  const family = home(), base = join(family, "memory"), settings = join(base, "settings.json"), target = join(family, "target.json"), candidates = new CandidateStore({ memoryDir: base });
+  let id: string;
+  try { id = candidates.put({ project: "project", kind: "memory", text: "queued finding" }, "public"); } finally { candidates.close(); }
+  writeFileSync(target, "{}"); symlinkSync(target, settings);
+  const linked = inboxSources(base); writeFileSync(target, JSON.stringify({ "search.limit": 7 }));
+  expect(inboxSources(base).version).toBe(linked.version); // the link is recorded, its target is not
+  const provider = await openProvider(family); cleanup.push(() => provider.close());
+  const snapshot = async () => await provider.snapshot({ panel: "inbox", after: 0 }) as unknown as InboxSnapshot;
+  const refused = await ready(snapshot); expect(refused.items.map(item => item.id)).toEqual(["capacity:settings"]);
+  expect(refused.items[0]!.detail).toContain("settings.json");
+  rmSync(settings); writeFileSync(settings, "{}");
+  const repaired = await ready(snapshot);
+  expect(repaired.items.some(item => item.id === "capacity:settings")).toBe(false); expect(repaired.items.some(item => item.id === id!)).toBe(true);
+  symlinkSync(target, join(base, "capture-config.json")); expect(() => inboxSources(base)).toThrow("inbox source is unavailable"); // other links stay refused
+}, 160000);
+
 test("a runtime default-deny tightening immediately hides a warm row and reaches the next actual worker", async () => {
   const family = home(), base = join(family, "memory"), candidates = new CandidateStore({ memoryDir: base });
   let id: string;
