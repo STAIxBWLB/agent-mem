@@ -1056,6 +1056,10 @@ The [generation-neutral prune witness design](generation-neutral-prune-witness.m
 - **Fails closed.** A malformed `.amem/config` (an unknown key, a bad value, a link) makes `loadAmemConfig` throw, so `createMemoryMcp` refuses to start and a command run in that repository refuses with the file named; amem never serves unscreened because a policy file was unreadable. The cost is that a broken repository file disables amem there until it is fixed or removed.
 - **Ceilings.** The deny and PII lists are literal substrings, so a determined spelling (extra characters, another language) passes; they are a floor under the person's own care, not a classifier. Non-placement sync is all-or-nothing per machine segment (no per-row skip); active placement v3 uses the per-row policy and dependency checks described above. The repository file is trusted as the repository's owner's choice to narrow: a malicious repository can only make amem capture less, never more.
 
+### Settings snapshot of a command (#1129)
+
+`runCli` and each console request take every setting from one strict read of each settings file. The first read keeps its outcome, a missing file or a refusal included, and a nested command shares it. The CLI commands `status`, `projects` and `sync --status` have no snapshot and read an invalid file as unset, as hooks and ingest do. The MCP server and library callers have no snapshot either: each call reads the file itself. `amem config set --confirm` reads the file again under its lock before it writes.
+
 ### Placement policy changes across versions
 
 The placement policy hash includes the built-in `DENY_NAMES` and `DENY_SEGMENTS`, so future changes to either list also change the hash. Completed activation and admission records keep their historical proofs. A settled placement home uses the current policy on its next sync, with no re-admission or format floor change. A prior no-op cache entry cannot authorize this sync.

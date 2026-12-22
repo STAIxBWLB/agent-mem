@@ -1,3 +1,4 @@
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { readSetupWriterLaunchers } from "../setup-writer-roots.ts";
 import { compiledBuild, RELEASE_NPM_REMEDY } from "../compiled-build.ts";
 import { planRetiredIndexes, summarizeRetiredIndexes, type RetiredIndexReport } from "./retired-indexes.ts";
@@ -459,7 +460,7 @@ function captureSection(setting: SettingReader, options: DoctorOptions, suiteMan
       if (!existsSync(file)) continue;
       let db: Database | undefined;
       try {
-        db = new Database(file, { readonly: true }); db.run("PRAGMA busy_timeout = 1000");
+        db = new Database(file, { readonly: true }); db.run(`PRAGMA busy_timeout = ${Math.min(1000, sqliteWaitMs(setting))}`);
         for (const row of db.query("SELECT agent, COUNT(*) AS n, MAX(at) AS last FROM rows GROUP BY agent").all() as { agent: string; n: number; last: string | null }[]) {
           if (thisMachine) tallyInto(machine, row);
           if (own) tallyInto(here, row);

@@ -1,14 +1,16 @@
 import { lstatSync } from "node:fs";
 import { lazyModule } from "./lazy-module.ts";
 import type { SettingReader } from "./settings-file.ts";
-import { repositorySettingsPath, settingsPath } from "./settings-path.ts";
+import { inSettingsScope, repositorySettingsPath, settingsPath } from "./settings-path.ts";
 
 const settingsFile = lazyModule(() => require("./settings-file.ts") as typeof import("./settings-file.ts"));
 // One hook asks several times, so the parsed values are kept while every file's identity is unchanged.
 const kept = new Map<string, { stamp: string; values: ReadonlyMap<string, number> | undefined }>();
 function reader(paths: readonly string[], read: () => ReadonlyMap<string, number>): SettingReader {
   let values: ReadonlyMap<string, number> | undefined;
-  try {
+  // A person's command has its own snapshot and refuses an invalid file; the process-wide cache below could hold another version.
+  if (inSettingsScope()) values = read();
+  else try {
     // A path that cannot be checked (`.amem` is a plain file: ENOTDIR) only skips the cache; `read` judges each file on its own.
     const stats = paths.map(path => { try { return lstatSync(path, { bigint: true, throwIfNoEntry: false }); } catch { return null; } });
     if (stats.includes(null)) values = read();

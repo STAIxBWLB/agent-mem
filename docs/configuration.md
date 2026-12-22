@@ -10,6 +10,8 @@ Run `amem config set decay.days 60` to preview a change. Check the current and p
 
 CLI flags override the corresponding setting for one invocation. `capacity.disk_share`, `gc.batches`, `decay.days` and `brief.bytes` default to 0.02, 1, 90 and 2048. For socket listeners, omitting `mcp.idle_exit_ms` and `--idle-exit-ms` starts no idle timer. An explicit zero requests immediate exit when idle.
 
+Each command, and each console action, reads `settings.json` once, when it first needs a setting, and uses those values to the end. An edit made while it runs applies to the next command. If that first read refuses an invalid file, the command stops before it changes anything, even if the file is repaired meanwhile. `amem config set --confirm` is the exception: it reads the file again under its lock, so it cannot overwrite another edit.
+
 The limit keys are `list.limit`, `search.limit`, `usage.limit`, `vault_candidates.limit`, `review.targets_limit`, `review.list_limit`, `import.claude_mem_limit` and `project.export_page_limit`. Omit a key to keep the handler's existing default, including the MCP default for marked reads. Read-only project export uses the page default only for paged requests. The group C whole-export safety bound (`READ_ONLY_PROJECT_EXPORT_MAX_ROWS`, 20,000 rows) also caps the page size.
 
 ## Import and ingest limits

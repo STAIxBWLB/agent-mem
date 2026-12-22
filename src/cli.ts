@@ -87,6 +87,7 @@ import { appendGitattributes, appendRepoLine, boundRepoRoot, planGitattributes, 
 import type { Visibility } from "./memory/sync.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./memory/capture-windows.ts";
 import { applySplit, previewSplit } from "./memory/capacity-split.ts";
+import { withSettingsScope } from "./memory/settings-scope.ts";
 import { strictAuthoredFloorDays } from "./memory/settings-file.ts";
 import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
@@ -521,7 +522,9 @@ export async function runCli(argv: readonly string[], context: CliContext = {}):
   const peer = !marked ? "person" : env.AGENTHUB_PEER_ID !== undefined ? env.AGENTHUB_PEER_ID || "agent"
     : env.CLAUDECODE !== undefined || env.CLAUDE_CODE_SESSION_ID !== undefined ? "claude" : env.CODEX_THREAD_ID !== undefined ? "codex" : "pi";
   return withCliAttribution({ actor: marked ? "agent" : "person", peer, policy: () => configuredPolicy(memoryHome(), context.cwd ?? process.cwd()) }, async () => {
-    const output = await runCliCommand(argv, context);
+    // #1129 R3: one settings snapshot for the command, taken at its first setting read. D8's three reports must still run with an invalid file.
+    const report = argv[0] === "status" || argv[0] === "projects" || argv[0] === "sync" && argv.includes("--status");
+    const output = await (report ? runCliCommand(argv, context) : withSettingsScope(() => runCliCommand(argv, context)));
     if (marked && !argv.includes("--help") && !["--version", "version", "--help", "help", "completion"].includes(argv[0] ?? "")) {
       const parsed = parseCommand(argv);
       // Audit outputs and review targets are screened whole for marked reads.
@@ -1996,6 +1999,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     try { saved = JSON.parse(readFileSync(planFile as string, "utf8")); }
     catch { throw new Error(`cannot read the replay plan ${planFile as string}; run \`amem spool replay --json > plan.json\` and pass that file`); }
     const plan = administrative(replay.parseReplayPlan(saved));
+    readSettingValues(memoryHome()); // refuse an invalid file before the first record is claimed
     const receipt = administrative(await replay.applyHookSpoolReplay({ base: memoryHome(), plan, confirmUnverifiable: options["--confirm-unverifiable"] === true }));
     return options["--json"] === true ? JSON.stringify(receipt, null, 2)
       : `replayed ${receipt.applied} (${receipt.spooled} via the capture spool), retired ${receipt.retired}, retained ${receipt.retained}, ${receipt.absent} absent (completed by an earlier run of this plan, or removed or drained by someone else; nothing was appended for it); ${receipt.outcomes.filter(o => o.outcome === "skipped").length} skipped by the plan`;

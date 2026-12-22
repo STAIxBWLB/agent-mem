@@ -15,7 +15,8 @@ import { captureConfigNumber, captureWindowDays } from "./capture-windows.ts";
 import { captureSettingsFrom, checkRelations, checkedSetting, validateSettingsObject, type ValidationSource, MemorySettingsError } from "./settings-file.ts";
 import { GROUP_C, SETTINGS, settingDef, type FixedValue, type SettingDef, type SettingScope } from "./settings-registry.ts";
 
-import { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
+import { forgetScopedSettings, withoutSettingsScope } from "./settings-scope.ts";
+import { scopedRead, SETTINGS_FILE, settingsPath } from "./settings-path.ts";
 export { SETTINGS_FILE, settingsPath } from "./settings-path.ts";
 export const REPO_SETTINGS_FILE = join(".amem", SETTINGS_FILE);
 export type SettingSource = "built-in" | "home" | "shard" | "repository" | "cli";
@@ -58,10 +59,13 @@ export interface SettingsSnapshot {
 
 /** Read and validate the machine (and repository) settings files, including the R3 relations. Throws MemoryConfigError. */
 export function loadSettings(base: string, repoRoot?: string): SettingsSnapshot {
-  const homePath = settingsPath(base), home = readSettingsFile(homePath);
-  checkRelations(home, homePath);
+  const homePath = settingsPath(base), home = scopedRead(homePath, () => {
+    const values = readSettingsFile(homePath);
+    checkRelations(values, homePath);
+    return values;
+  });
   const repoPath = repoRoot === undefined ? null : join(repoRoot, REPO_SETTINGS_FILE);
-  const repo = repoPath === null ? new Map<string, number>() : readSettingsFile(repoPath, def => def.scope === "repository-narrow");
+  const repo = repoPath === null ? new Map<string, number>() : scopedRead(repoPath, () => readSettingsFile(repoPath, def => def.scope === "repository-narrow"));
   return { home, repo, homePath, repoPath };
 }
 
@@ -202,7 +206,8 @@ export async function applySettingUpdate(ctx: SettingsContext, key: string, raw:
   preflight: (preview: SettingUpdate) => void): Promise<SettingUpdate> {
   const base = canonicalPath(ctx.base), bound = { ...ctx, base };
   const verify = () => {
-    const update = prepareSettingUpdate(bound, key, raw);
+    // Outside the command's snapshot: this check must see an edit made since, or the write below would undo it.
+    const update = withoutSettingsScope(() => prepareSettingUpdate(bound, key, raw));
     if (update.preview.fingerprint !== fingerprint)
       throw new Error("settings preview changed; run amem config set again without --confirm");
     preflight(update.preview);
@@ -213,6 +218,7 @@ export async function applySettingUpdate(ctx: SettingsContext, key: string, raw:
   return withProfileLock(base, () => {
     const { preview, path, next } = verify();
     writeProfileJSON(path, next);
+    forgetScopedSettings(path);
     return preview;
   });
 }

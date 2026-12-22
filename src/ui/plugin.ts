@@ -22,12 +22,13 @@ import { candidateOverlapsBatch } from "../memory/candidate-overlaps.ts";
 import { capacityReport } from "../memory/capacity.ts";
 import { readCaptureConfigFile } from "../memory/capture.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "../memory/capture-windows.ts";
+import { withSettingsScope } from "../memory/settings-scope.ts";
 import { strictAuthoredFloorDays } from "../memory/settings-file.ts";
 import { type CatalogScanOptions, catalogKeys, readCatalogFresh } from "../memory/catalog.ts";
 import { strictSettings } from "../memory/wait-settings.ts";
 import { configuredPolicy, configuredPolicyOptions } from "../memory/config.ts";
 import { openCuratedForRead, openCuratedForReadExact, openCuratedForReadWithUserFallback, requireShard } from "../memory/curated-read.ts";
-import { decayDays } from "../memory/settings-file.ts";
+import { decayDays, MemorySettingsError } from "../memory/settings-file.ts";
 import { applyDecay, assertExactDecayForget, decayPreview, readDecayCounters } from "../memory/decay-review.ts";
 import { DECAY_DAYS_ERROR, validDecayWindow } from "../memory/decay-input.ts";
 import { planGc, runGc } from "../memory/gc.ts";
@@ -554,7 +555,7 @@ export const plugin = {
         }
         ctx.log(`amem: ${input.panel} for ${project ?? "project"} failed: ${errorText(e)}`);
         // #525: a realm outside the activated inventory names its class and remedy; everything else keeps the generic sentence.
-        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal ? e.message : "Memory is unavailable for this project right now; details are in the terminal." });
+        return framed({ project: project ?? null, error: e instanceof PlacementRealmRefusal ? e.message : e instanceof MemorySettingsError ? e.clientText : "Memory is unavailable for this project right now; details are in the terminal." });
       } finally {
         if (retryCache && input.panel === "recap" && diagnostic.reason) try { ctx.log(`amem: recap cache miss: ${diagnostic.reason}`); } catch { /* diagnostics never fail a snapshot */ }
       }
@@ -566,10 +567,11 @@ export const plugin = {
     return {
       assets: { js: asset("./panel.js"), css: asset("./panel.css") },
       close: async () => { catalog = undefined; preparedReads.clear(); await Promise.all([snapshots.close(), inboxCache.close()]); },
-      snapshot,
+      // #1129 R3: each request is its own command, with its own settings snapshot, even when a command started this console.
+      snapshot: input => withSettingsScope(() => snapshot(input), true),
       async action(input) {
         actionVersion++; snapshots.invalidate(); catalog = undefined;
-        const result = await performAction(input);
+        const result = await withSettingsScope(() => performAction(input), true);
         if (result.ok) {
           const id = str(input.id);
           const hard = ["capacity_apply", "project_forget", "prune", "decay_apply", "accept_undo"].includes(input.action);

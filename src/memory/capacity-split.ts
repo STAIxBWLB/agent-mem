@@ -6,7 +6,8 @@ import { captureShardStats, readCaptureConfigFile, type CaptureConfig } from "./
 import { idleDays, splitWindowBounds } from "./idle-windows.ts";
 import { readToolRetentionFile, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { loadSettings, validateCaptureUpdate } from "./settings.ts";
-import { authoredFloorDays, captureSettingsFrom } from "./settings-file.ts";
+import { authoredFloorDays, captureSettingsFrom, machineSettings } from "./settings-file.ts";
+import { sqliteWaitMs } from "./wait-settings.ts";
 import { walkShards } from "./catalog.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { machineId } from "./store.ts";
@@ -93,9 +94,9 @@ export function applySplit(base: string, opts: { diskShare?: number; now?: () =>
     throw new Error("capacity preview has no tool windows (an older amem saved it); re-run amem capacity apply --split without --confirm");
   const floorDays = validateTargets(base, approved.split);
   // New captures can lower both idle ceilings. Check the entire saved split before writing any shard.
-  const shards = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs]));
+  const shards = new Map(walkShards(base).map(shard => [shard.key, shard.machineDirs])), waitMs = sqliteWaitMs(machineSettings(base));
   for (const { key, target } of approved.split) {
-    const last = (shards.get(key) ?? []).map(dir => captureShardStats(dir).lastAt).filter(at => at !== null).sort().at(-1) ?? null;
+    const last = (shards.get(key) ?? []).map(dir => captureShardStats(dir, waitMs).lastAt).filter(at => at !== null).sort().at(-1) ?? null;
     const { minAuthored, maxAuthored, minTool, maxTool } = splitWindowBounds(idleDays(last, now), floorDays);
     if (target.retentionDays < minAuthored || target.toolRetentionDays < minTool)
       throw new Error(`capacity preview is out of date: ${key} now needs at least ${minAuthored} authored and ${minTool} tool days; re-run amem capacity apply --split without --confirm`);

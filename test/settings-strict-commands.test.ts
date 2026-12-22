@@ -44,16 +44,20 @@ function rig() {
   const candidates = new CandidateStore({ memoryDir: base }); let candidate: string;
   try { candidate = candidates.put({ kind: "memory", project, text: "probe gamma", noteKind: "decision", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public"); } finally { candidates.close(); }
   const words: Record<string, string> = { KEY: project, OUT: join(root, "out"), DIR: join(root, "dir"), FILE: join(root, "file.jsonl"), NOTE: ids[0]!, NOTE2: ids[1]!, CANDIDATE: candidate, CUTOFF: new Date(Date.now() - 1000).toISOString() };
-  return { base, cwd, file: join(base, "settings.json"), argv: (line: string) => line.split(" ").map(word => words[word] ?? word) };
+  return { root, base, cwd, file: join(base, "settings.json"), argv: (line: string) => line.split(" ").map(word => words[word] ?? word) };
 }
 
-/** Runs one command against an invalid file; `looked` says whether it opened or checked that file. */
-async function run(line: string) {
-  const f = rig(); process.env.AMEM_HOME = f.base; fs.writeFileSync(f.file, "{ broken");
-  const real = { openSync: fs.openSync, lstatSync: fs.lstatSync }; let looked = false;
-  for (const name of ["openSync", "lstatSync"] as const) (fs as any)[name] = (path: unknown, ...rest: unknown[]) => { looked ||= path === f.file; return (real[name] as any)(path, ...rest); };
+const tree = (dir: string) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile())
+  .map(entry => join(entry.parentPath, entry.name)).filter(file => !/-(wal|shm)$/.test(file)).map(file => `${file} ${Bun.hash(fs.readFileSync(file))}`).sort();
+
+/** Runs one command against a settings file (invalid by default); `looked` says whether it opened or checked that file, `opens` how often it read it. */
+async function run(line: string, settings = "{ broken", first?: string) {
+  const f = rig(); process.env.AMEM_HOME = f.base; fs.writeFileSync(f.file, settings);
+  if (first !== undefined) await runCli(f.argv(first), { cwd: f.cwd, env: {}, stdinTTY: false });
+  const real = { openSync: fs.openSync, lstatSync: fs.lstatSync }; let looked = false, opens = 0; const before = tree(f.root);
+  for (const name of ["openSync", "lstatSync"] as const) (fs as any)[name] = (path: unknown, ...rest: unknown[]) => { looked ||= path === f.file; if (name === "openSync" && path === f.file) opens++; return (real[name] as any)(path, ...rest); };
   syncBuiltinESMExports();
-  try { return { error: await runCli(f.argv(line), { cwd: f.cwd, env: {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)), looked }; }
+  try { const error = await runCli(f.argv(line), { cwd: f.cwd, env: {}, stdinTTY: false }).then(() => undefined, error => String(error?.message)); return { error, looked, opens, changed: tree(f.root).filter(row => !before.includes(row)) }; }
   finally { Object.assign(fs, real); syncBuiltinESMExports(); }
 }
 
@@ -67,9 +71,10 @@ test("every command has a case, or a reason not to run here", () => {
 });
 
 test("a command that looks at an invalid settings file refuses it", async () => {
-  const served: string[] = [], refused: string[] = [];
-  for (const line of CASES) { const r = await run(line); if (r.error?.includes("settings.json")) refused.push(line); else if (r.looked) served.push(`${line} -> ${r.error ?? "ran"}`); }
+  const served: string[] = [], refused: string[] = [], wrote: string[] = [];
+  for (const line of CASES) { const r = await run(line); if (r.error?.includes("settings.json")) { refused.push(line); if (r.changed.length) wrote.push(`${line} -> ${r.changed.join(", ")}`); } else if (r.looked) served.push(`${line} -> ${r.error ?? "ran"}`); }
   expect(served).toEqual([]);
+  expect(wrote).toEqual([]); // a refusal comes before the first effect
   // The explicit flags the reviews found, and the rule's own positive case.
   for (const line of ["usage --limit 5", "usage --limit 5 --json", "usage --limit 5 --all", "capacity --disk-share 0.02", "capacity --disk-share 0.02 --json", "gc --batches 1 --confirm", "project forget KEY", "review list --limit 5"]) expect(refused).toContain(line);
 }, 120_000);
@@ -77,3 +82,17 @@ test("a command that looks at an invalid settings file refuses it", async () => 
 test("D8: only status, projects and sync --status go on with an invalid settings file", async () => {
   for (const line of EXEMPT) expect((await run(line)).error, line).toBeUndefined();
 }, 60_000);
+
+test("R3: a command reads settings.json at most once", async () => {
+  const CONFIRMED: [string, string?][] = [["gc --confirm"], ["gc"], ["gc --empty-shards --confirm"], ["decay"], ["decay --propose"], ["decay --days 30 --apply --confirm"], ["decay --days 30 --apply --confirm --forget"],
+    ["capacity apply --confirm", "capacity apply"], ["capacity apply --split --confirm", "capacity apply --split"], ["project forget KEY --confirm"], ["search probe"], ["search probe --all-projects"], ["list"],
+    ["brief --for probe"], ["vault-candidates"], ["review list"], ["migrate --shards --apply"], ["review decide CANDIDATE reject --confirm"]];
+  const repeated: string[] = [], opened = new Map<string, number>();
+  for (const [line, first] of [...CASES.map((line): [string] => [line]), ...CONFIRMED]) {
+    const { opens } = await run(line, JSON.stringify({ "search.limit": 7 }), first);
+    opened.set(line, opens); if (opens > 1) repeated.push(`${line}: ${opens}`);
+  }
+  expect(repeated).toEqual([]);
+  // The counter works: these are known to need a setting.
+  for (const line of ["gc --confirm", "decay", "review accept CANDIDATE", "consolidate", "forget NOTE", "search probe", "capacity apply --split --confirm", "project export KEY --to OUT --include-capture"]) expect(opened.get(line), line).toBe(1);
+}, 180_000);

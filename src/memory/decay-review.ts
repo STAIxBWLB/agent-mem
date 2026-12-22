@@ -1,4 +1,4 @@
-import { candidateLifecycle, decayDays, readSettingValues } from "./settings-file.ts";
+import { candidateLifecycle, decayDays, MemorySettingsError, readSettingValues } from "./settings-file.ts";
 import { Database } from "bun:sqlite";
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
@@ -49,13 +49,14 @@ function idsOf(ids: readonly string[]): string[] {
 }
 /** Advisory telemetry without opening/pruning the candidate writer. Unavailable is unknown, never zero. */
 export function readDecayCounters(base: string, projects: readonly string[]): Counter[] | undefined {
-  const file = join(base, "candidates.db");
+  // Outside the catch below: an unreadable settings file must refuse, never read as "no citations known" (that would drop their protection).
+  const timing = candidateLifecycle(readSettingValues(base)), file = join(base, "candidates.db");
   let db: Database | undefined;
   try {
     const stat = lstatSync(file, { throwIfNoEntry: false });
     if (!stat || !stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) return undefined;
     db = new Database(file, { readonly: true }); db.run("PRAGMA busy_timeout = 0");
-    return retainedCounters(db, JSON.stringify(projects), candidateLifecycle(readSettingValues(base)), Date.now(), true);
+    return retainedCounters(db, JSON.stringify(projects), timing, Date.now(), true);
   } catch { return undefined; }
   finally { try { db?.close(); } catch { /* An unavailable telemetry close cannot authorize a mutation. */ } }
 }
@@ -79,7 +80,7 @@ export function decayPreview(store: MemoryStore, project: string, options: Decay
     const goals = store.goals(project).filter(goal => ["open", "active", "blocked"].includes(goal.state));
     const tasks = new Set(goals.flatMap(goal => goal.links.map(link => link.task))), goalNodes = new Set(goals.map(goal => `goal:${goal.id}`));
     let counters: readonly Counter[] | undefined;
-    try { counters = options.counters?.(); } catch { /* Telemetry is advisory; an unreadable snapshot is unknown. */ }
+    try { counters = options.counters?.(); } catch (error) { if (error instanceof MemorySettingsError) throw error; /* Telemetry is advisory; an unreadable snapshot is unknown. */ }
     const cited = citedIds(project, options.aliases ?? [], counters);
     // ponytail: list materializes the existing core corpus before slicing; a scoped pager is the upgrade for large homes.
     const rows = requested ? requested.map(id => store.get(id, project)) : store.list({ project, tier: "long", limit: DECAY_SCAN_LIMIT + 1 });

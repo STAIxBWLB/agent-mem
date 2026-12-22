@@ -9,6 +9,7 @@
  */
 import { join } from "node:path";
 import { type AmemConfig, MemoryConfigError, readPlain } from "./config.ts";
+import { inSettingsScope, scopedRead } from "./settings-path.ts";
 
 /** Built-in tool window (#1104). */
 export const CAPTURE_DEFAULT_TOOL_RETENTION_DAYS = 14;
@@ -276,8 +277,11 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
 }
 
 /** Every value the settings file sets, validated as `loadSettings` does; empty without a file. Throws MemoryConfigError. */
-export function readSettingValues(base: string): Map<string, number> {
+export function readSettingValues(base: string): ReadonlyMap<string, number> {
   const path = join(base, "settings.json");
+  return scopedRead(path, () => readHomeValues(path));
+}
+function readHomeValues(path: string): ReadonlyMap<string, number> {
   let raw: unknown;
   try { raw = readPlain(path, path); }
   catch (error) { throw error instanceof MemoryConfigError ? new MemorySettingsError(error.message, path, "it cannot be read as a plain JSON file") : error; }
@@ -308,10 +312,14 @@ export function settingsReader(values: ReadonlyMap<string, number>): SettingRead
 /** Capture and ingest ignore the entire file if any key or relation is invalid. */
 export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<string, number> {
   let home = new Map<string, number>();
-  try { home = readSettingValues(base); } catch { /* the whole file reads as unset */ }
+  try { home = new Map(readSettingValues(base)); }
+  catch (error) { if (inSettingsScope()) throw error; /* on the capture path the whole file reads as unset */ }
   if (repoRoot !== undefined) try {
-    const path = join(repoRoot, ".amem", "settings.json"), raw = readPlain(path, path);
-    const narrow = raw === undefined ? [] : validateSettingsObject(raw, path, key => REPOSITORY_NARROW.has(key) ? undefined : `${key} is not a repository key`);
+    const path = join(repoRoot, ".amem", "settings.json");
+    const narrow = scopedRead(path, () => {
+      const raw = readPlain(path, path);
+      return raw === undefined ? new Map() : validateSettingsObject(raw, path, key => REPOSITORY_NARROW.has(key) ? undefined : `${key} is not a repository key`);
+    });
     for (const [key, value] of narrow) home.set(key, Math.min(value, home.get(key) ?? SETTING_BOUNDS[key]!.max));
   } catch { /* the repository file reads as unset; the machine file still applies */ }
   return home;
