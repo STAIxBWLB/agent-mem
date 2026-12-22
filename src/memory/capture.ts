@@ -17,7 +17,7 @@ import { assertProjectActive } from "./lifecycle.ts";
 import { machineId } from "./machine.ts";
 import { loadAmemConfig, repoConfigRoot } from "./config.ts";
 // The writers below (writeCaptureConfigFile, writeCaptureConfig) are #808 (T4) scope and still name the built-ins.
-import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings } from "./settings-file.ts";
+import { CAPTURE_DEFAULT_CAP_MB, CAPTURE_DEFAULT_RETENTION_DAYS, captureSetting, readCaptureSettings, DOCTOR_SETTINGS, type DoctorInput } from "./settings-file.ts";
 import { authoredEventSql, captureCutoffs, captureWindowDays, type CaptureConfigSources, writeCaptureWindowsFile } from "./capture-windows.ts";
 import { fold } from "./policy.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, ftsTerms, fts5Available } from "./search-fts.ts";
@@ -200,13 +200,13 @@ export function readCaptureConfig(dir: string, base?: string): CaptureConfig {
   return effectiveCaptureConfig(dir, base).config;
 }
 
-function effectiveCaptureConfig(dir: string, base?: string, includeHold = false) {
+function effectiveCaptureConfig(dir: string, base?: string, includeHold = false, snapshot?: ReturnType<typeof readCaptureSettings>) {
   const home = base === undefined ? {} : readCaptureConfigObject(join(base, "capture-config.json"));
   const homeDefault = configValues(home);
   const shardRaw = readCaptureConfigObject(join(dir, "config.json")), shard = configValues(shardRaw);
   const machine = base === undefined ? {} : loadAmemConfig(base).config.capture;
   // #1129 T5: the settings file sits below amem.config.json capture.* and above the built-ins.
-  const settings = base === undefined ? {} : readCaptureSettings(base);
+  const settings = base === undefined ? {} : snapshot ?? readCaptureSettings(base);
   return {
     sources: { shard: shardRaw, home, settings, ...(machine.retentionDays === undefined ? {} : { machineRetentionDays: machine.retentionDays }) } as CaptureConfigSources,
     config: {
@@ -318,7 +318,8 @@ export class CaptureStore {
       const stat = lstatSync(file, { throwIfNoEntry: false });
       if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024)) throw new Error("capture configuration unavailable");
     }
-    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly);
+    const snapshot = this.readOnly ? (opts as DoctorInput)[DOCTOR_SETTINGS]?.capture : undefined;
+    const { config, offloadHold, sources } = effectiveCaptureConfig(this.dir, this.base, !this.readOnly, snapshot);
     this.capMb = opts.capMb ?? config.capMb;
     this.retentionDays = opts.retentionDays ?? config.retentionDays;
     this.offloadHold = offloadHold;

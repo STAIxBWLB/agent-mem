@@ -23,7 +23,9 @@ import { memoryHome } from "./home.ts";
 import { machineId, type Machine } from "./machine.ts";
 import { assertProjectActive, lifecycleResolver } from "./lifecycle.ts";
 export { machineId, type Machine } from "./machine.ts";
-import { rankedScore, rankedScoreDetails, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
+import { hookSettings } from "./hook-settings.ts";
+import { machineSettings } from "./settings-file.ts";
+import { rankedScore, rankedScoreDetails, rankingWeights, unrankedScoreDetails, type SearchScoreDetails } from "./search-score.ts";
 export type { SearchScoreDetails } from "./search-score.ts";
 import { readWindowSql, readRef, type ReadWindow, type ReadRef, SearchIndex, captureSearch, captureSearchWindows, searchFileName } from "./search-fts.ts";
 import { captureWindowDays } from "./capture-windows.ts";
@@ -301,6 +303,8 @@ export type PromotionScreen = (v: View) => "promote" | "keep" | "skip";
  * `screen`: applied to every promotion. Without one, automatic promotions (a settlement, a held note whose replacement
  * went) wait for a process that has one; a person's explicit promote goes through.
  */
+/** Rows `list` and `search` return when the caller names no limit. */
+export const STORE_LIST_LIMIT = 200;
 export interface StoreOptions {
   /** #887: a display read's absolute deadline (performance.now() time): index-lock waits while the store opens stay within it. */
   readDeadline?: number;
@@ -1663,12 +1667,14 @@ export class MemoryStore {
   /** Entries visible from `project` (its own, and `shared` ones of any project), newest first, filtered. */
   list(f: Filter = {}): View[] {
     if (this.recapScratch && f.q !== undefined) throw new Error("search unavailable for a Recap scratch store; open a normal store to search");
-    const q = f.q?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
+    const q = f.q?.toLowerCase().split(/\s+/).filter(Boolean) ?? [], limit = f.limit ?? this.defaultListLimit();
     return this.live(f).filter((v) => (!f.project || this.inScope(v.project, f.project) || v.scope === "shared") && (!f.tier || v.tier === f.tier) && (!f.kind || v.kind === f.kind)
       && (!f.peer || v.peer === f.peer) && (!f.machine || v.machine === f.machine) && (!f.since || Date.parse(v.at) >= Date.parse(f.since)) && (f.includeSuperseded || !v.supersededBy)
       && q.every((w) => `${v.title ?? ""}\n${v.text}\n${v.about.join(" ")}`.toLowerCase().includes(w)))
-      .sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id)).slice(0, f.limit ?? 200);
+      .sort((a, b) => b.at.localeCompare(a.at) || a.id.localeCompare(b.id)).slice(0, limit);
   }
+  /** Hooks and derived reads list too, so an invalid settings file gives the built-in here; `search` refuses it. */
+  private defaultListLimit(): number { const setting = hookSettings(this.memoryBaseDir); return setting("store.list_limit", STORE_LIST_LIMIT); }
 
   /** The verified authored log rows behind the current export selection, including legacy absent/null optional fields. */
   portableNotes(project: string): NoteEntry[] {
@@ -1748,10 +1754,10 @@ export class MemoryStore {
    */
   search(q: string, f: SearchFilter = {}): SearchResult {
     if (this.recapScratch) throw new Error("search unavailable for a Recap scratch store; open a normal store to search");
-    const limit = f.limit ?? 200;
+    const setting = machineSettings(this.memoryBaseDir), weights = rankingWeights(setting), limit = f.limit ?? setting("store.list_limit", STORE_LIST_LIMIT);
     if (!this.searchIndex.available) {
-      const listed = this.list({ ...f, q, limit: f.groupTasks === false ? f.limit : Number.MAX_SAFE_INTEGER });
-      const kept = f.groupTasks === false ? listed.map(item => ({ item, folded: 0 })) : groupByTask(listed, view => view).slice(0, f.limit ?? 200);
+      const listed = this.list({ ...f, q, limit: f.groupTasks === false ? limit : Number.MAX_SAFE_INTEGER });
+      const kept = f.groupTasks === false ? listed.map(item => ({ item, folded: 0 })) : groupByTask(listed, view => view).slice(0, limit);
       return { engine: "substring", hits: kept.map(({ item: view, folded }) => {
         const hit: SearchHit = { source: "curated", score: 0, view, ...(folded ? { folded } : {}) };
         if (f.explain) hit.scoreDetails = unrankedScoreDetails("curated", hit.score);
@@ -1785,8 +1791,8 @@ export class MemoryStore {
           const group = f.groupTasks === false ? undefined : taskGroupKey(view);
           if (group === undefined || !groups.has(group)) found++;
           if (group !== undefined) groups.add(group);
-          const selected: SearchHit = { source: "curated", score: rankedScore(hit.rank, view.tier, hit.at, now), view };
-          if (f.explain) selected.scoreDetails = rankedScoreDetails("curated", hit.rank, view.tier, hit.at, now, selected.score);
+          const selected: SearchHit = { source: "curated", score: rankedScore(hit.rank, view.tier, hit.at, now, weights), view };
+          if (f.explain) selected.scoreDetails = rankedScoreDetails("curated", hit.rank, view.tier, hit.at, now, selected.score, weights);
           hits.push(selected);
         }
         if (ranked.length < page) break;
@@ -1810,8 +1816,8 @@ export class MemoryStore {
       // First reproduce the old unweighted BM25 candidate window. Only these baseline capture slots may change;
       // curated membership and positions are not affected by conversational weighting or session collapse.
       for (const { row, rank } of captureSearchWindows(shard, q, Math.max(limit * 4, 32), captureNotBefore, captureToolNotBefore, { weightEvents: false, onePerSession: false })) {
-        const selected: SearchHit = { source: "capture", score: rankedScore(rank, "capture", row.at, now), capture: row };
-        if (f.explain) selected.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, selected.score);
+        const selected: SearchHit = { source: "capture", score: rankedScore(rank, "capture", row.at, now, weights), capture: row };
+        if (f.explain) selected.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, selected.score, weights);
         hits.push(selected);
       }
     }
@@ -1831,10 +1837,10 @@ export class MemoryStore {
     // Stream session representatives in complete weighted-score order; the legacy
     // baseline above still owns noncapture slots and exposed scores remain unweighted.
     const weighted = captureSearchWindows(captureShard, q, captureSlots, captureNotBefore, captureToolNotBefore,
-      { weightEvents: true, onePerSession: true, now });
+      { weightEvents: true, onePerSession: true, now, weights });
     const replacements = weighted.map(({ row, rank }) => {
-      const score = rankedScore(rank, "capture", row.at, now), hit: SearchHit = { source: "capture", score, capture: row };
-      if (f.explain) hit.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, score);
+      const score = rankedScore(rank, "capture", row.at, now, weights), hit: SearchHit = { source: "capture", score, capture: row };
+      if (f.explain) hit.scoreDetails = rankedScoreDetails("capture", rank, "capture", row.at, now, score, weights);
       return hit;
     });
     let nextCapture = 0;

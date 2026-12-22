@@ -72,10 +72,7 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "counters.retention_count": { min: 1, max: 1000000, integer: true },
   "counters.retention_days": { min: 1, max: 3650, integer: true },
   "decay.days": { min: 1, max: 3650, integer: true },
-  "record_variants.max_bytes": { min: 65536, max: 1073741824, integer: true },
-  "record_variants.days": { min: 1, max: 3650, integer: true },
-  "metrics.max_bytes": { min: 16384, max: 67108864, integer: true },
-  "lifecycle_log.max_bytes": { min: 65536, max: 1073741824, integer: true },
+  "metrics.max_bytes": { min: 16384, max: 8388608, integer: true },
   "empty_shards.idle_ms": { min: 60000, max: 31536000000, integer: true },
   "empty_shards.retired_grace_ms": { min: 60000, max: 604800000, integer: true },
   "doctor.old_scratch_age_ms": { min: 3600000, max: 31536000000, integer: true },
@@ -97,6 +94,19 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "ranking.conversation_weight": { min: 0.1, max: 10, integer: false },
   "ranking.record_weight": { min: 0.1, max: 10, integer: false },
   "ranking.month_days": { min: 1, max: 365, integer: true },
+  "ranking.tier_long_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.tier_capture_weight": { min: 0.1, max: 10, integer: false },
+  "ranking.tier_default_weight": { min: 0.1, max: 10, integer: false },
+  "brief.session_tokens": { min: 256, max: 8192, integer: true },
+  "brief.session_pages": { min: 1, max: 32, integer: true },
+  "brief.handoff_bytes": { min: 512, max: 16384, integer: true },
+  "brief.work_bytes": { min: 4096, max: 65536, integer: true },
+  "brief.intent_bytes": { min: 256, max: 8192, integer: true },
+  "evidence.default_bytes": { min: 256, max: 8192, integer: true },
+  "evidence.default_limit": { min: 1, max: 20, integer: true },
+  "recall.default_limit": { min: 1, max: 100, integer: true },
+  "recall.max_limit": { min: 1, max: 100, integer: true }, // group B: max is the built-in
+  "store.list_limit": { min: 1, max: 5000, integer: true },
   "ingest.max_files": { min: 1, max: 128, integer: true },
   "ingest.max_records": { min: 1, max: 4096, integer: true },
   "ingest.max_depth": { min: 1, max: 8, integer: true },
@@ -121,7 +131,7 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
 const boundsOf = (key: string) => Object.hasOwn(SETTING_BOUNDS, key) ? SETTING_BOUNDS[key] : undefined;
 /** Group B keys: configurable downward only; their max is the built-in. */
 const LOWER_ONLY = new Set(["capture.max_excerpt", "capture.max_paths", "hook.context_bytes", "hook.handler_ms", "capture.busy_timeout_ms",
-  "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms"]);
+  "capture.evict_max_ms", "capture.spool_drain_ms", "read.budget_ms", "sqlite.busy_timeout_ms", "candidates.busy_timeout_ms", "recall.max_limit"]);
 export const isLowerOnlySetting = (key: string): boolean => LOWER_ONLY.has(key);
 
 // File readers own repair advice. Proposed values use the same checks with a command-specific retry.
@@ -205,9 +215,16 @@ export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
   "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
   "candidates.due_days": CANDIDATE_DUE_MS / DAY,
   "capacity.retention_ceiling_days": 365, "capacity.split_retention_floor_days": 30,
+  "recall.default_limit": 20,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
+/**
+ * Recall and brief sizes. They live here because their reader modules are re-exported whole by the public index. In order: rows of
+ * `amem_evidence` (`packEvidence`, a pure host helper, keeps its own default of 8), body bytes of an intent brief, and the rows a
+ * read tool returns without `limit` and at most.
+ */
+export const EVIDENCE_DEFAULT_LIMIT = 10, INTENT_BRIEF_BYTES = 2048, RECALL_DEFAULT_LIMIT = 20, RECALL_MAX_LIMIT = 100;
 
 /**
  * #1129 R3 relations over one file's values (unset keys take their built-ins). Refused, never clamped. Capture-file values keep
@@ -227,6 +244,8 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
     fail(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
   if (named("capacity.retention_ceiling_days", "capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
     fail(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
+  if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
+    fail(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
   const hook = v("capture.busy_timeout_ms") + v("capture.evict_max_ms") + v("capture.spool_drain_ms");
   if (named("hook.handler_ms", "capture.busy_timeout_ms", "capture.evict_max_ms", "capture.spool_drain_ms") && (hook > v("hook.handler_ms") || v("hook.handler_ms") > HOOK_BUDGET_MS))
     fail(file, `capture.busy_timeout_ms + capture.evict_max_ms + capture.spool_drain_ms (${hook}) must fit inside hook.handler_ms (${v("hook.handler_ms")}), itself within the ${HOOK_BUDGET_MS} ms hook budget`);
@@ -239,6 +258,24 @@ export function readSettingValues(base: string): Map<string, number> {
   const values = validateSettingsObject(raw, path);
   checkRelations(values, path);
   return values;
+}
+
+/**
+ * #1129: `setting(key, BUILT_IN)` over one read of the settings file, so one operation never mixes two versions of it.
+ * settings-coverage.test.ts checks that each call pairs a key with that key's registry constant.
+ */
+export type SettingReader = (key: string, builtIn: number) => number;
+/** Only doctor carries this snapshot through brief measurement and read-only capture. Keep it off the host API. */
+export const DOCTOR_SETTINGS = Symbol("doctor settings");
+export type DoctorInput = { [DOCTOR_SETTINGS]?: { setting: SettingReader; timing: ReturnType<typeof candidateLifecycle>; capture: CaptureSettings } };
+
+export const builtInSettings: SettingReader = (_key, builtIn) => builtIn;
+/** For commands: an invalid settings file refuses the operation. Hook-path modules use `hookSettings` (hook-settings.ts). */
+export function machineSettings(base: string): SettingReader {
+  return settingsReader(readSettingValues(base));
+}
+export function settingsReader(values: ReadonlyMap<string, number>): SettingReader {
+  return (key, builtIn) => values.get(key) ?? builtIn;
 }
 
 /** Capture and ingest ignore the entire file if any key or relation is invalid. */

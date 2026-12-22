@@ -39,6 +39,51 @@ The following group C values are read-only in `amem config show`.
 - `ingest.max_record_bytes` (256 KiB) bounds parser and header allocations. `ingest.max_discovery` (4096) bounds directory and index scans. `ingest.max_cursor_bytes` (128 KiB) bounds cursor and sidecar reads. `ingest.anchor_bytes` (1024) preserves the identity check on previously consumed input.
 - `capture_export.max_database_bytes` (512 MiB) limits scans of native databases that may lack a session index.
 
+## Search ranking, briefs and recall
+
+These settings apply only to this machine. An explicit argument, such as a tool call's `limit`, wins over a configured default size. Searches and MCP recall refuse an invalid settings file; hooks use the built-in defaults.
+
+| Key | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `ranking.tier_long_weight` | 1 | 0.1 to 10 | Search weight of long-tier notes |
+| `ranking.tier_default_weight` | 0.9 | 0.1 to 10 | Search weight of short-tier notes |
+| `ranking.tier_capture_weight` | 0.5 | 0.1 to 10 | Search weight of capture rows |
+| `ranking.conversation_weight` | 1.25 | 0.1 to 10 | Extra factor for conversation rows in capture search |
+| `ranking.record_weight` | 1.5 | 0.1 to 10 | Extra factor for Record rows in capture search |
+| `ranking.month_days` | 30 | 1 to 365 | Recency scale in days |
+| `brief.session_tokens` | 1200 | 256 to 8192 | SessionStart brief size; the hook also applies its own 1200-byte limit |
+| `brief.session_pages` | 4 | 1 to 32 | Pages of notes the SessionStart brief reads; a cached brief changes when it is rebuilt |
+| `brief.handoff_bytes` | 4096 | 512 to 16384 | Handoff brief size |
+| `brief.work_bytes` | 16384 | 4096 to 65536 | Work snapshot size |
+| `brief.intent_bytes` | 2048 | 256 to 8192 | Default size of the MCP tool `amem_brief`; the `amem brief` command uses `brief.bytes` |
+| `evidence.default_bytes` | 4096 | 256 to 8192 | Default size of `amem_evidence` |
+| `evidence.default_limit` | 10 | 1 to 20 | Default rows of `amem_evidence` |
+| `recall.default_limit` | 20 | 1 to 100 | Default rows of an MCP recall tool; at most `recall.max_limit` |
+| `recall.max_limit` | 100 | 1 to 100 | Most rows an MCP recall tool returns, even when a call asks for more; can only be lowered |
+| `store.list_limit` | 200 | 1 to 5000 | Default rows of the library list and search calls |
+### Logs, housekeeping, doctor and sync
+
+The following settings apply only to this machine. For example, `{ "sync.interval_ms": 7200000 }` sets a two-hour interval.
+
+An unknown key or a value outside its range makes the file invalid. Commands that use these settings (`amem doctor`, `amem gc --empty-shards`, `amem sync`, including `--if-due`) then refuse and name the file, key and range. Sync and doctor each read the settings once before acting. `amem sync --status` reads no settings. Hooks and MCP telemetry use built-in defaults when the file is invalid.
+
+| Key | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `metrics.max_bytes` | 131072 (128 KiB) | 16384 to 8388608 | Size at which `metrics.jsonl` is trimmed |
+| `empty_shards.idle_ms` | 86400000 (24 h) | 60000 to 31536000000 | Idle time before an empty shard can be retired |
+| `empty_shards.retired_grace_ms` | 600000 (10 min) | 60000 to 604800000 | Wait before a retired shard can be deleted |
+| `doctor.old_scratch_age_ms` | 86400000 (24 h) | 3600000 to 31536000000 | Age at which doctor clears leftover scratch directories |
+| `doctor.capture_stale_ms` | 604800000 (7 d) | 3600000 to 31536000000 | Age at which doctor reports capture as stale |
+| `doctor.sync_stale_ms` | 604800000 (7 d) | 3600000 to 31536000000 | Time without a successful sync before doctor reports it |
+| `doctor.session_coverage_days` | 30 | 1 to 365 | Days covered by doctor's session coverage |
+| `sync.if_due_deadline_ms` | 30000 (30 s) | 1000 to 600000 | Deadline for scheduled sync, including `--if-due --force` |
+| `sync.interval_ms` | 3600000 (1 h) | 60000 to 604800000 | Wait after a successful sync |
+| `sync.backoff_base_ms` | 900000 (15 min) | 60000 to 86400000 | First wait after a failed sync, doubled per further failure |
+| `sync.backoff_cap_ms` | 86400000 (24 h) | 60000 to 2592000000 | Longest wait after failures |
+| `sync.max_failures` | 30 | 1 to 1000 | Highest failure count kept; doctor reports repeated failure at three, or at this value when lower |
+
+The Record variant journal keeps eight days within 4 MiB so the report can read it in full. The lifecycle log has a fixed 8 MiB read limit (`MAX_LOG_BYTES`). A larger log is refused because a partial read could expose a forgotten project.
+
 ## Capture export
 
 The machine's `amem.config.json` can opt in up to 64 canonical project keys through `captureExportProjects`. It defaults to an empty list. Repository configuration cannot enable capture export and continues to narrow the configured privacy policy. Run the export from the opted-in project so its repository policy applies. See [the finished-session contract](contracts.md#finished-session-capture-export-772).

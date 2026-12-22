@@ -34,10 +34,16 @@ function command(argv: string[], cwd: string, env: NodeJS.ProcessEnv = envFor(or
   return stdout.trim();
 }
 
+const archiveIndex = process.argv.indexOf("--archive");
+const archive = archiveIndex < 0 ? undefined : process.argv[archiveIndex + 1];
+
 function buildCandidate() {
   mkdirSync(join(root, "moved executable"));
   const candidate = join(root, "amem");
-  command([process.execPath, "scripts/build-amem-executable.ts", candidate], repo);
+  if (archiveIndex >= 0) {
+    assert(archive, "Expected --archive <file>");
+    command(["tar", "-xzf", archive, "-C", root, "amem"], repo);
+  } else command([process.execPath, "scripts/build-amem-executable.ts", candidate], repo);
   renameSync(candidate, binary);
 }
 
@@ -262,6 +268,23 @@ function expectRefusal(argv: string[], cwd: string, env: NodeJS.ProcessEnv, mess
   assert.match(result.stderr + result.stdout, message);
 }
 
+async function pairedLiveWriter(image: string, npmRoot: string) {
+  const memory = join(root, "paired-writer");
+  mkdirSync(memory, { mode: 0o700 });
+  const server = childFor([image, "mcp"], relocatedCwd, memory);
+  try {
+    await new Rpc(server.child.stdout, server.child.stdin).start();
+    const raise = [image, "formats", "raise", "home", "0.1.0", "--json"];
+    const preview = JSON.parse(command(raise, relocatedCwd, envFor(memory)));
+    assert(preview.ready, JSON.stringify(preview));
+    assert(preview.writers.some((w: { source: string; pid: number; root: string; version: string }) =>
+      w.source === "running" && w.pid === server.child.pid && w.root === npmRoot && w.version === version));
+    const result = JSON.parse(command([...raise, "--confirm"], relocatedCwd, envFor(memory)));
+    assert.equal(result.appended.minReader, "0.1.0");
+    await stop(server, true);
+  } finally { await stop(server, false); }
+}
+
 async function releaseContract() {
   const host = join(root, "host"), memory = join(host, "memory"), fakeBin = join(host, "bin"), kimi = join(host, ".kimi");
   mkdirSync(memory, { recursive: true, mode: 0o700 });
@@ -318,6 +341,8 @@ try {
   const aot = [binary];
   const fixture = await seed();
   await releaseContract();
+  const { proveCompiledPair } = await import("./compiled-pair-proof.ts");
+  await proveCompiledPair(binary, join(root, "pair-proof"), version, archive, pairedLiveWriter);
   console.log(JSON.stringify({ kind: "fixture", os: process.platform, arch: process.arch, bun: Bun.version, rowsPerTier: count,
     rounds, sequential, batches, width, binaryBytes: statSync(binary).size, version }));
   const base: Awaited<ReturnType<typeof samples>>[] = [], compiled: Awaited<ReturnType<typeof samples>>[] = [];

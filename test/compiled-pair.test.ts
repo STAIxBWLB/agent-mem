@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { resolveCompiledPair } from "../src/compiled-pair.ts";
+import { pairedWriter, resolveCompiledPair } from "../src/compiled-pair.ts";
 import { realPath } from "../src/memory/platform.ts";
 import { suiteWriterReceipt } from "../src/setup-suite-wiring.ts";
 
@@ -63,4 +63,29 @@ test("pair refuses each inconsistent receipt field and an unsafe store", () => {
   expect(f.inspect()).toEqual({ kind: "invalid", check: "package.json version" });
   rmSync(join(f.store, "bin/.asuite-launcher"));
   expect(f.inspect()).toEqual({ kind: "invalid", check: "launcher" });
+});
+
+test("D5 checks the live inode and D2 before running the bounded version probe", () => {
+  const f = fixture();
+  writeFileSync(f.image, '#!/bin/sh\n: > "${0%/*}/ran"\necho amem 1.2.3\n');
+  const { dev, ino } = lstatSync(f.image, { bigint: true });
+  const live = { dev, ino, path: f.image, start: "start" };
+  const probe = (identity = () => live) => pairedWriter(42, live.start, performance.now() + 3000, identity);
+  expect(probe(() => ({ ...live, ino: ino + 1n }))).toBeUndefined();
+  expect(probe(() => ({ ...live, start: "reused" }))).toBeUndefined();
+  f.update({ compiled_sha256: undefined });
+  expect(probe()).toBeUndefined();
+  expect(lstatSync(join(f.image, "../ran"), { throwIfNoEntry: false })).toBeUndefined();
+  f.update({});
+  expect(probe()?.root).toBe(f.root);
+  expect(lstatSync(join(dirname(f.image), "ran")).isFile()).toBe(true);
+  let calls = 0;
+  expect(probe(() => ++calls === 1 ? live : { ...live, ino: ino + 1n })).toBeUndefined();
+  expect(pairedWriter(42, live.start, performance.now() - 1, () => live)).toBeUndefined();
+  expect(pairedWriter(42, live.start, performance.now() + 1000, () => undefined)).toBeUndefined();
+  for (const body of ["echo amem 1.2.4", "exec sleep 5", "yes amem | head -c 4096",
+    'echo changed >> "$0"', 'cp "$0" "$0.new" && mv "$0.new" "$0"']) {
+    writeFileSync(f.image, '#!/bin/sh\n' + body + '\necho amem 1.2.3\n');
+    expect(probe()).toBeUndefined();
+  }
 });

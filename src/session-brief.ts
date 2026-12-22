@@ -5,6 +5,9 @@ import { join } from "node:path";
 import type { CaptureRow, CaptureStore } from "./memory/capture.ts";
 import { readBriefCache } from "./brief-cache.ts";
 import { isAuthoredEvent, shardWindowDays } from "./memory/capture-windows.ts";
+import { SESSION_BRIEF_PAGES, SESSION_BRIEF_TOKENS } from "./brief-result.ts";
+import { DOCTOR_SETTINGS, type DoctorInput } from "./memory/settings-file.ts";
+import { hookSettings } from "./memory/hook-settings.ts";
 import { noteDisplay, validCachedCurated, validCachedPreference } from "./brief-curated.ts";
 import { CURATED_CACHE_MIN_READER, readCuratedBriefCache, readPreferenceBriefCache } from "./brief-curated-native.ts";
 import { PREFERENCE_SLOT, SESSION_PREFERENCE_SHARE } from "./memory/preference-brief.ts";
@@ -56,7 +59,7 @@ export interface BriefOptions { cwd: string; base?: string; project?: string; ma
 }
 export type { BriefResult } from "./brief-result.ts";
 type Section = keyof BriefResult["coverage"];
-const DEFAULT_TOKENS = 1200, PAGE_ROWS = 32, MAX_PAGES = 4, SECTION_RECORDS = 4, RECORD_BYTES = 768;
+const PAGE_ROWS = 32, SECTION_RECORDS = 4, RECORD_BYTES = 768;
 class BindingChanged extends Error {}
 interface PreparedCapture { line: string; size: number; partial: boolean }
 interface PreparedSummary extends PreparedCapture { data: unknown; sourceText: string }
@@ -118,8 +121,11 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
     if (options.nativeSession && typeof options.timeRemaining !== "function") return result;
     const cwdForConfig = options.cwd, baseForConfig = canonicalPath(options.base ?? memoryHome());
     const { briefBytes: configuredBrief } = loadAmemConfig(baseForConfig, options.repository === false ? undefined : repoConfigRoot(cwdForConfig)).config;
-    // A caller's explicit budget wins over the default; the person's configured budget can only lower either.
-    const maximum = Math.min(options.maxTokens ?? DEFAULT_TOKENS, configuredBrief ?? Number.MAX_SAFE_INTEGER);
+    // A caller's explicit budget wins over the default; the person's configured budget can only lower either. The native hook
+    // always passes its own budget, so there the brief.session_tokens setting lowers it too (#1129).
+    const snapshot = (options.measureOnly as DoctorInput | undefined)?.[DOCTOR_SETTINGS];
+    const setting = snapshot?.setting ?? hookSettings(baseForConfig), standard = setting("brief.session_tokens", SESSION_BRIEF_TOKENS), maxPages = setting("brief.session_pages", SESSION_BRIEF_PAGES);
+    const maximum = Math.min(options.maxTokens ?? standard, options.nativeSession ? standard : Number.MAX_SAFE_INTEGER, configuredBrief ?? Number.MAX_SAFE_INTEGER);
     if (!Number.isSafeInteger(maximum) || maximum < 1) return result;
     const cwd = realPath(options.cwd), base = canonicalPath(options.base ?? memoryHome());
     const requested = options.project ?? memoryProjectKey(cwd, { repositoryIsolation: true }), project = resolveAlias(base, requested);
@@ -210,7 +216,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       if (notice !== undefined && Buffer.byteLength(notice) + 1 <= remaining) { remaining -= Buffer.byteLength(notice) + 1; transitionLine = notice; }
     }
     let candidateLine: string | undefined;
-    const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)()));
+    const line = pendingLine(pendingSummary(base, [project, ...aliases], (options.now ?? Date.now)(), undefined, undefined, snapshot?.timing));
     if (line !== undefined && Buffer.byteLength(line) + 1 <= remaining) { remaining -= Buffer.byteLength(line) + 1; candidateLine = line; }
     // Preload and screen before work can spend the deadline; only the newest summary reserves bytes here.
     const preparedRecords: PreparedCapture[] = [];
@@ -305,7 +311,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
       }
     } else try {
       const { openCaptureStoreIfPresent } = await import("./memory/capture-open.ts");
-      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
+      capture = openCaptureStoreIfPresent({ memoryDir: base, project, cwd, ...(options.nativeSession || options.measureOnly ? { readOnly: true, [DOCTOR_SETTINGS]: snapshot, busyTimeoutMs: options.measureOnly ? 1000 : 0, maxReadRows: 128, recentReadRows: true } : {}) });
       if (capture) {
         captureWindowDir = capture.dir;
         closers.push(() => capture!.close());
@@ -542,7 +548,7 @@ export async function sessionStartBrief(options: BriefOptions): Promise<BriefRes
         display: (row: T) => { data: unknown; partial: boolean }, selectedBefore = 0, skipCaptureIds: ReadonlySet<number> = new Set()) => {
         let after: ReadWindow["after"], selected = selectedBefore, complete = false;
         const tasks = new Set<string>(); // #423: one curated row per task, the newest; later same-task rows take no slot
-        for (let pageNumber = 0; pageNumber < MAX_PAGES; pageNumber++) {
+        for (let pageNumber = 0; pageNumber < maxPages; pageNumber++) {
           guard();
           if (options.nativeSession && options.timeRemaining && options.timeRemaining() <= 0) throw new Error("brief deadline");
           const page = read({ project, limit: PAGE_ROWS, after });

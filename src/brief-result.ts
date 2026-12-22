@@ -1,3 +1,5 @@
+/** SessionStart brief budget (one token per byte) and curated or capture pages read per section. */
+export const SESSION_BRIEF_TOKENS = 1200, SESSION_BRIEF_PAGES = 4;
 type Coverage = "complete" | "partial" | "unavailable";
 export interface BriefResult {
   context: string;

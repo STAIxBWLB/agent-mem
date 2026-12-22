@@ -426,7 +426,15 @@ export function callOutcome(row: Observation, seedRows = 0): CallOutcome {
     && row.ownRow === (deferred ? "none" : "exactly-one") ? "complete" : "unfinished";
 }
 
-export interface CallResult { reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
+type Omission = "deadline" | "unavailable" | "policy" | "error";
+export function omissionDiagnostic(event: string, metric: Metric | undefined, stdoutBytes: number): { sessionStartOmission?: Omission } {
+  const reason = metric?.sessionStartOmission;
+  if (event === "SessionStart" && stdoutBytes === 0 &&
+      (reason === "deadline" || reason === "unavailable" || reason === "policy" || reason === "error")) return { sessionStartOmission: reason };
+  return {};
+}
+
+export interface CallResult { sessionStartOmission?: Omission; reap?: ReapProof[]; descriptor?: ReturnType<typeof descriptorFixture>; hookRuntime?: string; handlerMs?: number; arm: string; event: string; run: number; exit: number | null; signal: string | null; wallMs: number; rssMB?: number; stdoutBytes: number; stopPhase?: HookStopPhase | null; home: string[]; rows: string[]; ownRow: string; spoolAfter?: number; metric: string; outcome: CallOutcome; transpilerFiles: number; masked: { stdout: string; stderr: string } }
 
 export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run: number, home: string): Promise<CallResult> {
   const spoolBefore = readHookSpoolStatus(f.base);
@@ -450,6 +458,7 @@ export async function runArm(arm: Arm, f: Fixture, event: EquivalenceEvent, run:
   const observed = {
     arm: arm.name, event, run, exit: result.exitCode, signal: signalName(result.signalCode), wallMs, rssMB: typeof metric?.rssMB === "number" ? Math.round(metric.rssMB * 10) / 10 : undefined,
     hookRuntime: typeof metric?.hookRuntime === "string" ? metric.hookRuntime : undefined,
+    ...omissionDiagnostic(event, metric, result.stdout.byteLength),
     ...hookProgress(metric),
     handlerMs: typeof metric?.wallMs === "number" ? metric.wallMs : undefined,
     stdoutBytes: result.stdout.byteLength, ...(arm.stopDiagnostics ? { stopPhase: fixtureStopPhase(event, result.stdout.toString(), metric) } : {}), home: homeFiles, descriptor: descriptorFixture(f.base), rows: written.map(comparableRow).sort(), ownRow,
@@ -715,7 +724,12 @@ export async function observeDeadline(arm: Arm, pattern: string, recovery: Arm, 
     const seedRows = recovered.filter(row => row.agent === "fixture" && row.excerpt === "p3 public capture fixture").length;
     const followupsOnce = seedRows === 1 && recovered.length === 6 + recoveryCalls && expectedFollowups.every(excerpt =>
       recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length === 1);
-    if (!followupsOnce) throw new Error("The deadline recovery calls must also save their own captures exactly once");
+    if (!followupsOnce) {
+      console.error(JSON.stringify({ kind: "deadline-recovery-failure", event, recoveryCalls, seedRows,
+        rows: recovered.length, inventory, pending: spoolAfterRecovery.active.files + spoolAfterRecovery.reserve.files,
+        followups: expectedFollowups.map(excerpt => recovered.filter(row => row.event === "PostToolUse" && row.excerpt === excerpt).length) }));
+      throw new Error("The deadline recovery calls must also save their own captures exactly once");
+    }
     const timing = reapTiming(metric);
     return { arm: arm.name, event, exit, hookExit: outcome === "bound" ? "bound" : "exit", signal: signalName(child.signalCode), wallMs, stopped,
       workerPattern: pattern, ...(command ? { command } : {}), selection, survivorsAfterExit, ...(timing ? { timing } : {}), metric,

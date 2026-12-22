@@ -8,6 +8,7 @@ import { walkShards } from "./catalog.ts";
 import { CAPTURE_BUSY_TIMEOUT_MS } from "./capture.ts";
 import { lifecycleResolver } from "./lifecycle.ts";
 import { processLiveness } from "./platform.ts";
+import { machineSettings, type SettingReader } from "./settings-file.ts";
 import { isLocalKey, placementRealmView, shardKeyHash } from "./shard.ts";
 
 /**
@@ -15,7 +16,7 @@ import { isLocalKey, placementRealmView, shardKeyHash } from "./shard.ts";
  * database or a proof that cannot be completed keeps it. Retirement re-proves emptiness under the capture and work claims and renames the shard to a
  * tombstone; a later run past the grace period deletes it only if it is still empty. Nothing is appended to any log: the shard held no entries.
  */
-// ponytail: a fixed 24 h idle window and a 256-entry walk per shard; make them configurable if real homes need other bounds.
+// ponytail: a fixed 256-entry walk per shard; make it configurable if real homes need another bound. The idle window is a setting (#1129).
 export const EMPTY_SHARD_IDLE_MS = 24 * 3600_000;
 const MAX_ENTRIES = 256;
 const machineFile = /^(?:capture\.db|config\.json)$/;
@@ -295,7 +296,7 @@ function spoolsEmpty(dir: string): boolean {
 }
 
 export interface EmptyShardReport { dryRun: boolean; idleHours: number; candidates: EmptyShard[]; retired: EmptyShard[]; removed: EmptyShard[]; skipped: EmptyShardSkip[] }
-interface RetireOptions { confirm?: boolean; now?: () => number; idleMs?: number; graceMs?: number; /** Test seam: runs between the final check under the lock and the rename. */ beforeRename?: (dir: string) => void }
+interface RetireOptions { confirm?: boolean; now?: () => number; idleMs?: number; graceMs?: number; /** The caller's settings snapshot; read from the home when absent. */ setting?: SettingReader; /** Test seam: runs between the final check under the lock and the rename. */ beforeRename?: (dir: string) => void }
 
 /**
  * Preview unless `confirm`. Confirmation moves each proven shard to a tombstone under `<home>/retired-shards/` (outside `projects/`, which placement
@@ -306,9 +307,10 @@ interface RetireOptions { confirm?: boolean; now?: () => number; idleMs?: number
 export function retireEmptyShards(base: string, opts: RetireOptions = {}): EmptyShardReport {
   // A pending purge or a capture floor above this reader refuses the preview and every effect, before any database is opened.
   assertFormatFloor(base, "capture");
-  const now = (opts.now ?? Date.now)(), idleMs = opts.idleMs ?? EMPTY_SHARD_IDLE_MS;
+  const setting = opts.setting ?? machineSettings(base);
+  const now = (opts.now ?? Date.now)(), idleMs = opts.idleMs ?? setting("empty_shards.idle_ms", EMPTY_SHARD_IDLE_MS);
   const report: EmptyShardReport = { dryRun: opts.confirm !== true, idleHours: idleMs / 3600_000, candidates: [], retired: [], removed: [], skipped: [] };
-  if (!report.dryRun) sweep(base, now, opts.graceMs ?? RETIRED_GRACE_MS, report);
+  if (!report.dryRun) sweep(base, now, opts.graceMs ?? setting("empty_shards.retired_grace_ms", RETIRED_GRACE_MS), report);
   const aliases = effectiveAliases(base), named = new Set([...aliases.keys(), ...aliases.values()]);
   const state = lifecycleResolver(base);
   for (const shard of walkShards(base)) {
@@ -464,6 +466,6 @@ function sweep(base: string, now: number, graceMs: number, report: EmptyShardRep
 function inspectLocked(dir: string, now: number): Proof { return inspect(dir, now, 0); }
 
 /** Doctor's count: the preview's candidates, counts only. */
-export function countEmptyShards(base: string, now?: number): number {
-  try { return retireEmptyShards(base, { ...(now !== undefined ? { now: () => now } : {}) }).candidates.length; } catch { return 0; }
+export function countEmptyShards(base: string, now?: number, setting?: SettingReader): number {
+  try { return retireEmptyShards(base, { ...(setting ? { setting } : {}), ...(now !== undefined ? { now: () => now } : {}) }).candidates.length; } catch { return 0; }
 }

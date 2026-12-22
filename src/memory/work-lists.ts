@@ -14,7 +14,7 @@ import { ensureShardDescriptor, resolveAlias, shardDir } from "./shard.ts";
 import { recordBriefPublicationFailure } from "./metrics.ts";
 import { machineId, retireAbandonedTempFiles } from "./machine.ts";
 import type { WorkBrief, WorkBriefBinding, WorkSegment } from "../brief-work.ts";
-import { WORK_BRIEF_BYTES, WORK_BRIEF_VIEWS, pruneWorkBriefs, readWorkBrief, reserveWorkBriefSlot, workLogSegments, workPolicyRevision, writeWorkBrief } from "../brief-work.ts";
+import { workBriefBytes, WORK_BRIEF_VIEWS, pruneWorkBriefs, readWorkBrief, reserveWorkBriefSlot, workLogSegments, workPolicyRevision, writeWorkBrief } from "../brief-work.ts";
 import { configuredPolicyOptions } from "./config.ts";
 import { createStandalonePolicy, type StandalonePolicyOptions } from "./policy.ts";
 
@@ -668,7 +668,7 @@ export class WorkListStore {
     const owner = [this, ...this.aliased].find(store => store.project === binding.project);
     if (!owner) return recordBriefPublicationFailure(this.base, "work", "source_unavailable"), false;
     const written = owner.locked(() => {
-      if (binding.revision && Buffer.byteLength(JSON.stringify(brief) + "\n") <= WORK_BRIEF_BYTES) reserveWorkBriefSlot(binding);
+      if (binding.revision && Buffer.byteLength(JSON.stringify(brief) + "\n") <= workBriefBytes(binding.base)) reserveWorkBriefSlot(binding);
       const ok = writeWorkBrief(binding, brief);
       if (ok && binding.revision) pruneWorkBriefs(binding);
       return ok;

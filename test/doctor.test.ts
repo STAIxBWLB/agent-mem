@@ -44,6 +44,30 @@ function rig() {
   const capture = (agent: string, at: string) => { const c = new CaptureStore({ memoryDir: memory, project, cwd, now: () => Date.parse(at) }); try { c.append({ project, agent, event: "PostToolUse", excerpt: `from ${agent}` }); } finally { c.close(); } };
   return { root, memory, cwd, project, note, capture };
 }
+test("doctor reads one settings snapshot across pending candidates, brief and capture", async () => {
+  const r = rig(), file = join(r.memory, "settings.json");
+  r.note("snapshot"); r.capture("codex", new Date().toISOString());
+  const pending = new CandidateStore({ memoryDir: r.memory });
+  try { pending.put({ project: r.project, kind: "memory", text: "a candidate" } as never, "public"); } finally { pending.close(); }
+  writeFileSync(file, JSON.stringify({ "brief.session_tokens": 1024, "candidates.age_days": 20 }));
+  const original = fs.openSync;
+  let reads = 0;
+  const spy = spyOn(fs, "openSync").mockImplementation((...args: Parameters<typeof fs.openSync>) => {
+    const fd = original(...args);
+    if (args[0] === file && ++reads === 1) {
+      writeFileSync(file + ".next", "invalid");
+      renameSync(file + ".next", file);
+    }
+    return fd;
+  });
+  try {
+    const report = await doctor(r);
+    expect(reads).toBe(1);
+    expect(report.sections.candidates).toMatchObject({ count: 1, oldestExpiresInDays: 20 });
+    expect(report.sections.brief.budget).toBe(1024);
+  } finally { spy.mockRestore(); }
+}, 30000);
+
 async function doctor(r: ReturnType<typeof rig>, args: string[] = ["doctor", "--json"], env: Record<string, string> = {}): Promise<any> {
   const saved = process.env.AMEM_HOME; process.env.AMEM_HOME = r.memory;
   try { const out = await runCli(args, { cwd: r.cwd, env, stdinTTY: false }); return args.includes("--json") ? JSON.parse(out) : out; }
@@ -323,6 +347,14 @@ test("the policy section names what is in effect and the brief reports its budge
   const report = await doctor(r);
   expect(report.sections.policy).toMatchObject({ status: "ok", denyPaths: 1, piiPatterns: 1, briefBytes: 900 });
   expect(report.sections.brief.budget).toBe(900);
+});
+
+test("#1129 a raised brief.session_tokens never makes doctor measure a brief above the hook's own budget", async () => {
+  const r = rig(); for (let i = 0; i < 12; i++) r.note(`note ${i} ${"brief filler words ".repeat(12)}`);
+  writeFileSync(join(r.memory, "settings.json"), JSON.stringify({ "brief.session_tokens": 8192 }));
+  const report = await doctor(r);
+  expect(report.sections.brief.budget).toBe(1200);
+  expect(report.sections.brief.tokens).toBeGreaterThan(0); expect(report.sections.brief.tokens).toBeLessThanOrEqual(1200);
 });
 
 test("the human report names every section, marks attention and shows the hint", async () => {

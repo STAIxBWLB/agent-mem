@@ -274,8 +274,18 @@ const runtimePreview = "Build and verify a local hook executable (about 65-95 MB
 type RuntimeStatus = "build" | "reuse" | "active" | "retired" | "absent" | "source" | "unavailable" | "unchanged";
 const result = (status: RuntimeStatus, message: string) => ({ status, message });
 const unavailable = (why: string) => result("unavailable", "Compiled hook unavailable. " + why);
+// Only fixture state and fixed categories may reach the setup report, never metric values or native errors.
+class QualificationMetricError extends RuntimeError {
+  constructor(readonly seeded: boolean, readonly category: "missing" | "unreadable" | "invalid" | "parent" | "fallback" | "wrong runtime" | "capture drop" | "abandoned worker") {
+    super("hook qualification metric");
+  }
+}
+
 function failure(error: unknown, stage: string) {
   if (!(error instanceof RuntimeError)) return unavailable(stage);
+  if (error instanceof QualificationMetricError)
+    return unavailable("The first capture metric did not confirm a compiled pair with no dropped captures or abandoned workers. Check the local Bun install and storage latency."
+      + " Qualification (" + (error.seeded ? "seeded" : "fresh") + "): " + error.category + ".");
   switch (error.reason) {
     case "unsafe runtime directory": return unavailable("Check that the hook cache is an owner-only directory without symlinks.");
     case "runtime input limit": return unavailable("This install exceeds 512 build inputs. Use a clean package or the Bun source hook.");
@@ -285,8 +295,6 @@ function failure(error: unknown, stage: string) {
     case "fixture init": return unavailable("The test project could not be initialized. Check Git on PATH.");
     case "hook qualification process":
       return unavailable("The first capture process did not exit cleanly with empty output. Check local executable permissions and Bun.");
-    case "hook qualification metric":
-      return unavailable("The first capture metric did not confirm a compiled pair with no dropped captures or abandoned workers. Check the local Bun install and storage latency.");
     case "hook qualification spool":
       return unavailable("The first capture spool could not be verified empty after recovery. Check local storage permissions and latency.");
     case "hook verification":
@@ -351,11 +359,16 @@ function qualify(image: string, scratch: string, env: NodeJS.ProcessEnv, seeded:
       prompt: "aot 0", tool_name: "Bash", tool_input: { command: "echo 0" }, tool_response: { stdout: "ok" } })),
   });
   if (r.exitCode !== 0 || r.signalCode || r.stdout.length || r.stderr.length) throw runtimeError("hook qualification process");
-  try {
-    const metric = JSON.parse(readFileSync(join(base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!);
-    if (metric.hookRuntime !== "pair" || (metric.captureDrops ?? 0) !== 0 || (metric.abandonedChildren ?? 0) !== 0)
-      throw runtimeError("hook qualification metric");
-  } catch { throw runtimeError("hook qualification metric"); }
+  let line: string;
+  try { line = readFileSync(join(base, "metrics.jsonl"), "utf8").trim().split("\n").at(-1)!; }
+  catch (error) { throw new QualificationMetricError(seeded, (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unreadable"); }
+  let metric;
+  try { metric = JSON.parse(line); }
+  catch { throw new QualificationMetricError(seeded, "invalid"); }
+  if (metric?.hookRuntime !== "pair")
+    throw new QualificationMetricError(seeded, metric?.hookRuntime === "parent" ? "parent" : metric?.hookRuntime === "fallback" ? "fallback" : "wrong runtime");
+  if ((metric.captureDrops ?? 0) !== 0) throw new QualificationMetricError(seeded, "capture drop");
+  if ((metric.abandonedChildren ?? 0) !== 0) throw new QualificationMetricError(seeded, "abandoned worker");
   const pending = qualificationPending(base);
   if (pending > 1) throw runtimeError("hook qualification spool");
   if (pending === 1) drainQualification(base, cwd, project, hookEnv, Math.floor(deadline - performance.now()));

@@ -292,7 +292,7 @@ for (const entry of ["hookMain", "runHook"] as const) test.each(["screen rejecti
 const r = await runHook("SessionStart", { source: "startup", cwd: process.cwd() }, { cwd: process.cwd() }, { deadlineMs: 2000 });
 if (process.env.CHECK_FINAL_SCREEN && (r.skipped || r.output)) throw Error("unexpected final screen receipt");
 if (r.output) console.log(JSON.stringify(r.output));`);
-    const check = (reason: string, contents: string, rejectedScreen?: string, extra: NodeJS.ProcessEnv = {}) => {
+    const check = (reason: string, contents: string, rejectedScreen?: string, extra: NodeJS.ProcessEnv = {}, omission = reason) => {
       const before = readMetrics(f.base).length;
       writeFileSync(file, `Bun.plugin({ name: "recap-probe", setup(b) {
         b.onLoad({ filter: /[/]src[/]hooks[.]ts$/ }, () => ({ loader: "ts", contents: ${JSON.stringify(contents)} }));
@@ -315,6 +315,8 @@ if (r.output) console.log(JSON.stringify(r.output));`);
       const samples = added.filter(row => row.wallMs !== undefined);
       expect(samples).toHaveLength(1);
       expect(samples[0]).toMatchObject({ recapShown: 0, recapSkip: reason });
+      if (!result.stdout.length) expect(samples[0]).toHaveProperty("sessionStartOmission", omission);
+      else expect(samples[0]).not.toHaveProperty("sessionStartOmission");
       expect(JSON.stringify(samples)).not.toContain("synthetic error");
       const output = JSON.parse(result.stdout.toString() || "{}");
       expect(output.systemMessage).toBeUndefined();
@@ -332,7 +334,12 @@ if (r.output) console.log(JSON.stringify(r.output));`);
       const eof = 'Promise.reject(Error("native metadata incomplete")).catch(rejectNative)';
       expect(check("unavailable", replace(signature, eof))).toBeUndefined();
       // The watchdog can close the pipe at the native deadline before the JS timer fires.
-      expect(check("deadline", noTimeLeft.replace(signature, eof))).toBeUndefined();
+      // #1146: a closed pipe alone cannot prove the deadline caused the omission.
+      expect(check("deadline", noTimeLeft.replace(signature, eof), undefined, {}, "unavailable")).toBeUndefined();
+      if (entry === "hookMain") {
+        const rejected = replace("before(reader.read(), intakeDeadline", 'before(Promise.reject(Error("synthetic error")), intakeDeadline');
+        expect(check("deadline", rejected, undefined, {}, "error")).toBeUndefined();
+      }
       // Git is missing, and the signature ran out of time. The independent failure wins.
       expect(check("unavailable", signatureOnly, undefined, { PATH: f.env.HOME })).toBeUndefined();
       return;
@@ -345,6 +352,8 @@ if (r.output) console.log(JSON.stringify(r.output));`);
       const contextScreen = entry === "runHook" ? "const approved = await publicBefore(policy, { context: result.context }, deadline);"
         : "if (!await policy.screen({ context: brief.context })) { onPolicyRefusal(); return result; }";
       expect(check("error", replace(contextScreen, reject + contextScreen), "context")).toBeUndefined();
+      if (entry === "hookMain")
+        expect(check("policy", replace(contextScreen, "policy.screen = async () => false; " + contextScreen))).toBeUndefined();
       const display = 'rows = () => ({ candidates: [{ data: { event: "Recap", excerpt: "visible" }, sourceText: "visible" }], otherSession: false });';
       expect(check("error", replace(rows, display + reject), "systemMessage")).toBe(context);
       return;
