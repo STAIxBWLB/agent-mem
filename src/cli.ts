@@ -93,7 +93,7 @@ import { parseKs } from "./memory/eval.ts";
 import { evalText } from "./memory/eval-text.ts";
 import { unrankedScoreDetails } from "./memory/search-score.ts";
 import { builtinSet, evalSeeded, evalStore, FIXTURE_PATH, readEvalSet } from "./memory/eval-fixture.ts";
-import { candidateLifecycle, machineSettings, MemorySettingsError, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
+import { candidateLifecycle, machineSettings, MemorySettingsError, readCaptureSettings, readSettingValues, reviewSettings } from "./memory/settings-file.ts";
 import { candidateDueWindow, markShown, pendingSummary } from "./memory/candidate-pending.ts";
 import { buildNote, FAIL_TEMPLATE, hasFailLabel, noteAdd, parseFailTemplate, type FailFields } from "./memory/note-add.ts";
 import { runEditor } from "./memory/editor.ts";
@@ -1007,6 +1007,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     // The policy below is narrowed by the repository around the working directory, which is the bound project's. Another project's own repository policy cannot be resolved from here, so screening it with this one would apply the wrong narrowing.
     if (project !== boundProject()) throw Error("consolidate --project must name the current project; run it from the other project's directory to consolidate that one");
     assertProjectActive(base, project);
+    readCaptureSettings(base, repoConfigRoot(policyCwd)); // Records are read after the first candidates are queued: refuse an invalid file before that
     const store = curatedStore(project, { deferPromotions: true, screen: () => "keep" });
     let candidates: CandidateStore | undefined;
     try {
@@ -2522,6 +2523,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     ? `${text} sync --if-due stopped at its ${Math.round(deadlineMs / 1000)} s deadline; run amem sync to finish without one.` : text;
   const captureImport = sub === "import" && parsed.path[1] === "claude-mem", captureDays = options["--capture-days"] === undefined ? undefined : Number(options["--capture-days"]);
   if (captureImport && captureDays !== undefined && (!Number.isSafeInteger(captureDays) || captureDays <= 0)) throw new Error("--capture-days takes a positive integer");
+  if (captureImport && captureDays !== undefined) readCaptureSettings(memoryHome(), repoConfigRoot(cwd)); // refuse an invalid repository file before any row is imported
   const captureArgs = new Set<number>();
   if (captureImport) for (let index = 0; index < args.length; index++) {
     if (args[index] === "--capture-days") { captureArgs.add(index); captureArgs.add(index + 1); }

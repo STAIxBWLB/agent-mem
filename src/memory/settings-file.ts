@@ -281,10 +281,12 @@ export function readSettingValues(base: string): ReadonlyMap<string, number> {
   const path = join(base, "settings.json");
   return scopedRead(path, () => readHomeValues(path));
 }
-function readHomeValues(path: string): ReadonlyMap<string, number> {
-  let raw: unknown;
-  try { raw = readPlain(path, path); }
+function readRaw(path: string): unknown {
+  try { return readPlain(path, path); }
   catch (error) { throw error instanceof MemoryConfigError ? new MemorySettingsError(error.message, path, "it cannot be read as a plain JSON file") : error; }
+}
+function readHomeValues(path: string): ReadonlyMap<string, number> {
+  const raw = readRaw(path);
   if (raw === undefined) return new Map();
   const values = validateSettingsObject(raw, path);
   checkRelations(values, path);
@@ -309,7 +311,7 @@ export function settingsReader(values: ReadonlyMap<string, number>): SettingRead
   return (key, builtIn) => values.get(key) ?? builtIn;
 }
 
-/** Capture and ingest ignore the entire file if any key or relation is invalid. */
+/** Capture and ingest ignore an entire file if any key or relation in it is invalid; a person's command refuses it. */
 export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<string, number> {
   let home = new Map<string, number>();
   try { home = new Map(readSettingValues(base)); }
@@ -317,11 +319,11 @@ export function readHookValues(base: string, repoRoot?: string): ReadonlyMap<str
   if (repoRoot !== undefined) try {
     const path = join(repoRoot, ".amem", "settings.json");
     const narrow = scopedRead(path, () => {
-      const raw = readPlain(path, path);
+      const raw = readRaw(path);
       return raw === undefined ? new Map() : validateSettingsObject(raw, path, key => REPOSITORY_NARROW.has(key) ? undefined : `${key} is not a repository key`);
     });
     for (const [key, value] of narrow) home.set(key, Math.min(value, home.get(key) ?? SETTING_BOUNDS[key]!.max));
-  } catch { /* the repository file reads as unset; the machine file still applies */ }
+  } catch (error) { if (inSettingsScope()) throw error; /* on the capture path it reads as unset; the machine file still applies */ }
   return home;
 }
 

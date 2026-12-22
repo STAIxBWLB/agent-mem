@@ -59,7 +59,7 @@ test("excerpt and path caps: the lowest of built-in, policy file, settings, repo
   f.setRepo({ "capture.max_excerpt": 700, "capture.max_paths": 20 }); expect(f.stored()).toEqual([700, 9]);
   const shown = (key: string) => resolveSetting(key, { base: f.base, repoRoot: f.root }).value;
   expect([shown("capture.max_excerpt"), shown("capture.max_paths")]).toEqual([700, 9]);
-  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ excerptBytes: 500 })); expect(f.stored()).toEqual([500, 9]);
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ excerptBytes: 500 })); expect(f.stored()).toEqual([500, 9]); expect(shown("capture.max_excerpt")).toBe(500);
   expect(f.stored({ excerptBytes: 300, capturePaths: 2 })).toEqual([300, 2]);
   expect(f.stored({ excerptBytes: 1900, capturePaths: 30 })).toEqual([500, 9]); // a caller cannot raise them
 });
@@ -249,6 +249,7 @@ test("evidence.default_limit above recall.max_limit is refused only when the fil
   f.set({ "evidence.default_limit": 9, "recall.max_limit": 5, "recall.default_limit": 5 });
   expect(() => machineSettings(f.base)).toThrow("evidence.default_limit (9) must be at most recall.max_limit (5)");
   f.set({ "recall.max_limit": 5, "recall.default_limit": 5 }); expect(machineSettings(f.base)("recall.max_limit", 100)).toBe(5);
+  expect(resolveSetting("evidence.default_limit", { base: f.base })).toEqual({ value: 5, source: "home" }); // what the MCP tool applies
 });
 
 test("empty-shard retirement waits capture.busy_timeout_ms for a claim", () => {

@@ -129,6 +129,15 @@ function resolveWith(key: string, ctx: SettingsContext, snapshot: SettingsSnapsh
     ?? (snapshot.home.has(key) ? { value: snapshot.home.get(key)!, source: "home" } : { value: def.default, source: "built-in" });
   const narrowed = snapshot.repo.get(key);
   if (def.scope === "repository-narrow" && narrowed !== undefined && resolved.value !== null && narrowed < resolved.value) resolved = { value: narrowed, source: "repository" };
+  // The older amem.config.json limits still lower the capture limits, as CaptureStore and the hooks apply them.
+  const legacy = key === "capture.max_excerpt" ? "excerptBytes" : key === "capture.max_paths" ? "capturePaths" : undefined;
+  if (legacy) {
+    const limit = loadAmemConfig(ctx.base, ctx.repoRoot).config[legacy];
+    if (limit !== undefined && limit < resolved.value!) resolved = { value: limit, source: loadAmemConfig(ctx.base).config[legacy] === limit ? "home" : "repository" };
+  }
+  // A lower recall.max_limit alone lowers the built-in evidence default, as in the MCP tool.
+  const most = snapshot.home.get("recall.max_limit");
+  if (key === "evidence.default_limit" && resolved.source === "built-in" && most !== undefined && most < resolved.value!) resolved = { value: most, source: "home" };
   return resolved;
 }
 
