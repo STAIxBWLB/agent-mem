@@ -1,6 +1,6 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import * as spool from "../src/hook-spool.ts";
 import { ingestTranscript, type IngestKind } from "../src/ingest.ts";
@@ -297,6 +297,8 @@ test("#1144 rotation can spend budget before a step at the second source cursor"
   const files = [f.file, join(f.root, "other.jsonl")];
   const run = () => ingestTranscript("kimi", { cwd: f.cwd, base: f.base, files });
   for (const file of files) writeFileSync(file, line(f.header));
+  // The first call starts at the newest file. Tie mtimes so it starts at the lower ID.
+  for (const file of files) utimesSync(file, 1, 1);
   expect((await run()).read).toBe(2);
   // Explicit sources rotate by hashed path. A completed tour starts again at the lower ID.
   const id = (file: string) => createHash("sha256").update("kimi\n" + file).digest("hex");
