@@ -733,6 +733,10 @@ test("confirmed capacity apply and project forget write exactly what the preview
   const preview = await provider.action({ action: "capacity_apply" }) as { fingerprint: string; changes: { target: string }[] };
   expect(await provider.action({ action: "capacity_apply", confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ ok: true });
   expect(existsSync(preview.changes[0]!.target)).toBe(true);
+  // #1129: the console's one catalog scan reads settings strictly, so its preview refuses an invalid file.
+  const settings = join(f.base, "settings.json"); writeFileSync(settings, "{ broken");
+  expect(await provider.action({ action: "project_forget", project: f.project })).toEqual({ ok: false, error: expect.stringContaining("settings.json") });
+  rmSync(settings);
   const forget = await provider.action({ action: "project_forget", project: f.project }) as { fingerprint: string };
   expect(await provider.action({ action: "project_forget", project: f.project, confirmed: true, fingerprint: forget.fingerprint })).toMatchObject({ ok: true });
   expect(readFileSync(join(f.base, "lifecycle.jsonl"), "utf8")).toContain("\"forget\"");
