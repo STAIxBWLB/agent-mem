@@ -67,7 +67,7 @@ test("pair refuses each inconsistent receipt field and an unsafe store", () => {
 
 test("D5 checks the live inode and D2 before running the bounded version probe", () => {
   const f = fixture();
-  writeFileSync(f.image, '#!/bin/sh\ntouch "$(dirname "$0")/ran"\necho amem 1.2.3\n');
+  writeFileSync(f.image, '#!/bin/sh\n: > "${0%/*}/ran"\necho amem 1.2.3\n');
   const { dev, ino } = lstatSync(f.image, { bigint: true });
   const live = { dev, ino, path: f.image, start: "start" };
   const probe = (identity = () => live) => pairedWriter(42, live.start, performance.now() + 3000, identity);
@@ -78,6 +78,7 @@ test("D5 checks the live inode and D2 before running the bounded version probe",
   expect(lstatSync(join(f.image, "../ran"), { throwIfNoEntry: false })).toBeUndefined();
   f.update({});
   expect(probe()?.root).toBe(f.root);
+  expect(lstatSync(join(dirname(f.image), "ran")).isFile()).toBe(true);
   let calls = 0;
   expect(probe(() => ++calls === 1 ? live : { ...live, ino: ino + 1n })).toBeUndefined();
   expect(pairedWriter(42, live.start, performance.now() - 1, () => live)).toBeUndefined();
