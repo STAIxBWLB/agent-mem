@@ -419,8 +419,8 @@ function build(dir: string, root: string, owners: string[], attempt: QualifyAtte
     catch (error) {
       // Only this reason, and only once. The second attempt repeats both cases in its own directory and shares just the image.
       if (!(error instanceof QualificationMetricError) || error.category !== "abandoned worker") throw error;
-      onRetry();
       const second = mkdtempSync(join(dir, "build-")); scratches.push(second);
+      onRetry(); // only now does a second attempt really run
       verify(second);
     }
     if (imageStamp(file) !== stamp || before !== fingerprint(root, inputs)) throw runtimeError("runtime changed during build");

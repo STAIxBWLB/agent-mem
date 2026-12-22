@@ -1,6 +1,8 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { lstatSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import * as runtime from "../src/hook-runtime.ts";
@@ -494,6 +496,22 @@ native("#1146 a second abandoned worker refuses, keeps the previous generation a
   expect(r.calls).toHaveLength(2);
   expect(r.outcome).toEqual({ status: "unavailable", message: expect.stringMatching(/Qualification \(seeded\): abandoned worker\. Setup had already retried once after an abandoned worker\.$/) });
   expect(r.unchanged).toBeTrue(); expect(r.names).toEqual(previousOnly);
+}, 60_000);
+
+native("#1146 a retry that cannot get its own directory refuses without claiming a second attempt", () => {
+  const real = fs.mkdtempSync; let refusedDirectory = false;
+  const restore = () => { fs.mkdtempSync = real; syncBuiltinESMExports(); };
+  try {
+    const r = retryRig(call => {
+      fs.mkdtempSync = ((prefix: string) => { refusedDirectory = true; throw Object.assign(Error(`ENOSPC ${prefix}`), { code: "ENOSPC" }); }) as typeof real;
+      syncBuiltinESMExports();
+      throw abandoned(call.seeded);
+    });
+    expect(refusedDirectory).toBeTrue();
+    expect(r.calls).toHaveLength(1);
+    expect(r.outcome).toEqual({ status: "unavailable", message: "Compiled hook unavailable. Check permissions and free space in the private hook cache." });
+    expect(r.unchanged).toBeTrue(); expect(r.names).toEqual(previousOnly);
+  } finally { restore(); }
 }, 60_000);
 
 for (const passes of [true, false]) native(`#1146 a first directory that cannot be removed changes nothing else when the retry ${passes ? "passes" : "fails"}`, () => {
