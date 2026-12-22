@@ -197,6 +197,15 @@ test("a changed home capture config does not reuse old capacity advice inside it
   expect(current.items.find(value => value.id === "capacity:proposal")!.title).toContain("2 d (tool 2 d), proposed");   // #1114
 }, 20_000);
 
+test("#1129 T11: a changed capacity setting drops the cached capacity advice", () => {
+  const base = home(), item: InboxItem = { id: "capacity:proposal", group: "alert", kind: "capacity", title: "Old cached proposal", at: new Date().toISOString(),
+    verbs: [{ id: "capacity_apply", label: "Apply..." }], link: { panel: "capacity" } };
+  const memo: CapacityMemo = { policy: policy(base), captureConfig: inboxCaptureConfigVersion(base), until: Date.now() + CAPACITY_CACHE_MS, item };
+  expect(computeInbox(base, memo).items[0]!.title).toBe("Old cached proposal");
+  writeFileSync(join(base, "settings.json"), JSON.stringify({ "capacity.retention_ceiling_days": 40 }));
+  expect(computeInbox(base, memo).items.find(value => value.id === "capacity:proposal")!.title).toContain("/ 40 d (tool 14 d)");
+}, 20_000);
+
 test("inbox capacity memo keeps its existing five-minute bound across observation appends", () => {
   const base = home(), now = Date.now(), clock = spyOn(Date, "now").mockImplementation(() => now);
   try {

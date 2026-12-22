@@ -160,7 +160,7 @@ test("bugs:capture-writer-applies-refused-settings: capture never applies a file
     { "capture.retention_days": 20, "capture.tool_retention_days": 10 },
     { "capture.retention_days": 60, "unknown.key": 1 },
     { "capture.retention_days": 60, "decay.days": 0 },
-    { "capture.retention_days": 60, "capacity.retention_ceiling_days": 10, "capacity.split_retention_floor_days": 30 },
+    { "capture.retention_days": 60, "capacity.retention_ceiling_days": 10, "capacity.split_retention_floor_days": 50 },
   ]) {
     settings(base, body);
     expect(() => loadSettings(base)).toThrow(MemoryConfigError);

@@ -18,7 +18,7 @@ import { METRICS_MAX_BYTES } from "./metrics.ts";
 import { MAX_LOG_BYTES } from "./lifecycle-log.ts";
 import { EMPTY_SHARD_IDLE_MS, RETIRED_GRACE_MS } from "./empty-shards.ts";
 import { OLD_SCRATCH_AGE_MS, CAPTURE_STALE_MS, SYNC_STALE_MS, SESSION_COVERAGE_DAYS } from "./doctor.ts";
-import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, PROJECT_DAYS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
+import { ACTIVITY_HALF_LIFE_DAYS, ACTIVITY_FLOOR, SPLIT_HORIZON_DAYS, GROWTH_DAYS, DEFAULT_DISK_SHARE, HOOK_PRESSURE_RSS_MB, HOOK_PRESSURE_WALL_MS, RETENTION_CEILING_DAYS, SPLIT_RETENTION_FLOOR_DAYS, LIVE_MCP_SEARCH_RSS_MB } from "./capacity-bounds.ts";
 import { SYNC_INTERVAL_MS, SYNC_BACKOFF_BASE_MS, SYNC_BACKOFF_CAP_MS, MAX_FAILURES, SYNC_IF_DUE_DEADLINE_MS } from "./sync-cadence.ts";
 import { CAPTURE_CONVERSATION_WEIGHT, CAPTURE_RECORD_WEIGHT, MONTH_DAYS, TIER_CAPTURE_WEIGHT, TIER_DEFAULT_WEIGHT, TIER_LONG_WEIGHT } from "./search-score.ts";
 import { EVIDENCE_DEFAULT_BYTES } from "./evidence.ts";
@@ -64,7 +64,7 @@ const b = (key: string, family: string, unit: SettingUnit, def: number, constant
 
 export const CLI_DEFAULTS = {
   "mcp.idle_exit_ms": null,
-  "capacity.disk_share": 0.02,
+  "capacity.disk_share": DEFAULT_DISK_SHARE,
   "gc.batches": 1,
   "brief.bytes": 2048,
   "list.limit": 50,
@@ -80,7 +80,7 @@ export const CLI_DEFAULTS = {
 export const SETTINGS: readonly SettingDef[] = [
   // Per-run defaults. A missing socket timer is distinct from a zero millisecond timer.
   a("mcp.idle_exit_ms", "cli", "ms", CLI_DEFAULTS["mcp.idle_exit_ms"], 0, 2_147_483_647, ["settings-registry.ts:CLI_DEFAULTS"]),
-  a("capacity.disk_share", "cli", "ratio", CLI_DEFAULTS["capacity.disk_share"], Number.MIN_VALUE, 1, ["settings-registry.ts:CLI_DEFAULTS"]),
+  a("capacity.disk_share", "cli", "ratio", DEFAULT_DISK_SHARE, Number.MIN_VALUE, 1, ["capacity-bounds.ts:DEFAULT_DISK_SHARE"]),
   a("gc.batches", "cli", "count", CLI_DEFAULTS["gc.batches"], 1, 1000, ["settings-registry.ts:CLI_DEFAULTS"]),
   a("brief.bytes", "cli", "bytes", CLI_DEFAULTS["brief.bytes"], 1, 8192, ["settings-registry.ts:CLI_DEFAULTS"]),
   a("list.limit", "cli", "count", CLI_DEFAULTS["list.limit"], 1, 100, ["settings-registry.ts:CLI_DEFAULTS"]),
@@ -122,13 +122,14 @@ export const SETTINGS: readonly SettingDef[] = [
   a("empty_shards.idle_ms", "housekeeping", "ms", EMPTY_SHARD_IDLE_MS, MINUTE, 365 * DAY, ["empty-shards.ts:EMPTY_SHARD_IDLE_MS"]),
   a("empty_shards.retired_grace_ms", "housekeeping", "ms", RETIRED_GRACE_MS, MINUTE, 7 * DAY, ["empty-shards.ts:RETIRED_GRACE_MS"]),
   a("doctor.old_scratch_age_ms", "housekeeping", "ms", OLD_SCRATCH_AGE_MS, HOUR, 365 * DAY, ["doctor.ts:OLD_SCRATCH_AGE_MS"]),
-  // Capacity advisor (#1114 owns the ceiling rework; only its configurability is required here).
+  // Capacity advisor (#1129 T11, D10). The hook thresholds stay within the #13 budget.
   a("capacity.activity_half_life_days", "capacity", "days", ACTIVITY_HALF_LIFE_DAYS, 1, YEARS_10, ["capacity-bounds.ts:ACTIVITY_HALF_LIFE_DAYS"]),
   a("capacity.activity_floor", "capacity", "ratio", ACTIVITY_FLOOR, 0, 1, ["capacity-bounds.ts:ACTIVITY_FLOOR"]),
   a("capacity.split_horizon_days", "capacity", "days", SPLIT_HORIZON_DAYS, 1, YEARS_10, ["capacity-bounds.ts:SPLIT_HORIZON_DAYS"]),
   a("capacity.growth_days", "capacity", "days", GROWTH_DAYS, 1, 365, ["capacity-bounds.ts:GROWTH_DAYS"]),
-  a("capacity.project_days", "capacity", "days", PROJECT_DAYS, 1, YEARS_10, ["capacity-bounds.ts:PROJECT_DAYS"]),
-  a("capacity.retention_ceiling_days", "capacity", "days", RETENTION_CEILING_DAYS, 1, YEARS_10, ["capacity-bounds.ts:RETENTION_CEILING_DAYS"]),
+  a("capacity.hook_rss_mb", "capacity", "mb", HOOK_PRESSURE_RSS_MB, 1, 150, ["capacity-bounds.ts:HOOK_PRESSURE_RSS_MB"]),
+  a("capacity.hook_p95_ms", "capacity", "ms", HOOK_PRESSURE_WALL_MS, 1, 150, ["capacity-bounds.ts:HOOK_PRESSURE_WALL_MS"]),
+  a("capacity.retention_ceiling_days", "capacity", "days", RETENTION_CEILING_DAYS, 1, 365, ["capacity-bounds.ts:RETENTION_CEILING_DAYS"]),
   a("capacity.split_retention_floor_days", "capacity", "days", SPLIT_RETENTION_FLOOR_DAYS, 1, YEARS_10, ["capacity-bounds.ts:SPLIT_RETENTION_FLOOR_DAYS"]),
   // Sync cadence.
   a("sync.interval_ms", "sync", "ms", SYNC_INTERVAL_MS, MINUTE, 7 * DAY, ["sync-cadence.ts:SYNC_INTERVAL_MS"]),

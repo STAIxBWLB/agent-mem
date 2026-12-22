@@ -87,8 +87,9 @@ export const SETTING_BOUNDS: Readonly<Record<string, { min: number; max: number;
   "capacity.activity_floor": { min: 0, max: 1, integer: false },
   "capacity.split_horizon_days": { min: 1, max: 3650, integer: true },
   "capacity.growth_days": { min: 1, max: 365, integer: true },
-  "capacity.project_days": { min: 1, max: 3650, integer: true },
-  "capacity.retention_ceiling_days": { min: 1, max: 3650, integer: true },
+  "capacity.hook_rss_mb": { min: 1, max: 150, integer: true },
+  "capacity.hook_p95_ms": { min: 1, max: 150, integer: true },
+  "capacity.retention_ceiling_days": { min: 1, max: 365, integer: true },
   "capacity.split_retention_floor_days": { min: 1, max: 3650, integer: true },
   "sync.interval_ms": { min: 60000, max: 604800000, integer: true },
   "sync.backoff_base_ms": { min: 60000, max: 86400000, integer: true },
@@ -236,7 +237,7 @@ export const strictAuthoredFloorDays = (base: string): number => authoredFloorDa
 export const RELATION_BUILT_INS: Readonly<Record<string, number>> = {
   "capture.tool_retention_days": 14, "capture.retention_days": 45, "candidates.age_days": CANDIDATE_AGE_MS / DAY, "candidates.shown_grace_days": CANDIDATE_SHOWN_GRACE_MS / DAY,
   "candidates.due_days": CANDIDATE_DUE_MS / DAY,
-  "recall.default_limit": 20,
+  "recall.default_limit": 20, "capacity.retention_ceiling_days": 45,
 };
 /** The R2 hook budget (#13): hook time budgets must fit inside it. */
 export const HOOK_BUDGET_MS = 150;
@@ -263,9 +264,10 @@ export function checkRelations(values: ReadonlyMap<string, number>, file: Valida
   const floor = v("candidates.age_days") + v("candidates.shown_grace_days");
   if (named("capture.retention_days", "candidates.age_days", "candidates.shown_grace_days") && v("capture.retention_days") < floor)
     failRelation(file, `capture.retention_days (${v("capture.retention_days")}) must be at least candidates.age_days + candidates.shown_grace_days (${floor})`);
-  // Judged only when the file sets both: a file with one of them stays valid when the other's built-in changes (#1114).
-  if (values.has("capacity.retention_ceiling_days") && values.has("capacity.split_retention_floor_days") && v("capacity.retention_ceiling_days") < v("capacity.split_retention_floor_days"))
-    failRelation(file, `capacity.retention_ceiling_days (${v("capacity.retention_ceiling_days")}) must be at least capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")})`);
+  // D10: a configured split floor may not pass the ceiling; only the candidate floor lifts that. A lowered ceiling alone is valid.
+  const ceiling = Math.max(v("capacity.retention_ceiling_days"), floor);
+  if (values.has("capacity.split_retention_floor_days") && v("capacity.split_retention_floor_days") > ceiling)
+    failRelation(file, `capacity.split_retention_floor_days (${v("capacity.split_retention_floor_days")}) must be at most ${ceiling}, the larger of capacity.retention_ceiling_days and candidates.age_days + candidates.shown_grace_days`);
   if (named("recall.default_limit", "recall.max_limit") && v("recall.default_limit") > v("recall.max_limit"))
     failRelation(file, `recall.default_limit (${v("recall.default_limit")}) must be at most recall.max_limit (${v("recall.max_limit")})`);
   // Only when the file sets both: a lower recall.max_limit alone lowers evidence's built-in default, as in the MCP tool.

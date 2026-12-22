@@ -41,6 +41,24 @@ The following group C values are read-only in `amem config show`.
 - `ingest.max_record_bytes` (256 KiB) bounds parser and header allocations. `ingest.max_discovery` (4096) bounds directory and index scans. `ingest.max_cursor_bytes` (128 KiB) bounds cursor and sidecar reads. `ingest.anchor_bytes` (1024) preserves the identity check on previously consumed input.
 - `capture_export.max_database_bytes` (512 MiB) limits scans of native databases that may lack a session index.
 
+## Capacity advisor
+
+`amem capacity`, `amem capacity apply`, the MCP tool `amem_capacity` and the console read these settings and refuse an invalid file. They change proposals only. Capture limits change after you confirm.
+
+| Key | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `capacity.disk_share` | 0.02 | above 0, up to 1 | Share of free disk the capture budget may use. `--disk-share` overrides it for one run. |
+| `capacity.growth_days` | 7 | 1 to 365 | Recent days used to measure capture growth |
+| `capacity.hook_rss_mb` | 100 | 1 to 150 | Hook p95 memory above this halves the proposed cap |
+| `capacity.hook_p95_ms` | 150 | 1 to 150 | Hook p95 time above this halves the proposed cap |
+| `capacity.retention_ceiling_days` | 45 | 1 to 365 | Longest authored window proposed |
+| `capacity.split_retention_floor_days` | candidate floor (37) | 1 to 3650 | Shortest authored window in a split. It can only raise the floor. |
+| `capacity.activity_half_life_days` | 14 | 1 to 3650 | Idle days that halve a shard's weight in a split |
+| `capacity.activity_floor` | 0.02 | 0 to 1 | Weight every shard keeps, however long it is idle |
+| `capacity.split_horizon_days` | 30 | 1 to 3650 | Days of growth a split leaves room for |
+
+The candidate floor is `candidates.age_days` plus `candidates.shown_grace_days`. Only that floor and a quiet shard's idle time can take a proposed window above the ceiling. A split floor above both the ceiling and the candidate floor is refused. A split floor below the candidate floor has no effect, and the report names the floor in force. Proposed tool windows stay at 14 days or less, except for idle time.
+
 ## Search ranking, briefs and recall
 
 These settings apply only to this machine. An explicit argument, such as a tool call's `limit`, wins over a configured default size. Searches and MCP recall refuse an invalid settings file; hooks use the built-in defaults.

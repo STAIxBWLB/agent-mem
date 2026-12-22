@@ -115,10 +115,19 @@ test("relations: refused, never clamped (R3)", () => {
   expect(() => loadSettings(base)).not.toThrow();
   settings(base, { "candidates.age_days": 40 });
   expect(refusal(() => loadSettings(base)).message).toContain("(47)");
-  // #1114: files valid under the earlier 365 and 30 built-ins stay valid; the relation needs both keys.
-  for (const single of [{ "capacity.split_retention_floor_days": 60 }, { "capacity.retention_ceiling_days": 30 }]) { settings(base, single); expect(() => loadSettings(base)).not.toThrow(); }
-  settings(base, { "capacity.retention_ceiling_days": 20, "capacity.split_retention_floor_days": 37 });
-  expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (37)");
+  // D10: a split floor may not pass max(ceiling, candidate floor), which is 45 or 37 built in. A lowered ceiling alone is valid.
+  for (const valid of [{ "capacity.retention_ceiling_days": 20 }, { "capacity.split_retention_floor_days": 45 }, { "capacity.split_retention_floor_days": 10 },
+    { "capacity.retention_ceiling_days": 20, "capacity.split_retention_floor_days": 37 }, { "capacity.retention_ceiling_days": 60, "capacity.split_retention_floor_days": 60 }]) {
+    settings(base, valid); expect(() => loadSettings(base)).not.toThrow();
+  }
+  settings(base, { "capacity.split_retention_floor_days": 46 });
+  expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (46) must be at most 45");
+  settings(base, { "capacity.retention_ceiling_days": 20, "capacity.split_retention_floor_days": 38 });
+  expect(refusal(() => loadSettings(base)).message).toContain("capacity.split_retention_floor_days (38) must be at most 37");
+  // An unset split floor is reported as the floor in force.
+  settings(base, { "candidates.age_days": 60, "capture.retention_days": 67 });
+  expect(resolveSetting("capacity.split_retention_floor_days", { base })).toEqual({ value: 67, source: "home" });
+  expect(resolveSetting("capacity.split_retention_floor_days", { base: temp() })).toEqual({ value: 37, source: "built-in" });
   settings(base, { "hook.handler_ms": 70 });
   expect(refusal(() => loadSettings(base)).message).toContain("must fit inside hook.handler_ms (70)");
   settings(base, { "hook.handler_ms": 75 });
