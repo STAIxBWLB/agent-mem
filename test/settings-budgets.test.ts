@@ -11,6 +11,7 @@ import { createMemoryMcp } from "../src/mcp-memory.ts";
 import { appendAlias } from "../src/memory/aliases.ts";
 import { CandidateStore } from "../src/memory/candidates.ts";
 import { CaptureStore } from "../src/memory/capture.ts";
+import { normalizeCaptureFields } from "../src/memory/capture-input.ts";
 import { MemoryConfigError } from "../src/memory/config.ts";
 import { searchAllProjects, vaultCandidatesAll } from "../src/memory/cross-project.ts";
 import { planGc, runGc } from "../src/memory/gc.ts";
@@ -370,4 +371,54 @@ test("the console inbox survives an invalid settings file and names it, until th
   const first = computeInbox(f.base), alert = first.items.find(item => item.id === "capacity:settings");
   expect(alert?.detail).toContain("settings.json"); expect(alert?.verbs).toEqual([]);
   f.set({}); expect(computeInbox(f.base, first.capacity).items.some(item => item.id === "capacity:settings")).toBe(false);
+});
+
+test("with an existing queue the inbox lists no candidates until an invalid settings file is repaired; other candidate errors surface", () => {
+  const f = rig(); aged(f, [1]); const queue = new CandidateStore({ memoryDir: f.base });
+  try { queue.put({ kind: "memory", project: f.project, text: "queued finding", noteKind: "finding", evidenceRefs: ["file:a.ts"], origin: "manual" } as unknown as Parameters<CandidateStore["put"]>[0], "public"); } finally { queue.close(); }
+  const groups = (previous?: ReturnType<typeof computeInbox>["capacity"]) => { const inbox = computeInbox(f.base, previous); return { inbox, candidates: inbox.items.filter(item => item.group === "candidate").length, alert: inbox.items.find(item => item.id === "capacity:settings") }; };
+  const before = groups(); expect([before.candidates, before.alert]).toEqual([1, undefined]);
+  writeFileSync(join(f.base, "settings.json"), "{ broken");
+  const broken = groups(before.inbox.capacity); expect(broken.candidates).toBe(0); expect(broken.inbox.items.map(item => item.id)).toEqual(["capacity:settings"]);
+  expect(broken.alert?.detail).toContain("settings.json"); expect([broken.inbox.more, broken.inbox.expiresAt]).toEqual([0, null]);
+  f.set({}); const after = groups(broken.inbox.capacity); expect([after.candidates, after.alert]).toEqual([1, undefined]);
+  rmSync(join(f.base, "candidates.db")); mkdirSync(join(f.base, "candidates.db")); expect(() => computeInbox(f.base)).toThrow("pending candidates unavailable");
+});
+
+test("a screened excerpt is empty when the redaction marker does not fit", async () => {
+  const marker = "[secret-screened]", screen = (text: string) => text.includes("x"), at = "2026-01-01T00:00:00.000Z";
+  const excerpt = (text: string, excerptBytes: number) => normalizeCaptureFields({ agent: "codex", event: "Stop", at, excerpt: text }, undefined, screen, { excerptBytes }).excerpt;
+  expect([excerpt("x", 1), excerpt("x marks", marker.length - 1), excerpt("x marks", marker.length), excerpt("ok", 1)]).toEqual(["", "", marker, "o"]);
+  expect(excerpt(marker, 5)).toBe(""); // staged under a higher limit, stored under a lower one
+  const f = gitRig(); f.set({ "capture.max_excerpt": 1 }); writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["q"] }));
+  const store = new CaptureStore({ memoryDir: f.base, project: f.project, cwd: f.root });
+  try { store.append({ project: f.project, agent: "codex", event: "Stop", excerpt: "q" }); expect(store.rows().map(row => row.excerpt)).toEqual([""]); } finally { store.close(); }
+  // A screened tool row or summary is still refused, not staged with an empty excerpt.
+  writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: ["r", "q"] })); const options = { base: f.base, cwd: f.root };
+  expect(await stageHookCapture("PostToolUse", { session_id: "s", tool_name: "Bash", tool_input: { command: "r" }, tool_response: "r" }, options)).toBeUndefined();
+  expect(await stageTranscriptCapture({ agent: "claude", event: "Compact", excerpt: "q", at }, options)).toBeUndefined();
+});
+
+test("#1129 D11: a running MCP server keeps its lock waits until restart, while a display read takes read.budget_ms per call", async () => {
+  const f = rig(), start = () => createMemoryMcp({ cwd: f.root, base: f.base, project: f.project });
+  new MemoryStore({ memoryDir: f.base }).close(); f.set({ "sqlite.busy_timeout_ms": 900, "candidates.busy_timeout_ms": 800, "read.budget_ms": 450 });
+  const waits: number[] = [], real = Database.prototype.run;
+  Database.prototype.run = function (this: Database, ...args: Parameters<typeof real>) { const wait = /busy_timeout = (\d+)/.exec(String(args[0]))?.[1]; if (wait) waits.push(Number(wait)); return real.apply(this, args); } as typeof real;
+  const during = async (mcp: ReturnType<typeof start>, tool: "amem_work_state_write" | "amem_search" | "amem_remember", args: Record<string, unknown>) => { waits.length = 0; await mcp.tools[tool](args); return [...waits]; };
+  const calls = async (mcp: ReturnType<typeof start>, text: string) => ({ work: await during(mcp, "amem_work_state_write", { list: "w", fields: { status: "doing" } }),
+    search: await during(mcp, "amem_search", { query: "anything" }), propose: await during(mcp, "amem_remember", { text }) });
+  const budget = (list: number[], max: number) => list.some(wait => wait > max - 100 && wait <= max);
+  try {
+    const mcp = start();
+    try {
+      await during(mcp, "amem_remember", { text: "first proposal opens the queue" });
+      f.set({ "sqlite.busy_timeout_ms": 30, "candidates.busy_timeout_ms": 20, "read.budget_ms": 10 });
+      const { work, search, propose } = await calls(mcp, "second proposal");
+      expect(Math.max(...work)).toBe(900); expect(propose).toContain(800); // work lists and the candidate queue
+      expect(Math.min(...search)).toBeLessThanOrEqual(10); expect(budget(search, 450)).toBeFalse(); // a display read: the new budget
+      expect(budget(propose, 450)).toBeTrue(); // a proposal's note lookup: the store's own budget
+    } finally { mcp.close(); }
+    const restarted = start();
+    try { const { work, search, propose } = await calls(restarted, "third proposal"); expect(Math.max(...work, ...search, ...propose)).toBe(30); expect(propose).toContain(20); } finally { restarted.close(); }
+  } finally { Database.prototype.run = real; }
 });

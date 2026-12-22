@@ -237,8 +237,9 @@ export function normalizeCaptureFields(input: CaptureFields, now: () => number =
   const status = str(input.status, 64) ? input.status! : null;
   const paths = (input.paths ?? []).map(String).filter((p) => p && !isDenied(input.event === "Record" ? p.split("#")[0]! : p, caps.denyPaths ? [...caps.denyPaths] : [])).slice(0, maxPaths).map((p) => p.slice(0, 400));
   // `<private>` spans go first: they are never screened, counted or stored. The cap applies to what is left.
-  let excerpt = stripPrivateSpans(input.excerpt ?? "").slice(0, maxExcerpt);
-  if (excerpt && screen(excerpt)) excerpt = "[secret-screened]";
+  const text = stripPrivateSpans(input.excerpt ?? ""), marker = "[secret-screened]";
+  let excerpt = text.slice(0, maxExcerpt);
+  if (text === marker || excerpt && screen(excerpt)) excerpt = marker.length <= maxExcerpt ? marker : ""; // the limit holds for the marker too
   const session = typeof input.session === "string" && SESSION_KEY.test(input.session) ? input.session : undefined;
   const subagent = input.subagent === true;
   return { at, agent: input.agent, event: input.event, tool, paths, status, excerpt,

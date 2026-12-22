@@ -107,6 +107,14 @@ Two kinds of row apply `capture.max_excerpt` as a number of UTF-8 bytes, so they
 
 A short wait makes commands report a busy store sooner and sends more capture rows to the spool. Placement, purge and sync import keep their fixed waits.
 
+Restart running MCP servers after you change a lock wait. Only a restart guarantees that a running server uses the new value:
+
+- `sqlite.busy_timeout_ms`: note and work list waits stay as they were when the server opened its session.
+- `candidates.busy_timeout_ms`: the wait stays as it was when the session first used the candidate queue.
+- `read.budget_ms`: search, evidence, show, timeline, graph, brief and vault candidate calls read the new value each time. The similar-note lookup of `amem_remember` keeps the old one.
+
+If `capture.max_excerpt` is too small for the marker that replaces screened text (17 characters), the stored excerpt is empty.
+
 If `settings.json` is invalid, `amem status`, `amem projects` and `amem sync --status` keep working on the built-in values, and `amem status` names the problem. Commands that open a store refuse until the file is fixed. Hooks and `amem ingest` use the built-in values.
 
 ## Capture export

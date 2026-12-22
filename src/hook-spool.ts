@@ -756,15 +756,16 @@ export async function stageHookCapture(event: string, input: unknown, options: O
   // a non-empty agent_id marks a subagent (or in-process teammate) event. Both are read from the already-screened input.
   const session = captureSessionKey(value.session_id);
   const subagent = typeof value.agent_id === "string" && value.agent_id.length > 0;
+  let screened = false; // the marker is absent when it does not fit capture.max_excerpt
   const capture = normalizeCaptureFields({ agent: options.agent ?? "claude", event, paths, status: event === "PostToolUseFailure" ? "failed" : "ok",
     ...(session ? { session } : {}), ...(subagent ? { subagent: true } : {}),
     ...(typeof value.tool_name === "string" ? { tool: value.tool_name } : {}), excerpt },
     undefined,
-    (text: string) => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),   // keep the normalizer's screen as well as the full envelope and bounded tool text screens
+    (text: string) => screened = looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),   // keep the normalizer's screen as well as the full envelope and bounded tool text screens
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, ...(configured.denyPaths.length ? { denyPaths: configured.denyPaths } : {}) });
   // The unchanged normalizer screen and final whole-capture policy also cover the joined input/content.
   // Enriched tool rows are refused rather than persisting the normalizer's redaction marker.
-  if (toolEvent && capture.excerpt === "[secret-screened]") return undefined;
+  if (toolEvent && (screened || capture.excerpt === "[secret-screened]")) return undefined;
   const policy = createStandalonePolicy(configuredPolicyOptions(base, cwd, options.policy));
   if (!await policy.screen({ cwd, capture })) return refusedByPolicy(options);
   return publishCapture(event, capture, { ...options, cwd, base });
@@ -790,11 +791,12 @@ export async function stageTranscriptCapture(input: CaptureFields, options: Opti
       || !await policy.screen({ cwd, input, paths: line.anchors.map(anchor => anchor.split("#")[0]!) })) { onRecordDrop?.("record_policy"); return; }
     if (Buffer.byteLength(line.line) > configured.excerptBytes) { onRecordDrop?.("record_length"); return; }
   }
+  let screened = false;
   const capture = normalizeCaptureFields({ ...input, excerpt: clipCaptureUtf8(stripPrivateSpans(input.excerpt ?? ""), configured.excerptBytes) }, undefined,
-    text => looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),
+    text => screened = looksSecret(text) || configured.piiPatterns.some(pattern => fold(text).includes(fold(pattern))),
     { excerptBytes: configured.excerptBytes, paths: configured.capturePaths, denyPaths: configured.denyPaths });
   if (record && (capture.excerpt !== input.excerpt || JSON.stringify(capture.paths) !== JSON.stringify(input.paths ?? []))) { onRecordDrop?.("record_policy"); return; }
-  if (capture.excerpt === "[secret-screened]" || !await policy.screen({ cwd, capture })) { if (record) onRecordDrop?.("record_policy"); return; }
+  if (screened || capture.excerpt === "[secret-screened]" || !await policy.screen({ cwd, capture })) { if (record) onRecordDrop?.("record_policy"); return; }
   beforePublish?.();
   return publishCapture(input.event, capture, { ...options, cwd, base }, hash(receiptIdentity === undefined ? JSON.stringify(capture) : JSON.stringify([capture, receiptIdentity])).slice(0, 32));
 }

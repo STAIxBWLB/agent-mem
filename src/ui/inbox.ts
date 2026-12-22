@@ -72,12 +72,12 @@ const order = (a: InboxItem, b: InboxItem) => Number(b.group === "alert") - Numb
 /** Only row-rendered fields cross the worker boundary; details stay in the item's panel. */
 export function computeInbox(base: string, previous?: CapacityMemo, beforeProject?: (project: string) => void): InboxComputation {
   const revision = inboxPolicyVersion(base), policy = configuredPolicy(base), active = lifecycleResolver(base), aliases = effectiveAliases(base);
-  const items: InboxItem[] = []; let count = 0, expiresAt: number | null = null;
+  const items: InboxItem[] = [], captureConfig = inboxCaptureConfigVersion(base); let count = 0, expiresAt: number | null = null, refused: MemorySettingsError | undefined;
   const add = (item: InboxItem) => {
     if (!policy.screenStandalone(item)) return;
     count++; items.push(item); items.sort(order); if (items.length > INBOX_MAX_ITEMS) items.pop();
   };
-  withPendingCandidates(base, reader => {
+  try { withPendingCandidates(base, reader => {
     expiresAt = reader.nextExpiry();
     const projects = [...new Set(reader.projects().map(project => aliases.get(project) ?? project))].filter(project => active(project) === "active").sort();
     const reuseShared = !existsSync(join(base, "shards.json")) && aliases.size === 0;
@@ -105,19 +105,23 @@ export function computeInbox(base: string, previous?: CapacityMemo, beforeProjec
         } finally { if (!reuseShared) store?.close(); }
       }
     } finally { shared?.close(); }
-  });
+  }); } catch (error) {
+    // #1129 D11: an invalid settings file leaves only its alert; the block below reports it.
+    if (!(error instanceof MemorySettingsError)) throw error;
+    refused = error;
+  }
   let capacity = previous;
-  const captureConfig = inboxCaptureConfigVersion(base);
   // ponytail: resource advice is cached for at most five minutes. The Capacity panel/action still computes fresh
   // advice; incremental capture counters and bounded asynchronous native readings are the upgrade path.
-  if (!capacity || capacity.policy !== revision || capacity.captureConfig !== captureConfig || Date.now() >= capacity.until) {
+  if (refused || !capacity || capacity.policy !== revision || capacity.captureConfig !== captureConfig || Date.now() >= capacity.until) {
     let item: InboxItem | null = null;
     if (existsSync(base)) {
       let report: ReturnType<typeof capacityReport> | undefined;
-      try { report = capacityReport({ memoryDir: base }); }
+      try { if (refused) throw refused; report = capacityReport({ memoryDir: base }); }
       catch (error) {
-        // An invalid settings file must not hide the rest of the inbox: it becomes the alert instead of the advice.
+        // The alert replaces the advice, and no candidate is listed under lifecycle rules that cannot be read.
         if (!(error instanceof MemorySettingsError)) throw error;
+        items.length = 0; count = 0; expiresAt = null;
         item = { id: "capacity:settings", group: "alert", kind: "capacity", title: "Capture capacity unavailable: settings.json is invalid", detail: oneLine(error.clientText, 300),
           at: new Date().toISOString(), chip: { text: "settings", tone: "warn" }, verbs: [], link: { panel: "capacity" } };
       }

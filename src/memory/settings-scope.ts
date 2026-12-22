@@ -7,8 +7,8 @@ import { installSettingsScope, SETTINGS_FILE } from "./settings-path.ts";
  * first read of a settings file inside it keeps its outcome (the values, a missing file or the refusal) and every later read in that
  * scope gets the same one, so a file edited, repaired or created midway never mixes two versions. Nothing is read when it opens.
  *
- * Outside a scope every call reads the file itself, as before: hooks and ingest, the MCP server, library callers (one read per
- * call), and D8's `status`, `projects` and `sync --status`. A scope lives as long as its command; this is not a process cache.
+ * Outside a scope every call reads the file itself, as before: hooks and ingest, the MCP server (its open stores keep their waits,
+ * D11), library callers (one read per call), and D8's `status`, `projects` and `sync --status`. A scope lives as long as its command; this is not a process cache.
  */
 type Outcome = { value: ReadonlyMap<string, number> } | { error: unknown };
 type Scope = Map<string, Outcome>;
