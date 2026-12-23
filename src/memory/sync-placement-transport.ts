@@ -103,11 +103,14 @@ class ReintroducedPurgeRow extends Error {
   constructor() { super("Placement sync refused (purged ID reappeared in a successor source); stop publication and reconcile the successor using docs/purge.md."); }
 }
 function emptyHistory(): ShardHistory { return { rows: new Map(), files: new Map(), origins: new Map(), manifests: new Map(), version: "v3" }; }
+/** Bench-only, disjoint costs inside the policy-evaluation phase. */
+type PolicyTiming = (kind: "complete" | "fence" | "callback", ms: number) => void;
+
 /** Internal phase observer is a fault seam, not part of SyncOptions or the package barrel. */
-export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[]): Promise<SyncResult> {
+export async function syncPlacementMemory(store: MemoryStore, opts: SyncOptions = {}, phase?: Phase, testOnlyError?: (error:unknown)=>void, testOnlyClock?: () => number, targets?: readonly MemoryStore[], timing?: PolicyTiming): Promise<SyncResult> {
   const refusal = successorBindingForHome(store.profile.home, store.profile) ? undefined : purgePublicationRefusal(store.profile.home);
   if (refusal) return { ok: false, pushed: false, entries: 0, error: refusal };
-  return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets).run();
+  return new PlacementTransport(store, opts, phase, testOnlyError, testOnlyClock, targets, timing).run();
 }
 
 type RemoteReadOptions = Pick<SyncOptions, "signal" | "visibility">;
@@ -264,7 +267,7 @@ class PlacementTransport {
   /** #288 step 1: the journal-objects bound's own composition, numbers only, set where the bound is measured. */
   journalObjects?: PlacementJournalObjectComposition;
   readonly selected?: readonly MemoryStore[];
-  constructor(store: MemoryStore, opts: SyncOptions, phase?: Phase, testOnlyError?: (error:unknown)=>void, clock: () => number = () => performance.now(), selected?: readonly MemoryStore[]) { this.selected=selected; this.clock=clock; this.progress=opts.progress; this.testOnlyError=testOnlyError; this.store = store; this.opts = opts; this.phase = phase; this.home = store.profile.home; this.root = join(this.home, "shard-sync-placement"); this.cache = join(this.root, "objects.git"); }
+  constructor(store: MemoryStore, opts: SyncOptions, phase?: Phase, testOnlyError?: (error:unknown)=>void, clock: () => number = () => performance.now(), selected?: readonly MemoryStore[], readonly timing?: PolicyTiming) { this.selected=selected; this.clock=clock; this.progress=opts.progress; this.testOnlyError=testOnlyError; this.store = store; this.opts = opts; this.phase = phase; this.home = store.profile.home; this.root = join(this.home, "shard-sync-placement"); this.cache = join(this.root, "objects.git"); }
   private rebind?: SuccessorRebindPlan;
   private refFor(realm: ShardSyncRealm): string {
     return this.rebind ? successorRefFor(this.rebind, realm.scope === "user" ? "user" : digest(realm.key)) : shardSyncRef(realm);
@@ -297,6 +300,7 @@ class PlacementTransport {
     if (!active || active.profile.placementHead !== this.epochHash || active.epoch.homeHash !== this.journal.epoch.homeHash) refuse("epoch");
   }
   verify(fresh: boolean): void {
+    const started = this.timing && this.phaseNow === "policy-evaluation" ? performance.now() : undefined;
     const complete = fresh || this.provedAt === undefined || this.clock() - this.provedAt >= PLACEMENT_PROOF_REUSE_MS;
     // #656: a reused-proof check may reuse the prune-advance answer while its files keep their stamps; a complete proof reads in full.
     if (complete) this.metadata(); else withPlacementFenceMemo(() => this.metadata());
@@ -316,6 +320,8 @@ class PlacementTransport {
     for (const target of this.targets) for (const check of target.selectorChecks ?? []) check();
     // #656: a reused proof runs no file or host callout between the two reads, so the opening metadata() covers it.
     if (complete) this.metadata();
+    this.assertScreen();
+    if (started !== undefined) this.timing!(complete ? "complete" : "fence", performance.now() - started);
   }
   /** Fence check inside a proof scope: reuses a complete proof no older than PLACEMENT_PROOF_REUSE_MS. */
   check = (): void => this.verify(false);
@@ -336,12 +342,30 @@ class PlacementTransport {
     if(!this.syncLockHeld||!this.rootMutation||!this.homeMutation||!this.targets.length||this.targets.some(target=>!target.mutation))return false;
     try{this.metadata();return true;}catch{return false;}
   }
+  // null means no extra screen. Only an undeclared callback has undefined identity.
+  private screenIdentity: string | null | undefined;
+  private invalidScreenIdentity = false;
+  private currentScreenIdentity() {
+    if (this.opts.screen === undefined) return null;
+    try { return rowScreenIdentity(this.opts.screen); }
+    catch {
+      // Keep only the cause across preflight's category-only rethrow.
+      this.invalidScreenIdentity = true;
+      this.refusal = "policy";
+      refuse("policy");
+    }
+  }
+  private assertScreen(): void {
+    if (this.screenIdentity === undefined || this.currentScreenIdentity() === this.screenIdentity) return;
+    this.refusal = "policy";
+    refuse("policy");
+  }
   /** #612: the no-op reuse key over this run's captured and freshly read inputs; undefined when any input is missing. */
   noopSlot(): string { return digest(canonicalJSON({epochHash:this.epochHash,realms:this.targets.map(physical)})); }
   noopKey(): string|undefined {
     const capture=this.capture,version=amemReaderVersion();if(!capture||!version||!this.writerInventory||!this.epochHash)return undefined;
-    // An arbitrary host screen has no cross-run identity, so it always takes the full path; only the package's deterministic screen binds.
-    const screenIdentity=this.opts.screen===undefined?null:rowScreenIdentity(this.opts.screen);if(screenIdentity===undefined)return undefined;
+    const screenIdentity = this.screenIdentity;
+    if (screenIdentity === undefined) return undefined;
     return placementNoopKey({version,screenIdentity,writersHash:hashJSON({writers:this.writerInventory.writers,revision:this.writerInventory.revisionHash??null}),
       policyHash:capture.context.policyHash,sourceHash:capture.context.sourceHash,aliasesHash:capture.context.aliasesHash,contextHash:placementCaptureContextHash(capture),
       markerHash:capture.markerHash,remoteHash:digest(this.url),journal:{sequence:this.journal.sequence,headHash:this.journal.headHash},
@@ -592,11 +616,22 @@ class PlacementTransport {
   }
   evaluate(value: unknown) {
     // The configured policy is read once; complete proofs on both sides bind that read to the captured policy hash.
-    if (!this.evaluator) { this.prove(); this.evaluator = outboundPolicyEvaluator(this.home, this.opts.screen); this.prove(); }
+    if (!this.evaluator) {
+      this.prove();
+      // Time only the extra screen body. Identity and fence selection still see the original screen.
+      const { screen } = this.opts, timing = this.timing;
+      this.evaluator = outboundPolicyEvaluator(this.home, screen && timing ? row => {
+        if (this.phaseNow !== "policy-evaluation") return screen(row);
+        const started = performance.now();
+        const accepted = screen(row);
+        timing("callback", performance.now() - started);
+        return accepted;
+      } : screen);
+      this.prove();
+    }
     const evaluate = this.evaluator;
-    // #656: no screen or a package-owned deterministic screen is pure and in memory, so the fence is checked once per 64-row
-    // slice; the closing prove() in materialize still binds every verdict before planning. A host callback keeps the per-row pair.
-    if (this.opts.screen === undefined || rowScreenIdentity(this.opts.screen) !== undefined) {
+    // Only known pure screens use slices. The closing proof also checks the final partial slice.
+    if (this.screenIdentity !== undefined) {
       if (this.evaluated++ % 64 === 0) this.check();
       return evaluate(structuredClone(value) as Record<string, unknown>);
     }
@@ -904,6 +939,7 @@ class PlacementTransport {
         }
       }
       this.enter("source-capture");
+      this.screenIdentity = this.currentScreenIdentity();
       try { await yieldTurn();await this.preflight();for(const target of this.targets)if(existsSync(join(target.store.dir,"local",`publisher-boundary-${this.machineId}.json`)))assertPublisherBoundary(target.store.profile,target.mutation!);await yieldTurn();await this.startCapture(); }
       catch(error) { if(error instanceof ReintroducedPurgeRow)throw error;if(retained)return await this.terminalUnknown(retained);if(placementSyncBoundReceipt(error))throw error;throw new PlacementSyncRefusal(placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other"); }
       if(retained){
@@ -941,7 +977,7 @@ class PlacementTransport {
       await yieldTurn();const applications=await this.applicationCoordinator();await applications.prepare();
       if(!retained&&!material.events.length&&!changed&&!this.importsNeeded()){
         this.attemptHash=undefined;
-        if(noopKey&&this.decisionCounts&&noopKey===this.noopKey()){writePlacementNoopCache(this.home,this.noopSlot(),noopKey,this.decisionCounts);this.noopKept=true;}
+        if(noopKey&&this.decisionCounts&&noopKey===this.noopKey()){this.assertScreen();writePlacementNoopCache(this.home,this.noopSlot(),noopKey,this.decisionCounts);this.noopKept=true;}
         return this.result(true,"not-needed");
       }
       if(!retained){await this.observe("before-plan-fsync");await yieldTurn();this.prove();preparePlacementPublication(this.home,material.bundle,this.storage());await this.observe("plan-fsynced");await yieldTurn();this.prove();}
@@ -998,7 +1034,7 @@ class PlacementTransport {
       if (error instanceof LocalKeyOptInRefusal) { this.failureCause = "unavailable"; return this.result(false, "not-needed", error.message); }
       // #426: name the failing check by a fixed category and the phase; never the error's own text, which may carry a path.
       this.refusal=error instanceof PlacementLockBusy ? "lock" : placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other";
-      return this.result(false,"not-needed",placementRefusalMessage(this.refusal,this.phaseNow));
+      return this.result(false,"not-needed",placementRefusalMessage(this.refusal,this.phaseNow,this.invalidScreenIdentity));
     }finally{
       let ownedCache=true;try{this.metadata();}catch{ownedCache=false;}
       // #612: every terminal path other than a full-path not-needed or a cache hit invalidates its slot, but only once admission

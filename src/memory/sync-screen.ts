@@ -1,3 +1,4 @@
+import { PlacementSyncRefusal } from "./sync-placement-refusal.ts";
 import { SESSION_KEY } from "./capture-input.ts";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
@@ -68,8 +69,7 @@ export function syncOutboundContent(row: unknown): Record<string, unknown> {
 export type RowScreen = (row: Record<string, unknown>) => boolean;
 /**
  * #612: screens whose verdict is a pure function of standalone policy options, recorded with the canonical digest of those
- * options. Package-internal: only these may share a cross-run no-op cache identity; any other host callback has none and
- * always takes the full path.
+ * options. Keep these package-owned identities separate from host declarations.
  */
 const deterministicScreens = new WeakMap<RowScreen, string>();
 export function deterministicRowScreen(options: { denyPaths?: readonly string[]; piiPatterns?: readonly string[] }): RowScreen {
@@ -78,7 +78,27 @@ export function deterministicRowScreen(options: { denyPaths?: readonly string[];
   deterministicScreens.set(screen, createHash("sha256").update(JSON.stringify(frozen)).digest("hex")); return screen;
 }
 /** The cross-run identity of a screen, or undefined for an arbitrary callback (which has none). */
-export function rowScreenIdentity(screen: RowScreen): string | undefined { return deterministicScreens.get(screen); }
+export function rowScreenIdentity(screen: RowScreen): string | undefined {
+  const read = declaredScreens.get(screen);
+  if (!read) return deterministicScreens.get(screen);
+  let revision: string;
+  try { revision = read(); } catch { throw new PlacementSyncRefusal("policy"); }
+  if (typeof revision !== "string" || revision.length > 1024 || !revision.trim() || Buffer.byteLength(revision) > 1024)
+    throw new PlacementSyncRefusal("policy");
+  return createHash("sha256").update(JSON.stringify(["agent-mem.host-row-screen/v1", revision])).digest("hex");
+}
+
+const declaredScreens = new WeakMap<RowScreen, () => string>();
+/**
+ * Opt into placement slice checks and persistent no-op reuse. Both callbacks must be pure and synchronous.
+ * identity() must cover the rules and every verdict input, and never repeat for different inputs across restarts.
+ * Use a plain screen if you cannot guarantee this. See docs/contracts.md, Placement no-op cache.
+ */
+export function declaredRowScreen(screen: RowScreen, { identity }: { identity: () => string }): RowScreen {
+  const wrapped: RowScreen = row => screen(row);
+  declaredScreens.set(wrapped, () => identity());
+  return wrapped;
+}
 export type SyncPolicyCategory = StandalonePolicyDecline | "host";
 export type OutboundVerdict = { ok: true } | { ok: false; category: SyncPolicyCategory };
 /** One evaluator for actual sync and public inspection, with the same projection and AND composition. */

@@ -16,11 +16,11 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 test("index runtime exports and host API match main 7cb641fc", async () => {
   const api = await import("../src/index.ts"), names = Object.keys(api).sort();
   // #680 and #796 add the first three exports. #887 adds RecallBusyError, RECALL_BUSY_MESSAGE and McpCallBusyError.
-  // #890 adds ProfileLockError. The rest must still match main 7cb641fc.
-  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries", "RecallBusyError", "RECALL_BUSY_MESSAGE", "McpCallBusyError", "ProfileLockError"];
+  // #890 adds ProfileLockError. #1167 adds declaredRowScreen. The rest must still match main 7cb641fc.
+  const added = ["buildHandoffBrief", "READ_CURATED_MAX_IDS", "readCuratedEntries", "RecallBusyError", "RECALL_BUSY_MESSAGE", "McpCallBusyError", "ProfileLockError", "declaredRowScreen"];
   expect(added.every(name => names.includes(name))).toBe(true);
   const base = names.filter(name => !added.includes(name));
-  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(376); expect(base).toHaveLength(369);
+  expect(api.HOST_API_VERSION).toBe(1); expect(names).toHaveLength(377); expect(base).toHaveLength(369);
   expect(createHash("sha256").update(JSON.stringify(base)).digest("hex")).toBe("9a984261120a3c938c0ea2ee95dcce31e68111afd55fe375634d3ec5f9fc95f0");
 });
 
