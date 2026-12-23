@@ -461,6 +461,13 @@ native("#1146 the shipped verification activates on the first attempt or after o
   expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
 }, 60_000);
 
+native("#1146 a clean first attempt activates without a retry note", () => {
+  const r = retryRig(() => {});
+  expect(r.outcome).toEqual({ status: "active", message: "Verified and activated the compiled hook." });
+  expect(r.calls.map(call => call.seeded)).toEqual([true, false]);
+  expect(r.names).toEqual(["active.json", readRuntime(r.f.dir)!.image]);
+}, 60_000);
+
 for (const failing of [1, 2]) native(`#1146 an abandoned worker in case ${failing}, then a clean attempt, activates and reports the retry`, () => {
   let kept = false;
   const r = retryRig((call, calls) => {
