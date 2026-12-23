@@ -106,7 +106,7 @@ export function vaultResultText(result: VaultResultReport, s: Style = PLAIN, opt
     for (const command of item.next ?? []) report.next(command);
   }
   report.section("Result");
-  report.note(`${result.items.filter(item => item.state === "done" || item.state === "already-linked").length} of ${plural(result.items.length, "note")} complete.${result.checkedOnly ? " This was a check only; nothing was written." : ""}`);
+  report.note(`${result.items.filter(item => item.state === "done" || item.state === "already-linked").length} of ${plural(result.items.length, "note")} complete.${result.checkedOnly ? " This was a check only: the command itself wrote nothing." : ""}`);
   report.note(RETENTION);
   return done(report, s);
 }

@@ -11,7 +11,7 @@ export interface FakeVmem {
   /** Keep notes and log lines in `state.json` and record real vault links, as vmem's confirm does. */
   live?: boolean; ids?: Record<string, { project: string }>;
   /** Where a live confirm stops: killed (`die`), failing (`fail`) or waiting (`waitAt`, until the file `go` exists). `only` limits it to one entry. */
-  die?: "start" | "note" | "log" | "link"; failAt?: "log" | "link"; waitAt?: "start" | "note" | "log" | "link"; only?: string;
+  die?: "start" | "note" | "log" | "link"; failAt?: "log" | "link"; waitAt?: "lock" | "start" | "note" | "log" | "link"; only?: string;
   refuse?: Record<string, { code: string; message: string }>; warnings?: string[];
 }
 export interface FakeState { notes: Record<string, string>; log: string[] }
@@ -53,7 +53,7 @@ if (import.meta.main) {
     const refusal = config.refuse?.[id];
     if (!args.includes("--confirm")) out({ ...base, ok: true, preview: true, ...config.previews?.[id] });
     const refused = (code: string, message: string) => out({ ...base, ok: false, issues: [{ code, severity: "error", message }] }, 1);
-    const at = async (point: "start" | "note" | "log" | "link") => {
+    const at = async (point: "lock" | "start" | "note" | "log" | "link") => {
       if (config.only !== undefined && config.only !== id) return;
       if (config.waitAt === point) while (!existsSync(join(home, "go"))) await Bun.sleep(20);
       if (config.die === point) process.kill(process.pid, "SIGKILL");
@@ -61,6 +61,7 @@ if (import.meta.main) {
     if (existsSync(join(home, "mutation.lock"))) refused("LOCKED", "vault mutation lock unavailable; existing lock is preserved");
     if (refusal) refused(refusal.code, refusal.message);
     if (flag("--fingerprint") !== fingerprint) refused("V09", "stale or missing preview fingerprint");
+    await at("lock");
     writeFileSync(join(home, "mutation.lock"), "");
     const { unlinkSync } = await import("node:fs"), record = async () => { const writer = open(); try { await recordVaultLink(writer, id, path, { project, policy: createStandalonePolicy() }); } finally { writer.close(); } };
     await at("start");

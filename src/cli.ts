@@ -1993,7 +1993,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       if (result.state !== "complete") context.onExitCode?.(EXIT.fail);
       try {
         administrative(result);
-        return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `Run amem vault-promote --result ${planId} --json.`);
+        return options["--json"] ? JSON.stringify(result, null, 2) : screenedText(vaultResultText(result, outputStyle(context, options), layout), `${reading ? "" : "The confirm ran, and notes may have been written. "}Run amem vault-promote --result ${planId} --json.`);
       } catch (error) {
         if (reading || !(error instanceof ReadPolicyWithheld)) throw error;
         throw new ReadPolicyWithheld("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");

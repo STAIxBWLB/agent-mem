@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { memorySubprocessEnv } from "./platform.ts";
@@ -57,6 +57,8 @@ export interface VmemClient {
   /** Undefined when the vault has no note at exactly this path. */
   note(vault: string, path: string): VmemNote | undefined;
   promotions(vault: string, id: string): VmemLogEvents;
+  /** Whether vmem's lock file is in this vault. True as well when that cannot be told. Only its presence is looked at. */
+  locked(root: string): boolean;
 }
 
 const record = (value: unknown): Record<string, unknown> | undefined => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
@@ -249,6 +251,9 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       try { note = show(vault, path, 65_536, "note"); }
       catch (error) { if (error instanceof VaultPromoteRefusal && error.declined === "note: unknown target") return undefined; throw error; }
       return { hash: note.hash, promotedFrom: frontmatterField(note.content, "promoted_from") };
+    },
+    locked(root) {
+      try { return lstatSync(join(root, "mutation.lock"), { throwIfNoEntry: false }) !== undefined; } catch { return true; }
     },
     promotions(vault, id) {
       const value = record(json(["log", "grep", vault, id, "--type", "LEARN", "--limit", "200"], "vault log")) ?? malformed("vault log");

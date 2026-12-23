@@ -40,6 +40,8 @@ export interface VaultConfirmOptions { now: () => number; remaining: () => numbe
 
 const quote = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 const codeOf = (error: unknown): VmemIssue => ({ code: "vmem", severity: "error", message: error instanceof VaultPromoteRefusal ? error.declined ?? "vmem gave no usable answer" : "the entry could not be read in amem" });
+const STILL_OPEN = "vmem gave no answer for this note and may still be working on it. Make sure no vmem is running.";
+const VAULT_LOCKED = "The vault's mutation.lock is held. Wait for other vmem commands. vmem recover does not cover this lock: only if no vmem is running, remove mutation.lock from the vault directory yourself.";
 const NOTHING = { note: "not-expected", link: "not-expected", log: "not-expected" } as const;
 
 export async function confirmVaultPlan(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions): Promise<VaultResultReport> {
@@ -101,6 +103,8 @@ type Outcome = Pick<VaultResultReportItem, "state"> & Partial<VaultResultReportI
 class ItemRun {
   /** vmem is still working on this item: nothing else may be sent. */
   unanswered = false;
+  /** This run saw the only vmem that was sent for this item end, although it gave no readable answer. */
+  private ended = false;
   private entry: VaultEntryState | undefined;
   private entryUnread = false;
   private readonly request: VmemPreviewRequest;
@@ -174,7 +178,7 @@ class ItemRun {
       let owner: string | null | undefined;
       try { owner = client.note(this.request.vault, preview.path!)?.promotedFrom; } catch { owner = undefined; }
       if (owner === undefined) return this.unknown([], "The note vmem offers could not be read. Nothing more was sent.", preview.path);
-      if (owner !== `mem:${item.id}`) return { ...await this.verify(preview.path), ...this.newPlan("changed", "vmem offers a note that was not made from this entry.") };
+      if (owner !== `mem:${item.id}`) return this.changedSince(preview.path, "vmem offers a note that was not made from this entry.");
       if (preview.alreadyLinked) return this.verify(preview.path);
       if (!writes || stopped) return this.verify(preview.path);
       return await this.blocked(preview) ?? this.send(preview);
@@ -182,13 +186,19 @@ class ItemRun {
     if (preview.action === "link") {
       if (preview.alreadyLinked) return this.verify(preview.path);
       if (!writes || stopped) return this.verify(preview.path);
-      if (vaultContentDigest(preview) !== item.contentDigest) return { ...await this.verify(preview.path), ...this.newPlan("changed", "The note to link changed after the preview.") };
+      if (vaultContentDigest(preview) !== item.contentDigest) return this.changedSince(preview.path, "The note to link changed after the preview.");
       return await this.blocked(preview) ?? this.send(preview);
     }
     if (!writes || stopped) return this.verify(preview.path);
     const refusal = this.mayCreateAgain(preview);
     if (refusal) return refusal;
     return await this.blocked(preview) ?? this.send(preview);
+  }
+
+  /** The plan no longer fits something that was sent: a new plan is needed, but what exists is still reported as read. */
+  private async changedSince(path: string | null, reason: string): Promise<Outcome> {
+    const found = await this.verify(path);
+    return this.open() ? { ...found, state: "unknown", reason: `${reason} ${STILL_OPEN}`, next: [this.recheck, "amem vault-promote"] } : { ...found, ...this.newPlan("changed", reason) };
   }
 
   /** vmem finds no note for this entry although a create was sent. Only a create that left no trace may be sent again. */
@@ -200,8 +210,8 @@ class ItemRun {
     if (!events.complete) return this.unknown([], "The vault log could not be read completely. Nothing more was sent.", preview.path);
     if (events.paths.length) return this.verify(preview.path);
     const late = this.createEnded(preview);
-    if (late) return { ...this.newPlan("not-started", late), path: preview.path };
-    if (vaultContentDigest(preview) !== item.contentDigest) return { ...this.newPlan("changed", "No note was written, and the preview now differs from the plan."), path: preview.path };
+    if (late) return this.stillOpen(late.replace("before this note was written", "before this note was found"), preview.path);
+    if (vaultContentDigest(preview) !== item.contentDigest) return this.stillOpen("The preview now differs from the plan.", preview.path);
     return undefined;
   }
 
@@ -219,7 +229,8 @@ class ItemRun {
     // A note that exists without its link is unfinished work: report its real state, not only the reason.
     const stop = async (state: "changed" | "not-started" | "refused", reason: string): Promise<Outcome> => {
       const fresh = this.newPlan(state, reason);
-      if (saved.phase === "pending" || preview.action === "create") return { ...fresh, path };
+      if (saved.phase === "pending") return { ...fresh, path };
+      if (preview.action === "create") return this.stillOpen(reason, path);
       return { ...await this.verify(path), ...(fresh.next ? { next: fresh.next } : {}), reason };
     };
     if (!samePolicy) return stop("changed", "The vault's write policy changed after the preview.");
@@ -258,36 +269,49 @@ class ItemRun {
       return { state: "refused", path, issues: receipt.issues, reason: locked(receipt.issues) ?? "vmem refused this note. Nothing was written for it.", next: [locked(receipt.issues) ? this.again : "amem vault-promote"] };
     }
     if (receipt !== "unreadable") { saved.phase = "confirmed"; if (receipt.hash !== null) saved.noteHash = receipt.hash; save(); }
+    else this.ended = before.phase !== "confirming"; // an earlier unanswered vmem may still be there
     await this.readEntry();
     const outcome = await this.verify(path);
     return receipt === "unreadable" || outcome.state === "done" ? outcome : { ...outcome, issues: [...receipt.issues, ...outcome.issues ?? []] };
   }
 
-  /** Read note, link and log back. `linkedBefore`: this run found the entry linked and sent nothing. */
+  /**
+   * Read note, link and log back. `linkedBefore`: this run found the entry linked and sent nothing.
+   *
+   * Without a receipt vmem may still be at work, so a missing part is then unknown. vmem 0.26.2 holds the vault's mutation.lock from before it
+   * publishes the note until after it appends the log event, and records the link last. So once the note is there and the lock is gone, in that
+   * order, a log event read after that is really missing. Before the note exists nothing can be shown: vmem may not have taken the lock yet.
+   */
   private async verify(path: string | null, linkedBefore = false): Promise<Outcome> {
-    const { item, saved, client, writes } = this.c, id = `mem:${item.id}`, vault = this.request.vault;
+    const { item, saved, client, writes } = this.c, id = `mem:${item.id}`, vault = this.request.vault, open = this.open();
     const existing = item.values.linkTo !== undefined, planned = item.state === "already-linked" || linkedBefore, out: Outcome = { state: "unknown", path, issues: [] };
-    const link: VaultFieldState = this.entryUnread ? "unknown" : path !== null && this.entry?.links.includes(path) ? "ok" : "failed";
+    const absent: VaultFieldState = open ? "unknown" : "failed";
+    const link: VaultFieldState = this.entryUnread ? "unknown" : path !== null && this.entry?.links.includes(path) ? "ok" : absent;
     // Without amem's link the note's path is not known, so nothing can be said about the note.
-    let note: VaultFieldState = path === null ? "unknown" : "failed", missing = false;
+    let note: VaultFieldState = path === null ? "unknown" : absent, missing = false, own = false;
     if (path !== null) try {
       const found = client.note(vault, path);
       missing = found === undefined;
       if (found) {
-        note = existing || planned ? "ok" : found.promotedFrom === undefined ? "unknown" : found.promotedFrom === id ? "ok" : "failed";
-        if (note === "ok" && !planned) {
+        own = existing || planned || found.promotedFrom === id;
+        note = own ? "ok" : found.promotedFrom === undefined ? "unknown" : "failed";
+        if (own && !planned) {
           if (saved.noteHash === undefined) out.hashCompared = false;
-          else if (saved.noteHash !== found.hash) out.edited = true; // someone's own change: kept, reported and never written over
+          // Until every part was verified once, only vmem's own text counts: amem cannot tell what a changed note said before.
+          else if (saved.noteHash !== found.hash) { out.edited = true; if (saved.phase !== "verified") note = "failed"; }
         }
       }
     } catch (error) { note = "unknown"; out.issues!.push(codeOf(error)); }
+    const busy = open && client.locked(this.c.vault.path), settled = !open || own && !busy;
     let log: VaultFieldState = "not-expected", count = 0, here = 0;
     if (!existing && !planned) try {
       const events = client.promotions(vault, item.id);
       count = events.paths.length;
-      // Another path for this ID is another event: a note moved in the vault keeps its first line.
-      here = path === null ? count : events.paths.filter(entry => entry === path).length;
-      log = here === 1 && count === 1 ? "ok" : events.complete || count > 1 ? "failed" : "unknown";
+      // Another path for this ID is another event: a note moved in the vault keeps its first line. A note that existed before the plan may have
+      // been renamed since its event, so for that one any path counts.
+      here = path === null || item.action === "link" ? count : events.paths.filter(entry => entry === path).length;
+      log = here === 1 && count === 1 ? "ok" : count > 0 ? "failed" : events.complete && settled ? "failed" : "unknown";
+      if (count === 1 && here === 0 && !events.complete) log = "unknown";
     } catch (error) { log = "unknown"; out.issues!.push(codeOf(error)); }
     Object.assign(out, { note, link, log });
     const fields = [note, link, log];
@@ -297,26 +321,36 @@ class ItemRun {
       return out;
     }
     if (path === null && link === "failed") return { ...out, state: "unknown", reason: "amem no longer has the link from this entry to its note, so the note's path is not known and the note was not checked.", next: [...(existing ? [] : [`vmem log grep ${quote(vault)} ${item.id} --type LEARN`]), this.recheck] };
-    if (fields.includes("unknown")) return { ...out, state: "unknown", reason: "A part of the result could not be read.", next: [this.recheck] };
+    if (fields.includes("unknown")) {
+      if (!open || out.issues!.length || this.entryUnread) return { ...out, state: "unknown", reason: "A part of the result could not be read.", next: [this.recheck] };
+      return { ...out, state: "unknown", reason: `${busy ? VAULT_LOCKED : STILL_OPEN} Then run the confirm again; it does only the missing step.`, next: [this.recheck, this.again] };
+    }
     out.state = fields.includes("ok") ? "partial" : "failed";
-    const next: string[] = [], reasons: string[] = out.edited ? ["The note changed after it was written. The change is kept and does not stop this note from being done."] : [];
-    if (note === "failed") {
+    const next: string[] = [], reasons: string[] = [], changed = note === "failed" && own;
+    if (changed) reasons.push(existing ? "The linked note changed after the preview, so amem cannot confirm the content that was linked." : "The note was changed after vmem wrote it, so amem cannot confirm the original content. The change is kept.");
+    else if (note === "failed") {
       reasons.push(missing ? "The note is no longer at its path." : "The note at this path was not made from this entry.");
       // A linked entry is no candidate any more, so a new plan cannot help: only the vault can get the note back.
       if (link === "ok") { reasons.push("Restore it in the vault, then check again."); next.push(this.recheck); }
       else if (saved.phase !== "verified") next.push(saved.phase === "confirming" && saved.noteHash === undefined ? this.again : "amem vault-promote");
     }
-    if (link === "failed" && note !== "failed" && saved.phase !== "verified") { reasons.push("The note exists, but its link in amem is missing."); next.push(this.again); }
+    if (link === "failed" && (note !== "failed" || changed) && saved.phase !== "verified") { reasons.push("The note exists, but its link in amem is missing."); next.push(this.again); }
     else if (link === "failed") reasons.push("amem has no link from this entry to that note.");
     if (log === "failed" && count > 1) reasons.push(`The vault log has ${count} events for this entry; one is expected. amem removes none.`);
     else if (log === "failed" && count === 1 && here === 0) reasons.push("The vault log has an event for this entry, but for another path.");
-    else if (log === "failed" && note === "ok") {
+    else if (log === "failed" && own) {
       reasons.push("The vault log has no event for this note. amem does not write it. Check first, and only if no line is shown, add it once:");
       next.push(`vmem log grep ${quote(vault)} ${item.id} --type LEARN`, `vmem log append ${quote(vault)} LEARN ${quote(item.values.logProject ?? "-")} ${id} ${quote(`promoted: ${this.entry?.kind ?? "note"}`)} --dest ${quote(path!)}`, this.recheck);
     }
     return { ...out, reason: reasons.join(" "), next: next.length ? next : [this.recheck] };
   }
 
+  /** Something was sent, no receipt was saved, and this run did not see that vmem end. */
+  private open(): boolean { return this.c.saved.phase === "confirming" && !this.ended; }
+  /** A plan that can go no further, while the vmem it started may still be at work: never "nothing was written". */
+  private stillOpen(reason: string, path: string | null): Outcome {
+    return { ...this.unknown([], `${reason} ${STILL_OPEN} If the entry is still listed by amem vault-promote then, make a new plan.`, path), link: this.entry?.links.length ? "ok" : "unknown", next: [this.recheck, "amem vault-promote"] };
+  }
   private preview(): VmemPreview | { issue: VmemIssue } { try { return this.c.client.preview(this.request); } catch (error) { return { issue: codeOf(error) }; } }
   private newPlan(state: "changed" | "not-started" | "refused", reason: string): Outcome { return { state, reason, next: ["amem vault-promote"] }; }
   private unknown(issues: VmemIssue[], reason: string, path: string | null = null): Outcome {
@@ -328,5 +362,5 @@ function locked(issues: readonly VmemIssue[]): string | undefined {
   const issue = issues.find(entry => entry.code === "LOCKED");
   if (!issue) return undefined;
   return issue.message.includes("registry") ? "vmem's registry lock (config.lock) is held. Wait for other vmem commands; if none is running, run vmem recover."
-    : "The vault's mutation.lock is held. Wait for other vmem commands. vmem recover does not cover this lock: only if no vmem is running, remove mutation.lock from the vault directory yourself.";
+    : VAULT_LOCKED;
 }

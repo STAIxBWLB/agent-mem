@@ -27,9 +27,10 @@ async function rig(count = 3) {
   new MemoryStore({ home: root, screen: () => "keep" }).close();
   await migrateShards({ memoryDir: base, mode: "apply", authorizedPerson: true, tty: true });
   const write = <T>(work: (store: MemoryStore) => T): T => { const store = openShardStore({ memoryDir: base, project, screen: () => "promote" }); try { return work(store); } finally { store.close(); } };
-  const ids = write(store => NAMES.slice(0, count).map(text => store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", title: text, text: `${text}.`, about: [] })));
+  const names = Array.from({ length: count }, (_, i) => NAMES[i] ?? `Extra note number ${i}`);
+  const ids = write(store => names.map(text => store.note({ op: "note", project, scope: "project", tier: "long", kind: "decision", peer: "person", source: "person", title: text, text: `${text}.`, about: [] })));
   writeFileSync(join(bin, "vmem"), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures/fake-vmem.ts")}" "$@"\n`); chmodSync(join(bin, "vmem"), 0o755);
-  const configure = (next: FakeVmem = {}) => writeFileSync(join(vmemHome, "fake.json"), JSON.stringify({ live: true, titles: Object.fromEntries(ids.map((id, i) => [id, NAMES[i]!])), ...next }));
+  const configure = (next: FakeVmem = {}) => writeFileSync(join(vmemHome, "fake.json"), JSON.stringify({ live: true, vaults: [{ id: "example", path: vmemHome, kind: "personal", write: "cli", registry: "/fixture/registry.yaml", domains: ["research", "projects"], pii: "allow", piiPolicy: {} }], titles: Object.fromEntries(ids.map((id, i) => [id, names[i]!])), ...next }));
   configure(); process.env.AMEM_HOME = base;
   const env: Record<string, string> = { PATH: `${bin}:/usr/bin:/bin`, VMEM_HOME: vmemHome, HOME: root };
   let exit = 0;
@@ -56,7 +57,7 @@ test("AC1, AC10, AC11: one confirm writes, links, logs and verifies every note o
   expect(f.exit()).toBe(0); expect(report.state).toBe("complete"); expect(states(report)).toEqual(["done", "done", "done"]);
   for (const i of [0, 1, 2]) expect(fields(report, i)).toEqual(["ok", "ok", "ok"]);
   f.single(3);
-  for (const call of f.calls().filter(call => call.args.includes("--confirm"))) expect(call.args[call.args.indexOf("--expected-root") + 1]).toBe("/fixture/vault");
+  for (const call of f.calls().filter(call => call.args.includes("--confirm"))) expect(call.args[call.args.indexOf("--expected-root") + 1]).toBe(f.vmemHome);
   const raw = readFileSync(join(f.base, "vault-plans", `${id}.result.json`), "utf8");
   expect(statSync(join(f.base, "vault-plans", `${id}.result.json`)).mode & 0o777).toBe(0o600);
   expect(raw).not.toMatch(/notes\/|cursor|writer|receipts/i);
@@ -161,6 +162,45 @@ test("a policy check that throws stops only its own note, and the report is stil
   expect(states(await f.confirm(id))).toEqual(["done", "done", "done"]); f.single(3);
 }, 120_000);
 
+test("--result during a running vmem: missing parts are unknown and no log command is printed", async () => {
+  for (const [waitAt, seen] of [["lock", ["unknown", "unknown", "unknown"]], ["start", ["unknown", "unknown", "unknown"]], ["note", ["ok", "unknown", "unknown"]]] as const) {
+    const f = await rig(1), id = await f.plan(); f.configure({ waitAt });
+    const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+    const sent = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
+    expect(states(sent)).toEqual(["unknown"]); expect(existsSync(join(f.vmemHome, "mutation.lock"))).toBe(waitAt !== "lock");
+    const during = await f.result(id), item = during.items[0]!, text = await f.run(["--result", id]);
+    expect([waitAt, during.state, ...fields(during)]).toEqual([waitAt, "unknown", ...seen]); expect(f.exit()).toBe(1);
+    expect(item.reason).toContain(waitAt === "lock" ? "may still be working" : "mutation.lock is held"); expect(item.next!.join()).not.toContain("log append");
+    expect(text).not.toContain("log append"); expect(text.toLowerCase()).not.toContain("nothing was written");
+    // An expired plan does not make it certain either.
+    if (waitAt === "lock") { const late = await f.result(id, { now: NOON + 5 * HOUR }); expect(states(late)).toEqual(["unknown"]); }
+    writeFileSync(join(f.vmemHome, "go"), ""); const deadline = Date.now() + 10_000;
+    while (f.links().length === 0 && Date.now() < deadline) await Bun.sleep(20);
+    while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
+    expect(states(await f.result(id))).toEqual(["done"]); f.single(1);
+  }
+}, 240_000);
+
+test("a missing log event is offered for repair only once the note is there and vmem's lock is gone", async () => {
+  const f = await rig(1), id = await f.plan(); f.configure({ waitAt: "note" });
+  const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
+  await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
+  // The unanswered vmem dies between note and log, and its lock stays behind.
+  Bun.spawnSync(["pkill", "-9", "-f", `${f.vmemHome}`]); f.configure({ die: "start" }); expect(f.state().log).toEqual([]);
+  const held = await f.result(id); expect(fields(held)).toEqual(["ok", "unknown", "unknown"]); expect(held.items[0]!.reason).toContain("mutation.lock is held");
+  f.unlock(); f.configure(); expect(fields(await f.result(id))).toEqual(["ok", "unknown", "failed"]);
+  const finished = await f.confirm(id); expect(states(finished)).toEqual(["partial"]); expect(fields(finished)).toEqual(["ok", "ok", "failed"]); expect(finished.items[0]!.next!.some(line => line.startsWith("vmem log append"))).toBe(true);
+}, 120_000);
+
+test("a link-only item accepts the one earlier event under the note's old path", async () => {
+  for (const events of [1, 0, 2]) {
+    const f = await rig(1), old = await f.plan(); f.configure({ failAt: "link" }); await f.confirm(old); f.configure();
+    f.setState(state => { const [path, body] = Object.entries(state.notes)[0]!; state.notes = { "notes/renamed.md": body }; state.log = Array.from({ length: events }, () => state.log[0]!); expect(state.log.every(line => line.includes(path))).toBe(true); });
+    const id = await f.plan(), report = await f.confirm(id);
+    expect([events, report.items[0]!.action, report.items[0]!.path, report.items[0]!.state, ...fields(report)]).toEqual([events, "link", "notes/renamed.md", events === 1 ? "done" : "partial", "ok", "ok", events === 1 ? "ok" : "failed"]);
+  }
+}, 240_000);
+
 test("two confirms at once: the second is refused and writes nothing", async () => {
   const f = await rig(1), id = await f.plan(), release = acquireMutation(join(f.base, "vault-plans"), f.base, undefined, 0)!;
   await expect(f.run(["--confirm", id])).rejects.toThrow(/Another vault-promote confirm is running/); expect(f.writesSent()).toBe(0);
@@ -175,7 +215,7 @@ test("AC4: a changed entry, preview, target, policy, root or vmem version writes
     ["root", { vaults: [{ ...vault, path: "/fixture/other" }] }, "changed", "moved, replaced or removed"], ["gone", { vaults: [] }, "changed", "moved, replaced or removed"], ["version", { version: "0.27.0" }, "not-started", "0.27.0 is installed"]];
   for (const [name, config, state, reason] of cases) {
     const f = await rig(1), id = await f.plan();
-    f.configure(name === "preview" ? { previews: { [f.ids[0]!]: { possibleDuplicates: ["notes/new.md"], issues: [{ code: "V08", severity: "warning", path: "notes/new.md", message: "possible duplicate" }] } } } : config);
+    f.configure(name === "preview" ? { previews: { [f.ids[0]!]: { possibleDuplicates: ["notes/new.md"], issues: [{ code: "V08", severity: "warning", path: "notes/new.md", message: "possible duplicate" }] } } } : name === "policy" ? { vaults: [{ ...vault, path: f.vmemHome, write: "mcp" }] } : config);
     const report = await f.confirm(id);
     expect([name, ...states(report)]).toEqual([name, state as "changed"]); expect(report.items[0]!.reason).toContain(reason); expect(f.exit()).toBe(1); expect(report.state).toBe("not-written"); expect(f.writesSent()).toBe(0);
     expect(f.state().notes).toEqual({});
@@ -193,10 +233,10 @@ test("an expired plan creates nothing, and a vanished note is never written agai
   const f = await rig(1), id = await f.plan();
   await expect(f.run(["--confirm", id], { now: NOON + 2 * HOUR })).rejects.toThrow(/expired/);
   f.configure({ die: "start" }); await f.confirm(id); f.configure(); f.unlock();
-  const late = await f.confirm(id, { now: NOON + 2 * HOUR }); expect(states(late)).toEqual(["not-started"]); expect(late.items[0]!.reason).toContain("expired"); expect(f.state().notes).toEqual({});
+  const late = await f.confirm(id, { now: NOON + 2 * HOUR }); expect(states(late)).toEqual(["unknown"]); expect(late.items[0]!.reason).toContain("expired"); expect(late.items[0]!.reason).toContain("no vmem is running"); expect(f.state().notes).toEqual({});
   // An event without a note proves an earlier write, so the create is not repeated.
   f.setState(state => { state.log.push(`2026-12-23 12:00  LEARN  data-tools  mem:${f.ids[0]} → notes/exports-resume-from-a-fresh-cursor.md  — promoted: decision`); });
-  const sent = f.writesSent(), traced = await f.confirm(id); expect(states(traced)).toEqual(["partial"]); expect(fields(traced)).toEqual(["failed", "failed", "ok"]); expect(f.writesSent()).toBe(sent);
+  const sent = f.writesSent(), traced = await f.confirm(id); expect(states(traced)).toEqual(["unknown"]); expect(fields(traced)).toEqual(["unknown", "unknown", "ok"]); expect(f.writesSent()).toBe(sent);
   f.configure({ warnings: ["incomplete final log line omitted"] }); f.setState(state => { state.log = []; });
   expect(states(await f.confirm(id))).toEqual(["unknown"]); expect(f.writesSent()).toBe(sent);
   const g = await rig(1), done = await g.plan(); expect(states(await g.confirm(done))).toEqual(["done"]);
@@ -261,13 +301,14 @@ test("a missing link leaves the note unchecked instead of reporting it missing",
   for (const id of [first, second]) { const unread = await readVaultPlanResult(f.base, id, client, broken, options); expect(states(unread)).toEqual(["unknown", "unknown"]); expect(unread.items[0]!.link).toBe("unknown"); }
 }, 120_000);
 
-test("a note edited before every part was verified is kept, named as changed and can still become done", async () => {
+test("a note edited before every part was verified stays partial, named as changed and never written over", async () => {
   const f = await rig(1), id = await f.plan(); f.configure({ failAt: "log" }); expect(fields(await f.confirm(id))).toEqual(["ok", "ok", "failed"]); f.configure();
   const path = Object.keys(f.state().notes)[0]!, sent = f.writesSent(); f.setState(state => { state.notes[path] += "Edited.\n"; });
-  const partial = await f.result(id), item = partial.items[0]!; expect(states(partial)).toEqual(["partial"]); expect(fields(partial)).toEqual(["ok", "ok", "failed"]);
-  expect(item.edited).toBe(true); expect(item.reason).toContain("changed after it was written"); expect(item.next!.some(line => line.startsWith("vmem log append"))).toBe(true);
+  const partial = await f.result(id), item = partial.items[0]!; expect(states(partial)).toEqual(["partial"]); expect(fields(partial)).toEqual(["failed", "ok", "failed"]);
+  expect(item.edited).toBe(true); expect(item.reason).toContain("changed after vmem wrote it"); expect(item.reason).not.toContain("no longer at its path"); expect(item.next!.some(line => line.startsWith("vmem log append"))).toBe(true); expect(item.next).not.toContain("amem vault-promote");
   f.setState(state => { state.log.push(`2026-12-23 13:00  LEARN  data-tools  mem:${f.ids[0]} → ${path}  — promoted: decision`); });
-  const done = await f.confirm(id); expect(states(done)).toEqual(["done"]); expect(done.items[0]!.edited).toBe(true); expect(f.writesSent()).toBe(sent); expect(f.state().notes[path]).toContain("Edited."); f.single(1);
+  const kept = await f.confirm(id); expect(states(kept)).toEqual(["partial"]); expect(fields(kept)).toEqual(["failed", "ok", "ok"]); expect(kept.items[0]!.next).toEqual([`amem vault-promote --result ${id}`]);
+  expect(f.writesSent()).toBe(sent); expect(f.state().notes[path]).toContain("Edited."); f.single(1);
   // A note that names another entry is not an edit.
   const g = await rig(1), other = await g.plan(); g.configure({ failAt: "log" }); await g.confirm(other); g.configure();
   g.setState(state => { for (const key of Object.keys(state.notes)) state.notes[key] = state.notes[key]!.replace(g.ids[0]!, "0".repeat(32)); });
@@ -297,6 +338,11 @@ test("agent sessions: markers and TZ reach every vmem call, and a foreign plan o
   await expect(g.run(["--result", own], { marked: true })).rejects.toThrow(/policy_withheld/);
   // A withheld confirm must say that notes may exist, and show nothing of the report.
   for (const args of [["--confirm", own], ["--confirm", own, "--json"]]) await expect(g.run(args, { marked: true })).rejects.toThrow("The confirm ran, and notes may have been written, but its report is withheld [cause: policy_withheld]. Ask the person to check the configured policy, then run amem vault-promote --result <plan-id>.");
+}, 120_000);
+
+test("agent sessions: a confirm report that is too large says that notes may have been written", async () => {
+  const f = await rig(6), id = await f.plan(); f.configure({ refuse: Object.fromEntries(f.ids.map(entry => [entry, { code: "L09", message: "refused ".repeat(490).trim() }])) });
+  await expect(f.run(["--confirm", id], { marked: true })).rejects.toThrow(`too large to show in an agent-marked session. The confirm ran, and notes may have been written. Run amem vault-promote --result ${id} --json.`);
 }, 120_000);
 
 test("cleanup keeps a started plan and its result for 30 days, then removes both", async () => {

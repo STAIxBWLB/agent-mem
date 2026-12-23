@@ -273,7 +273,7 @@ A plan is saved only when every note is `ready` or `already-linked`; otherwise t
 | `not-started` | The note was not sent. The plan had expired, vmem had changed version, or the run stopped earlier. |
 | `unknown` | vmem has not finished or a part could not be read. Check with `--result` before you do anything else. |
 
-If you edit a note after vmem wrote it, the report says so and keeps your change; the note can still become `done`. If amem's link to a note is gone, the note is reported as not checked, not as missing.
+If you edit a note before the first complete check, it stays `partial`, because amem can no longer confirm the text vmem wrote. Your change is kept. If amem's link to a note is gone, the note is reported as not checked, not as missing. While vmem may still be working, missing parts are `unknown`.
 
 If a run is interrupted, run the same `--confirm` again. It first reads back what exists, then does only the missing step, and never creates a second note. Closing amem does not stop a vmem that is already writing. A started plan can be finished after it expires, but no new note is created from it. amem never writes the vault log: if a log event is missing, the report prints the commands to check for it and add it. The plan and its result stay for 30 days after the last `--confirm`.
 
