@@ -8,7 +8,7 @@ import type { SyncProgressPhase } from "./sync-progress.ts";
 import { PLACEMENT_REFUSAL_CATEGORIES, type PlacementRefusalCategory } from "./sync-placement-refusal-category.ts";
 export { PLACEMENT_REFUSAL_CATEGORIES, type PlacementRefusalCategory };
 
-/** One next step per category (AC2). */
+/** Default next step per category (AC2). */
 const NEXT: Record<PlacementRefusalCategory, string> = {
   epoch: "Check the active placement epoch with amem migrate --sync-placement --dry-run; do not restore v2 markers.",
   "source-selection": "Another writer changed the selected sources during the run; close other memory writers, then rerun amem sync.",
@@ -48,9 +48,13 @@ export function placementStoppedMessage(phase: string): string {
 }
 
 /** AC1/AC4: the person-facing refusal. `other` keeps the generic wording and still names the phase. */
-export function placementRefusalMessage(category: PlacementRefusalCategory, phase: SyncProgressPhase): string {
+export function placementRefusalMessage(category: PlacementRefusalCategory, phase: SyncProgressPhase, invalidScreenIdentity = false): string {
   const where = phase.replaceAll("-", " ");
+  // refusal-by-design: operator-knowledge only the host knows the inputs to its screen.
+  const next = category === "policy" && invalidScreenIdentity
+    ? "Invalid declared row screen identity. Update the host's identity callback to return a stable nonblank string of at most 1024 UTF-8 bytes, then rerun amem sync."
+    : NEXT[category];
   return category === "other"
     ? `Placement sync is unavailable (category other, phase ${where}); verify the active epoch, selected sources, policy, private remote and writer pins before retrying. ${NEXT.other}`
-    : `Placement sync refused (category ${category}, phase ${where}). ${NEXT[category]}`;
+    : `Placement sync refused (category ${category}, phase ${where}). ${next}`;
 }

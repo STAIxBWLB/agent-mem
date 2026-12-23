@@ -344,14 +344,19 @@ class PlacementTransport {
   }
   // null means no extra screen. Only an undeclared callback has undefined identity.
   private screenIdentity: string | null | undefined;
+  private invalidScreenIdentity = false;
   private currentScreenIdentity() {
-    return this.opts.screen === undefined ? null : rowScreenIdentity(this.opts.screen);
+    if (this.opts.screen === undefined) return null;
+    try { return rowScreenIdentity(this.opts.screen); }
+    catch {
+      // Keep only the cause across preflight's category-only rethrow.
+      this.invalidScreenIdentity = true;
+      this.refusal = "policy";
+      refuse("policy");
+    }
   }
   private assertScreen(): void {
-    if (this.screenIdentity === undefined) return;
-    try {
-      if (this.currentScreenIdentity() === this.screenIdentity) return;
-    } catch { /* Report only the category, even if an attempt already exists. */ }
+    if (this.screenIdentity === undefined || this.currentScreenIdentity() === this.screenIdentity) return;
     this.refusal = "policy";
     refuse("policy");
   }
@@ -1029,7 +1034,7 @@ class PlacementTransport {
       if (error instanceof LocalKeyOptInRefusal) { this.failureCause = "unavailable"; return this.result(false, "not-needed", error.message); }
       // #426: name the failing check by a fixed category and the phase; never the error's own text, which may carry a path.
       this.refusal=error instanceof PlacementLockBusy ? "lock" : placementRefusalCategoryOf(error)??classifyPlacementError(error)??"other";
-      return this.result(false,"not-needed",placementRefusalMessage(this.refusal,this.phaseNow));
+      return this.result(false,"not-needed",placementRefusalMessage(this.refusal,this.phaseNow,this.invalidScreenIdentity));
     }finally{
       let ownedCache=true;try{this.metadata();}catch{ownedCache=false;}
       // #612: every terminal path other than a full-path not-needed or a cache hit invalidates its slot, but only once admission

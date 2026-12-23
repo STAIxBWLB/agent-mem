@@ -1117,11 +1117,16 @@ test("#656: a package-owned screen checks the fence per 64-row slice, a host scr
 test("#1167 invalid host identities refuse as policy without exposing a thrown value", async () => {
   const { declaredRowScreen } = await import("../src/index.ts");
   const remote = bare(), f = await fixture();
-  for (const identity of [() => "", () => "  ", () => "가".repeat(342), () => 42 as unknown as string,
+  let reads = 0;
+  for (const identity of [() => ++reads === 1 ? "valid" : "", () => "", () => "  ", () => "private revision" + "가".repeat(342), () => 42 as unknown as string,
     () => { throw Error("private identity detail"); }]) {
     const screen = declaredRowScreen(() => true, { identity });
     const result = await syncPlacementMemory(f.store, { ...f.opts(remote), screen });
     expect(result).toMatchObject({ ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } });
+    expect(result.error).toContain("Invalid declared row screen identity");
+    expect(result.error).toContain("nonblank string of at most 1024 UTF-8 bytes");
+    expect(result.error).not.toContain("reload the host");
+    expect(JSON.stringify(result)).not.toContain("private revision");
     expect(JSON.stringify(result)).not.toContain("private identity detail");
   }
   expect(f.plans()).toEqual([]); expect(refs(remote)).toEqual([]);
@@ -1138,6 +1143,7 @@ for (const count of [12, 130]) test(`#1167 revision drift during ${count} rows s
   }, { identity: () => revision });
   const result = await syncPlacementMemory(f.store, { ...f.opts(remote), screen }, undefined, undefined, frozen);
   expect(calls).toBe(Math.min(count, 64));
+  expect(result.error).toContain("The memory policy changed");
   expect(result).toMatchObject({ ok: false, pushed: false, placementPublication: { refusal: { category: "policy" } } });
   expect(f.plans()).toEqual([]); expect(refs(remote)).toEqual([]);
 }, 120000);
