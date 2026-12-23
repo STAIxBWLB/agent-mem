@@ -44,11 +44,29 @@ const STILL_OPEN = "vmem gave no answer for this note and may still be working o
 const VAULT_LOCKED = "The vault's mutation.lock is held. Wait for other vmem commands. vmem recover does not cover this lock: only if no vmem is running, remove mutation.lock from the vault directory yourself.";
 const NOTHING = { note: "not-expected", link: "not-expected", log: "not-expected" } as const;
 
-/** A confirm that ended with an error once a note may have been sent. Its text is fixed apart from the plan ID and a system error code, so any session may see it. */
+const REFUSED = "vmem or amem refused a step [cause: vault_step_refused]. Check that vmem runs (vmem --version) and lists the vault (vmem vaults list), and that only you can access the vault-plans directory in the memory home. After that,";
+/**
+ * What a refusal says without its own advice. Here "nothing was saved" would read as a statement about the notes, and "run amem vault-promote
+ * again" would start a new plan although notes may exist.
+ */
+function causeOf(refusal: VaultPromoteRefusal): string {
+  const text = /^(.*)[;.] nothing was (?:saved|written)\b/i.exec(refusal.message)?.[1] ?? /^(.*?)\. (?:Make|Inspect) /.exec(refusal.message)?.[1] ?? refusal.message.replace(/\.$/, "");
+  return `${text}. Once this is solved,`;
+}
+
+/**
+ * A confirm that ended with an error once a note may have been sent, by this run (`sentNow`) or an earlier one. `message` is fixed apart from
+ * the plan ID and a system error code, so any session may see it. `forPerson` also quotes the refusal and is for unmarked sessions only.
+ */
 export class VaultConfirmInterrupted extends VaultPromoteRefusal {
-  constructor(planId: string, error: unknown) {
+  readonly forPerson: string;
+  constructor(planId: string, error: unknown, sentNow = true) {
     const code = (error as { code?: unknown } | null)?.code, shown = typeof code === "string" && /^E[A-Z0-9]{2,20}$/.test(code) ? ` (${code})` : "";
-    super(`The confirm of ${planId} stopped with an error${shown} after it had started, so notes may have been written. Run amem vault-promote --result ${planId} to check them before you do anything else.`);
+    const refusal = error instanceof VaultPromoteRefusal ? error : undefined, check = `amem vault-promote --result ${planId} to check them before you do anything else.`;
+    const what = refusal && !sentNow ? `The confirm of ${planId} was refused before this run sent anything, but an earlier run may have written notes.`
+      : `The confirm of ${planId} stopped with an error${shown} after it had started, so notes may have been written.`;
+    super(refusal ? `${what} Cause: ${REFUSED} run ${check}` : `${what} Run ${check}`);
+    this.forPerson = refusal ? `${what} Cause: ${causeOf(refusal)} run ${check}` : this.message;
     this.name = "VaultConfirmInterrupted";
   }
 }
@@ -58,14 +76,14 @@ export async function confirmVaultPlan(base: string, planId: string, client: Vme
   // Held for the whole run and released by the system when this process ends. vmem never takes it.
   const release = acquireMutation(plansDir(base), base, undefined, 0);
   if (!release) throw new VaultPromoteRefusal("Another vault-promote confirm is running in this memory home, so nothing was written. Wait for it, then run the same command again.");
-  const progress = { sent: false };
+  const progress = { earlier: false, now: false };
   try {
     try { return await run(base, planId, client, access, options, true, progress); } finally { release(); }
-  } catch (error) { throw progress.sent ? new VaultConfirmInterrupted(planId, error) : error; }
+  } catch (error) { throw progress.earlier || progress.now ? new VaultConfirmInterrupted(planId, error, progress.now) : error; }
 }
 /** Read everything back and write nothing, the result record included. */
 export async function readVaultPlanResult(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions): Promise<VaultResultReport> {
-  return run(base, planId, client, access, options, false, { sent: false });
+  return run(base, planId, client, access, options, false, { earlier: false, now: false });
 }
 
 function loadPlan(base: string, planId: string, now: number): { body: VaultPlanBody; expired: boolean; record: VaultResultRecord } {
@@ -82,9 +100,9 @@ export function checkVaultPlanStart(base: string, planId: string, access: VaultI
   return loaded;
 }
 
-async function run(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions, writes: boolean, progress: { sent: boolean }): Promise<VaultResultReport> {
+async function run(base: string, planId: string, client: VmemClient, access: VaultItemAccess, options: VaultConfirmOptions, writes: boolean, progress: VaultProgress): Promise<VaultResultReport> {
   const { body, expired, record } = checkVaultPlanStart(base, planId, access, options.now());
-  progress.sent = record.items.some(item => item.phase !== "pending"); // by an earlier run
+  progress.earlier = record.items.some(item => item.phase !== "pending");
   const save = () => { if (!writes) return; record.updatedAt = new Date(options.now()).toISOString(); saveVaultResult(base, record); };
   const vault = client.vaults().find(entry => entry.id === body.vault.id);
   const sameRoot = vault !== undefined && hashJSON(vault.path) === body.vault.rootDigest;
@@ -107,9 +125,11 @@ async function run(base: string, planId: string, client: VmemClient, access: Vau
   return report;
 }
 
+/** Whether vmem may have been asked to write: by an earlier run of this plan, by this one. */
+interface VaultProgress { earlier: boolean; now: boolean }
 interface ItemContext {
   planId: string; body: VaultPlanBody; expired: boolean; client: VmemClient; access: VaultItemAccess; options: VaultConfirmOptions; writes: boolean;
-  item: StoredVaultPlanItem; saved: VaultResultItem; save: () => void; /** Whether vmem may have been asked to write, now or before. */ progress: { sent: boolean }; vault: VmemVault; sameRoot: boolean; samePolicy: boolean; stopped: string | undefined;
+  item: StoredVaultPlanItem; saved: VaultResultItem; save: () => void; progress: VaultProgress; vault: VmemVault; sameRoot: boolean; samePolicy: boolean; stopped: string | undefined;
 }
 type Outcome = Pick<VaultResultReportItem, "state"> & Partial<VaultResultReportItem>;
 
@@ -153,7 +173,10 @@ class ItemRun {
     if (sent) return this.resume();
     if (item.state === "already-linked") return this.linkedBefore("This entry no longer has the vault link the plan showed.");
     if (found) return this.linkedBefore("This entry no longer has the vault link the last confirm found.");
-    if (!this.c.writes) return saved.state === "not-started" ? this.notStarted("This note was not confirmed yet.") : { state: saved.state, issues: (saved.codes ?? []).map(code => ({ code, severity: "error", message: "reported by the last confirm" })), reason: "The last confirm wrote nothing for this note." };
+    if (!this.c.writes) {
+      const issues = (saved.codes ?? []).map(code => ({ code, severity: "error", message: "reported by the last confirm" })), wrote = "The last confirm wrote nothing for this note.";
+      return saved.state === "not-started" ? { ...this.notStarted(issues.length ? wrote : "This note was not confirmed yet."), issues } : { state: saved.state, issues, reason: wrote };
+    }
     if (stopped) return this.notStarted(stopped);
     return this.first();
   }
@@ -273,7 +296,7 @@ class ItemRun {
     Object.assign(saved, { phase: "confirming", state: "unknown", rowHash: this.entry!.rowHash, startedAt: new Date(this.c.options.now()).toISOString() });
     if (item.values.linkTo !== undefined) saved.noteHash = preview.targetHash!;
     save();
-    this.c.progress.sent = true;
+    this.c.progress.now = true;
     const receipt = await client.confirm(this.request, { fingerprint: preview.fingerprint!, expectedRoot: vault.path }, path);
     if (receipt === "running") {
       this.unanswered = true;

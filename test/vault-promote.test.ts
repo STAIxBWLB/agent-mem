@@ -71,11 +71,16 @@ test("AC1, AC2, AC11: prefixes give one saved plan without a write command, and 
 }, 30_000);
 
 test("the child gets only vmem's declared environment and the memory home amem resolved", async () => {
-  const f = await rig();
-  await f.run([]);
-  const allowed = new Set(["VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"]);
+  const f = await rig(), markers = { AGENTHUB_PEER_ID: "fixture-peer", CLAUDECODE: "1", CLAUDE_CODE_SESSION_ID: "fixture-claude", CODEX_THREAD_ID: "fixture-codex", PI_SESSION_ID: "fixture-pi" };
+  // The markers and the undeclared names are set here, so an agent session and CI give the same result.
+  Object.assign(f.env, markers); const undeclared = "AMEM_TEST_UNDECLARED", before = process.env[undeclared];
+  process.env[undeclared] = "not-for-vmem";
+  try { await f.run([]); } finally { if (before === undefined) delete process.env[undeclared]; else process.env[undeclared] = before; }
+  expect(f.calls().length).toBeGreaterThan(0);
+  const allowed = new Set([...Object.keys(markers), "VMEM_HOME", "AGENTHUB_HOME", "AMEM_HOME", "HOME", "PATH", "XDG_CONFIG_HOME", "TMPDIR", "TMP", "TEMP", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ"]);
   for (const { env } of f.calls()) {
     expect(env.AMEM_HOME).toBe(realpathSync(f.base)); // macOS reaches its temporary directory through a link
+    expect(env).toMatchObject(markers); expect(env[undeclared]).toBeUndefined(); expect(env.SECRET_FOR_TEST).toBeUndefined();
     // The wrapper shell and the runtime may add their own names; nothing of the caller's may pass.
     expect(Object.keys(env).filter(key => !allowed.has(key) && !["PWD", "SHLVL", "_", "OLDPWD", "__CF_USER_TEXT_ENCODING"].includes(key))).toEqual([]);
   }

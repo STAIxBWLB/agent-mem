@@ -1988,10 +1988,10 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
       checkVaultPlanStart(base, planId, access, (context.now ?? Date.now)()); // before vmem is started
       const began = performance.now(), run = { now: context.now ?? Date.now, remaining: () => VAULT_PLAN_BUDGET_MS - (performance.now() - began) };
       const client = openVmem(base, { env: { ...process.env, ...context.env } });
-      // Its text holds no data, so a marked session sees it even when the policy that would screen it cannot be read.
+      // Its message holds no data, so a marked session sees it even when the policy that would screen it cannot be read. A person also gets the cause.
       const interrupted = (error: unknown): Error => {
         const failure = error instanceof VaultConfirmInterrupted ? error : new VaultConfirmInterrupted(planId, error);
-        return actor === "agent" ? new AgentReadFailure(failure.message) : failure;
+        return actor === "agent" ? new AgentReadFailure(failure.message) : new VaultPromoteRefusal(failure.forPerson);
       };
       const result = await (reading ? readVaultPlanResult : confirmVaultPlan)(base, planId, client, access, run).catch((error: unknown) => { throw error instanceof VaultConfirmInterrupted ? interrupted(error) : error; });
       // The record is saved by now: notes may exist, so withheld output must not hide that a run can be checked again.
