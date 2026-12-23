@@ -270,7 +270,7 @@ for (const order of [["tight", "roomy"], ["roomy", "tight"]] as const) test(`#11
 
 test("#1129 CLI replay refuses an invalid repository settings file before it claims any record", async () => {
   const f = await checkouts(); await f.record(f.roomy); await Bun.sleep(5); await f.record(f.tight);
-  f.limit(f.tight, { "capture.max_excerpt": 900, unknown: 1 });
+  f.limit(f.tight, { "capture.max_excerpt": 0 });
   const file = join(f.root, "plan.json"), before = f.pending(), saved = process.env.AMEM_HOME; process.env.AMEM_HOME = f.base;
   try {
     writeFileSync(file, await runCli(["spool", "replay", "--json"], { env: f.env, cwd: f.cwd }) as string);

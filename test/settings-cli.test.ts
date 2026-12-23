@@ -188,8 +188,12 @@ test("D14 refuses a write that would exceed the reader limit without replacing t
 
 test("D14 CLI warnings name ignored keys only for people and only on reporting commands", async () => {
   await withHome(async (base, cli) => {
-    // C1 CSI, DEL, right-to-left override and pop directional formatting.
-    const controls = "‮‬";
+    // Exercise the BMP control classes without embedding invisible characters in source.
+    let controls = "";
+    for (let i = 0; i <= 0xffff; i++) {
+      const char = String.fromCharCode(i);
+      if (char !== "\n" && /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(char)) controls += char;
+    }
     writeFileSync(settingsPath(base), JSON.stringify({ ["private-key\nline" + controls]: "private-value", "decay.days": 40 }));
     for (const args of [["config", "show"], ["config", "set", "decay.days", "60"], ["status"], ["doctor"]]) {
       for (const flags of [[], ["--json"]]) {
