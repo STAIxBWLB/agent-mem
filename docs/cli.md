@@ -140,6 +140,76 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 `amem review targets` prioritizes stale notes, frequently rendered notes without a recent review, and old decisions and contracts. `amem decay --propose` queues unused-injection demotion candidates for explicit review; it does not demote notes. Machine `amem.config.json` accepts `review.recheck_days` (default 30), `review.unused_rendered` (20), and `review.unused_days` (30, maximum 90). Older amem versions reject unknown configuration keys, so upgrade every host sharing the home before setting `review`. Recent review uses a decided candidate's creation time as a proxy: an older candidate decided recently can be listed again, and decisions older than the configured decision window (30 days by default) are unknown and treated as absent.
 
+## Preserve a note in a vault
+
+Copy one durable amem note into a [vault-mem](https://github.com/STAIxBWLB/vault-mem) vault. The copy is made by `vmem`, a separate, optional tool that amem does not install. Without it you can still list and read candidates. These steps were checked with vmem 0.26.2.
+
+This makes a curated copy of one note. It does not change how long anything stays in amem:
+
+| Data | How long it stays |
+| --- | --- |
+| Vault candidates | Durable notes with no expiry. The original stays readable in amem after you preserve it. |
+| Pending review candidates | Their own [age window and grace period](configuration.md#candidate-review). Preserving a note does not extend it. |
+| Capture rows | The [capture retention windows](configuration.md#capture-windows). Preserving a note does not extend them. |
+
+### Values you need
+
+| Value | Where to read it |
+| --- | --- |
+| Full note ID (32 characters) | `amem show <id>`, using the short ID from `amem vault-candidates`. A project name is not an ID. |
+| Vault | `vmem vaults list`. Its write mode must not be `none`. |
+| Domain | The Domains column of `vmem vaults list`. |
+| Topics | One or more existing notes of type `moc` in that vault. Search with `vmem search <vault> <words> --type moc` and use the file name without `.md`. |
+| Log project | A project `id` in the vault's registry, the YAML file named by `registry` in `vmem vaults list --json`. Use `-` for no project. |
+| Project key | Needed only outside the note's repository. Pass the full key from `amem projects` as `--project`, not the short project name. |
+
+### Steps
+
+The vault, ID and other values below are made up. Replace each one with your own.
+
+1. In the note's repository, list the candidates. Then read one and copy its full ID.
+
+   ```sh
+   amem vault-candidates
+   amem show 0123abcd
+   ```
+
+2. Preview the vault note. This writes nothing.
+
+   ```sh
+   vmem promote-from-amem example-vault mem:0123abcd0123abcd0123abcd0123abcd \
+     --domain research --topics example-topic --log-project example-project
+   ```
+
+   Add `--json` to read the full note in its `text` field.
+
+3. If the note is right, run the confirm command that the preview prints. It repeats your options and adds `--confirm --fingerprint <sha>`.
+
+4. Check the note, its link and the log.
+
+   ```sh
+   vmem show example-vault example-note
+   vmem log tail example-vault --limit 5
+   amem vault-candidates
+   ```
+
+   The note's `promoted_from` is the ID you chose, the log has one `LEARN` line for it, and the entry is no longer a candidate.
+
+### If a step is refused
+
+A refusal that says `nothing written` changed nothing, so correct the value and preview again. After any other error at confirm, check all three parts in step 4 before you retry. The note can exist while its log line or link is missing.
+
+| Message | What to do |
+| --- | --- |
+| `AMEM: expected a 32-hex agent-mem entry id` | Pass the full note ID, not a short ID or a project name. |
+| `AMEM: entry is not an available curated entry of this project` | Run the command in the note's repository, or pass its full key with `--project`. |
+| `V01`, domain missing or not valid | Use one of the domains the message lists. |
+| `V02`, topics | Name at least one existing `moc` note. |
+| `V08`, possible duplicate | Read the listed note. To use it instead of creating one, preview with `--link-to <note>`. That records the link and adds no log line. |
+| `V09`, stale fingerprint | Preview again. The note text includes the date, so a preview also goes stale at local midnight. |
+| `L09`, project absent from the registry | Set `--log-project`. The preview does not check this value. Without the option, vmem uses the last part of the project key. |
+| `LINK` | The note exists but the link failed. Run the preview again and confirm the link it offers. |
+
 ## Compiled hook setup
 
 `amem setup hook-runtime [--apply|--undo] [--json]` previews, prepares or retires the local hook for the current installation. Setup can finish successfully even if the optional build fails. Check `hookRuntimeStatus` in JSON for the result and `hookRuntime` for the explanation and next step. Host setup includes both fields when it prepares the running installation. A build failure leaves source execution available. See [local compiled hooks](setup.md#local-compiled-hooks-1076) for supported platforms, disk space and reapplying after an upgrade.
@@ -162,7 +232,7 @@ Acceptance normalizes its note once, including timestamp, content ID and short-t
 
 ## Console (acon)
 
-`@staix/agent-mem/ui-plugin` is a plugin for the local agent console `acon` (`@staix/agent-console` (pinned version in the [README](../README.md#commands)), contract api 1). It adds a Memory area with the panels Review, Recap, Search, Timeline, Work lists, Goals and Capacity, puts pending candidates (group `candidate`) and a capture capacity proposal (group `alert`) in the console inbox, and answers the console palette with memory search hits.
+`@staix/agent-mem/ui-plugin` is a plugin for the local agent console `acon` (`@staix/agent-console` (pinned version in the [README](../README.md#commands)), contract api 1). It adds a Memory area with the panels Review, Recap, Search, Timeline, Work lists, Goals, Capacity and Settings, puts pending candidates (group `candidate`) and a capture capacity proposal (group `alert`) in the console inbox, and answers the console palette with memory search hits.
 
 ```sh
 amem setup console           # preview
@@ -179,7 +249,8 @@ The manifest holds the absolute path and sha256 of `src/ui/plugin.ts` (of the `-
 - Review shows the candidate kind, proposal, correction diff, stored evidence references, target-note quotes with dates and similar memories. Since 0.28.0 a candidate records the origin its proposer supplied (#323): the capture session key, the proposing peer, the time and an optional turn id, as ids only. Review, `review list`, `review decide`, `review walk` and the panel show it, or `unavailable` when the proposer supplied none and `unknown` for a candidate proposed before 0.28.0; nothing is inferred from capture data. An accepted note keeps the origin as `session:`, `peer:`, `origin-at:` and `turn:` graph edges; a goal promotion keeps its origin on the candidate instead. Re-checking a note against its origin works only while that capture session is retained (capture is machine-local and expires); only a confirmed absence from a readable capture store reads as `origin expired` (shown by `review decide`); a missing, cold or policy-withheld capture reads as `unavailable`, never as a failed check. `amem show capture:<id>` prints a capture row with its session and time. An MCP server records origin when its host sets `AMEM_ORIGIN_SESSION` (hashed like capture) and `AGENTHUB_PEER_ID`. An explicitly unavailable project is refused instead of falling back to another project.
 - Review actions are the CLI's. Accept runs the same acceptance as `amem review accept` and writes the same note, edit-then-accept is `review walk`'s edit (the person's own note, then the candidate closed), reject is `review reject`. The console stamps the person as the actor (peer `person`). A privacy-screen hit refuses with a named reason and writes nothing. agent-mem keeps no reject reason, so a reason typed in the console is not recorded, and the reply says so.
 - Acon displays the Undo offer for 10 seconds; the plugin accepts a matching undo record for 60 seconds within its current provider instance. Undo stays bound to the candidate action: undoing an accept forgets the accepted note (an append-only forget op; a note a correction replaced shows again), undoing a reject makes the candidate pending again. A promotion has no undo. `merge_into` is not offered: the library has no merge operation.
-- Destructive forms (`gc`, `capacity_apply`, `project_forget`, `decay_apply`, `prune`) answer `needsConfirm` with the preview and `changes[]` and never write on the first call. The console's single-use confirm token carries the fingerprint back; the plugin recomputes the preview and writes only when it still matches. `prune` needs a generation home, as `amem prune` does.
+- Settings applies to the memory home, and repository narrowing does not apply in the console.
+- Actions requiring confirmation (`gc`, `capacity_apply`, `config_set`, `project_forget`, `decay_apply`, `prune`) answer `needsConfirm` with the preview and `changes[]` and never write on the first call. The console's single-use confirm token carries the fingerprint back; the plugin recomputes the preview and writes only when it still matches. `prune` needs a generation home, as `amem prune` does.
 
 ## Data directory
 
@@ -313,7 +384,7 @@ amem capacity apply --split [--confirm]   # each shard's share of the global cap
 - `search --all-projects` runs one ordinary project-scoped search per active project and merges by score. It is a person command: the MCP server stays bound to one project and has no all-projects argument, and the raw memory command (what a host exposes as its own `memory` command) refuses the flag.
 - In `search --all-projects --json`, `projects` includes every project searched, even with no hits. In `vault-candidates --all-projects --json`, `projects` includes only groups with eligible candidates. The optional `skipped` lists failed project reads. A project with no curated store or no eligible candidates appears in neither list.
 - `capacity` also prints a per-shard split of the global disk-share budget. A shard's activity score halves every `capacity.activity_half_life_days` days (14 by default) since its last capture. The split gives each shard at least 1 MB, stays within budget and reports when a shard must shrink below current use. For a shard with a known last capture, round idle time up to whole days and add it to the tool ceiling to get the shortest tool window. For example, a 10-day effective authored ceiling and 5 idle days give a 15-day tool window. The shortest authored window is the largest of the tool window, idle days plus the candidate floor, and the split floor. The split floor defaults to the candidate floor. `capacity.split_retention_floor_days` can raise it. When the budget holds fewer whole MB than there are shards, no split is proposed and `capacity` says why (`splitRefused`). It proposes capture bounds only, and never evicts curated notes, goals or work lists. `capacity apply --split` previews, then `--confirm` writes exactly the previewed values to each shard's `config.json`, and only if the preview is under an hour old and the set of shards and every shard's config are unchanged since then (a `--disk-share` given only to `--confirm` changes nothing that is written). It checks every target before the first write, and refuses a preview without tool windows, as an older amem saved it, or with a window now below a shard's idle floor. No split is proposed when a quiet shard would need more than 3650 authored days.
-- amem lists vault candidates and never writes the vault.
+- amem lists vault candidates and never writes the vault. To copy one there, see [Preserve a note in a vault](#preserve-a-note-in-a-vault).
 
 Resource budgets are acceptance criteria, measured by `bun scripts/measure-budget.ts` in CI on Ubuntu and macOS: a hook-like append (including the spool-and-exit path under contention) must stay under 150 ms p95 wall time and 100 MB RSS (R2), the search path under 100 MB idle and 200 MiB peak RSS with a current index or a small suffix (R3, with separate [one-time catch-up ceilings](bench/search-r3-870.md#opening-a-large-unindexed-suffix-923) measured at 219.43 MiB for a 19 MB project suffix and 306.05 MiB for a 26 MB user suffix at first search completion), and no amem process may remain after exit (R1). For the actual-hook scripts (`measure-hooks-budget.ts`, `measure-transcript-budget.ts`, `measure-full-spool-budget.ts`) R2 is three gates: a 150 MB ceiling on every invocation, a regression gate of +10% over a committed per-runner p95 baseline (`docs/bench/r2-baseline.json`), and a 300 ms per-invocation maximum on the handler's own wall, with the outer CLI wall reported only (the transcript harness enforces it too since #226); see [docs/contracts.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/contracts.md) (#228). The script prints a machine-readable verdict per budget and its CI log is also the FTS5 availability evidence for Linux (R5). The hosted budget measurement steps still run and retain their own assertions, but their failures are advisory. Validation steps in those jobs still gate the required check, and a cancelled or missing measurement job remains an error. A green required check alone does not mean the measured budgets passed. The AC4 retrieval re-check of the frozen P0 query set is in [docs/p1-ac4-recheck.md](https://github.com/STAIxBWLB/agent-mem/blob/main/docs/p1-ac4-recheck.md).
 
@@ -424,7 +495,7 @@ Timeline (#544) keeps curated notes first: every live curated note the read retu
 
 `WorkListStore` writes `projects/<key-hash>/work/` with its own append log, derived index and lock. Scalar fields reduce by latest value, null clears, list status `done` closes, and item status is `todo|doing|done|dropped`. Work lists are outside generation selection and capture eviction. `amem import claude-mem` additionally imports `work_state_entries` only through persisted D2 aliases, preserving source DB bytes and stable replay receipts; JSON keeps observation fields and adds `work` counts/cursor. `--capture-days N` also imports observations and session summaries from the last N days into machine-local capture under the same aliases, with read/added/spooled/skipped counts, stable replay receipts and the configured capture cap and retention. Imported observations are tool rows, so the shard's tool window (`tool_retention_days`, default 14 days) limits them twice: rows older than it are skipped on import, and readers (search, MCP, brief) never show an imported tool row past it, even with a larger N (#1104). Widening N after an earlier import requires `--restart` to revisit rows below the saved cursor. With no destination project shard, skipped rows are scanned in further pages until a row is admitted or the source ends; if all rows are skipped, no shard or cursor is created and `more` is false. In that case `--limit` bounds each page, not the total rows read. Chroma vectors are never read.
 
-`amem vault-candidates --json` and the MCP read tool select durable long-term notes under current policy, excluding task/review/PR/CI progress and already-linked entries. The deterministic status filter covers English status phrases and can miss paraphrased or other-language status text; candidates require explicit CLI review under current policy. No vault is opened, indexed or written. Library `recordVaultLink` records an exact-entry hash and relative Markdown path in a generation-only local append op; it survives index rebuild and shard migration, stays machine-local, and does not change shared-v1 schemas or sync semantics. There is no MCP link writer.
+`amem vault-candidates --json` and the MCP read tool select durable long-term notes under current policy, excluding task/review/PR/CI progress and already-linked entries. The deterministic status filter covers English status phrases and can miss paraphrased or other-language status text; candidates require explicit CLI review under current policy. No vault is opened, indexed or written. Library `recordVaultLink` records an exact-entry hash and relative Markdown path in a generation-only local append op; it survives index rebuild and shard migration, stays machine-local, and does not change shared-v1 schemas or sync semantics. There is no MCP link writer. For the steps with `vmem`, see [Preserve a note in a vault](#preserve-a-note-in-a-vault).
 
 Before recording vault links, every host sharing the memory home must run a P2 vault-link-capable version (0.4.0 or later), either exact-pinned or through a bounded range whose lower bound is the first release carrying the [versioned host API](contracts.md#versioned-host-library-api) (0.33.0), with that API checked at load. Recheck that capability when changing a host pin or range; an ordinary successful list is not rollout readiness, because an unsupported reader can refuse the generation on refresh or rebuild. See [the vault-link compatibility contract](contracts.md#generation-only-vault-links).
 

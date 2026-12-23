@@ -7,6 +7,7 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 ### Added
 
 - Library hosts can use `declaredRowScreen` to check a stable policy revision every 64 rows and reuse unchanged placement sync results across restarts. Refs #1167.
+- In the console Settings panel, inspect effective values and their sources, preview a change and confirm it for the memory home. Refs #1129.
 - Set console inbox limits and refresh timing, undo and prune confirmation windows, MCP session capacity and skill package limits in `settings.json`. Refs #1129.
 
 ### Fixed
@@ -14,6 +15,11 @@ References: `#N` identifies agent-mem issues and PRs; `agent-hub#N` identifies a
 - Capture offload now advances the watermark through the published rows when a hook appends after manifest publication. The next preview starts with the new rows. Refs #1116.
 - `amem setup <client>` from the release executable gives the right reason when agent-suite manages a client that gets no setup hooks: OpenCode, Antigravity or a Gemini CLI below 0.67.0. It says the setup receipt was not checked, instead of hooks. The npm command and the `--apply` refusal, including `setup all --apply`, stay. Refs #1138.
 - `amem setup agy --refresh` from the release executable no longer calls an agent-suite managed workspace `unchanged`. It reports `not checked` with the npm command to run, and `not-checked` is a new `change` value in its `--json` output. With `--apply` it still refreshes the other workspaces and then exits 1. Refs #1138.
+- A store read or write no longer fails with `person inspection required` when another process appends to the same segment while it is being opened. Replaced, truncated or rewritten segments are still refused. Refs #1172.
+
+### Changed
+
+- `amem vault-candidates` now names the next command, `vmem promote-from-amem`, and the values you must supply. The CLI reference has the full steps, where to find each value and what to do when one is refused. `--json` output is unchanged. Refs #1165.
 
 ## 0.66.0
 
