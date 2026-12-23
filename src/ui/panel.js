@@ -68,7 +68,7 @@ export default (host) => {
   const origin = (o) => o === "unknown" ? "Origin unknown: this candidate was proposed before origin was recorded."
     : o && typeof o === "object" ? `Origin: session ${o.session ?? "unavailable"}, proposed by ${o.peer ?? "unavailable"}${o.at ? ` at ${o.at}` : ""}.`
     : "Origin unavailable: the proposer supplied no session or agent.";
-  let editing = null;
+  let editing = null, latestSnapshot;
   const views = {
     review(s) {
       const rows = s.rows ?? [], picked = rows.find((r) => r.id === s.selected);
@@ -121,7 +121,11 @@ export default (host) => {
           editor = h("div", { class: "amem-setting-editor" }, ui.form([{ name, label: `New value for ${key}`, required: true }],
             { label: "Preview change", primary: true }, async (values) => {
               const result = await host.action({ action: "config_set", key, value: values[name] });
-              if (result?.ok && editing === key) editing = null;
+              if (result?.ok && editing === key) {
+                editing = null;
+                // An unchanged report produces no snapshot event.
+                render(latestSnapshot);
+              }
             }));
         }
         return h("div", { class: "amem-setting" },
@@ -193,6 +197,7 @@ export default (host) => {
   };
 
   function render(s) {
+    latestSnapshot = s;
     project = s.project ?? null;
     // A poll re-renders the view: carry typed values and focus over by field name.
     const values = new Map([...root.querySelectorAll("input[name], textarea[name]")].map((el) => [el.name, el.value]));

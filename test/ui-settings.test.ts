@@ -138,7 +138,7 @@ test("confirmation waits for the async screen and rechecks changes made during i
   } finally { spy.mockRestore(); await f.close(); }
 });
 
-test("the Settings view offers edits for A and B only and submits the selected key", async () => {
+test.each([false, true])("Settings edits only A and B and closes after save without a snapshot (same value: %s)", async sameValue => {
   const f = await fixture();
   try {
     const data = await f.snapshot(), clicks = new Map<string, () => void>();
@@ -168,7 +168,12 @@ test("the Settings view offers edits for A and B only and submits the selected k
     }
     clicks.get("Edit decay.days")!();
     emit(data);
-    await submit({ "setting-decay.days": "60" });
-    expect(request).toEqual(change);
+    const value = sameValue ? String(report.settings.find(row => row.key === change.key)!.value) : change.value;
+    const editorVisible = () => JSON.stringify(content).includes("amem-setting-editor");
+    expect(editorVisible()).toBe(true);
+    await submit({ "setting-decay.days": value });
+    expect(request).toEqual({ ...change, value });
+    // The console skips onSnapshot when the report is unchanged.
+    expect(editorVisible()).toBe(false);
   } finally { await f.close(); }
 });
