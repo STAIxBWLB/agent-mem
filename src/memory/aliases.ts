@@ -42,6 +42,10 @@ export function appendAlias(base: string, input: { alias: string; key: string; a
 export function listAliases(base: string): AliasLogOp[] {
   let text = "";
   try { text = readFileSync(aliasLogPath(base), "utf8"); } catch { return []; }
+  return parseAliases(text);
+}
+
+export function parseAliases(text: string): AliasLogOp[] {
   const ops: AliasLogOp[] = [];
   for (const line of text.split("\n").filter(Boolean)) {
     try {
@@ -56,8 +60,12 @@ export function listAliases(base: string): AliasLogOp[] {
 
 /** The aliases in force: for each alias key the latest op decides, and an `unalias` removes it. Map of alias key to canonical key. */
 export function effectiveAliases(base: string): Map<string, string> {
+  return foldAliases(listAliases(base));
+}
+
+export function foldAliases(ops: AliasLogOp[]) {
   const latest = new Map<string, string>();
-  for (const op of listAliases(base)) { if (op.op === "alias") latest.set(op.alias, op.key); else latest.delete(op.alias); }
+  for (const op of ops) { if (op.op === "alias") latest.set(op.alias, op.key); else latest.delete(op.alias); }
   return latest;
 }
 

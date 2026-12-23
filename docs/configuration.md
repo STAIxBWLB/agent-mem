@@ -210,7 +210,7 @@ The machine's `amem.config.json` can opt in up to 64 canonical project keys thro
 
 Set `"offload_hold": true` in the memory home's `capture-config.json`. A shard can override it with a boolean in `projects/<key-hash>/machine/<machine-id>/capture-config.json`. Keep the setting in these files so older versions can still parse `amem.config.json`.
 
-While the hold is on, ordinary age eviction waits for the shard's offload watermark. The size cap still evicts oldest rows while the shard is over cap. Check `amem status` for the effective hold, pending count and cap loss. Current versions of `amem capacity apply` preserve the setting. Older readers ignore it and evict by age as usual. Version 0.64.1 rewrites the home config without `offload_hold` when running `amem capacity apply`. After running that command with 0.64.1, recheck the effective hold with 0.65.0 `amem status` and restore the intended setting if needed.
+While the hold is on, ordinary age eviction waits for the shard's offload watermark. The size cap can still remove rows above that watermark. It trims only enough to meet the cap, taking rows without a pending candidate hold first and held Records last, oldest first within each group. Check `amem status` for the effective hold, pending count and cap loss. Current versions of `amem capacity apply` preserve the setting. Older readers ignore it and evict by age as usual. Version 0.64.1 rewrites the home config without `offload_hold` when running `amem capacity apply`. After running that command with 0.64.1, recheck the effective hold with 0.65.0 `amem status` and restore the intended setting if needed.
 
 ## Candidate review
 

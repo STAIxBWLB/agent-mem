@@ -43,6 +43,12 @@ test("matcher cuts remove host-only proposal bytes while preserving idempotency 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+function addHoldMeta(file: string) {
+  const db = new Database(file);
+  try { db.run("INSERT INTO meta(key,value) VALUES ('record-holds-v1','derived'),('held-trim-loss','17')"); }
+  finally { db.close(); }
+}
+
 test("replacement sidecars contain verified survivors and have no target bytes", () => {
   const home = realPath(mkdtempSync(join(tmpdir(), "amem-sidecar-rebuild-")));
   try {
@@ -54,6 +60,7 @@ test("replacement sidecars contain verified survivors and have no target bytes",
       for (const excerpt of [survive, removed]) capture.append({ project, agent: "test", event: "Record", excerpt, paths: [] });
       capture.readPage({ project, query: "survivor", limit: 1 });
     } finally { capture.close(); }
+    addHoldMeta(join(capture.dir, "capture.db"));
     const candidate = new CandidateStore({ memoryDir: home });
     try {
       for (const text of [survive, removed]) candidate.put({ project, kind: "memory", text }, "public");
@@ -68,6 +75,7 @@ test("replacement sidecars contain verified survivors and have no target bytes",
       const db = new Database(output, { readonly: true });
       try {
         if (source.store === "capture") {
+          expect(db.query("SELECT key,value FROM meta WHERE key <> 'bytes'").all()).toEqual([{ key: "held-trim-loss", value: "17" }]);
           expect(db.query("SELECT id,excerpt FROM rows").all()).toEqual([{ id: 1, excerpt: survive }]);
           expect(db.query("SELECT seq FROM sqlite_sequence WHERE name='rows'").get()).toEqual({ seq: 2 });
           expect(db.query("SELECT rowid FROM mcp_fts WHERE mcp_fts MATCH 'survivor'").values()).toEqual([[1]]);
@@ -77,6 +85,16 @@ test("replacement sidecars contain verified survivors and have no target bytes",
         }
         expect(db.query("PRAGMA freelist_count").values()).toEqual([[0]]);
       } finally { db.close(); }
+    }
+    const physical = verified.find(row => row.store === "capture")!;
+    for (const [key, value] of [["held-trim-loss", "-1"], ["held-trim-loss", "01"], ["unexpected", "1"]] as const) {
+      const changed = new Database(physical.file);
+      try {
+        changed.run("UPDATE meta SET value='17' WHERE key='held-trim-loss'");
+        changed.run("INSERT OR REPLACE INTO meta(key,value) VALUES (?,?)", [key, value]);
+      } finally { changed.close(); }
+      const fresh = revalidatePurgeSidecars(home, machine, previewPurgeMatches(home, machine, removed));
+      expect(() => buildPurgeSidecar(stage, fresh.find(row => row.store === "capture")!)).toThrow();
     }
     const modified = verified.find(source => source.store === "candidate")!;
     const db = new Database(modified.file);
@@ -114,6 +132,7 @@ test.skipIf(process.platform !== "darwin")("sidecar cut refuses open predecessor
     try {
       for (const excerpt of [value, "surviving capture"]) capture.append({ project: f.project, agent: "test", event: "Record", excerpt, paths: [] });
     } finally { capture.close(); }
+    addHoldMeta(join(capture.dir, "capture.db"));
     const candidate = new CandidateStore({ memoryDir: home });
     try {
       candidate.put({ project: f.project, kind: "memory", text: value }, "public");

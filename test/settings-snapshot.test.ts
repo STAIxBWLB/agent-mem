@@ -88,7 +88,7 @@ test("a console started inside a command still takes a new snapshot for each req
     try {
       expect(json(await console.action({ action: "gc" }))).toContain("nothing to evict");
       f.set(NARROW);
-      expect(json(await console.action({ action: "gc" }))).toContain("1 expired row(s)");
+      expect(await console.action({ action: "gc" })).toMatchObject({ preview: [`${f.project}: 1 expired`] });
     } finally { await console.close(); }
   });
 }, 60_000);

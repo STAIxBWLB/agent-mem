@@ -16,7 +16,7 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
     out.header("amem", retired ? "Memory cleanup" : "Capture cleanup"); out.section(result.dryRun ? "Preview" : "Results");
     const countFailed = result.shards.some(row => row.remainingUnknown);
     out.bullet(result.dryRun ? "pending" : countFailed ? "warn" : "ok", result.dryRun ? "Review the cleanup before confirming." : countFailed ? "Cleanup ran, but the remaining backlog could not be verified." : "Cleanup completed.");
-    if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown ? ["remainder count failed"] : [])].join(", ")]), 0);
+    if (result.shards.length) out.table(["PROJECT", "EXPIRED", "TRIMMED", "STATE"], result.shards.map(row => [row.key, String(row.expired), String(row.trimmed), [row.remainingOverCap ? "over cap" : "within cap", ...(row.remainingExpired ? [`${row.remainingExpired} expired left`] : []), ...(row.remainingUnknown && !row.heldUnknown ? ["remainder count failed"] : []), ...(row.heldUnknown ? ["held count unknown"] : []), ...(row.held ? [`${row.held} held for pending candidates`] : []), ...(row.heldTrimmed ? [`${row.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort`] : []), ...(row.heldLoss ? [`${row.heldLoss} held removed in total`] : [])].join(", ")]), 0);
     else out.note("No project shards.");
     for (const row of result.skipped) out.bullet("absent", `${row.key}: skipped (${row.reason})`);
     if (indexes) for (const line of indexes) out.note(line);
@@ -24,14 +24,15 @@ export function gcText(result: GcResult, render?: { columns?: number; style?: St
     const backlog = result.shards.reduce((sum, row) => sum + (row.remainingExpired ?? 0), 0);
     if (backlog) out.bullet("pending", `${backlog} expired capture row${backlog === 1 ? "" : "s"} left after this bounded run; run gc again, then amem capture compact to return the space.`);
     // A failed remainder count is a failure, never an empty backlog (#1104 AC5).
-    const unknown = result.shards.filter(row => row.remainingUnknown).length;
+    if (result.shards.some(row => row.heldUnknown)) out.bullet("warn", "Could not read the candidate store or alias log reliably. Check both and retry amem gc --confirm.");
+    const unknown = result.shards.filter(row => row.remainingUnknown && !row.heldUnknown).length;
     if (unknown) out.bullet("warn", `Could not count the expired rows left in ${unknown} shard${unknown === 1 ? "" : "s"}; run amem gc --confirm again or amem doctor.`);
     const captureRemaining = result.shards.some(row => row.remainingUnknown || row.remainingOverCap || (row.remainingExpired ?? 0) > 0 || result.dryRun && row.expired > 0);
     if (render.next && (captureRemaining || result.dryRun && retired?.files)) out.next(render.next);
     out.line(""); out.line(`Summary: ${result.shards.length} shards, ${result.skipped.length} skipped`);
     return out.render(s.color).join("\n");
   }
-  const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown ? "; could not count the expired rows left" : ""}`);
+  const lines = result.shards.map(s => `${s.key}: ${result.dryRun ? `${s.expired} expired row(s) would go` : `${s.expired} expired, ${s.trimmed} trimmed`}${s.remainingOverCap ? "; still over its cap, run gc again" : ""}${s.remainingExpired ? `; ${s.remainingExpired} expired left, run gc again` : ""}${s.remainingUnknown && !s.heldUnknown ? "; could not count the expired rows left" : ""}${s.heldUnknown ? "; held count unknown. Could not read the candidate store or alias log reliably. Retry amem gc --confirm." : ""}${s.held ? `; ${s.held} held for pending candidates` : ""}${s.heldTrimmed ? `; ${s.heldTrimmed} held ${result.dryRun ? "would be removed" : "removed"} as last resort` : ""}${s.heldLoss ? `; ${s.heldLoss} held removed in total` : ""}`);
   for (const s of result.skipped) lines.push(`${s.key}: skipped (${s.reason})`);
   return [...(lines.length ? lines : ["no project shards"]), ...(indexes ?? [])].join("\n");
 }

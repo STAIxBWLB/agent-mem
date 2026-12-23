@@ -874,9 +874,36 @@ test("Codex P2 (plugin.ts:338): a gc preview of a shard over its cap names the r
   expect(trimmed).toBeGreaterThan(0);
   expect(trimmed).toBeLessThan(1000);
   expect(preview.changes[0]).toMatchObject({ op: "delete" });
-  expect(preview.preview[0]).toContain(`${trimmed} oldest remaining row(s) over the 1 MB cap`);
-  expect(preview.warnings?.[0]).toContain("whole batches of 256");
+  expect(preview.preview[0]).toContain(`${trimmed} trimmed to fit 1 MB`);
+  expect(preview.warnings?.[0]).toContain("only enough rows to meet the cap");
+  expect(preview.warnings?.[0]).toContain("Rows held for pending candidates go last");
   expect(tree(f.base)).toEqual(before);
+});
+
+test("#1115: console GC distinguishes held losses from total trims and reports holds without proposing a deletion", async () => {
+  const f = bare(), provider = await open(f.family);
+  const shard = { state: "active" as const, rows: 20, bytes: 100, capMb: 1, retentionDays: 45, expiredRows: 0, overCap: false, trimRows: 0, heldRows: 0 };
+  const shards: ReturnType<typeof gcModule.planGc> = [
+    { ...shard, key: "over", overCap: true, trimRows: 5, heldRows: 7, heldTrimRows: 2 },
+    { ...shard, key: "waiting", heldRows: 3 },
+    { ...shard, key: "unreadable", heldUnknown: true, overCap: true },
+  ];
+  const plan = spyOn(gcModule, "planGc").mockReturnValue(shards);
+  try {
+    const preview = await provider.action({ action: "gc" }) as { preview: string[]; changes: { note: string }[]; warnings: string[]; fingerprint: string };
+    expect(preview.changes).toHaveLength(1);
+    for (const text of [preview.preview[0], preview.changes[0]!.note]) {
+      expect(text).toContain("5 trimmed");
+      expect(text).toContain("7 held for pending candidates");
+      expect(text).toContain("includes 2 held Record(s) as a last resort");
+    }
+    expect(preview.warnings).toContainEqual(expect.stringContaining("over: Trimming would remove 2 held Record(s)"));
+    expect(preview.preview[1]).toContain("waiting: 3 held for pending candidates");
+    expect(preview.preview[2]).toBe("unreadable: held count unknown");
+    expect(preview.warnings).toContainEqual(expect.stringContaining("candidate store or alias log reliably. All Records stay"));
+    shards[0]!.heldTrimRows = 3;
+    expect(await provider.action({ action: "gc", confirmed: true, fingerprint: preview.fingerprint })).toMatchObject({ needsConfirm: true });
+  } finally { plan.mockRestore(); }
 });
 
 test("Codex P2 (plugin.ts:440): reject then undo restores a 31-day-old unshown candidate that retention deletes once rejected", async () => {

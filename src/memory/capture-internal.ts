@@ -16,10 +16,15 @@ export const CAPTURE_PHYSICAL_SHARD: unique symbol = Symbol("amem capture physic
 export const EVICT_CAPTURE_KEEPING_COUNT: unique symbol = Symbol("amem capture evict keeping count");
 /** gc only (#1129): the settings one run read strictly, instead of each open reading the file and taking an invalid one as unset. */
 export const CAPTURE_SETTINGS: unique symbol = Symbol("amem capture settings");
+/** #1115: per-shard GC snapshot and counts on the writer's own handle. */
+export const CAPTURE_HOLDS: unique symbol = Symbol("amem gc hold snapshot");
+export const CAPTURE_HOLD_COUNTS: unique symbol = Symbol("amem gc hold counts");
 export const COUNT_EXPIRED_CAPTURE_ROWS: unique symbol = Symbol("amem capture expired count");
 export const ADVANCE_CAPTURE_OFFLOAD: unique symbol = Symbol("amem capture offload watermark");
 export const CAPTURE_OFFLOAD_WATERMARK = "offload-through-id";
 export const CAPTURE_OFFLOAD_CAP_LOSS = "offload-cap-loss";
+/** #1115: held Record rows the size cap removed as a last resort, counted durably so gc can report them. */
+export const CAPTURE_HELD_TRIM_LOSS = "held-trim-loss";
 export interface CaptureDeletionRow { id: number; at: string; agent: string; event: string; bytes: number }
 
 export function captureMetaCount(db: Database, key: string): number | undefined {
