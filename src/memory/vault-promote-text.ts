@@ -35,12 +35,14 @@ export function vaultListingText(listing: VaultListing, s: Style = PLAIN, opts: 
   if (listing.candidates.length) {
     report.section("Next");
     report.note("Preview the notes you choose. Give every value yourself; suggestions are never filled in:");
-    report.next("amem vault-promote --select <id>,<id> --vault <vault> --domain <domain> --topics <topic> --log-project <id>");
+    if (listing.allProjects) report.note("One preview takes notes of one project. Name it with --project, using the key shown above.");
+    report.next(`amem vault-promote${listing.allProjects ? " --project <key>" : listing.project === undefined ? "" : ` --project ${shellWord(listing.project)}`} --select <id>,<id> --vault <vault> --domain <domain> --topics <topic> --log-project <id>`);
     report.note("vmem cannot list or check log projects at preview. Take the ID from the vault's registry file, or use - for no project.");
   }
   return done(report, s);
 }
 
+const shellWord = (value: string) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replaceAll("'", `'\\''`)}'`;
 const MARK = { ready: "ok", "already-linked": "absent", "needs-choice": "warn", refused: "fail" } as const;
 function itemLines(report: Report, item: VaultPlanItem): void {
   report.bullet(MARK[item.state], `${item.prefix} ${item.state}: ${item.title ?? "(untitled)"}`);

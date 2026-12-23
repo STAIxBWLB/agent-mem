@@ -561,3 +561,10 @@ test("a missing value names each note by a prefix that is unique in the listing"
   const plan = buildVaultPlan(f.base, { select: twins.map(row => row.id).join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [`${twins[1]!.id}:domain=nope`] }, twins, openVmem(f.base, { env: f.env }), { now: () => NOON, remaining: () => 60_000 });
   expect(plan.problems).toMatchObject([{ value: "--domain", items: [twins[1]!.id], prefixes: ["abcdef121"] }]); expect(vaultPlanText(plan)).toContain("abcdef121");
 }, 30_000);
+
+test("the suggested preview command keeps the project that was listed", async () => {
+  const f = await rig(), text = async (args: string[]) => (await f.run(args)).replace(/\s+/g, " ");
+  expect(await text([])).toContain("amem vault-promote --select <id>,<id>");
+  const named = await text(["--project", f.project]); expect(named).toContain(`amem vault-promote --project ${f.project} --select`);
+  const all = await text(["--all-projects"]); expect(all).toContain("amem vault-promote --project <key> --select"); expect(all).toContain("One preview takes notes of one project");
+}, 30_000);

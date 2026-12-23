@@ -19,7 +19,7 @@ export interface VaultValueProblem { value: string; items: string[]; /** The sho
 /** `eligible`: a personal vault that accepts writes. Promotion to an organization vault is outside #1165. */
 export interface VaultRow { id: string; kind: "personal" | "org"; eligible: boolean; domains: string[]; registry: string | null }
 export interface VaultListing {
-  state: "select"; vmemVersion: string; candidates: { id: string; prefix: string; project: string; kind: string; title: string | null; at: string }[];
+  state: "select"; vmemVersion: string; /** The project named with --project, or true for --all-projects. A preview reads only one project. */ project?: string; allProjects?: true; candidates: { id: string; prefix: string; project: string; kind: string; title: string | null; at: string }[];
   skipped?: VaultCandidatesAll["skipped"]; vaults: VaultRow[];
   suggested: { vault: string; source: string; topics: string[] | null } | null;
 }
@@ -100,11 +100,11 @@ export function resolveVaultRequest(request: VaultPlanRequest, candidates: reado
   return { selected, shared, overrides };
 }
 
-export function vaultListing(candidates: readonly View[], client: VmemClient, vaultId?: string, skipped?: VaultCandidatesAll["skipped"]): VaultListing {
+export function vaultListing(candidates: readonly View[], client: VmemClient, vaultId?: string, skipped?: VaultCandidatesAll["skipped"], scope: { project?: string; allProjects?: true } = {}): VaultListing {
   const vaults = client.vaults(), offered = vaults.filter(eligible);
   if (vaultId !== undefined && !offered.some(vault => vault.id === vaultId)) usage(`--vault must name a registered personal vault that accepts writes: ${offered.map(vault => vault.id).join(", ") || "none is registered"}.`);
   const chosen = vaultId ?? (offered.length === 1 ? offered[0]!.id : undefined), prefixes = shownPrefixes(candidates.map(view => view.id));
-  return { state: "select", vmemVersion: client.version,
+  return { state: "select", vmemVersion: client.version, ...scope,
     candidates: candidates.map(view => ({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, at: view.at })),
     ...(skipped?.length ? { skipped } : {}), vaults: vaults.map(row),
     suggested: chosen === undefined ? null : { vault: chosen, source: vaultId !== undefined ? "--vault" : "the only registered personal vault that accepts writes", topics: client.topicNotes(chosen) ?? null } };

@@ -1978,7 +1978,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const started = performance.now(), remaining = () => VAULT_PLAN_BUDGET_MS - (performance.now() - started);
     const client = openVmem(base, { env: { ...process.env, ...context.env }, remaining }), layout = { columns: reportWidth(context) ?? 80 };
     if (request === undefined) {
-      const listing = vaultListing(candidates, client, vault, skipped);
+      const listing = vaultListing(candidates, client, vault, skipped, options["--all-projects"] === true ? { allProjects: true } : named === undefined ? {} : { project: String(named) });
       administrative(listing);
       return options["--json"] ? JSON.stringify(listing, null, 2) : administrative(vaultListingText(listing, outputStyle(context, options), layout));
     }
