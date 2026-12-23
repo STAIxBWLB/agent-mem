@@ -6,7 +6,7 @@ import { VaultPromoteRefusal } from "./vmem-client.ts";
 
 /**
  * #1165 D1: one private, machine-local record per vault-promote plan. It holds full note IDs, values the caller chose and digests.
- * It never holds a title, note text, a target path or a duplicate's path: those come from the note, and purge does not reach this directory.
+ * It never holds a title, note text, a target path or a duplicate's path (a link target is kept only as the file name the caller gave): those come from the note, and purge does not reach this directory.
  */
 export interface VaultPlanValues { domain?: string; topics?: string[]; type?: string; stem?: string; logProject?: string; linkTo?: string }
 export interface StoredVaultPlanItem { id: string; project: string; values: VaultPlanValues; state: "ready" | "already-linked"; action: "create" | "link"; contentDigest: string }
@@ -41,13 +41,18 @@ function readBody(file: string): VaultPlanBody | undefined {
   } catch { return undefined; }
 }
 
-export function saveVaultPlan(base: string, input: Omit<VaultPlanBody, "schema" | "nonce">): string {
+export interface PreparedVaultPlan { id: string; bytes: string }
+/** The plan and its ID in memory, so the whole report can be screened before anything is written. */
+export function prepareVaultPlan(input: Omit<VaultPlanBody, "schema" | "nonce">): PreparedVaultPlan {
   const body: VaultPlanBody = { schema: "agent-mem.vault-plan/v1", nonce: randomBytes(16).toString("hex"), ...input };
-  const id = planId(body), dir = plansDir(base), bytes = canonicalJSON(body) + "\n";
+  const bytes = canonicalJSON(body) + "\n";
   if (Buffer.byteLength(bytes) > MAX_BYTES) throw new VaultPromoteRefusal("The plan is too large to save. Select fewer notes with amem vault-promote --select.");
+  return { id: planId(body), bytes };
+}
+export function saveVaultPlan(base: string, plan: PreparedVaultPlan): void {
+  const dir = plansDir(base);
   mkdirSync(dir, { recursive: true, mode: 0o700 }); privateDir(dir);
-  writeFileSync(join(dir, `${id}.json`), bytes, { mode: 0o600, flag: "wx" });
-  return id;
+  writeFileSync(join(dir, `${plan.id}.json`), plan.bytes, { mode: 0o600, flag: "wx" });
 }
 
 /** The exact plan that was saved, or a refusal. The ID is recomputed, so an edited record is never accepted. */

@@ -2,7 +2,7 @@ import { hashJSON } from "./generation.ts";
 import type { View } from "./store.ts";
 import type { VaultCandidatesAll } from "./cross-project.ts";
 import { resolveSelection, shownPrefixes } from "./vault-selection.ts";
-import { expireVaultPlans, saveVaultPlan, vaultPlanExpiry, type VaultPlanValues } from "./vault-plan-store.ts";
+import { expireVaultPlans, prepareVaultPlan, saveVaultPlan, vaultPlanExpiry, type VaultPlanValues } from "./vault-plan-store.ts";
 import { VaultPromoteRefusal, type VmemClient, type VmemIssue, type VmemPreview, type VmemVault } from "./vmem-client.ts";
 
 /** #1165 T2: select screened candidates and preview them through vmem. This module writes one private plan record and nothing else. */
@@ -31,6 +31,11 @@ export interface VaultPlanRequest { select: string; vault?: string; domain?: str
 
 const row = (vault: VmemVault): VaultRow => ({ id: vault.id, writable: vault.write !== "none", domains: vault.domains, registry: vault.registry });
 const usage = (message: string): never => { throw new VaultPromoteRefusal(message, 2); };
+/** A plan keeps this value, so it is reduced to the note's file name: a folder path must not reach the saved record. */
+function linkTarget(value: string): string {
+  const name = plain(value, "--item action").replace(/^notes\//, "").replace(/\.md$/, "");
+  return name && !/[\\/]/.test(name) && !name.startsWith("-") ? name : usage("--item action=link:<note> takes the file name of an existing note, without a folder.");
+}
 /** Values become vmem arguments, so none may look like an option. */
 function plain(value: string, option: string, max = 512): string {
   const text = value.trim();
@@ -57,7 +62,7 @@ function overridesOf(entries: readonly string[], selected: readonly View[]): Map
     else if (key === "stem") values.stem = plain(value, option, 200);
     else if (key === "log-project") values.logProject = logProjectOf(value.trim(), option);
     else if (key === "action" && value === "create") { values.create = true; delete values.linkTo; }
-    else if (key === "action" && value.startsWith("link:")) { values.linkTo = plain(value.slice(5), option); delete values.create; }
+    else if (key === "action" && value.startsWith("link:")) { values.linkTo = linkTarget(value.slice(5)); delete values.create; }
     else return usage("--item keys are domain, topics, type, stem, log-project and action. action takes create or link:<note>.");
     out.set(id, values);
   }
@@ -90,6 +95,8 @@ function stateOf(preview: VmemPreview, chosen: boolean): VaultItemState {
 }
 
 export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: number; remaining: () => number; admit?: (report: VaultPlanReport) => void }): VaultPlanReport {
+  // Every report passes `admit` in its final form; a policy that withholds it must leave no plan behind.
+  const admitted = (report: VaultPlanReport) => { options.admit?.(report); return report; };
   const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
   if (!tokens.length) usage("--select takes one or more note IDs or prefixes, separated by commas.");
   const found = resolveSelection(tokens, candidates);
@@ -112,7 +119,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   if (!vault || vault.write === "none") {
     report.problems.push({ value: "--vault", items: all, message: request.vault === undefined ? "missing" : vault ? "this vault does not accept writes" : "not a registered vault",
       choices: writable.map(entry => entry.id), source: "vmem vaults list" });
-    return report;
+    return admitted(report);
   }
   const topics = client.topicNotes(vault.id), creates = all.filter(id => chosenValues.get(id)!.values.linkTo === undefined);
   const values = (id: string) => chosenValues.get(id)!.values;
@@ -123,7 +130,7 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   problem("--topics", creates.filter(id => values(id).topics === undefined), "missing", topics, topicSource);
   if (topics) problem("--topics", creates.filter(id => values(id).topics?.some(topic => !topics.includes(topic))), "not a topic note of this vault", topics, topicSource);
   problem("--log-project", creates.filter(id => values(id).logProject === undefined), `missing; vmem cannot list the choices, so ${vault.registry ? `take a project ID from ${vault.registry}` : "this vault has no registry file"}, or use - for no project`);
-  if (report.problems.length) return report;
+  if (report.problems.length) return admitted(report);
 
   const digests = new Map<string, string>(), previews = new Map<string, VmemPreview>();
   for (const view of selected) {
@@ -146,13 +153,15 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
     if (samePath || a.action === "create" && b.action === "create" && title(a) !== "" && title(a) === title(b)) a.conflictsWith.push(b.id);
   }
   for (const item of open) if (item.conflictsWith.length && item.state === "ready") item.state = "needs-choice";
-  if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) { options.admit?.(report); return report; }
+  if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) return admitted(report);
 
   report.state = "ready"; report.expiresAt = new Date(vaultPlanExpiry(options.now)).toISOString();
-  options.admit?.(report); // a policy that withholds the output must leave no plan behind
-  expireVaultPlans(base, options.now);
-  report.planId = saveVaultPlan(base, { createdAt: new Date(options.now).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
+  const prepared = prepareVaultPlan({ createdAt: new Date(options.now).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
     vault: { id: vault.id, rootDigest: hashJSON(vault.path), policyDigest: hashJSON(vault.policyDigestInput) },
     items: report.items.map(item => ({ id: item.id, project: item.project, values: item.values, state: item.state as "ready" | "already-linked", action: item.action, contentDigest: digests.get(item.id)! })) });
+  report.planId = prepared.id;
+  admitted(report);
+  expireVaultPlans(base, options.now);
+  saveVaultPlan(base, prepared);
   return report;
 }

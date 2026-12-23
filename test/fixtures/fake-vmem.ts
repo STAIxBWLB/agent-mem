@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 export interface FakeVmem {
   version?: string; vaults?: unknown; topics?: string[]; titles?: Record<string, string>; revision?: string;
-  previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number;
+  previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number; sleepOn?: string; fail?: string;
 }
 if (import.meta.main) {
   const home = process.env.VMEM_HOME!, config = JSON.parse(readFileSync(join(home, "fake.json"), "utf8")) as FakeVmem, args = process.argv.slice(2);
@@ -15,6 +15,8 @@ if (import.meta.main) {
   const flag = (name: string) => { const at = args.indexOf(name); return at < 0 ? undefined : args[at + 1]; };
   const out = (value: unknown, code = 0): never => { console.log(typeof value === "string" ? value : JSON.stringify(value)); process.exit(code); };
   const command = args[0] === "vaults" || args[0] === "graph" ? `${args[0]} ${args[1]}` : args[0]!;
+  if (config.sleepOn === command) await Bun.sleep(5000);
+  if (config.fail === command) { console.error("vmem: fixture failure"); process.exit(1); }
   if (config.raw?.[command] !== undefined) out(config.raw[command]);
   if (command === "--version") out(config.version ?? "0.26.2");
   if (command === "vaults list") out(config.vaults ?? [{ id: "example", path: "/fixture/vault", kind: "personal", write: "cli", registry: "/fixture/registry.yaml", domains: ["research", "projects"], pii: "allow", piiPolicy: {} }]);
@@ -29,7 +31,8 @@ if (import.meta.main) {
     // As in vmem, the fingerprint of a new note covers the whole vault, here `revision`.
     const fingerprint = createHash("sha256").update(JSON.stringify([config.revision ?? "r1", args])).digest("hex");
     const base = { ok: true, action: link ? "link" : "create", applied: false, id, path, issues: [], ...(link ? {} : { text: `---\ntitle: x\n---\n# ${title}\n\nBody.\n` }), fingerprint, linked: null, preview: true };
-    const result = { ...base, ...config.previews?.[id] };
+    const result: Record<string, unknown> = { ...base, ...config.previews?.[id] };
+    if (result.text === "__missing__") delete result.text;
     out(result, result.ok ? 0 : 1);
   }
   console.error(`vmem: unexpected command ${args.join(" ")}`); process.exit(2);

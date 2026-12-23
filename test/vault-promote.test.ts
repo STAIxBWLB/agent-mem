@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { runCli } from "../src/cli.ts";
 import { memoryProjectKey } from "../src/memory/project.ts";
 import { migrateShards } from "../src/memory/shard-migration.ts";
+import { shardDir } from "../src/memory/shard.ts";
 import { MemoryStore, openShardStore, type NoteInput } from "../src/memory/store.ts";
 import { createStandalonePolicy } from "../src/memory/policy.ts";
 import { recordVaultLink, vaultCandidates } from "../src/memory/vault.ts";
@@ -152,7 +153,7 @@ test("AC8: a missing, old or prerelease vmem refuses with a next step while vaul
 test("malformed, applied, slow and oversized vmem answers are refused and save nothing", async () => {
   const f = await rig(), id = f.ids[0]!, args = ["--select", id, ...GOOD];
   for (const raw of [{ "vaults list": "not json" }, { "vaults list": "{}" }, { "promote-from-amem": "[]" }]) { f.configure({ raw: raw as unknown as Record<string, string> }); await expect(f.run(args)).rejects.toThrow(/vmem/); }
-  for (const change of [{ applied: true }, { id: "0".repeat(32) }, { fingerprint: "short" }, { path: 7 }, { preview: false }]) { f.configure({ previews: { [id]: change } }); await expect(f.run(args)).rejects.toThrow(/unexpected preview|unexpected note path/); }
+  for (const change of [{ applied: true }, { id: "0".repeat(32) }, { fingerprint: "short" }, { path: 7 }, { preview: false }, { text: null }, { text: "__missing__" }, { text: " " }]) { f.configure({ previews: { [id]: change } }); await expect(f.run(args)).rejects.toThrow(/unexpected preview|unexpected note path/); }
   f.configure({ raw: { "vaults list": "x".repeat(5 * 1024 * 1024) } }); await expect(f.run(args)).rejects.toThrow(/more output/);
   f.configure({ sleepMs: 5000 }); expect(() => openVmem(f.base, { env: f.env, remaining: () => 200 })).toThrow(/did not answer in time/);
   expect(f.plans()).toEqual([]);
@@ -199,4 +200,41 @@ test("AC9: a marked session keeps the candidate screen and cannot tell unknown, 
   f.configure({ previews: { [open]: { text: `# T\n\nsk-${"b".repeat(48)}\n` } } });
   await expect(f.run(["--select", open, ...GOOD], true)).rejects.toThrow(/policy_withheld/);
   expect(f.plans()).toEqual(saved);
+}, 30_000);
+
+test("a link keeps only the note's file name, so no target path reaches the saved plan", async () => {
+  const f = await rig(), id = f.ids[0]!, link = (note: string) => f.run(["--select", id, "--vault", "example", "--item", `${id}:action=link:${note}`, "--json"]);
+  const plan = JSON.parse(await link("notes/existing.md")), raw = readFileSync(join(f.base, "vault-plans", `${plan.planId}.json`), "utf8");
+  expect(plan.items[0]).toMatchObject({ state: "ready", path: "notes/existing.md", values: { linkTo: "existing" } });
+  expect(raw).toContain('"linkTo":"existing"'); expect(raw).not.toContain("notes/"); expect(raw).not.toContain(".md");
+  for (const bad of ["notes/sub/existing.md", "/tmp/existing.md", "../existing", "notes/-x"]) await expect(link(bad)).rejects.toMatchObject({ exitCode: 2 });
+}, 30_000);
+
+test("a policy that matches only the plan ID or only the text output withholds the preview and saves nothing", async () => {
+  const f = await rig(), args = ["--select", f.ids[0]!, ...GOOD];
+  for (const [pattern, extra] of [["vp-", ["--json"]], ["vp-", []], ["preview ready", []]] as const) {
+    writeFileSync(join(f.base, "amem.config.json"), JSON.stringify({ piiPatterns: [pattern] }), { mode: 0o600 });
+    await expect(f.run([...args, ...extra], true)).rejects.toThrow(/policy_withheld/);
+    expect(f.plans()).toEqual([]);
+  }
+}, 30_000);
+
+test("a topic list that times out stops the plan, while one vmem declines leaves the check to vmem", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() });
+  const request = { select: f.ids[0]!, vault: "example", domain: "research", topics: "not-listed", logProject: "-", items: [] };
+  f.configure({ sleepOn: "graph snapshot" });
+  let calls = 0; // the third call is the topic list: only it gets a short limit, with time left for the plan
+  const slow = openVmem(f.base, { env: f.env, remaining: () => ++calls === 3 ? 300 : 20_000 });
+  expect(() => buildVaultPlan(f.base, request, candidates, slow, { now: NOON, remaining: () => 20_000 })).toThrow(/did not answer in time/);
+  expect(f.plans()).toEqual([]);
+  f.configure({ fail: "graph snapshot" });
+  expect(openVmem(f.base, { env: f.env }).topicNotes("example")).toBeUndefined();
+  f.configure({ raw: { "graph snapshot": "x".repeat(5 * 1024 * 1024) } });
+  expect(() => openVmem(f.base, { env: f.env }).topicNotes("example")).toThrow(/more output/);
+}, 30_000);
+
+test("--select names a project read failure instead of an unknown candidate", async () => {
+  const f = await rig();
+  writeFileSync(join(shardDir(f.base, f.project), "generation.json"), "invalid");
+  await expect(f.run(["--project", f.project, "--select", f.ids[0]!, ...GOOD])).rejects.toThrow(/could not be read \(curated-unavailable\).*amem doctor/);
 }, 30_000);

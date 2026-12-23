@@ -12,7 +12,7 @@ import { migrate } from "../src/memory/migrate.ts";
 import { MemoryStore } from "../src/memory/store.ts";
 import { syncMemory } from "../src/memory/sync.ts";
 import { activateSyncPlacement } from "../src/memory/sync-placement-activation.ts";
-import { saveVaultPlan } from "../src/memory/vault-plan-store.ts";
+import { prepareVaultPlan, saveVaultPlan } from "../src/memory/vault-plan-store.ts";
 import { placementActivationFixture } from "./fakes/sync-placement-activation.ts";
 import { createPlacementInspectionFixture, inspectionNote } from "./fakes/sync-placement-inspection.ts";
 
@@ -21,9 +21,10 @@ const cleanup: (() => void)[] = [], prior = process.env.AMEM_HOME;
 afterEach(() => { if (prior === undefined) delete process.env.AMEM_HOME; else process.env.AMEM_HOME = prior; for (const fn of cleanup.splice(0).reverse()) fn(); });
 const MARK = "vaultplanmarker";
 function plant(base: string, id = "a".repeat(32)): () => string {
-  const plan = saveVaultPlan(base, { createdAt: "2026-12-23T03:00:00.000Z", expiresAt: "2026-12-23T04:00:00.000Z", vmemVersion: "0.26.2", vault: { id: MARK, rootDigest: "b".repeat(64), policyDigest: "c".repeat(64) },
+  const plan = prepareVaultPlan({ createdAt: "2026-12-23T03:00:00.000Z", expiresAt: "2026-12-23T04:00:00.000Z", vmemVersion: "0.26.2", vault: { id: MARK, rootDigest: "b".repeat(64), policyDigest: "c".repeat(64) },
     items: [{ id, project: "synthetic/project", values: { domain: "research", topics: ["pipelines"], logProject: "-" }, state: "ready", action: "create", contentDigest: "d".repeat(64) }] });
-  return () => readFileSync(join(base, "vault-plans", `${plan}.json`), "utf8");
+  saveVaultPlan(base, plan);
+  return () => readFileSync(join(base, "vault-plans", `${plan.id}.json`), "utf8");
 }
 function rig() {
   const root = mkdtempSync(join(tmpdir(), "amem-1165-home-")); cleanup.push(() => rmSync(root, { recursive: true, force: true }));

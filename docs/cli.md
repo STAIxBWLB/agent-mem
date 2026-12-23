@@ -244,7 +244,7 @@ The first command lists the candidates, the registered vaults and suggested valu
 | `--select <id>,<id>` | Candidate IDs or unique prefixes of at least 6 characters. |
 | `--vault`, `--domain`, `--topics` | Required for new notes. A missing or unknown value is refused with the valid choices. |
 | `--log-project <id>` | Required for new notes. Use `-` for no project. vmem cannot list the choices and checks the value only when it writes the note, so the preview labels it unverified and names the registry file. |
-| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. |
+| `--item <id>:<key>=<value>` | A value for one note; repeat as needed. Keys are `domain`, `topics`, `type`, `stem`, `log-project` and `action`. For `action=link:<note>`, give the note's file name without a folder. |
 | `--project <key>` | Select from another project. Agent-marked sessions can select only from their own project. |
 | `--all-projects` | List every project's candidates. Not valid with `--select`. |
 

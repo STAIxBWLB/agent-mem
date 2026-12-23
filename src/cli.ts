@@ -1961,6 +1961,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     else if (named !== undefined || options["--all-projects"] === true) {
       const found = await vaultCandidatesAll(base, { policy: policyOf(), limit: 200, ...(named !== undefined ? { project: resolveAlias(base, String(named)) } : {}) });
       candidates = found.projects.flatMap(group => group.candidates); skipped = found.skipped;
+      if (select !== undefined && skipped?.length) throw new VaultPromoteRefusal(`Candidates of ${skipped[0]!.project} could not be read (${skipped[0]!.cause}). ${skipped[0]!.remedy}`);
     } else {
       const project = boundProject(); assertProjectActive(base, project);
       const store = openCuratedForReadWithUserFallback(base, project, { onlyWithProjectRows: true, readDeadline: newReadDeadline(base) });
@@ -1971,14 +1972,14 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     if (select === undefined) {
       const listing = vaultListing(candidates, client, value("--vault"), skipped);
       administrative(listing);
-      return options["--json"] ? JSON.stringify(listing, null, 2) : vaultListingText(listing, outputStyle(context, options), layout);
+      return options["--json"] ? JSON.stringify(listing, null, 2) : administrative(vaultListingText(listing, outputStyle(context, options), layout));
     }
     const vault = value("--vault"), domain = value("--domain"), topics = value("--topics"), logProject = value("--log-project");
+    let shown = "";
     const plan = buildVaultPlan(base, { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
-      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: (context.now ?? Date.now)(), remaining, admit: administrative });
-    administrative(plan);
+      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: (context.now ?? Date.now)(), remaining, admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
     if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
-    return options["--json"] ? JSON.stringify(plan, null, 2) : vaultPlanText(plan, outputStyle(context, options), layout);
+    return options["--json"] ? JSON.stringify(plan, null, 2) : shown;
   }
   if (sub === "vault-candidates") {
     const project = boundProject(), base = memoryHome();
