@@ -89,7 +89,7 @@ function stateOf(preview: VmemPreview, chosen: boolean): VaultItemState {
   return preview.action === "create" && open && !chosen ? "needs-choice" : "ready";
 }
 
-export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: number; remaining: () => number; admit?: (report: VaultPlanReport) => void }): VaultPlanReport {
+export function buildVaultPlan(base: string, request: VaultPlanRequest, candidates: readonly View[], client: VmemClient, options: { now: () => number; remaining: () => number; admit?: (report: VaultPlanReport) => void }): VaultPlanReport {
   // Every report passes `admit` in its final form; a policy that withholds it must leave no plan behind.
   const admitted = (report: VaultPlanReport) => { options.admit?.(report); return report; };
   const tokens = request.select.split(",").map(token => token.trim()).filter(Boolean);
@@ -127,18 +127,26 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   problem("--log-project", creates.filter(id => values(id).logProject === undefined), `missing; vmem cannot list the choices, so ${vault.registry ? `take a project ID from ${vault.registry}` : "this vault has no registry file"}, or use - for no project`);
   if (report.problems.length) return admitted(report);
 
+  const started = options.now(), expires = vaultPlanExpiry(started);
+  const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${report.items.length} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
   const digests = new Map<string, string>(), previews = new Map<string, VmemPreview>();
   for (const view of selected) {
-    const outOfTime = () => new VaultPromoteRefusal(`The preview reached its ${VAULT_PLAN_BUDGET_MS / 1000}-second limit after ${report.items.length} of ${selected.length} notes. No plan was saved. Select fewer notes with amem vault-promote --select.`);
     if (options.remaining() <= 0) throw outOfTime();
     const { values: own, chosen } = chosenValues.get(view.id)!;
     let preview: VmemPreview;
     try { preview = client.preview({ id: view.id, project: view.project, vault: vault.id, ...own }); }
-    catch (error) { if (options.remaining() <= 0) throw outOfTime(); throw error; }
+    catch (error) {
+      if (options.remaining() <= 0) throw outOfTime();
+      if (!(error instanceof VaultPromoteRefusal) || error.declined === undefined) throw error;
+      // vmem prints some refusals (a missing or ambiguous link target) as plain text without a code. They belong to this note only.
+      preview = { ok: false, action: own.linkTo === undefined ? "create" : "link", path: null, text: null, issues: [{ code: "vmem", severity: "error", message: error.declined }],
+        possibleDuplicates: [], choices: [], linked: null, alreadyLinked: false, targetHash: null };
+    }
     previews.set(view.id, preview); digests.set(view.id, vaultContentDigest(preview));
     report.items.push({ id: view.id, prefix: prefixes.get(view.id)!, project: view.project, kind: view.kind, title: view.title, state: stateOf(preview, chosen), values: own,
       action: preview.action, path: preview.path, text: preview.text, issues: preview.issues, possibleDuplicates: preview.possibleDuplicates, choices: preview.choices, conflictsWith: [] });
   }
+  if (options.remaining() <= 0) throw outOfTime();
   // vmem previews one note at a time, so two new notes with one path or title both look clean to it.
   const open = report.items.filter(item => item.state !== "already-linked");
   for (const a of open) for (const b of open) {
@@ -150,13 +158,15 @@ export function buildVaultPlan(base: string, request: VaultPlanRequest, candidat
   for (const item of open) if (item.conflictsWith.length && item.state === "ready") item.state = "needs-choice";
   if (report.items.some(item => item.state !== "ready" && item.state !== "already-linked")) return admitted(report);
 
-  report.state = "ready"; report.expiresAt = new Date(vaultPlanExpiry(options.now)).toISOString();
-  const prepared = prepareVaultPlan({ createdAt: new Date(options.now).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
+  // The previewed text holds the local date, so a batch that crosses midnight mixes two dates and its plan is already stale.
+  if (options.now() >= expires) throw new VaultPromoteRefusal("Local midnight passed during the preview, so it is already out of date. No plan was saved. Run the same amem vault-promote command again.");
+  report.state = "ready"; report.expiresAt = new Date(expires).toISOString();
+  const prepared = prepareVaultPlan({ createdAt: new Date(started).toISOString(), expiresAt: report.expiresAt, vmemVersion: client.version,
     vault: { id: vault.id, rootDigest: hashJSON(vault.path), policyDigest: hashJSON(vault.policyDigestInput) },
     items: report.items.map(item => ({ id: item.id, project: item.project, values: item.values, state: item.state as "ready" | "already-linked", action: item.action, contentDigest: digests.get(item.id)! })) });
   report.planId = prepared.id;
   admitted(report);
-  expireVaultPlans(base, options.now);
+  expireVaultPlans(base, started);
   saveVaultPlan(base, prepared);
   return report;
 }

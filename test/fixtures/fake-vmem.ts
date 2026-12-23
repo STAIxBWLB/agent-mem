@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 export interface FakeVmem {
   version?: string; vaults?: unknown; topics?: string[]; titles?: Record<string, string>; revision?: string;
-  previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number; sleepOn?: string; fail?: string;
+  previews?: Record<string, Record<string, unknown>>; raw?: Record<string, string>; sleepMs?: number; sleepOn?: string; fail?: string; exits?: Record<string, number>;
 }
 if (import.meta.main) {
   const home = process.env.VMEM_HOME!, config = JSON.parse(readFileSync(join(home, "fake.json"), "utf8")) as FakeVmem, args = process.argv.slice(2);
@@ -33,7 +33,9 @@ if (import.meta.main) {
     const base = { ok: true, action: link ? "link" : "create", applied: false, id, path, issues: [], ...(link ? {} : { text: `---\ntitle: x\n---\n# ${title}\n\nBody.\n` }), fingerprint, linked: null, preview: true };
     const result: Record<string, unknown> = { ...base, ...config.previews?.[id] };
     if (result.text === "__missing__") delete result.text;
-    out(result, result.ok ? 0 : 1);
+    // vmem 0.26.2 throws for a missing link target: stderr only, exit 1.
+    if (link === "missing") { console.error("vmem: note: unknown target"); process.exit(1); }
+    out(result, config.exits?.[id] ?? (result.ok ? 0 : 1));
   }
   console.error(`vmem: unexpected command ${args.join(" ")}`); process.exit(2);
 }

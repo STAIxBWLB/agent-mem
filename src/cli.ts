@@ -1977,7 +1977,7 @@ async function runParsedCommand(argv: readonly string[], context: CliContext, pa
     const vault = value("--vault"), domain = value("--domain"), topics = value("--topics"), logProject = value("--log-project");
     let shown = "";
     const plan = buildVaultPlan(base, { select: String(select), items: repeated(argv, "--item"), ...(vault === undefined ? {} : { vault }), ...(domain === undefined ? {} : { domain }),
-      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: (context.now ?? Date.now)(), remaining, admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
+      ...(topics === undefined ? {} : { topics }), ...(logProject === undefined ? {} : { logProject }) }, candidates, client, { now: context.now ?? Date.now, remaining, admit: report => { administrative(report); shown = administrative(vaultPlanText(report, outputStyle(context, options), layout)); } });
     if (plan.state !== "ready") context.onExitCode?.(EXIT.fail);
     return options["--json"] ? JSON.stringify(plan, null, 2) : shown;
   }

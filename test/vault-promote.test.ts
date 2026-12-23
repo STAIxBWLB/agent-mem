@@ -163,9 +163,9 @@ test("the item bound and the time limit save no plan, and the limit names how fa
   const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
   const request = { select: f.ids.join(","), vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
   let left = 2;
-  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: NOON, remaining: () => left-- })).toThrow(/after 2 of 3 notes. No plan was saved/);
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => NOON, remaining: () => left-- })).toThrow(/after 2 of 3 notes. No plan was saved/);
   const many = Array.from({ length: 21 }, (_, i) => ({ ...candidates[0]!, id: i.toString(16).padStart(32, "a") }));
-  expect(() => buildVaultPlan(f.base, { ...request, select: many.map(row => row.id).join(",") }, many, client, { now: NOON, remaining: () => 1000 })).toThrow(/at most 20 notes; 21/);
+  expect(() => buildVaultPlan(f.base, { ...request, select: many.map(row => row.id).join(",") }, many, client, { now: () => NOON, remaining: () => 1000 })).toThrow(/at most 20 notes; 21/);
   expect(f.plans()).toEqual([]);
 }, 30_000);
 
@@ -227,7 +227,7 @@ test("a topic list that times out stops the plan, while one vmem declines leaves
   f.configure({ sleepOn: "graph snapshot" });
   let calls = 0; // the third call is the topic list: only it gets a short limit, with time left for the plan
   const slow = openVmem(f.base, { env: f.env, remaining: () => ++calls === 3 ? 300 : 20_000 });
-  expect(() => buildVaultPlan(f.base, request, candidates, slow, { now: NOON, remaining: () => 20_000 })).toThrow(/did not answer in time/);
+  expect(() => buildVaultPlan(f.base, request, candidates, slow, { now: () => NOON, remaining: () => 20_000 })).toThrow(/did not answer in time/);
   expect(f.plans()).toEqual([]);
   f.configure({ fail: "graph snapshot" });
   expect(openVmem(f.base, { env: f.env }).topicNotes("example")).toBeUndefined();
@@ -239,4 +239,37 @@ test("--select names a project read failure instead of an unknown candidate", as
   const f = await rig();
   writeFileSync(join(shardDir(f.base, f.project), "generation.json"), "invalid");
   await expect(f.run(["--project", f.project, "--select", f.ids[0]!, ...GOOD])).rejects.toThrow(/could not be read \(curated-unavailable\).*amem doctor/);
+}, 30_000);
+
+test("a link target vmem cannot find refuses only its own note", async () => {
+  const f = await rig(), [a, b, c] = f.ids as [string, string, string], args = ["--select", f.ids.join(","), ...GOOD, "--item", `${b}:action=link:missing`];
+  const plan = JSON.parse(await f.run([...args, "--json"]));
+  expect(f.exit()).toBe(1); expect(plan).toMatchObject({ state: "not-ready", planId: null });
+  expect(plan.items.map((item: { id: string; state: string }) => [item.id, item.state])).toEqual([[a, "ready"], [b, "refused"], [c, "ready"]]);
+  expect(plan.items[1].issues).toEqual([{ code: "vmem", severity: "error", message: "note: unknown target" }]);
+  expect(await f.run(args)).toContain("vmem: note: unknown target"); expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("a preview whose exit code and answer disagree is refused", async () => {
+  const f = await rig(), id = f.ids[0]!, args = ["--select", id, ...GOOD];
+  f.configure({ exits: { [id]: 1 } }); await expect(f.run(args)).rejects.toThrow(/unexpected preview/);
+  f.configure({ exits: { [id]: 0 }, previews: { [id]: { ok: false, issues: [{ code: "V04", severity: "error", message: "no stem" }] } } }); await expect(f.run(args)).rejects.toThrow(/unexpected preview/);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("a batch that crosses local midnight or spends its time on the last note saves no plan", async () => {
+  const f = await rig(), candidates = await vaultCandidates(f.store, { project: f.project, policy: createStandalonePolicy() }), client = openVmem(f.base, { env: f.env });
+  const request = { select: f.ids[0]!, vault: "example", domain: "research", topics: "pipelines", logProject: "-", items: [] };
+  const midnight = new Date(2026, 11, 24).getTime(), times = [midnight - 1000, midnight + 1000];
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => times.shift()!, remaining: () => 1000 })).toThrow(/midnight passed/);
+  let left = 1;
+  expect(() => buildVaultPlan(f.base, request, candidates, client, { now: () => NOON, remaining: () => left-- })).toThrow(/after 1 of 1 notes/);
+  expect(f.plans()).toEqual([]);
+}, 30_000);
+
+test("link choices without a duplicate issue are shown in text", async () => {
+  const f = await rig(), id = f.ids[0]!;
+  f.configure({ previews: { [id]: { choices: ["create", "link-existing notes/canon.md"] } } });
+  const text = await f.run(["--select", id, ...GOOD]);
+  expect(text).toContain("needs-choice"); expect(text).toContain("notes/canon.md");
 }, 30_000);

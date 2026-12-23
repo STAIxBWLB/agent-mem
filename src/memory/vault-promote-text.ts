@@ -7,6 +7,8 @@ const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const frame = (s: Style, state: string, opts: RenderOptions) => new Report(opts.columns ?? 80, s.ascii, { sanitize: singleLine }).header("amem", "Vault promote", state);
 const done = (report: Report, s: Style) => report.render(s.color).join("\n");
 const choices = (values: readonly string[]) => values.length ? `${values.slice(0, 30).join(", ")}${values.length > 30 ? ` and ${values.length - 30} more (use --json)` : ""}` : "none";
+/** Existing notes vmem offers for a link: possible duplicates and matches from its canonical tables. */
+const offered = (item: VaultPlanItem) => [...new Set([...item.possibleDuplicates, ...item.choices.filter(choice => choice.startsWith("link-existing ")).map(choice => choice.slice("link-existing ".length))])];
 const RETENTION = "The original notes stay in amem. Capture retention does not change.";
 
 export function vaultListingText(listing: VaultListing, s: Style = PLAIN, opts: RenderOptions = {}): string {
@@ -46,7 +48,7 @@ function itemLines(report: Report, item: VaultPlanItem): void {
   report.kv([["ID", item.id], ["Project", item.project], ["Action", item.state === "already-linked" ? "none, already linked" : item.action === "link" ? "link an existing note" : "create a note"], ["Path", item.path ?? "none"],
     ...(v.domain ? [["Domain", v.domain] as const] : []), ...(v.topics ? [["Topics", v.topics.join(", ")] as const] : []), ...(v.type ? [["Type", v.type] as const] : []),
     ...(v.logProject ? [["Log project", `${v.logProject} (unverified)`] as const] : []),
-    ...(item.possibleDuplicates.length ? [["Duplicates", choices(item.possibleDuplicates)] as const] : []),
+    ...(offered(item).length ? [["Similar notes", choices(offered(item))] as const] : []),
     ...(item.conflictsWith.length ? [["Conflicts", `same path or title as ${item.conflictsWith.join(", ")}`] as const] : [])], 4);
   for (const issue of item.issues) report.bullet(issue.severity === "error" ? "fail" : "warn", `${issue.code}: ${issue.message}`, true);
   if (item.state === "needs-choice") report.note(item.conflictsWith.length

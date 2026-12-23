@@ -18,8 +18,8 @@ const singleLine = (value: string): string => value.replace(/[\p{Cc}\p{Cf}\p{Zl}
 
 /** A refusal with its cause and next step. A marked session sees it only after the policy screen. */
 export class VaultPromoteRefusal extends Error {
-  /** `declined`: vmem ran and answered with an error, as opposed to a timeout, an output limit or a malformed answer. */
-  constructor(message: string, readonly exitCode: 1 | 2 = 1, readonly declined = false) { super(singleLine(message)); this.name = "VaultPromoteRefusal"; }
+  /** `declined`: the error vmem itself printed for this request, as opposed to a timeout, an output limit or a malformed answer. */
+  constructor(message: string, readonly exitCode: 1 | 2 = 1, readonly declined?: string) { super(singleLine(message)); this.name = "VaultPromoteRefusal"; }
 }
 
 export interface VmemVault { id: string; path: string; write: "mcp" | "cli" | "none"; domains: string[]; registry: string | null; policyDigestInput: unknown }
@@ -88,9 +88,13 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
     const result = run([...args, "--json"]);
     let value: unknown;
     try { value = JSON.parse(result.stdout); } catch { value = undefined; }
-    if (result.status === 0 || refusable && result.status === 1 && value !== undefined) return value !== null && typeof value === "object" ? value as Record<string, unknown> | unknown[] : malformed(what);
-    const detail = singleLine(result.stderr).trim().slice(0, 300);
-    throw new VaultPromoteRefusal(`vmem refused the ${what}${detail ? `: ${detail}` : ""}. Nothing was saved. Correct it, then run amem vault-promote again.`, 1, true);
+    if (result.status === 0 || refusable && result.status === 1 && value !== undefined) {
+      // A preview's exit code and its `ok` must agree: a success body from a failed process is not a success.
+      if (value === null || typeof value !== "object" || refusable && (value as Record<string, unknown>).ok !== (result.status === 0)) return malformed(what);
+      return value as Record<string, unknown> | unknown[];
+    }
+    const detail = singleLine(result.stderr).trim().replace(/^vmem: /, "").slice(0, 300);
+    throw new VaultPromoteRefusal(`vmem refused the ${what}${detail ? `: ${detail}` : ""}. Nothing was saved. Correct it, then run amem vault-promote again.`, 1, result.status === 1 && !result.stdout.trim() && detail ? detail : undefined);
   };
 
   const versionResult = run(["--version"]), version = versionResult.stdout.trim();
@@ -115,7 +119,7 @@ export function openVmem(base: string, options: { env?: NodeJS.ProcessEnv; remai
       for (let count = 0; count < PAGES; count++) {
         let value: Record<string, unknown>;
         try { value = record(json(["graph", "snapshot", vault, ...(page === undefined ? [] : ["--page", page])], "topic list")) ?? malformed("topic list"); }
-        catch (error) { if (error instanceof VaultPromoteRefusal && error.declined) return undefined; throw error; }
+        catch (error) { if (error instanceof VaultPromoteRefusal && error.declined !== undefined) return undefined; throw error; }
         if (value.kind !== "nodes") break; // edges follow the last page of notes
         const columns = record(value.columns) ?? malformed("topic list");
         const ids = list(columns.id, 100_000, "topic list", id => id), types = list(columns.type, 100_000, "topic list", type => type);
