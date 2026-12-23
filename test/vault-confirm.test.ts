@@ -45,9 +45,14 @@ async function rig(count = 3) {
   const writesSent = () => calls().filter(call => call.args.includes("--confirm")).length;
   const record = (id: string) => JSON.parse(readFileSync(join(base, "vault-plans", `${id}.result.json`), "utf8")) as VaultResultRecord;
   const unlock = () => rmSync(join(vmemHome, "mutation.lock"), { force: true });
+  /** Until the stand-in waits at this point. Its lock alone does not show that: it is taken before anything is written. */
+  const waiting = async (point: NonNullable<FakeVmem["waitAt"]>, ended = () => false) => {
+    const there = () => existsSync(join(vmemHome, `waiting.${point}`)) && (point === "lock" || existsSync(join(vmemHome, "mutation.lock"))), until = Date.now() + 20_000;
+    while (!there()) { if (Date.now() > until || ended()) throw new Error(`the stand-in never reached ${point}`); await Bun.sleep(20); }
+  };
   /** One note, one log line and one link per entry, whatever happened on the way. */
   const single = (count: number) => { expect(Object.keys(state().notes)).toHaveLength(count); expect(state().log).toHaveLength(count); expect(links()).toHaveLength(count); };
-  return { root, base, cwd, project, ids, env, vmemHome, configure, run, plan, confirm, result, state, setState, links, calls, writesSent, record, unlock, single, write, exit: () => exit };
+  return { root, base, cwd, project, ids, env, vmemHome, configure, run, plan, confirm, result, state, setState, links, calls, writesSent, record, unlock, waiting, single, write, exit: () => exit };
 }
 const states = (report: VaultResultReport) => report.items.map(item => item.state);
 const fields = (report: VaultResultReport, index = 0) => { const item = report.items[index]!; return [item.note, item.link, item.log]; };
@@ -117,14 +122,13 @@ test("a killed amem leaves vmem running: the next run waits for it, then finds o
     f.configure({ waitAt });
     // A separate amem process at the plan's own time.
     const script = `import { runCli } from ${JSON.stringify(join(import.meta.dir, "../src/cli.ts"))}; await runCli(["vault-promote", "--confirm", "${id}"], { cwd: process.cwd(), env: {}, stdinTTY: false, now: () => ${NOON}, onExitCode: () => {} });`;
-    const amem = Bun.spawn([process.execPath, "-e", script], { cwd: f.cwd, env: { ...f.env, AMEM_HOME: f.base }, stdout: "ignore", stderr: "ignore" }), deadline = Date.now() + 20_000;
-    while (!existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline && amem.exitCode === null) await Bun.sleep(20);
-    if (!existsSync(join(f.vmemHome, "mutation.lock"))) throw new Error("the confirm never started");
+    const amem = Bun.spawn([process.execPath, "-e", script], { cwd: f.cwd, env: { ...f.env, AMEM_HOME: f.base }, stdout: "ignore", stderr: "ignore" });
+    await f.waiting(waitAt, () => amem.exitCode !== null);
     expect(f.record(id).items[0]!.phase).toBe("confirming");
     amem.kill("SIGKILL"); await amem.exited;
     // The lock of the dead run is free, but the first vmem still works: nothing is written twice.
     const during = await f.confirm(id); expect([waitAt as string, states(during)[0]!]).toEqual([waitAt, waitAt === "link" ? "done" : "unknown"]);
-    writeFileSync(join(f.vmemHome, "go"), "");
+    writeFileSync(join(f.vmemHome, "go"), ""); const deadline = Date.now() + 20_000;
     while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
     expect([waitAt, states(await f.confirm(id))[0]!]).toEqual([waitAt, "done"]); f.single(1);
   }
@@ -141,6 +145,7 @@ test("a vmem that does not answer is not stopped, and no further note is started
   const f = await rig(2), id = await f.plan(); f.configure({ waitAt: "note", only: f.ids[0]! });
   const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
   const report = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
+  await f.waiting("note");
   expect(states(report)).toEqual(["unknown", "not-started"]); expect(report.state).toBe("unknown"); expect(f.writesSent()).toBe(1);
   writeFileSync(join(f.vmemHome, "go"), ""); const deadline = Date.now() + 10_000;
   while (existsSync(join(f.vmemHome, "mutation.lock")) && Date.now() < deadline) await Bun.sleep(20);
@@ -167,6 +172,7 @@ test("--result during a running vmem: missing parts are unknown and no log comma
     const f = await rig(1), id = await f.plan(); f.configure({ waitAt });
     const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
     const sent = await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
+    await f.waiting(waitAt);
     expect(states(sent)).toEqual(["unknown"]); expect(existsSync(join(f.vmemHome, "mutation.lock"))).toBe(waitAt !== "lock");
     const during = await f.result(id), item = during.items[0]!, text = await f.run(["--result", id]);
     expect([waitAt, during.state, ...fields(during)]).toEqual([waitAt, "unknown", ...seen]); expect(f.exit()).toBe(1);
@@ -186,6 +192,7 @@ test("a missing log event is offered for repair only once the note is there and 
   const { confirmVaultPlan } = await import("../src/memory/vault-confirm.ts"), { openVmem } = await import("../src/memory/vmem-client.ts");
   await confirmVaultPlan(f.base, id, openVmem(f.base, { env: f.env, confirmWaitMs: 1500 }), accessOf(f), { now: () => NOON, remaining: () => 60_000 });
   // The unanswered vmem dies between note and log, and its lock stays behind.
+  await f.waiting("note");
   Bun.spawnSync(["pkill", "-9", "-f", `${f.vmemHome}`]); f.configure({ die: "start" }); expect(f.state().log).toEqual([]);
   const held = await f.result(id); expect(fields(held)).toEqual(["ok", "unknown", "unknown"]); expect(held.items[0]!.reason).toContain("mutation.lock is held");
   f.unlock(); f.configure(); expect(fields(await f.result(id))).toEqual(["ok", "unknown", "failed"]);
@@ -204,7 +211,7 @@ test("a link-only item accepts the one earlier event under the note's old path",
 test("two confirms at once: the second is refused and writes nothing", async () => {
   const f = await rig(1), id = await f.plan(), release = acquireMutation(join(f.base, "vault-plans"), f.base, undefined, 0)!;
   await expect(f.run(["--confirm", id])).rejects.toThrow(/Another vault-promote confirm is running/); expect(f.writesSent()).toBe(0);
-  expect(states(await f.result(id))).toEqual(["not-started"]); release();
+  const never = await f.result(id); expect(states(never)).toEqual(["not-started"]); expect(never.items[0]!.reason).toBe("This note was not confirmed yet."); expect(never.items[0]!.issues).toEqual([]); release();
   const both = await Promise.allSettled([f.confirm(id), f.confirm(id)]);
   expect(both.map(row => row.status).sort()).toEqual(["fulfilled", "rejected"]); f.single(1);
 }, 60_000);
@@ -417,7 +424,10 @@ test("a vault that changed just before the write offers the same confirm, and a 
     const report = await f.confirm(id), item = report.items[0]!;
     expect(states(report)).toEqual(["not-started"]); expect(item.next).toEqual(again); expect(item.reason).toContain("Nothing was written"); expect(item.issues[0]!.code).toBe(code);
     expect(report.state).toBe("not-written"); expect(f.exit()).toBe(1); expect(f.state().notes).toEqual({});
-    const seen = await f.result(id); expect(states(seen)).toEqual(["not-started"]); expect(seen.items[0]!.next).toEqual(again);
+    const seen = await f.result(id); expect(states(seen)).toEqual(["not-started"]); expect(seen.items[0]!.next).toEqual(again); expect(f.exit()).toBe(1);
+    expect(seen.items[0]!.issues).toEqual([{ code, severity: "error", message: "reported by the last confirm" }]); expect(seen.items[0]!.reason).toBe("The last confirm wrote nothing for this note.");
+    expect(await f.run(["--result", id])).toContain(`${code}: reported by the last confirm`);
+    const late = (await f.result(id, { now: NOON + 2 * HOUR })).items[0]!; expect(late.reason).toBe("The last confirm wrote nothing for this note. The plan expired before this note was written."); expect(late.issues).toHaveLength(1);
     if (code === "V09") { f.configure(); expect(states(await f.confirm(id))).toEqual(["done"]); f.single(1); continue; }
     f.configure({ previews: { [f.ids[0]!]: { possibleDuplicates: ["notes/new.md"], issues: [{ code: "V08", severity: "warning", path: "notes/new.md", message: "possible duplicate" }] } } });
     const other = await f.confirm(id); expect(states(other)).toEqual(["changed"]); expect(other.items[0]!.next).toEqual(["amem vault-promote"]); expect(f.state().notes).toEqual({});
@@ -437,3 +447,33 @@ test("--result asks for a new plan when a note that was not started can no longe
   // The advice is right: the expired plan still completes the link, and creates no note.
   f.configure(); expect(states(await f.confirm(id, { now: NOON + 2 * HOUR }))).toEqual(["not-started", "done"]); expect(Object.keys(f.state().notes)).toEqual(["notes/old.md"]);
 }, 120_000);
+
+test("a second run that is refused before it sends anything gives the cause, then --result as the only thing to run", async () => {
+  for (const marked of [false, true]) {
+    const f = await rig(2), id = await f.plan(), dir = join(f.base, "vault-plans"), check = `run amem vault-promote --result ${id} to check them before you do anything else.`;
+    f.configure({ refuse: { [f.ids[1]!]: { code: "L09", message: "refused" } } }); expect(states(await f.confirm(id))).toEqual(["done", "refused"]);
+    const sent = f.writesSent(), refused = async (): Promise<string> => {
+      const { message } = await failure(f.run(["--confirm", id], { marked }));
+      expect(message).toStartWith(`The confirm of ${id} was refused before this run sent anything, but an earlier run may have written notes. Cause: `);
+      // The refusal's own advice would start a new plan, and "nothing was saved" is not about the notes.
+      expect(message).toEndWith(check); expect(message).not.toMatch(/nothing was saved|vault-promote again|--select|--confirm/i);
+      expect(message.indexOf("Cause: ")).toBeLessThan(message.indexOf(check)); expect(f.writesSent()).toBe(sent); f.single(1);
+      return message;
+    };
+    f.configure({ fail: "vaults list" }); const vmem = await refused();
+    // A refusal by amem itself: the plan directory can be read by others.
+    f.configure(); chmodSync(dir, 0o755); let own: string;
+    try { own = (await failure(f.run(["--confirm", id], { marked }))).message; } finally { chmodSync(dir, 0o700); }
+    expect(own).toContain("not a private directory"); // refused before the confirm starts, with its own message
+    if (marked) {
+      expect(vmem).toContain("vmem or amem refused a step [cause: vault_step_refused]"); expect(vmem).toContain("vmem vaults list"); expect(vmem).not.toContain("fixture failure");
+    } else expect(vmem).toContain("Cause: vmem refused the vault list: fixture failure. ");
+    f.configure({ fail: undefined, afterWrite: `chmod 755 '${dir}'` });
+    // The same directory, changed while this run writes: now this run may have written notes, and the cause is amem's.
+    let during: string;
+    try { during = (await failure(f.run(["--confirm", id], { marked }))).message; } finally { chmodSync(dir, 0o700); }
+    expect(during).toStartWith(`The confirm of ${id} stopped with an error after it had started, so notes may have been written. Cause: `); expect(during).toEndWith(check);
+    expect(during).toContain(marked ? "vmem or amem refused a step [cause: vault_step_refused]" : "Cause: The vault-plans directory in the memory home is not a private directory of this user. "); expect(during).not.toContain("vault-promote again");
+    f.configure(); expect(states(await f.confirm(id, { marked }))).toEqual(["done", "done"]); f.single(2);
+  }
+}, 240_000);

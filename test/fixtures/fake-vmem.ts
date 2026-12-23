@@ -1,7 +1,7 @@
 // Stand-in for the installed `vmem` (#1165). It replays the JSON shapes recorded from vmem 0.26.2 and logs each call.
 // amem passes only an allowlisted environment, so the script finds its configuration through VMEM_HOME.
 import { createHash } from "node:crypto";
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface FakeVmem {
@@ -10,7 +10,7 @@ export interface FakeVmem {
   /** The answer for every page of the topic list after the first. */ laterPage?: unknown;
   /** Keep notes and log lines in `state.json` and record real vault links, as vmem's confirm does. */
   live?: boolean; ids?: Record<string, { project: string }>;
-  /** Where a live confirm stops: killed (`die`), failing (`fail`) or waiting (`waitAt`, until the file `go` exists). `only` limits it to one entry. */
+  /** Where a live confirm stops: killed (`die`), failing (`fail`) or waiting (`waitAt`: it writes the file `waiting.<point>`, then waits until the file `go` exists). `only` limits it to one entry. */
   die?: "start" | "note" | "log" | "link"; failAt?: "log" | "link"; waitAt?: "lock" | "start" | "note" | "log" | "link"; only?: string;
   refuse?: Record<string, { code: string; message: string }>; warnings?: string[];
   /** A shell command run after a live confirm wrote everything and before it answers, to break something in amem's home. */ afterWrite?: string;
@@ -56,7 +56,11 @@ if (import.meta.main) {
     const refused = (code: string, message: string) => out({ ...base, ok: false, issues: [{ code, severity: "error", message }] }, 1);
     const at = async (point: "lock" | "start" | "note" | "log" | "link") => {
       if (config.only !== undefined && config.only !== id) return;
-      if (config.waitAt === point) while (!existsSync(join(home, "go"))) await Bun.sleep(20);
+      if (config.waitAt === point) {
+        const waiting = join(home, `waiting.${point}`); writeFileSync(waiting, "");
+        while (!existsSync(join(home, "go"))) await Bun.sleep(20);
+        rmSync(waiting);
+      }
       if (config.die === point) process.kill(process.pid, "SIGKILL");
     };
     if (existsSync(join(home, "mutation.lock"))) refused("LOCKED", "vault mutation lock unavailable; existing lock is preserved");
